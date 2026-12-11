@@ -1,0 +1,710 @@
+/** @author Pjh Git Worktree 隔离、单向只读租约镜像与 sa:no-workspace 短路门禁。 */
+import { execFile as execFileCb, execFileSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import type {
+  AccessMode,
+  LandingGateCheck,
+  LandingGateContext,
+  LandingGateResult,
+  LeaseRecord,
+  TicketStatus,
+} from './contracts.ts'
+import { resolvePaths, type SuperAgentPaths } from './paths.ts'
+
+const execFileAsync = promisify(execFileCb)
+
+export const NO_WORKSPACE_SCOPE = 'sa:no-workspace' as const
+export type NoWorkspaceScope = typeof NO_WORKSPACE_SCOPE
+
+export function isNoWorkspace(value: unknown): value is NoWorkspaceScope {
+  return value === NO_WORKSPACE_SCOPE
+}
+
+export type SemanticBranchType = 'feat' | 'fix' | 'docs' | 'refactor' | 'chore' | 'test'
+
+const SEMANTIC_BRANCH_PREFIX_RE = /^(feat|fix|docs|refactor|chore|test)\/[a-z0-9][a-z0-9._/-]*$/i
+const INACTIVE_TICKET_STATUSES = new Set<TicketStatus>(['completed', 'failed', 'cancelled', 'paused'])
+const CONFLICT_PORCELAIN_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'])
+
+export interface WorkspaceInspection {
+  readonly isNoWorkspace: boolean
+  readonly isGitRepo: boolean
+  readonly repoCommonDir: string
+  readonly workspaceDir: string
+  readonly gitDir?: string
+  readonly isLinkedWorktree?: boolean
+  readonly topLevelDir?: string
+}
+
+export interface LeaseMirrorSnapshot {
+  readonly schemaVersion: 1
+  readonly readOnlyMirror: true
+  readonly authority: 'sqlite:sa_lease'
+  readonly repoCommonDir: string
+  readonly workspaceDir: string
+  readonly isGitRepo: boolean
+  readonly updatedAt: string
+  readonly leases: readonly LeaseRecord[]
+}
+
+export interface ActiveTicketRef {
+  readonly id: string
+  readonly repoCommonDir: string
+  readonly accessMode: AccessMode
+  readonly status?: TicketStatus
+}
+
+export interface ShouldIsolateWorktreeInput {
+  readonly workspaceDir: string
+  readonly accessMode: AccessMode
+  readonly isolateWorktree?: boolean
+  readonly ticketId?: string
+  readonly activeWriteTicketsOnRepo?: number
+  readonly activeTickets?: readonly ActiveTicketRef[]
+}
+
+export interface AllocateWorktreeOptions {
+  readonly ticketId: string
+  readonly generation: number
+  readonly branchName?: string
+  readonly branchType?: SemanticBranchType
+  readonly slug?: string
+  readonly baseRef?: string
+}
+
+export interface AllocatedWorktree {
+  readonly repoCommonDir: string
+  readonly worktreePath: string
+  readonly branchName: string
+  readonly baseRef: string
+  readonly ticketId: string
+  readonly generation: number
+}
+
+export type WorktreeCleanupOutcome = 'completed' | 'cancelled' | 'needs_reconcile' | 'failed'
+
+export interface CleanupWorktreeOptions {
+  readonly outcome?: WorktreeCleanupOutcome
+  readonly deleteBranch?: boolean
+  readonly branchName?: string
+}
+
+export interface WorktreeCleanupResult {
+  readonly removed: boolean
+  readonly preserved: boolean
+  readonly dirty: boolean
+  readonly reason: string
+  readonly worktreePath: string
+  readonly repoCommonDir?: string
+}
+
+export interface WorkspaceManagerOptions {
+  readonly paths?: SuperAgentPaths
+  readonly gitBin?: string
+  readonly clock?: () => string
+  readonly gitTimeoutMs?: number
+}
+
+export interface CommandRunResult {
+  readonly exitCode: number
+  readonly stdout: string
+  readonly stderr: string
+}
+
+export interface WorkspaceLandingGateOptions {
+  readonly workspaceManager?: WorkspaceManager
+  readonly requireCleanWorktree?: boolean
+  readonly verifyCommands?: readonly (readonly string[])[]
+  readonly commandTimeoutMs?: number
+  readonly runCommand?: (command: readonly string[], cwd: string, timeoutMs: number) => Promise<CommandRunResult>
+}
+
+function normalizeExistingOrResolved(targetPath: string): string {
+  const trimmed = targetPath.trim()
+  if (!trimmed) throw new Error('工作目录不能为空')
+  const abs = resolve(trimmed)
+  try {
+    return realpathSync(abs)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  const trailing: string[] = []
+  let cursor = abs
+  while (true) {
+    const parent = dirname(cursor)
+    if (parent === cursor) return abs
+    trailing.unshift(basename(cursor))
+    cursor = parent
+    try {
+      return join(realpathSync(cursor), ...trailing)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function sanitizeSegment(raw: string, field: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..') || trimmed === '.') {
+    throw new Error(`${field} 包含非法路径字符: ${raw}`)
+  }
+  if (!/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
+    throw new Error(`${field} 格式无效: ${raw}`)
+  }
+  return trimmed
+}
+
+function sanitizeBranchSlug(raw: string): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-')
+  if (!slug) throw new Error(`分支标识无效: ${raw}`)
+  return slug
+}
+
+function validateBranchName(branchName: string): string {
+  const trimmed = branchName.trim()
+  if (
+    !SEMANTIC_BRANCH_PREFIX_RE.test(trimmed)
+    || trimmed.includes('..')
+    || trimmed.endsWith('/')
+    || trimmed.endsWith('.lock')
+    || trimmed.includes('//')
+  ) {
+    throw new Error(`语义分支名无效（须符合 feat|fix|docs|refactor|chore|test/<slug>）: ${branchName}`)
+  }
+  return trimmed
+}
+
+function isPathInsideDir(targetPath: string, containerDir: string): boolean {
+  const rel = relative(containerDir, targetPath)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+function atomicWriteJson(targetPath: string, payload: unknown): void {
+  const parentDir = dirname(targetPath)
+  mkdirSync(parentDir, { recursive: true })
+  const tempPath = join(parentDir, `.sa-tmp-${process.pid}-${randomUUID()}.json`)
+  try {
+    writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+    renameSync(tempPath, targetPath)
+  } catch (error) {
+    rmSync(tempPath, { force: true })
+    throw error
+  }
+}
+
+function parsePorcelainStatus(stdout: string): { readonly dirty: boolean; readonly files: readonly string[]; readonly conflicts: readonly string[] } {
+  const lines = stdout
+    .split('\n')
+    .map(line => line.replace(/\r$/, ''))
+    .filter(line => line.length > 0)
+  const conflicts: string[] = []
+  for (const line of lines) {
+    const code = line.slice(0, 2)
+    if (CONFLICT_PORCELAIN_CODES.has(code)) conflicts.push(line)
+  }
+  return {
+    dirty: lines.length > 0,
+    files: lines,
+    conflicts,
+  }
+}
+
+export class WorkspaceManager {
+  readonly paths: SuperAgentPaths
+  private readonly gitBin: string
+  private readonly now: () => string
+  private readonly gitTimeoutMs: number
+
+  constructor(options: WorkspaceManagerOptions = {}) {
+    this.paths = options.paths ?? resolvePaths()
+    this.gitBin = options.gitBin ?? 'git'
+    this.now = options.clock ?? (() => new Date().toISOString())
+    this.gitTimeoutMs = options.gitTimeoutMs ?? 30_000
+  }
+
+  private execGit(args: readonly string[], cwd?: string): string {
+    return execFileSync(this.gitBin, [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: this.gitTimeoutMs,
+    })
+  }
+
+  private tryExecGit(args: readonly string[], cwd?: string): { ok: true; stdout: string } | { ok: false; message: string } {
+    try {
+      return { ok: true, stdout: this.execGit(args, cwd) }
+    } catch (error) {
+      const err = error as { stderr?: Buffer | string; message?: string }
+      const stderr = typeof err.stderr === 'string'
+        ? err.stderr.trim()
+        : (Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8').trim() : '')
+      return { ok: false, message: stderr || err.message || 'git 命令执行失败' }
+    }
+  }
+
+  private branchExists(repoDir: string, branchName: string): boolean {
+    const result = this.tryExecGit(['-C', repoDir, 'show-ref', '--verify', '--quiet', `refs/heads/${branchName}`])
+    return result.ok
+  }
+
+  /** 解析工作区归属与 git-common-dir；对 sa:no-workspace 首行直接短路，跳过一切 fs 与 git 调用。 */
+  inspectWorkspace(workspaceDir: string): WorkspaceInspection {
+    if (isNoWorkspace(workspaceDir)) {
+      return {
+        isNoWorkspace: true,
+        isGitRepo: false,
+        repoCommonDir: NO_WORKSPACE_SCOPE,
+        workspaceDir: NO_WORKSPACE_SCOPE,
+      }
+    }
+
+    const normalizedWorkspace = normalizeExistingOrResolved(workspaceDir)
+    if (!existsSync(normalizedWorkspace)) {
+      return {
+        isNoWorkspace: false,
+        isGitRepo: false,
+        repoCommonDir: normalizedWorkspace,
+        workspaceDir: normalizedWorkspace,
+      }
+    }
+
+    const probe = this.tryExecGit(
+      ['-C', normalizedWorkspace, 'rev-parse', '--git-common-dir', '--git-dir', '--show-toplevel'],
+    )
+    if (!probe.ok) {
+      return {
+        isNoWorkspace: false,
+        isGitRepo: false,
+        repoCommonDir: normalizedWorkspace,
+        workspaceDir: normalizedWorkspace,
+      }
+    }
+
+    const lines = probe.stdout
+      .split('\n')
+      .map(line => line.trim())
+      .filter(Boolean)
+    if (lines.length < 3) {
+      return {
+        isNoWorkspace: false,
+        isGitRepo: false,
+        repoCommonDir: normalizedWorkspace,
+        workspaceDir: normalizedWorkspace,
+      }
+    }
+
+    const repoCommonDir = normalizeExistingOrResolved(resolve(normalizedWorkspace, lines[0]!))
+    const gitDir = normalizeExistingOrResolved(resolve(normalizedWorkspace, lines[1]!))
+    const topLevelDir = normalizeExistingOrResolved(resolve(normalizedWorkspace, lines[2]!))
+
+    return {
+      isNoWorkspace: false,
+      isGitRepo: true,
+      repoCommonDir,
+      workspaceDir: normalizedWorkspace,
+      gitDir,
+      isLinkedWorktree: gitDir !== repoCommonDir,
+      topLevelDir,
+    }
+  }
+
+  resolveLeaseMirrorPath(workspaceDir: string): string | null {
+    if (isNoWorkspace(workspaceDir)) return null
+    const inspection = this.inspectWorkspace(workspaceDir)
+    return this.mirrorPathForInspection(inspection)
+  }
+
+  private mirrorPathForInspection(inspection: WorkspaceInspection): string | null {
+    if (inspection.isNoWorkspace) return null
+    if (inspection.isGitRepo) {
+      return join(inspection.repoCommonDir, 'sa-lease.json')
+    }
+    return join(this.paths.leaseDir, `${sha256Hex(inspection.workspaceDir)}.json`)
+  }
+
+  /** 基于权威 sa_lease 记录原子写出单向只读诊断镜像；sa:no-workspace 直接短路。 */
+  writeLeaseMirror(workspaceDir: string, leases: readonly LeaseRecord[]): string | null {
+    if (isNoWorkspace(workspaceDir)) return null
+    const inspection = this.inspectWorkspace(workspaceDir)
+    const mirrorPath = this.mirrorPathForInspection(inspection)
+    if (!mirrorPath) return null
+
+    const scopedLeases = leases.filter(lease => {
+      if (isNoWorkspace(lease.workspaceDir) || isNoWorkspace(lease.repoCommonDir)) return false
+      if (inspection.isGitRepo) {
+        return lease.repoCommonDir === inspection.repoCommonDir
+          || lease.workspaceDir === inspection.workspaceDir
+          || (inspection.topLevelDir !== undefined
+            && (lease.repoCommonDir === inspection.topLevelDir || lease.workspaceDir === inspection.topLevelDir))
+      }
+      return lease.workspaceDir === inspection.workspaceDir
+        || lease.repoCommonDir === inspection.workspaceDir
+    })
+
+    const snapshot: LeaseMirrorSnapshot = {
+      schemaVersion: 1,
+      readOnlyMirror: true,
+      authority: 'sqlite:sa_lease',
+      repoCommonDir: inspection.repoCommonDir,
+      workspaceDir: inspection.workspaceDir,
+      isGitRepo: inspection.isGitRepo,
+      updatedAt: this.now(),
+      leases: scopedLeases,
+    }
+    atomicWriteJson(mirrorPath, snapshot)
+    return mirrorPath
+  }
+
+  removeLeaseMirror(workspaceDir: string): boolean {
+    if (isNoWorkspace(workspaceDir)) return false
+    const mirrorPath = this.resolveLeaseMirrorPath(workspaceDir)
+    if (!mirrorPath) return false
+    try {
+      unlinkSync(mirrorPath)
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+      throw error
+    }
+  }
+
+  shouldIsolateWorktree(input: ShouldIsolateWorktreeInput): boolean {
+    if (isNoWorkspace(input.workspaceDir)) return false
+    const inspection = this.inspectWorkspace(input.workspaceDir)
+    if (!inspection.isGitRepo) return false
+    if (input.isolateWorktree === true) return true
+    if (input.accessMode !== 'write') return false
+
+    if (input.activeWriteTicketsOnRepo !== undefined) {
+      return input.activeWriteTicketsOnRepo >= 2
+    }
+
+    if (input.activeTickets) {
+      const writeTicketIds = new Set<string>()
+      for (const ticket of input.activeTickets) {
+        if (ticket.accessMode !== 'write') continue
+        if (ticket.status !== undefined && INACTIVE_TICKET_STATUSES.has(ticket.status)) continue
+        const matchesRepo = ticket.repoCommonDir === inspection.repoCommonDir
+          || (inspection.topLevelDir !== undefined && ticket.repoCommonDir === inspection.topLevelDir)
+        if (matchesRepo) writeTicketIds.add(ticket.id)
+      }
+      if (input.ticketId) writeTicketIds.add(input.ticketId)
+      return writeTicketIds.size >= 2
+    }
+
+    return false
+  }
+
+  /** 在 $SUPER_AGENT_HOME/worktrees/<repoHash8>/<ticketId>-g<generation> 分配独立语义分支工作树。 */
+  allocateWorktree(workspaceDir: string, options: AllocateWorktreeOptions): AllocatedWorktree {
+    if (isNoWorkspace(workspaceDir)) {
+      throw new Error('无目录工单禁止分配 git worktree')
+    }
+
+    const ticketId = sanitizeSegment(options.ticketId, 'ticketId')
+    if (!Number.isSafeInteger(options.generation) || options.generation < 1) {
+      throw new Error(`generation 必须为正整数: ${String(options.generation)}`)
+    }
+
+    const inspection = this.inspectWorkspace(workspaceDir)
+    if (!inspection.isGitRepo || !inspection.topLevelDir) {
+      throw new Error(`目标目录不是 Git 仓库，无法分配 worktree: ${workspaceDir}`)
+    }
+
+    const baseRef = options.baseRef?.trim() || 'HEAD'
+    const baseCheck = this.tryExecGit(['-C', inspection.topLevelDir, 'rev-parse', '--verify', `${baseRef}^{commit}`])
+    if (!baseCheck.ok) {
+      throw new Error(`无法解析基线提交 ${baseRef}，请确保仓库已有至少一次提交: ${baseCheck.message}`)
+    }
+
+    let branchName: string
+    if (options.branchName !== undefined) {
+      branchName = validateBranchName(options.branchName)
+      if (this.branchExists(inspection.topLevelDir, branchName)) {
+        throw new Error(`目标语义分支已存在: ${branchName}`)
+      }
+    } else {
+      const branchType = options.branchType ?? 'feat'
+      const defaultSlug = sanitizeBranchSlug(`${ticketId}-g${options.generation}`)
+      const requestedSlug = options.slug ? sanitizeBranchSlug(options.slug) : defaultSlug
+      const candidate = validateBranchName(`${branchType}/${requestedSlug}`)
+      branchName = this.branchExists(inspection.topLevelDir, candidate)
+        ? validateBranchName(`${branchType}/${requestedSlug}-${defaultSlug}`)
+        : candidate
+    }
+
+    const repoHash8 = sha256Hex(inspection.repoCommonDir).slice(0, 8)
+    const repoWorktreeRoot = join(this.paths.worktreeDir, repoHash8)
+    mkdirSync(repoWorktreeRoot, { recursive: true, mode: 0o700 })
+
+    const worktreeDirName = `${ticketId}-g${options.generation}`
+    const targetPath = join(repoWorktreeRoot, worktreeDirName)
+    if (existsSync(targetPath)) {
+      throw new Error(`worktree 目录已存在: ${targetPath}`)
+    }
+
+    const addResult = this.tryExecGit([
+      '-C',
+      inspection.topLevelDir,
+      'worktree',
+      'add',
+      '-b',
+      branchName,
+      targetPath,
+      baseRef,
+    ])
+    if (!addResult.ok) {
+      throw new Error(`创建 git worktree 失败: ${addResult.message}`)
+    }
+
+    const normalizedWorktreePath = normalizeExistingOrResolved(targetPath)
+    return {
+      repoCommonDir: inspection.repoCommonDir,
+      worktreePath: normalizedWorktreePath,
+      branchName,
+      baseRef,
+      ticketId,
+      generation: options.generation,
+    }
+  }
+
+  /** 仅在受管 worktree 干净且非 needs_reconcile/failed 终态时回收，脏现场或异常态一律保留。 */
+  cleanupWorktree(worktreePath: string, options: CleanupWorktreeOptions = {}): WorktreeCleanupResult {
+    if (isNoWorkspace(worktreePath)) {
+      return {
+        removed: false,
+        preserved: false,
+        dirty: false,
+        reason: '无目录会话无 worktree 可回收',
+        worktreePath: NO_WORKSPACE_SCOPE,
+      }
+    }
+
+    const managedRoot = normalizeExistingOrResolved(this.paths.worktreeDir)
+    const normalizedPath = normalizeExistingOrResolved(worktreePath)
+    if (!isPathInsideDir(normalizedPath, managedRoot)) {
+      throw new Error(`拒绝回收非受管 worktree 目录: ${normalizedPath}`)
+    }
+
+    if (!existsSync(normalizedPath)) {
+      return {
+        removed: false,
+        preserved: false,
+        dirty: false,
+        reason: 'worktree 目录不存在',
+        worktreePath: normalizedPath,
+      }
+    }
+
+    const inspection = this.inspectWorkspace(normalizedPath)
+    const statusProbe = this.tryExecGit(['-C', normalizedPath, 'status', '--porcelain'])
+    if (!statusProbe.ok) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: true,
+        reason: `无法确认 worktree 干净度，已保留现场: ${statusProbe.message}`,
+        worktreePath: normalizedPath,
+        ...(inspection.isGitRepo ? { repoCommonDir: inspection.repoCommonDir } : {}),
+      }
+    }
+
+    const status = parsePorcelainStatus(statusProbe.stdout)
+    const outcome = options.outcome ?? 'completed'
+    if (outcome === 'needs_reconcile' || outcome === 'failed') {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: status.dirty,
+        reason: `工单处于 ${outcome} 状态，保留 worktree 现场供核对`,
+        worktreePath: normalizedPath,
+        ...(inspection.isGitRepo ? { repoCommonDir: inspection.repoCommonDir } : {}),
+      }
+    }
+
+    if (status.dirty) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: true,
+        reason: `worktree 存在 ${status.files.length} 项未提交或未跟踪改动，保留现场避免丢失数据`,
+        worktreePath: normalizedPath,
+        ...(inspection.isGitRepo ? { repoCommonDir: inspection.repoCommonDir } : {}),
+      }
+    }
+
+    if (!inspection.isGitRepo) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: '目录非有效 Git worktree，拒绝自动删除',
+        worktreePath: normalizedPath,
+      }
+    }
+
+    const branchProbe = this.tryExecGit(['-C', normalizedPath, 'symbolic-ref', '--short', '-q', 'HEAD'])
+    const detectedBranch = options.branchName ?? (branchProbe.ok ? branchProbe.stdout.trim() : undefined)
+
+    const removeResult = this.tryExecGit(['--git-dir', inspection.repoCommonDir, 'worktree', 'remove', normalizedPath])
+    if (!removeResult.ok) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: `回收 worktree 失败，已保留现场: ${removeResult.message}`,
+        worktreePath: normalizedPath,
+        repoCommonDir: inspection.repoCommonDir,
+      }
+    }
+
+    this.tryExecGit(['--git-dir', inspection.repoCommonDir, 'worktree', 'prune'])
+
+    if (options.deleteBranch && detectedBranch) {
+      const flag = outcome === 'cancelled' ? '-D' : '-d'
+      this.tryExecGit(['--git-dir', inspection.repoCommonDir, 'branch', flag, detectedBranch])
+    }
+
+    return {
+      removed: true,
+      preserved: false,
+      dirty: false,
+      reason: '工作树干净，已回收 worktree',
+      worktreePath: normalizedPath,
+      repoCommonDir: inspection.repoCommonDir,
+    }
+  }
+
+  inspectWorktreeStatus(workspaceDir: string): { readonly dirty: boolean; readonly files: readonly string[]; readonly conflicts: readonly string[] } {
+    if (isNoWorkspace(workspaceDir)) {
+      return { dirty: false, files: [], conflicts: [] }
+    }
+    const output = this.execGit(['-C', workspaceDir, 'status', '--porcelain'])
+    return parsePorcelainStatus(output)
+  }
+}
+
+async function defaultRunCommand(
+  command: readonly string[],
+  cwd: string,
+  timeoutMs: number,
+): Promise<CommandRunResult> {
+  const [bin, ...args] = command
+  if (!bin) throw new Error('验收命令不能为空')
+  try {
+    const { stdout, stderr } = await execFileAsync(bin, args, {
+      cwd,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 10 * 1024 * 1024,
+    })
+    return { exitCode: 0, stdout, stderr }
+  } catch (error) {
+    const err = error as { code?: number | string; stdout?: string; stderr?: string; message?: string }
+    const exitCode = typeof err.code === 'number' ? err.code : 1
+    return {
+      exitCode,
+      stdout: err.stdout ?? '',
+      stderr: err.stderr ?? err.message ?? '命令执行失败',
+    }
+  }
+}
+
+/** 构造交付验收门禁：首行遇 sa:no-workspace 直接放行，物理目录校验工作树一致性及可选验证命令。 */
+export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions = {}): LandingGateCheck {
+  const manager = options.workspaceManager ?? new WorkspaceManager()
+  const runCommand = options.runCommand ?? defaultRunCommand
+  const timeoutMs = options.commandTimeoutMs ?? 120_000
+
+  return async (ctx: LandingGateContext): Promise<LandingGateResult> => {
+    if (isNoWorkspace(ctx.workspaceDir)) {
+      return { passed: true }
+    }
+
+    if (!existsSync(ctx.workspaceDir)) {
+      return {
+        passed: false,
+        summary: `工作目录不存在: ${ctx.workspaceDir}`,
+      }
+    }
+
+    const inspection = manager.inspectWorkspace(ctx.workspaceDir)
+    const evidence: unknown[] = []
+
+    if (inspection.isGitRepo) {
+      if (
+        !isNoWorkspace(ctx.repoCommonDir)
+        && ctx.repoCommonDir !== inspection.repoCommonDir
+        && ctx.repoCommonDir !== inspection.workspaceDir
+        && ctx.repoCommonDir !== inspection.topLevelDir
+      ) {
+        return {
+          passed: false,
+          summary: `工作区 repoCommonDir 不一致：预期 ${ctx.repoCommonDir}，实际 ${inspection.repoCommonDir}`,
+        }
+      }
+
+      const status = manager.inspectWorktreeStatus(inspection.workspaceDir)
+      if (status.conflicts.length > 0) {
+        return {
+          passed: false,
+          summary: `工作区存在未解决的合并冲突（${status.conflicts.length} 项）`,
+          evidence: [{ kind: 'git_conflicts', files: status.conflicts }],
+        }
+      }
+
+      const requireClean = options.requireCleanWorktree ?? (ctx.accessMode === 'write')
+      if (requireClean && status.dirty) {
+        return {
+          passed: false,
+          summary: `工作树不干净，存在 ${status.files.length} 项未提交或未跟踪改动`,
+          evidence: [{ kind: 'git_dirty', files: status.files }],
+        }
+      }
+      evidence.push({
+        kind: 'workspace_inspection',
+        repoCommonDir: inspection.repoCommonDir,
+        workspaceDir: inspection.workspaceDir,
+        isLinkedWorktree: inspection.isLinkedWorktree ?? false,
+        dirty: status.dirty,
+      })
+    }
+
+    for (const command of options.verifyCommands ?? []) {
+      const result = await runCommand(command, inspection.workspaceDir, timeoutMs)
+      evidence.push({
+        kind: 'verify_command',
+        command: [...command],
+        exitCode: result.exitCode,
+        stdout: result.stdout.slice(0, 2000),
+        stderr: result.stderr.slice(0, 2000),
+      })
+      if (result.exitCode !== 0) {
+        return {
+          passed: false,
+          summary: `验收命令执行失败 (${command.join(' ')}): exit ${result.exitCode}`,
+          evidence,
+        }
+      }
+    }
+
+    return {
+      passed: true,
+      summary: '工作区一致性与验收检查通过',
+      evidence,
+    }
+  }
+}
