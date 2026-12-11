@@ -19,13 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Third-Party Attribution:
-
-The `vendor/deepseek/core/` directory contains code adapted from
-`deepseek-ai/dsh-superagent-prototype` (commit
-`8c32a9dc5d72c033816c6a8110b37f40cf94fba4`), Copyright (c) 2026 DeepSeek
-Harness Team, licensed under the MIT License. See `vendor/deepseek/LICENSE`
-for the original copyright and permission notice.
