@@ -449,4 +449,5 @@ test('5. 有序完工门禁 ([1] CAS -> [2] confirmQuiescence -> [3] LandingGate
 })
 
 import './coordinator-mcp-cli.test.ts'
+import './watchdog.test.ts'
 
