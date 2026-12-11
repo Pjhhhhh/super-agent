@@ -1,219 +1,206 @@
 /** @author Pjh */
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import { resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
-  Engine, key, latestAssignment, threadKey, type Policy, type ThreadRef, type Ticket, type Trigger,
+  Engine, key, latestAssignment, runningAssignment, threadKey,
+  type Assignment, type ChannelRef, type Policy, type ThreadRef, type Ticket, type Trigger,
 } from '../vendor/deepseek/core/index.ts'
-import { Store } from './store.ts'
-
-export type Mode = 'read' | 'write'
-export type Role = 'worker' | 'analysis'
-export type Status = 'queued' | 'running' | 'waiting' | 'pause_requested' | 'paused'
-  | 'cancel_requested' | 'cancelled' | 'completed' | 'failed' | 'needs_reconcile'
-export type ControlAction = 'pause' | 'cancel' | 'resume'
-
-export interface TaskInput {
-  key?: string
-  title: string
-  instructions: string
-  mode: Mode
-  role: Role
-  dependencies?: string[]
-}
-
-export interface TicketView {
-  id: string
-  coreId: string
-  workspace: string
-  title: string
-  instructions: string
-  mode: Mode
-  role: Role
-  status: Status
-  holdsSlot: boolean
-  requirementsVersion: number
-  executionRequirementsVersion: number | null
-  assignmentId: string | null
-  threadId: string | null
-  turnId: string | null
-  summary: string | null
-  waitReason: string | null
-  dependencies: string[]
-  checkpointAt: string | null
-  stopTarget: 'paused' | 'cancelled' | 'queued' | null
-  createdAt: string
-  updatedAt: string
-  ref: string
-  refs: { event: string; thread: string; assignment: string | null; report: string | null }
-}
-
-export interface AssignmentView {
-  id: string
-  ticketId: string
-  generation: number
-  threadId: string
-  turnId: string | null
-  requirementsVersion: number
-  mode: Mode
-  status: 'running' | 'stopped' | 'completed' | 'failed' | 'interrupted'
-  dependencyReports: Record<string, string>
-  startedAt: string
-  endedAt: string | null
-  ref: string
-}
-
-export interface InputView {
-  id: string
-  text: string
-  kind: 'follow' | 'event' | 'note'
-  ref: string
-  requirementsVersion?: number
-}
-
-export interface ReadPage {
-  ref: string
-  items: unknown[]
-  nextOffset: number | null
-}
-
-interface LocalTicket {
-  id: string
-  coreId: string
-  workspace: string
-  title: string
-  mode: Mode
-  role: Role
-  status: Status
-  requirementsVersion: number
-  assignmentId: string | null
-  summary: string | null
-  waitReason: string | null
-  dependencies: string[]
-  checkpointAt: string | null
-  createdAt: string
-  updatedAt: string
-  thread: string
-  eventId: string
-  reportId: string | null
-  stopTarget: 'paused' | 'cancelled' | 'queued' | null
-}
+import {
+  DEFAULT_HOST_ROUTING_SETTINGS,
+  parseAccessMode,
+  parseAgentRole,
+  parseGitDeliveryMode,
+  parsePoolKey,
+  type AccessMode,
+  type AgentRole,
+  type AssignmentStatus,
+  type AssignmentView,
+  type AttentionKind,
+  type AttentionRecord,
+  type ChannelContext,
+  type ControlAction,
+  type HostRoutingSettings,
+  type HostWorkerAdapter,
+  type LandingGateCheck,
+  type LaunchContext,
+  type LeaseRecord,
+  type OutboxRecord,
+  type PoolKey,
+  type QuiescenceState,
+  type ReadPage,
+  type RoleModel,
+  type TaskInput,
+  type TicketStatus,
+  type TicketView,
+  type WorkerHandle,
+  type WorkerInput,
+} from './contracts.ts'
+import { Store, type TicketIndexRow, type WorkerHandleRow } from './store.ts'
 
 interface EventRecord {
-  id: string
-  workspace: string
-  source: 'user' | 'event'
-  topic?: string
-  triggerId?: string
-  summary: string
-  text: string
-  at: string
+  readonly id: string
+  readonly workspace: string
+  readonly source: 'user' | 'event'
+  readonly topic?: string
+  readonly triggerId?: string
+  readonly summary: string
+  readonly text: string
+  readonly at: string
 }
 
-interface ReportInput {
-  assignmentId: string
-  threadId: string
-  turnId: string
-  requirementsVersion: number
-  summary: string
-  evidence: unknown
-  accepted: boolean
+interface RequirementRecord {
+  readonly version: number
+  readonly triggerId: string
+  readonly mode: AccessMode
+  readonly text: string
 }
 
-interface ReportRecord extends Omit<ReportInput, 'evidence' | 'turnId'> {
-  id: string
-  ticketId: string
-  turnId: string | null
-  state: 'completed' | 'rejected' | 'stale' | 'progress'
-  at: string
+export interface ReportInput {
+  readonly assignmentId: string
+  readonly generation: number
+  readonly threadId?: string
+  readonly turnId?: string | null
+  readonly requirementsVersion: number
+  readonly summary: string
+  readonly evidence?: unknown
+  readonly accepted: boolean
 }
 
-interface ProgressInput {
-  checkpoint?: string
-  waitReason?: string | null
-  evidence?: unknown
-  assignmentId?: string
+interface ReportRecord {
+  readonly id: string
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly threadId: string
+  readonly turnId: string | null
+  readonly requirementsVersion: number
+  readonly summary: string
+  readonly accepted: boolean
+  readonly state: 'completed' | 'rejected' | 'stale' | 'progress'
+  readonly at: string
 }
 
-const now = () => new Date().toISOString()
-const terminal = new Set<Status>(['cancelled', 'completed', 'failed'])
-const stopRequested = new Set<Status>(['pause_requested', 'cancel_requested'])
+export interface ProgressInput {
+  readonly assignmentId: string
+  readonly generation: number
+  readonly checkpoint?: string
+  readonly evidence?: unknown
+}
+
+export interface DispatchHandle {
+  readonly ticketId: string
+  readonly poolKey: PoolKey
+  readonly ctx: LaunchContext
+  readonly roleModel: RoleModel
+}
+
+export interface DispatchSummary {
+  readonly launched: readonly string[]
+  readonly delivered: readonly string[]
+  readonly stopped: readonly string[]
+  readonly errors: readonly { ticketId: string; message: string }[]
+}
+
+export interface DomainOptions {
+  readonly dbPath: string
+  readonly settings?: HostRoutingSettings
+  readonly clock?: () => string
+  readonly clockMs?: () => number
+  readonly workerMcpUrl?: string
+  readonly tokenDir?: string
+  readonly landingGate?: LandingGateCheck
+  readonly maxGateRetries?: number
+  readonly rateLimitBackoffMs?: number
+}
+
+const SLOT_HOLDING_STATUSES = new Set<TicketStatus>([
+  'launching',
+  'running',
+  'verifying',
+  'pause_requested',
+  'cancel_requested',
+])
+const TERMINAL_STATUSES = new Set<TicketStatus>(['cancelled', 'completed', 'failed'])
+const STOP_REQUESTED_STATUSES = new Set<TicketStatus>(['pause_requested', 'cancel_requested'])
+
 const localThread = (id: string): ThreadRef => ({ source: 'local', id })
-const topicThread = (workspace: string, topic: string): ThreadRef => ({ source: 'local-event', id: key(workspace, topic) })
+const topicThread = (workspace: string, topic: string): ThreadRef => ({
+  source: 'local-event',
+  id: key(workspace, topic),
+})
 const ticketRef = (id: string) => `ticket:${id}`
 const eventRef = (id: string) => `event:${id}`
 const reportRef = (id: string) => `report:${id}`
+const attentionRef = (id: string) => `attention:${id}`
 const bounded = (text: string, length = 360): string => text.length > length ? `${text.slice(0, length)}…` : text
-const evidenceList = (value: unknown): unknown[] => value == null ? [] : Array.isArray(value) ? value : [value]
-
-const policy: Policy = {
-  version: 'local-v1',
-  paused: false,
-  evalTimeoutMs: 60_000,
-  gate: (trigger) => trigger.human
-    ? { admissible: true, strength: 'explicit', basis: { via: 'addressed', addressed: 'direct' } }
-    : { admissible: true, strength: 'inferred', basis: { via: 'bot', observation: { mode: 'auto' } } },
-  revalidate: () => true,
-  admitsInferred: (rules) => rules.length === 1 && rules[0] === 'local-precheck',
-}
+const evidenceList = (value: unknown): unknown[] => value === undefined || value === null
+  ? []
+  : (Array.isArray(value) ? value : [value])
 
 function requiredText(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} 不能为空`)
 }
 
-/** @author Pjh 将 Engine 工单映射到本机执行，只有已核对的退出回执可以释放执行占用。 */
+function buildChannelRef(channel: ChannelContext, workspaceDir: string): ChannelRef {
+  return {
+    source: `local:${channel.surface}`,
+    thread: channel.clientSessionId,
+    address: {
+      surface: channel.surface,
+      clientSessionId: channel.clientSessionId,
+      workspace: workspaceDir,
+    },
+  }
+}
+
+function defaultPolicy(): Policy {
+  return {
+    version: 'local-v1',
+    paused: false,
+    evalTimeoutMs: 60_000,
+    gate: trigger => trigger.human
+      ? { admissible: true, strength: 'explicit', basis: { via: 'addressed', addressed: 'direct' } }
+      : { admissible: true, strength: 'inferred', basis: { via: 'bot', observation: { mode: 'auto' } } },
+    revalidate: () => true,
+    admitsInferred: rules => rules.length === 1 && rules[0] === 'local-precheck',
+  }
+}
+
+/** @author Pjh 收敛单一事务账本、三端分池配额、防裂脑两阶段派单与先静默后验收门禁。 */
 export class Domain {
   readonly db: DatabaseSync
-  private readonly store: Store
+  readonly store: Store
   private readonly engine: Engine
+  private readonly now: () => string
+  private readonly clockMs: () => number
+  private readonly workerMcpUrl: string
+  private readonly tokenDir: string
+  private readonly landingGate: LandingGateCheck
+  private readonly maxGateRetries: number
+  private readonly rateLimitBackoffMs: number
+  private readonly poolBackoffUntil = new Map<PoolKey, number>()
+  private settings: HostRoutingSettings
+  private policy: Policy
 
-  constructor({ dbPath }: { dbPath: string }) {
-    this.store = new Store(dbPath)
+  constructor(options: DomainOptions) {
+    this.now = options.clock ?? (() => new Date().toISOString())
+    this.clockMs = options.clockMs ?? (() => Date.parse(this.now()))
+    this.settings = options.settings ?? DEFAULT_HOST_ROUTING_SETTINGS
+    this.workerMcpUrl = options.workerMcpUrl ?? 'http://127.0.0.1:0/mcp/worker'
+    this.tokenDir = options.tokenDir ?? '.codex/tmp/worker-tokens'
+    this.landingGate = options.landingGate ?? (async () => ({ passed: true }))
+    this.maxGateRetries = options.maxGateRetries ?? 1
+    this.rateLimitBackoffMs = options.rateLimitBackoffMs ?? 15_000
+    this.policy = defaultPolicy()
+    this.store = new Store(options.dbPath, this.now)
     this.db = this.store.db
     try {
-      this.store.atomic(() => this.db.exec(`
-        CREATE TABLE IF NOT EXISTS sa_local_ticket (
-          seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, core_id TEXT NOT NULL UNIQUE,
-          workspace TEXT NOT NULL, value TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS sa_local_workspace ON sa_local_ticket(workspace, seq);
-        CREATE INDEX IF NOT EXISTS sa_local_ticket_event ON sa_local_ticket(value ->> '$.eventId');
-        CREATE TABLE IF NOT EXISTS sa_requirements (
-          ticket_id TEXT NOT NULL, version INTEGER NOT NULL, trigger_id TEXT NOT NULL, mode TEXT NOT NULL,
-          PRIMARY KEY (ticket_id, version)
-        );
-        CREATE TABLE IF NOT EXISTS sa_local_operation (
-          id TEXT PRIMARY KEY, scope TEXT NOT NULL, value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sa_local_event (
-          id TEXT PRIMARY KEY, value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sa_local_event_thread (
-          event_id TEXT NOT NULL, thread TEXT NOT NULL, PRIMARY KEY (event_id, thread)
-        );
-        CREATE TABLE IF NOT EXISTS sa_local_assignment (
-          id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, generation INTEGER NOT NULL, value TEXT NOT NULL,
-          UNIQUE (ticket_id, generation)
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS sa_local_active_assignment ON sa_local_assignment(ticket_id)
-          WHERE value ->> '$.status'='running';
-        CREATE TABLE IF NOT EXISTS sa_local_turn (
-          assignment_id TEXT NOT NULL, turn_id TEXT NOT NULL, version INTEGER NOT NULL, at TEXT NOT NULL,
-          PRIMARY KEY (assignment_id, turn_id, version)
-        );
-        CREATE TABLE IF NOT EXISTS sa_local_report (
-          id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL, value TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS sa_local_report_assignment ON sa_local_report(assignment_id);
-        CREATE TABLE IF NOT EXISTS sa_local_evidence (
-          report_id TEXT NOT NULL, position INTEGER NOT NULL, value TEXT NOT NULL,
-          PRIMARY KEY (report_id, position)
-        );
-      `))
       this.engine = new Engine({
         repo: this.store,
-        policy: () => policy,
+        policy: () => this.policy,
         scope: { scope: () => ({ listened: true, observed: true }) },
         assessor: { request: () => {} },
         executor: this.store.executor,
@@ -228,126 +215,23 @@ export class Domain {
 
   close(): void { this.db.close() }
 
-  private operation<T>(id: string, scope: string, apply: () => T): T {
-    requiredText(id, '操作编号')
-    return this.store.atomic(() => {
-      const prior = this.db.prepare('SELECT scope, value FROM sa_local_operation WHERE id=?').get(id)
-      if (prior) {
-        if (prior.scope !== scope) throw new Error(`操作编号 ${id} 已用于其他请求`)
-        return JSON.parse(String(prior.value)) as T
-      }
-      const value = apply()
-      this.db.prepare('INSERT INTO sa_local_operation VALUES (?, ?, ?)').run(id, scope, JSON.stringify(value))
-      return value
-    })
-  }
+  getSettings(): HostRoutingSettings { return this.settings }
 
-  private local(id: string): LocalTicket | undefined {
-    const row = this.db.prepare('SELECT value FROM sa_local_ticket WHERE id=? OR core_id=?').get(id.toUpperCase(), id)
-    return row && JSON.parse(String(row.value)) as LocalTicket
-  }
-
-  private byCore(coreId: string): LocalTicket | undefined { return this.local(coreId) }
-
-  private require(id: string): LocalTicket {
-    const ticket = this.local(id)
-    if (!ticket) throw new Error(`找不到工单 ${id}`)
-    return ticket
-  }
-
-  private core(local: LocalTicket): Ticket {
-    const ticket = this.store.tickets.get(local.coreId)
-    if (!ticket) throw new Error(`找不到工单 ${local.id} 的 Engine 记录`)
-    return ticket
-  }
-
-  private assignment(id: string | null): AssignmentView | undefined {
-    if (!id) return undefined
-    const row = this.db.prepare('SELECT value FROM sa_local_assignment WHERE id=?').get(id)
-    return row && JSON.parse(String(row.value)) as AssignmentView
-  }
-
-  private active(local: LocalTicket): AssignmentView | undefined {
-    const assignment = this.assignment(local.assignmentId)
-    return assignment?.status === 'running' ? assignment : undefined
-  }
-
-  private saveTicket(ticket: LocalTicket): void {
-    ticket.updatedAt = now()
-    this.db.prepare('UPDATE sa_local_ticket SET value=? WHERE id=?').run(JSON.stringify(ticket), ticket.id)
-  }
-
-  private saveAssignment(assignment: AssignmentView): void {
-    this.db.prepare(`
-      INSERT INTO sa_local_assignment VALUES (?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET value=excluded.value
-    `).run(assignment.id, assignment.ticketId, assignment.generation, JSON.stringify(assignment))
-  }
-
-  private requirements(id: string) {
-    return this.db.prepare('SELECT version, trigger_id, mode FROM sa_requirements WHERE ticket_id=? ORDER BY version')
-      .all(id).map(row => ({
-        version: Number(row.version),
-        triggerId: String(row.trigger_id),
-        mode: row.mode as Mode,
-        text: this.triggerText(this.store.triggers.get(String(row.trigger_id))),
-      }))
-  }
-
-  private blocked(ticket: LocalTicket): string | null {
-    for (const id of ticket.dependencies) {
-      const upstream = this.require(id)
-      if (upstream.status !== 'completed' || !upstream.reportId) return `等待 ${id} 的验收产物（${upstream.status}）`
-    }
-    return null
-  }
-
-  private writer(workspace: string): string | null {
-    const row = this.db.prepare(`
-      SELECT ticket.id FROM sa_local_assignment AS assignment
-      JOIN sa_local_ticket AS ticket ON ticket.id=assignment.ticket_id
-      WHERE ticket.workspace=? AND assignment.value ->> '$.status'='running'
-        AND assignment.value ->> '$.mode'='write'
-    `).get(workspace)
-    return row ? String(row.id) : null
-  }
-
-  private view(ticket: LocalTicket): TicketView {
-    const { thread, eventId, reportId, ...fields } = ticket
-    const assignment = this.assignment(ticket.assignmentId)
-    const blocked = ticket.status === 'queued' ? this.blocked(ticket) : null
-    const writer = ticket.status === 'queued' && ticket.mode === 'write' ? this.writer(ticket.workspace) : null
-    const instructions = this.requirements(ticket.id).map(item => item.text).join('\n\n')
-    return {
-      ...fields, instructions,
-      status: blocked ? 'waiting' : ticket.status,
-      waitReason: blocked ?? (writer ? `等待 ${writer} 释放目录写入占用` : ticket.waitReason),
-      holdsSlot: assignment?.status === 'running',
-      executionRequirementsVersion: assignment?.requirementsVersion ?? null,
-      threadId: assignment?.threadId ?? null,
-      turnId: assignment?.turnId ?? null,
-      ref: ticketRef(ticket.id),
-      refs: { event: eventRef(eventId), thread: `thread:${thread}`, assignment: assignment?.ref ?? null, report: reportId && reportRef(reportId) },
+  /** @author Pjh 调整并发上限或 RoleModel 时不撤销既有效执行期 Mandate；待重验排队工单受 policyChanged 影响。 */
+  updateSettings(next: HostRoutingSettings, policyVersion?: string): void {
+    this.settings = next
+    if (policyVersion && policyVersion !== this.policy.version) {
+      const from = this.policy.version
+      this.policy = { ...this.policy, version: policyVersion }
+      this.engine.policyChanged(from, policyVersion)
     }
   }
 
-  get(id: string): TicketView | undefined {
-    const ticket = this.local(id)
-    return ticket && this.view(ticket)
+  markPoolRateLimited(poolKey: PoolKey, backoffMs = this.rateLimitBackoffMs): void {
+    this.poolBackoffUntil.set(poolKey, this.clockMs() + backoffMs)
   }
 
-  private tickets(workspace?: string): LocalTicket[] {
-    const rows = workspace === undefined
-      ? this.db.prepare('SELECT value FROM sa_local_ticket ORDER BY seq').all()
-      : this.db.prepare('SELECT value FROM sa_local_ticket WHERE workspace=? ORDER BY seq').all(workspace)
-    return rows.map(row => JSON.parse(String(row.value)) as LocalTicket)
-  }
-
-  list(workspace?: string): TicketView[] {
-    return this.tickets(workspace === undefined ? undefined : this.workspace(workspace)).map(ticket => this.view(ticket))
-  }
-
-  private workspace(path: string): string {
+  private normalizeWorkspace(path: string): string {
     requiredText(path, '工作目录')
     try { return realpathSync(path) }
     catch (error) {
@@ -356,87 +240,348 @@ export class Domain {
     }
   }
 
-  private saveEvent(event: EventRecord, threads: ThreadRef[]): void {
-    this.db.prepare('INSERT INTO sa_local_event VALUES (?, ?)').run(event.id, JSON.stringify(event))
-    for (const thread of threads) this.linkEvent(event.id, thread)
+  private operation<T>(id: string, scope: string, apply: () => T): T {
+    requiredText(id, '操作编号')
+    return this.store.atomic(() => {
+      const prior = this.store.getDoc<{ scope: string; value: T }>('op', id)
+      if (prior) {
+        if (prior.scope !== scope) throw new Error(`操作编号 ${id} 已用于其他请求`)
+        return prior.value
+      }
+      const value = apply()
+      this.store.saveDoc('op', id, { scope, value })
+      return value
+    })
   }
 
-  private linkEvent(eventId: string, thread: ThreadRef): void {
-    this.db.prepare('INSERT OR IGNORE INTO sa_local_event_thread VALUES (?, ?)').run(eventId, threadKey(thread))
+  private requireTicket(idOrCoreId: string): TicketIndexRow {
+    const row = this.store.getTicketIndex(idOrCoreId)
+    if (!row) throw new Error(`找不到工单 ${idOrCoreId}`)
+    return row
   }
 
-  private eventRecord(id: string): EventRecord | undefined {
-    const row = this.db.prepare('SELECT value FROM sa_local_event WHERE id=?').get(id)
-    return row && JSON.parse(String(row.value)) as EventRecord
+  private coreTicket(row: TicketIndexRow): Ticket {
+    const ticket = this.store.tickets.get(row.coreId)
+    if (!ticket) throw new Error(`找不到工单 ${row.id} 的 Engine 记录`)
+    return ticket
   }
 
-  private eventTickets(id: string): string[] {
-    return this.db.prepare("SELECT id FROM sa_local_ticket WHERE value ->> '$.eventId'=? ORDER BY seq")
-      .all(id).map(row => String(row.id))
+  private activeHandle(row: TicketIndexRow): WorkerHandleRow | undefined {
+    const handle = this.store.getWorkerHandle(row.activeAssignmentId)
+    if (!handle) return undefined
+    return ['launching', 'running', 'waiting'].includes(handle.status) ? handle : undefined
+  }
+
+  private getEventRecord(id: string): EventRecord | undefined {
+    return this.store.getDoc<EventRecord>('event', id)
+  }
+
+  private saveEventRecord(event: EventRecord, threads: readonly ThreadRef[]): void {
+    this.store.saveDoc('event', event.id, event)
+    this.store.saveDoc('event_threads', event.id, threads.map(threadKey))
+  }
+
+  private getRequirementHistory(ticketId: string): RequirementRecord[] {
+    return this.store.getDoc<RequirementRecord[]>('req', ticketId) ?? []
+  }
+
+  private appendRequirement(ticketId: string, record: Omit<RequirementRecord, 'text'>): void {
+    const existing = this.store.getDoc<Omit<RequirementRecord, 'text'>[]>('req', ticketId) ?? []
+    this.store.saveDoc('req', ticketId, [...existing, record])
+  }
+
+  private resolveRequirementsWithText(ticketId: string): RequirementRecord[] {
+    const existing = this.store.getDoc<Omit<RequirementRecord, 'text'>[]>('req', ticketId) ?? []
+    return existing.map(item => ({
+      ...item,
+      text: this.triggerText(this.store.triggers.get(item.triggerId)),
+    }))
+  }
+
+  private getReport(id: string): ReportRecord | undefined {
+    return this.store.getDoc<ReportRecord>('report', id)
+  }
+
+  private saveReport(report: ReportRecord, evidence: readonly unknown[]): boolean {
+    if (this.getReport(report.id)) return false
+    this.store.saveDoc('report', report.id, report)
+    this.store.saveDoc('evidence', report.id, evidence)
+    const indexKey = `reports:${report.assignmentId}`
+    const current = this.store.getDoc<string[]>(indexKey, report.assignmentId) ?? []
+    if (!current.includes(report.id)) this.store.saveDoc(indexKey, report.assignmentId, [...current, report.id])
+    return true
+  }
+
+  private listAssignmentReportIds(assignmentId: string): string[] {
+    return this.store.getDoc<string[]>(`reports:${assignmentId}`, assignmentId) ?? []
+  }
+
+  private saveTurnRecord(assignmentId: string, turnId: string, version: number): void {
+    const existing = this.store.getDoc<{ turnId: string; version: number; at: string }[]>('turn', assignmentId) ?? []
+    if (existing.some(item => item.turnId === turnId && item.version === version)) return
+    this.store.saveDoc('turn', assignmentId, [...existing, { turnId, version, at: this.now() }])
+  }
+
+  private listTurnRecords(assignmentId: string): { turnId: string; version: number; at: string }[] {
+    return this.store.getDoc<{ turnId: string; version: number; at: string }[]>('turn', assignmentId) ?? []
   }
 
   private triggerText(trigger: Trigger | undefined): string {
-    if (!trigger || trigger.text) return trigger?.text ?? ''
-    return typeof trigger.meta.eventId === 'string' ? this.eventRecord(trigger.meta.eventId)?.text ?? '' : ''
+    if (!trigger) return ''
+    if (trigger.text) return trigger.text
+    return typeof trigger.meta.eventId === 'string' ? this.getEventRecord(trigger.meta.eventId)?.text ?? '' : ''
   }
 
-  private trigger(id: string, threads: ThreadRef[], text: string, eventId: string, human: boolean): Trigger {
-    const source = human ? 'local' : 'local-event'
+  private makeTrigger({
+    id, threads, text, eventId, human, channel,
+  }: {
+    id: string
+    threads: ThreadRef[]
+    text: string
+    eventId: string
+    human: boolean
+    channel?: ChannelRef
+  }): Trigger {
+    const source = human ? (channel?.source ?? `local:${this.settings.defaultSurface}`) : 'local-event'
     return {
-      id, source, threads, text, human, at: now(), actor: { source, id: human ? 'owner' : 'local-source' },
-      ...(human ? { addressed: 'direct' } : {}), meta: { eventId },
+      id,
+      source,
+      threads,
+      text,
+      human,
+      at: this.now(),
+      actor: { source, id: human ? 'owner' : 'local-source' },
+      ...(human ? { addressed: 'direct' as const } : {}),
+      ...(channel ? { channel } : {}),
+      meta: { eventId },
     }
   }
 
-  /** @author Pjh 拆单编号、依赖、原始消息和 Engine 创建记录共同提交。 */
-  submit(input: { opId: string; workspace: string; message: string; tasks: TaskInput[]; eventRef?: string }): TicketView[] {
-    const workspace = this.workspace(input.workspace)
-    const ids = this.operation(input.opId, `submit:${workspace}`, () => {
+  private blockedReason(row: TicketIndexRow): string | null {
+    for (const depId of row.dependencies) {
+      const upstream = this.requireTicket(depId)
+      if (upstream.status !== 'completed' || !upstream.latestReportId) {
+        return `等待 ${depId} 的验收产物（${upstream.status}）`
+      }
+    }
+    return null
+  }
+
+  private view(row: TicketIndexRow): TicketView {
+    const handle = this.store.getWorkerHandle(row.activeAssignmentId)
+    const attention = this.store.getPendingAttentionForTicket(row.id)
+    const blocked = row.status === 'queued' ? this.blockedReason(row) : null
+    const workspaceWriter = row.status === 'queued' && row.accessMode !== 'live_read'
+      ? this.store.listLeases(row.workspaceDir).find(lease => lease.ticketId !== row.id)?.ticketId ?? null
+      : null
+    const instructions = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
+    const status: TicketStatus = blocked ? 'waiting' : row.status
+    const assignmentView = handle ? this.toAssignmentView(handle) : null
+    return {
+      id: row.id,
+      coreId: row.coreId,
+      surface: row.surface,
+      poolKey: row.poolKey,
+      repoCommonDir: row.repoCommonDir,
+      workspace: row.workspaceDir,
+      isolateWorktree: row.isolateWorktree,
+      title: row.title,
+      instructions,
+      mode: row.accessMode,
+      role: row.role,
+      gitDeliveryMode: row.gitDeliveryMode,
+      status,
+      holdsSlot: SLOT_HOLDING_STATUSES.has(row.status),
+      requirementsVersion: row.requirementsVersion,
+      executionRequirementsVersion: handle?.requirementsVersion ?? null,
+      assignmentId: row.activeAssignmentId,
+      generation: row.activeGeneration,
+      threadId: handle?.hostSessionId ?? null,
+      turnId: handle?.hostTurnId ?? null,
+      summary: row.summary,
+      waitReason: blocked ?? (workspaceWriter ? `等待 ${workspaceWriter} 释放工作区租约` : row.waitReason),
+      dependencies: row.dependencies,
+      checkpointAt: row.checkpointAt,
+      stopTarget: row.stopTarget,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      ref: ticketRef(row.id),
+      refs: {
+        event: eventRef(row.eventId),
+        thread: `thread:${row.threadKey}`,
+        assignment: assignmentView?.ref ?? null,
+        report: row.latestReportId ? reportRef(row.latestReportId) : null,
+        attention: attention ? attentionRef(attention.id) : null,
+      },
+    }
+  }
+
+  private toAssignmentView(handle: WorkerHandleRow): AssignmentView {
+    return {
+      id: handle.assignmentId,
+      ticketId: handle.ticketId,
+      generation: handle.generation,
+      adapter: handle.adapter,
+      hostSessionId: handle.hostSessionId,
+      turnId: handle.hostTurnId,
+      pgid: handle.pgid,
+      launchAttemptId: handle.launchAttemptId,
+      requirementsVersion: handle.requirementsVersion,
+      mode: handle.accessMode,
+      workspace: handle.workspaceDir,
+      status: handle.status,
+      dependencyReports: handle.dependencyReports,
+      startedAt: handle.startedAt,
+      endedAt: handle.endedAt,
+      ref: `assignment:${handle.assignmentId}`,
+    }
+  }
+
+  get(id: string): TicketView | undefined {
+    const row = this.store.getTicketIndex(id)
+    return row ? this.view(row) : undefined
+  }
+
+  list(filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean }): TicketView[] {
+    if (typeof filter === 'string') {
+      const workspaceDir = this.normalizeWorkspace(filter)
+      return this.store.listTicketIndices({ workspaceDir }).map(row => this.view(row))
+    }
+    if (filter?.all) {
+      return this.store.listTicketIndices().map(row => this.view(row))
+    }
+    const workspaceDir = filter?.workspace ? this.normalizeWorkspace(filter.workspace) : undefined
+    return this.store.listTicketIndices({
+      ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+      ...(filter?.surface !== undefined ? { surface: filter.surface } : {}),
+    }).map(row => this.view(row))
+  }
+
+  submit(input: {
+    opId: string
+    workspace: string
+    repoCommonDir?: string
+    message: string
+    tasks: readonly TaskInput[]
+    channel?: ChannelContext
+    eventRef?: string
+  }): TicketView[] {
+    const workspaceDir = this.normalizeWorkspace(input.workspace)
+    const repoCommonDir = input.repoCommonDir ? this.normalizeWorkspace(input.repoCommonDir) : workspaceDir
+    const surface = input.channel ? parsePoolKey(input.channel.surface, 'surface') : this.settings.defaultSurface
+    const clientSessionId = input.channel?.clientSessionId?.trim() || 'default'
+    const channelRef = buildChannelRef({ surface, clientSessionId }, workspaceDir)
+
+    const ids = this.operation(input.opId, `submit:${workspaceDir}:${surface}:${clientSessionId}`, () => {
       const eventId = input.eventRef ? input.eventRef.replace(/^event:/, '') : key('message', input.opId)
-      const event = input.eventRef ? this.eventRecord(eventId) : undefined
-      if (input.eventRef && (event?.source !== 'event' || event.workspace !== workspace)) {
+      const event = input.eventRef ? this.getEventRecord(eventId) : undefined
+      if (input.eventRef && (event?.source !== 'event' || event.workspace !== workspaceDir)) {
         throw new Error('预查工单需要关联同目录的本机事件')
       }
       if (event) {
-        const existing = this.eventTickets(eventId)
+        const existing = this.store.listTicketIndices()
+          .filter(row => row.eventId === eventId)
+          .map(row => row.id)
         if (existing.length) return existing
         const subscribed = event.triggerId && this.store.triggers.disposition(event.triggerId)?.fanout.length
         if (subscribed) throw new Error('事件已交给订阅工单')
       } else {
         requiredText(input.message, '原始消息')
-        this.saveEvent({ id: eventId, workspace, source: 'user', summary: bounded(input.message), text: input.message, at: now() }, [])
+        this.saveEventRecord({
+          id: eventId,
+          workspace: workspaceDir,
+          source: 'user',
+          summary: bounded(input.message),
+          text: input.message,
+          at: this.now(),
+        }, [])
       }
-      return this.createTickets(workspace, eventId, input.tasks, event !== undefined)
+      return this.createTickets({
+        workspaceDir,
+        repoCommonDir,
+        eventId,
+        tasks: input.tasks,
+        precheck: event !== undefined,
+        surface,
+        channelRef,
+      })
     })
-    return ids.map(id => this.view(this.require(id)))
+    return ids.map(id => this.view(this.requireTicket(id)))
   }
 
-  private createTickets(workspace: string, eventId: string, tasks: TaskInput[], precheck: boolean): string[] {
+  private resolveTargetPool(surface: PoolKey, role: AgentRole, accessMode: AccessMode, targetPool?: PoolKey): PoolKey {
+    if (!targetPool) return surface
+    const requested = parsePoolKey(targetPool, 'targetPool')
+    if (requested === surface) return surface
+    if (role !== 'reviewer' || accessMode !== 'live_read') {
+      throw new Error('仅 live_read 模式的 reviewer 工单支持显式指定跨端 targetPool')
+    }
+    return requested
+  }
+
+  private createTickets({
+    workspaceDir,
+    repoCommonDir,
+    eventId,
+    tasks,
+    precheck,
+    surface,
+    channelRef,
+  }: {
+    workspaceDir: string
+    repoCommonDir: string
+    eventId: string
+    tasks: readonly TaskInput[]
+    precheck: boolean
+    surface: PoolKey
+    channelRef: ChannelRef
+  }): string[] {
     if (!Array.isArray(tasks) || !tasks.length) throw new Error('至少需要一项工作')
-    const first = Number(this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM sa_local_ticket').get()?.seq) + 1
-    const ids = tasks.map((_task, index) => `T-${String(first + index).padStart(2, '0')}`)
+    const firstSeq = this.store.nextTicketSeq()
+    const ids = tasks.map((_task, index) => `T-${String(firstSeq + index).padStart(2, '0')}`)
     const aliases = new Map<string, string>()
-    for (const [index, task] of tasks.entries()) {
+    const parsedTasks = tasks.map((task, index) => {
       requiredText(task.title, '工单标题')
       requiredText(task.instructions, '工单要求')
-      if (!['read', 'write'].includes(task.mode) || !['worker', 'analysis'].includes(task.role)) throw new Error('工单模式或角色无效')
-      if ((precheck || task.role === 'analysis') && task.mode !== 'read') throw new Error('分析角色仅允许创建只读工单')
+      const accessMode = parseAccessMode(task.mode)
+      const requestedRole = parseAgentRole(task.role)
+      const role: AgentRole = precheck ? 'reviewer' : requestedRole
+      if ((precheck || role === 'reviewer' || role === 'router' || role === 'watchdog') && accessMode !== 'live_read') {
+        throw new Error('只读角色仅允许创建 live_read 工单')
+      }
+      const poolKey = this.resolveTargetPool(surface, role, accessMode, task.targetPool)
+      const gitDeliveryMode = parseGitDeliveryMode(task.gitDeliveryMode)
       if (task.key !== undefined) {
         requiredText(task.key, '批内工单标识')
         if (/^T-\d+$/i.test(task.key) || aliases.has(task.key)) throw new Error(`不可用的批内工单标识 ${task.key}`)
         aliases.set(task.key, ids[index]!)
       }
-      if (task.dependencies !== undefined && (!Array.isArray(task.dependencies) || task.dependencies.some(id => typeof id !== 'string'))) {
+      const deps = task.dependencies
+      if (deps !== undefined && (!Array.isArray(deps) || deps.some((depId: unknown) => typeof depId !== 'string'))) {
         throw new Error('工单依赖应为工单标识数组')
       }
-    }
-    const dependencies = tasks.map(task => [...new Set((task.dependencies ?? []).map(dependency => {
-      const id = aliases.get(dependency) ?? dependency.toUpperCase()
-      if (ids.includes(id)) return id
-      const existing = this.require(id)
-      if (existing.workspace !== workspace) throw new Error(`依赖 ${id} 属于其他目录`)
-      return id
+      const rawDependencies: string[] = deps ? [...deps] : []
+      return {
+        task,
+        accessMode,
+        role,
+        poolKey,
+        gitDeliveryMode,
+        isolateWorktree: task.isolateWorktree === true,
+        rawDependencies,
+      }
+    })
+
+    const dependencies: string[][] = parsedTasks.map(({ rawDependencies }) => [...new Set(rawDependencies.map((dependency: string) => {
+      const depId = aliases.get(dependency) ?? dependency.toUpperCase()
+      if (ids.includes(depId)) return depId
+      const existing = this.requireTicket(depId)
+      if (existing.repoCommonDir !== repoCommonDir && existing.workspaceDir !== workspaceDir) {
+        throw new Error(`依赖 ${depId} 属于其他仓库工作区`)
+      }
+      return depId
     }))])
+
     const incoming = new Map(ids.map((id, index) => [id, dependencies[index]!]))
     const visited = new Set<string>()
     const visiting = new Set<string>()
@@ -450,406 +595,1521 @@ export class Domain {
     }
     for (const id of ids) visit(id)
 
-    const event = this.eventRecord(eventId)
-    for (const [index, task] of tasks.entries()) {
+    const event = this.getEventRecord(eventId)
+    for (const [index, entry] of parsedTasks.entries()) {
       const id = ids[index]!
       const thread = localThread(id)
-      const text = task.instructions === event?.text ? '' : task.instructions
-      const trigger = this.trigger(key('split', eventId, id), [thread], text, eventId, !precheck)
-      this.linkEvent(eventId, thread)
+      const text = entry.task.instructions === event?.text ? '' : entry.task.instructions
+      const trigger = this.makeTrigger({
+        id: key('split', eventId, id),
+        threads: [thread],
+        text,
+        eventId,
+        human: !precheck,
+        channel: channelRef,
+      })
+      const existingThreads = this.store.getDoc<string[]>('event_threads', eventId) ?? []
+      if (!existingThreads.includes(threadKey(thread))) {
+        this.store.saveDoc('event_threads', eventId, [...existingThreads, threadKey(thread)])
+      }
       this.engine.receive(trigger)
       const decision = this.engine.decide(trigger.id, {
-        kind: 'accept', title: task.title, scope: task.mode, reason: precheck ? '本机事件预查' : '用户明确派工',
+        kind: 'accept',
+        title: entry.task.title,
+        scope: entry.accessMode,
+        reason: precheck ? '本机事件预查' : '用户明确派工',
         ...(precheck ? { rules: ['local-precheck'] } : {}),
       })
       if (!decision.ticketId) throw new Error(`Engine 未创建工单 ${id}`)
-      const at = now()
-      const ticket: LocalTicket = {
-        id, coreId: decision.ticketId, workspace, title: task.title, mode: task.mode, role: precheck ? 'analysis' : task.role,
-        status: 'queued', requirementsVersion: 1, assignmentId: null, summary: null, waitReason: null,
-        dependencies: dependencies[index]!, checkpointAt: null, createdAt: at, updatedAt: at,
-        thread: threadKey(thread), eventId, reportId: null, stopTarget: null,
-      }
-      this.db.prepare('INSERT INTO sa_local_ticket VALUES (?, ?, ?, ?, ?)')
-        .run(first + index, id, decision.ticketId, workspace, JSON.stringify(ticket))
-      this.db.prepare('INSERT INTO sa_requirements VALUES (?, 1, ?, ?)').run(id, trigger.id, task.mode)
+      const at = this.now()
+      this.store.insertTicketIndex({
+        seq: firstSeq + index,
+        id,
+        coreId: decision.ticketId,
+        surface,
+        poolKey: entry.poolKey,
+        repoCommonDir,
+        workspaceDir,
+        isolateWorktree: entry.isolateWorktree,
+        title: entry.task.title,
+        role: entry.role,
+        accessMode: entry.accessMode,
+        gitDeliveryMode: entry.gitDeliveryMode,
+        status: 'queued',
+        requirementsVersion: 1,
+        activeAssignmentId: null,
+        activeGeneration: 0,
+        launchAttemptId: null,
+        gateRetries: 0,
+        dependencies: dependencies[index]!,
+        stopTarget: null,
+        waitReason: null,
+        summary: null,
+        latestReportId: null,
+        eventId,
+        threadKey: threadKey(thread),
+        checkpointAt: null,
+        createdAt: at,
+        updatedAt: at,
+      })
+      this.appendRequirement(id, { version: 1, triggerId: trigger.id, mode: entry.accessMode })
     }
     return ids
   }
 
-  private available(limit: number): LocalTicket[] {
-    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Worker 上限须为正整数')
-    const occupied = this.db.prepare(`
-      SELECT ticket.workspace, assignment.value FROM sa_local_assignment AS assignment
-      JOIN sa_local_ticket AS ticket ON ticket.id=assignment.ticket_id
-      WHERE assignment.value ->> '$.status'='running'
-    `).all()
-    let free = limit - occupied.length
-    if (free <= 0) return []
-    const writers = new Set(occupied.filter(row => (JSON.parse(String(row.value)) as AssignmentView).mode === 'write')
-      .map(row => String(row.workspace)))
-    const queue = this.db.prepare("SELECT value FROM sa_local_ticket WHERE value ->> '$.status'='queued' ORDER BY seq").all()
-    const ready: LocalTicket[] = []
-    for (const row of queue) {
-      const ticket = JSON.parse(String(row.value)) as LocalTicket
-      if (this.blocked(ticket) || (ticket.mode === 'write' && writers.has(ticket.workspace))) continue
-      ready.push(ticket)
-      if (ticket.mode === 'write') writers.add(ticket.workspace)
-      if (--free === 0) break
-    }
-    return ready
+  private countPoolSlots(poolKey: PoolKey, rows: readonly TicketIndexRow[]): number {
+    return rows.filter(row => row.poolKey === poolKey && SLOT_HOLDING_STATUSES.has(row.status)).length
   }
 
-  runnable(limit = 8): TicketView[] { return this.available(limit).map(ticket => this.view(ticket)) }
+  private countExclusiveExec(rows: readonly TicketIndexRow[]): number {
+    return rows.filter(row =>
+      row.status === 'verifying' || (SLOT_HOLDING_STATUSES.has(row.status) && row.accessMode === 'exclusive_exec'),
+    ).length
+  }
 
-  /** @author Pjh 在同一写事务内重新核对容量、依赖和目录占用，再绑定实际线程。 */
-  start(id: string, { threadId, limit = 8 }: { threadId: string; limit?: number }): AssignmentView {
-    requiredText(threadId, '执行线程')
+  private canAcquireLease(
+    candidate: TicketIndexRow,
+    currentLeases: readonly LeaseRecord[],
+    pendingExclusiveQueue: readonly TicketIndexRow[],
+    reservedWorkspaces: ReadonlyMap<string, Set<AccessMode>>,
+  ): boolean {
+    const activeOnWorkspace = currentLeases.filter(
+      lease => lease.workspaceDir === candidate.workspaceDir && lease.ticketId !== candidate.id,
+    )
+    const batchModes = reservedWorkspaces.get(candidate.workspaceDir)
+    const hasWriteOrExclusive = activeOnWorkspace.some(lease => lease.mode !== 'live_read')
+      || (batchModes?.has('write') ?? false)
+      || (batchModes?.has('exclusive_exec') ?? false)
+
+    if (candidate.accessMode === 'live_read') {
+      if (hasWriteOrExclusive) return false
+      const olderWriterWaiting = pendingExclusiveQueue.some(
+        other => other.workspaceDir === candidate.workspaceDir && other.seq < candidate.seq,
+      )
+      return !olderWriterWaiting
+    }
+    const anyLeaseActive = activeOnWorkspace.length > 0 || (batchModes !== undefined && batchModes.size > 0)
+    return !anyLeaseActive
+  }
+
+  private selectRunnable(): TicketIndexRow[] {
+    const allRows = this.store.listTicketIndices()
+    const currentLeases = this.store.listLeases()
+    const nowMs = this.clockMs()
+
+    const poolFree: Record<PoolKey, number> = {
+      'agy-app': this.settings.pools['agy-app'].maxWorkers - this.countPoolSlots('agy-app', allRows),
+      'agy-cli': this.settings.pools['agy-cli'].maxWorkers - this.countPoolSlots('agy-cli', allRows),
+      'codex-cli': this.settings.pools['codex-cli'].maxWorkers - this.countPoolSlots('codex-cli', allRows),
+    }
+    let exclusiveExecFree = this.settings.guardrails.maxExclusiveExec - this.countExclusiveExec(allRows)
+
+    const queued = allRows.filter(row => row.status === 'queued')
+    const runnableUnblocked = queued.filter(row => !this.blockedReason(row))
+    const pendingExclusiveQueue = runnableUnblocked.filter(row => row.accessMode !== 'live_read')
+
+    const reservedWorkspaces = new Map<string, Set<AccessMode>>()
+    const selected: TicketIndexRow[] = []
+
+    for (const candidate of runnableUnblocked) {
+      const backoffUntil = this.poolBackoffUntil.get(candidate.poolKey) ?? 0
+      if (nowMs < backoffUntil) continue
+      if (poolFree[candidate.poolKey] <= 0) continue
+      if (candidate.accessMode === 'exclusive_exec' && exclusiveExecFree <= 0) continue
+      if (!this.canAcquireLease(candidate, currentLeases, pendingExclusiveQueue, reservedWorkspaces)) continue
+
+      selected.push(candidate)
+      poolFree[candidate.poolKey]--
+      if (candidate.accessMode === 'exclusive_exec') exclusiveExecFree--
+      const modes = reservedWorkspaces.get(candidate.workspaceDir) ?? new Set<AccessMode>()
+      modes.add(candidate.accessMode)
+      reservedWorkspaces.set(candidate.workspaceDir, modes)
+    }
+    return selected
+  }
+
+  runnable(): TicketView[] {
+    return this.selectRunnable().map(row => this.view(row))
+  }
+
+  private resolveRoleModel(poolKey: PoolKey, role: AgentRole): RoleModel {
+    const roles = this.settings.pools[poolKey].roles
+    if (role === 'router') return roles.router
+    if (role === 'reviewer') return roles.reviewer ?? roles.worker
+    if (role === 'watchdog') return roles.watchdog
+    return roles.worker
+  }
+
+  private buildLaunchInstructions(row: TicketIndexRow, dependencyReports: Record<string, string>): string {
+    const base = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
+    const deps = Object.entries(dependencyReports)
+    if (!deps.length) return base
+    const lines = deps.map(([depId, repRef]) => `- ${depId}: ${repRef}`).join('\n')
+    return `${base}\n\n[前置依赖产物]\n${lines}`
+  }
+
+  /** @author Pjh 两阶段派单 Phase 1：事务内校验池配额/租约并切入 launching，保留 sa_engine_effect('launch')。 */
+  beginLaunch(ticketId: string): DispatchHandle | null {
     return this.store.atomic(() => {
-      const ticket = this.require(id)
-      if (!this.available(limit).some(candidate => candidate.id === ticket.id)) throw new Error(`工单 ${ticket.id} 当前不可派发`)
-      const core = this.core(ticket)
+      const row = this.requireTicket(ticketId)
+      if (!this.selectRunnable().some(candidate => candidate.id === row.id)) return null
+      const core = this.coreTicket(row)
       const assignment = latestAssignment(core)
-      if (!assignment || assignment.state !== 'pending' || !this.store.launched(assignment.id)) {
-        throw new Error(`工单 ${ticket.id} 缺少待派发的 Engine 执行记录`)
+      if (!assignment || assignment.state !== 'pending' || !this.store.hasEffect('launch', assignment.id)) {
+        return null
       }
-      const previous = this.assignment(ticket.assignmentId)
-      const binding: AssignmentView = {
-        id: assignment.id, ticketId: ticket.id, generation: (previous?.generation ?? 0) + 1,
-        threadId, turnId: null, requirementsVersion: ticket.requirementsVersion, mode: ticket.mode, status: 'running',
-        dependencyReports: Object.fromEntries(ticket.dependencies.map(id => [id, reportRef(this.require(id).reportId!)])),
-        startedAt: now(), endedAt: null, ref: `assignment:${assignment.id}`,
+      const generation = row.activeGeneration + 1
+      const launchAttemptId = randomUUID()
+      const at = this.now()
+      this.store.acquireLease({
+        workspaceDir: row.workspaceDir,
+        ticketId: row.id,
+        repoCommonDir: row.repoCommonDir,
+        assignmentId: assignment.id,
+        generation,
+        mode: row.accessMode,
+        dirty: false,
+        acquiredAt: at,
+      })
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'launching',
+        activeAssignmentId: assignment.id,
+        activeGeneration: generation,
+        launchAttemptId,
+        waitReason: null,
+        updatedAt: at,
+      })
+      const dependencyReports = Object.fromEntries(
+        row.dependencies.map(depId => [depId, reportRef(this.requireTicket(depId).latestReportId!)]),
+      )
+      const ctx: LaunchContext = {
+        ticketId: row.id,
+        assignmentId: assignment.id,
+        generation,
+        launchAttemptId,
+        role: row.role,
+        accessMode: row.accessMode,
+        repoCommonDir: row.repoCommonDir,
+        workspaceDir: row.workspaceDir,
+        instructions: this.buildLaunchInstructions(row, dependencyReports),
+        workerMcpUrl: this.workerMcpUrl,
+        workerTokenPath: join(this.tokenDir, `${row.id}-${assignment.id}-g${generation}.token`),
       }
-      this.saveAssignment(binding)
-      ticket.assignmentId = binding.id
-      ticket.status = 'running'
-      ticket.waitReason = null
-      this.saveTicket(ticket)
-      this.engine.assignmentStarted(ticket.coreId, binding.id)
-      return binding
+      return {
+        ticketId: row.id,
+        poolKey: row.poolKey,
+        ctx,
+        roleModel: this.resolveRoleModel(row.poolKey, row.role),
+      }
     })
   }
 
-  /** @author Pjh 只将 Codex 已确认接收的要求版本绑定到实际执行轮，历史绑定继续用于回报归属。 */
-  setTurn(id: string, turnId: string, assignmentId?: string, requirementsVersion?: number): TicketView {
+  /** @author Pjh 事务外拉起进程成功后第一时间落盘外部句柄，作为崩溃重启恢复核对依据。 */
+  recordWorkerHandle(handle: WorkerHandle, ctx: LaunchContext): void {
+    this.store.atomic(() => {
+      const row = this.requireTicket(ctx.ticketId)
+      const dependencyReports = Object.fromEntries(
+        row.dependencies.map(depId => [depId, reportRef(this.requireTicket(depId).latestReportId!)]),
+      )
+      this.store.saveWorkerHandle({
+        assignmentId: ctx.assignmentId,
+        ticketId: ctx.ticketId,
+        generation: ctx.generation,
+        adapter: handle.adapter,
+        hostSessionId: handle.hostSessionId,
+        hostTurnId: handle.hostTurnId ?? null,
+        pgid: handle.pgid ?? null,
+        launchAttemptId: ctx.launchAttemptId,
+        requirementsVersion: row.requirementsVersion,
+        accessMode: ctx.accessMode,
+        workspaceDir: ctx.workspaceDir,
+        dependencyReports,
+        status: 'launching',
+        startedAt: this.now(),
+        endedAt: null,
+      })
+    })
+  }
+
+  /** @author Pjh 两阶段派单 Phase 2：按 (assignmentId, generation, launchAttemptId) CAS 切入 running 并删除 launch 意向。 */
+  confirmLaunch({
+    ticketId,
+    assignmentId,
+    generation,
+    launchAttemptId,
+    handle,
+  }: {
+    ticketId: string
+    assignmentId: string
+    generation: number
+    launchAttemptId: string
+    handle: WorkerHandle
+  }): AssignmentView | null {
+    return this.store.atomic(() => {
+      const row = this.requireTicket(ticketId)
+      if (
+        row.status !== 'launching'
+        || row.activeAssignmentId !== assignmentId
+        || row.activeGeneration !== generation
+        || row.launchAttemptId !== launchAttemptId
+      ) {
+        return null
+      }
+      const core = this.coreTicket(row)
+      const coreAssignment = latestAssignment(core)
+      if (!coreAssignment || coreAssignment.id !== assignmentId || coreAssignment.state !== 'pending') return null
+      if (!this.store.launched(assignmentId)) return null
+
+      const dependencyReports = Object.fromEntries(
+        row.dependencies.map(depId => [depId, reportRef(this.requireTicket(depId).latestReportId!)]),
+      )
+      const savedHandle: WorkerHandleRow = {
+        assignmentId,
+        ticketId: row.id,
+        generation,
+        adapter: handle.adapter,
+        hostSessionId: handle.hostSessionId,
+        hostTurnId: handle.hostTurnId ?? null,
+        pgid: handle.pgid ?? null,
+        launchAttemptId,
+        requirementsVersion: row.requirementsVersion,
+        accessMode: row.accessMode,
+        workspaceDir: row.workspaceDir,
+        dependencyReports,
+        status: 'running',
+        startedAt: this.now(),
+        endedAt: null,
+      }
+      this.store.saveWorkerHandle(savedHandle)
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'running',
+        launchAttemptId: null,
+        waitReason: null,
+        updatedAt: this.now(),
+      })
+      this.engine.assignmentStarted(core.id, assignmentId)
+      if (handle.hostTurnId) {
+        this.saveTurnRecord(assignmentId, handle.hostTurnId, row.requirementsVersion)
+      }
+      return this.toAssignmentView(savedHandle)
+    })
+  }
+
+  abortLaunch({
+    ticketId,
+    poolKey,
+    assignmentId,
+    generation,
+    launchAttemptId,
+    reason,
+    isRateLimit429 = false,
+  }: {
+    ticketId: string
+    poolKey: PoolKey
+    assignmentId: string
+    generation: number
+    launchAttemptId: string
+    reason: string
+    isRateLimit429?: boolean
+  }): TicketView {
+    return this.store.atomic(() => {
+      const row = this.requireTicket(ticketId)
+      if (
+        row.status !== 'launching'
+        || row.activeAssignmentId !== assignmentId
+        || row.activeGeneration !== generation
+        || row.launchAttemptId !== launchAttemptId
+      ) {
+        return this.view(row)
+      }
+      this.store.releaseLease(row.id, assignmentId)
+      if (isRateLimit429) {
+        this.markPoolRateLimited(poolKey)
+        this.store.updateTicketIndex({
+          ...row,
+          status: 'queued',
+          activeAssignmentId: null,
+          launchAttemptId: null,
+          waitReason: `宿主限流退避: ${reason}`,
+          updatedAt: this.now(),
+        })
+      } else {
+        const core = this.coreTicket(row)
+        const existingHandle = this.store.getWorkerHandle(assignmentId)
+        if (existingHandle) {
+          this.store.saveWorkerHandle({ ...existingHandle, status: 'failed', endedAt: this.now() })
+        }
+        this.store.launched(assignmentId)
+        if (runningAssignment(core)?.id === assignmentId) {
+          this.engine.report(core.id, { state: 'failed', summary: reason })
+        }
+        this.store.updateTicketIndex({
+          ...row,
+          status: 'failed',
+          launchAttemptId: null,
+          waitReason: reason,
+          updatedAt: this.now(),
+        })
+      }
+      return this.view(this.requireTicket(row.id))
+    })
+  }
+
+  /** @author Pjh 守护进程启动或崩溃恢复时核对遗留 launching / active 句柄，消灭双写脑裂。 */
+  async reconcileStartup(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<string[]> {
+    const reconciled: string[] = []
+    const launching = this.store.listTicketIndices({ status: 'launching' })
+    for (const row of launching) {
+      if (!row.activeAssignmentId || !row.launchAttemptId) continue
+      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
+      if (!handle) {
+        this.store.atomic(() => {
+          const fresh = this.requireTicket(row.id)
+          if (fresh.status !== 'launching' || fresh.activeAssignmentId !== row.activeAssignmentId) return
+          this.store.releaseLease(fresh.id, fresh.activeAssignmentId ?? undefined)
+          this.store.updateTicketIndex({
+            ...fresh,
+            status: 'queued',
+            activeAssignmentId: null,
+            launchAttemptId: null,
+            waitReason: '启动恢复：未检测到外部进程句柄，已重置排队',
+            updatedAt: this.now(),
+          })
+          reconciled.push(fresh.id)
+        })
+        continue
+      }
+
+      const adapter = adapters[handle.adapter]
+      const q: QuiescenceState = adapter
+        ? await adapter.confirmQuiescence({
+          adapter: handle.adapter,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          hostSessionId: handle.hostSessionId,
+          hostTurnId: handle.hostTurnId,
+          pgid: handle.pgid,
+        })
+        : { quiescent: true }
+
+      if (!q.quiescent) {
+        const adopted = this.confirmLaunch({
+          ticketId: row.id,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          launchAttemptId: row.launchAttemptId,
+          handle: {
+            adapter: handle.adapter,
+            assignmentId: handle.assignmentId,
+            generation: handle.generation,
+            hostSessionId: handle.hostSessionId,
+            hostTurnId: handle.hostTurnId,
+            pgid: handle.pgid,
+          },
+        })
+        if (adopted) reconciled.push(row.id)
+      } else {
+        this.store.atomic(() => {
+          const fresh = this.requireTicket(row.id)
+          if (fresh.status !== 'launching' || fresh.activeAssignmentId !== handle.assignmentId) return
+          if (fresh.accessMode === 'write') {
+            this.store.markLeaseDirty(fresh.id, handle.assignmentId, handle.generation, true)
+            this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
+            this.store.updateTicketIndex({
+              ...fresh,
+              status: 'needs_reconcile',
+              launchAttemptId: null,
+              waitReason: '启动恢复：write 执行句柄已静默但未完成确权，需人工核对',
+              updatedAt: this.now(),
+            })
+          } else {
+            this.store.releaseLease(fresh.id, handle.assignmentId)
+            this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
+            this.store.updateTicketIndex({
+              ...fresh,
+              status: 'queued',
+              activeAssignmentId: null,
+              launchAttemptId: null,
+              waitReason: '启动恢复：已静默清理只读中断句柄并重排',
+              updatedAt: this.now(),
+            })
+          }
+          reconciled.push(fresh.id)
+        })
+      }
+    }
+    return reconciled
+  }
+
+  /** @author Pjh 保留同步 start() 兼容入口，供确定性状态机校验与直接绑定外部已起会话使用。 */
+  start(id: string, { hostSessionId, hostTurnId = null, adapter = 'memory' }: {
+    hostSessionId: string
+    hostTurnId?: string | null
+    adapter?: WorkerHandle['adapter']
+  }): AssignmentView {
+    requiredText(hostSessionId, '执行线程')
+    const dispatch = this.beginLaunch(id)
+    if (!dispatch) throw new Error(`工单 ${id} 当前不可派发`)
+    const handle: WorkerHandle = {
+      adapter,
+      assignmentId: dispatch.ctx.assignmentId,
+      generation: dispatch.ctx.generation,
+      hostSessionId,
+      hostTurnId,
+    }
+    this.recordWorkerHandle(handle, dispatch.ctx)
+    const confirmed = this.confirmLaunch({
+      ticketId: dispatch.ticketId,
+      assignmentId: dispatch.ctx.assignmentId,
+      generation: dispatch.ctx.generation,
+      launchAttemptId: dispatch.ctx.launchAttemptId,
+      handle,
+    })
+    if (!confirmed) throw new Error(`工单 ${id} 两阶段启动确权失败`)
+    return confirmed
+  }
+
+  setTurn(
+    id: string,
+    turnId: string,
+    assignmentId?: string,
+    generation?: number,
+    requirementsVersion?: number,
+  ): TicketView {
     requiredText(turnId, '执行轮')
     return this.store.atomic(() => {
-      const ticket = this.require(id)
-      const assignment = this.active(ticket)
-      if (!assignment || (assignmentId && assignment.id !== assignmentId)) return this.view(ticket)
-      const version = requirementsVersion ?? assignment.requirementsVersion
-      const known = this.db.prepare('SELECT 1 FROM sa_local_turn WHERE assignment_id=? AND turn_id=?').get(assignment.id, turnId)
-      if ((known && assignment.turnId !== turnId) || version < assignment.requirementsVersion) return this.view(ticket)
-      if (!Number.isSafeInteger(version) || version > ticket.requirementsVersion) throw new Error(`工单 ${ticket.id} 的要求版本无效`)
-      this.db.prepare('INSERT OR IGNORE INTO sa_local_turn VALUES (?, ?, ?, ?)').run(assignment.id, turnId, version, now())
-      this.saveAssignment({ ...assignment, turnId, requirementsVersion: version })
-      this.saveTicket(ticket)
-      return this.view(ticket)
+      const row = this.requireTicket(id)
+      const handle = this.activeHandle(row)
+      if (!handle) return this.view(row)
+      if (assignmentId !== undefined && handle.assignmentId !== assignmentId) return this.view(row)
+      if (generation !== undefined && handle.generation !== generation) return this.view(row)
+      const version = requirementsVersion ?? handle.requirementsVersion
+      const known = this.listTurnRecords(handle.assignmentId).some(item => item.turnId === turnId)
+      if ((known && handle.hostTurnId !== turnId) || version < handle.requirementsVersion) return this.view(row)
+      if (!Number.isSafeInteger(version) || version > row.requirementsVersion) {
+        throw new Error(`工单 ${row.id} 的要求版本无效`)
+      }
+      this.saveTurnRecord(handle.assignmentId, turnId, version)
+      this.store.saveWorkerHandle({ ...handle, hostTurnId: turnId, requirementsVersion: version })
+      this.store.updateTicketIndex({ ...row, updatedAt: this.now() })
+      return this.view(this.requireTicket(row.id))
     })
   }
 
-  private updateInputs(ticket: LocalTicket, assignmentId: string, inputIds: string[]): void {
-    if (!inputIds.length) return
-    this.engine.inputsDelivered(ticket.coreId, assignmentId, inputIds)
-    this.engine.inputsRead(ticket.coreId, inputIds)
-    if (!this.core(ticket).undelivered.length) this.store.delivered(assignmentId)
-  }
-
-  pendingInputs(id: string): InputView[] {
-    const ticket = this.require(id)
-    if (stopRequested.has(ticket.status) || terminal.has(ticket.status) || ['paused', 'needs_reconcile'].includes(ticket.status)) return []
-    const core = this.core(ticket)
-    const versions = new Map(this.requirements(ticket.id).map(item => [item.triggerId, item.version]))
-    const inputs: InputView[] = []
+  pendingInputs(id: string): WorkerInput[] {
+    const row = this.requireTicket(id)
+    if (
+      STOP_REQUESTED_STATUSES.has(row.status)
+      || TERMINAL_STATUSES.has(row.status)
+      || ['paused', 'needs_reconcile', 'verifying'].includes(row.status)
+    ) {
+      return []
+    }
+    const core = this.coreTicket(row)
+    const versions = new Map(this.getRequirementHistory(row.id).map(item => [item.triggerId, item.version]))
+    const inputs: WorkerInput[] = []
     for (const input of core.inputs) {
       if (!core.undelivered.includes(input.id)) continue
       if (input.kind === 'trigger') {
         const trigger = this.store.triggers.get(input.triggerId)
         if (!trigger) continue
         const requirementsVersion = versions.get(trigger.id)
-        if (!requirementsVersion && ticket.status === 'waiting' && ticket.waitReason) continue
-        const reference = typeof trigger.meta.eventId === 'string' ? eventRef(trigger.meta.eventId) : `trigger:${trigger.id}`
+        const text = this.triggerText(trigger)
+        const ref = typeof trigger.meta.eventId === 'string' ? eventRef(trigger.meta.eventId) : `trigger:${trigger.id}`
+        const kind: WorkerInput['kind'] = trigger.meta.attentionReply === true
+          ? 'attention_reply'
+          : (requirementsVersion ? 'follow' : 'event')
         inputs.push({
-          id: input.id, text: this.triggerText(trigger), kind: requirementsVersion ? 'follow' : 'event', ref: reference,
-          ...(requirementsVersion ? { requirementsVersion } : {}),
+          id: input.id,
+          attemptId: key('attempt', row.id, input.id, String(row.activeGeneration)),
+          text,
+          kind,
+          ref,
+          ...(requirementsVersion !== undefined ? { requirementsVersion } : {}),
         })
-      } else if (input.kind === 'text') {
-        inputs.push({ id: input.id, text: input.text, kind: 'note', ref: `input:${ticket.id}:${input.id}` })
+      } else if (input.kind === 'text' || input.kind === 'resumed') {
+        const text = input.kind === 'text'
+          ? input.text
+          : `恢复工单执行，请结合补充消息 ${eventRef(this.store.triggers.get(input.triggerId)?.meta.eventId as string ?? input.triggerId)} 继续。`
+        inputs.push({
+          id: input.id,
+          attemptId: key('attempt', row.id, input.id, String(row.activeGeneration)),
+          text,
+          kind: 'note',
+          ref: `input:${row.id}:${input.id}`,
+        })
       }
     }
     return inputs
   }
 
-  markInputsDelivered(id: string, assignmentId: string, inputIds: string[]): void {
-    this.store.atomic(() => {
-      const ticket = this.require(id)
-      if (this.active(ticket)?.id === assignmentId) this.updateInputs(ticket, assignmentId, inputIds)
+  markInputsDelivered(
+    id: string,
+    assignmentId: string,
+    generation: number,
+    inputIds: readonly string[],
+    hostTurnId?: string,
+  ): boolean {
+    if (!inputIds.length) return false
+    return this.store.atomic(() => {
+      const row = this.requireTicket(id)
+      const handle = this.activeHandle(row)
+      if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return false
+      const core = this.coreTicket(row)
+      this.engine.inputsDelivered(core.id, assignmentId, [...inputIds])
+      this.engine.inputsRead(core.id, [...inputIds])
+      if (hostTurnId && !handle.hostTurnId) {
+        this.saveTurnRecord(handle.assignmentId, hostTurnId, row.requirementsVersion)
+        this.store.saveWorkerHandle({
+          ...handle,
+          hostTurnId,
+          requirementsVersion: row.requirementsVersion,
+        })
+      }
+      if (!this.coreTicket(row).undelivered.length) this.store.delivered(assignmentId)
+      this.store.updateTicketIndex({ ...row, updatedAt: this.now() })
+      return true
     })
   }
 
-  /** @author Pjh 续问只进入工单的逻辑 Thread，改成写入权限时等待旧执行确认退出。 */
-  follow({ opId, id, text, mode }: { opId: string; id: string; text: string; mode?: Mode }): TicketView {
-    const ticketId = this.require(id).id
+  private ensurePendingAssignmentForResume(core: Ticket, reason: string): void {
+    const latest = latestAssignment(core)
+    if (latest?.state === 'pending') return
+    if (core.ended) return
+    if (runningAssignment(core)) {
+      this.engine.report(core.id, { state: 'failed', summary: reason })
+      this.engine.retryTicket(core.id)
+    }
+  }
+
+  follow({
+    opId,
+    id,
+    text,
+    mode,
+  }: {
+    opId: string
+    id: string
+    text: string
+    mode?: AccessMode | 'read'
+  }): TicketView {
+    const initial = this.requireTicket(id)
+    const ticketId = initial.id
     this.operation(opId, `follow:${ticketId}`, () => {
       requiredText(text, '补充要求')
-      const ticket = this.require(ticketId)
-      if (ticket.status === 'cancelled' || ticket.status === 'cancel_requested') throw new Error(`工单 ${ticket.id} 已撤回执行授权`)
-      if (mode !== undefined && !['read', 'write'].includes(mode)) throw new Error('工单模式无效')
-      const nextMode = mode ?? ticket.mode
-      if (ticket.role === 'analysis' && nextMode === 'write') throw new Error('分析角色只允许读取')
-      const eventId = key('follow', opId)
-      const thread = localThread(ticket.id)
-      const trigger = this.trigger(key('trigger', eventId), [thread], '', eventId, true)
-      this.saveEvent({ id: eventId, workspace: ticket.workspace, source: 'user', summary: bounded(text), text, at: now() }, [thread])
-      this.engine.receive(trigger)
-      this.db.prepare('INSERT INTO sa_requirements VALUES (?, ?, ?, ?)')
-        .run(ticket.id, ++ticket.requirementsVersion, trigger.id, nextMode)
-      const assignment = this.active(ticket)
-      if (assignment && assignment.mode !== nextMode && !stopRequested.has(ticket.status) && ticket.status !== 'needs_reconcile') {
-        ticket.status = 'pause_requested'
-        ticket.stopTarget = 'queued'
-        ticket.waitReason = '等待旧执行退出并重新取得执行权限'
-      } else if (!assignment && ['completed', 'failed'].includes(ticket.status)) {
-        ticket.status = 'queued'
-        ticket.waitReason = null
+      const row = this.requireTicket(ticketId)
+      if (row.status === 'cancelled' || row.status === 'cancel_requested') {
+        throw new Error(`工单 ${row.id} 已撤回执行授权`)
       }
-      ticket.mode = nextMode
-      ticket.reportId = null
-      ticket.summary = null
-      this.saveTicket(ticket)
+      const nextMode = mode !== undefined ? parseAccessMode(mode) : row.accessMode
+      if ((row.role === 'reviewer' || row.role === 'router' || row.role === 'watchdog') && nextMode !== 'live_read') {
+        throw new Error('只读角色仅允许 live_read 模式')
+      }
+      const core = this.coreTicket(row)
+      const activeHandle = this.activeHandle(row)
+      const needsRestart = !activeHandle || row.status === 'paused' || row.status === 'failed' || row.status === 'waiting'
+      if (needsRestart) {
+        this.ensurePendingAssignmentForResume(core, '补充要求触发重新入池')
+      }
+      const eventId = key('follow', opId)
+      const originTrigger = this.store.triggers.get(core.origin.triggerId)
+      const thread = localThread(row.id)
+      const trigger = this.makeTrigger({
+        id: key('trigger', eventId),
+        threads: [thread],
+        text: '',
+        eventId,
+        human: true,
+        channel: originTrigger?.channel ?? core.channels[0],
+      })
+      this.saveEventRecord({
+        id: eventId,
+        workspace: row.workspaceDir,
+        source: 'user',
+        summary: bounded(text),
+        text,
+        at: this.now(),
+      }, [thread])
+      this.engine.receive(trigger)
+      const nextVersion = row.requirementsVersion + 1
+      this.appendRequirement(row.id, { version: nextVersion, triggerId: trigger.id, mode: nextMode })
+
+      let nextStatus = row.status
+      let stopTarget = row.stopTarget
+      let waitReason = row.waitReason
+      if (
+        activeHandle
+        && (row.status === 'running' || row.status === 'verifying' || row.status === 'launching')
+        && activeHandle.accessMode !== nextMode
+        && !STOP_REQUESTED_STATUSES.has(row.status)
+      ) {
+        nextStatus = 'pause_requested'
+        stopTarget = 'queued'
+        waitReason = '等待旧执行退出并按新访问模式重新入池'
+      } else if (['completed', 'failed', 'paused', 'waiting'].includes(row.status)) {
+        nextStatus = 'queued'
+        waitReason = null
+      }
+
+      this.store.updateTicketIndex({
+        ...row,
+        accessMode: nextMode,
+        status: nextStatus,
+        requirementsVersion: nextVersion,
+        stopTarget,
+        waitReason,
+        summary: null,
+        latestReportId: null,
+        updatedAt: this.now(),
+      })
       return ticketId
     })
-    return this.view(this.require(ticketId))
+    return this.view(this.requireTicket(ticketId))
   }
 
-  /** @author Pjh 暂停或取消即时撤销继续授权，已持有的槽与写入占用等执行端确认后释放。 */
   control({ opId, id, action }: { opId: string; id: string; action: ControlAction }): TicketView {
-    const ticketId = this.require(id).id
+    const initial = this.requireTicket(id)
+    const ticketId = initial.id
     this.operation(opId, `control:${ticketId}:${action}`, () => {
-      const ticket = this.require(ticketId)
-      const active = this.active(ticket)
+      const row = this.requireTicket(ticketId)
+      const activeHandle = this.activeHandle(row)
       if (action === 'resume') {
-        if (active || !['paused', 'failed'].includes(ticket.status)) {
-          if (ticket.status === 'queued' || ticket.status === 'running') return ticketId
-          throw new Error(`工单 ${ticket.id} 当前无法继续，状态为 ${ticket.status}`)
+        if (activeHandle || !['paused', 'failed', 'needs_reconcile'].includes(row.status)) {
+          if (row.status === 'queued' || row.status === 'running' || row.status === 'launching') return ticketId
+          throw new Error(`工单 ${row.id} 当前无法继续，状态为 ${row.status}`)
         }
-        ticket.status = 'queued'
-        ticket.waitReason = null
-      } else if (action === 'pause' || action === 'cancel') {
-        if (['cancelled', 'completed', 'cancel_requested'].includes(ticket.status)
-          || (ticket.status === 'failed' && action === 'pause')) return ticketId
+        const core = this.coreTicket(row)
+        if (!this.policy.revalidate(core.mandate)) {
+          throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
+        }
+        this.ensurePendingAssignmentForResume(core, '人工恢复工单')
+        this.store.updateTicketIndex({
+          ...row,
+          status: 'queued',
+          waitReason: null,
+          updatedAt: this.now(),
+        })
+        return ticketId
+      }
+
+      if (action === 'pause' || action === 'cancel') {
+        if (
+          ['cancelled', 'completed', 'cancel_requested'].includes(row.status)
+          || (row.status === 'failed' && action === 'pause')
+        ) {
+          return ticketId
+        }
         const target = action === 'cancel' ? 'cancelled' : 'paused'
-        if (active) {
-          ticket.status = action === 'cancel' ? 'cancel_requested' : 'pause_requested'
-          ticket.stopTarget = target
-          ticket.waitReason = '等待执行轮与后台工作退出'
-        } else {
-          ticket.status = target
-          ticket.waitReason = null
-          if (target === 'cancelled') this.engine.stopTicket(ticket.coreId, '用户取消')
+        if (activeHandle) {
+          this.store.updateTicketIndex({
+            ...row,
+            status: action === 'cancel' ? 'cancel_requested' : 'pause_requested',
+            stopTarget: target,
+            waitReason: '等待执行轮中断并确认 Quiescence 后释放租约',
+            updatedAt: this.now(),
+          })
+          return ticketId
         }
-      } else throw new Error('工单控制动作无效')
-      this.saveTicket(ticket)
-      return ticketId
+        if (target === 'cancelled') {
+          this.engine.stopTicket(row.coreId, '用户取消')
+          this.store.releaseLease(row.id)
+        }
+        this.store.updateTicketIndex({
+          ...row,
+          status: target,
+          stopTarget: null,
+          waitReason: null,
+          updatedAt: this.now(),
+        })
+        return ticketId
+      }
+      throw new Error('工单控制动作无效')
     })
-    return this.view(this.require(ticketId))
+    return this.view(this.requireTicket(ticketId))
   }
 
-  private finishAssignment(ticket: LocalTicket, assignment: AssignmentView, status: AssignmentView['status'], reason: string): void {
-    this.saveAssignment({ ...assignment, status, endedAt: now() })
-    this.engine.report(ticket.coreId, { state: 'failed', summary: reason })
-    // Engine 保留同一工单并生成待派发的下一执行。只有本机状态重新进入队列时才消费它。
-    this.engine.retryTicket(ticket.coreId)
+  private endCoreAssignmentAndRetry(coreId: string, handle: WorkerHandleRow, status: AssignmentStatus, reason: string): void {
+    this.store.saveWorkerHandle({ ...handle, status, endedAt: this.now() })
+    const core = this.store.tickets.get(coreId)
+    if (core && !core.ended && runningAssignment(core)?.id === handle.assignmentId) {
+      this.engine.report(coreId, { state: 'failed', summary: reason })
+      this.engine.retryTicket(coreId)
+    }
   }
 
-  confirmStopped(id: string, assignmentId: string): TicketView {
+  confirmStopped(id: string, assignmentId: string, generation: number): TicketView {
     return this.store.atomic(() => {
-      const ticket = this.require(id)
-      const assignment = this.active(ticket)
-      const target = ticket.stopTarget
-      if (!assignment || assignment.id !== assignmentId || !target) return this.view(ticket)
+      const row = this.requireTicket(id)
+      const handle = this.activeHandle(row)
+      const target = row.stopTarget
+      if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation || !target) {
+        return this.view(row)
+      }
       if (target === 'cancelled') {
-        this.saveAssignment({ ...assignment, status: 'stopped', endedAt: now() })
-        this.engine.stopTicket(ticket.coreId, '用户取消')
-      } else this.finishAssignment(ticket, assignment, 'stopped', target === 'paused' ? '用户暂停' : '执行权限变更')
-      ticket.status = target
-      ticket.stopTarget = null
-      ticket.waitReason = null
-      this.saveTicket(ticket)
-      return this.view(ticket)
+        this.store.saveWorkerHandle({ ...handle, status: 'stopped', endedAt: this.now() })
+        this.engine.stopTicket(row.coreId, '用户取消')
+      } else {
+        this.endCoreAssignmentAndRetry(
+          row.coreId,
+          handle,
+          'stopped',
+          target === 'paused' ? '用户暂停' : '访问模式变更重启',
+        )
+      }
+      this.store.releaseLease(row.id, assignmentId)
+      this.store.updateTicketIndex({
+        ...row,
+        status: target,
+        activeAssignmentId: target === 'queued' ? null : row.activeAssignmentId,
+        launchAttemptId: null,
+        stopTarget: null,
+        waitReason: null,
+        updatedAt: this.now(),
+      })
+      return this.view(this.requireTicket(row.id))
     })
   }
 
-  confirmInterrupted(id: string, assignmentId: string, reason: string): TicketView {
+  confirmInterrupted(id: string, assignmentId: string, generation: number, reason: string): TicketView {
     return this.store.atomic(() => {
-      const ticket = this.require(id)
-      if (ticket.stopTarget) return this.confirmStopped(id, assignmentId)
-      const assignment = this.active(ticket)
-      if (!assignment || assignment.id !== assignmentId) return this.view(ticket)
-      this.finishAssignment(ticket, assignment, 'interrupted', reason)
-      ticket.status = 'queued'
-      ticket.waitReason = reason
-      this.saveTicket(ticket)
-      return this.view(ticket)
+      const row = this.requireTicket(id)
+      if (row.stopTarget) return this.confirmStopped(id, assignmentId, generation)
+      const handle = this.activeHandle(row)
+      if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
+      this.endCoreAssignmentAndRetry(row.coreId, handle, 'interrupted', reason)
+      this.store.releaseLease(row.id, assignmentId)
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'queued',
+        activeAssignmentId: null,
+        launchAttemptId: null,
+        waitReason: reason,
+        updatedAt: this.now(),
+      })
+      return this.view(this.requireTicket(row.id))
     })
   }
 
-  progress(id: string, progress: ProgressInput): TicketView {
+  progress(id: string, input: ProgressInput): TicketView {
     return this.store.atomic(() => {
-      const ticket = this.require(id)
-      const assignment = this.active(ticket)
-      if (!assignment || (progress.assignmentId && assignment.id !== progress.assignmentId)
-        || stopRequested.has(ticket.status) || ticket.status === 'needs_reconcile') return this.view(ticket)
-      if (progress.checkpoint !== undefined || progress.evidence !== undefined) {
-        ticket.checkpointAt = now()
-        const summary = progress.checkpoint ?? ticket.summary ?? '执行检查点'
-        const { id: assignmentId, threadId, turnId, requirementsVersion } = assignment
+      const row = this.requireTicket(id)
+      const handle = this.activeHandle(row)
+      if (
+        !handle
+        || handle.assignmentId !== input.assignmentId
+        || handle.generation !== input.generation
+        || STOP_REQUESTED_STATUSES.has(row.status)
+        || ['needs_reconcile', 'verifying'].includes(row.status)
+      ) {
+        return this.view(row)
+      }
+      let summary = row.summary
+      let latestReportId = row.latestReportId
+      let checkpointAt = row.checkpointAt
+      if (input.checkpoint !== undefined || input.evidence !== undefined) {
+        checkpointAt = this.now()
+        const fullSummary = input.checkpoint ?? row.summary ?? '执行检查点'
         const reportId = randomUUID()
         this.saveReport({
-          id: reportId, ticketId: ticket.id, assignmentId, threadId, turnId, requirementsVersion,
-          summary, accepted: false, state: 'progress', at: ticket.checkpointAt,
-        }, evidenceList(progress.evidence))
-        ticket.summary = bounded(summary)
-        ticket.reportId = reportId
+          id: reportId,
+          ticketId: row.id,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          threadId: handle.hostSessionId,
+          turnId: handle.hostTurnId,
+          requirementsVersion: handle.requirementsVersion,
+          summary: fullSummary,
+          accepted: false,
+          state: 'progress',
+          at: checkpointAt,
+        }, evidenceList(input.evidence))
+        summary = bounded(fullSummary)
+        latestReportId = reportId
+        const core = this.coreTicket(row)
+        if (!core.ended && runningAssignment(core)?.id === handle.assignmentId) {
+          this.engine.report(core.id, { state: 'progress', summary: fullSummary })
+        }
       }
-      if (progress.waitReason !== undefined) {
-        ticket.waitReason = progress.waitReason
-        ticket.status = progress.waitReason ? 'waiting' : 'running'
-      }
-      this.saveTicket(ticket)
-      return this.view(ticket)
+      this.store.updateTicketIndex({
+        ...row,
+        summary,
+        latestReportId,
+        checkpointAt,
+        updatedAt: this.now(),
+      })
+      return this.view(this.requireTicket(row.id))
     })
   }
 
-  private saveReport(report: ReportRecord, evidence: unknown[]): boolean {
-    const stored = this.db.prepare('INSERT OR IGNORE INTO sa_local_report VALUES (?, ?, ?)')
-      .run(report.id, report.assignmentId, JSON.stringify(report))
-    if (stored.changes !== 1) return false
-    const insert = this.db.prepare('INSERT INTO sa_local_evidence VALUES (?, ?, ?)')
-    for (const [position, value] of evidence.entries()) insert.run(report.id, position, JSON.stringify(value) ?? 'null')
-    return true
+  raiseAttention(input: {
+    id: string
+    assignmentId: string
+    generation: number
+    kind: AttentionKind
+    prompt: string
+    options?: readonly string[]
+    dirtyWorktree?: boolean
+    expiresAt?: string
+  }): AttentionRecord {
+    requiredText(input.prompt, '提问或审批内容')
+    return this.store.atomic(() => {
+      const row = this.requireTicket(input.id)
+      const handle = this.activeHandle(row)
+      if (
+        !handle
+        || handle.assignmentId !== input.assignmentId
+        || handle.generation !== input.generation
+        || (row.status !== 'running' && row.status !== 'waiting')
+        || row.stopTarget !== null
+      ) {
+        throw new Error(`工单 ${row.id} 当前执行代次已变更，拒绝创建 Attention`)
+      }
+      const previous = this.store.getPendingAttentionForTicket(row.id)
+      const at = this.now()
+      if (previous) {
+        this.store.saveAttention({ ...previous, status: 'withdrawn', resolvedAt: at })
+      }
+      const core = this.coreTicket(row)
+      this.engine.report(core.id, { state: 'waiting', summary: input.prompt, question: input.prompt })
+      const reply = this.engine.reply({
+        purpose: 'attention',
+        ticketId: core.id,
+        question: input.prompt,
+        text: input.prompt,
+      })
+      this.store.markOutboxImmediate(reply.id)
+      const coreAfter = this.coreTicket(row)
+      const coreAttentionId = coreAfter.attention?.id ?? null
+      this.engine.turnEnded(core.id, handle.assignmentId)
+
+      const record: AttentionRecord = {
+        id: randomUUID(),
+        coreAttentionId,
+        ticketId: row.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: input.kind,
+        prompt: input.prompt,
+        options: input.options ? [...input.options] : null,
+        status: 'pending',
+        response: null,
+        createdAt: at,
+        resolvedAt: null,
+        expiresAt: input.expiresAt ?? null,
+      }
+      this.store.saveAttention(record)
+
+      const keepDirtyWriteLease = row.accessMode === 'write' && input.dirtyWorktree !== false
+      if (keepDirtyWriteLease) {
+        this.store.markLeaseDirty(row.id, handle.assignmentId, handle.generation, true)
+      } else {
+        this.store.releaseLease(row.id, handle.assignmentId)
+      }
+      this.store.saveWorkerHandle({ ...handle, status: 'waiting' })
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'waiting',
+        waitReason: keepDirtyWriteLease ? `等待人类处理 Attention (${reply.id})；脏工作树写锁保留` : `等待人类处理 Attention (${reply.id})`,
+        summary: bounded(input.prompt),
+        updatedAt: at,
+      })
+      return record
+    })
   }
 
-  /** @author Pjh 复核当前工单、执行代次、线程、轮次与要求版本，过期回报只进入历史。 */
-  complete(id: string, report: ReportInput): TicketView {
+  resolveAttention(input: {
+    opId: string
+    attentionId: string
+    reply?: string
+    allow?: boolean
+  }): TicketView {
+    const attention = this.store.getAttention(input.attentionId)
+    if (!attention) throw new Error(`找不到 Attention ${input.attentionId}`)
+    const ticketId = attention.ticketId
+
+    this.operation(input.opId, `attention-resolve:${attention.id}`, () => {
+      const current = this.store.getAttention(input.attentionId)
+      if (!current) throw new Error(`找不到 Attention ${input.attentionId}`)
+      if (current.status !== 'pending') {
+        throw new Error(`Attention ${current.id} 状态为 ${current.status}，无法重复处理`)
+      }
+      const row = this.requireTicket(current.ticketId)
+      let answerText = input.reply?.trim() ?? ''
+      if (!answerText && current.kind === 'approval') {
+        answerText = input.allow ? '已批准继续执行' : '已拒绝该敏感操作'
+      }
+      if (current.kind === 'question' && !answerText) throw new Error('提问类 Attention 需要提供回复正文')
+
+      const at = this.now()
+      this.store.saveAttention({
+        ...current,
+        status: 'resolved',
+        response: { ...(input.allow !== undefined ? { allow: input.allow } : {}), reply: answerText },
+        resolvedAt: at,
+      })
+
+      const core = this.coreTicket(row)
+      if (!core.ended && runningAssignment(core)) {
+        this.engine.report(core.id, { state: 'progress', summary: `人类已响应: ${answerText}`, question: null })
+        this.engine.report(core.id, { state: 'failed', summary: 'Attention 已回复，等待下一代次重新入池' })
+        this.engine.retryTicket(core.id)
+      }
+
+      const handle = this.store.getWorkerHandle(current.assignmentId)
+      if (handle && handle.status === 'waiting') {
+        this.store.saveWorkerHandle({ ...handle, status: 'stopped', endedAt: at })
+      }
+
+      const eventId = key('attention-reply-event', input.opId)
+      const originTrigger = this.store.triggers.get(core.origin.triggerId)
+      const thread = localThread(row.id)
+      const trigger: Trigger = {
+        id: key('trigger', eventId),
+        source: originTrigger?.source ?? `local:${row.surface}`,
+        threads: [thread],
+        text: '',
+        human: true,
+        at,
+        actor: { source: originTrigger?.source ?? `local:${row.surface}`, id: 'owner' },
+        addressed: 'direct',
+        ...(originTrigger?.channel ? { channel: originTrigger.channel } : {}),
+        meta: { eventId, attentionId: current.id, attentionReply: true },
+      }
+      this.saveEventRecord({
+        id: eventId,
+        workspace: row.workspaceDir,
+        source: 'user',
+        summary: bounded(answerText),
+        text: answerText,
+        at,
+      }, [thread])
+      this.engine.receive(trigger)
+
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'queued',
+        launchAttemptId: null,
+        waitReason: null,
+        updatedAt: at,
+      })
+      return row.id
+    })
+
+    return this.view(this.requireTicket(ticketId))
+  }
+
+  private beginVerification(id: string, report: ReportInput): {
+    proceed: boolean
+    handle?: WorkerHandleRow
+    row: TicketIndexRow
+  } {
     requiredText(report.assignmentId, '执行记录')
-    requiredText(report.threadId, '执行线程')
-    requiredText(report.turnId, '执行轮')
+    if (!Number.isSafeInteger(report.generation) || report.generation < 1) throw new Error('执行代次无效')
     if (!Number.isSafeInteger(report.requirementsVersion) || report.requirementsVersion < 1) throw new Error('回报的要求版本无效')
     requiredText(report.summary, '回报摘要')
+
     return this.store.atomic(() => {
-      const ticket = this.require(id)
-      const assignment = this.assignment(report.assignmentId)
-      if (!assignment || assignment.ticketId !== ticket.id) throw new Error(`回报的执行记录不属于工单 ${ticket.id}`)
+      const row = this.requireTicket(id)
+      const handle = this.store.getWorkerHandle(report.assignmentId)
+      if (!handle || handle.ticketId !== row.id) throw new Error(`回报的执行记录不属于工单 ${row.id}`)
       const evidence = evidenceList(report.evidence)
-      const valid = ['running', 'waiting', 'needs_reconcile'].includes(ticket.status) && !ticket.stopTarget
-        && assignment.status === 'running' && ticket.assignmentId === assignment.id
-        && report.threadId === assignment.threadId && report.turnId === assignment.turnId
-        && report.requirementsVersion === assignment.requirementsVersion && report.requirementsVersion === ticket.requirementsVersion
-      const accepted = valid && report.accepted === true
-      const { evidence: _evidence, ...metadata } = report
-      const state = valid ? (accepted ? 'completed' : 'rejected') : 'stale'
-      const reportId = key('report', assignment.id, report.threadId, report.turnId, String(report.requirementsVersion),
-        report.summary, JSON.stringify(evidence), String(report.accepted))
-      const previous = this.report(reportId)
-      if (previous && !(previous.state === 'stale' && valid)) return this.view(ticket)
-      // 回报比确认回执先到时，两条记录各自保留其接收时可证实的状态。
+      const turnConsistent = !handle.hostTurnId || !report.turnId || report.turnId === handle.hostTurnId
+      const valid = (row.status === 'running' || row.status === 'waiting')
+        && row.stopTarget === null
+        && (handle.status === 'running' || handle.status === 'waiting')
+        && row.activeAssignmentId === handle.assignmentId
+        && report.generation === handle.generation
+        && report.generation === row.activeGeneration
+        && report.requirementsVersion === handle.requirementsVersion
+        && report.requirementsVersion === row.requirementsVersion
+        && turnConsistent
+
+      const effectiveTurnId = report.turnId ?? handle.hostTurnId ?? null
+      const effectiveThreadId = report.threadId ?? handle.hostSessionId
+      let reportState: ReportRecord['state'] = 'stale'
+      if (valid) reportState = report.accepted ? 'completed' : 'rejected'
+      const reportId = key(
+        'report',
+        handle.assignmentId,
+        String(handle.generation),
+        effectiveThreadId,
+        effectiveTurnId ?? '',
+        String(report.requirementsVersion),
+        report.summary,
+        JSON.stringify(evidence),
+        String(report.accepted),
+        reportState,
+      )
+      const previous = this.getReport(reportId)
+      if (previous && !(previous.state === 'stale' && valid)) return { proceed: false, row }
       const storedId = previous ? key('reconciled-report', reportId) : reportId
-      if (!this.saveReport({ ...metadata, id: storedId, ticketId: ticket.id, accepted, state, at: now() }, evidence) || !valid) {
-        return this.view(ticket)
+
+      if (!valid) {
+        this.saveReport({
+          id: storedId,
+          ticketId: row.id,
+          assignmentId: handle.assignmentId,
+          generation: report.generation,
+          threadId: effectiveThreadId,
+          turnId: effectiveTurnId,
+          requirementsVersion: report.requirementsVersion,
+          summary: report.summary,
+          accepted: false,
+          state: 'stale',
+          at: this.now(),
+        }, evidence)
+        return { proceed: false, row: this.requireTicket(row.id) }
       }
-      if (accepted) {
-        this.engine.report(ticket.coreId, { state: 'ready', summary: report.summary })
-        this.saveAssignment({ ...assignment, status: 'completed', endedAt: now() })
-      } else this.finishAssignment(ticket, assignment, 'failed', report.summary)
-      ticket.status = accepted ? 'completed' : 'failed'
-      ticket.summary = bounded(report.summary)
-      ticket.waitReason = accepted ? null : '结果待回修'
-      ticket.reportId = storedId
-      ticket.checkpointAt = now()
-      this.saveTicket(ticket)
-      return this.view(ticket)
-    })
-  }
 
-  fail(id: string, reason: string, assignmentId?: string): TicketView {
-    return this.store.atomic(() => {
-      const ticket = this.require(id)
-      const assignment = this.active(ticket)
-      if (terminal.has(ticket.status) || ticket.status === 'paused' || (assignmentId && assignment?.id !== assignmentId)) return this.view(ticket)
-      if (assignment && ticket.stopTarget) return this.confirmStopped(ticket.id, assignment.id)
-      if (assignment) this.finishAssignment(ticket, assignment, 'failed', reason)
-      ticket.status = 'failed'
-      ticket.waitReason = reason
-      this.saveTicket(ticket)
-      return this.view(ticket)
-    })
-  }
+      let updatedHandle = handle
+      if (report.turnId && !handle.hostTurnId) {
+        this.saveTurnRecord(handle.assignmentId, report.turnId, report.requirementsVersion)
+        updatedHandle = { ...handle, hostTurnId: report.turnId }
+        this.store.saveWorkerHandle(updatedHandle)
+      }
 
-  needsReconcile(id: string, reason: string, assignmentId?: string): TicketView {
-    return this.store.atomic(() => {
-      const ticket = this.require(id)
-      if (terminal.has(ticket.status) || ticket.status === 'paused'
-        || (assignmentId && this.active(ticket)?.id !== assignmentId)) return this.view(ticket)
-      ticket.status = 'needs_reconcile'
-      ticket.waitReason = reason
-      this.saveTicket(ticket)
-      return this.view(ticket)
-    })
-  }
+      if (!report.accepted) {
+        this.saveReport({
+          id: storedId,
+          ticketId: row.id,
+          assignmentId: updatedHandle.assignmentId,
+          generation: updatedHandle.generation,
+          threadId: effectiveThreadId,
+          turnId: effectiveTurnId,
+          requirementsVersion: report.requirementsVersion,
+          summary: report.summary,
+          accepted: false,
+          state: 'rejected',
+          at: this.now(),
+        }, evidence)
+        this.endCoreAssignmentAndRetry(row.coreId, updatedHandle, 'failed', report.summary)
+        this.store.releaseLease(row.id, updatedHandle.assignmentId)
+        this.store.updateTicketIndex({
+          ...row,
+          status: 'failed',
+          summary: bounded(report.summary),
+          waitReason: '执行方自行报告结果待回修',
+          latestReportId: storedId,
+          checkpointAt: this.now(),
+          updatedAt: this.now(),
+        })
+        return { proceed: false, row: this.requireTicket(row.id) }
+      }
 
-  subscribe({ opId, id, topic }: { opId: string; id: string; topic: string }): TicketView {
-    const ticketId = this.require(id).id
-    requiredText(topic, '事件主题')
-    this.operation(opId, `subscribe:${ticketId}:${topic}`, () => {
-      const ticket = this.require(ticketId)
-      if (terminal.has(ticket.status) || ticket.status === 'cancel_requested') throw new Error(`工单 ${ticket.id} 已结束`)
-      this.engine.followForContext(ticket.coreId, topicThread(ticket.workspace, topic))
-      return ticketId
-    })
-    return this.view(this.require(ticketId))
-  }
-
-  /** @author Pjh 由已通过项目规则的事件触发订阅分发或只读路由，每个事件只记录一次。 */
-  event(input: {
-    opId: string; workspace: string; topic: string; summary: string; text?: string; tasks?: TaskInput[]
-  }): { ref: string; tickets: TicketView[]; route: boolean } {
-    const workspace = this.workspace(input.workspace)
-    requiredText(input.topic, '事件主题')
-    const result = this.operation(input.opId, `event:${workspace}:${input.topic}`, () => {
-      requiredText(input.summary, '事件摘要')
-      const id = key('event', input.opId)
-      const thread = topicThread(workspace, input.topic)
-      const triggerId = key('trigger', id)
-      this.saveEvent({
-        id, workspace, source: 'event', topic: input.topic, summary: bounded(input.summary),
-        text: input.text ?? input.summary, triggerId, at: now(),
-      }, [thread])
-      this.engine.receive(this.trigger(triggerId, [thread], '', id, false))
-      const fanout = this.store.triggers.disposition(triggerId)?.fanout ?? []
-      const subscribed = fanout.flatMap(coreId => {
-        const ticket = this.byCore(coreId)
-        return ticket ? [ticket.id] : []
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'verifying',
+        waitReason: '正在确认进程静默与交付验收门禁',
+        updatedAt: this.now(),
       })
-      this.engine.decide(triggerId, { kind: 'ignore', reason: subscribed.length ? '转交已订阅的工单' : '等候本机 Router 路由' })
-      if (subscribed.length) return { id, ticketIds: subscribed, route: false }
-      if (input.tasks?.length) return { id, ticketIds: this.createTickets(workspace, id, input.tasks, true), route: false }
-      return { id, ticketIds: [], route: true }
+      return { proceed: true, handle: updatedHandle, row: this.requireTicket(row.id) }
     })
-    const ticketIds = result.route ? this.eventTickets(result.id) : result.ticketIds
-    return { ref: eventRef(result.id), tickets: ticketIds.map(id => this.view(this.require(id))), route: result.route && !ticketIds.length }
   }
 
-  private report(id: string): ReportRecord | undefined {
-    const row = this.db.prepare('SELECT value FROM sa_local_report WHERE id=?').get(id)
-    return row && JSON.parse(String(row.value)) as ReportRecord
+  /** @author Pjh 有序完工三条件：[1] 身份代次 CAS -> [2] confirmQuiescence 静默确权 -> [3] 验收门禁 -> 原子解锁。 */
+  async verifyAndComplete(
+    id: string,
+    report: ReportInput,
+    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
+  ): Promise<TicketView> {
+    const start = this.beginVerification(id, report)
+    if (!start.proceed || !start.handle) return this.view(start.row)
+    const handle = start.handle
+    const adapter = adapters[handle.adapter]
+
+    const quiescence: QuiescenceState = adapter
+      ? await adapter.confirmQuiescence({
+        adapter: handle.adapter,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        hostSessionId: handle.hostSessionId,
+        hostTurnId: handle.hostTurnId,
+        pgid: handle.pgid,
+      })
+      : { quiescent: true }
+
+    if (!quiescence.quiescent) {
+      const pidText = quiescence.remainingPids?.length ? ` [${quiescence.remainingPids.join(',')}]` : ''
+      return this.needsReconcile(
+        start.row.id,
+        `静默确权未通过: ${quiescence.reason ?? '仍有活跃子进程'}${pidText}`,
+        handle.assignmentId,
+        handle.generation,
+      )
+    }
+
+    const stillVerifying = this.store.getTicketIndex(start.row.id)
+    if (
+      !stillVerifying
+      || stillVerifying.status !== 'verifying'
+      || stillVerifying.activeAssignmentId !== handle.assignmentId
+      || stillVerifying.activeGeneration !== handle.generation
+      || stillVerifying.stopTarget !== null
+    ) {
+      return this.view(stillVerifying ?? start.row)
+    }
+
+    const evidence = evidenceList(report.evidence)
+    const gate = await this.landingGate({
+      ticketId: stillVerifying.id,
+      assignmentId: handle.assignmentId,
+      generation: handle.generation,
+      accessMode: handle.accessMode,
+      gitDeliveryMode: stillVerifying.gitDeliveryMode,
+      repoCommonDir: stillVerifying.repoCommonDir,
+      workspaceDir: stillVerifying.workspaceDir,
+      summary: report.summary,
+      evidence,
+    })
+
+    return this.store.atomic(() => {
+      const fresh = this.requireTicket(stillVerifying.id)
+      const currentHandle = this.store.getWorkerHandle(handle.assignmentId)
+      if (
+        fresh.status !== 'verifying'
+        || fresh.activeAssignmentId !== handle.assignmentId
+        || fresh.activeGeneration !== handle.generation
+        || fresh.requirementsVersion !== report.requirementsVersion
+        || fresh.stopTarget !== null
+        || !currentHandle
+      ) {
+        return this.view(fresh)
+      }
+
+      const at = this.now()
+      const mergedEvidence = [...evidence, ...(gate.evidence ?? [])]
+      const finalSummary = gate.summary ? `${report.summary}（${gate.summary}）` : report.summary
+      const reportId = key(
+        'report',
+        currentHandle.assignmentId,
+        String(currentHandle.generation),
+        report.threadId ?? currentHandle.hostSessionId,
+        report.turnId ?? currentHandle.hostTurnId ?? '',
+        String(report.requirementsVersion),
+        finalSummary,
+        String(gate.passed),
+      )
+
+      if (!gate.passed) {
+        this.saveReport({
+          id: reportId,
+          ticketId: fresh.id,
+          assignmentId: currentHandle.assignmentId,
+          generation: currentHandle.generation,
+          threadId: report.threadId ?? currentHandle.hostSessionId,
+          turnId: report.turnId ?? currentHandle.hostTurnId,
+          requirementsVersion: report.requirementsVersion,
+          summary: finalSummary,
+          accepted: false,
+          state: 'rejected',
+          at,
+        }, mergedEvidence)
+        this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'failed', finalSummary)
+
+        const canAutoRetry = fresh.gateRetries < this.maxGateRetries
+        if (fresh.accessMode === 'write') {
+          this.store.markLeaseDirty(fresh.id, currentHandle.assignmentId, currentHandle.generation, true)
+        } else {
+          this.store.releaseLease(fresh.id, currentHandle.assignmentId)
+        }
+        this.store.updateTicketIndex({
+          ...fresh,
+          status: canAutoRetry ? 'queued' : 'failed',
+          gateRetries: fresh.gateRetries + 1,
+          waitReason: canAutoRetry ? `验收门禁未通过，已安排升代重试: ${finalSummary}` : `验收门禁未通过: ${finalSummary}`,
+          summary: bounded(finalSummary),
+          latestReportId: reportId,
+          checkpointAt: at,
+          updatedAt: at,
+        })
+        return this.view(this.requireTicket(fresh.id))
+      }
+
+      this.saveReport({
+        id: reportId,
+        ticketId: fresh.id,
+        assignmentId: currentHandle.assignmentId,
+        generation: currentHandle.generation,
+        threadId: report.threadId ?? currentHandle.hostSessionId,
+        turnId: report.turnId ?? currentHandle.hostTurnId,
+        requirementsVersion: report.requirementsVersion,
+        summary: finalSummary,
+        accepted: true,
+        state: 'completed',
+        at,
+      }, mergedEvidence)
+
+      const core = this.coreTicket(fresh)
+      this.engine.report(core.id, { state: 'ready', summary: finalSummary })
+      this.engine.reply({ purpose: 'result', ticketId: core.id, text: finalSummary })
+      this.store.saveWorkerHandle({ ...currentHandle, status: 'completed', endedAt: at })
+      this.store.releaseLease(fresh.id)
+      this.store.updateTicketIndex({
+        ...fresh,
+        status: 'completed',
+        summary: bounded(finalSummary),
+        waitReason: null,
+        latestReportId: reportId,
+        checkpointAt: at,
+        updatedAt: at,
+      })
+      return this.view(this.requireTicket(fresh.id))
+    })
   }
 
-  private chunks(kind: string, value: string) {
+  /** @author Pjh 保留无外部 I/O 场景的便捷完工封装；底层仍强制经由三条件验证管线。 */
+  async complete(id: string, report: ReportInput, adapter?: HostWorkerAdapter): Promise<TicketView> {
+    const adapters = adapter ? { [adapter.adapter]: adapter } : {}
+    return this.verifyAndComplete(id, report, adapters)
+  }
+
+  fail(id: string, reason: string, assignmentId: string, generation: number): TicketView {
+    return this.store.atomic(() => {
+      const row = this.requireTicket(id)
+      const handle = this.activeHandle(row)
+      if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused') return this.view(row)
+      if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
+      if (row.stopTarget) return this.confirmStopped(row.id, assignmentId, generation)
+      this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', reason)
+      this.store.releaseLease(row.id, assignmentId)
+      const core = this.coreTicket(row)
+      if (core.channels[0]) {
+        this.store.enqueueOutbox({
+          id: key('failed-alert', row.id, assignmentId, String(generation)),
+          channel: core.channels[0],
+          kind: 'notice',
+          ticketId: row.id,
+          text: `工单 ${row.id} 失败: ${reason}`,
+        }, true)
+      }
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'failed',
+        waitReason: reason,
+        updatedAt: this.now(),
+      })
+      return this.view(this.requireTicket(row.id))
+    })
+  }
+
+  needsReconcile(id: string, reason: string, assignmentId: string, generation: number): TicketView {
+    return this.store.atomic(() => {
+      const row = this.requireTicket(id)
+      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
+      if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused') return this.view(row)
+      if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
+      if (row.accessMode === 'write') {
+        this.store.markLeaseDirty(row.id, assignmentId, generation, true)
+      }
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'needs_reconcile',
+        waitReason: reason,
+        updatedAt: this.now(),
+      })
+      const core = this.coreTicket(row)
+      if (core.channels[0]) {
+        this.store.enqueueOutbox({
+          id: key('reconcile-alert', row.id, assignmentId, String(generation)),
+          channel: core.channels[0],
+          kind: 'notice',
+          ticketId: row.id,
+          text: `工单 ${row.id} 需人工核对 (${reason})`,
+        }, true)
+      }
+      return this.view(this.requireTicket(row.id))
+    })
+  }
+
+  /** @author Pjh 针对 needs_reconcile 人工核对恢复：确认静默后才允许重试入池或取消放锁。 */
+  async reconcile({
+    opId,
+    id,
+    action,
+    adapters = {},
+  }: {
+    opId: string
+    id: string
+    action: 'retry' | 'cancel'
+    adapters?: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>
+  }): Promise<TicketView> {
+    const initial = this.requireTicket(id)
+    if (initial.status !== 'needs_reconcile') throw new Error(`工单 ${initial.id} 当前状态为 ${initial.status}，无需核对`)
+    const handle = this.store.getWorkerHandle(initial.activeAssignmentId)
+    if (handle) {
+      const adapter = adapters[handle.adapter]
+      if (adapter) {
+        const q = await adapter.confirmQuiescence({
+          adapter: handle.adapter,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          hostSessionId: handle.hostSessionId,
+          hostTurnId: handle.hostTurnId,
+          pgid: handle.pgid,
+        })
+        if (!q.quiescent) throw new Error(`工单 ${initial.id} 仍未静默，禁止恢复释放`)
+      }
+    }
+
+    return this.operation(opId, `reconcile:${initial.id}:${action}`, () => {
+      const row = this.requireTicket(initial.id)
+      const currentHandle = this.store.getWorkerHandle(row.activeAssignmentId)
+      if (action === 'cancel') {
+        if (currentHandle) this.store.saveWorkerHandle({ ...currentHandle, status: 'stopped', endedAt: this.now() })
+        this.engine.stopTicket(row.coreId, '人工核对后取消')
+        this.store.releaseLease(row.id)
+        this.store.updateTicketIndex({
+          ...row,
+          status: 'cancelled',
+          stopTarget: null,
+          waitReason: null,
+          updatedAt: this.now(),
+        })
+        return this.view(this.requireTicket(row.id))
+      }
+      if (currentHandle) this.endCoreAssignmentAndRetry(row.coreId, currentHandle, 'interrupted', '人工核对后重试')
+      else this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核对后重试')
+      this.store.releaseLease(row.id)
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'queued',
+        stopTarget: null,
+        waitReason: null,
+        updatedAt: this.now(),
+      })
+      return this.view(this.requireTicket(row.id))
+    })
+  }
+
+  /** @author Pjh 单次调度周期：推进 Engine 时钟 -> 三池并发派单 -> 投递待发 Input -> 回收待停工单。 */
+  async dispatchTick(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
+    this.engine.evaluateDue()
+    const launched: string[] = []
+    const delivered: string[] = []
+    const stopped: string[] = []
+    const errors: { ticketId: string; message: string }[] = []
+
+    const candidates = this.selectRunnable()
+    for (const candidate of candidates) {
+      const plan = this.beginLaunch(candidate.id)
+      if (!plan) continue
+      const adapterKind = this.settings.pools[plan.poolKey].adapter
+      const adapter = adapters[adapterKind] ?? adapters.memory
+      if (!adapter) {
+        this.abortLaunch({
+          ticketId: plan.ticketId,
+          poolKey: plan.poolKey,
+          assignmentId: plan.ctx.assignmentId,
+          generation: plan.ctx.generation,
+          launchAttemptId: plan.ctx.launchAttemptId,
+          reason: `缺少适配器 ${adapterKind}`,
+        })
+        errors.push({ ticketId: plan.ticketId, message: `缺少适配器 ${adapterKind}` })
+        continue
+      }
+
+      try {
+        const handle = await adapter.startAssignment(plan.ctx, plan.roleModel)
+        this.recordWorkerHandle(handle, plan.ctx)
+        const confirmed = this.confirmLaunch({
+          ticketId: plan.ticketId,
+          assignmentId: plan.ctx.assignmentId,
+          generation: plan.ctx.generation,
+          launchAttemptId: plan.ctx.launchAttemptId,
+          handle,
+        })
+        if (confirmed) launched.push(plan.ticketId)
+      } catch (error) {
+        const status = typeof error === 'object' && error !== null && 'status' in error
+          ? Number((error as { status: unknown }).status)
+          : undefined
+        const msg = error instanceof Error ? error.message : String(error)
+        this.abortLaunch({
+          ticketId: plan.ticketId,
+          poolKey: plan.poolKey,
+          assignmentId: plan.ctx.assignmentId,
+          generation: plan.ctx.generation,
+          launchAttemptId: plan.ctx.launchAttemptId,
+          reason: msg,
+          isRateLimit429: status === 429,
+        })
+        errors.push({ ticketId: plan.ticketId, message: msg })
+      }
+    }
+
+    for (const effect of this.store.listEffects('delivery')) {
+      const row = this.store.getTicketIndex(effect.ticketId)
+      if (!row || row.status !== 'running' || row.activeAssignmentId !== effect.id) continue
+      const handle = this.store.getWorkerHandle(effect.id)
+      const adapter = handle ? adapters[handle.adapter] : undefined
+      if (!handle || !adapter) continue
+      const batch = this.pendingInputs(row.id)
+      if (!batch.length) {
+        this.store.atomic(() => this.store.delivered(handle.assignmentId))
+        continue
+      }
+      const ack = await adapter.deliverInput({
+        adapter: handle.adapter,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        hostSessionId: handle.hostSessionId,
+        hostTurnId: handle.hostTurnId,
+        pgid: handle.pgid,
+      }, batch)
+      if (ack.accepted) {
+        const updated = this.markInputsDelivered(
+          row.id,
+          handle.assignmentId,
+          handle.generation,
+          batch.map(item => item.id),
+          ack.hostTurnId,
+        )
+        if (updated) delivered.push(row.id)
+      }
+    }
+
+    for (const status of ['pause_requested', 'cancel_requested'] as const) {
+      for (const row of this.store.listTicketIndices({ status })) {
+        const handle = this.activeHandle(row)
+        if (!handle) continue
+        const adapter = adapters[handle.adapter]
+        if (!adapter) continue
+        const workerHandle: WorkerHandle = {
+          adapter: handle.adapter,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          hostSessionId: handle.hostSessionId,
+          hostTurnId: handle.hostTurnId,
+          pgid: handle.pgid,
+        }
+        await adapter.requestStop(workerHandle, row.waitReason ?? status)
+        const q = await adapter.confirmQuiescence(workerHandle)
+        if (q.quiescent) {
+          this.confirmStopped(row.id, handle.assignmentId, handle.generation)
+          stopped.push(row.id)
+        } else {
+          this.needsReconcile(
+            row.id,
+            `停止确认未静默: ${q.reason ?? '仍有残留子进程'}`,
+            handle.assignmentId,
+            handle.generation,
+          )
+        }
+      }
+    }
+
+    return { launched, delivered, stopped, errors }
+  }
+
+  private chunks(kind: string, value: string): unknown[] {
     const size = 3000
     const parts = Math.ceil(value.length / size)
     return Array.from({ length: parts }, (_value, index) => ({
-      kind, part: index + 1, text: value.slice(index * size, (index + 1) * size),
+      kind,
+      part: index + 1,
+      text: value.slice(index * size, (index + 1) * size),
     }))
   }
 
@@ -859,7 +2119,9 @@ export class Domain {
     const { text, threads, ...info } = trigger
     return [
       {
-        kind: 'trigger', ...info, summary: bounded(this.triggerText(trigger)),
+        kind: 'trigger',
+        ...info,
+        summary: bounded(this.triggerText(trigger)),
         eventRef: typeof trigger.meta.eventId === 'string' ? eventRef(trigger.meta.eventId) : null,
         threadRefs: threads.map(thread => `thread:${threadKey(thread)}`),
       },
@@ -868,13 +2130,13 @@ export class Domain {
   }
 
   private describeEvent(id: string): unknown[] | undefined {
-    const event = this.eventRecord(id)
+    const event = this.getEventRecord(id)
     if (!event) return undefined
     const { text, ...info } = event
-    const threads = this.db.prepare('SELECT thread FROM sa_local_event_thread WHERE event_id=? ORDER BY rowid').all(id)
+    const threads = this.store.getDoc<string[]>('event_threads', id) ?? []
     return [
       { kind: 'event', ref: eventRef(id), ...info },
-      ...threads.map(({ thread }) => ({ kind: 'thread', ref: `thread:${thread}` })),
+      ...threads.map(thread => ({ kind: 'thread', ref: `thread:${thread}` })),
       ...this.chunks('text', text),
     ]
   }
@@ -883,9 +2145,15 @@ export class Domain {
     const thread = this.store.threads.get(id)
     if (!thread) return undefined
     return [
-      { kind: 'thread', ref: `thread:${id}`, source: thread.ref.source, createdAt: thread.createdAt, lastAt: thread.lastAt },
+      {
+        kind: 'thread',
+        ref: `thread:${id}`,
+        source: thread.ref.source,
+        createdAt: thread.createdAt,
+        lastAt: thread.lastAt,
+      },
       ...thread.subscriptions.flatMap(coreId => {
-        const ticket = this.byCore(coreId)
+        const ticket = this.store.getTicketIndex(coreId)
         return ticket ? [{ kind: 'ticket', ref: ticketRef(ticket.id), title: ticket.title, status: ticket.status }] : []
       }),
       ...this.store.timeline(id).flatMap(triggerId => {
@@ -893,7 +2161,9 @@ export class Domain {
         if (!trigger) return []
         const eventId = trigger.meta.eventId
         return [{
-          kind: 'trigger', ref: `trigger:${triggerId}`, at: trigger.at,
+          kind: 'trigger',
+          ref: `trigger:${triggerId}`,
+          at: trigger.at,
           eventRef: typeof eventId === 'string' ? eventRef(eventId) : null,
         }]
       }),
@@ -901,49 +2171,74 @@ export class Domain {
   }
 
   private describeTicket(id: string): unknown[] | undefined {
-    const ticket = this.local(id)
-    if (!ticket) return undefined
-    const { instructions, ...summary } = this.view(ticket)
-    const assignments = this.db.prepare('SELECT value FROM sa_local_assignment WHERE ticket_id=? ORDER BY generation').all(ticket.id)
+    const row = this.store.getTicketIndex(id)
+    if (!row) return undefined
+    const { instructions, ...summary } = this.view(row)
+    const handles = this.store.listWorkerHandlesByTicket(row.id)
+    const attentions = this.store.listAttentions(row.id)
     return [
       { kind: 'ticket', ...summary, instructions: bounded(instructions) },
-      ...ticket.dependencies.map(dependency => ({ kind: 'dependency', ref: ticketRef(dependency) })),
-      ...this.requirements(ticket.id).map(({ triggerId, text, version, mode }) => ({
-        kind: 'requirements', version, mode, ref: `trigger:${triggerId}`, summary: bounded(text),
+      ...row.dependencies.map(dependency => ({ kind: 'dependency', ref: ticketRef(dependency) })),
+      ...this.resolveRequirementsWithText(row.id).map(({ triggerId, text, version, mode }) => ({
+        kind: 'requirements',
+        version,
+        mode,
+        ref: `trigger:${triggerId}`,
+        summary: bounded(text),
       })),
-      ...assignments.map(row => {
-        const assignment = JSON.parse(String(row.value)) as AssignmentView
-        return { kind: 'assignment', ref: assignment.ref, generation: assignment.generation, status: assignment.status }
-      }),
+      ...handles.map(handle => ({
+        kind: 'assignment',
+        ref: `assignment:${handle.assignmentId}`,
+        generation: handle.generation,
+        status: handle.status,
+      })),
+      ...attentions.map(attention => ({
+        kind: 'attention',
+        ref: attentionRef(attention.id),
+        status: attention.status,
+        prompt: bounded(attention.prompt),
+      })),
     ]
   }
 
   private describeAssignment(id: string): unknown[] | undefined {
-    const assignment = this.assignment(id)
-    if (!assignment) return undefined
-    const ticket = this.require(assignment.ticketId)
-    const turns = this.db.prepare('SELECT turn_id, version, at FROM sa_local_turn WHERE assignment_id=? ORDER BY rowid').all(id)
-    const reports = this.db.prepare('SELECT value FROM sa_local_report WHERE assignment_id=? ORDER BY rowid').all(id)
+    const handle = this.store.getWorkerHandle(id)
+    if (!handle) return undefined
+    const row = this.requireTicket(handle.ticketId)
+    const turns = this.listTurnRecords(id)
+    const reports = this.listAssignmentReportIds(id).flatMap(reportId => {
+      const report = this.getReport(reportId)
+      return report ? [{ kind: 'report', ref: reportRef(report.id), state: report.state, summary: bounded(report.summary), at: report.at }] : []
+    })
     return [
-      { kind: 'assignment', ...assignment, ticketRef: ticketRef(assignment.ticketId), threadRef: `thread:${ticket.thread}` },
-      ...turns.map(({ turn_id, version, at }) => ({ kind: 'turn', threadId: assignment.threadId, turnId: turn_id, requirementsVersion: version, at })),
-      ...this.core(ticket).inputs.flatMap(input => input.kind === 'trigger' && input.deliveredTo === id ? [{
-        kind: 'input', ref: `trigger:${input.triggerId}`,
-      }] : []),
-      ...reports.map(row => {
-        const report = JSON.parse(String(row.value)) as ReportRecord
-        return { kind: 'report', ref: reportRef(report.id), state: report.state, summary: bounded(report.summary), at: report.at }
-      }),
+      { kind: 'assignment', ...this.toAssignmentView(handle), ticketRef: ticketRef(row.id), threadRef: `thread:${row.threadKey}` },
+      ...turns.map(turn => ({
+        kind: 'turn',
+        threadId: handle.hostSessionId,
+        turnId: turn.turnId,
+        requirementsVersion: turn.version,
+        at: turn.at,
+      })),
+      ...this.coreTicket(row).inputs.flatMap(input =>
+        input.kind === 'trigger' && input.deliveredTo === id ? [{ kind: 'input', ref: `trigger:${input.triggerId}` }] : [],
+      ),
+      ...reports,
     ]
   }
 
   private describeReport(id: string): unknown[] | undefined {
-    const report = this.report(id)
+    const report = this.getReport(id)
     if (!report) return undefined
-    const entries = this.db.prepare('SELECT position FROM sa_local_evidence WHERE report_id=? ORDER BY position').all(id)
+    const entries = this.store.getDoc<unknown[]>('evidence', id) ?? []
     return [
-      { kind: 'report', ...report, summary: bounded(report.summary), assignmentRef: `assignment:${report.assignmentId}`, ticketRef: ticketRef(report.ticketId) },
-      ...entries.map(({ position }) => ({ kind: 'evidence', ref: `evidence:${id}:${position}` })),
+      {
+        kind: 'report',
+        ...report,
+        summary: bounded(report.summary),
+        assignmentRef: `assignment:${report.assignmentId}`,
+        ticketRef: ticketRef(report.ticketId),
+      },
+      ...entries.map((_entry, position) => ({ kind: 'evidence', ref: `evidence:${id}:${position}` })),
       ...this.chunks('text', report.summary),
     ]
   }
@@ -951,25 +2246,38 @@ export class Domain {
   private describeEvidence(id: string): unknown[] | undefined {
     const [reportId, position] = id.split(':')
     if (!reportId || position === undefined || !/^\d+$/.test(position)) return undefined
-    const row = this.db.prepare('SELECT value FROM sa_local_evidence WHERE report_id=? AND position=?').get(reportId, Number(position))
-    if (!row) return undefined
-    const value: unknown = JSON.parse(String(row.value))
+    const entries = this.store.getDoc<unknown[]>('evidence', reportId)
+    const idx = Number(position)
+    if (!entries || idx >= entries.length) return undefined
+    const value = entries[idx]
     return [
-      { kind: 'evidence', ref: `evidence:${id}`, reportRef: reportRef(reportId), format: typeof value === 'string' ? 'text' : 'json' },
-      ...this.chunks('value', typeof value === 'string' ? value : String(row.value)),
+      {
+        kind: 'evidence',
+        ref: `evidence:${id}`,
+        reportRef: reportRef(reportId),
+        format: typeof value === 'string' ? 'text' : 'json',
+      },
+      ...this.chunks('value', typeof value === 'string' ? value : JSON.stringify(value) ?? 'null'),
     ]
   }
 
   private describeInput(id: string): unknown[] | undefined {
     const [ticketId, inputId] = id.split(':')
-    const ticket = ticketId && this.local(ticketId)
-    if (!ticket || !inputId) return undefined
-    const input = this.core(ticket).inputs.find(value => value.id === inputId)
+    const row = ticketId ? this.store.getTicketIndex(ticketId) : undefined
+    if (!row || !inputId) return undefined
+    const input = this.coreTicket(row).inputs.find(item => item.id === inputId)
     if (input?.kind !== 'text') return undefined
-    return [{ kind: 'input', ticketRef: ticketRef(ticket.id), at: input.at }, ...this.chunks('text', input.text)]
+    return [{ kind: 'input', ticketRef: ticketRef(row.id), at: input.at }, ...this.chunks('text', input.text)]
   }
 
-  /** @author Pjh 从事件、Thread 或工单进入对应的执行和原始证据，正文分段按位置读取。 */
+  private describeAttention(id: string): unknown[] | undefined {
+    const attention = this.store.getAttention(id)
+    if (!attention) return undefined
+    const { kind: attentionKind, ...rest } = attention
+    return [{ kind: 'attention', attentionKind, ref: attentionRef(id), ...rest }]
+  }
+
+  /** @author Pjh 按引用与偏移分页召回事件、Thread、工单、执行轮与原始证据，避免主上下文膨胀。 */
   read(ref: string, { offset = 0, limit = 20 }: { offset?: number; limit?: number } = {}): ReadPage | undefined {
     requiredText(ref, '查询引用')
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
@@ -990,9 +2298,14 @@ export class Domain {
       case 'evidence': items = this.describeEvidence(id); break
       case 'trigger': items = this.describeTrigger(id); break
       case 'input': items = this.describeInput(id); break
+      case 'attention': items = this.describeAttention(id); break
       default: return undefined
     }
     if (!items) return undefined
-    return { ref: address, items: items.slice(offset, offset + limit), nextOffset: offset + limit < items.length ? offset + limit : null }
+    return {
+      ref: address,
+      items: items.slice(offset, offset + limit),
+      nextOffset: offset + limit < items.length ? offset + limit : null,
+    }
   }
 }
