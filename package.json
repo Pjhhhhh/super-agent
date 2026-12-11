@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "面向 macOS 多终端与双托管平台的异步 AI 领班协调器",
+  "description": "面向 macOS 多终端与双托管平台的异步多代理协调器",
   "author": "Pjh",
   "license": "MIT",
   "bin": {
