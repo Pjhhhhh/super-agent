@@ -12,12 +12,27 @@ const USAGE_KEYS = [
   'thinking_tokens',
 ] as const
 
+interface StepUsageDelta {
+  readonly inputTokens: number
+  readonly cachedInputTokens: number
+  readonly cacheWriteInputTokens: number
+  readonly outputTokens: number
+  readonly reasoningOutputTokens: number
+  readonly createdAt: string
+}
+
 interface CachedAgyTranscript {
   size: number
   mtimeMs: number
   parsedOffset: number
   lineIndex: number
-  deduped: Map<string, Record<string, unknown>>
+  deduped: Map<string, StepUsageDelta>
+  inputTokens: number
+  cachedInputTokens: number
+  cacheWriteInputTokens: number
+  outputTokens: number
+  reasoningOutputTokens: number
+  latestCreatedAt: string
   summary: TokenUsageSummary | null
 }
 
@@ -38,51 +53,38 @@ function isSafeConversationId(conversationId: string): boolean {
   return !trimmed.includes('/') && !trimmed.includes('\\') && !trimmed.includes('\0') && !trimmed.includes('..')
 }
 
-function buildSummaryFromDeduped(
-  deduped: Map<string, Record<string, unknown>>,
+function toStepDelta(row: Record<string, unknown>): StepUsageDelta {
+  const rawInput = nonNegInt(row.input_tokens)
+  const cached = nonNegInt(row.cache_read_tokens)
+  return {
+    inputTokens: rawInput + cached,
+    cachedInputTokens: cached,
+    cacheWriteInputTokens: nonNegInt(row.cache_write_tokens),
+    outputTokens: nonNegInt(row.output_tokens),
+    reasoningOutputTokens: nonNegInt(row.reasoning_tokens ?? row.thinking_tokens),
+    createdAt: typeof row.created_at === 'string' && row.created_at.trim() ? row.created_at.trim() : '',
+  }
+}
+
+function buildSummaryFromTotals(
+  entry: CachedAgyTranscript,
   source: Extract<TokenUsageSource, 'agy-app' | 'agy-cli'>,
 ): TokenUsageSummary | null {
-  if (deduped.size === 0) return null
-
-  let inputTokens = 0
-  let cachedInputTokens = 0
-  let cacheWriteInputTokens = 0
-  let outputTokens = 0
-  let reasoningOutputTokens = 0
-  let latestCreatedAt = ''
-
-  for (const row of deduped.values()) {
-    const rawInput = nonNegInt(row.input_tokens)
-    const cached = nonNegInt(row.cache_read_tokens)
-    const cacheWrite = nonNegInt(row.cache_write_tokens)
-    const output = nonNegInt(row.output_tokens)
-    const reasoning = nonNegInt(row.reasoning_tokens ?? row.thinking_tokens)
-
-    inputTokens += rawInput + cached
-    cachedInputTokens += cached
-    cacheWriteInputTokens += cacheWrite
-    outputTokens += output
-    reasoningOutputTokens += reasoning
-
-    if (typeof row.created_at === 'string' && row.created_at.trim()) {
-      latestCreatedAt = row.created_at.trim()
-    }
-  }
-
-  const totalTokens = inputTokens + outputTokens
+  if (entry.deduped.size === 0) return null
+  const totalTokens = entry.inputTokens + entry.outputTokens
   if (totalTokens <= 0) return null
 
   return {
     totalTokens,
-    inputTokens,
-    cachedInputTokens,
-    cacheWriteInputTokens,
-    outputTokens,
-    reasoningOutputTokens,
+    inputTokens: entry.inputTokens,
+    cachedInputTokens: entry.cachedInputTokens,
+    cacheWriteInputTokens: entry.cacheWriteInputTokens,
+    outputTokens: entry.outputTokens,
+    reasoningOutputTokens: entry.reasoningOutputTokens,
     modelContextWindow: null,
     costUsd: null,
     source,
-    updatedAt: latestCreatedAt || new Date().toISOString(),
+    updatedAt: entry.latestCreatedAt || new Date().toISOString(),
   }
 }
 
@@ -121,6 +123,12 @@ export function readAgyTranscriptUsage(options: {
       parsedOffset: 0,
       lineIndex: 0,
       deduped: new Map(),
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      latestCreatedAt: '',
       summary: null,
     }
     if (transcriptCache.size >= MAX_CACHE_ENTRIES) {
@@ -162,10 +170,27 @@ export function readAgyTranscriptUsage(options: {
           const key = typeof row.step_index === 'number' && Number.isFinite(row.step_index)
             ? `step:${row.step_index}`
             : `line:${lineNo}`
-          entry.deduped.set(key, row)
+          const prev = entry.deduped.get(key)
+          const next = toStepDelta(row)
+          if (prev) {
+            entry.inputTokens -= prev.inputTokens
+            entry.cachedInputTokens -= prev.cachedInputTokens
+            entry.cacheWriteInputTokens -= prev.cacheWriteInputTokens
+            entry.outputTokens -= prev.outputTokens
+            entry.reasoningOutputTokens -= prev.reasoningOutputTokens
+          }
+          entry.inputTokens += next.inputTokens
+          entry.cachedInputTokens += next.cachedInputTokens
+          entry.cacheWriteInputTokens += next.cacheWriteInputTokens
+          entry.outputTokens += next.outputTokens
+          entry.reasoningOutputTokens += next.reasoningOutputTokens
+          if (next.createdAt) {
+            entry.latestCreatedAt = next.createdAt
+          }
+          entry.deduped.set(key, next)
         }
         entry.parsedOffset += lastNewline + 1
-        entry.summary = buildSummaryFromDeduped(entry.deduped, options.source)
+        entry.summary = buildSummaryFromTotals(entry, options.source)
       }
     } catch {
       return entry.summary

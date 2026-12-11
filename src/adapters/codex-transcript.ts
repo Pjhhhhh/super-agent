@@ -6,8 +6,10 @@ import type { TokenUsageSummary } from '../contracts.ts'
 
 const TAIL_WINDOWS = [64 * 1024, 256 * 1024, 1024 * 1024] as const
 const MAX_CACHE_ENTRIES = 512
+const NEGATIVE_CACHE_TTL_MS = 15_000
 
 const rolloutPathCache = new Map<string, string>()
+const missingRolloutCache = new Map<string, number>()
 const usageCache = new Map<string, { size: number; mtimeMs: number; summary: TokenUsageSummary | null }>()
 
 function nonNegInt(value: unknown): number {
@@ -61,7 +63,18 @@ export function resolveCodexRolloutPath(options: {
   const codexHome = options.codexHomeDir?.trim() || process.env.CODEX_HOME?.trim() || join(homedir(), '.codex')
   const cacheKey = `${resolve(codexHome)}:${threadId}`
   const cached = rolloutPathCache.get(cacheKey)
-  if (cached && existsSync(cached)) return cached
+  if (cached) {
+    if (existsSync(cached)) return cached
+    rolloutPathCache.delete(cacheKey)
+  }
+  const missingUntil = missingRolloutCache.get(cacheKey)
+  const nowMs = Date.now()
+  if (missingUntil !== undefined && nowMs < missingUntil) {
+    return null
+  }
+  if (missingUntil !== undefined) {
+    missingRolloutCache.delete(cacheKey)
+  }
   const sessionsDir = join(codexHome, 'sessions')
   const found = findRolloutPathRecursive(sessionsDir, `-${threadId}.jsonl`, 0)
   if (found) {
@@ -70,8 +83,14 @@ export function resolveCodexRolloutPath(options: {
       if (oldest) rolloutPathCache.delete(oldest)
     }
     rolloutPathCache.set(cacheKey, found)
+    return found
   }
-  return found
+  if (missingRolloutCache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = missingRolloutCache.keys().next().value
+    if (oldest) missingRolloutCache.delete(oldest)
+  }
+  missingRolloutCache.set(cacheKey, nowMs + NEGATIVE_CACHE_TTL_MS)
+  return null
 }
 
 function parseTokenCountLine(rawLine: string): TokenUsageSummary | null {

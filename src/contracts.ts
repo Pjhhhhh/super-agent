@@ -170,6 +170,7 @@ export interface HostWorkerAdapter {
   startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle>
   deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck>
   requestStop(handle: WorkerHandle, reason: string): Promise<void>
+  probeQuiescenceOnce?(handle: WorkerHandle): Promise<QuiescenceState>
   confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState>
 }
 
@@ -282,7 +283,7 @@ export interface OutboxRecord {
   readonly updatedAt: string
 }
 
-export interface TicketView {
+export interface TicketSummaryView {
   readonly id: string
   readonly coreId: string
   readonly surface: PoolKey
@@ -292,7 +293,6 @@ export interface TicketView {
   readonly workspace: string
   readonly isolateWorktree: boolean
   readonly title: string
-  readonly instructions: string
   readonly mode: AccessMode
   readonly role: AgentRole
   readonly gitDeliveryMode: GitDeliveryMode
@@ -320,6 +320,10 @@ export interface TicketView {
     readonly report: string | null
     readonly attention: string | null
   }
+}
+
+export interface TicketView extends TicketSummaryView {
+  readonly instructions: string
 }
 
 export interface AssignmentView {

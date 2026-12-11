@@ -46,6 +46,7 @@ import {
   type RoleModel,
   type TaskInput,
   type TicketStatus,
+  type TicketSummaryView,
   type TicketView,
   type TokenUsageSummary,
   type WorkerHandle,
@@ -554,24 +555,145 @@ export class Domain {
     }
   }
 
+  private blockedReasonFromLookup(
+    row: TicketIndexRow,
+    lookup: Map<string, TicketIndexRow | undefined>,
+  ): string | null {
+    for (const depId of row.dependencies) {
+      let upstream = lookup.get(depId)
+      if (upstream === undefined && !lookup.has(depId)) {
+        upstream = this.store.getTicketIndex(depId)
+        lookup.set(depId, upstream)
+      }
+      if (!upstream) throw new Error(`找不到工单 ${depId}`)
+      if (upstream.status !== 'completed' || !upstream.latestReportId) {
+        return `等待 ${depId} 的验收产物（${upstream.status}）`
+      }
+    }
+    return null
+  }
+
+  private projectRows(rows: readonly TicketIndexRow[], includeInstructions: true): TicketView[]
+  private projectRows(rows: readonly TicketIndexRow[], includeInstructions: false): TicketSummaryView[]
+  private projectRows(
+    rows: readonly TicketIndexRow[],
+    includeInstructions: boolean,
+  ): Array<TicketView | TicketSummaryView> {
+    if (rows.length === 0) return []
+    const handleByAssignmentId = new Map<string, WorkerHandleRow>()
+    const handlesByTicketId = new Map<string, WorkerHandleRow[]>()
+    for (const h of this.store.listAllWorkerHandles()) {
+      handleByAssignmentId.set(h.assignmentId, h)
+      const list = handlesByTicketId.get(h.ticketId)
+      if (list) list.push(h)
+      else handlesByTicketId.set(h.ticketId, [h])
+    }
+    const attentionByTicketId = new Map<string, AttentionRecord>()
+    for (const att of this.store.listPendingAttentions()) {
+      if (!attentionByTicketId.has(att.ticketId)) {
+        attentionByTicketId.set(att.ticketId, att)
+      }
+    }
+    const leasesByWorkspace = new Map<string, LeaseRecord[]>()
+    for (const lease of this.store.listLeases()) {
+      const list = leasesByWorkspace.get(lease.workspaceDir)
+      if (list) list.push(lease)
+      else leasesByWorkspace.set(lease.workspaceDir, [lease])
+    }
+    const rowById = new Map<string, TicketIndexRow | undefined>()
+    for (const r of rows) rowById.set(r.id, r)
+
+    return rows.map(row => {
+      const handle = row.activeAssignmentId ? handleByAssignmentId.get(row.activeAssignmentId) : undefined
+      const attention = attentionByTicketId.get(row.id)
+      const blocked = row.status === 'queued' ? this.blockedReasonFromLookup(row, rowById) : null
+      const workspaceWriter = row.status === 'queued' && row.accessMode !== 'live_read' && !isNoWorkspace(row.workspaceDir)
+        ? (leasesByWorkspace.get(row.workspaceDir) ?? []).find(lease => lease.ticketId !== row.id)?.ticketId ?? null
+        : null
+      const status: TicketStatus = blocked ? 'waiting' : row.status
+      const assignmentView = handle ? this.toAssignmentView(handle) : null
+      const ticketHandles = handlesByTicketId.get(row.id) ?? []
+      const tokenUsage = aggregateTokenUsage(ticketHandles.map(item => item.tokenUsage))
+      let clientSessionId = row.clientSessionId
+      if (clientSessionId === 'default') {
+        const coreTicket = this.store.tickets.get(row.coreId)
+        const coreThread = coreTicket?.channels?.[0]?.thread?.trim()
+        if (coreThread) clientSessionId = coreThread
+      }
+      const base: TicketSummaryView = {
+        id: row.id,
+        coreId: row.coreId,
+        surface: row.surface,
+        poolKey: row.poolKey,
+        clientSessionId,
+        repoCommonDir: row.repoCommonDir,
+        workspace: row.workspaceDir,
+        isolateWorktree: row.isolateWorktree,
+        title: row.title,
+        mode: row.accessMode,
+        role: row.role,
+        gitDeliveryMode: row.gitDeliveryMode,
+        status,
+        holdsSlot: SLOT_HOLDING_STATUSES.has(row.status),
+        requirementsVersion: row.requirementsVersion,
+        executionRequirementsVersion: handle?.requirementsVersion ?? null,
+        assignmentId: row.activeAssignmentId,
+        generation: row.activeGeneration,
+        threadId: handle?.hostSessionId ?? null,
+        turnId: handle?.hostTurnId ?? null,
+        summary: row.summary,
+        waitReason: blocked ?? (workspaceWriter ? `等待 ${workspaceWriter} 释放工作区租约` : row.waitReason),
+        dependencies: row.dependencies,
+        checkpointAt: row.checkpointAt,
+        stopTarget: row.stopTarget,
+        tokenUsage,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        ref: ticketRef(row.id),
+        refs: {
+          event: eventRef(row.eventId),
+          thread: `thread:${row.threadKey}`,
+          assignment: assignmentView?.ref ?? null,
+          report: row.latestReportId ? reportRef(row.latestReportId) : null,
+          attention: attention ? attentionRef(attention.id) : null,
+        },
+      }
+      if (!includeInstructions) return base
+      const instructions = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
+      return { ...base, instructions }
+    })
+  }
+
+  private queryTicketRows(filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean }): TicketIndexRow[] {
+    if (typeof filter === 'string') {
+      const workspaceDir = this.normalizeWorkspace(filter)
+      return this.store.listTicketIndices({ workspaceDir })
+    }
+    if (filter?.all) {
+      return this.store.listTicketIndices()
+    }
+    const workspaceDir = filter?.workspace !== undefined ? this.normalizeWorkspace(filter.workspace) : undefined
+    return this.store.listTicketIndices({
+      ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+      ...(filter?.surface !== undefined ? { surface: filter.surface } : {}),
+    })
+  }
+
+  normalizeWorkspaceScope(workspace: string): string {
+    return this.normalizeWorkspace(workspace)
+  }
+
   get(id: string): TicketView | undefined {
     const row = this.store.getTicketIndex(id)
     return row ? this.view(row) : undefined
   }
 
   list(filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean }): TicketView[] {
-    if (typeof filter === 'string') {
-      const workspaceDir = this.normalizeWorkspace(filter)
-      return this.store.listTicketIndices({ workspaceDir }).map(row => this.view(row))
-    }
-    if (filter?.all) {
-      return this.store.listTicketIndices().map(row => this.view(row))
-    }
-    const workspaceDir = filter?.workspace !== undefined ? this.normalizeWorkspace(filter.workspace) : undefined
-    return this.store.listTicketIndices({
-      ...(workspaceDir !== undefined ? { workspaceDir } : {}),
-      ...(filter?.surface !== undefined ? { surface: filter.surface } : {}),
-    }).map(row => this.view(row))
+    return this.projectRows(this.queryTicketRows(filter), true)
+  }
+
+  listSummaries(filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean }): TicketSummaryView[] {
+    return this.projectRows(this.queryTicketRows(filter), false)
   }
 
   submit(input: {

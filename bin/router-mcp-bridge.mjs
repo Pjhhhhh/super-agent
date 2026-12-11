@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -36,20 +36,45 @@ function detectExplicitSurface(explicit) {
   return ''
 }
 
+let cachedTarget = null
+
+function invalidateDaemonTargetCache() {
+  cachedTarget = null
+}
+
 function readDaemonTarget(homeDir) {
-  const daemonRaw = JSON.parse(readFileSync(join(homeDir, 'daemon.json'), 'utf8'))
+  const daemonPath = join(homeDir, 'daemon.json')
+  const tokenPath = join(homeDir, 'auth.token')
+  const daemonStat = statSync(daemonPath)
+  const tokenStat = statSync(tokenPath)
+  if (
+    cachedTarget
+    && cachedTarget.homeDir === homeDir
+    && cachedTarget.daemonMtimeMs === daemonStat.mtimeMs
+    && cachedTarget.tokenMtimeMs === tokenStat.mtimeMs
+  ) {
+    return cachedTarget.target
+  }
+  const daemonRaw = JSON.parse(readFileSync(daemonPath, 'utf8'))
   const port = Number(daemonRaw?.port)
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
     throw new Error(`daemon.json 端口无效: ${String(daemonRaw?.port ?? '')}`)
   }
-  const authToken = readFileSync(join(homeDir, 'auth.token'), 'utf8').trim()
+  const authToken = readFileSync(tokenPath, 'utf8').trim()
   if (!authToken) {
     throw new Error('auth.token 为空')
   }
-  return {
+  const target = {
     mcpUrl: `http://127.0.0.1:${port}/mcp`,
     authToken,
   }
+  cachedTarget = {
+    homeDir,
+    daemonMtimeMs: daemonStat.mtimeMs,
+    tokenMtimeMs: tokenStat.mtimeMs,
+    target,
+  }
+  return target
 }
 
 const opts = parseCliArgs(process.argv.slice(2))
@@ -182,10 +207,17 @@ async function forwardLine(rawLine) {
     inFlight.set(rpc.id, controller)
   }
   try {
-    const target = readDaemonTarget(homeDir)
+    let target = readDaemonTarget(homeDir)
     if (rpc.method === 'initialize') {
       lastInitParams = rpc.params ?? {}
-      const text = await openSession(target, rpc, true)
+      let text
+      try {
+        text = await openSession(target, rpc, true)
+      } catch (err) {
+        invalidateDaemonTargetCache()
+        target = readDaemonTarget(homeDir)
+        text = await openSession(target, rpc, true)
+      }
       if (hasId && !closing) {
         const normalized = text && text.trim()
           ? JSON.stringify(JSON.parse(text))
@@ -194,7 +226,20 @@ async function forwardLine(rawLine) {
       }
       return
     }
-    const res = await sendRpcWithReconnect(target, rpc, controller.signal)
+    let res
+    try {
+      res = await sendRpcWithReconnect(target, rpc, controller.signal)
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err
+      invalidateDaemonTargetCache()
+      target = readDaemonTarget(homeDir)
+      res = await sendRpcWithReconnect(target, rpc, controller.signal)
+    }
+    if (res.status === 401) {
+      invalidateDaemonTargetCache()
+      target = readDaemonTarget(homeDir)
+      res = await sendRpcWithReconnect(target, rpc, controller.signal)
+    }
     const text = await res.text()
     if (!hasId || closing) return
     if (!res.ok) {
