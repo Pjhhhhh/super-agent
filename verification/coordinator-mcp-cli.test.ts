@@ -1,7 +1,7 @@
 /** @author Pjh Ticket 02 E2E 验证：环回 Streamable HTTP /mcp 与 /mcp/worker 分权、防串台、SSE 合并与 CLI 真实入口。 */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -88,6 +88,7 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
     const adapter = new InMemoryExecutorAdapter()
     const coordinator = new CoordinatorServer({
       paths,
+      port: 0,
       coalesceMs: 80,
       allowOrigins: ['http://127.0.0.1:4321'],
       adapters: { memory: adapter },
@@ -503,6 +504,11 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
     assert.ok(plistBody.includes('<key>PATH</key>'))
     assert.ok(plistBody.includes('<key>HOME</key>'))
 
+    const symlinkBin = join(dir, 'super-agent')
+    symlinkSync(cliBin, symlinkBin)
+    const { stdout: symlinkHelpOut } = await execFile(symlinkBin, ['--help'], { cwd: dir, encoding: 'utf8' })
+    assert.ok(symlinkHelpOut.includes('用法: super-agent'))
+
     const paths = resolvePaths({ homeDir })
     loadOrCreateAuthToken(paths.authTokenPath)
     writeFileSync(paths.daemonInfoPath, JSON.stringify({ pid: 999999, port: 65000 }), { mode: 0o600 })
@@ -518,7 +524,7 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
 
     await assert.rejects(() => execFile(cliBin, ['daemon', '--port'], { encoding: 'utf8' }))
 
-    const server = new CoordinatorServer({ paths, adapters: { memory: new InMemoryExecutorAdapter() } })
+    const server = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() } })
     await server.start()
     try {
       const repoDir = join(dir, 'cli-repo')
@@ -602,6 +608,7 @@ test('12. router-mcp-bridge stdio 桥接零明文转发 initialize / tools/list 
     const paths = resolvePaths({ homeDir })
     const server = new CoordinatorServer({
       paths,
+      port: 0,
       adapters: { memory: new InMemoryExecutorAdapter() },
       watchdogIntervalMs: null,
     })
