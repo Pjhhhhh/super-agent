@@ -19,6 +19,7 @@ export const DEFAULT_SLEEP_JUMP_THRESHOLD_MS = 15 * 1000
 export const DEFAULT_TICKET_COOLDOWN_MS = 15 * 60 * 1000
 export const DEFAULT_MAX_CONCURRENT_DIAGNOSTICS = 1
 export const DEFAULT_MAX_PER_FINGERPRINT = 2
+export const DEFAULT_AGY_APP_ORPHAN_GRACE_MS = 60 * 1000
 
 const WATCHDOG_STATE_KIND = 'watchdog_state'
 const HEARTBEAT_DOC_ID = 'heartbeat'
@@ -178,12 +179,12 @@ export interface WatchdogOptions {
   readonly maxConcurrentDiagnostics?: number
   readonly ticketCooldownMs?: number
   readonly maxPerFingerprint?: number
+  readonly agyAppOrphanGraceMs?: number
   readonly diagnose?: WatchdogDiagnoseHook
 }
 
 const KERN_WAKETIME_PATTERN = /\{\s*sec\s*=\s*(-?\d+)\s*,\s*usec\s*=\s*(-?\d+)\s*\}/
 
-/** @author Pjh 解析 macOS sysctl kern.waketime 输出为纪元毫秒；未发生唤醒（sec=0, usec=0）或格式非法时返回 null。 */
 export function parseKernWakeTime(raw: string): number | null {
   const match = KERN_WAKETIME_PATTERN.exec(raw)
   if (!match) return null
@@ -263,7 +264,10 @@ function defaultBreakerState(): DiagnosticCircuitBreakerState {
   }
 }
 
-/** @author Pjh 确定性只读巡检器：结合 kern.waketime 与持久化单调偏移防休眠误判，并按熔断器限流只读诊断。 */
+type TranscriptMtimeProvider = HostWorkerAdapter & {
+  getTranscriptMtimeMs?(hostSessionId: string): number | null
+}
+
 export class Watchdog {
   private readonly domain: Domain
   private readonly adapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
@@ -278,6 +282,7 @@ export class Watchdog {
   private readonly maxConcurrentDiagnostics: number
   private readonly ticketCooldownMs: number
   private readonly maxPerFingerprint: number
+  private readonly agyAppOrphanGraceMs: number
   private readonly diagnose?: WatchdogDiagnoseHook
   private activeDiagnostics = 0
 
@@ -295,6 +300,7 @@ export class Watchdog {
     this.maxConcurrentDiagnostics = options.maxConcurrentDiagnostics ?? DEFAULT_MAX_CONCURRENT_DIAGNOSTICS
     this.ticketCooldownMs = options.ticketCooldownMs ?? DEFAULT_TICKET_COOLDOWN_MS
     this.maxPerFingerprint = options.maxPerFingerprint ?? DEFAULT_MAX_PER_FINGERPRINT
+    this.agyAppOrphanGraceMs = options.agyAppOrphanGraceMs ?? DEFAULT_AGY_APP_ORPHAN_GRACE_MS
     this.diagnose = options.diagnose
   }
 
@@ -370,7 +376,6 @@ export class Watchdog {
     })
   }
 
-  /** @author Pjh 按 (ticketId, assignmentId, generation) CAS 请求 needsReconcile；状态已退出活跃巡检集或代次变化时拒收。 */
   requestReconcile(target: WatchdogReconcileRequest): WatchdogReconcileResult {
     return this.domain.store.atomic(() => {
       const before = this.domain.store.getTicketIndex(target.ticketId)
@@ -428,7 +433,6 @@ export class Watchdog {
     })
   }
 
-  /** @author Pjh 经全局并发、单单冷却与同指纹次数熔断器门禁后，按所在池 roles.watchdog 触发只读诊断。 */
   async requestDiagnosis(request: WatchdogDiagnosisRequest): Promise<WatchdogDiagnosisOutcome> {
     const currentRow = this.domain.store.getTicketIndex(request.ticketId)
     if (currentRow?.status === 'waiting') {
@@ -514,6 +518,17 @@ export class Watchdog {
       if (adapter) {
         const quiescence = await adapter.confirmQuiescence(toWorkerHandle(handle))
         if (quiescence.quiescent) {
+          if (handle.adapter === 'agy-app') {
+            const mtimeAdapter = adapter as TranscriptMtimeProvider
+            const rawMtime = typeof mtimeAdapter.getTranscriptMtimeMs === 'function'
+              ? mtimeAdapter.getTranscriptMtimeMs(handle.hostSessionId)
+              : null
+            const transcriptMtimeMs = typeof rawMtime === 'number' && Number.isFinite(rawMtime) ? rawMtime : null
+            const lastActivity = Math.max(latestActivityMs(row, handle) ?? 0, transcriptMtimeMs ?? 0)
+            if (this.agyAppOrphanGraceMs > 0 && lastActivity > 0 && (wallMs - lastActivity) < this.agyAppOrphanGraceMs) {
+              return null
+            }
+          }
           return {
             anomaly: 'orphan_quiescent',
             reason: 'Watchdog 检测到孤儿工单: Worker 已静默退出但未汇报结果',

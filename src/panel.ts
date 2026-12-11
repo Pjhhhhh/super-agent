@@ -759,6 +759,14 @@ const PANEL_SCRIPT = String.raw`
     return parts[parts.length - 1] || String(workspace);
   }
 
+  function formatTriggerRef(eventRef) {
+    const raw = String(eventRef || '');
+    if (raw.indexOf('event:') === 0) {
+      return 'event:' + raw.slice(6, 14);
+    }
+    return raw.slice(0, 8);
+  }
+
   function takeoverCommand(poolKey, threadId) {
     if (!threadId || UNSAFE_ID.test(threadId) || threadId.indexOf(String.fromCharCode(96)) !== -1) return null;
     return poolKey === 'codex-cli' ? 'codex resume ' + threadId : 'agy --conversation ' + threadId;
@@ -1408,6 +1416,14 @@ const PANEL_SCRIPT = String.raw`
       h('span', { className: 'ticket-title', text: ticket.title }));
 
     const box = h('div', { className: 'ticket', 'data-ticket-id': ticket.id, 'data-ticket-status': ticket.status }, head);
+    if (ticket.refs && ticket.refs.event) {
+      box.append(h('div', {
+        className: 'ticket-meta',
+        'data-role': 'trigger-ref',
+        title: String(ticket.refs.event),
+        text: 'Trigger: ' + formatTriggerRef(ticket.refs.event)
+      }));
+    }
     box.append(h('div', { className: 'ticket-meta', 'data-role': 'token-usage', text: 'Token 用量: ' + formatTokenUsageText(ticket.tokenUsage) }));
     if (ticket.waitReason) box.append(h('div', { className: 'ticket-meta', text: '等待原因: ' + ticket.waitReason }));
 
@@ -1491,26 +1507,32 @@ const PANEL_SCRIPT = String.raw`
   }
 
   function renderTopologyBar(m, receipts) {
+    const triggerActive = m.tickets.length > 0 || m.activeRouters.length > 0;
+    const link0Active = triggerActive;
     const link1Active = m.activeRouters.length > 0 || m.activeCount > 0;
     const link2Active = m.usedSlots > 0 || m.queuedSlots > 0;
     const link3Active = receipts.length > 0 || m.activeCount > 0;
 
     return h('section', { className: 'topology-card', 'data-role': 'topology' },
-      h('span', { className: 'eyebrow', text: 'LIVE PIPELINE · ROUTER → OUTBOX' }),
+      h('span', { className: 'eyebrow', text: 'LIVE PIPELINE · TRIGGER → OUTBOX' }),
       h('div', { className: 'topo-row' },
-        h('div', { className: 'topo-node', 'data-active': m.activeRouters.length > 0 ? 'true' : 'false' },
+        h('div', { className: 'topo-node', 'data-node': 'trigger', 'data-active': triggerActive ? 'true' : 'false' },
+          h('span', { className: 'topo-node-name', text: 'Trigger' }),
+          h('span', { className: 'topo-node-sub', text: 'source:local · ' + m.tickets.length + ' 条触发' })),
+        h('div', { className: 'topo-link', 'data-flowing': link0Active ? 'true' : 'false' }),
+        h('div', { className: 'topo-node', 'data-node': 'router', 'data-active': m.activeRouters.length > 0 ? 'true' : 'false' },
           h('span', { className: 'topo-node-name', text: 'Router' }),
           h('span', { className: 'topo-node-sub', text: m.activeRouters.length + '/' + m.routers.length + ' 活跃' })),
         h('div', { className: 'topo-link', 'data-flowing': link1Active ? 'true' : 'false' }),
-        h('div', { className: 'topo-node', 'data-active': !state.error ? 'true' : 'false' },
+        h('div', { className: 'topo-node', 'data-node': 'coordinator', 'data-active': !state.error ? 'true' : 'false' },
           h('span', { className: 'topo-node-name', text: 'Coordinator' }),
           h('span', { className: 'topo-node-sub', text: state.error ? '异常' : '在线' })),
         h('div', { className: 'topo-link', 'data-flowing': link2Active ? 'true' : 'false' }),
-        h('div', { className: 'topo-node', 'data-active': m.usedSlots > 0 ? 'true' : 'false' },
+        h('div', { className: 'topo-node', 'data-node': 'pools', 'data-active': m.usedSlots > 0 ? 'true' : 'false' },
           h('span', { className: 'topo-node-name', text: '3 Pools' }),
           h('span', { className: 'topo-node-sub', text: m.usedSlots + '/' + m.totalSlots + ' 槽位' })),
         h('div', { className: 'topo-link', 'data-flowing': link3Active ? 'true' : 'false' }),
-        h('div', { className: 'topo-node', 'data-active': receipts.length > 0 ? 'true' : 'false' },
+        h('div', { className: 'topo-node', 'data-node': 'outbox', 'data-active': receipts.length > 0 ? 'true' : 'false' },
           h('span', { className: 'topo-node-name', text: 'Outbox' }),
           h('span', { className: 'topo-node-sub', text: m.sentCount + '/' + receipts.length + ' 已回投' }))));
   }

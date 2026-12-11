@@ -563,3 +563,51 @@ test('5. Coordinator 重启后桥接自动重连并下发 list_changed 通知，
     }
   })
 })
+
+test('6. sa_wait 放宽至 120s 上限与 Router 提示词包含长等待、防轮询盯梢及 sa_follow 复用指引', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-wait-schema')
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() }, coalesceMs: 40 })
+    await coordinator.start()
+
+    try {
+      const initRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      const sid = initRes.headers.get('mcp-session-id')!
+      const listRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}`, 'Mcp-Session-Id': sid },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      })
+      const tools = ((await listRes.json()) as { result: { tools: Array<{ name: string; description: string; inputSchema: any }> } }).result.tools
+      const waitTool = tools.find(t => t.name === 'sa_wait')!
+      assert.equal(waitTool.inputSchema.properties.timeoutMs.maximum, 120000)
+      assert.ok(waitTool.description.includes('默认 45s，上限 120s'))
+
+      await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
+      const hookOut = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'conv-pinned-router',
+          invocationNum: 0,
+          lastUserInput: '继续优化刚才的工单',
+          workspacePaths: [workspace],
+          transcriptPath: join(dir, '.gemini', 'antigravity', 'brain', 'conv-pinned-router', 'transcript.jsonl'),
+        },
+      )
+      const parsed = JSON.parse(hookOut.stdout) as { injectSteps?: { systemMessage: { systemMessage: string } }[] }
+      const directive = parsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      assert.ok(directive.includes('timeoutMs: 110000'), 'Router 指引应建议长 sa_wait (110000ms)')
+      assert.ok(directive.includes('read_file') && directive.includes('run_command'), 'Router 指引应禁止等待期反复读日志或跑命令盯梢')
+      assert.ok(directive.includes('sa_follow') && directive.includes('Pinned'), 'Router 指引应提示同一会话追问优先复用 sa_follow')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
