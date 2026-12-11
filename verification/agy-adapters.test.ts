@@ -674,6 +674,14 @@ test('T05-4. AgyAppAdapter 环回 Mock Connect 服务、防 SSRF、隔离 worktr
         const t1Token = readFileSync(t1TokenPath, 'utf8').trim()
         const t1ConvId = t1.threadId!
 
+        const archiveNoWs = capturedRequests.find(
+          r => r.path.endsWith('/UpdateConversation') && r.body.conversationId === t1ConvId,
+        )
+        assert.deepEqual(archiveNoWs?.body, {
+          conversationId: t1ConvId,
+          annotations: { archived: true },
+        }, '默认 autoArchive: true 应在 CreateConversation 后自动归档隐藏后台 Worker')
+
         assert.equal(runStates.get(t1ConvId), 'RUN_STATE_RUNNING')
         const reportRes = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
           method: 'POST',
@@ -760,12 +768,44 @@ test('T05-4. AgyAppAdapter 环回 Mock Connect 服务、防 SSRF、隔离 worktr
         assert.equal(deliverAck.accepted, false)
 
         await agyAppAdapter.requestStop(wtHandle, 'user pause')
-        const updateReq = capturedRequests.find(r => r.path.endsWith('/UpdateConversation'))!
-        assert.deepEqual(updateReq.body, {
+        const stopUpdateReq = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).at(-1)!
+        assert.deepEqual(stopUpdateReq.body, {
           conversationId: wtHandle.hostSessionId,
-          annotations: { tags: ['super-agent', 'stop-requested'] },
+          annotations: { tags: ['super-agent', 'stop-requested'], archived: true },
         })
         assert.equal(capturedRequests.some(r => r.path.endsWith('/DeleteConversation')), false)
+
+        const noArchiveAdapter = new AgyAppAdapter({
+          paths,
+          autoArchive: false,
+          quiescencePollMs: 30,
+          quiescenceTimeoutMs: 5_000,
+        })
+        const beforeNoArchiveUpdates = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).length
+        const noArchiveHandle = await noArchiveAdapter.startAssignment({
+          ticketId: 'T-NOARC',
+          assignmentId: 'a-noarc',
+          generation: 1,
+          launchAttemptId: 'l-noarc',
+          role: 'worker',
+          accessMode: 'live_read',
+          repoCommonDir: NO_WORKSPACE_SCOPE,
+          workspaceDir: NO_WORKSPACE_SCOPE,
+          instructions: '验证关闭自动归档',
+          workerMcpUrl: coordinator.workerMcpUrl,
+          workerTokenPath: '/tmp/unused',
+        }, { model: null })
+        assert.equal(
+          capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).length,
+          beforeNoArchiveUpdates,
+          'autoArchive: false 时不应发出 UpdateConversation(archived: true)',
+        )
+        await noArchiveAdapter.requestStop(noArchiveHandle, 'stop no-archive')
+        const noArchiveStopReq = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).at(-1)!
+        assert.deepEqual(noArchiveStopReq.body, {
+          conversationId: noArchiveHandle.hostSessionId,
+          annotations: { tags: ['super-agent', 'stop-requested'] },
+        })
 
         const missingQuiescence = await agyAppAdapter.probeQuiescenceOnce({
           adapter: 'agy-app',
@@ -1326,4 +1366,67 @@ rl.on('line', line => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('T05-8. AgyAppAdapter transcript.jsonl 未完成后台任务静默防护与 mtime 读取', async () => {
+  await withTempDir(async dir => {
+    const brainDir = join(dir, 'app-brain')
+    const convId = 'conv-bg-task-1'
+    const logDir = join(brainDir, convId, '.system_generated', 'logs')
+    const transcriptPath = join(logDir, 'transcript.jsonl')
+    mkdirSync(logDir, { recursive: true })
+
+    writeFileSync(transcriptPath, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'run tests' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'TOOL_RESULT',
+        content: 'Tool is running as a background task with task id: bg-cmd-42\nWaiting for completion.',
+      }),
+    ].join('\n') + '\n')
+
+    const appAdapter = new AgyAppAdapter({
+      endpoint: { address: '127.0.0.1:41234', csrfToken: 'tok' },
+      transcriptBrainDir: brainDir,
+      fetchImpl: async () => new Response(JSON.stringify({ state: { runState: 'RUN_STATE_IDLE' } }), { status: 200 }),
+    })
+    const handle: WorkerHandle = {
+      adapter: 'agy-app',
+      assignmentId: 'asgn-bg-1',
+      generation: 1,
+      hostSessionId: convId,
+      hostTurnId: null,
+      pgid: null,
+    }
+
+    assert.equal(appAdapter.hasPendingBackgroundTask(convId), 'bg-cmd-42')
+    assert.equal(appAdapter.hasPendingBackgroundTask('../escape'), null)
+    assert.equal(appAdapter.hasPendingBackgroundTask('conv-missing'), null)
+    const mtimeMs = appAdapter.getTranscriptMtimeMs(convId)
+    assert.ok(typeof mtimeMs === 'number' && mtimeMs > 0)
+    assert.equal(appAdapter.getTranscriptMtimeMs('../escape'), null)
+    assert.equal(appAdapter.getTranscriptMtimeMs('conv-missing'), null)
+
+    const whilePending = await appAdapter.probeQuiescenceOnce(handle)
+    assert.equal(whilePending.quiescent, false)
+    assert.equal(whilePending.reason, 'Antigravity 桌面对话正在等待后台任务完成 (bg-cmd-42)')
+
+    writeFileSync(transcriptPath, [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'run tests' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'TOOL_RESULT',
+        content: 'Tool is running as a background task with task id: bg-cmd-42\nWaiting for completion.',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'SYSTEM',
+        content: 'Task id "bg-cmd-42" finished with result: exit code 0',
+      }),
+    ].join('\n') + '\n')
+
+    assert.equal(appAdapter.hasPendingBackgroundTask(convId), null)
+    const afterFinished = await appAdapter.probeQuiescenceOnce(handle)
+    assert.equal(afterFinished.quiescent, true)
+  })
 })

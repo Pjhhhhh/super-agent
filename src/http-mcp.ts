@@ -115,6 +115,8 @@ export interface CoordinatorServerOptions {
 }
 
 const RECENT_OUTBOX_LIMIT = 20
+const DEFAULT_WAIT_TIMEOUT_MS = 45_000
+const MAX_WAIT_TIMEOUT_MS = 120_000
 
 const ROUTER_TOOLS = [
   {
@@ -220,12 +222,12 @@ const ROUTER_TOOLS = [
   },
   {
     name: 'sa_wait',
-    description: '阻塞等待指定工单（或当前会话名下未终态工单）收敛或触发待审批 Attention（默认 25s，上限 50s）',
+    description: '阻塞等待指定工单（或当前会话名下未终态工单）收敛或触发待审批 Attention（默认 45s，上限 120s）',
     inputSchema: {
       type: 'object',
       properties: {
         ticketIds: { type: 'array', items: { type: 'string' } },
-        timeoutMs: { type: 'integer', minimum: 100, maximum: 50000 },
+        timeoutMs: { type: 'integer', minimum: 100, maximum: MAX_WAIT_TIMEOUT_MS },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
       },
@@ -457,7 +459,6 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
   })
 }
 
-/** @author Pjh Coordinator HTTP MCP 常驻守护宿主：隔离 /mcp 与 /mcp/worker，防串台并按 2 秒防抖刷出 Outbox。 */
 export class CoordinatorServer {
   readonly paths: SuperAgentPaths
   readonly domain: Domain
@@ -1755,8 +1756,8 @@ export class CoordinatorServer {
         : null
       const rawTimeout = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
         ? Math.trunc(args.timeoutMs)
-        : 25_000
-      const timeoutMs = Math.max(100, Math.min(50_000, rawTimeout))
+        : DEFAULT_WAIT_TIMEOUT_MS
+      const timeoutMs = Math.max(100, Math.min(MAX_WAIT_TIMEOUT_MS, rawTimeout))
       const surface = args.surface !== undefined ? parsePoolKey(args.surface, 'surface') : channel?.surface
       const clientSessionId = typeof args.clientSessionId === 'string' && args.clientSessionId.trim()
         ? args.clientSessionId.trim()

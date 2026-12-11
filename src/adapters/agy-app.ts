@@ -1,4 +1,5 @@
 /** @author Pjh 对口 agy app 的本机 ConversationService 适配器，支持环回三层端点发现与无目录会话。 */
+import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -34,6 +35,7 @@ export interface AgyAppAdapterOptions {
   readonly quiescenceTimeoutMs?: number
   readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   readonly transcriptBrainDir?: string
+  readonly autoArchive?: boolean
 }
 
 interface ConnectCallResult {
@@ -44,6 +46,8 @@ interface ConnectCallResult {
 
 const MISSING_ENDPOINT_ERROR =
   '无法连接 Antigravity 桌面端 ConversationService：未找到有效的 ANTIGRAVITY_LS_ADDRESS 与 ANTIGRAVITY_CSRF_TOKEN（请在 Antigravity 桌面端终端执行一次 super-agent status 同步端点凭证）'
+const BACKGROUND_TASK_TAIL_BYTES = 128 * 1024
+const BACKGROUND_TASK_START_PATTERN = /Tool is running as a background task with task id: ([^\s\\"]+)/
 
 function pickNonEmptyString(...candidates: readonly unknown[]): string | undefined {
   for (const candidate of candidates) {
@@ -104,6 +108,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
   private readonly quiescenceTimeoutMs: number
   private readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   private readonly transcriptBrainDir: string
+  private readonly autoArchive: boolean
 
   constructor(private readonly options: AgyAppAdapterOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch
@@ -111,6 +116,64 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     this.quiescenceTimeoutMs = options.quiescenceTimeoutMs ?? 15_000
     this.onTokenUsage = options.onTokenUsage
     this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(homedir(), '.gemini', 'antigravity', 'brain')
+    this.autoArchive = options.autoArchive ?? true
+  }
+
+  private transcriptPathFor(hostSessionId: string): string | null {
+    const trimmed = hostSessionId.trim()
+    if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0') || trimmed.includes('..')) {
+      return null
+    }
+    return join(this.transcriptBrainDir, trimmed, '.system_generated', 'logs', 'transcript.jsonl')
+  }
+
+  hasPendingBackgroundTask(hostSessionId: string): string | null {
+    const transcriptPath = this.transcriptPathFor(hostSessionId)
+    if (!transcriptPath) return null
+    try {
+      const stat = statSync(transcriptPath)
+      if (!stat.isFile() || stat.size <= 0) return null
+      const start = Math.max(0, stat.size - BACKGROUND_TASK_TAIL_BYTES)
+      const length = stat.size - start
+      const buffer = Buffer.allocUnsafe(length)
+      const fd = openSync(transcriptPath, 'r')
+      let bytesRead = 0
+      try {
+        while (bytesRead < length) {
+          const chunk = readSync(fd, buffer, bytesRead, length - bytesRead, start + bytesRead)
+          if (chunk <= 0) break
+          bytesRead += chunk
+        }
+      } finally {
+        closeSync(fd)
+      }
+      const tail = buffer.subarray(0, bytesRead).toString('utf8')
+      const re = new RegExp(BACKGROUND_TASK_START_PATTERN.source, 'g')
+      let match: RegExpExecArray | null
+      while ((match = re.exec(tail)) !== null) {
+        const taskId = match[1]!
+        const afterPos = match.index + match[0].length
+        const finishedPlain = `Task id "${taskId}" finished with result:`
+        const finishedEscaped = `Task id \\"${taskId}\\" finished with result:`
+        if (tail.indexOf(finishedPlain, afterPos) === -1 && tail.indexOf(finishedEscaped, afterPos) === -1) {
+          return taskId
+        }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  getTranscriptMtimeMs(hostSessionId: string): number | null {
+    const transcriptPath = this.transcriptPathFor(hostSessionId)
+    if (!transcriptPath) return null
+    try {
+      const stat = statSync(transcriptPath)
+      return stat.isFile() && Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : null
+    } catch {
+      return null
+    }
   }
 
   private syncTranscriptUsage(handle: Pick<WorkerHandle, 'assignmentId' | 'generation' | 'hostSessionId'>): void {
@@ -224,6 +287,13 @@ export class AgyAppAdapter implements HostWorkerAdapter {
       throw new Error('Antigravity CreateConversation 未返回有效的 conversation.id')
     }
 
+    if (this.autoArchive) {
+      await this.callConversationService('UpdateConversation', {
+        conversationId,
+        annotations: { archived: true },
+      }).catch(() => {})
+    }
+
     return {
       adapter: this.adapter,
       assignmentId: ctx.assignmentId,
@@ -245,7 +315,10 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     this.syncTranscriptUsage(handle)
     await this.callConversationService('UpdateConversation', {
       conversationId: handle.hostSessionId,
-      annotations: { tags: ['super-agent', 'stop-requested'] },
+      annotations: {
+        tags: ['super-agent', 'stop-requested'],
+        ...(this.autoArchive ? { archived: true } : {}),
+      },
     })
   }
 
@@ -263,6 +336,13 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     const runState = pickNonEmptyString(directState.runState, nestedState.runState)
 
     if (runState === 'RUN_STATE_IDLE') {
+      const pendingTaskId = this.hasPendingBackgroundTask(handle.hostSessionId)
+      if (pendingTaskId !== null) {
+        return {
+          quiescent: false,
+          reason: `Antigravity 桌面对话正在等待后台任务完成 (${pendingTaskId})`,
+        }
+      }
       return { quiescent: true }
     }
     return {

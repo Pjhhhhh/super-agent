@@ -420,8 +420,8 @@ function buildRouterDirective({ surface, sessionId, workspace, hb }) {
     '<super-agent-context trust="local-policy">',
     `[Super Agent Auto-Route Gate: ON] 你当前作为只读 Router（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}"）运行。`,
     '- 纯概念问答/简单只读解释可直接秒回，不建工单；',
-    '- 凡涉及修改代码、编写文档、运行测试构建或多步代码调研的工作，必须先按需要只读勘察后调用 super-agent MCP 的 sa_submit（或 sa_follow / sa_resolve_attention）拆单派发给 Worker，调用参数必须原样携带上述 surface、clientSessionId、workspace；',
-    '- 派单后除非用户明示“放后台跑”，否则同一轮紧接着调用 sa_wait（可在仍未收敛时续调）等待本批工单完成或穿透 Attention 提问，再向用户汇总交付结果。',
+    '- 涉及改码、写文档、测试构建或多步调研时，先按需只读勘察再调 super-agent MCP 的 sa_submit（或 sa_follow / sa_resolve_attention）派发 Worker，并原样携带上述 surface、clientSessionId、workspace；同一会话（含 Pinned 长期会话）下已有活跃工单且为同一任务追问时，优先调 sa_follow 复用既有工单；',
+    '- 派单后除非用户明示“放后台跑”，否则同一轮立即用长 sa_wait（建议 timeoutMs: 110000，未收敛可续调）阻塞等待完工或 Attention，等待期间禁止反复 read_file / run_command 盯梢 Worker 日志。',
   ]
   if (tickets.length > 0) {
     lines.push(`- 当前会话活跃工单: ${tickets.map(t => `${t.id}[${t.status}:${t.mode}] ${String(t.title ?? '').slice(0, 48)}`).join(' ; ')}`)

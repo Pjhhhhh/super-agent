@@ -892,3 +892,36 @@ test('9. Swarm 风格面板：4 Tab 切换、KPI 手风琴折叠、并发池跳�
     }
   })
 })
+
+test('10. 面板拓扑展示五段 Trigger → Outbox 链路且工单卡渲染 Trigger 来源引用', async () => {
+  await withTempDir(async dir => {
+    const { coordinator } = await startCoordinator(dir)
+    try {
+      const client = await openMcpClient(coordinator, { 'x-super-agent-surface': 'agy-app', 'x-super-agent-client-session': 'tab-trigger' })
+      const ticket = await submitTicket(client, {
+        surface: 'agy-app',
+        clientSessionId: 'tab-trigger',
+        title: '验证 Trigger 展示',
+        workspace: NO_WORKSPACE,
+      })
+      const fullTicket = coordinator.domain.get(ticket.id)!
+      assert.ok(fullTicket.refs.event.startsWith('event:'))
+
+      const hostClient = await openMcpClient(coordinator)
+      const panel = await mountPanel(coordinator, hostClient)
+
+      const topology = panel.root.byAttr('data-role', 'topology')[0]!
+      assert.ok(topology.textContent.includes('LIVE PIPELINE · TRIGGER → OUTBOX'))
+      const triggerNode = topology.byAttr('data-node', 'trigger')[0]!
+      assert.ok(triggerNode.textContent.includes('Trigger'))
+      assert.ok(triggerNode.textContent.includes('source:local · 1 条触发'))
+
+      const ticketCard = panel.root.byAttr('data-ticket-id', ticket.id)[0]!
+      const triggerRefEl = ticketCard.byAttr('data-role', 'trigger-ref')[0]!
+      const expectedShort = 'event:' + fullTicket.refs.event.slice('event:'.length, 'event:'.length + 8)
+      assert.equal(triggerRefEl.textContent, `Trigger: ${expectedShort}`)
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
