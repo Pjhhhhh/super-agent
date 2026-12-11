@@ -598,6 +598,7 @@ test('11. CoordinatorServer 定时确定性 Watchdog 巡检、停机清理与真
 
     const server = new CoordinatorServer({
       paths: livePaths,
+      port: 0,
       adapters: { memory: adapter },
       clock: clock.now,
       clockMs: clock.wallMs,

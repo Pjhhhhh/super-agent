@@ -573,9 +573,14 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   throw new Error(`未知子命令: ${command}\n\n${usage()}`)
 }
 
-const isEntrypoint = process.argv[1] && (
-  process.argv[1].endsWith('cli.ts') || process.argv[1].endsWith('super-agent.mjs')
-)
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false
+  let entryPath = process.argv[1]
+  try {
+    entryPath = realpathSync(entryPath)
+  } catch {}
+  return entryPath.endsWith('cli.ts')
+})()
 if (isEntrypoint) {
   runCli().catch(error => {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)

@@ -140,7 +140,7 @@ async function startCoordinator(dir: string, extra: { coalesceMs?: number } = {}
   const homeDir = join(dir, 'home')
   const paths = resolvePaths({ homeDir })
   const adapter = new InMemoryExecutorAdapter()
-  const coordinator = new CoordinatorServer({ paths, adapters: { memory: adapter }, coalesceMs: 60, ...extra })
+  const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 60, ...extra })
   await coordinator.start()
   return { coordinator, adapter, paths, homeDir }
 }
@@ -165,7 +165,7 @@ test('1. events.sock：0o600 短路径、连接即 snapshot、单调 seq 增量�
     const homeDir = join(dir, 'home')
     const paths = resolvePaths({ homeDir })
     const adapter = new InMemoryExecutorAdapter()
-    const coordinator = new CoordinatorServer({ paths, adapters: { memory: adapter }, coalesceMs: 60 })
+    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 60 })
     writeFileSync(paths.eventsSockPath, 'stale', { mode: 0o600 })
     await coordinator.start()
 
@@ -305,12 +305,15 @@ test('3. 面板资源：text/html;profile=mcp-app、default-src none 且零外�
 test('4. 默认装配（无注入适配器）可启停且 events.sock 随生命周期创建/移除', async () => {
   await withTempDir(async dir => {
     const paths = resolvePaths({ homeDir: join(dir, 'home') })
-    const coordinator = new CoordinatorServer({ paths })
+    const coordinator = new CoordinatorServer({ paths, port: 0 })
     await coordinator.start()
-    assert.ok(existsSync(paths.eventsSockPath))
-    const client = await openMcpClient(coordinator)
-    assert.deepEqual((await client.call('sa_status', { all: true })).pools.map((p: { poolKey: string }) => p.poolKey), ['agy-app', 'agy-cli', 'codex-cli'])
-    await coordinator.stop()
+    try {
+      assert.ok(existsSync(paths.eventsSockPath))
+      const client = await openMcpClient(coordinator)
+      assert.deepEqual((await client.call('sa_status', { all: true })).pools.map((p: { poolKey: string }) => p.poolKey), ['agy-app', 'agy-cli', 'codex-cli'])
+    } finally {
+      await coordinator.stop()
+    }
     assert.equal(existsSync(paths.eventsSockPath), false)
   })
 })
