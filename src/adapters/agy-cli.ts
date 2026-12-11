@@ -16,6 +16,7 @@ import {
   type WorkerInput,
 } from '../contracts.ts'
 import type { SuperAgentPaths } from '../paths.ts'
+import { readAgyTranscriptUsage } from './agy-transcript.ts'
 
 export const DEFAULT_AGY_CLI_ARGS = [
   'acp',
@@ -31,6 +32,7 @@ export interface AgyCliAdapterOptions {
   readonly agyBin?: string
   readonly baseArgs?: readonly string[]
   readonly homeEnvDir?: string
+  readonly transcriptBrainDir?: string
   readonly handshakeTimeoutMs?: number
   readonly stopGraceMs?: number
   readonly isTicketVerifying?: (assignmentId: string) => boolean
@@ -55,6 +57,7 @@ interface ManagedAgyCliSession {
   readonly pendingRequests: Map<number, PendingRpc>
   nextRpcId: number
   stderrTail: string
+  protocolUsageReported: boolean
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -247,6 +250,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private readonly baseArgs: readonly string[]
   private readonly handshakeTimeoutMs: number
   private readonly stopGraceMs: number
+  private readonly transcriptBrainDir: string
   private verifyingCheck?: (assignmentId: string) => boolean
   private readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
 
@@ -256,6 +260,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     validateRelativeDirFlags(this.baseArgs)
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
     this.stopGraceMs = options.stopGraceMs ?? 2_000
+    const effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
+    this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(effectiveHome, '.gemini', 'antigravity-cli', 'brain')
     this.verifyingCheck = options.isTicketVerifying
     this.onTokenUsage = options.onTokenUsage
   }
@@ -365,7 +371,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const candidate = obj.tokenUsage ?? obj.usage ?? meta.usage ?? obj
     const parsed = parseTokenUsage(candidate, 'agy-cli')
     if (parsed) {
+      session.protocolUsageReported = true
       this.onTokenUsage?.(session.ctx.assignmentId, session.ctx.generation, parsed)
+    }
+  }
+
+  private syncTranscriptUsage(assignmentId: string, generation: number, hostSessionId: string): void {
+    const session = this.sessions.get(assignmentId)
+    if (session?.protocolUsageReported || !hostSessionId) return
+    const usage = readAgyTranscriptUsage({
+      brainDir: this.transcriptBrainDir,
+      conversationId: hostSessionId,
+      source: 'agy-cli',
+    })
+    if (usage) {
+      this.onTokenUsage?.(assignmentId, generation, usage)
     }
   }
 
@@ -471,11 +491,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }).then(result => {
       if (session.turnSeq === turnToken) {
         this.reportUsagePayload(session, result)
+        this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
         try { session.child.stdin?.end() } catch {}
       }
     }).catch(() => {
       if (session.turnSeq === turnToken) {
+        this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
       }
     })
@@ -523,6 +545,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       pendingRequests: new Map(),
       nextRpcId: 0,
       stderrTail: '',
+      protocolUsageReported: false,
     }
 
     const rejectPendingOnExit = (reason: string) => {
@@ -545,6 +568,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     child.once('exit', (code, signal) => {
       session.exited = true
       session.promptInFlight = false
+      if (session.sessionId) {
+        this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
+      }
       rejectPendingOnExit(`agy acp 子进程提前退出 (code=${String(code)}, signal=${String(signal)})`)
       resolveExit()
     })
@@ -648,6 +674,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         }
       }
     }
+    this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
   }
 
   async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
@@ -662,9 +689,11 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
     const pgid = handle.pgid
     if (!pgid || pgid <= 0) {
+      this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
       return { quiescent: true }
     }
     if (!isPgidAlive(pgid)) {
+      this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
       this.sessions.delete(handle.assignmentId)
       return { quiescent: true }
     }

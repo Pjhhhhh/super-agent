@@ -448,7 +448,7 @@ export class CoordinatorServer {
         onTokenUsage: recordUsage,
       })
       this.adapters = {
-        'agy-app': new AgyAppAdapter({ paths: this.paths }),
+        'agy-app': new AgyAppAdapter({ paths: this.paths, onTokenUsage: recordUsage }),
         'agy-cli': new AgyCliAdapter({ paths: this.paths, onTokenUsage: recordUsage }),
         'codex-app-server': this.ownedCodexAdapter,
       }
