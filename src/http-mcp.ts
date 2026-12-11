@@ -129,7 +129,7 @@ const ROUTER_TOOLS = [
         opId: { type: 'string' },
         workspace: {
           type: 'string',
-          description: '目标工作目录路径；agy-app 与 agy-cli 无目录会话可省略或传 "sa:no-workspace"',
+          description: '目标工作目录路径；涉及改文件时必须传目标物理目录路径，无目录会话 "sa:no-workspace" 仅限 mode="live_read"',
         },
         repoCommonDir: { type: 'string' },
         message: { type: 'string' },
@@ -139,7 +139,41 @@ const ROUTER_TOOLS = [
           description: '发起端标识（未设置 x-super-agent-surface 头时必传）',
         },
         clientSessionId: { type: 'string' },
-        tasks: { type: 'array', items: { type: 'object' } },
+        tasks: {
+          type: 'array',
+          description: '待派发的子任务列表',
+          items: {
+            type: 'object',
+            required: ['title', 'instructions'],
+            properties: {
+              key: { type: 'string', description: '可选批内依赖键（供同批其他任务 dependencies 引用）' },
+              title: { type: 'string', description: '简短任务标题' },
+              instructions: { type: 'string', description: '交给 Worker 的完整执行要求' },
+              mode: {
+                type: 'string',
+                enum: ['live_read', 'exclusive_exec', 'write'],
+                description: '默认 live_read；无目录 sa:no-workspace 仅允许 live_read，改文件必须传具体物理目录 workspace 并设 write',
+              },
+              role: { type: 'string', enum: ['worker', 'reviewer'], description: '默认 worker' },
+              dependencies: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '依赖的同批 key 或已有 ticketId',
+              },
+              targetPool: {
+                type: 'string',
+                enum: ['agy-app', 'agy-cli', 'codex-cli'],
+                description: '仅 role="reviewer" 跨池复核时指定',
+              },
+              isolateWorktree: { type: 'boolean', description: '同仓并发写时是否隔离 git worktree' },
+              gitDeliveryMode: {
+                type: 'string',
+                enum: ['local_only', 'push_pr', 'auto_merge_authorized'],
+                description: 'Git 交付策略',
+              },
+            },
+          },
+        },
       },
     },
   },
@@ -429,6 +463,51 @@ function rpcOk(id: string | number | null | undefined, result: unknown) {
 
 function rpcErr(id: string | number | null | undefined, code: number, message: string) {
   return { jsonrpc: '2.0', id: id ?? null, error: { code, message } }
+}
+
+function truncateText(value: string, maxChars: number): string {
+  return value.length > maxChars ? `${value.slice(0, maxChars - 1)}…` : value
+}
+
+function compactTicketForRouter(ticket: TicketView) {
+  return {
+    id: ticket.id,
+    coreId: ticket.coreId,
+    surface: ticket.surface,
+    poolKey: ticket.poolKey,
+    clientSessionId: ticket.clientSessionId,
+    workspace: ticket.workspace,
+    repoCommonDir: ticket.repoCommonDir,
+    isolateWorktree: ticket.isolateWorktree,
+    title: ticket.title,
+    role: ticket.role,
+    mode: ticket.mode,
+    gitDeliveryMode: ticket.gitDeliveryMode,
+    status: ticket.status,
+    requirementsVersion: ticket.requirementsVersion,
+    assignmentId: ticket.assignmentId,
+    generation: ticket.generation,
+    threadId: ticket.threadId,
+    holdsSlot: ticket.holdsSlot,
+    dependencies: ticket.dependencies,
+    waitReason: ticket.waitReason,
+    summary: ticket.summary ? truncateText(ticket.summary, 300) : null,
+    tokenUsage: ticket.tokenUsage,
+    updatedAt: ticket.updatedAt,
+    ref: ticket.ref,
+    refs: ticket.refs,
+  }
+}
+
+function compactOutboxForRouter(items: readonly OutboxRecord[], limit = 6) {
+  return items.slice(-limit).map(item => ({
+    id: item.id,
+    kind: item.kind,
+    ticketId: item.ticketId ?? null,
+    status: item.status,
+    immediate: item.immediate,
+    text: truncateText(item.text, 260),
+  }))
 }
 
 function parseTaskInputs(rawTasks: unknown): TaskInput[] {
@@ -1556,8 +1635,8 @@ export class CoordinatorServer {
       settled: wokenBy === 'settled' || wokenBy === 'empty',
       remainingActiveIds: snapshot.remainingActiveIds,
       attentions: snapshot.attentions,
-      tickets: snapshot.tickets,
-      outbox: snapshot.outbox,
+      tickets: snapshot.tickets.map(compactTicketForRouter),
+      outbox: compactOutboxForRouter(snapshot.outbox, 6),
     }
     reg.resolve({
       content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -1617,6 +1696,7 @@ export class CoordinatorServer {
         effectiveMode: 'passthrough',
         activeTickets: [],
         pendingAttentions: [],
+        deliveredOutbox: [],
       })
       return
     }
@@ -1679,6 +1759,22 @@ export class CoordinatorServer {
       const pending = this.domain.store.getPendingAttentionForTicket(t.id)
       return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
     })
+    const deliveredOutbox = status === 'active'
+      ? (() => {
+          const flushed = this.domain.store.flushOutbox({
+            source: `local:${surface}`,
+            thread: clientSessionId,
+          })
+          if (!flushed.length) return []
+          const idByCoreId = new Map(this.domain.list({ all: true }).map(t => [t.coreId, t.id]))
+          return flushed.slice(-6).map(item => ({
+            id: item.id,
+            kind: item.kind,
+            ticketId: item.ticketId ? (idByCoreId.get(item.ticketId) ?? item.ticketId) : null,
+            text: truncateText(item.text, 260),
+          }))
+        })()
+      : []
 
     sendJson(res, 200, {
       isWorker: false,
@@ -1686,6 +1782,7 @@ export class CoordinatorServer {
       effectiveMode: resolvedPolicy.effective,
       activeTickets,
       pendingAttentions,
+      deliveredOutbox,
     })
   }
 
@@ -1770,8 +1867,8 @@ export class CoordinatorServer {
           settled: initial.settled,
           remainingActiveIds: initial.remainingActiveIds,
           attentions: initial.attentions,
-          tickets: initial.tickets,
-          outbox: initial.outbox,
+          tickets: initial.tickets.map(compactTicketForRouter),
+          outbox: compactOutboxForRouter(initial.outbox, 6),
         }
         return {
           content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -1785,8 +1882,8 @@ export class CoordinatorServer {
           settled: false,
           remainingActiveIds: initial.remainingActiveIds,
           attentions: initial.attentions,
-          tickets: initial.tickets,
-          outbox: initial.outbox,
+          tickets: initial.tickets.map(compactTicketForRouter),
+          outbox: compactOutboxForRouter(initial.outbox, 6),
         }
         return {
           content: [{ type: 'text', text: JSON.stringify(payload) }],
@@ -1839,9 +1936,10 @@ export class CoordinatorServer {
       const dispatch = await this.runDispatchTick()
       const tickets = submitted.map(item => this.domain.get(item.id) ?? item)
       this.notifyChange('ticket.submitted', { tickets, dispatch })
+      const compactTickets = tickets.map(compactTicketForRouter)
       return {
-        content: [{ type: 'text', text: JSON.stringify({ tickets, dispatch }) }],
-        structuredContent: { tickets, dispatch },
+        content: [{ type: 'text', text: JSON.stringify({ tickets: compactTickets, dispatch }) }],
+        structuredContent: { tickets: compactTickets, dispatch },
       }
     }
 
@@ -1857,9 +1955,10 @@ export class CoordinatorServer {
       const dispatch = await this.runDispatchTick()
       const ticket = this.domain.get(followed.id) ?? followed
       this.notifyChange('ticket.followed', { ticket, dispatch })
+      const compactTicket = compactTicketForRouter(ticket)
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ticket, dispatch }) }],
-        structuredContent: { ticket, dispatch },
+        content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
+        structuredContent: { ticket: compactTicket, dispatch },
       }
     }
 
@@ -1900,9 +1999,10 @@ export class CoordinatorServer {
       const dispatch = await this.runDispatchTick()
       const ticket = this.domain.get(controlled.id) ?? controlled
       this.notifyChange('ticket.controlled', { ticket, dispatch })
+      const compactTicket = compactTicketForRouter(ticket)
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ticket, dispatch }) }],
-        structuredContent: { ticket, dispatch },
+        content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
+        structuredContent: { ticket: compactTicket, dispatch },
       }
     }
 
@@ -1917,9 +2017,10 @@ export class CoordinatorServer {
       const dispatch = await this.runDispatchTick()
       const ticket = this.domain.get(resolved.id) ?? resolved
       this.notifyChange('attention.resolved', { ticket, dispatch })
+      const compactTicket = compactTicketForRouter(ticket)
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ticket, dispatch }) }],
-        structuredContent: { ticket, dispatch },
+        content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
+        structuredContent: { ticket: compactTicket, dispatch },
       }
     }
 

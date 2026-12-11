@@ -564,7 +564,7 @@ test('5. Coordinator 重启后桥接自动重连并下发 list_changed 通知，
   })
 })
 
-test('6. sa_wait 放宽至 120s 上限与 Router 提示词包含长等待、防轮询盯梢及 sa_follow 复用指引', async () => {
+test('6. sa_wait 120s 上限、sa_submit tasks Schema 与全双工异步 Router 提示词', async () => {
   await withTempDir(async dir => {
     const homeDir = join(dir, 'home')
     const workspace = join(dir, 'repo-wait-schema')
@@ -590,6 +590,10 @@ test('6. sa_wait 放宽至 120s 上限与 Router 提示词包含长等待、防�
       assert.equal(waitTool.inputSchema.properties.timeoutMs.maximum, 120000)
       assert.ok(waitTool.description.includes('默认 45s，上限 120s'))
 
+      const submitTool = tools.find(t => t.name === 'sa_submit')!
+      const taskItemProps = submitTool.inputSchema.properties.tasks.items.properties
+      assert.ok(taskItemProps.title && taskItemProps.instructions && taskItemProps.mode && taskItemProps.role && taskItemProps.dependencies)
+
       await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
       const hookOut = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
@@ -603,9 +607,242 @@ test('6. sa_wait 放宽至 120s 上限与 Router 提示词包含长等待、防�
       )
       const parsed = JSON.parse(hookOut.stdout) as { injectSteps?: { systemMessage: { systemMessage: string } }[] }
       const directive = parsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(directive.includes('timeoutMs: 110000'), 'Router 指引应建议长 sa_wait (110000ms)')
-      assert.ok(directive.includes('read_file') && directive.includes('run_command'), 'Router 指引应禁止等待期反复读日志或跑命令盯梢')
-      assert.ok(directive.includes('sa_follow') && directive.includes('Pinned'), 'Router 指引应提示同一会话追问优先复用 sa_follow')
+      assert.ok(directive.includes('默认全双工异步立即返回') && directive.includes('不调 sa_wait 死等'), 'Router 应默认全双工异步立即返回')
+      assert.ok(directive.includes('禁止主会话预先通读待改源码'), 'Router 应禁止预先通读待改源码')
+      assert.ok(directive.includes('timeoutMs: 110000'), '显式同步等待时应建议长 sa_wait (110000ms)')
+      assert.ok(directive.includes('schedule') && directive.includes('read_file') && directive.includes('run_command'), '应禁止使用 schedule 或反复读日志/跑命令盯梢')
+      assert.ok(directive.includes('sa_follow') && directive.includes('Pinned'), '应提示同一会话追问优先复用 sa_follow')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('7. /router/heartbeat 仅在 active 发话时顺风车回投 pending Outbox 且不重复消费', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-hb-outbox')
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 20 })
+    await coordinator.start()
+
+    try {
+      await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
+      const clientSessionId = 'conv-hb-outbox-1'
+      const transcriptPath = join(dir, '.gemini', 'antigravity', 'brain', clientSessionId, 'transcript.jsonl')
+      mkdirSync(join(dir, '.gemini', 'antigravity', 'brain', clientSessionId), { recursive: true })
+      writeFileSync(transcriptPath, '')
+
+      const initRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coordinator.authToken}`,
+          'x-super-agent-surface': 'agy-app',
+          'x-super-agent-client-session': clientSessionId,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      const sid = initRes.headers.get('mcp-session-id')!
+      const submitRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}`, 'Mcp-Session-Id': sid },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'sa_submit',
+            arguments: {
+              surface: 'agy-app',
+              clientSessionId,
+              workspace,
+              message: '异步构建测试',
+              tasks: [{ title: '异步测试', instructions: '运行验证', mode: 'live_read' }],
+            },
+          },
+        }),
+      })
+      const submitJson = await submitRes.json() as { result: { structuredContent: { tickets: Array<{ id: string; assignmentId: string }> } } }
+      const ticket = submitJson.result.structuredContent.tickets[0]!
+
+      adapter.markExited(ticket.assignmentId)
+      const tokenPath = coordinator.domain.workerTokenPathFor(ticket.id, ticket.assignmentId, 1)
+      const workerToken = readFileSync(tokenPath, 'utf8').trim()
+      await fetch(`http://127.0.0.1:${coordinator.port}/mcp/worker`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'sa_worker_report', arguments: { summary: '异步单已顺利完工', accepted: true } },
+        }),
+      })
+
+      // SessionStart (idle) 不应提前吃掉 pending Outbox
+      await runHookSubprocess(
+        ['--host', 'agy', '--event', 'SessionStart', '--home', homeDir],
+        { conversationId: clientSessionId, workspacePaths: [workspace], transcriptPath },
+      )
+      assert.ok(coordinator.domain.store.listOutbox('pending').length >= 1, 'SessionStart 不得消费 pending Outbox')
+
+      // 用户下一次实际发话 (PreInvocation, invocationNum=0) 顺风车回投 Outbox
+      const activeHook = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: clientSessionId,
+          invocationNum: 0,
+          lastUserInput: '继续做下一件事',
+          workspacePaths: [workspace],
+          transcriptPath,
+        },
+      )
+      const parsed = JSON.parse(activeHook.stdout) as { injectSteps?: { systemMessage: { systemMessage: string } }[] }
+      const directive = parsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      assert.ok(directive.includes('刚送达的后台工单回执 (Outbox'), 'active 心跳应注入 deliveredOutbox')
+      assert.ok(directive.includes(ticket.id), '应映射人类可读工单号')
+      assert.equal(coordinator.domain.store.listOutbox('pending').length, 0, 'active 心跳应原子标为 sent')
+
+      // 再次发话不应重复投递
+      const secondHook = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: clientSessionId,
+          invocationNum: 0,
+          lastUserInput: '再发一句',
+          workspacePaths: [workspace],
+          transcriptPath,
+        },
+      )
+      const secondDirective = (JSON.parse(secondHook.stdout) as { injectSteps?: { systemMessage: { systemMessage: string } }[] }).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      assert.ok(!secondDirective.includes('刚送达的后台工单回执'), '已消费的 Outbox 不应重复回投')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('8. Router 控制面返回体紧凑防 AGY Offload，sa_read 仍可完整读回 instructions', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-compact')
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() }, coalesceMs: 20 })
+    await coordinator.start()
+
+    try {
+      const initRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      const sid = initRes.headers.get('mcp-session-id')!
+      const longMarker = 'UNIQUE_LONG_INSTRUCTIONS_PAYLOAD_' + 'X'.repeat(6000)
+
+      const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+        const r = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}`, 'Mcp-Session-Id': sid },
+          body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+        })
+        return (await r.json()) as { result: { content: Array<{ text: string }>; structuredContent: any } }
+      }
+
+      const submitRes = await callTool(2, 'sa_submit', {
+        surface: 'agy-app',
+        clientSessionId: 'conv-compact-1',
+        workspace,
+        message: '长指令测试',
+        tasks: [{ title: '紧凑载荷测试', instructions: longMarker, mode: 'live_read' }],
+      })
+      const submitText = submitRes.result.content[0]!.text
+      assert.ok(submitText.length < 4096, `sa_submit 返回体应紧凑 (<4096B)，实际 ${submitText.length}`)
+      assert.ok(!submitText.includes('UNIQUE_LONG_INSTRUCTIONS_PAYLOAD_'), 'sa_submit 不应回传冗余 instructions 原文')
+      const ticketId = submitRes.result.structuredContent.tickets[0].id as string
+
+      const followRes = await callTool(3, 'sa_follow', { id: ticketId, text: '补充要求：' + 'Y'.repeat(500) })
+      assert.ok(!followRes.result.content[0]!.text.includes('UNIQUE_LONG_INSTRUCTIONS_PAYLOAD_'))
+
+      const controlRes = await callTool(4, 'sa_control', { id: ticketId, action: 'pause' })
+      assert.ok(!controlRes.result.content[0]!.text.includes('UNIQUE_LONG_INSTRUCTIONS_PAYLOAD_'))
+
+      const waitRes = await callTool(5, 'sa_wait', { ticketIds: [ticketId], timeoutMs: 200 })
+      assert.ok(!waitRes.result.content[0]!.text.includes('UNIQUE_LONG_INSTRUCTIONS_PAYLOAD_'))
+
+      const readRes = await callTool(6, 'sa_read', { ref: `ticket:${ticketId}` })
+      assert.ok(readRes.result.content[0]!.text.includes('UNIQUE_LONG_INSTRUCTIONS_PAYLOAD_'), 'sa_read 仍应可完整按需召回 instructions')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('9. super-agent worker-progress / worker-report CLI 真实入口与 SSRF 校验', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-worker-cli')
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 20 })
+    await coordinator.start()
+
+    try {
+      const initRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      const sid = initRes.headers.get('mcp-session-id')!
+      const submitRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}`, 'Mcp-Session-Id': sid },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'sa_submit',
+            arguments: {
+              surface: 'agy-app',
+              clientSessionId: 'conv-worker-cli-1',
+              workspace,
+              message: 'CLI 回报测试',
+              tasks: [{ title: 'Worker CLI 交单', instructions: '测试 worker-report', mode: 'live_read' }],
+            },
+          },
+        }),
+      })
+      const ticket = ((await submitRes.json()) as { result: { structuredContent: { tickets: Array<{ id: string; assignmentId: string }> } } }).result.structuredContent.tickets[0]!
+      const tokenPath = coordinator.domain.workerTokenPathFor(ticket.id, ticket.assignmentId, 1)
+
+      // 拒绝非环回 URL
+      await assert.rejects(
+        () => execFile(CLI_BIN, ['worker-report', '--token-file', tokenPath, '--url', 'https://example.com/mcp/worker', '--summary', 'bad'], { encoding: 'utf8' }),
+        /仅允许本机环回地址/,
+      )
+
+      const progOut = await execFile(CLI_BIN, [
+        'worker-progress',
+        '--token-file', tokenPath,
+        '--url', coordinator.workerMcpUrl,
+        '--checkpoint', '已完成一半',
+      ], { encoding: 'utf8' })
+      assert.equal((JSON.parse(progOut.stdout) as { summary: string }).summary, '已完成一半')
+
+      adapter.markExited(ticket.assignmentId)
+      const repOut = await execFile(CLI_BIN, [
+        'worker-report',
+        '--token-file', tokenPath,
+        '--url', coordinator.workerMcpUrl,
+        '--accepted',
+        '--summary', 'CLI 一键交单完工',
+      ], { encoding: 'utf8' })
+      assert.equal((JSON.parse(repOut.stdout) as { status: string }).status, 'completed')
     } finally {
       await coordinator.stop()
     }

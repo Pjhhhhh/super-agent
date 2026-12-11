@@ -409,7 +409,7 @@ export function evaluatePreToolGuard(options: {
   }
 
   const blockReason = (detail: string) =>
-    `${detail}当前自动路由（Auto-Route Gate）已启用，前台 ${surface} 主会话保持只读 Router 角色。请调用 sa_submit（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}", tasks=[...]）派发给 Worker 执行，并调用 sa_wait 在本轮等待并汇总结果。`
+    `${detail}当前自动路由（Auto-Route Gate）已启用，前台 ${surface} 主会话保持只读 Router 角色。请调用 sa_submit（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}", tasks=[...]）派发给 Worker 执行；派单后默认异步立即返回（仅在用户明确要求同步等待时再调 sa_wait）。`
 
   if (FILE_WRITE_TOOLS.has(toolName)) {
     const targets = extractWriteTargets(toolName, toolArgs)
