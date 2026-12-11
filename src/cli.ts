@@ -2,7 +2,13 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { parsePoolKey, type PoolKey, type TaskInput } from './contracts.ts'
+import {
+  parseAccessMode,
+  parseAgentRole,
+  parsePoolKey,
+  type PoolKey,
+  type TaskInput,
+} from './contracts.ts'
 import { Domain } from './domain.ts'
 import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents } from './launchd.ts'
@@ -25,6 +31,22 @@ function readFlag(args: readonly string[], name: string): string | undefined {
 
 function hasFlag(args: readonly string[], name: string): boolean {
   return args.includes(name)
+}
+
+function parseIntFlag(
+  raw: string,
+  flagName: string,
+  { min, max }: { min: number; max?: number },
+): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${flagName} 必须为整数: ${raw}`)
+  }
+  const value = Number(raw)
+  if (!Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
+    const range = max !== undefined ? `[${min}, ${max}]` : `>= ${min}`
+    throw new Error(`${flagName} 超出有效范围 ${range}: ${raw}`)
+  }
+  return value
 }
 
 function loadDaemonConnection(homeOverride?: string): DaemonConnection | null {
@@ -60,29 +82,46 @@ async function callRouterMcpTool(
   const sessionId = initRes.headers.get('mcp-session-id')
   if (!sessionId) throw new Error('服务端未返回 Mcp-Session-Id')
 
-  const callRes = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${conn.authToken}`,
-      'Mcp-Session-Id': sessionId,
-    },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { name: toolName, arguments: toolArgs },
-    }),
-  })
-  const payload = await callRes.json() as { error?: { message?: string }; result?: { structuredContent?: unknown } }
-  if (!callRes.ok || payload.error) {
-    throw new Error(payload.error?.message ?? `MCP 调用失败: HTTP ${callRes.status}`)
+  try {
+    const callRes = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${conn.authToken}`,
+        'Mcp-Session-Id': sessionId,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: toolName, arguments: toolArgs },
+      }),
+    })
+    if (!callRes.ok) {
+      const rawText = (await callRes.text().catch(() => '')).trim()
+      let message = rawText
+      if (rawText) {
+        try {
+          const parsedErr = JSON.parse(rawText) as { error?: { message?: string } | string }
+          if (typeof parsedErr.error === 'string') message = parsedErr.error
+          else if (typeof parsedErr.error?.message === 'string') message = parsedErr.error.message
+        } catch {
+          // Keep raw response text when server returned non-JSON error body.
+        }
+      }
+      throw new Error(message ? `MCP 调用失败 (HTTP ${callRes.status}): ${message}` : `MCP 调用失败: HTTP ${callRes.status}`)
+    }
+    const payload = await callRes.json() as { error?: { message?: string }; result?: { structuredContent?: unknown } }
+    if (payload.error) {
+      throw new Error(payload.error.message ?? `MCP 调用失败: HTTP ${callRes.status}`)
+    }
+    return payload.result?.structuredContent ?? payload.result
+  } finally {
+    await fetch(url, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${conn.authToken}`, 'Mcp-Session-Id': sessionId },
+    }).catch(() => {})
   }
-  await fetch(url, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${conn.authToken}`, 'Mcp-Session-Id': sessionId },
-  }).catch(() => {})
-  return payload.result?.structuredContent ?? payload.result
 }
 
 function usage(): string {
@@ -90,12 +129,14 @@ function usage(): string {
     '用法: super-agent <command> [options]',
     '',
     '命令:',
-    '  daemon                          启动常驻 Coordinator 守护进程',
+    '  daemon [--port P]               启动常驻 Coordinator 守护进程',
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
+    '  watchdog [--once]               执行只读 Watchdog 巡检（Ticket 03 待落地）',
+    '  rex                             启动只读 Rex 分屏观察器（Ticket 07 / M4 待落地）',
     '  status [--workspace D] [--surface S] [--all]  查看工单与池态势',
-    '  read <ref>                      分页查看事件/工单/证据详情',
-    '  submit --workspace D --message M [--mode write|live_read] [--surface S]',
-    '  follow <ticketId> --text T [--mode write|live_read]',
+    '  read <ref> [--offset N] [--limit N]           分页查看事件/工单/证据详情',
+    '  submit --workspace D --message M [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S]',
+    '  follow <ticketId> --text T [--mode write|live_read|exclusive_exec]',
     '  pause <ticketId>                暂停工单',
     '  cancel <ticketId>               取消工单',
     '  resume <ticketId>               恢复暂停/失败工单',
@@ -115,13 +156,14 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   if (command === 'daemon') {
     const portRaw = readFlag(rest, '--port')
+    const port = portRaw !== undefined ? parseIntFlag(portRaw, '--port', { min: 1, max: 65535 }) : undefined
     const server = new CoordinatorServer({
       paths: resolvePaths({ homeDir: homeOverride }),
       settingsPath: settingsOverride ?? defaultSettingsPath(),
-      ...(portRaw !== undefined ? { port: Number(portRaw) } : {}),
+      ...(port !== undefined ? { port } : {}),
     })
-    const port = await server.start()
-    process.stdout.write(`${JSON.stringify({ status: 'listening', port, mcpUrl: server.mcpUrl })}\n`)
+    const boundPort = await server.start()
+    process.stdout.write(`${JSON.stringify({ status: 'listening', port: boundPort, mcpUrl: server.mcpUrl })}\n`)
     const shutdown = () => {
       void server.stop().then(() => process.exit(0))
     }
@@ -129,6 +171,14 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     process.on('SIGTERM', shutdown)
     await new Promise(() => {})
     return
+  }
+
+  if (command === 'watchdog') {
+    throw new Error('watchdog 子命令尚未启用，将在 Ticket 03（休眠鲁棒 Watchdog 与对账）中落地')
+  }
+
+  if (command === 'rex') {
+    throw new Error('rex 观察器子命令尚未启用，将在 Ticket 07（M4 MCP App 面板与 Rex 观察集成）中落地')
   }
 
   if (command === 'install-launchd') {
@@ -148,7 +198,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const all = hasFlag(rest, '--all')
     const conn = loadDaemonConnection(homeOverride)
     if (conn) {
-      const result = await callRouterMcpTool(conn, 'sa_status', { workspace, surface, all })
+      const result = await callRouterMcpTool(conn, 'sa_status', { workspace, surface, all }, surface)
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
       return
     }
@@ -167,8 +217,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'read') {
     const ref = rest.find(arg => !arg.startsWith('-'))
     if (!ref) throw new Error('read 命令需要提供 <ref>')
-    const offset = Number(readFlag(rest, '--offset') ?? '0')
-    const limit = Number(readFlag(rest, '--limit') ?? '20')
+    const offsetRaw = readFlag(rest, '--offset')
+    const limitRaw = readFlag(rest, '--limit')
+    const offset = offsetRaw !== undefined ? parseIntFlag(offsetRaw, '--offset', { min: 0 }) : 0
+    const limit = limitRaw !== undefined ? parseIntFlag(limitRaw, '--limit', { min: 1, max: 100 }) : 20
     const conn = loadDaemonConnection(homeOverride)
     if (conn) {
       const result = await callRouterMcpTool(conn, 'sa_read', { ref, offset, limit })
@@ -191,16 +243,16 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const workspace = readFlag(rest, '--workspace') ?? process.cwd()
     const message = readFlag(rest, '--message') ?? ''
     const title = readFlag(rest, '--title') ?? message.slice(0, 48)
-    const mode = readFlag(rest, '--mode') ?? 'write'
-    const role = readFlag(rest, '--role') ?? 'worker'
+    const mode = parseAccessMode(readFlag(rest, '--mode') ?? 'write')
+    const role = parseAgentRole(readFlag(rest, '--role') ?? 'worker')
     const surfaceRaw = readFlag(rest, '--surface')
     const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
     const clientSessionId = readFlag(rest, '--session') ?? `cli-${process.pid}`
     const task: TaskInput = {
       title,
       instructions: message,
-      mode: mode as TaskInput['mode'],
-      role: role as TaskInput['role'],
+      mode,
+      role,
     }
     const result = await callRouterMcpTool(
       conn,
@@ -216,13 +268,14 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'follow') {
     const id = rest.find(arg => !arg.startsWith('-'))
     const text = readFlag(rest, '--text')
-    const mode = readFlag(rest, '--mode')
+    const modeRaw = readFlag(rest, '--mode')
+    const mode = modeRaw !== undefined ? parseAccessMode(modeRaw) : undefined
     if (!id || !text) throw new Error('follow 需要提供 <ticketId> 和 --text')
     const result = await callRouterMcpTool(conn, 'sa_follow', {
       opId: randomUUID(),
       id,
       text,
-      ...(mode ? { mode } : {}),
+      ...(mode !== undefined ? { mode } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
@@ -239,7 +292,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'approve') {
     const attentionId = rest.find(arg => !arg.startsWith('-'))
     if (!attentionId) throw new Error('approve 需要提供 <attentionId>')
-    const allow = hasFlag(rest, '--deny') ? false : true
+    const allow = !hasFlag(rest, '--deny')
     const reply = readFlag(rest, '--reply')
     const result = await callRouterMcpTool(conn, 'sa_resolve_attention', {
       opId: randomUUID(),

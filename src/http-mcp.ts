@@ -1,6 +1,6 @@
 /** @author Pjh 单例 Coordinator 环回 Streamable HTTP MCP 服务端、双端点鉴权、2 秒防抖合并与守护进程生命周期。 */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { dirname } from 'node:path'
 import {
@@ -8,6 +8,7 @@ import {
   parseAccessMode,
   parseAgentRole,
   parseGitDeliveryMode,
+  parsePoolKey,
   type AccessMode,
   type AdapterKind,
   type ChannelContext,
@@ -50,6 +51,7 @@ export interface CoordinatorServerOptions {
   readonly settingsPath?: string
   readonly port?: number
   readonly coalesceMs?: number
+  readonly allowOrigins?: readonly string[]
   readonly adapters?: Partial<Record<AdapterKind, HostWorkerAdapter>>
   readonly panelHtmlProvider?: () => string
   readonly onTicketChanged?: (event: { type: string; data: unknown }) => void
@@ -64,7 +66,7 @@ const DEFAULT_PANEL_HTML = `<!doctype html>
 const ROUTER_TOOLS = [
   {
     name: 'sa_submit',
-    description: '向 Coordinator 提交新任务并按来源入口分池拆单',
+    description: '向 Coordinator 提交新工单并按来源入口分池拆单',
     inputSchema: {
       type: 'object',
       required: ['workspace', 'message', 'tasks'],
@@ -90,6 +92,8 @@ const ROUTER_TOOLS = [
         id: { type: 'string' },
         text: { type: 'string' },
         mode: { type: 'string', enum: ['live_read', 'exclusive_exec', 'write', 'read'] },
+        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
+        clientSessionId: { type: 'string' },
       },
     },
   },
@@ -102,6 +106,7 @@ const ROUTER_TOOLS = [
       properties: {
         workspace: { type: 'string' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
+        clientSessionId: { type: 'string' },
         all: { type: 'boolean' },
       },
     },
@@ -131,6 +136,8 @@ const ROUTER_TOOLS = [
         opId: { type: 'string' },
         id: { type: 'string' },
         action: { type: 'string', enum: ['pause', 'cancel', 'resume'] },
+        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
+        clientSessionId: { type: 'string' },
       },
     },
   },
@@ -146,6 +153,8 @@ const ROUTER_TOOLS = [
         attentionId: { type: 'string' },
         allow: { type: 'boolean' },
         reply: { type: 'string' },
+        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
+        clientSessionId: { type: 'string' },
       },
     },
   },
@@ -166,6 +175,7 @@ const ROUTER_TOOLS = [
       properties: {
         workspace: { type: 'string' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
+        clientSessionId: { type: 'string' },
         all: { type: 'boolean' },
       },
     },
@@ -237,19 +247,60 @@ function readBearerToken(req: IncomingMessage): string | null {
   return match ? match[1]!.trim() : null
 }
 
+function normalizeLocalOrigins(origins?: readonly string[]): ReadonlySet<string> {
+  const allowed = new Set<string>()
+  if (!origins) return allowed
+  for (const raw of origins) {
+    const trimmed = raw.trim()
+    let parsed: URL
+    try {
+      parsed = new URL(trimmed)
+    } catch {
+      throw new Error(`allowOrigins 包含非法 Origin: ${raw}`)
+    }
+    const host = parsed.hostname.toLowerCase()
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !isLoopback) {
+      throw new Error(`allowOrigins 仅允许本机环回 Origin: ${raw}`)
+    }
+    allowed.add(parsed.origin)
+  }
+  return allowed
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
 function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let bytes = 0
+    let settled = false
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      reject(error)
+    }
     req.on('data', (chunk: Buffer) => {
+      if (settled) return
       bytes += chunk.length
       if (bytes > 4 * 1024 * 1024) {
-        reject(new Error('请求体超过 4 MiB 上限'))
+        fail(new Error('请求体超过 4 MiB 上限'))
+        req.destroy()
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
+      if (settled) return
+      settled = true
       const raw = Buffer.concat(chunks).toString('utf8').trim()
       if (!raw) {
         resolve({})
@@ -261,11 +312,12 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
         reject(new Error('JSON 请求体解析失败'))
       }
     })
-    req.on('error', reject)
+    req.on('error', err => fail(err instanceof Error ? err : new Error(String(err))))
   })
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+  if (res.writableEnded || res.destroyed) return
   const payload = JSON.stringify(body)
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -315,6 +367,7 @@ export class CoordinatorServer {
   readonly authToken: string
   private readonly adapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
   private readonly coalesceMs: number
+  private readonly allowOrigins: ReadonlySet<string>
   private readonly panelHtmlProvider: () => string
   private readonly onTicketChanged?: (event: { type: string; data: unknown }) => void
   private readonly sessions = new Map<string, RouterSession>()
@@ -325,6 +378,7 @@ export class CoordinatorServer {
   private readonly requestedPort?: number
   private server: Server | null = null
   private boundPort = 0
+  private ownsDaemonInfo = false
 
   constructor(options: CoordinatorServerOptions = {}) {
     this.paths = options.paths ?? resolvePaths()
@@ -333,6 +387,7 @@ export class CoordinatorServer {
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath())
     this.adapters = options.adapters ?? {}
     this.coalesceMs = options.coalesceMs ?? 2000
+    this.allowOrigins = normalizeLocalOrigins(options.allowOrigins)
     this.panelHtmlProvider = options.panelHtmlProvider ?? (() => DEFAULT_PANEL_HTML)
     this.onTicketChanged = options.onTicketChanged
     this.requestedPort = options.port
@@ -407,33 +462,91 @@ export class CoordinatorServer {
     return record
   }
 
+  private acquireDaemonLock(): void {
+    const placeholder = JSON.stringify({
+      pid: process.pid,
+      port: 0,
+      startedAt: new Date().toISOString(),
+      socketDir: this.paths.socketDir,
+    }, null, 2)
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        writeFileSync(this.paths.daemonInfoPath, placeholder, { flag: 'wx', mode: 0o600 })
+        chmodSync(this.paths.daemonInfoPath, 0o600)
+        this.ownsDaemonInfo = true
+        return
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        let existingPid = 0
+        let existingPort = 0
+        try {
+          const parsed = asObj(JSON.parse(readFileSync(this.paths.daemonInfoPath, 'utf8')))
+          existingPid = typeof parsed.pid === 'number' ? parsed.pid : Number(parsed.pid ?? 0)
+          existingPort = typeof parsed.port === 'number' ? parsed.port : Number(parsed.port ?? 0)
+        } catch {
+          existingPid = 0
+        }
+        if (isPidAlive(existingPid)) {
+          throw new Error(`Coordinator 守护进程已在运行 (pid=${existingPid}, port=${existingPort})，拒绝重复启动`)
+        }
+        try { unlinkSync(this.paths.daemonInfoPath) } catch { /* Ignore raced unlink. */ }
+      }
+    }
+    throw new Error(`无法获取 Coordinator 单例锁: ${this.paths.daemonInfoPath}`)
+  }
+
+  private writeDaemonInfo(port: number): void {
+    const tmpPath = `${this.paths.daemonInfoPath}.${process.pid}.${randomUUID()}.tmp`
+    writeFileSync(tmpPath, JSON.stringify({
+      pid: process.pid,
+      port,
+      startedAt: new Date().toISOString(),
+      socketDir: this.paths.socketDir,
+    }, null, 2), { mode: 0o600 })
+    chmodSync(tmpPath, 0o600)
+    renameSync(tmpPath, this.paths.daemonInfoPath)
+  }
+
   async start(): Promise<number> {
     if (this.server) return this.boundPort
+    this.acquireDaemonLock()
     const targetPort = this.requestedPort ?? this.domain.getSettings().listenPort ?? 0
     const server = createServer((req, res) => {
       void this.handleHttp(req, res)
     })
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(targetPort, '127.0.0.1', () => {
-        server.off('error', reject)
-        resolve()
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(targetPort, '127.0.0.1', () => {
+          server.off('error', reject)
+          resolve()
+        })
       })
-    })
-    const addr = server.address()
-    if (!addr || typeof addr === 'string') throw new Error('无法获取 Coordinator HTTP 监听端口')
-    this.server = server
-    this.boundPort = addr.port
-    this.domain.setWorkerEndpoint(`http://127.0.0.1:${this.boundPort}/mcp/worker`)
-    writeFileSync(this.paths.daemonInfoPath, JSON.stringify({
-      pid: process.pid,
-      port: this.boundPort,
-      startedAt: new Date().toISOString(),
-      socketDir: this.paths.socketDir,
-    }, null, 2), { mode: 0o600 })
-    chmodSync(this.paths.daemonInfoPath, 0o600)
-    await this.domain.reconcileStartup(this.adapters)
-    return this.boundPort
+      const addr = server.address()
+      if (!addr || typeof addr === 'string') throw new Error('无法获取 Coordinator HTTP 监听端口')
+      this.server = server
+      this.boundPort = addr.port
+      this.domain.setWorkerEndpoint(`http://127.0.0.1:${this.boundPort}/mcp/worker`)
+      this.writeDaemonInfo(this.boundPort)
+      await this.domain.reconcileStartup(this.adapters)
+      return this.boundPort
+    } catch (error) {
+      if (this.server) {
+        const active = this.server
+        this.server = null
+        const closed = new Promise<void>(resolve => active.close(() => resolve()))
+        active.closeAllConnections?.()
+        await closed
+      } else {
+        try { server.close() } catch { /* Ignore unstarted server close. */ }
+      }
+      if (this.ownsDaemonInfo) {
+        this.ownsDaemonInfo = false
+        try { unlinkSync(this.paths.daemonInfoPath) } catch { /* Ignore missing daemon info file. */ }
+      }
+      throw error
+    }
   }
 
   async stop(): Promise<void> {
@@ -441,7 +554,9 @@ export class CoordinatorServer {
     this.debounceTimers.clear()
     this.debounceIds.clear()
     for (const session of this.sessions.values()) {
-      for (const sse of session.sseClients) sse.end()
+      for (const sse of session.sseClients) {
+        try { sse.end() } catch { /* Ignore closed SSE stream. */ }
+      }
       session.sseClients.clear()
     }
     this.sessions.clear()
@@ -452,9 +567,14 @@ export class CoordinatorServer {
     if (this.server) {
       const s = this.server
       this.server = null
-      await new Promise<void>(resolve => s.close(() => resolve()))
+      const closed = new Promise<void>(resolve => s.close(() => resolve()))
+      s.closeAllConnections?.()
+      await closed
     }
-    try { unlinkSync(this.paths.daemonInfoPath) } catch { /* Ignore missing daemon info file. */ }
+    if (this.ownsDaemonInfo) {
+      this.ownsDaemonInfo = false
+      try { unlinkSync(this.paths.daemonInfoPath) } catch { /* Ignore missing daemon info file. */ }
+    }
     this.domain.close()
   }
 
@@ -475,8 +595,11 @@ export class CoordinatorServer {
     }
     const origin = req.headers.origin
     if (typeof origin === 'string' && origin.trim().length > 0) {
-      sendJson(res, 403, { error: `拒绝浏览器跨源 Origin 请求: ${origin}` })
-      return false
+      const trimmedOrigin = origin.trim()
+      if (!this.allowOrigins.has(trimmedOrigin)) {
+        sendJson(res, 403, { error: `拒绝跨源 Origin 请求: ${trimmedOrigin}` })
+        return false
+      }
     }
     return true
   }
@@ -531,9 +654,17 @@ export class CoordinatorServer {
         Connection: 'keep-alive',
         'Mcp-Session-Id': session.id,
       })
-      res.write(': connected\n\n')
+      const removeClient = () => { session.sseClients.delete(res) }
+      req.on('close', removeClient)
+      res.on('close', removeClient)
+      res.on('error', removeClient)
+      try {
+        res.write(': connected\n\n')
+      } catch {
+        removeClient()
+        return
+      }
       session.sseClients.add(res)
-      req.on('close', () => { session.sseClients.delete(res) })
       this.flushPendingForSession(session)
       return
     }
@@ -576,8 +707,20 @@ export class CoordinatorServer {
       const headerSurface = req.headers['x-super-agent-surface']
       const headerClientId = req.headers['x-super-agent-client-session']
       let boundChannel: ChannelContext | undefined
-      if (isPoolKey(headerSurface) && typeof headerClientId === 'string' && headerClientId.trim()) {
-        boundChannel = { surface: headerSurface, clientSessionId: headerClientId.trim() }
+      if (headerSurface !== undefined || headerClientId !== undefined) {
+        let surface: PoolKey
+        try {
+          surface = headerSurface !== undefined
+            ? parsePoolKey(headerSurface, 'x-super-agent-surface')
+            : this.domain.getSettings().defaultSurface
+        } catch (error) {
+          sendJson(res, 400, rpcErr(rpcReq.id, -32602, error instanceof Error ? error.message : String(error)))
+          return
+        }
+        const clientSessionId = typeof headerClientId === 'string' && headerClientId.trim()
+          ? headerClientId.trim()
+          : sessionId
+        boundChannel = { surface, clientSessionId }
       }
       this.sessions.set(sessionId, {
         id: sessionId,
@@ -653,30 +796,43 @@ export class CoordinatorServer {
     sendJson(res, 200, rpcErr(rpcReq.id, -32601, `未知 MCP 方法: ${method}`))
   }
 
-  private bindSessionChannel(session: RouterSession, args: Record<string, unknown>): ChannelContext {
-    const defaultSurface = this.domain.getSettings().defaultSurface
-    const requestedSurface: PoolKey = isPoolKey(args.surface)
-      ? args.surface
-      : (session.channel?.surface ?? defaultSurface)
-    const requestedClient = typeof args.clientSessionId === 'string' && args.clientSessionId.trim()
-      ? args.clientSessionId.trim()
-      : (session.channel?.clientSessionId ?? session.id)
+  private resolveSessionChannel(
+    session: RouterSession,
+    args: Record<string, unknown>,
+    bindDefault: boolean,
+  ): ChannelContext | undefined {
+    const requestedSurface = args.surface !== undefined ? parsePoolKey(args.surface, 'surface') : undefined
+    let requestedClient: string | undefined
+    if (args.clientSessionId !== undefined) {
+      if (typeof args.clientSessionId !== 'string' || !args.clientSessionId.trim()) {
+        throw new Error('clientSessionId 必须为非空字符串')
+      }
+      requestedClient = args.clientSessionId.trim()
+    }
 
     if (session.channel) {
-      if (isPoolKey(args.surface) && args.surface !== session.channel.surface) {
-        throw new Error(`会话已绑定 ${session.channel.surface}，禁止伪造切换至 ${args.surface}`)
+      if (requestedSurface !== undefined && requestedSurface !== session.channel.surface) {
+        throw new Error(`会话已绑定 ${session.channel.surface}，禁止伪造切换至 ${requestedSurface}`)
       }
-      if (
-        typeof args.clientSessionId === 'string'
-        && args.clientSessionId.trim()
-        && args.clientSessionId.trim() !== session.channel.clientSessionId
-      ) {
+      if (requestedClient !== undefined && requestedClient !== session.channel.clientSessionId) {
         throw new Error('会话已绑定 clientSessionId，禁止在同一 MCP 会话内冒用其他窗口标识')
       }
       return session.channel
     }
-    session.channel = { surface: requestedSurface, clientSessionId: requestedClient }
+
+    if (!bindDefault && requestedSurface === undefined && requestedClient === undefined) {
+      return undefined
+    }
+    const defaultSurface = this.domain.getSettings().defaultSurface
+    session.channel = {
+      surface: requestedSurface ?? defaultSurface,
+      clientSessionId: requestedClient ?? session.id,
+    }
     return session.channel
+  }
+
+  private bindSessionChannel(session: RouterSession, args: Record<string, unknown>): ChannelContext {
+    return this.resolveSessionChannel(session, args, true)!
   }
 
   private buildPanelStructuredContent(args: Record<string, unknown>, sessionChannel?: ChannelContext) {
@@ -730,11 +886,13 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_follow') {
+      this.resolveSessionChannel(session, args, false)
+      const mode = args.mode !== undefined ? parseAccessMode(args.mode) : undefined
       const followed = this.domain.follow({
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         id: String(args.id ?? ''),
         text: String(args.text ?? ''),
-        ...(args.mode !== undefined ? { mode: args.mode === 'read' ? 'read' : parseAccessMode(args.mode) } : {}),
+        ...(mode !== undefined ? { mode } : {}),
       })
       const dispatch = await this.runDispatchTick()
       const ticket = this.domain.get(followed.id) ?? followed
@@ -746,9 +904,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_status') {
-      const channel = (isPoolKey(args.surface) || typeof args.clientSessionId === 'string')
-        ? this.bindSessionChannel(session, args)
-        : session.channel
+      const channel = this.resolveSessionChannel(session, args, false)
       const structured = this.buildPanelStructuredContent(args, channel)
       return {
         content: [{ type: 'text', text: JSON.stringify(structured) }],
@@ -769,6 +925,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_control') {
+      this.resolveSessionChannel(session, args, false)
       const actionRaw = String(args.action ?? '')
       if (actionRaw !== 'pause' && actionRaw !== 'cancel' && actionRaw !== 'resume') {
         throw new Error(`无效的控制动作: ${actionRaw}`)
@@ -789,6 +946,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_resolve_attention') {
+      this.resolveSessionChannel(session, args, false)
       const resolved = this.domain.resolveAttention({
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         attentionId: String(args.attentionId ?? ''),
@@ -805,7 +963,8 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_open_panel') {
-      const structured = this.buildPanelStructuredContent(args, session.channel)
+      const channel = this.resolveSessionChannel(session, args, false)
+      const structured = this.buildPanelStructuredContent(args, channel)
       return {
         content: [{ type: 'text', text: `Super Agent 当前工单数: ${structured.tickets.length}` }],
         structuredContent: structured,
@@ -957,7 +1116,18 @@ export class CoordinatorServer {
     })
     const frame = `event: message\ndata: ${payload}\n\n`
     for (const session of sessions) {
-      for (const client of session.sseClients) client.write(frame)
+      for (const client of [...session.sseClients]) {
+        if (client.writableEnded || client.destroyed) {
+          session.sseClients.delete(client)
+          continue
+        }
+        try {
+          client.write(frame)
+        } catch {
+          session.sseClients.delete(client)
+          try { client.destroy() } catch { /* Ignore closed SSE stream. */ }
+        }
+      }
     }
   }
 

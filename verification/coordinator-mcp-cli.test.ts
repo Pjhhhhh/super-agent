@@ -1,17 +1,17 @@
 /** @author Pjh Ticket 02 E2E 验证：环回 Streamable HTTP /mcp 与 /mcp/worker 分权、防串台、SSE 合并与 CLI 真实入口。 */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb } from 'node:child_process'
-import { promisify } from 'node:util'
-
-const execFile = promisify(execFileCb)
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { promisify } from 'node:util'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { loadOrCreateAuthToken, resolvePaths } from '../src/paths.ts'
+
+const execFile = promisify(execFileCb)
 
 function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'super-agent-t02-'))
@@ -89,17 +89,24 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
     const coordinator = new CoordinatorServer({
       paths,
       coalesceMs: 80,
+      allowOrigins: ['http://127.0.0.1:4321'],
       adapters: { memory: adapter },
     })
     const port = await coordinator.start()
 
     try {
-      assert.ok(Buffer.byteLength(paths.eventsSockPath, 'utf8') < 100, 'events.sock 须低于 macOS SUN_LEN 104B 上限')
-      assert.ok(Buffer.byteLength(paths.codexSockPath, 'utf8') < 100, 'codex.sock 须低于 macOS SUN_LEN 104B 上限')
+      assert.ok(Buffer.byteLength(paths.eventsSockPath, 'utf8') < 80, 'events.sock 须严格低于 80 字节安全上限')
+      assert.ok(Buffer.byteLength(paths.codexSockPath, 'utf8') < 80, 'codex.sock 须严格低于 80 字节安全上限')
       const tokenMode = statSync(paths.authTokenPath).mode & 0o777
       assert.equal(tokenMode, 0o600)
 
-      // 1) DNS Rebinding Host 拦截 & 浏览器 Origin CSRF 拦截 & 未认证 401
+      assert.throws(() => new CoordinatorServer({ paths, allowOrigins: ['https://evil.example'] }))
+
+      const duplicate = new CoordinatorServer({ paths })
+      await assert.rejects(() => duplicate.start(), /已在运行/)
+      await duplicate.stop()
+      assert.equal(existsSync(paths.daemonInfoPath), true)
+
       const badHost = await rawHttpRequest({
         port,
         path: '/mcp',
@@ -120,6 +127,17 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       })
       assert.equal(badOrigin.status, 403)
 
+      const localOrigin = await rawHttpRequest({
+        port,
+        path: '/healthz',
+        method: 'GET',
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          Origin: 'http://127.0.0.1:4321',
+        },
+      })
+      assert.equal(localOrigin.status, 200)
+
       const unauth = await rawHttpRequest({
         port,
         path: '/mcp',
@@ -128,7 +146,6 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       })
       assert.equal(unauth.status, 401)
 
-      // 2) 未知/重启失效 Mcp-Session-Id 须返回 HTTP 404 触发客户端重握
       const expired = await fetch(`http://127.0.0.1:${port}/mcp`, {
         method: 'POST',
         headers: {
@@ -140,7 +157,6 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       })
       assert.equal(expired.status, 404)
 
-      // 3) 同机双窗口分别握手并订阅各自 SSE，验证严防串台
       const initWinA = await fetch(`http://127.0.0.1:${port}/mcp`, {
         method: 'POST',
         headers: {
@@ -166,6 +182,40 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       })
       const sessionB = initWinB.headers.get('mcp-session-id')!
 
+      const spoofStatusRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coordinator.authToken}`,
+          'Mcp-Session-Id': sessionA,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 90,
+          method: 'tools/call',
+          params: { name: 'sa_status', arguments: { surface: 'codex-cli' } },
+        }),
+      })
+      const spoofStatusJson = await spoofStatusRes.json() as { error?: { message: string } }
+      assert.ok(spoofStatusJson.error?.message.includes('禁止伪造切换'))
+
+      const spoofControlRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coordinator.authToken}`,
+          'Mcp-Session-Id': sessionA,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 91,
+          method: 'tools/call',
+          params: { name: 'sa_control', arguments: { id: 'T-01', action: 'pause', clientSessionId: 'term-beta' } },
+        }),
+      })
+      const spoofControlJson = await spoofControlRes.json() as { error?: { message: string } }
+      assert.ok(spoofControlJson.error?.message.includes('冒用其他窗口标识'))
+
       const sseA = await openSseReader(port, coordinator.authToken, sessionA)
       const sseB = await openSseReader(port, coordinator.authToken, sessionB)
 
@@ -185,10 +235,10 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
             arguments: {
               opId: 'mcp-sub-a',
               workspace: repo,
-              message: '窗口 A 提交任务',
+              message: '窗口 A 提交工单',
               surface: 'agy-app',
               clientSessionId: 'tab-alpha',
-              tasks: [{ title: 'Alpha-Task', instructions: '运行于 A 窗口', mode: 'write', role: 'worker' }],
+              tasks: [{ title: 'Alpha-Ticket', instructions: '运行于 A 窗口', mode: 'write', role: 'worker' }],
             },
           },
         }),
@@ -198,7 +248,6 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       const ticketA = submitAJson.result.structuredContent.tickets[0]!
       assert.equal(ticketA.poolKey, 'agy-app')
 
-      // 4) 验证 /mcp/worker 0600 短期凭证、路由物理降权与提权工具屏蔽
       const sessionInfo = adapter.inspectSession(ticketA.assignmentId)!
       assert.ok(existsSync(sessionInfo.ctx.workerTokenPath))
       assert.equal(statSync(sessionInfo.ctx.workerTokenPath).mode & 0o777, 0o600)
@@ -228,7 +277,6 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       const forbiddenJson = await forbiddenCall.json() as { error?: { code: number } }
       assert.equal(forbiddenJson.error?.code, -32601, '/mcp/worker 必须物理拒绝 Router 控制工具')
 
-      // 5) Worker 通过 /mcp/worker 发起 Attention -> 立即走即时通道送达 Window A SSE，绝不送往 Window B
       const attRes = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerToken}` },
@@ -247,7 +295,6 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       const sseTextA = await sseA.readUntil('窗口 A 需批准执行变更')
       assert.ok(sseTextA.includes('窗口 A 需批准执行变更'))
 
-      // Router 审批后重新入池，第 2 代拿新 token 并通过 /mcp/worker 完工，随即吊销 Token
       await fetch(`http://127.0.0.1:${port}/mcp`, {
         method: 'POST',
         headers: {
@@ -263,7 +310,7 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
         }),
       })
 
-      // 原第 1 代 Worker Token 已随着第 2 代启动失效
+      assert.equal(existsSync(sessionInfo.ctx.workerTokenPath), false)
       const staleTokenRes = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerToken}` },
@@ -285,21 +332,47 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
           method: 'tools/call',
           params: {
             name: 'sa_worker_report',
-            arguments: { summary: 'A 任务顺利交付', accepted: true },
+            arguments: { summary: 'A 工单顺利交付', accepted: true },
           },
         }),
       })
       assert.equal(doneRes.status, 200)
-      const sseDoneA = await sseA.readUntil('A 任务顺利交付', 3000)
-      assert.ok(sseDoneA.includes('A 任务顺利交付'))
+      const sseDoneA = await sseA.readUntil('A 工单顺利交付', 3000)
+      assert.ok(sseDoneA.includes('A 工单顺利交付'))
 
-      // 验证 Window B 的 SSE 全程没有任何来自 Window A 的消息泄漏
+      const channelA = {
+        source: 'local:agy-app',
+        thread: 'tab-alpha',
+        address: { surface: 'agy-app', clientSessionId: 'tab-alpha', workspace: repo },
+      }
+      coordinator.domain.store.enqueueOutbox({
+        id: 'coalesce-drop-1',
+        channel: channelA,
+        kind: 'notice',
+        ticketId: 'T-01',
+        text: '撤回草稿提示不应送达',
+      }, false)
+      coordinator.domain.store.enqueueOutbox({
+        id: 'coalesce-keep-2',
+        channel: channelA,
+        kind: 'notice',
+        ticketId: 'T-01',
+        text: '合并保留进展应当送达',
+      }, false)
+      coordinator.drainOutbox()
+      coordinator.domain.store.outbox.withdraw('coalesce-drop-1')
+
+      const sseCoalesced = await sseA.readUntil('合并保留进展应当送达', 3000)
+      assert.equal(sseCoalesced.includes('合并保留进展应当送达'), true)
+      assert.equal(sseCoalesced.includes('撤回草稿提示不应送达'), false)
+      assert.equal(coordinator.domain.store.outbox.status('coalesce-drop-1'), 'dropped')
+      assert.equal(coordinator.domain.store.outbox.status('coalesce-keep-2'), 'sent')
+
       let bCaptured = ''
       try { bCaptured = await sseB.readUntil('anything', 180) } catch { bCaptured = '' }
       assert.equal(bCaptured.includes('窗口 A'), false)
-      assert.equal(bCaptured.includes('A 任务'), false)
+      assert.equal(bCaptured.includes('A 工单'), false)
 
-      // 完成后 g2Token 立即吊销且磁盘凭证文件已删除
       const revokedRes = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${g2Token}` },
@@ -307,6 +380,35 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       })
       assert.equal(revokedRes.status, 401)
       assert.equal(existsSync(g2Session.ctx.workerTokenPath), false)
+
+      coordinator.domain.submit({
+        opId: 'token-cleanup-fail',
+        workspace: join(dir, 'repo-cleanup'),
+        message: '验证失败与中断分支零凭证泄漏',
+        channel: { surface: 'agy-cli', clientSessionId: 'cli-clean' },
+        tasks: [
+          { title: 'Fail-Branch', instructions: '触发 fail 分支', mode: 'live_read', role: 'worker' },
+          { title: 'Interrupt-Branch', instructions: '触发 confirmInterrupted 分支', mode: 'live_read', role: 'worker' },
+          { title: 'Reconcile-Branch', instructions: '触发 needsReconcile 分支', mode: 'live_read', role: 'worker' },
+        ],
+      })
+      await coordinator.runDispatchTick()
+      const failTicket = coordinator.domain.get('T-02')!
+      const intTicket = coordinator.domain.get('T-03')!
+      const recTicket = coordinator.domain.get('T-04')!
+      const failTokenPath = adapter.inspectSession(failTicket.assignmentId!)!.ctx.workerTokenPath
+      const intTokenPath = adapter.inspectSession(intTicket.assignmentId!)!.ctx.workerTokenPath
+      const recTokenPath = adapter.inspectSession(recTicket.assignmentId!)!.ctx.workerTokenPath
+      assert.equal(existsSync(failTokenPath), true)
+      assert.equal(existsSync(intTokenPath), true)
+      assert.equal(existsSync(recTokenPath), true)
+
+      coordinator.domain.fail('T-02', '模拟执行失败', failTicket.assignmentId!, failTicket.generation)
+      coordinator.domain.confirmInterrupted('T-03', intTicket.assignmentId!, intTicket.generation, '模拟中断')
+      coordinator.domain.needsReconcile('T-04', '模拟需核对', recTicket.assignmentId!, recTicket.generation)
+      assert.equal(existsSync(failTokenPath), false)
+      assert.equal(existsSync(intTokenPath), false)
+      assert.equal(existsSync(recTokenPath), false)
 
       sseA.close()
       sseB.close()
@@ -344,10 +446,35 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
 
     const paths = resolvePaths({ homeDir })
     loadOrCreateAuthToken(paths.authTokenPath)
+    writeFileSync(paths.daemonInfoPath, JSON.stringify({ pid: 999999, port: 65000 }), { mode: 0o600 })
     const server = new CoordinatorServer({ paths, adapters: { memory: new InMemoryExecutorAdapter() } })
     await server.start()
     try {
       const repoDir = join(dir, 'cli-repo')
+      await assert.rejects(() => execFile(cliBin, [
+        'submit',
+        '--home',
+        homeDir,
+        '--workspace',
+        repoDir,
+        '--message',
+        '非法模式测试',
+        '--mode',
+        'invalid_mode',
+      ], { encoding: 'utf8' }))
+
+      await assert.rejects(() => execFile(cliBin, [
+        'read',
+        'T-01',
+        '--home',
+        homeDir,
+        '--limit',
+        '0',
+      ], { encoding: 'utf8' }))
+
+      await assert.rejects(() => execFile(cliBin, ['watchdog', '--once'], { encoding: 'utf8' }))
+      await assert.rejects(() => execFile(cliBin, ['rex'], { encoding: 'utf8' }))
+
       const { stdout: submitOut } = await execFile(cliBin, [
         'submit',
         '--home',

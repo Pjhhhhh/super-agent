@@ -998,6 +998,9 @@ export class Domain {
           const fresh = this.requireTicket(row.id)
           if (fresh.status !== 'launching' || fresh.activeAssignmentId !== row.activeAssignmentId) return
           this.store.releaseLease(fresh.id, fresh.activeAssignmentId ?? undefined)
+          if (fresh.activeAssignmentId) {
+            this.onGenerationEnded?.(fresh.activeAssignmentId, fresh.activeGeneration)
+          }
           this.store.updateTicketIndex({
             ...fresh,
             status: 'queued',
@@ -1046,6 +1049,7 @@ export class Domain {
           if (fresh.accessMode === 'write') {
             this.store.markLeaseDirty(fresh.id, handle.assignmentId, handle.generation, true)
             this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
+            this.onGenerationEnded?.(handle.assignmentId, handle.generation)
             this.store.updateTicketIndex({
               ...fresh,
               status: 'needs_reconcile',
@@ -1056,6 +1060,7 @@ export class Domain {
           } else {
             this.store.releaseLease(fresh.id, handle.assignmentId)
             this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
+            this.onGenerationEnded?.(handle.assignmentId, handle.generation)
             this.store.updateTicketIndex({
               ...fresh,
               status: 'queued',
@@ -1410,6 +1415,7 @@ export class Domain {
       if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
       this.endCoreAssignmentAndRetry(row.coreId, handle, 'interrupted', reason)
       this.store.releaseLease(row.id, assignmentId)
+      this.onGenerationEnded?.(assignmentId, generation)
       this.store.updateTicketIndex({
         ...row,
         status: 'queued',
@@ -1590,6 +1596,7 @@ export class Domain {
       const handle = this.store.getWorkerHandle(current.assignmentId)
       if (handle && handle.status === 'waiting') {
         this.store.saveWorkerHandle({ ...handle, status: 'stopped', endedAt: at })
+        this.onGenerationEnded?.(handle.assignmentId, handle.generation)
       }
 
       const eventId = key('attention-reply-event', input.opId)
@@ -1716,6 +1723,7 @@ export class Domain {
         }, evidence)
         this.endCoreAssignmentAndRetry(row.coreId, updatedHandle, 'failed', report.summary)
         this.store.releaseLease(row.id, updatedHandle.assignmentId)
+        this.onGenerationEnded?.(updatedHandle.assignmentId, updatedHandle.generation)
         this.store.updateTicketIndex({
           ...row,
           status: 'failed',
@@ -1837,6 +1845,7 @@ export class Domain {
           at,
         }, mergedEvidence)
         this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'failed', finalSummary)
+        this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
 
         const canAutoRetry = fresh.gateRetries < this.maxGateRetries
         if (fresh.accessMode === 'write') {
@@ -1905,6 +1914,7 @@ export class Domain {
       if (row.stopTarget) return this.confirmStopped(row.id, assignmentId, generation)
       this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', reason)
       this.store.releaseLease(row.id, assignmentId)
+      this.onGenerationEnded?.(assignmentId, generation)
       const core = this.coreTicket(row)
       if (core.channels[0]) {
         this.store.enqueueOutbox({
@@ -1934,6 +1944,7 @@ export class Domain {
       if (row.accessMode === 'write') {
         this.store.markLeaseDirty(row.id, assignmentId, generation, true)
       }
+      this.onGenerationEnded?.(assignmentId, generation)
       this.store.updateTicketIndex({
         ...row,
         status: 'needs_reconcile',
@@ -1988,7 +1999,10 @@ export class Domain {
       const row = this.requireTicket(initial.id)
       const currentHandle = this.store.getWorkerHandle(row.activeAssignmentId)
       if (action === 'cancel') {
-        if (currentHandle) this.store.saveWorkerHandle({ ...currentHandle, status: 'stopped', endedAt: this.now() })
+        if (currentHandle) {
+          this.store.saveWorkerHandle({ ...currentHandle, status: 'stopped', endedAt: this.now() })
+          this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
+        }
         this.engine.stopTicket(row.coreId, '人工核对后取消')
         this.store.releaseLease(row.id)
         this.store.updateTicketIndex({
@@ -2000,8 +2014,12 @@ export class Domain {
         })
         return this.view(this.requireTicket(row.id))
       }
-      if (currentHandle) this.endCoreAssignmentAndRetry(row.coreId, currentHandle, 'interrupted', '人工核对后重试')
-      else this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核对后重试')
+      if (currentHandle) {
+        this.endCoreAssignmentAndRetry(row.coreId, currentHandle, 'interrupted', '人工核对后重试')
+        this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
+      } else {
+        this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核对后重试')
+      }
       this.store.releaseLease(row.id)
       this.store.updateTicketIndex({
         ...row,
