@@ -1,6 +1,6 @@
 /** @author Pjh Ticket 02 E2E 验证：环回 Streamable HTTP /mcp 与 /mcp/worker 分权、防串台、SSE 合并与 CLI 真实入口。 */
 import assert from 'node:assert/strict'
-import { execFile as execFileCb } from 'node:child_process'
+import { execFile as execFileCb, spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -499,6 +499,9 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
     const plistBody = readFileSync(installJson.daemonPlistPath, 'utf8')
     assert.ok(plistBody.includes('io.super-agent.coordinator'))
     assert.ok(plistBody.includes(homeDir))
+    assert.ok(plistBody.includes('<key>WorkingDirectory</key>'))
+    assert.ok(plistBody.includes('<key>PATH</key>'))
+    assert.ok(plistBody.includes('<key>HOME</key>'))
 
     const paths = resolvePaths({ homeDir })
     loadOrCreateAuthToken(paths.authTokenPath)
@@ -588,6 +591,86 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
       const paused = JSON.parse(pauseOut) as { ticket: { status: string } }
       assert.equal(paused.ticket.status, 'paused')
     } finally {
+      await server.stop()
+    }
+  })
+})
+
+test('12. router-mcp-bridge stdio 桥接零明文转发 initialize / tools/list / resources/read / sa_status', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    const server = new CoordinatorServer({
+      paths,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      watchdogIntervalMs: null,
+    })
+    await server.start()
+    const bridgePath = resolve(process.cwd(), 'bin/router-mcp-bridge.mjs')
+    const bridge = spawn(process.execPath, [bridgePath, '--surface', 'codex-cli', '--home', homeDir], {
+      env: { ...process.env, SUPER_AGENT_HOME: homeDir },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+
+    const lines: string[] = []
+    let stdoutBuf = ''
+    bridge.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8')
+      let nl = stdoutBuf.indexOf('\n')
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim()
+        stdoutBuf = stdoutBuf.slice(nl + 1)
+        if (line) lines.push(line)
+        nl = stdoutBuf.indexOf('\n')
+      }
+    })
+    const waitReply = async (rpcId: number) => {
+      const dl = Date.now() + 3000
+      while (Date.now() < dl) {
+        const hit = lines.find(line => (JSON.parse(line) as { id?: unknown }).id === rpcId)
+        if (hit) return JSON.parse(hit) as { result?: Record<string, unknown>; error?: unknown }
+        await new Promise(r => setTimeout(r, 20))
+      }
+      throw new Error(`router-mcp-bridge 响应超时: id=${rpcId}`)
+    }
+
+    try {
+      bridge.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`)
+      const initReply = await waitReply(1)
+      assert.equal(initReply.error, undefined)
+
+      bridge.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`)
+      bridge.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`)
+      const toolsReply = await waitReply(2)
+      const tools = (toolsReply.result?.tools as Array<{ name: string }>) ?? []
+      assert.ok(tools.some(t => t.name === 'sa_submit'))
+      assert.ok(tools.some(t => t.name === 'sa_open_panel'))
+
+      bridge.stdin.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'resources/read',
+        params: { uri: 'ui://super-agent/panel.html' },
+      })}\n`)
+      const resReply = await waitReply(3)
+      const contents = (resReply.result?.contents as Array<{ uri: string }>) ?? []
+      assert.equal(contents[0]?.uri, 'ui://super-agent/panel.html')
+
+      bridge.stdin.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'sa_status', arguments: { all: true } },
+      })}\n`)
+      const statusReply = await waitReply(4)
+      assert.equal(statusReply.error, undefined)
+      assert.ok(Array.isArray((statusReply.result?.structuredContent as { pools?: unknown[] })?.pools))
+      assert.equal(lines.some(line => line.includes(server.authToken)), false, '桥接响应严禁回显 authToken')
+
+      bridge.stdin.end()
+      await new Promise(resolveExit => bridge.once('exit', resolveExit))
+    } finally {
+      if (bridge.exitCode === null) bridge.kill('SIGTERM')
       await server.stop()
     }
   })
