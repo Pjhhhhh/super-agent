@@ -37,6 +37,7 @@ import {
   type RouterSessionView,
   type TaskInput,
   type TicketStatus,
+  type TicketSummaryView,
   type TicketView,
   type TokenUsageSummary,
   type WorkerHandle,
@@ -469,7 +470,7 @@ function truncateText(value: string, maxChars: number): string {
   return value.length > maxChars ? `${value.slice(0, maxChars - 1)}…` : value
 }
 
-function compactTicketForRouter(ticket: TicketView) {
+function compactTicketForRouter(ticket: TicketSummaryView) {
   return {
     id: ticket.id,
     coreId: ticket.coreId,
@@ -930,21 +931,25 @@ export class CoordinatorServer {
   private notifyChange(type: string, data: unknown): void {
     this.evaluateWaiters()
     if ((STREAM_EVENT_TYPES as readonly string[]).includes(type)) {
-      const base = typeof data === 'object' && data !== null && !Array.isArray(data) ? data : { value: data }
-      const allTickets = this.domain.list({ all: true })
-      const resync = type === 'dispatch.tick' ? { tickets: allTickets } : {}
-      const routerData = this.buildRouterSessionsSnapshot(allTickets)
-      this.eventStream.publish(type as StreamEventType, {
-        ...base,
-        ...resync,
-        policy: this.domain.getAutoRoutePolicy(),
-        routerSessions: routerData.allRouterSessions,
-        routerSelfTokenUsage: routerData.routerSelfTokenUsage,
-        workerPoolTokenUsage: routerData.workerPoolTokenUsage,
-        totalTokenUsage: routerData.totalTokenUsage,
-        pools: this.buildPools(allTickets),
-        outbox: this.recentOutbox(allTickets),
-      })
+      if (this.eventStream.clientCount > 0) {
+        const base = typeof data === 'object' && data !== null && !Array.isArray(data) ? data : { value: data }
+        const allTickets = this.domain.listSummaries({ all: true })
+        const resync = type === 'dispatch.tick' ? { tickets: allTickets } : {}
+        const routerData = this.buildRouterSessionsSnapshot(allTickets)
+        this.eventStream.publish(type as StreamEventType, {
+          ...base,
+          ...resync,
+          policy: this.domain.getAutoRoutePolicy(),
+          routerSessions: routerData.allRouterSessions,
+          routerSelfTokenUsage: routerData.routerSelfTokenUsage,
+          workerPoolTokenUsage: routerData.workerPoolTokenUsage,
+          totalTokenUsage: routerData.totalTokenUsage,
+          pools: this.buildPools(allTickets),
+          outbox: this.recentOutbox(allTickets),
+        })
+      } else {
+        this.eventStream.advanceSeq()
+      }
     }
     this.onTicketChanged?.({ type, data })
   }
@@ -989,7 +994,7 @@ export class CoordinatorServer {
           checkedAt: report.checkedAt,
           inspectedCount: report.inspectedCount,
           reconciledCount: report.reconciled.length,
-          ...(applied ? { tickets: this.domain.list({ all: true }) } : {}),
+          ...(applied && this.eventStream.clientCount > 0 ? { tickets: this.domain.listSummaries({ all: true }) } : {}),
         })
         if (applied) {
           this.notifyChange('watchdog.reconciled', report)
@@ -1388,9 +1393,16 @@ export class CoordinatorServer {
     const nowMs = Date.now()
     for (const row of this.domain.store.listRouterSessions()) {
       if (row.status !== 'active' && !row.transcriptPath) continue
+      if (row.status !== 'active') {
+        const updatedMs = Date.parse(row.updatedAt)
+        if (row.tokenUsage !== null && Number.isFinite(updatedMs) && (nowMs - updatedMs) > 60_000) {
+          continue
+        }
+      }
+      const throttleMs = row.status === 'active' ? 2000 : 30_000
       const key = `router:${row.surface}:${row.clientSessionId}`
       const prevAt = this.transcriptPollAt.get(key) ?? 0
-      if (nowMs - prevAt < 2000) continue
+      if (nowMs - prevAt < throttleMs) continue
       this.transcriptPollAt.set(key, nowMs)
       const cumulative = this.sampleRouterSessionUsage({
         surface: row.surface,
@@ -1427,10 +1439,17 @@ export class CoordinatorServer {
         this.domain.recordTokenUsage(handle.assignmentId, handle.generation, usage)
       }
     }
+    if (this.transcriptPollAt.size > 500) {
+      for (const [k, polledAt] of this.transcriptPollAt) {
+        if (nowMs - polledAt > 120_000) {
+          this.transcriptPollAt.delete(k)
+        }
+      }
+    }
   }
 
   private buildRouterSessionsSnapshot(
-    allTickets: readonly TicketView[],
+    allTickets: readonly TicketSummaryView[],
     filter?: { readonly surface?: PoolKey; readonly workspace?: string; readonly all?: boolean },
   ): {
     readonly allRouterSessions: RouterSessionView[]
@@ -1440,19 +1459,25 @@ export class CoordinatorServer {
     readonly totalTokenUsage: TokenUsageSummary | null
   } {
     const rawRows = this.domain.store.listRouterSessions()
+    const workerHostSessions = new Set(this.domain.store.listAllWorkerHostSessionIds(5000))
+    const ticketsBySessionKey = new Map<string, TicketSummaryView[]>()
+    for (const t of allTickets) {
+      const k = `${t.surface}\0${t.clientSessionId}`
+      const list = ticketsBySessionKey.get(k)
+      if (list) list.push(t)
+      else ticketsBySessionKey.set(k, [t])
+    }
     const allRouterSessions: RouterSessionView[] = []
     for (const row of rawRows) {
       if (
         !row.clientSessionId
         || row.clientSessionId.startsWith('cli-')
         || row.clientSessionId.startsWith('bridge-')
-        || this.domain.store.isKnownWorkerHostSessionId(row.clientSessionId)
+        || workerHostSessions.has(row.clientSessionId)
       ) {
         continue
       }
-      const ownedTickets = allTickets.filter(
-        t => t.surface === row.surface && t.clientSessionId === row.clientSessionId,
-      )
+      const ownedTickets = ticketsBySessionKey.get(`${row.surface}\0${row.clientSessionId}`) ?? []
       const activeTicketCount = ownedTickets.filter(
         t => !['completed', 'cancelled', 'failed', 'paused'].includes(t.status),
       ).length
@@ -1503,21 +1528,27 @@ export class CoordinatorServer {
       }
       workspace = args.workspace.trim()
     }
-    const tickets = this.domain.list(
-      all
-        ? { all: true }
-        : {
-            ...(workspace !== undefined ? { workspace } : {}),
-            ...(surface !== undefined ? { surface } : {}),
-          },
-    )
-    const allTickets = this.domain.list({ all: true })
-    const attentions = allTickets.flatMap(ticket => {
-      const pending = this.domain.store.getPendingAttentionForTicket(ticket.id)
-      return pending ? [{ ...pending, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace }] : []
-    })
+    const allTickets = this.domain.listSummaries({ all: true })
+    const normalizedWorkspace = workspace !== undefined ? this.domain.normalizeWorkspaceScope(workspace) : undefined
+    const tickets = all
+      ? allTickets
+      : allTickets.filter(ticket => {
+          if (normalizedWorkspace !== undefined && ticket.workspace !== normalizedWorkspace) return false
+          if (surface !== undefined && ticket.surface !== surface) return false
+          return true
+        })
+    const ticketById = new Map(allTickets.map(ticket => [ticket.id, ticket]))
+    const seenAttentionTicketIds = new Set<string>()
+    const attentions: Array<Record<string, unknown>> = []
+    for (const pending of this.domain.store.listPendingAttentions()) {
+      if (seenAttentionTicketIds.has(pending.ticketId)) continue
+      seenAttentionTicketIds.add(pending.ticketId)
+      const ticket = ticketById.get(pending.ticketId)
+      if (!ticket) continue
+      attentions.push({ ...pending, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace })
+    }
     const pools = this.buildPools(allTickets)
-    const routerData = this.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace })
+    const routerData = this.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace: normalizedWorkspace })
     return {
       filter: all ? { all: true } : { surface: surface ?? null, workspace: workspace ?? null },
       policy: this.domain.getAutoRoutePolicy(),
@@ -1537,7 +1568,7 @@ export class CoordinatorServer {
     }
   }
 
-  private buildPools(allTickets = this.domain.list({ all: true })) {
+  private buildPools(allTickets: readonly TicketSummaryView[] = this.domain.listSummaries({ all: true })) {
     const settings = this.domain.getSettings()
     return POOL_KEYS.map(poolKey => {
       const poolTickets = allTickets.filter(t => t.poolKey === poolKey)
@@ -1552,9 +1583,9 @@ export class CoordinatorServer {
     })
   }
 
-  private recentOutbox(allTickets = this.domain.list({ all: true })): OutboxRecord[] {
+  private recentOutbox(allTickets: readonly TicketSummaryView[] = this.domain.listSummaries({ all: true })): OutboxRecord[] {
     const idByCoreId = new Map(allTickets.map(ticket => [ticket.coreId, ticket.id]))
-    return this.domain.store.listOutbox().slice(-RECENT_OUTBOX_LIMIT).map(item => (
+    return this.domain.store.listRecentOutbox(RECENT_OUTBOX_LIMIT).map(item => (
       item.ticketId !== undefined ? { ...item, ticketId: idByCoreId.get(item.ticketId) ?? item.ticketId } : item
     ))
   }
@@ -1566,14 +1597,14 @@ export class CoordinatorServer {
     readonly wokenBy: WaitWakeReason
     readonly settled: boolean
     readonly remainingActiveIds: readonly string[]
-    readonly tickets: readonly TicketView[]
+    readonly tickets: readonly TicketSummaryView[]
     readonly attentions: readonly Record<string, unknown>[]
     readonly outbox: readonly OutboxRecord[]
   } {
-    const allTickets = this.domain.list({ all: true })
+    const allTickets = this.domain.listSummaries({ all: true })
     const terminalOrPaused = new Set<TicketStatus>(['completed', 'failed', 'cancelled', 'paused', 'needs_reconcile'])
     const blockedUpstream = new Set<TicketStatus>(['failed', 'cancelled', 'paused', 'needs_reconcile'])
-    let targets: TicketView[]
+    let targets: TicketSummaryView[]
     if (reg.ticketIds && reg.ticketIds.length > 0) {
       const idSet = new Set(reg.ticketIds.map(id => id.toUpperCase()))
       targets = allTickets.filter(t => idSet.has(t.id))
@@ -1586,8 +1617,12 @@ export class CoordinatorServer {
     }
 
     const ticketById = new Map(allTickets.map(t => [t.id, t]))
+    const pendingByTicketId = new Map<string, ReturnType<typeof this.domain.store.listPendingAttentions>[number]>()
+    for (const att of this.domain.store.listPendingAttentions()) {
+      if (!pendingByTicketId.has(att.ticketId)) pendingByTicketId.set(att.ticketId, att)
+    }
     const pendingAttentions = targets.flatMap(t => {
-      const pending = this.domain.store.getPendingAttentionForTicket(t.id)
+      const pending = pendingByTicketId.get(t.id)
       return pending ? [{ ...pending, poolKey: t.poolKey, surface: t.surface, workspace: t.workspace }] : []
     })
     const remainingActiveIds = targets.filter(t => !terminalOrPaused.has(t.status)).map(t => t.id)
@@ -1966,8 +2001,13 @@ export class CoordinatorServer {
       this.refreshTranscriptUsagesThrottled()
       const channel = this.resolveSessionChannel(session, args)
       const structured = this.buildPanelStructuredContent(args, channel)
+      const compactTextPayload = {
+        ...structured,
+        tickets: structured.tickets.map(compactTicketForRouter),
+        outbox: compactOutboxForRouter(structured.outbox, RECENT_OUTBOX_LIMIT),
+      }
       return {
-        content: [{ type: 'text', text: JSON.stringify(structured) }],
+        content: [{ type: 'text', text: JSON.stringify(compactTextPayload) }],
         structuredContent: structured,
       }
     }
@@ -2108,7 +2148,8 @@ export class CoordinatorServer {
           ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
         })
         this.notifyChange('worker.progress', view)
-        sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(view) }], structuredContent: view }))
+        const compactView = compactTicketForRouter(view)
+        sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(compactView) }], structuredContent: compactView }))
         return
       }
 
@@ -2169,9 +2210,10 @@ export class CoordinatorServer {
             if (!prepared.proceed) {
               await this.runDispatchTick()
               this.notifyChange('worker.report', prepared.view)
+              const compactPrepared = compactTicketForRouter(prepared.view)
               sendJson(res, 200, rpcOk(id, {
-                content: [{ type: 'text', text: JSON.stringify(prepared.view) }],
-                structuredContent: prepared.view,
+                content: [{ type: 'text', text: JSON.stringify(compactPrepared) }],
+                structuredContent: compactPrepared,
               }))
               return
             }
@@ -2213,7 +2255,8 @@ export class CoordinatorServer {
         const view = await this.domain.verifyAndComplete(tokenRecord.ticketId, reportInput, this.adapters)
         await this.runDispatchTick()
         this.notifyChange('worker.report', view)
-        sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(view) }], structuredContent: view }))
+        const compactView = compactTicketForRouter(view)
+        sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(compactView) }], structuredContent: compactView }))
         return
       }
 

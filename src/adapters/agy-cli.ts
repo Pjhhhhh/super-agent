@@ -682,6 +682,25 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
   }
 
+  async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
+    const pgid = handle.pgid
+    if (!pgid || pgid <= 0) {
+      this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
+      return { quiescent: true }
+    }
+    if (!isPgidAlive(pgid)) {
+      this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
+      this.sessions.delete(handle.assignmentId)
+      return { quiescent: true }
+    }
+    const remainingPids = listPgidPids(pgid)
+    return {
+      quiescent: false,
+      reason: '进程组仍存在未退出的子进程',
+      remainingPids,
+    }
+  }
+
   async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
     const session = this.sessions.get(handle.assignmentId)
     if (session && !session.exited && this.verifyingCheck?.(handle.assignmentId) === true) {

@@ -1,6 +1,7 @@
 /** @author Pjh 休眠防误判 Watchdog：持久化心跳偏移、macOS kern.waketime 宽限期、CAS 对账与只读诊断熔断器。 */
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { uptime } from 'node:os'
+import { promisify } from 'node:util'
 import type {
   AdapterKind,
   HostWorkerAdapter,
@@ -171,7 +172,7 @@ export interface WatchdogOptions {
   readonly clock?: () => string
   readonly clockMs?: () => number
   readonly monotonicMs?: () => number
-  readonly wakeTimeProvider?: () => number | null
+  readonly wakeTimeProvider?: () => number | null | Promise<number | null>
   readonly isProcessGroupAlive?: (pgid: number) => boolean
   readonly hardTimeoutMs?: number
   readonly wakeGraceMs?: number
@@ -183,6 +184,7 @@ export interface WatchdogOptions {
   readonly diagnose?: WatchdogDiagnoseHook
 }
 
+const execFileAsync = promisify(execFile)
 const KERN_WAKETIME_PATTERN = /\{\s*sec\s*=\s*(-?\d+)\s*,\s*usec\s*=\s*(-?\d+)\s*\}/
 
 export function parseKernWakeTime(raw: string): number | null {
@@ -205,6 +207,19 @@ export function readMacOsWakeTimeMs(): number | null {
       stdio: ['ignore', 'pipe', 'ignore'],
     })
     return parseKernWakeTime(raw)
+  } catch {
+    return null
+  }
+}
+
+export async function readMacOsWakeTimeMsAsync(): Promise<number | null> {
+  if (process.platform !== 'darwin') return null
+  try {
+    const { stdout } = await execFileAsync('sysctl', ['-n', 'kern.waketime'], {
+      encoding: 'utf8',
+      timeout: 2000,
+    })
+    return parseKernWakeTime(stdout)
   } catch {
     return null
   }
@@ -274,7 +289,7 @@ export class Watchdog {
   private readonly now: () => string
   private readonly clockMs: () => number
   private readonly monotonicMs: () => number
-  private readonly wakeTimeProvider: () => number | null
+  private readonly wakeTimeProvider: () => number | null | Promise<number | null>
   private readonly isProcessGroupAlive: (pgid: number) => boolean
   private readonly hardTimeoutMs: number
   private readonly wakeGraceMs: number
@@ -292,7 +307,7 @@ export class Watchdog {
     this.now = options.clock ?? (() => new Date().toISOString())
     this.clockMs = options.clockMs ?? (() => Date.parse(this.now()))
     this.monotonicMs = options.monotonicMs ?? (() => Math.floor(uptime() * 1000))
-    this.wakeTimeProvider = options.wakeTimeProvider ?? readMacOsWakeTimeMs
+    this.wakeTimeProvider = options.wakeTimeProvider ?? readMacOsWakeTimeMsAsync
     this.isProcessGroupAlive = options.isProcessGroupAlive ?? isProcessGroupAliveDefault
     this.hardTimeoutMs = options.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS
     this.wakeGraceMs = options.wakeGraceMs ?? DEFAULT_WAKE_GRACE_MS
@@ -317,14 +332,17 @@ export class Watchdog {
     return this.activeDiagnostics
   }
 
-  private updateHeartbeat(wallMs: number, checkedAt: string): {
+  private applyHeartbeat(
+    wallMs: number,
+    checkedAt: string,
+    wakeTimeMs: number | null,
+  ): {
     wakeTimeMs: number | null
     inWakeGrace: boolean
     graceUntilMs: number
     wakeReason: WakeDetectionReason
   } {
     const monoMs = this.monotonicMs()
-    const wakeTimeMs = this.wakeTimeProvider()
     const currentOffsetMs = wallMs - monoMs
 
     return this.domain.store.atomic(() => {
@@ -516,7 +534,10 @@ export class Watchdog {
       }
       const adapter = this.adapters[handle.adapter]
       if (adapter) {
-        const quiescence = await adapter.confirmQuiescence(toWorkerHandle(handle))
+        const workerHandle = toWorkerHandle(handle)
+        const quiescence = adapter.probeQuiescenceOnce
+          ? await adapter.probeQuiescenceOnce(workerHandle)
+          : await adapter.confirmQuiescence(workerHandle)
         if (quiescence.quiescent) {
           if (handle.adapter === 'agy-app') {
             const mtimeAdapter = adapter as TranscriptMtimeProvider
@@ -557,7 +578,10 @@ export class Watchdog {
   async inspectOnce(): Promise<WatchdogReport> {
     const checkedAt = this.now()
     const wallMs = this.clockMs()
-    const heartbeat = this.updateHeartbeat(wallMs, checkedAt)
+    const rawWake = this.wakeTimeProvider()
+    const heartbeat = rawWake instanceof Promise
+      ? this.applyHeartbeat(wallMs, checkedAt, await rawWake)
+      : this.applyHeartbeat(wallMs, checkedAt, rawWake)
 
     const exemptedWaiting: string[] = []
     const exemptedRateLimited: string[] = []
@@ -566,6 +590,7 @@ export class Watchdog {
     let inspectedCount = 0
 
     const rows = this.domain.store.listTicketIndices()
+    const candidates: Array<{ row: TicketIndexRow; handle: WorkerHandleRow }> = []
     for (const row of rows) {
       if (row.status === 'waiting') {
         exemptedWaiting.push(row.id)
@@ -591,9 +616,28 @@ export class Watchdog {
       if (!handle || handle.assignmentId !== row.activeAssignmentId || handle.generation !== row.activeGeneration) {
         continue
       }
+      candidates.push({ row, handle })
+    }
 
-      const detected = await this.detectAnomaly(row, handle, wallMs)
+    const detections = new Array<{ anomaly: WatchdogAnomalyKind; reason: string } | null>(candidates.length).fill(null)
+    if (candidates.length > 0) {
+      const concurrency = Math.min(6, candidates.length)
+      let nextIndex = 0
+      const worker = async () => {
+        while (true) {
+          const idx = nextIndex++
+          if (idx >= candidates.length) break
+          const { row, handle } = candidates[idx]!
+          detections[idx] = await this.detectAnomaly(row, handle, wallMs)
+        }
+      }
+      await Promise.all(Array.from({ length: concurrency }, () => worker()))
+    }
+
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const detected = detections[idx]
       if (!detected) continue
+      const { row, handle } = candidates[idx]!
 
       const fingerprint = buildErrorFingerprint(detected.anomaly, detected.reason)
       const cas = this.requestReconcile({

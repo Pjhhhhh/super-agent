@@ -73,6 +73,11 @@ export class EventStreamServer {
   get seq(): number { return this.seqCounter }
   get clientCount(): number { return this.clients.size }
 
+  advanceSeq(): number {
+    if (!this.server) return this.seqCounter
+    return ++this.seqCounter
+  }
+
   async start(): Promise<void> {
     if (this.server) return
     if (existsSync(this.socketPath)) {

@@ -376,6 +376,7 @@ export class Store implements Repositories {
       if (!handleCols.some(col => col.name === 'usage_json')) {
         this.db.exec('ALTER TABLE sa_worker_handle ADD COLUMN usage_json TEXT')
       }
+      this.db.exec('CREATE INDEX IF NOT EXISTS sa_worker_handle_host_session ON sa_worker_handle(host_session_id)')
     } catch (error) {
       this.db.close()
       throw error
@@ -534,6 +535,11 @@ export class Store implements Repositories {
       ? this.db.prepare('SELECT * FROM sa_outbox WHERE status=? ORDER BY rowid').all(status)
       : this.db.prepare('SELECT * FROM sa_outbox ORDER BY rowid').all()
     return rows.map(toOutboxRecord)
+  }
+
+  listRecentOutbox(limit: number): OutboxRecord[] {
+    const safeLimit = Math.max(1, Math.trunc(limit))
+    return this.db.prepare('SELECT * FROM sa_outbox ORDER BY rowid DESC LIMIT ?').all(safeLimit).map(toOutboxRecord).reverse()
   }
 
   readonly executor: Executor = {
@@ -736,6 +742,11 @@ export class Store implements Repositories {
       .all(ticketId).map(toWorkerHandleRow)
   }
 
+  listAllWorkerHandles(): WorkerHandleRow[] {
+    return this.db.prepare('SELECT * FROM sa_worker_handle ORDER BY ticket_id ASC, generation ASC')
+      .all().map(toWorkerHandleRow)
+  }
+
   listAllWorkerHostSessionIds(limit = 5000): string[] {
     const safeLimit = Math.max(1, Math.trunc(limit))
     return this.db.prepare(
@@ -837,6 +848,12 @@ export class Store implements Repositories {
       "SELECT * FROM sa_attention WHERE ticket_id=? AND status='pending' ORDER BY rowid DESC LIMIT 1",
     ).get(ticketId)
     return row ? toAttentionRecord(row) : undefined
+  }
+
+  listPendingAttentions(): AttentionRecord[] {
+    return this.db.prepare(
+      "SELECT * FROM sa_attention WHERE status='pending' ORDER BY rowid DESC",
+    ).all().map(toAttentionRecord)
   }
 
   listAttentions(ticketId: string): AttentionRecord[] {

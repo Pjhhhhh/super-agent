@@ -1,9 +1,10 @@
 /** @author Pjh Codex App Server 对口 Worker 池适配器：短路径 Unix Socket 托管、MCP 禁用断言、Seatbelt 沙箱与原生审批桥接。 */
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import {
   parseTokenUsage,
@@ -270,6 +271,101 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+const execFileAsync = promisify(execFile)
+const PS_SNAPSHOT_TTL_MS = 100
+let psSnapshotCache: { expiresAt: number; envOutput: string; treeOutput: string } | null = null
+let psSnapshotInFlight: Promise<{ envOutput: string; treeOutput: string }> | null = null
+
+function invalidatePsSnapshotCache(): void {
+  psSnapshotCache = null
+  psSnapshotInFlight = null
+}
+
+async function readPsSnapshotAsync(): Promise<{ envOutput: string; treeOutput: string }> {
+  const nowMs = Date.now()
+  if (psSnapshotCache && nowMs < psSnapshotCache.expiresAt) {
+    return psSnapshotCache
+  }
+  if (psSnapshotInFlight) {
+    return psSnapshotInFlight
+  }
+  const run = (async () => {
+    const [envRes, treeRes] = await Promise.all([
+      execFileAsync('/bin/ps', ['eww', '-axo', 'pid=,pgid=,command='], {
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+      }).catch(() => ({ stdout: '' })),
+      execFileAsync('/bin/ps', ['-axo', 'pid=,ppid='], {
+        encoding: 'utf8',
+        maxBuffer: 8 * 1024 * 1024,
+      }).catch(() => ({ stdout: '' })),
+    ])
+    const snap = {
+      expiresAt: Date.now() + PS_SNAPSHOT_TTL_MS,
+      envOutput: envRes.stdout,
+      treeOutput: treeRes.stdout,
+    }
+    psSnapshotCache = snap
+    return snap
+  })()
+  psSnapshotInFlight = run
+  try {
+    return await run
+  } finally {
+    if (psSnapshotInFlight === run) {
+      psSnapshotInFlight = null
+    }
+  }
+}
+
+function collectAssignmentProcessIdsFromOutputs(
+  envOutput: string,
+  treeOutput: string,
+  assignmentId: string,
+  excludePids: ReadonlySet<number>,
+): number[] {
+  const trimmed = assignmentId.trim()
+  if (!trimmed || !envOutput) return []
+
+  const markerRe = new RegExp(`(?:^|\\s)SA_ASSIGNMENT_ID=${escapeRegExp(trimmed)}(?:\\s|$)`)
+  const roots = new Set<number>()
+  for (const rawLine of envOutput.split('\n')) {
+    const line = rawLine.trim()
+    if (!line || !markerRe.test(line)) continue
+    const match = /^(\d+)\s+\d+\s+/.exec(line)
+    if (!match) continue
+    const pid = Number(match[1])
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || excludePids.has(pid)) continue
+    roots.add(pid)
+  }
+
+  if (roots.size === 0) return []
+
+  const childrenByParent = new Map<number, number[]>()
+  for (const rawLine of treeOutput.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(rawLine)
+    if (!match) continue
+    const pid = Number(match[1])
+    const ppid = Number(match[2])
+    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) continue
+    const list = childrenByParent.get(ppid) ?? []
+    list.push(pid)
+    childrenByParent.set(ppid, list)
+  }
+
+  const collected = new Set<number>(roots)
+  const queue = [...roots]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    for (const childPid of childrenByParent.get(current) ?? []) {
+      if (childPid === process.pid || excludePids.has(childPid) || collected.has(childPid)) continue
+      collected.add(childPid)
+      queue.push(childPid)
+    }
+  }
+  return [...collected].sort((a, b) => a - b)
+}
+
 /**
  * 扫描当前系统中携带 SA_ASSIGNMENT_ID=<assignmentId> 环境变量标签的进程及其子进程树。
  */
@@ -288,50 +384,24 @@ export function findAssignmentProcessIds(
   } catch {
     return []
   }
-
-  const markerRe = new RegExp(`(?:^|\\s)SA_ASSIGNMENT_ID=${escapeRegExp(trimmed)}(?:\\s|$)`)
-  const roots = new Set<number>()
-  for (const rawLine of envOutput.split('\n')) {
-    const line = rawLine.trim()
-    if (!line || !markerRe.test(line)) continue
-    const match = /^(\d+)\s+\d+\s+/.exec(line)
-    if (!match) continue
-    const pid = Number(match[1])
-    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || excludePids.has(pid)) continue
-    roots.add(pid)
-  }
-
-  if (roots.size === 0) return []
-
-  const childrenByParent = new Map<number, number[]>()
+  let treeOutput = ''
   try {
-    const treeOutput = execFileSync('/bin/ps', ['-axo', 'pid=,ppid='], {
+    treeOutput = execFileSync('/bin/ps', ['-axo', 'pid=,ppid='], {
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
     })
-    for (const rawLine of treeOutput.split('\n')) {
-      const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(rawLine)
-      if (!match) continue
-      const pid = Number(match[1])
-      const ppid = Number(match[2])
-      if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) continue
-      const list = childrenByParent.get(ppid) ?? []
-      list.push(pid)
-      childrenByParent.set(ppid, list)
-    }
   } catch {}
+  return collectAssignmentProcessIdsFromOutputs(envOutput, treeOutput, trimmed, excludePids)
+}
 
-  const collected = new Set<number>(roots)
-  const queue = [...roots]
-  while (queue.length > 0) {
-    const current = queue.shift()!
-    for (const childPid of childrenByParent.get(current) ?? []) {
-      if (childPid === process.pid || excludePids.has(childPid) || collected.has(childPid)) continue
-      collected.add(childPid)
-      queue.push(childPid)
-    }
-  }
-  return [...collected].sort((a, b) => a - b)
+export async function findAssignmentProcessIdsAsync(
+  assignmentId: string,
+  excludePids: ReadonlySet<number> = new Set(),
+): Promise<number[]> {
+  const trimmed = assignmentId.trim()
+  if (!trimmed) return []
+  const { envOutput, treeOutput } = await readPsSnapshotAsync()
+  return collectAssignmentProcessIdsFromOutputs(envOutput, treeOutput, trimmed, excludePids)
 }
 
 function isToolExplicitlyReadOnly(tool: CodexMcpTool | undefined): boolean {
@@ -1324,7 +1394,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     return { attemptId, accepted: Boolean(turnId), ...(turnId ? { hostTurnId: turnId } : {}) }
   }
 
-  private scanAssignmentProcesses(assignmentId: string): number[] {
+  private async scanAssignmentProcessesAsync(assignmentId: string): Promise<number[]> {
     if (this.processScanner) {
       return [...new Set(this.processScanner(assignmentId))].filter(
         pid => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && pid !== this.managedProcess?.pid,
@@ -1332,11 +1402,12 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
     const exclude = new Set<number>()
     if (this.managedProcess?.pid) exclude.add(this.managedProcess.pid)
-    return findAssignmentProcessIds(assignmentId, exclude)
+    return findAssignmentProcessIdsAsync(assignmentId, exclude)
   }
 
   private async terminateAssignmentProcesses(assignmentId: string): Promise<number[]> {
-    let pids = this.scanAssignmentProcesses(assignmentId)
+    invalidatePsSnapshotCache()
+    let pids = await this.scanAssignmentProcessesAsync(assignmentId)
     if (pids.length === 0) return []
 
     for (const pid of pids) {
@@ -1345,8 +1416,12 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
 
     const graceDeadline = Date.now() + this.stopGraceMs
     while (Date.now() < graceDeadline) {
-      pids = this.scanAssignmentProcesses(assignmentId).filter(isPidAlive)
-      if (pids.length === 0) return []
+      invalidatePsSnapshotCache()
+      pids = (await this.scanAssignmentProcessesAsync(assignmentId)).filter(isPidAlive)
+      if (pids.length === 0) {
+        invalidatePsSnapshotCache()
+        return []
+      }
       await sleep(50)
     }
 
@@ -1356,11 +1431,16 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
 
     const killDeadline = Date.now() + DEFAULT_KILL_WAIT_MS
     while (Date.now() < killDeadline) {
-      pids = this.scanAssignmentProcesses(assignmentId).filter(isPidAlive)
-      if (pids.length === 0) return []
+      invalidatePsSnapshotCache()
+      pids = (await this.scanAssignmentProcessesAsync(assignmentId)).filter(isPidAlive)
+      if (pids.length === 0) {
+        invalidatePsSnapshotCache()
+        return []
+      }
       await sleep(50)
     }
-    return this.scanAssignmentProcesses(assignmentId).filter(isPidAlive)
+    invalidatePsSnapshotCache()
+    return (await this.scanAssignmentProcessesAsync(assignmentId)).filter(isPidAlive)
   }
 
   async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {
@@ -1392,7 +1472,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   }
 
   async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
-    const remainingPids = this.scanAssignmentProcesses(handle.assignmentId)
+    const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId)
     const session = this.sessionsByAssignment.get(handle.assignmentId)
 
     let turnStillActive = session?.turnActive ?? false
