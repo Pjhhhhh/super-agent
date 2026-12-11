@@ -720,12 +720,17 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       `unix://${this.codexSocketPath}`,
       '-c',
       'features.plugins=false',
+      '-c',
+      'features.hooks=false',
     ]
     for (const serverName of disabledNames) {
       args.push('-c', `mcp_servers.${formatTomlKeySegment(serverName)}.enabled=false`)
     }
 
-    const env: NodeJS.ProcessEnv = { ...process.env }
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      SA_WORKER_HOST: '1',
+    }
     if (this.codexHome) env.CODEX_HOME = this.codexHome
 
     const child = spawn(this.codexBin, args, {
@@ -1109,14 +1114,24 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     for (const root of seatbeltProfile.writableRoots) {
       filesystem[root] = 'write'
     }
-    for (const sensitiveName of ['state.sqlite', 'state.sqlite-wal', 'state.sqlite-shm', 'daemon.json']) {
+    for (const sensitiveName of [
+      'state.sqlite',
+      'state.sqlite-wal',
+      'state.sqlite-shm',
+      'daemon.json',
+      'auto-route-policy.json',
+      'worker-sessions.json',
+      'agy-app-endpoint.json',
+    ]) {
       filesystem[canonicalizeSandboxPath(join(this.superAgentHome, sensitiveName), sensitiveName)] = 'none'
     }
     filesystem[seatbeltProfile.authTokenPath] = 'none'
     for (const dirName of ['leases', 'logs', 'seatbelt']) {
       filesystem[canonicalizeSandboxPath(join(this.superAgentHome, dirName), dirName)] = 'read'
     }
-    filesystem[canonicalizeSandboxPath(join(this.superAgentHome, 'worker-tokens'), 'worker-tokens')] = 'none'
+    for (const dirName of ['worker-claims', 'worker-tokens']) {
+      filesystem[canonicalizeSandboxPath(join(this.superAgentHome, dirName), dirName)] = 'none'
+    }
     if (seatbeltProfile.workerTokenPath && seatbeltProfile.workerTokenPath !== seatbeltProfile.authTokenPath) {
       filesystem[seatbeltProfile.workerTokenPath] = 'read'
     }

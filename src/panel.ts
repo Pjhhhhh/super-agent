@@ -276,6 +276,29 @@ pre {
   color: var(--sa-fg-3);
 }
 .receipt { padding: 7px 11px; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 12px; }
+.policy-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--sa-card);
+  border: 1px solid var(--sa-border);
+}
+.policy-surfaces { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.router-card {
+  border: 1px solid var(--sa-border);
+  border-left: 3px solid var(--sa-info-fg);
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--sa-card);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.router-card[data-router-status="idle"] { border-left-color: var(--sa-border-strong); }
 .error-banner {
   padding: 8px 11px;
   border-radius: 8px;
@@ -494,6 +517,58 @@ const PANEL_SCRIPT = String.raw`
         button('刷新', 'refresh', function () { refresh(); }, { className: 'compact' })));
   }
 
+  function resolveEffectiveSurfaceMode(policy, surface) {
+    if (!policy) return 'passthrough';
+    var override = policy.surfaces && policy.surfaces[surface] ? policy.surfaces[surface] : 'inherit';
+    return override === 'inherit' ? (policy.defaultMode || 'passthrough') : override;
+  }
+
+  function renderPolicyBar(data) {
+    var policy = (data && data.policy) || {
+      version: 1,
+      defaultMode: 'passthrough',
+      surfaces: { 'agy-app': 'inherit', 'agy-cli': 'inherit', 'codex-cli': 'inherit' }
+    };
+    var isDefaultAuto = policy.defaultMode === 'auto-route';
+    var toggleLabel = isDefaultAuto ? '自动路由: 已启用' : '自动路由: 原生直通';
+    var toggleActionLabel = isDefaultAuto ? '切回原生直通' : '开启默认自动路由';
+    var defaultBadge = h('span', {
+      className: 'badge',
+      'data-role': 'policy-default-badge',
+      'data-status': isDefaultAuto ? 'running' : 'paused',
+      text: toggleLabel
+    });
+    var toggleBtn = button(toggleActionLabel, 'toggle-default-policy', function () {
+      mutate('sa_policy', {
+        action: 'set',
+        defaultMode: isDefaultAuto ? 'passthrough' : 'auto-route',
+        resetSurfaces: true
+      });
+    }, { className: isDefaultAuto ? 'compact' : 'compact primary' });
+
+    var surfacesBox = h('div', { className: 'policy-surfaces' });
+    ['agy-app', 'agy-cli', 'codex-cli'].forEach(function (surf) {
+      var mode = (policy.surfaces && policy.surfaces[surf]) || 'inherit';
+      var effLabel = policy.defaultMode === 'auto-route' ? '自动路由' : '原生直通';
+      var sel = h('select', { 'data-role': 'surface-policy', 'data-surface': surf });
+      sel.append(h('option', { value: 'inherit', text: surf + ': 跟随默认（' + effLabel + '）' }));
+      sel.append(h('option', { value: 'auto-route', text: surf + ': 自动路由（覆盖）' }));
+      sel.append(h('option', { value: 'passthrough', text: surf + ': 原生直通（覆盖）' }));
+      sel.value = mode;
+      sel.addEventListener('change', function () {
+        mutate('sa_policy', { action: 'set', surface: surf, mode: sel.value });
+      });
+      surfacesBox.append(sel);
+    });
+
+    return h('section', { className: 'policy-bar', 'data-role': 'policy-bar' },
+      h('div', { className: 'row' },
+        h('span', { className: 'kpi-label', text: 'Policy 自动路由' }),
+        defaultBadge,
+        toggleBtn),
+      surfacesBox);
+  }
+
   function renderFilters(data) {
     var surfaceSelect = h('select', { 'data-role': 'surface-filter' });
     [['', '全部接入端'], ['agy-app', 'agy-app'], ['agy-cli', 'agy-cli'], ['codex-cli', 'codex-cli']].forEach(function (pair) {
@@ -525,40 +600,46 @@ const PANEL_SCRIPT = String.raw`
     return h('header', { className: 'toolbar', 'data-role': 'filters' },
       surfaceSelect,
       workspaceSelect,
-      h('label', { className: 'toggle-chip' }, allBox, h('span', { text: ' 全局 (--all)' })));
+      h('label', { className: 'toggle-chip' }, allBox, h('span', { text: ' 全部范围 (--all)' })));
   }
 
   function renderKpiSummary(data, attentions) {
     var tickets = data.tickets || [];
     var pools = data.pools || [];
+    var routers = data.routerSessions || [];
     var activeCount = tickets.filter(function (t) { return !TERMINAL[t.status] && t.status !== 'paused'; }).length;
+    var activeRouters = routers.filter(function (s) { return s.status === 'active'; }).length;
     var usedSlots = pools.reduce(function (acc, p) { return acc + Number(p.activeSlots || 0); }, 0);
     var totalSlots = pools.reduce(function (acc, p) { return acc + Number(p.maxWorkers || 0); }, 0);
     var queuedSlots = pools.reduce(function (acc, p) { return acc + Number(p.queuedCount || 0); }, 0);
     var slotPct = totalSlots > 0 ? Math.min(100, Math.round((usedSlots / totalSlots) * 100)) : 0;
+    var splitSub = (data.routerSelfTokenUsage || data.workerPoolTokenUsage)
+      ? ('Router 协调 ' + formatCompactTokens(data.routerSelfTokenUsage) + ' + Worker 执行 ' + formatCompactTokens(data.workerPoolTokenUsage))
+      : formatTokenUsageText(data.totalTokenUsage);
 
     return h('section', { className: 'kpi-grid', 'data-role': 'kpi-summary' },
       h('div', { className: 'kpi-card' },
-        h('span', { className: 'kpi-label', text: '活跃工单' }),
+        h('span', { className: 'kpi-label', text: '活跃会话与工单' }),
         h('div', { className: 'kpi-value', text: activeCount + ' / ' + tickets.length }),
-        h('span', { className: 'kpi-sub', text: '待审批 Attention: ' + attentions.length })),
+        h('span', { className: 'kpi-sub', text: '活跃 Router: ' + activeRouters + ' · 待审批 Attention: ' + attentions.length })),
       h('div', { className: 'kpi-card' },
         h('span', { className: 'kpi-label', text: '并发槽位' }),
         h('div', { className: 'kpi-value', text: usedSlots + ' / ' + totalSlots }),
         h('div', { className: 'bar-track' }, h('div', { className: 'bar-fill', style: 'width:' + slotPct + '%' })),
         h('span', { className: 'kpi-sub', text: '排队中: ' + queuedSlots })),
       h('div', { className: 'kpi-card' },
-        h('span', { className: 'kpi-label', text: 'Token 总消耗' }),
+        h('span', { className: 'kpi-label', text: '全机 Token 总消耗' }),
         h('div', { className: 'kpi-value', text: formatCompactTokens(data.totalTokenUsage) }),
-        h('span', { className: 'kpi-sub', text: formatTokenUsageText(data.totalTokenUsage) })));
+        h('span', { className: 'kpi-sub', text: splitSub })));
   }
 
   function renderPools(data) {
     var pools = data.pools || [];
+    var poolUsageSummary = data.workerPoolTokenUsage !== undefined ? data.workerPoolTokenUsage : data.totalTokenUsage;
     var box = h('section', { className: 'section', 'data-role': 'pools' },
       h('div', { className: 'section-head' },
-        h('h2', { text: '三端并发池' }, h('span', { className: 'count-pill', text: String(pools.length) })),
-        h('span', { className: 'ticket-meta', text: 'Token 汇总: ' + formatTokenUsageText(data.totalTokenUsage) })));
+        h('h2', { text: '三端 Worker 并发池' }, h('span', { className: 'count-pill', text: String(pools.length) })),
+        h('span', { className: 'ticket-meta', text: 'Worker 池汇总: ' + formatTokenUsageText(poolUsageSummary) })));
 
     var grid = h('div', { className: 'pools-grid' });
     pools.forEach(function (pool) {
@@ -575,6 +656,45 @@ const PANEL_SCRIPT = String.raw`
       grid.append(card);
     });
     box.append(grid);
+    return box;
+  }
+
+  function renderRouterSessions(data) {
+    var routers = data.routerSessions || [];
+    var box = h('section', { className: 'section', 'data-role': 'router-sessions' },
+      h('div', { className: 'section-head' },
+        h('h2', { text: '接入主会话 (Router)' }, h('span', { className: 'count-pill', text: String(routers.length) })),
+        h('span', { className: 'ticket-meta', text: 'Router 协调开销: ' + formatTokenUsageText(data.routerSelfTokenUsage) })));
+    if (routers.length === 0) {
+      box.append(h('div', { className: 'inline-hint', text: '当前无已接入的自动路由 Router 主会话（开启自动路由后下一轮新发话自动挂载）' }));
+      return box;
+    }
+    routers.forEach(function (session) {
+      var noWs = session.workspace === NO_WORKSPACE;
+      var shortId = String(session.clientSessionId || '').slice(0, 8);
+      var prefix = session.isPartial ? '≥ ' : '';
+      var usageText = '自身: ' + formatTokenUsageText(session.selfTokenUsage)
+        + ' · 派生 Ticket (' + ((session.ticketIds && session.ticketIds.length) || 0) + '): ' + formatCompactTokens(session.spawnedWorkerTokenUsage)
+        + ' · 归因小计: ' + prefix + formatCompactTokens(session.attributedTokenUsage);
+      var card = h('div', {
+        className: 'router-card',
+        'data-router-session': session.clientSessionId,
+        'data-router-status': session.status
+      },
+      h('div', { className: 'row between' },
+        h('div', { className: 'row' },
+          h('strong', { text: shortId || '-' }),
+          h('span', { className: 'badge', 'data-status': session.status === 'active' ? 'running' : 'paused', text: session.status }),
+          h('span', { className: 'badge', text: session.surface }),
+          h('span', {
+            className: noWs ? 'badge nows' : 'badge',
+            title: noWs ? NO_WORKSPACE_LABEL : session.workspace,
+            text: formatWorkspaceLabel(session.workspace)
+          })),
+        h('span', { className: 'ticket-title', text: session.title || '只读 Router 主会话' })),
+      h('div', { className: 'ticket-meta', 'data-role': 'router-token-usage', text: usageText }));
+      box.append(card);
+    });
     return box;
   }
 
@@ -650,7 +770,7 @@ const PANEL_SCRIPT = String.raw`
   function render() {
     var data = state.data;
     root.textContent = '';
-    root.append(renderHeader(), renderFilters(data));
+    root.append(renderHeader(), renderPolicyBar(data), renderFilters(data));
     if (state.error) root.append(h('div', { className: 'error-banner', 'data-role': 'error', text: state.error }));
     if (!data) {
       root.append(h('div', { className: 'inline-hint', text: '正在连接 Coordinator 守护进程…' }));
@@ -663,6 +783,7 @@ const PANEL_SCRIPT = String.raw`
 
     root.append(renderKpiSummary(data, attentions));
     root.append(renderPools(data));
+    root.append(renderRouterSessions(data));
 
     var attentionBox = h('section', { className: 'section', 'data-role': 'attentions' },
       h('div', { className: 'section-head' },
@@ -678,10 +799,22 @@ const PANEL_SCRIPT = String.raw`
       h('div', { className: 'section-head' },
         h('h2', { text: '工单队列' }, h('span', { className: 'count-pill', text: String(data.tickets.length) }))));
     if (data.tickets.length === 0) {
+      var targetSurf = state.surface || 'agy-app';
+      var isTargetAuto = resolveEffectiveSurfaceMode(data.policy, targetSurf) === 'auto-route'
+        || (!state.surface && data.policy && data.policy.defaultMode === 'auto-route');
+      var emptyTitle = isTargetAuto ? '自动路由已启用，等待下一轮新发话' : '当前处于「原生直通」策略（未开启自动路由）';
+      var emptyDesc = isTargetAuto
+        ? '策略切换不回溯接管历史消息；请在已开启自动路由的端发送下一条指令，主会话将作为只读 Router 自动执行 Eval 拆单并在此同步进度与分账 Token。'
+        : '此时宿主原生会话直接执行，不会进入本面板（历史对话不回溯）。点击右侧按钮开启后，从下一轮新发话起自动经只读 Router 拆单执行；当前也可显式调用 sa_submit 或终端派单：';
+      var emptyActions = !isTargetAuto
+        ? button('开启默认自动路由', 'enable-auto-route', function () {
+            mutate('sa_policy', { action: 'set', defaultMode: 'auto-route', resetSurfaces: true });
+          }, { className: 'compact primary' })
+        : null;
       ticketBox.append(h('div', { className: 'empty-card', 'data-role': 'empty-tickets' },
-        h('div', { className: 'empty-title', text: '当前无 Super Agent 托管工单' }),
-        h('div', { className: 'empty-desc', text: '直接打开的普通 Antigravity / Codex 对话不会自动并入并发池；在任意会话调用 sa_submit 工具或终端执行下述命令派单后，工单进度、接管入口与 Token 消耗将在此实时同步：' }),
-        h('div', { className: 'takeover-box' }, h('code', { text: 'super-agent submit --workspace <项目目录> --message "你的工单要求"' }))));
+        h('div', { className: 'row between' }, h('div', { className: 'empty-title', text: emptyTitle }), emptyActions),
+        h('div', { className: 'empty-desc', text: emptyDesc }),
+        h('div', { className: 'takeover-box' }, h('code', { text: 'super-agent on   # 或 super-agent submit --workspace <项目目录> --message "你的工单要求"' }))));
     } else {
       data.tickets.forEach(function (ticket) { ticketBox.append(renderTicket(ticket)); });
     }
@@ -690,7 +823,7 @@ const PANEL_SCRIPT = String.raw`
     var receipts = (data.outbox || []).filter(function (item) { return !item.ticketId || visibleIds[item.ticketId]; });
     var receiptBox = h('section', { className: 'section', 'data-role': 'outbox' },
       h('div', { className: 'section-head' },
-        h('h2', { text: 'Outbox 回执' }, h('span', { className: 'count-pill', text: String(receipts.length) }))));
+        h('h2', { text: 'Outbox 回投' }, h('span', { className: 'count-pill', text: String(receipts.length) }))));
     if (receipts.length === 0) {
       receiptBox.append(h('div', { className: 'inline-hint', text: '暂无回执记录' }));
     } else {

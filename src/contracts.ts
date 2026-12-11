@@ -193,7 +193,42 @@ export interface LandingGateResult {
 
 export type LandingGateCheck = (ctx: LandingGateContext) => Promise<LandingGateResult> | LandingGateResult
 
-export type TokenUsageSource = 'codex-app-server' | 'agy-cli' | 'agy-app' | 'worker-report' | 'aggregated'
+export type TokenUsageSource = 'codex-app-server' | 'codex-rollout' | 'agy-cli' | 'agy-app' | 'worker-report' | 'aggregated'
+export type AutoRouteDecisionMode = 'auto-route' | 'passthrough'
+export type AutoRouteMode = 'inherit' | AutoRouteDecisionMode
+
+export interface AutoRoutePolicy {
+  readonly version: number
+  readonly defaultMode: AutoRouteDecisionMode
+  readonly surfaces: Readonly<Record<PoolKey, AutoRouteMode>>
+  readonly updatedAt: string
+}
+
+export const DEFAULT_AUTO_ROUTE_POLICY: AutoRoutePolicy = {
+  version: 1,
+  defaultMode: 'passthrough',
+  surfaces: {
+    'agy-app': 'inherit',
+    'agy-cli': 'inherit',
+    'codex-cli': 'inherit',
+  },
+  updatedAt: '1970-01-01T00:00:00.000Z',
+}
+
+export interface RouterSessionView {
+  readonly surface: PoolKey
+  readonly clientSessionId: string
+  readonly workspace: string
+  readonly status: 'active' | 'idle'
+  readonly title: string | null
+  readonly selfTokenUsage: TokenUsageSummary | null
+  readonly spawnedWorkerTokenUsage: TokenUsageSummary | null
+  readonly attributedTokenUsage: TokenUsageSummary | null
+  readonly isPartial: boolean
+  readonly ticketIds: readonly string[]
+  readonly activeTicketCount: number
+  readonly updatedAt: string
+}
 
 export interface TokenUsageSummary {
   readonly totalTokens: number
@@ -252,6 +287,7 @@ export interface TicketView {
   readonly coreId: string
   readonly surface: PoolKey
   readonly poolKey: PoolKey
+  readonly clientSessionId: string
   readonly repoCommonDir: string
   readonly workspace: string
   readonly isolateWorktree: boolean
@@ -339,6 +375,60 @@ export function parseGitDeliveryMode(value: unknown): GitDeliveryMode {
   throw new Error('Git 交付策略无效')
 }
 
+export function parseAutoRouteDecisionMode(value: unknown): AutoRouteDecisionMode {
+  if (value === 'auto-route' || value === 'passthrough') return value
+  throw new Error('Auto-Route 默认模式无效：仅支持 auto-route | passthrough')
+}
+
+export function parseAutoRouteMode(value: unknown): AutoRouteMode {
+  if (value === 'inherit' || value === 'auto-route' || value === 'passthrough') return value
+  throw new Error('Auto-Route 接入端模式无效：仅支持 inherit | auto-route | passthrough')
+}
+
+export function parseAutoRoutePolicy(raw: unknown): AutoRoutePolicy {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return DEFAULT_AUTO_ROUTE_POLICY
+  }
+  const obj = raw as Record<string, unknown>
+  const version = typeof obj.version === 'number' && Number.isSafeInteger(obj.version) && obj.version >= 1
+    ? obj.version
+    : DEFAULT_AUTO_ROUTE_POLICY.version
+  const defaultMode: AutoRouteDecisionMode = obj.defaultMode === 'auto-route' || obj.defaultMode === 'passthrough'
+    ? obj.defaultMode
+    : DEFAULT_AUTO_ROUTE_POLICY.defaultMode
+  const rawSurfaces = typeof obj.surfaces === 'object' && obj.surfaces !== null && !Array.isArray(obj.surfaces)
+    ? (obj.surfaces as Record<string, unknown>)
+    : {}
+  const pickMode = (key: PoolKey): AutoRouteMode => {
+    const val = rawSurfaces[key]
+    return val === 'inherit' || val === 'auto-route' || val === 'passthrough' ? val : 'inherit'
+  }
+  const updatedAt = typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
+    ? obj.updatedAt.trim()
+    : DEFAULT_AUTO_ROUTE_POLICY.updatedAt
+  return {
+    version,
+    defaultMode,
+    surfaces: {
+      'agy-app': pickMode('agy-app'),
+      'agy-cli': pickMode('agy-cli'),
+      'codex-cli': pickMode('codex-cli'),
+    },
+    updatedAt,
+  }
+}
+
+export function resolveSurfaceAutoRoute(
+  policy: AutoRoutePolicy,
+  surface: PoolKey,
+): { readonly effective: AutoRouteDecisionMode; readonly mode: AutoRouteMode } {
+  const mode = policy.surfaces[surface] ?? 'inherit'
+  return {
+    mode,
+    effective: mode === 'inherit' ? policy.defaultMode : mode,
+  }
+}
+
 function readTokenCounter(obj: Record<string, unknown>, ...keys: readonly string[]): number | undefined {
   for (const key of keys) {
     const value = obj[key]
@@ -410,6 +500,7 @@ export function parseTokenUsage(
     ...(costUsd !== undefined ? { costUsd } : {}),
     source: typeof root.source === 'string' && (
       root.source === 'codex-app-server'
+      || root.source === 'codex-rollout'
       || root.source === 'agy-cli'
       || root.source === 'agy-app'
       || root.source === 'worker-report'
@@ -417,6 +508,52 @@ export function parseTokenUsage(
     ) ? root.source : source,
     updatedAt: typeof root.updatedAt === 'string' && root.updatedAt ? root.updatedAt : updatedAt,
   }
+}
+
+export function subtractTokenUsage(
+  cumulative: TokenUsageSummary | null | undefined,
+  baseline: TokenUsageSummary | null | undefined,
+): TokenUsageSummary | null {
+  if (!cumulative) return null
+  if (!baseline) return cumulative
+  const inputTokens = Math.max(0, cumulative.inputTokens - baseline.inputTokens)
+  const cachedInputTokens = Math.max(0, cumulative.cachedInputTokens - baseline.cachedInputTokens)
+  const cacheWriteInputTokens = Math.max(0, cumulative.cacheWriteInputTokens - baseline.cacheWriteInputTokens)
+  const outputTokens = Math.max(0, cumulative.outputTokens - baseline.outputTokens)
+  const reasoningOutputTokens = Math.max(0, cumulative.reasoningOutputTokens - baseline.reasoningOutputTokens)
+  const totalTokens = Math.max(0, cumulative.totalTokens - baseline.totalTokens)
+  const costUsd = typeof cumulative.costUsd === 'number' && typeof baseline.costUsd === 'number'
+    ? Math.max(0, Number((cumulative.costUsd - baseline.costUsd).toFixed(6)))
+    : cumulative.costUsd
+  return {
+    totalTokens,
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    ...(cumulative.modelContextWindow !== undefined ? { modelContextWindow: cumulative.modelContextWindow } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    source: cumulative.source,
+    updatedAt: cumulative.updatedAt,
+  }
+}
+
+export function isSameTokenUsage(
+  a: TokenUsageSummary | null | undefined,
+  b: TokenUsageSummary | null | undefined,
+): boolean {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  return (
+    a.totalTokens === b.totalTokens
+    && a.inputTokens === b.inputTokens
+    && a.cachedInputTokens === b.cachedInputTokens
+    && a.cacheWriteInputTokens === b.cacheWriteInputTokens
+    && a.outputTokens === b.outputTokens
+    && a.reasoningOutputTokens === b.reasoningOutputTokens
+    && (a.costUsd ?? null) === (b.costUsd ?? null)
+  )
 }
 
 export function aggregateTokenUsage(

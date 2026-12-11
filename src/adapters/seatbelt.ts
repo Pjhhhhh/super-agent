@@ -120,6 +120,9 @@ function collectSensitiveStateFiles(superAgentHome: string, rawAuthTokenPath: st
     ...pathVariants(join(superAgentHome, 'state.sqlite-wal'), 'state.sqlite-wal'),
     ...pathVariants(join(superAgentHome, 'state.sqlite-shm'), 'state.sqlite-shm'),
     ...pathVariants(join(superAgentHome, 'daemon.json'), 'daemon.json'),
+    ...pathVariants(join(superAgentHome, 'auto-route-policy.json'), 'auto-route-policy.json'),
+    ...pathVariants(join(superAgentHome, 'worker-sessions.json'), 'worker-sessions.json'),
+    ...pathVariants(join(superAgentHome, 'agy-app-endpoint.json'), 'agy-app-endpoint.json'),
   ])
 }
 
@@ -142,7 +145,7 @@ export function buildCodexHostGuardProfile(options: CodexHostGuardOptions): Code
   }
 
   const protectedWriteDirs = uniquePaths([
-    ...['worker-tokens', 'leases', 'logs', 'seatbelt'].flatMap(dirName =>
+    ...['worker-claims', 'worker-tokens', 'leases', 'logs', 'seatbelt'].flatMap(dirName =>
       pathVariants(join(options.superAgentHome, dirName), dirName),
     ),
     ...(options.seatbeltProfileDir?.trim()
@@ -218,7 +221,7 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(file)}"))`)
   }
 
-  for (const dirName of ['worker-tokens', 'leases', 'logs', 'seatbelt']) {
+  for (const dirName of ['worker-claims', 'worker-tokens', 'leases', 'logs', 'seatbelt']) {
     for (const variant of pathVariants(join(options.superAgentHome, dirName), dirName)) {
       lines.push(`(deny file-write* (subpath "${escapeSbplString(variant)}"))`)
     }

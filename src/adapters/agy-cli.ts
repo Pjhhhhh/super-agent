@@ -322,6 +322,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       this.options.paths.authTokenPath,
       this.options.paths.dbPath,
       this.options.paths.daemonInfoPath,
+      this.options.paths.autoRoutePolicyPath,
+      this.options.paths.workerSessionsPath,
+      this.options.paths.agyAppEndpointPath,
+      this.options.paths.workerClaimsDir,
       this.options.paths.workerTokenDir,
     ]
     for (const protectedPath of protectedPaths) {
@@ -523,6 +527,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     env.SA_TICKET_ID = ctx.ticketId
     env.SA_ASSIGNMENT_ID = ctx.assignmentId
     env.SA_GENERATION = String(ctx.generation)
+    env.SA_WORKER_HOST = '1'
 
     const child = spawn(this.agyBin, [...this.baseArgs], {
       cwd: effectiveCwd,

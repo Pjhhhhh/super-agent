@@ -24,16 +24,16 @@ function parseCliArgs(argv) {
   return { surface, homeDir }
 }
 
-function detectSurface(explicit) {
+function detectExplicitSurface(explicit) {
   if (explicit) {
     if (!VALID_SURFACES.has(explicit)) {
       throw new Error(`无效 --surface: ${explicit}`)
     }
     return explicit
   }
-  if (process.env.ANTIGRAVITY_LS_ADDRESS?.trim()) return 'agy-app'
   if (process.env.CODEX_THREAD_ID?.trim() || process.env.CODEX_SANDBOX?.trim()) return 'codex-cli'
-  return 'agy-cli'
+  if (process.env.ANTIGRAVITY_LS_ADDRESS?.trim() && !process.env.TERM_PROGRAM?.trim()) return 'agy-app'
+  return ''
 }
 
 function readDaemonTarget(homeDir) {
@@ -54,20 +54,31 @@ function readDaemonTarget(homeDir) {
 
 const opts = parseCliArgs(process.argv.slice(2))
 const homeDir = opts.homeDir || process.env.SUPER_AGENT_HOME?.trim() || join(homedir(), '.local', 'state', 'super-agent')
-const surface = detectSurface(opts.surface)
-const clientSession = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim()
+const fixedSurface = detectExplicitSurface(opts.surface)
+const fixedClientSession = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim()
   || process.env.CODEX_THREAD_ID?.trim()
-  || `bridge-${process.pid}`
+  || ''
+const isMultiplexed = !fixedClientSession
 
 let sessionId = null
 let lastInitParams = {}
+let initPromise = null
+const inFlight = new Map()
+let closing = false
 
 function buildInitHeaders(authToken) {
   const headers = {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${authToken}`,
-    'x-super-agent-surface': surface,
-    'x-super-agent-client-session': clientSession,
+  }
+  if (fixedSurface) {
+    headers['x-super-agent-surface'] = fixedSurface
+  }
+  if (fixedClientSession) {
+    headers['x-super-agent-client-session'] = fixedClientSession
+  }
+  if (isMultiplexed) {
+    headers['x-super-agent-multiplexed'] = '1'
   }
   const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
   const lsCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
@@ -80,27 +91,38 @@ function buildInitHeaders(authToken) {
   return headers
 }
 
-async function openSession(target, initRpc) {
-  const initPayload = initRpc ?? { jsonrpc: '2.0', id: 0, method: 'initialize', params: lastInitParams }
-  const res = await fetch(target.mcpUrl, {
-    method: 'POST',
-    headers: buildInitHeaders(target.authToken),
-    body: JSON.stringify(initPayload),
-  })
-  const text = await res.text()
-  if (!res.ok) {
-    throw new Error(`Router HTTP ${res.status}: ${text}`)
+async function openSession(target, initRpc, forceReopen = false) {
+  if (sessionId && !forceReopen) return null
+  if (initPromise && !forceReopen) return initPromise
+  const run = (async () => {
+    const initPayload = initRpc ?? { jsonrpc: '2.0', id: 0, method: 'initialize', params: lastInitParams }
+    const res = await fetch(target.mcpUrl, {
+      method: 'POST',
+      headers: buildInitHeaders(target.authToken),
+      body: JSON.stringify(initPayload),
+    })
+    const text = await res.text()
+    if (!res.ok) {
+      throw new Error(`Router HTTP ${res.status}: ${text}`)
+    }
+    sessionId = res.headers.get('mcp-session-id') || sessionId
+    return text
+  })()
+  initPromise = run
+  try {
+    return await run
+  } finally {
+    if (initPromise === run) initPromise = null
   }
-  sessionId = res.headers.get('mcp-session-id') || sessionId
-  return text
 }
 
-async function sendRpcWithReconnect(target, rpc) {
+async function sendRpcWithReconnect(target, rpc, signal) {
   if (!sessionId) {
     await openSession(target)
   }
   const doPost = () => fetch(target.mcpUrl, {
     method: 'POST',
+    signal,
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${target.authToken}`,
@@ -111,7 +133,7 @@ async function sendRpcWithReconnect(target, rpc) {
   let res = await doPost()
   if (res.status === 404) {
     sessionId = null
-    await openSession(target)
+    await openSession(target, undefined, true)
     res = await doPost()
   }
   return res
@@ -126,6 +148,7 @@ function writeError(id, message) {
 }
 
 async function forwardLine(rawLine) {
+  if (closing) return
   const trimmed = rawLine.trim()
   if (!trimmed) return
   let rpc
@@ -134,21 +157,36 @@ async function forwardLine(rawLine) {
   } catch {
     return
   }
-  const hasId = rpc !== null && typeof rpc === 'object' && Object.prototype.hasOwnProperty.call(rpc, 'id')
+  if (!rpc || typeof rpc !== 'object') return
+  if (rpc.method === 'notifications/cancelled') {
+    const cancelId = rpc.params?.requestId
+    if (cancelId !== undefined && cancelId !== null) {
+      inFlight.get(cancelId)?.abort()
+    }
+    return
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(rpc, 'id')
+  const controller = new AbortController()
+  if (hasId) {
+    inFlight.set(rpc.id, controller)
+  }
   try {
     const target = readDaemonTarget(homeDir)
     if (rpc.method === 'initialize') {
       lastInitParams = rpc.params ?? {}
-      const text = await openSession(target, rpc)
-      if (hasId) {
-        const normalized = text.trim() ? JSON.stringify(JSON.parse(text)) : JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} })
+      const text = await openSession(target, rpc, true)
+      if (hasId && !closing) {
+        const normalized = text && text.trim()
+          ? JSON.stringify(JSON.parse(text))
+          : JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} })
         process.stdout.write(`${normalized}\n`)
       }
       return
     }
-    const res = await sendRpcWithReconnect(target, rpc)
+    const res = await sendRpcWithReconnect(target, rpc, controller.signal)
     const text = await res.text()
-    if (!hasId) return
+    if (!hasId || closing) return
     if (!res.ok) {
       writeError(rpc.id, `Router HTTP ${res.status}: ${text}`)
       return
@@ -156,30 +194,51 @@ async function forwardLine(rawLine) {
     const normalized = text.trim() ? JSON.stringify(JSON.parse(text)) : JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} })
     process.stdout.write(`${normalized}\n`)
   } catch (error) {
-    if (!hasId) return
+    if (!hasId || closing) return
+    if (error && error.name === 'AbortError') {
+      writeError(rpc.id, '请求已取消')
+      return
+    }
     writeError(rpc.id, error instanceof Error ? error.message : String(error))
+  } finally {
+    if (hasId) {
+      inFlight.delete(rpc.id)
+    }
   }
 }
 
+const activeTasks = new Set()
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
-let chain = Promise.resolve()
 rl.on('line', line => {
-  chain = chain.then(() => forwardLine(line))
+  const task = forwardLine(line).finally(() => {
+    activeTasks.delete(task)
+  })
+  activeTasks.add(task)
 })
 rl.on('close', () => {
-  void chain
-    .then(async () => {
-      if (!sessionId) return
+  closing = true
+  for (const controller of inFlight.values()) {
+    try { controller.abort() } catch {}
+  }
+  inFlight.clear()
+  void (async () => {
+    await Promise.race([
+      Promise.allSettled([...activeTasks]),
+      new Promise(resolve => setTimeout(resolve, 300)),
+    ])
+    if (sessionId) {
       try {
         const target = readDaemonTarget(homeDir)
         await fetch(target.mcpUrl, {
           method: 'DELETE',
+          signal: AbortSignal.timeout(800),
           headers: {
             Authorization: `Bearer ${target.authToken}`,
             'Mcp-Session-Id': sessionId,
           },
         })
       } catch {}
-    })
-    .finally(() => process.exit(0))
+    }
+    process.exit(0)
+  })()
 })

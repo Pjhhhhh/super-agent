@@ -9,7 +9,9 @@ import { buildCodexResumeCommand } from './adapters/codex-app-server.ts'
 import {
   aggregateTokenUsage,
   isNoWorkspace,
+  type AutoRoutePolicy,
   type PoolKey,
+  type RouterSessionView,
   type TokenUsageSummary,
 } from './contracts.ts'
 
@@ -57,7 +59,11 @@ export interface BoardOutbox {
 }
 
 export interface BoardSnapshot {
+  readonly policy?: AutoRoutePolicy
   readonly pools: readonly BoardPool[]
+  readonly routerSessions?: readonly RouterSessionView[]
+  readonly routerSelfTokenUsage?: TokenUsageSummary | null
+  readonly workerPoolTokenUsage?: TokenUsageSummary | null
   readonly totalTokenUsage?: TokenUsageSummary | null
   readonly tickets: readonly BoardTicket[]
   readonly attentions: readonly BoardAttention[]
@@ -107,10 +113,16 @@ export function formatStatusBoard(
   const tickets = snapshot.tickets.filter(ticket => matchesFilter(ticket, filter))
   const visibleIds = new Set(tickets.map(ticket => ticket.id))
   const attentions = snapshot.attentions.filter(item => item.status !== 'resolved' && visibleIds.has(item.ticketId))
-  const totalUsage = snapshot.totalTokenUsage ?? aggregateTokenUsage(tickets.map(ticket => ticket.tokenUsage))
+  const workerUsage = snapshot.workerPoolTokenUsage ?? aggregateTokenUsage(tickets.map(ticket => ticket.tokenUsage))
+  const routerUsage = snapshot.routerSelfTokenUsage ?? null
+  const totalUsage = snapshot.totalTokenUsage ?? aggregateTokenUsage([routerUsage, workerUsage])
+  const policyText = snapshot.policy ? ` · 自动路由=${snapshot.policy.defaultMode}` : ''
   const lines: string[] = [
-    `Super Agent 看板${options.seq !== undefined ? ` · seq ${options.seq}` : ''} · Token 汇总: ${formatTokenUsage(totalUsage)}`,
+    `Super Agent 看板${options.seq !== undefined ? ` · seq ${options.seq}` : ''}${policyText} · Token 汇总: ${formatTokenUsage(totalUsage)}`,
   ]
+  if (routerUsage || workerUsage) {
+    lines.push(`分账: Router 协调 ${formatTokenUsage(routerUsage)} | Worker 执行 ${formatTokenUsage(workerUsage)}`)
+  }
 
   lines.push('池:')
   for (const pool of snapshot.pools) {
@@ -134,9 +146,18 @@ export function formatStatusBoard(
     for (const item of attentions) lines.push(`  ${item.id}  ${item.ticketId}  ${item.kind}: ${item.prompt}`)
   }
 
+  if (snapshot.routerSessions && snapshot.routerSessions.length > 0) {
+    lines.push(`Router 主会话 (${snapshot.routerSessions.length}):`)
+    for (const r of snapshot.routerSessions) {
+      lines.push(
+        `  ${r.clientSessionId.slice(0, 8)}  [${r.status}]  ${r.surface}  ${formatWorkspaceLabel(r.workspace)}  自身=${formatTokenUsage(r.selfTokenUsage)}  派生(${r.ticketIds.length})=${formatTokenUsage(r.spawnedWorkerTokenUsage)}`,
+      )
+    }
+  }
+
   const receipts = snapshot.outbox.filter(item => item.ticketId === undefined || visibleIds.has(item.ticketId)).slice(-5)
   if (receipts.length > 0) {
-    lines.push('Outbox 回执:')
+    lines.push('Outbox 回投:')
     for (const item of receipts) lines.push(`  [${item.status}] ${item.ticketId ?? '-'} ${item.kind}: ${item.text}`)
   }
 
@@ -176,7 +197,12 @@ class BoardState {
     this.seq = frame.seq
     const tickets = Array.isArray(data.tickets) ? data.tickets as BoardTicket[] : []
     this.snapshot = {
+      ...(data.policy ? { policy: data.policy as AutoRoutePolicy } : {}),
       pools: Array.isArray(data.pools) ? data.pools as BoardPool[] : [],
+      ...(Array.isArray(data.routerSessions) ? { routerSessions: data.routerSessions as RouterSessionView[] } : {}),
+      routerSelfTokenUsage: (data.routerSelfTokenUsage as TokenUsageSummary | null | undefined) ?? null,
+      workerPoolTokenUsage: (data.workerPoolTokenUsage as TokenUsageSummary | null | undefined)
+        ?? aggregateTokenUsage(tickets.map(ticket => ticket.tokenUsage)),
       totalTokenUsage: (data.totalTokenUsage as TokenUsageSummary | null | undefined)
         ?? aggregateTokenUsage(tickets.map(ticket => ticket.tokenUsage)),
       tickets,
@@ -190,12 +216,20 @@ class BoardState {
     this.seq = frame.seq
     const data = asRecord(frame.data)
     let { tickets, attentions, pools } = this.snapshot
+    let policy = this.snapshot.policy
+    let routerSessions = this.snapshot.routerSessions
+    let routerSelfTokenUsage = this.snapshot.routerSelfTokenUsage ?? null
     const incoming: Record<string, unknown>[] = []
     if (Array.isArray(data.tickets)) incoming.push(...data.tickets.map(asRecord))
     if (isTicketLike(asRecord(data.ticket))) incoming.push(asRecord(data.ticket))
     if (isTicketLike(data)) incoming.push(data)
     for (const raw of incoming) tickets = upsertById(tickets, raw as unknown as BoardTicket)
     if (Array.isArray(data.pools)) pools = data.pools as BoardPool[]
+    if (data.policy && typeof data.policy === 'object') policy = data.policy as AutoRoutePolicy
+    if (Array.isArray(data.routerSessions)) routerSessions = data.routerSessions as RouterSessionView[]
+    if ('routerSelfTokenUsage' in data) {
+      routerSelfTokenUsage = (data.routerSelfTokenUsage as TokenUsageSummary | null | undefined) ?? null
+    }
     const outbox = Array.isArray(data.outbox) ? data.outbox as BoardOutbox[] : this.snapshot.outbox
 
     if (frame.type === 'worker.attention' && typeof data.ticketId === 'string') {
@@ -210,9 +244,14 @@ class BoardState {
       poolUsageMap.set(key, aggregateTokenUsage(tickets.filter(t => t.poolKey === key).map(t => t.tokenUsage)))
     }
     pools = pools.map(pool => ({ ...pool, tokenUsage: poolUsageMap.get(pool.poolKey) ?? pool.tokenUsage ?? null }))
+    const workerPoolTokenUsage = aggregateTokenUsage(tickets.map(ticket => ticket.tokenUsage))
     this.snapshot = {
+      ...(policy ? { policy } : {}),
       pools,
-      totalTokenUsage: aggregateTokenUsage(tickets.map(ticket => ticket.tokenUsage)),
+      ...(routerSessions ? { routerSessions } : {}),
+      routerSelfTokenUsage,
+      workerPoolTokenUsage,
+      totalTokenUsage: aggregateTokenUsage([routerSelfTokenUsage, workerPoolTokenUsage]),
       tickets,
       attentions,
       outbox,
