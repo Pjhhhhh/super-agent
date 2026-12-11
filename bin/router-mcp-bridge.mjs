@@ -53,7 +53,7 @@ function readDaemonTarget(homeDir) {
 }
 
 const opts = parseCliArgs(process.argv.slice(2))
-const homeDir = opts.homeDir || process.env.SUPER_AGENT_HOME?.trim() || join(homedir(), '.config', 'super-agent')
+const homeDir = opts.homeDir || process.env.SUPER_AGENT_HOME?.trim() || join(homedir(), '.local', 'state', 'super-agent')
 const surface = detectSurface(opts.surface)
 const clientSession = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim()
   || process.env.CODEX_THREAD_ID?.trim()
