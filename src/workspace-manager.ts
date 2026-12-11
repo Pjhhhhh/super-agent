@@ -262,7 +262,6 @@ export class WorkspaceManager {
     return result.ok
   }
 
-  /** 解析工作区归属与 git-common-dir；对 sa:no-workspace 首行直接短路，跳过一切 fs 与 git 调用。 */
   inspectWorkspace(workspaceDir: string): WorkspaceInspection {
     if (isNoWorkspace(workspaceDir)) {
       return {
@@ -337,7 +336,6 @@ export class WorkspaceManager {
     return join(this.paths.leaseDir, `${sha256Hex(inspection.workspaceDir)}.json`)
   }
 
-  /** 基于权威 sa_lease 记录原子写出单向只读诊断镜像；sa:no-workspace 直接短路。 */
   writeLeaseMirror(workspaceDir: string, leases: readonly LeaseRecord[]): string | null {
     if (isNoWorkspace(workspaceDir)) return null
     const inspection = this.inspectWorkspace(workspaceDir)
@@ -410,7 +408,6 @@ export class WorkspaceManager {
     return false
   }
 
-  /** 在 $SUPER_AGENT_HOME/worktrees/<repoHash8>/<ticketId>-g<generation> 分配独立语义分支工作树。 */
   allocateWorktree(workspaceDir: string, options: AllocateWorktreeOptions): AllocatedWorktree {
     if (isNoWorkspace(workspaceDir)) {
       throw new Error('无目录工单禁止分配 git worktree')
@@ -483,7 +480,6 @@ export class WorkspaceManager {
     }
   }
 
-  /** 仅在受管 worktree 干净且非 needs_reconcile/failed 终态时回收，脏现场或异常态一律保留。 */
   cleanupWorktree(worktreePath: string, options: CleanupWorktreeOptions = {}): WorktreeCleanupResult {
     if (isNoWorkspace(worktreePath)) {
       return {
@@ -625,7 +621,6 @@ async function defaultRunCommand(
   }
 }
 
-/** 构造交付验收门禁：首行遇 sa:no-workspace 直接放行，物理目录校验工作树一致性及可选验证命令。 */
 export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions = {}): LandingGateCheck {
   const manager = options.workspaceManager ?? new WorkspaceManager()
   const runCommand = options.runCommand ?? defaultRunCommand

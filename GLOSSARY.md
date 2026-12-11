@@ -1,6 +1,6 @@
 # Super Agent
 
-遵循上游 `dsh-superagent-prototype`（MIT）核心概念的主动式领班协调领域，用于协调三端入口输入、工单状态机、三端对口隔离执行（双宿主 CLI / App）与双托管平台交付。
+遵循上游 `dsh-superagent-prototype`（MIT）核心概念的异步多代理协调领域，覆盖三端入口、工单状态机、隔离执行与双托管平台交付。
 
 ## Language
 
@@ -71,7 +71,7 @@ _Avoid_: 消息回执、回调队列
 ### 角色与工作区隔离
 
 **Router**:
-面向当前工作目录或无目录会话（`sa:no-workspace`）的只读主会话（`Main Session`），仅在生效 **Policy** 为 `auto-route`（或显式调用协调入口）时承担 **Eval** 研判、稳定拆单、决定并发度，并在空闲时汇总 **Outbox** 回投；其自身产生的协调 Token 开销与后台隔离 **Worker** 执行开销分账核算。
+面向当前工作目录或无目录会话（`sa:no-workspace`）的只读主会话（`Main Session`），仅在生效 **Policy** 为 `auto-route`（或显式调用协调入口）时承担 **Eval** 研判、稳定拆单、决定并发度，派单后默认全双工异步立即返回，并在用户下次发话时汇总 **Outbox** 回投；其自身协调 Token 开销与后台隔离 **Worker** 执行开销分账核算。
 _Avoid_: 前台助手、ControlSurface
 
 **Coordinator**:
@@ -87,7 +87,7 @@ _Avoid_: WorkerRuntime、执行驱动
 _Avoid_: 子代理容器、执行器
 
 **Watchdog**:
-独立运行的只读巡检角色，在正常等待与休眠期间保持零模型开销，仅在真实停滞或连续失败时发起诊断并向 **Coordinator** 请求恢复。
+独立运行的只读巡检角色，在正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，仅在真实停滞或连续失败时发起诊断并向 **Coordinator** 请求恢复。
 _Avoid_: HealthWatchdog、心跳定时器
 
 **Access Mode**:

@@ -167,7 +167,6 @@ function stripInlineComment(raw: string): string {
   return raw.trim()
 }
 
-/** 解析 ~/.config/tea/config.yml 中的 logins 条目，零外部 YAML 依赖。 */
 export function parseTeaConfigYaml(content: string): TeaLoginConfig[] {
   const logins: Array<{
     name?: string
@@ -795,7 +794,6 @@ export class ForgeChannel {
     }
   }
 
-  /** 按 origin 托管平台与 gitDeliveryMode 执行交付：local_only 不推送不建 PR，push_pr 不自动合并。 */
   async deliver(input: DeliverInput): Promise<DeliverResult> {
     if (isNoWorkspace(input.workspaceDir)) {
       if (input.gitDeliveryMode !== 'local_only') {

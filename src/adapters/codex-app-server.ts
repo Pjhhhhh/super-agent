@@ -227,9 +227,6 @@ function formatTomlKeySegment(segment: string): string {
   return `"${segment.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
 }
 
-/**
- * 构造用户接管指定 Codex 执行线程的终端命令。
- */
 export function buildCodexResumeCommand(threadId: string): string {
   const trimmed = threadId.trim()
   if (!trimmed || /[\s"'`$&|;<>\\\0\r\n]/.test(trimmed)) {
@@ -238,9 +235,6 @@ export function buildCodexResumeCommand(threadId: string): string {
   return `codex resume ${trimmed}`
 }
 
-/**
- * 从 $CODEX_HOME/config.toml 只读解析已声明的 [mcp_servers.<name>] 名称列表。
- */
 export function discoverConfiguredMcpServers(codexHome?: string): string[] {
   const baseDir = codexHome?.trim() || process.env.CODEX_HOME?.trim() || join(homedir(), '.codex')
   const configPath = join(baseDir, 'config.toml')
@@ -366,9 +360,6 @@ function collectAssignmentProcessIdsFromOutputs(
   return [...collected].sort((a, b) => a - b)
 }
 
-/**
- * 扫描当前系统中携带 SA_ASSIGNMENT_ID=<assignmentId> 环境变量标签的进程及其子进程树。
- */
 export function findAssignmentProcessIds(
   assignmentId: string,
   excludePids: ReadonlySet<number> = new Set(),
