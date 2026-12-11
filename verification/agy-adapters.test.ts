@@ -18,7 +18,7 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { promisify } from 'node:util'
-import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
+import { AgyAppAdapter, buildAgyAppWorkerPrompt } from '../src/adapters/agy-app.ts'
 import {
   AgyCliAdapter,
   DEFAULT_AGY_CLI_ARGS,
@@ -1429,4 +1429,23 @@ test('T05-8. AgyAppAdapter transcript.jsonl 未完成后台任务静默防护与
     const afterFinished = await appAdapter.probeQuiescenceOnce(handle)
     assert.equal(afterFinished.quiescent, true)
   })
+})
+
+test('T05-9. buildAgyAppWorkerPrompt 包含一键 CLI 汇报模板与强制收尾要求', () => {
+  const prompt = buildAgyAppWorkerPrompt({
+    ticketId: 'T-99',
+    assignmentId: 'asgn-99',
+    generation: 1,
+    launchAttemptId: 'launch-99',
+    role: 'worker',
+    accessMode: 'write',
+    repoCommonDir: '/tmp/repo',
+    workspaceDir: '/tmp/repo',
+    instructions: '完成修复',
+    workerMcpUrl: 'http://127.0.0.1:43123/mcp/worker',
+    workerTokenPath: '/tmp/tokens/T-99.token',
+  })
+  assert.ok(prompt.includes('super-agent worker-progress --token-file "/tmp/tokens/T-99.token"'))
+  assert.ok(prompt.includes('super-agent worker-report --token-file "/tmp/tokens/T-99.token"'))
+  assert.ok(prompt.includes('退出前必须执行') && prompt.includes('孤儿'))
 })

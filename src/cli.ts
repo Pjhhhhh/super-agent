@@ -52,6 +52,9 @@ const BOOLEAN_FLAGS = new Set([
   '--all',
   '--allow',
   '--deny',
+  '--accepted',
+  '--rejected',
+  '--dirty',
   '--once',
   '--dry-run',
   '--uninstall',
@@ -78,6 +81,14 @@ const VALUE_FLAGS = new Set([
   '--session',
   '--text',
   '--reply',
+  '--token-file',
+  '--url',
+  '--checkpoint',
+  '--summary',
+  '--kind',
+  '--prompt',
+  '--options',
+  '--evidence',
 ])
 
 function parseCliArgs(args: readonly string[]): ParsedCliArgs {
@@ -299,6 +310,89 @@ function normalizeWatchWorkspace(raw: string): string {
   try { return realpathSync(trimmed) } catch { return resolve(trimmed) }
 }
 
+function resolveWorkerMcpUrl(rawUrl?: string, homeOverride?: string): string {
+  let candidate = rawUrl?.trim() ?? ''
+  if (!candidate) {
+    const paths = resolvePaths({ homeDir: homeOverride })
+    if (!existsSync(paths.daemonInfoPath)) {
+      throw new Error('未传入 --url 且 Coordinator daemon.json 不存在')
+    }
+    const info = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8')) as { port?: unknown }
+    const port = typeof info.port === 'number' ? info.port : Number(info.port)
+    if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
+      throw new Error('daemon.json 中的 port 无效')
+    }
+    candidate = `http://127.0.0.1:${port}/mcp/worker`
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    throw new Error(`Worker 回调 URL 格式无效: ${candidate}`)
+  }
+  const host = parsed.hostname.toLowerCase()
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !isLoopback) {
+    throw new Error(`Worker 回调 URL 仅允许本机环回地址: ${candidate}`)
+  }
+  return parsed.toString()
+}
+
+function parseEvidenceFlag(raw?: string): unknown {
+  if (raw === undefined) return undefined
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return raw
+  }
+}
+
+async function callWorkerMcpTool(options: {
+  readonly tokenFile?: string
+  readonly url?: string
+  readonly homeOverride?: string
+  readonly toolName: 'sa_worker_progress' | 'sa_worker_attention' | 'sa_worker_report'
+  readonly toolArgs: Record<string, unknown>
+}): Promise<unknown> {
+  const tokenFile = options.tokenFile?.trim() ?? ''
+  if (!tokenFile) throw new Error(`${options.toolName} 需要提供 --token-file <path>`)
+  if (!existsSync(tokenFile)) throw new Error(`Worker Token 文件不存在: ${tokenFile}`)
+  const workerToken = readFileSync(tokenFile, 'utf8').trim()
+  if (!workerToken) throw new Error(`Worker Token 文件为空: ${tokenFile}`)
+  const workerUrl = resolveWorkerMcpUrl(options.url, options.homeOverride)
+
+  const res = await fetch(workerUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${workerToken}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: options.toolName, arguments: options.toolArgs },
+    }),
+  })
+  if (!res.ok) {
+    const rawText = (await res.text().catch(() => '')).trim()
+    let message = rawText
+    if (rawText) {
+      try {
+        const parsedErr = JSON.parse(rawText) as { error?: { message?: string } | string }
+        if (typeof parsedErr.error === 'string') message = parsedErr.error
+        else if (typeof parsedErr.error?.message === 'string') message = parsedErr.error.message
+      } catch {}
+    }
+    throw new Error(message ? `Worker 回调失败 (HTTP ${res.status}): ${message}` : `Worker 回调失败: HTTP ${res.status}`)
+  }
+  const payload = await res.json() as { error?: { message?: string }; result?: { structuredContent?: unknown } }
+  if (payload.error) {
+    throw new Error(payload.error.message ?? `Worker 回调失败: HTTP ${res.status}`)
+  }
+  return payload.result?.structuredContent ?? payload.result
+}
+
 function usage(): string {
   return [
     '用法: super-agent <command> [options]',
@@ -321,6 +415,9 @@ function usage(): string {
     '  cancel <ticketId>               取消工单',
     '  resume <ticketId>               恢复暂停/失败工单',
     '  approve <attentionId> [--allow|--deny] [--reply R]',
+    '  worker-progress --token-file F [--url U] --checkpoint T [--evidence JSON]',
+    '  worker-attention --token-file F [--url U] [--kind question|approval] --prompt T [--options a,b] [--dirty]',
+    '  worker-report --token-file F [--url U] [--accepted|--rejected] --summary T [--evidence JSON]',
   ].join('\n')
 }
 
@@ -347,6 +444,75 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         ...(envProjectId ? { projectId: envProjectId } : {}),
       })
     } catch {}
+  }
+
+  if (command === 'worker-progress' || command === 'worker-attention' || command === 'worker-report') {
+    const tokenFile = parsed.flags.get('--token-file')
+    const url = parsed.flags.get('--url')
+    const evidence = parseEvidenceFlag(parsed.flags.get('--evidence'))
+
+    if (command === 'worker-progress') {
+      const checkpoint = parsed.flags.get('--checkpoint') ?? parsed.flags.get('--text') ?? ''
+      if (!checkpoint.trim()) throw new Error('worker-progress 需要提供 --checkpoint <text>')
+      const result = await callWorkerMcpTool({
+        tokenFile,
+        url,
+        homeOverride,
+        toolName: 'sa_worker_progress',
+        toolArgs: {
+          checkpoint: checkpoint.trim(),
+          ...(evidence !== undefined ? { evidence } : {}),
+        },
+      })
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+      return
+    }
+
+    if (command === 'worker-attention') {
+      const kindRaw = parsed.flags.get('--kind') ?? 'question'
+      if (kindRaw !== 'question' && kindRaw !== 'approval') {
+        throw new Error('worker-attention 的 --kind 仅支持 question | approval')
+      }
+      const prompt = parsed.flags.get('--prompt') ?? parsed.flags.get('--text') ?? ''
+      if (!prompt.trim()) throw new Error('worker-attention 需要提供 --prompt <text>')
+      const optionsRaw = parsed.flags.get('--options')
+      const options = optionsRaw ? optionsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined
+      const result = await callWorkerMcpTool({
+        tokenFile,
+        url,
+        homeOverride,
+        toolName: 'sa_worker_attention',
+        toolArgs: {
+          kind: kindRaw,
+          prompt: prompt.trim(),
+          ...(options && options.length > 0 ? { options } : {}),
+          ...(parsed.booleans.has('--dirty') ? { dirtyWorktree: true } : {}),
+        },
+      })
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+      return
+    }
+
+    const hasAccepted = parsed.booleans.has('--accepted')
+    const hasRejected = parsed.booleans.has('--rejected')
+    if (hasAccepted && hasRejected) {
+      throw new Error('worker-report 的 --accepted 与 --rejected 不能同时指定')
+    }
+    const summary = parsed.flags.get('--summary') ?? parsed.flags.get('--text') ?? ''
+    if (!summary.trim()) throw new Error('worker-report 需要提供 --summary <text>')
+    const result = await callWorkerMcpTool({
+      tokenFile,
+      url,
+      homeOverride,
+      toolName: 'sa_worker_report',
+      toolArgs: {
+        summary: summary.trim(),
+        accepted: !hasRejected,
+        ...(evidence !== undefined ? { evidence } : {}),
+      },
+    })
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return
   }
 
   if (command === 'daemon') {

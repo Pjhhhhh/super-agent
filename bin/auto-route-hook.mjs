@@ -416,13 +416,17 @@ async function postCoordinator(daemon, path, body, timeoutMs = 800) {
 function buildRouterDirective({ surface, sessionId, workspace, hb }) {
   const tickets = Array.isArray(hb?.activeTickets) ? hb.activeTickets : []
   const attentions = Array.isArray(hb?.pendingAttentions) ? hb.pendingAttentions : []
+  const outbox = Array.isArray(hb?.deliveredOutbox) ? hb.deliveredOutbox : []
   const lines = [
     '<super-agent-context trust="local-policy">',
     `[Super Agent Auto-Route Gate: ON] 你当前作为只读 Router（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}"）运行。`,
     '- 纯概念问答/简单只读解释可直接秒回，不建工单；',
-    '- 涉及改码、写文档、测试构建或多步调研时，先按需只读勘察再调 super-agent MCP 的 sa_submit（或 sa_follow / sa_resolve_attention）派发 Worker，并原样携带上述 surface、clientSessionId、workspace；同一会话（含 Pinned 长期会话）下已有活跃工单且为同一任务追问时，优先调 sa_follow 复用既有工单；',
-    '- 派单后除非用户明示“放后台跑”，否则同一轮立即用长 sa_wait（建议 timeoutMs: 110000，未收敛可续调）阻塞等待完工或 Attention，等待期间禁止反复 read_file / run_command 盯梢 Worker 日志。',
+    '- 涉及改码、写文档、测试构建或多步调研时，禁止主会话预先通读待改源码或跑构建/测试命令；仅按用户诉求（最多 1 次轻量路径确认）直接调 sa_submit（或 sa_follow 复用当前会话/Pinned 长期会话下同任务活跃工单），原样携带 surface、clientSessionId、workspace（改文件必传物理目录，sa:no-workspace 仅限 mode="live_read"）；',
+    '- 默认全双工异步立即返回：sa_submit 成功后简短告知工单号与目标即可结束本轮，不调 sa_wait 死等；仅当用户明确要求同步等结果时，才调一次长 sa_wait（如 timeoutMs: 110000）；严禁使用 schedule 或反复 read_file / run_command 盯梢 Worker 日志；',
   ]
+  if (outbox.length > 0) {
+    lines.push(`- 刚送达的后台工单回执 (Outbox，请在回复开头先顺带汇总，需详情再按 sa_read 展开): ${outbox.map(o => `${o.ticketId ? `[${o.ticketId}] ` : ''}${String(o.text ?? '').slice(0, 120)}`).join(' ; ')}`)
+  }
   if (tickets.length > 0) {
     lines.push(`- 当前会话活跃工单: ${tickets.map(t => `${t.id}[${t.status}:${t.mode}] ${String(t.title ?? '').slice(0, 48)}`).join(' ; ')}`)
   }
@@ -545,7 +549,7 @@ async function runHook() {
 
     const deny = reason => formatHostOutput(host, event, {
       deny: true,
-      reason: `${reason}当前自动路由（Auto-Route Gate）已启用，前台 ${surface} 主会话保持只读 Router 角色。请调用 sa_submit（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}", tasks=[...]）派发给 Worker 执行，并调用 sa_wait 在本轮等待并汇总结果。`,
+      reason: `${reason}当前自动路由（Auto-Route Gate）已启用，前台 ${surface} 主会话保持只读 Router 角色。请调用 sa_submit（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}", tasks=[...]）派发给 Worker 执行；派单后默认异步立即返回（仅在用户明确要求同步等待时再调 sa_wait）。`,
     })
 
     if (FILE_WRITE_TOOLS.has(toolName)) {
