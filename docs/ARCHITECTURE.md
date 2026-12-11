@@ -229,7 +229,7 @@ Worker 提交 ready Report ─▶ 转入 verifying 中间态
 
 ## 6. 架构溯源与上游致谢
 
-本项目的领域模型、核心状态机与多角色理念直接借鉴并基于 DeepSeek Harness Team 开源的 [`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT License，固定版本提交 `8c32a9dc5d72c033816c6a8110b37f40cf94fba4`）及其架构文章 *Exploring Super-agent Design*。`vendor/deepseek/core/` 完整保留上游 MIT 许可与版权声明。
+本项目的领域模型、核心状态机与多角色理念直接借鉴并基于 DeepSeek Harness Team 开源的 [`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT License，固定版本提交 `8c32a9dc5d72c033816c6a8110b37f40cf94fba4`）及其架构文章 *Exploring Super-agent Design*（逐章对照见 [源头设计对照笔记](references/super-agent-design-exploration.md)）。`vendor/deepseek/core/` 完整保留上游 MIT 许可与版权声明。
 
 | 维度 | 上游 `dsh-superagent-prototype` | 本项目架构设计 |
 |---|---|---|

@@ -19,7 +19,7 @@
 
 ## 致谢与上游源头（Acknowledgments & Attribution）
 
-本项目的领域概念、核心状态机与异步协调原则直接借鉴并参考了 DeepSeek Harness Team 开源的 [**dsh-superagent-prototype**](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT License）及微信公众号设计文章 **《Super-agent 设计探索：迈向更自主的 Agent 系统》**（*Exploring Super-agent Design*）：
+本项目的领域概念、核心状态机与异步协调原则直接借鉴并参考了 DeepSeek Harness Team 开源的 [**dsh-superagent-prototype**](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT License）及微信公众号设计文章 **《Super-agent 设计探索：迈向更自主的 Agent 系统》**（*Exploring Super-agent Design*，逐章对照见 [源头设计对照笔记](docs/references/super-agent-design-exploration.md)）：
 
 - **源头设计原则**：1) **全双工异步解耦**（主会话只做轻量拆单与汇总，不被后台执行阻塞）；2) **单通道 `Outbox` 防抖汇总**（后台回报经由账本统一防抖/即时回投，避免多 `Worker` 刷屏）；3) **`Inline & Spill` 按需召回**（控制面仅内联紧凑摘要，原始长文本落库按引用分页展开）；4) **`Router` 轻协调 / `Worker` 重隔离**（长上下文不替脏活重放，脏上下文全部隔离在独立 `Worker` 中消化）。
 - **内核复用与许可**：`vendor/deepseek/core/` 衍生自上游 `dsh-superagent-prototype` 的 `src/core`（固定提交 `8c32a9dc5d72c033816c6a8110b37f40cf94fba4`），完整保留 MIT License 与版权声明，详见 [vendor/deepseek/LICENSE](vendor/deepseek/LICENSE) 与 [vendor/deepseek/README.md](vendor/deepseek/README.md)。
@@ -67,6 +67,7 @@ super-agent/
 ## 文档导航
 
 - [系统架构设计说明书](docs/ARCHITECTURE.md)
+- [源头设计对照笔记：Super-agent 设计探索](docs/references/super-agent-design-exploration.md)
 - [领域词汇表 GLOSSARY](GLOSSARY.md)
 - [架构决策记录 (ADR)](docs/adr/)
 - [开源许可协议 MIT LICENSE](LICENSE)
