@@ -24,6 +24,7 @@ import {
   DEFAULT_AGY_CLI_ARGS,
   buildAgyCliResumeCommand,
 } from '../src/adapters/agy-cli.ts'
+import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import {
   DEFAULT_HOST_ROUTING_SETTINGS,
   NO_WORKSPACE_SCOPE,
@@ -32,6 +33,7 @@ import {
   type HostRoutingSettings,
   type HostWorkerAdapter,
   type LaunchContext,
+  type TokenUsageSummary,
   type WorkerHandle,
 } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
@@ -1213,6 +1215,114 @@ rl.on('line', line => {
     assert.equal(observed[0]?.totalTokens, 300)
     assert.equal(observed[0]?.costUsd, 0.0042)
     await adapter.requestStop(handle, 'done')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('T05-7. AgyAppAdapter 与 AgyCliAdapter 本地 transcript.jsonl 只读 Token 采集与口径归一', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'super-agent-agy-transcript-'))
+  try {
+    const appBrainDir = join(dir, 'app-brain')
+    const cliBrainDir = join(dir, 'cli-brain')
+    const appConvId = 'conv-app-tr-1'
+    const cliConvId = 'conv-cli-tr-1'
+
+    mkdirSync(join(appBrainDir, appConvId, '.system_generated', 'logs'), { recursive: true })
+    mkdirSync(join(cliBrainDir, cliConvId, '.system_generated', 'logs'), { recursive: true })
+
+    writeFileSync(join(appBrainDir, appConvId, '.system_generated', 'logs', 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'start' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 0, output_tokens: 100, created_at: '2026-12-11T07:00:01Z' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 2000, cache_read_tokens: 500, output_tokens: 300, created_at: '2026-12-11T07:00:02Z' }),
+      JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', input_tokens: 1500, cache_read_tokens: 4000, output_tokens: 200, reasoning_tokens: 50, created_at: '2026-12-11T07:00:03Z' }),
+    ].join('\n') + '\n')
+
+    writeFileSync(join(cliBrainDir, cliConvId, '.system_generated', 'logs', 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 1200, cache_read_tokens: 800, output_tokens: 150, created_at: '2026-12-11T07:01:01Z' }),
+    ].join('\n') + '\n')
+
+    assert.equal(readAgyTranscriptUsage({ brainDir: appBrainDir, conversationId: '../escape', source: 'agy-app' }), null)
+    assert.equal(readAgyTranscriptUsage({ brainDir: appBrainDir, conversationId: 'conv-missing', source: 'agy-app' }), null)
+
+    const appReported: Array<{ assignmentId: string; generation: number; usage: TokenUsageSummary }> = []
+    const appAdapter = new AgyAppAdapter({
+      endpoint: { address: '127.0.0.1:41234', csrfToken: 'tok' },
+      transcriptBrainDir: appBrainDir,
+      onTokenUsage: (assignmentId, generation, usage) => appReported.push({ assignmentId, generation, usage }),
+      fetchImpl: async () => new Response(JSON.stringify({ state: { runState: 'RUN_STATE_IDLE' } }), { status: 200 }),
+    })
+
+    const quiescence = await appAdapter.probeQuiescenceOnce({
+      adapter: 'agy-app',
+      assignmentId: 'asgn-app-tr',
+      generation: 1,
+      hostSessionId: appConvId,
+      hostTurnId: null,
+      pgid: null,
+    })
+    assert.equal(quiescence.quiescent, true)
+    assert.equal(appReported.length, 1)
+    assert.equal(appReported[0]?.usage.source, 'agy-app')
+    assert.equal(appReported[0]?.usage.cachedInputTokens, 4500)
+    assert.equal(appReported[0]?.usage.inputTokens, 8000)
+    assert.equal(appReported[0]?.usage.outputTokens, 500)
+    assert.equal(appReported[0]?.usage.reasoningOutputTokens, 50)
+    assert.equal(appReported[0]?.usage.totalTokens, 8500)
+
+    const homeDir = join(dir, 'sa-home')
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+    const acpSilentBin = join(dir, 'fake-agy-silent.mjs')
+    writeFileSync(acpSilentBin, `#!/usr/bin/env node
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n')
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: '${cliConvId}' } }) + '\\n')
+  } else if (msg.method === 'session/prompt') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n')
+  }
+})
+`, { mode: 0o755 })
+
+    const cliReported: TokenUsageSummary[] = []
+    const cliAdapter = new AgyCliAdapter({
+      paths,
+      agyBin: acpSilentBin,
+      baseArgs: ['acp'],
+      transcriptBrainDir: cliBrainDir,
+      onTokenUsage: (_a, _g, usage) => cliReported.push(usage),
+    })
+    const tokPath = join(paths.workerTokenDir, 'tok-cli-tr.token')
+    writeFileSync(tokPath, 'tok-cli-tr', { mode: 0o600 })
+    const cliHandle = await cliAdapter.startAssignment({
+      ticketId: 'T-02',
+      assignmentId: 'asgn-cli-tr',
+      generation: 1,
+      launchAttemptId: 'l-cli-tr',
+      role: 'worker',
+      accessMode: 'live_read',
+      repoCommonDir: NO_WORKSPACE_SCOPE,
+      workspaceDir: NO_WORKSPACE_SCOPE,
+      instructions: 'silent acp fallback',
+      workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+      workerTokenPath: tokPath,
+    }, { model: null })
+    await cliAdapter.requestStop(cliHandle, 'done')
+    const cliQ = await cliAdapter.confirmQuiescence(cliHandle)
+    assert.equal(cliQ.quiescent, true)
+    assert.ok(cliReported.length >= 1, 'ACP 无用量返回时必须回退读取 transcript.jsonl')
+    const latestCli = cliReported.at(-1)!
+    assert.equal(latestCli.source, 'agy-cli')
+    assert.equal(latestCli.cachedInputTokens, 800)
+    assert.equal(latestCli.inputTokens, 2000)
+    assert.equal(latestCli.outputTokens, 150)
+    assert.equal(latestCli.totalTokens, 2150)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

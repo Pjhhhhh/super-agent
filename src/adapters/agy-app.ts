@@ -1,4 +1,6 @@
 /** @author Pjh 对口 agy app 的本机 ConversationService 适配器，支持环回三层端点发现与无目录会话。 */
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import {
   isNoWorkspace,
   type DeliveryAck,
@@ -6,6 +8,7 @@ import {
   type LaunchContext,
   type QuiescenceState,
   type RoleModel,
+  type TokenUsageSummary,
   type WorkerHandle,
   type WorkerInput,
 } from '../contracts.ts'
@@ -14,6 +17,7 @@ import {
   normalizeLoopbackLsBaseUrl,
   type SuperAgentPaths,
 } from '../paths.ts'
+import { readAgyTranscriptUsage } from './agy-transcript.ts'
 
 export interface AgyAppEndpoint {
   readonly address: string
@@ -28,6 +32,8 @@ export interface AgyAppAdapterOptions {
   readonly fetchImpl?: typeof fetch
   readonly quiescencePollMs?: number
   readonly quiescenceTimeoutMs?: number
+  readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
+  readonly transcriptBrainDir?: string
 }
 
 interface ConnectCallResult {
@@ -96,11 +102,26 @@ export class AgyAppAdapter implements HostWorkerAdapter {
   private readonly fetchImpl: typeof fetch
   private readonly quiescencePollMs: number
   private readonly quiescenceTimeoutMs: number
+  private readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
+  private readonly transcriptBrainDir: string
 
   constructor(private readonly options: AgyAppAdapterOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch
     this.quiescencePollMs = options.quiescencePollMs ?? 200
     this.quiescenceTimeoutMs = options.quiescenceTimeoutMs ?? 15_000
+    this.onTokenUsage = options.onTokenUsage
+    this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(homedir(), '.gemini', 'antigravity', 'brain')
+  }
+
+  private syncTranscriptUsage(handle: Pick<WorkerHandle, 'assignmentId' | 'generation' | 'hostSessionId'>): void {
+    const usage = readAgyTranscriptUsage({
+      brainDir: this.transcriptBrainDir,
+      conversationId: handle.hostSessionId,
+      source: 'agy-app',
+    })
+    if (usage) {
+      this.onTokenUsage?.(handle.assignmentId, handle.generation, usage)
+    }
   }
 
   private resolveEndpoint(): { baseUrl: string; endpoint: AgyAppEndpoint } {
@@ -221,6 +242,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
   }
 
   async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {
+    this.syncTranscriptUsage(handle)
     await this.callConversationService('UpdateConversation', {
       conversationId: handle.hostSessionId,
       annotations: { tags: ['super-agent', 'stop-requested'] },
@@ -231,6 +253,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     const result = await this.callConversationService('GetConversation', {
       conversationId: handle.hostSessionId,
     })
+    this.syncTranscriptUsage(handle)
     if (result.notFound) {
       return { quiescent: true }
     }
