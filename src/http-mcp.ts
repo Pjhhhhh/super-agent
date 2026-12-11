@@ -1122,7 +1122,7 @@ export class CoordinatorServer {
       })
       sendJson(res, 200, rpcOk(rpcReq.id, {
         protocolVersion: '2025-03-26',
-        capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
+        capabilities: { tools: { listChanged: true }, resources: { listChanged: true } },
         serverInfo: { name: 'super-agent', version: '0.1.0' },
       }), { 'Mcp-Session-Id': sessionId })
       return

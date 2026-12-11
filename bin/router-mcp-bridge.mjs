@@ -61,6 +61,7 @@ const fixedClientSession = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim()
 const isMultiplexed = !fixedClientSession
 
 let sessionId = null
+let hasInitializedOnce = false
 let lastInitParams = {}
 let initPromise = null
 const inFlight = new Map()
@@ -94,6 +95,7 @@ function buildInitHeaders(authToken) {
 async function openSession(target, initRpc, forceReopen = false) {
   if (sessionId && !forceReopen) return null
   if (initPromise && !forceReopen) return initPromise
+  const isReconnect = !initRpc && hasInitializedOnce
   const run = (async () => {
     const initPayload = initRpc ?? { jsonrpc: '2.0', id: 0, method: 'initialize', params: lastInitParams }
     const res = await fetch(target.mcpUrl, {
@@ -106,6 +108,11 @@ async function openSession(target, initRpc, forceReopen = false) {
       throw new Error(`Router HTTP ${res.status}: ${text}`)
     }
     sessionId = res.headers.get('mcp-session-id') || sessionId
+    hasInitializedOnce = true
+    if (isReconnect && !closing) {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n`)
+      process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' })}\n`)
+    }
     return text
   })()
   initPromise = run
@@ -130,10 +137,13 @@ async function sendRpcWithReconnect(target, rpc, signal) {
     },
     body: JSON.stringify(rpc),
   })
+  const usedSessionId = sessionId
   let res = await doPost()
   if (res.status === 404) {
-    sessionId = null
-    await openSession(target, undefined, true)
+    if (sessionId === usedSessionId) {
+      sessionId = null
+    }
+    await openSession(target, undefined, false)
     res = await doPost()
   }
   return res

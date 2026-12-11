@@ -12,6 +12,7 @@ import { readCodexRolloutUsage } from '../src/adapters/codex-transcript.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { evaluatePreToolGuard, installHostHooks } from '../src/hooks-config.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
 
 const execFile = promisify(execFileCb)
@@ -306,6 +307,8 @@ test('3. 多路复用桥接并发飞行：sa_wait 挂起期间不阻塞同桥接
     try {
       const init = await sendRpc(1, 'initialize', {})
       assert.ok(init.result?.serverInfo?.name === 'super-agent')
+      assert.equal(init.result?.capabilities?.tools?.listChanged, true)
+      assert.equal(init.result?.capabilities?.resources?.listChanged, true)
 
       const submitRes = await sendRpc(2, 'tools/call', {
         name: 'sa_submit',
@@ -483,6 +486,79 @@ test('4. 双宿主转录 Token 采集与会前基线扣除、Router/Worker 严�
       assert.equal(statusData.routerSessions[0].spawnedWorkerTokenUsage.totalTokens, 3500)
       assert.equal(statusData.routerSessions[0].attributedTokenUsage.totalTokens, 4700)
     } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('5. Coordinator 重启后桥接自动重连并下发 list_changed 通知，旧缓存面板给出刷新提示', async () => {
+  assert.ok(renderPanelHtml().includes('宿主 MCP 工具列表仍为旧缓存'))
+
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    let coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() }, coalesceMs: 40 })
+    await coordinator.start()
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
+    delete cleanEnv.ANTIGRAVITY_CONVERSATION_ID
+    delete cleanEnv.ANTIGRAVITY_LS_ADDRESS
+    delete cleanEnv.ANTIGRAVITY_CSRF_TOKEN
+    delete cleanEnv.ANTIGRAVITY_PROJECT_ID
+    delete cleanEnv.CODEX_THREAD_ID
+    delete cleanEnv.CODEX_SANDBOX
+    const bridge = spawn(process.execPath, [BRIDGE_BIN, '--home', homeDir], {
+      env: cleanEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const rl = createInterface({ input: bridge.stdout })
+    const pending = new Map<number, (msg: any) => void>()
+    const notifications: any[] = []
+    rl.on('line', line => {
+      const msg = JSON.parse(line)
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const resolveFn = pending.get(msg.id)!
+        pending.delete(msg.id)
+        resolveFn(msg)
+      } else if (msg.id === undefined && msg.method) {
+        notifications.push(msg)
+      }
+    })
+    const sendRpc = (id: number, method: string, params: Record<string, unknown> = {}) => new Promise<any>(resolveFn => {
+      pending.set(id, resolveFn)
+      bridge.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+    })
+
+    try {
+      const init = await sendRpc(1, 'initialize', {})
+      assert.equal(init.result?.capabilities?.tools?.listChanged, true)
+      assert.equal(init.result?.capabilities?.resources?.listChanged, true)
+      assert.equal(notifications.length, 0, '首次握手不应误发重连变更通知')
+
+      const getBefore = await sendRpc(2, 'tools/call', { name: 'sa_policy', arguments: { action: 'get' } })
+      assert.equal(getBefore.error, undefined)
+      assert.equal(getBefore.result.structuredContent.policy.defaultMode, 'passthrough')
+
+      // 模拟 Coordinator 升级重启，旧 Mcp-Session-Id 失效并返回 404
+      await coordinator.stop()
+      coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() }, coalesceMs: 40 })
+      await coordinator.start()
+
+      // 并发触发 404 重连，验证单飞仅发送一次 tools/resources list_changed 且 sa_policy 调用成功
+      const [setRes, statusRes] = await Promise.all([
+        sendRpc(3, 'tools/call', { name: 'sa_policy', arguments: { opId: 'pol-reconnect-1', action: 'set', defaultMode: 'auto-route' } }),
+        sendRpc(4, 'tools/call', { name: 'sa_status', arguments: { all: true } }),
+      ])
+      assert.equal(setRes.error, undefined, setRes.error?.message ?? '')
+      assert.equal(setRes.result.structuredContent.policy.defaultMode, 'auto-route')
+      assert.equal(statusRes.error, undefined, statusRes.error?.message ?? '')
+      assert.equal(statusRes.result.structuredContent.policy.defaultMode, 'auto-route')
+
+      assert.equal(notifications.filter(n => n.method === 'notifications/tools/list_changed').length, 1)
+      assert.equal(notifications.filter(n => n.method === 'notifications/resources/list_changed').length, 1)
+    } finally {
+      rl.close()
+      bridge.stdin.end()
       await coordinator.stop()
     }
   })

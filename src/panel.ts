@@ -473,7 +473,11 @@ const PANEL_SCRIPT = String.raw`
     var payload = { opId: uuid() };
     Object.keys(args).forEach(function (key) { payload[key] = args[key]; });
     return callTool(name, payload).then(refresh).catch(function (error) {
-      state.error = error.message;
+      var msg = (error && error.message) ? String(error.message) : String(error);
+      if (msg.indexOf('not found') !== -1 || msg.indexOf('permission_denied') !== -1) {
+        msg += '（宿主 MCP 工具列表仍为旧缓存，请在 MCP 设置中刷新 super-agent 或重启客户端后重试）';
+      }
+      state.error = msg;
       render();
     });
   }
