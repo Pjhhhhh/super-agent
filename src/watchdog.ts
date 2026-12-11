@@ -1,0 +1,625 @@
+/** @author Pjh 休眠防误判 Watchdog：持久化心跳偏移、macOS kern.waketime 宽限期、CAS 对账与只读诊断熔断器。 */
+import { execFileSync } from 'node:child_process'
+import { uptime } from 'node:os'
+import type {
+  AdapterKind,
+  HostWorkerAdapter,
+  PoolKey,
+  RoleModel,
+  TicketStatus,
+  TicketView,
+  WorkerHandle,
+} from './contracts.ts'
+import type { Domain } from './domain.ts'
+import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
+
+export const DEFAULT_HARD_TIMEOUT_MS = 30 * 60 * 1000
+export const DEFAULT_WAKE_GRACE_MS = 120 * 1000
+export const DEFAULT_SLEEP_JUMP_THRESHOLD_MS = 15 * 1000
+export const DEFAULT_TICKET_COOLDOWN_MS = 15 * 60 * 1000
+export const DEFAULT_MAX_CONCURRENT_DIAGNOSTICS = 1
+export const DEFAULT_MAX_PER_FINGERPRINT = 2
+
+const WATCHDOG_STATE_KIND = 'watchdog_state'
+const HEARTBEAT_DOC_ID = 'heartbeat'
+const BREAKER_DOC_ID = 'breaker'
+
+const ACTIVE_WATCHDOG_STATUSES = new Set<TicketStatus>([
+  'launching',
+  'running',
+  'verifying',
+  'pause_requested',
+  'cancel_requested',
+])
+const ENDED_HANDLE_STATUSES = new Set<WorkerHandleRow['status']>([
+  'stopped',
+  'completed',
+  'failed',
+  'interrupted',
+])
+
+export type WakeDetectionReason = 'none' | 'kern_waketime' | 'clock_jump' | 'monotonic_reset'
+export type WatchdogAnomalyKind =
+  | 'hard_timeout'
+  | 'orphan_quiescent'
+  | 'orphan_process_dead'
+  | 'orphan_handle_ended'
+
+export type CircuitBreakerBlockReason =
+  | 'global_concurrency_limit'
+  | 'ticket_cooldown'
+  | 'fingerprint_limit'
+
+export interface WatchdogHeartbeatState {
+  readonly lastWallMs: number
+  readonly lastMonotonicMs: number
+  readonly lastOffsetMs: number
+  readonly lastWakeTimeMs: number | null
+  readonly graceUntilMs: number
+  readonly updatedAt: string
+}
+
+export interface DiagnosticCircuitBreakerState {
+  readonly lastDiagnosedAtMsByTicket: Readonly<Record<string, number>>
+  readonly fingerprintCounts: Readonly<Record<string, number>>
+}
+
+export interface WatchdogDiagnosisContext {
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly poolKey: PoolKey
+  readonly role: 'watchdog'
+  readonly accessMode: 'live_read'
+  readonly roleModel: RoleModel
+  readonly workspaceDir: string
+  readonly reason: string
+  readonly fingerprint: string
+}
+
+export interface WatchdogDiagnosisResult {
+  readonly summary: string
+  readonly recommendation?: string
+  readonly evidence?: readonly unknown[]
+}
+
+export type WatchdogDiagnoseHook = (
+  ctx: WatchdogDiagnosisContext,
+) => Promise<WatchdogDiagnosisResult> | WatchdogDiagnosisResult
+
+export type WatchdogDiagnosisOutcome =
+  | {
+      readonly status: 'executed'
+      readonly ticketId: string
+      readonly fingerprint: string
+      readonly result: WatchdogDiagnosisResult
+    }
+  | {
+      readonly status: 'blocked'
+      readonly ticketId: string
+      readonly fingerprint: string
+      readonly blockReason: CircuitBreakerBlockReason
+    }
+  | {
+      readonly status: 'failed'
+      readonly ticketId: string
+      readonly fingerprint: string
+      readonly error: string
+    }
+  | {
+      readonly status: 'skipped_disabled'
+      readonly ticketId: string
+      readonly fingerprint: string
+    }
+  | {
+      readonly status: 'skipped_exempt'
+      readonly ticketId: string
+      readonly fingerprint: string
+      readonly exemptReason: 'waiting' | 'rate_limited'
+    }
+
+export interface WatchdogReconcileRequest {
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly reason: string
+}
+
+export interface WatchdogReconcileResult {
+  readonly applied: boolean
+  readonly ticket: TicketView | undefined
+}
+
+export interface WatchdogDiagnosisRequest {
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly poolKey: PoolKey
+  readonly workspaceDir: string
+  readonly reason: string
+  readonly fingerprint: string
+}
+
+export interface WatchdogReconcileEntry {
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly anomaly: WatchdogAnomalyKind
+  readonly reason: string
+  readonly fingerprint: string
+  readonly applied: boolean
+  readonly statusAfter: TicketStatus | null
+}
+
+export interface WatchdogReport {
+  readonly checkedAt: string
+  readonly wakeTimeMs: number | null
+  readonly inWakeGrace: boolean
+  readonly graceUntilMs: number
+  readonly wakeReason: WakeDetectionReason
+  readonly inspectedCount: number
+  readonly exemptedWaiting: readonly string[]
+  readonly exemptedRateLimited: readonly string[]
+  readonly reconciled: readonly WatchdogReconcileEntry[]
+  readonly diagnoses: readonly WatchdogDiagnosisOutcome[]
+}
+
+export interface WatchdogOptions {
+  readonly domain: Domain
+  readonly adapters?: Partial<Record<AdapterKind, HostWorkerAdapter>>
+  readonly clock?: () => string
+  readonly clockMs?: () => number
+  readonly monotonicMs?: () => number
+  readonly wakeTimeProvider?: () => number | null
+  readonly isProcessGroupAlive?: (pgid: number) => boolean
+  readonly hardTimeoutMs?: number
+  readonly wakeGraceMs?: number
+  readonly sleepJumpThresholdMs?: number
+  readonly maxConcurrentDiagnostics?: number
+  readonly ticketCooldownMs?: number
+  readonly maxPerFingerprint?: number
+  readonly diagnose?: WatchdogDiagnoseHook
+}
+
+const KERN_WAKETIME_PATTERN = /\{\s*sec\s*=\s*(-?\d+)\s*,\s*usec\s*=\s*(-?\d+)\s*\}/
+
+/** @author Pjh 解析 macOS sysctl kern.waketime 输出为纪元毫秒；未发生唤醒（sec=0, usec=0）或格式非法时返回 null。 */
+export function parseKernWakeTime(raw: string): number | null {
+  const match = KERN_WAKETIME_PATTERN.exec(raw)
+  if (!match) return null
+  const sec = Number(match[1])
+  const usec = Number(match[2])
+  if (!Number.isSafeInteger(sec) || !Number.isSafeInteger(usec)) return null
+  if (sec < 0 || usec < 0 || usec >= 1_000_000) return null
+  if (sec === 0 && usec === 0) return null
+  return Math.floor(sec * 1000 + usec / 1000)
+}
+
+export function readMacOsWakeTimeMs(): number | null {
+  if (process.platform !== 'darwin') return null
+  try {
+    const raw = execFileSync('sysctl', ['-n', 'kern.waketime'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    return parseKernWakeTime(raw)
+  } catch {
+    return null
+  }
+}
+
+export function isProcessGroupAliveDefault(pgid: number): boolean {
+  if (!Number.isSafeInteger(pgid) || pgid <= 0) return false
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+export function buildErrorFingerprint(anomaly: WatchdogAnomalyKind, detail: string): string {
+  const normalized = detail
+    .toLowerCase()
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<uuid>')
+    .replace(/\b\d+\b/g, '<n>')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return `${anomaly}:${normalized}`
+}
+
+function parseIsoMs(iso: string | null | undefined): number | null {
+  if (!iso) return null
+  const parsed = Date.parse(iso)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+function latestActivityMs(row: TicketIndexRow, handle: WorkerHandleRow): number | null {
+  const candidates = [
+    parseIsoMs(row.checkpointAt),
+    parseIsoMs(row.updatedAt),
+    parseIsoMs(handle.startedAt),
+  ].filter((value): value is number => value !== null)
+  if (!candidates.length) return null
+  return Math.max(...candidates)
+}
+
+function toWorkerHandle(row: WorkerHandleRow): WorkerHandle {
+  return {
+    adapter: row.adapter,
+    assignmentId: row.assignmentId,
+    generation: row.generation,
+    hostSessionId: row.hostSessionId,
+    hostTurnId: row.hostTurnId,
+    pgid: row.pgid,
+  }
+}
+
+function defaultBreakerState(): DiagnosticCircuitBreakerState {
+  return {
+    lastDiagnosedAtMsByTicket: {},
+    fingerprintCounts: {},
+  }
+}
+
+/** @author Pjh 确定性只读巡检器：结合 kern.waketime 与持久化单调偏移防休眠误判，并按熔断器限流只读诊断。 */
+export class Watchdog {
+  private readonly domain: Domain
+  private readonly adapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
+  private readonly now: () => string
+  private readonly clockMs: () => number
+  private readonly monotonicMs: () => number
+  private readonly wakeTimeProvider: () => number | null
+  private readonly isProcessGroupAlive: (pgid: number) => boolean
+  private readonly hardTimeoutMs: number
+  private readonly wakeGraceMs: number
+  private readonly sleepJumpThresholdMs: number
+  private readonly maxConcurrentDiagnostics: number
+  private readonly ticketCooldownMs: number
+  private readonly maxPerFingerprint: number
+  private readonly diagnose?: WatchdogDiagnoseHook
+  private activeDiagnostics = 0
+
+  constructor(options: WatchdogOptions) {
+    this.domain = options.domain
+    this.adapters = options.adapters ?? {}
+    this.now = options.clock ?? (() => new Date().toISOString())
+    this.clockMs = options.clockMs ?? (() => Date.parse(this.now()))
+    this.monotonicMs = options.monotonicMs ?? (() => Math.floor(uptime() * 1000))
+    this.wakeTimeProvider = options.wakeTimeProvider ?? readMacOsWakeTimeMs
+    this.isProcessGroupAlive = options.isProcessGroupAlive ?? isProcessGroupAliveDefault
+    this.hardTimeoutMs = options.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS
+    this.wakeGraceMs = options.wakeGraceMs ?? DEFAULT_WAKE_GRACE_MS
+    this.sleepJumpThresholdMs = options.sleepJumpThresholdMs ?? DEFAULT_SLEEP_JUMP_THRESHOLD_MS
+    this.maxConcurrentDiagnostics = options.maxConcurrentDiagnostics ?? DEFAULT_MAX_CONCURRENT_DIAGNOSTICS
+    this.ticketCooldownMs = options.ticketCooldownMs ?? DEFAULT_TICKET_COOLDOWN_MS
+    this.maxPerFingerprint = options.maxPerFingerprint ?? DEFAULT_MAX_PER_FINGERPRINT
+    this.diagnose = options.diagnose
+  }
+
+  getHeartbeatState(): WatchdogHeartbeatState | undefined {
+    return this.domain.store.getDoc<WatchdogHeartbeatState>(WATCHDOG_STATE_KIND, HEARTBEAT_DOC_ID)
+  }
+
+  getCircuitBreakerState(): DiagnosticCircuitBreakerState {
+    return this.domain.store.getDoc<DiagnosticCircuitBreakerState>(WATCHDOG_STATE_KIND, BREAKER_DOC_ID)
+      ?? defaultBreakerState()
+  }
+
+  getActiveDiagnosticCount(): number {
+    return this.activeDiagnostics
+  }
+
+  private updateHeartbeat(wallMs: number, checkedAt: string): {
+    wakeTimeMs: number | null
+    inWakeGrace: boolean
+    graceUntilMs: number
+    wakeReason: WakeDetectionReason
+  } {
+    const monoMs = this.monotonicMs()
+    const wakeTimeMs = this.wakeTimeProvider()
+    const currentOffsetMs = wallMs - monoMs
+
+    return this.domain.store.atomic(() => {
+      const prev = this.getHeartbeatState()
+      let graceUntilMs = prev?.graceUntilMs ?? 0
+      let wakeReason: WakeDetectionReason = 'none'
+      let kernWakeCoversJump = false
+
+      if (wakeTimeMs !== null && wakeTimeMs <= wallMs + 5_000) {
+        const wakeGraceEnd = wakeTimeMs + this.wakeGraceMs
+        if (prev && (prev.lastWakeTimeMs === null || wakeTimeMs > prev.lastWakeTimeMs) && wakeTimeMs >= prev.lastWallMs) {
+          kernWakeCoversJump = true
+        }
+        if (wallMs < wakeGraceEnd) {
+          graceUntilMs = Math.max(graceUntilMs, wakeGraceEnd)
+          wakeReason = 'kern_waketime'
+        }
+      }
+
+      if (prev !== undefined) {
+        if (monoMs < prev.lastMonotonicMs) {
+          graceUntilMs = Math.max(graceUntilMs, wallMs + this.wakeGraceMs)
+          if (wakeReason === 'none') wakeReason = 'monotonic_reset'
+        } else if (!kernWakeCoversJump) {
+          const offsetJumpMs = currentOffsetMs - prev.lastOffsetMs
+          if (offsetJumpMs >= this.sleepJumpThresholdMs) {
+            graceUntilMs = Math.max(graceUntilMs, wallMs + this.wakeGraceMs)
+            if (wakeReason === 'none') wakeReason = 'clock_jump'
+          }
+        }
+      }
+
+      const nextState: WatchdogHeartbeatState = {
+        lastWallMs: wallMs,
+        lastMonotonicMs: monoMs,
+        lastOffsetMs: currentOffsetMs,
+        lastWakeTimeMs: wakeTimeMs ?? prev?.lastWakeTimeMs ?? null,
+        graceUntilMs,
+        updatedAt: checkedAt,
+      }
+      this.domain.store.saveDoc(WATCHDOG_STATE_KIND, HEARTBEAT_DOC_ID, nextState)
+
+      return {
+        wakeTimeMs,
+        inWakeGrace: wallMs < graceUntilMs,
+        graceUntilMs,
+        wakeReason,
+      }
+    })
+  }
+
+  /** @author Pjh 按 (ticketId, assignmentId, generation) CAS 请求 needsReconcile；代次已变化或已处于终态时静默拒收。 */
+  requestReconcile(target: WatchdogReconcileRequest): WatchdogReconcileResult {
+    const before = this.domain.store.getTicketIndex(target.ticketId)
+    if (!before) return { applied: false, ticket: undefined }
+    const wasAlreadyReconcile = before.status === 'needs_reconcile'
+    const after = this.domain.needsReconcile(
+      target.ticketId,
+      target.reason,
+      target.assignmentId,
+      target.generation,
+    )
+    const applied = !wasAlreadyReconcile
+      && after.status === 'needs_reconcile'
+      && after.assignmentId === target.assignmentId
+      && after.generation === target.generation
+    return { applied, ticket: after }
+  }
+
+  private tryReserveDiagnosisSlot(
+    ticketId: string,
+    fingerprint: string,
+    wallMs: number,
+  ): CircuitBreakerBlockReason | null {
+    if (this.activeDiagnostics >= this.maxConcurrentDiagnostics) {
+      return 'global_concurrency_limit'
+    }
+    return this.domain.store.atomic(() => {
+      const state = this.getCircuitBreakerState()
+      const lastAt = state.lastDiagnosedAtMsByTicket[ticketId]
+      if (lastAt !== undefined && (wallMs - lastAt) < this.ticketCooldownMs) {
+        return 'ticket_cooldown'
+      }
+      const fingerprintCount = state.fingerprintCounts[fingerprint] ?? 0
+      if (fingerprintCount >= this.maxPerFingerprint) {
+        return 'fingerprint_limit'
+      }
+      const nextState: DiagnosticCircuitBreakerState = {
+        lastDiagnosedAtMsByTicket: {
+          ...state.lastDiagnosedAtMsByTicket,
+          [ticketId]: wallMs,
+        },
+        fingerprintCounts: {
+          ...state.fingerprintCounts,
+          [fingerprint]: fingerprintCount + 1,
+        },
+      }
+      this.domain.store.saveDoc(WATCHDOG_STATE_KIND, BREAKER_DOC_ID, nextState)
+      this.activeDiagnostics++
+      return null
+    })
+  }
+
+  /** @author Pjh 经全局并发、单单冷却与同指纹次数熔断器门禁后，按所在池 roles.watchdog 触发只读诊断。 */
+  async requestDiagnosis(request: WatchdogDiagnosisRequest): Promise<WatchdogDiagnosisOutcome> {
+    const currentRow = this.domain.store.getTicketIndex(request.ticketId)
+    if (currentRow?.status === 'waiting') {
+      return {
+        status: 'skipped_exempt',
+        ticketId: request.ticketId,
+        fingerprint: request.fingerprint,
+        exemptReason: 'waiting',
+      }
+    }
+    if (this.domain.isPoolRateLimited(request.poolKey)) {
+      return {
+        status: 'skipped_exempt',
+        ticketId: request.ticketId,
+        fingerprint: request.fingerprint,
+        exemptReason: 'rate_limited',
+      }
+    }
+    if (!this.diagnose) {
+      return {
+        status: 'skipped_disabled',
+        ticketId: request.ticketId,
+        fingerprint: request.fingerprint,
+      }
+    }
+
+    const wallMs = this.clockMs()
+    const blockReason = this.tryReserveDiagnosisSlot(request.ticketId, request.fingerprint, wallMs)
+    if (blockReason !== null) {
+      return {
+        status: 'blocked',
+        ticketId: request.ticketId,
+        fingerprint: request.fingerprint,
+        blockReason,
+      }
+    }
+
+    try {
+      const roleModel = this.domain.getSettings().pools[request.poolKey].roles.watchdog
+      const result = await this.diagnose({
+        ticketId: request.ticketId,
+        assignmentId: request.assignmentId,
+        generation: request.generation,
+        poolKey: request.poolKey,
+        role: 'watchdog',
+        accessMode: 'live_read',
+        roleModel,
+        workspaceDir: request.workspaceDir,
+        reason: request.reason,
+        fingerprint: request.fingerprint,
+      })
+      return {
+        status: 'executed',
+        ticketId: request.ticketId,
+        fingerprint: request.fingerprint,
+        result,
+      }
+    } catch (error) {
+      return {
+        status: 'failed',
+        ticketId: request.ticketId,
+        fingerprint: request.fingerprint,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    } finally {
+      this.activeDiagnostics = Math.max(0, this.activeDiagnostics - 1)
+    }
+  }
+
+  private async detectAnomaly(
+    row: TicketIndexRow,
+    handle: WorkerHandleRow,
+    wallMs: number,
+  ): Promise<{ anomaly: WatchdogAnomalyKind; reason: string } | null> {
+    if (row.status === 'running') {
+      if (ENDED_HANDLE_STATUSES.has(handle.status)) {
+        return {
+          anomaly: 'orphan_handle_ended',
+          reason: `Watchdog 检测到孤儿工单: 执行句柄已处于 ${handle.status} 状态`,
+        }
+      }
+      const adapter = this.adapters[handle.adapter]
+      if (adapter) {
+        const quiescence = await adapter.confirmQuiescence(toWorkerHandle(handle))
+        if (quiescence.quiescent) {
+          return {
+            anomaly: 'orphan_quiescent',
+            reason: 'Watchdog 检测到孤儿工单: 执行器已静默退出但未汇报结果',
+          }
+        }
+      } else if (handle.adapter !== 'memory' && handle.pgid !== null && handle.pgid > 0) {
+        if (!this.isProcessGroupAlive(handle.pgid)) {
+          return {
+            anomaly: 'orphan_process_dead',
+            reason: `Watchdog 检测到孤儿工单: 进程组 ${handle.pgid} 已不存在`,
+          }
+        }
+      }
+    }
+
+    const lastActivity = latestActivityMs(row, handle)
+    if (lastActivity !== null && (wallMs - lastActivity) >= this.hardTimeoutMs) {
+      return {
+        anomaly: 'hard_timeout',
+        reason: `Watchdog 硬超时: 超过 ${Math.round(this.hardTimeoutMs / 1000)}s 无进展`,
+      }
+    }
+    return null
+  }
+
+  async inspectOnce(): Promise<WatchdogReport> {
+    const checkedAt = this.now()
+    const wallMs = this.clockMs()
+    const heartbeat = this.updateHeartbeat(wallMs, checkedAt)
+
+    const exemptedWaiting: string[] = []
+    const exemptedRateLimited: string[] = []
+    const reconciled: WatchdogReconcileEntry[] = []
+    const pendingDiagnoses: WatchdogDiagnosisRequest[] = []
+    let inspectedCount = 0
+
+    const rows = this.domain.store.listTicketIndices()
+    for (const row of rows) {
+      if (row.status === 'waiting') {
+        exemptedWaiting.push(row.id)
+        continue
+      }
+      if (
+        this.domain.isPoolRateLimited(row.poolKey)
+        && (row.status === 'queued' || ACTIVE_WATCHDOG_STATUSES.has(row.status))
+      ) {
+        exemptedRateLimited.push(row.id)
+        continue
+      }
+      if (!ACTIVE_WATCHDOG_STATUSES.has(row.status)) {
+        continue
+      }
+
+      inspectedCount++
+      if (heartbeat.inWakeGrace) {
+        continue
+      }
+
+      const handle = this.domain.store.getWorkerHandle(row.activeAssignmentId)
+      if (!handle || handle.assignmentId !== row.activeAssignmentId || handle.generation !== row.activeGeneration) {
+        continue
+      }
+
+      const detected = await this.detectAnomaly(row, handle, wallMs)
+      if (!detected) continue
+
+      const fingerprint = buildErrorFingerprint(detected.anomaly, detected.reason)
+      const cas = this.requestReconcile({
+        ticketId: row.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        reason: detected.reason,
+      })
+      reconciled.push({
+        ticketId: row.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        anomaly: detected.anomaly,
+        reason: detected.reason,
+        fingerprint,
+        applied: cas.applied,
+        statusAfter: cas.ticket?.status ?? null,
+      })
+
+      if (cas.applied) {
+        pendingDiagnoses.push({
+          ticketId: row.id,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          poolKey: row.poolKey,
+          workspaceDir: row.workspaceDir,
+          reason: detected.reason,
+          fingerprint,
+        })
+      }
+    }
+
+    const diagnoses = pendingDiagnoses.length
+      ? await Promise.all(pendingDiagnoses.map(req => this.requestDiagnosis(req)))
+      : []
+
+    return {
+      checkedAt,
+      wakeTimeMs: heartbeat.wakeTimeMs,
+      inWakeGrace: heartbeat.inWakeGrace,
+      graceUntilMs: heartbeat.graceUntilMs,
+      wakeReason: heartbeat.wakeReason,
+      inspectedCount,
+      exemptedWaiting,
+      exemptedRateLimited,
+      reconciled,
+      diagnoses,
+    }
+  }
+}

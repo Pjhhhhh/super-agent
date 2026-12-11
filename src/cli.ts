@@ -14,6 +14,7 @@ import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents } from './launchd.ts'
 import { resolvePaths } from './paths.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
+import { Watchdog } from './watchdog.ts'
 
 interface DaemonConnection {
   readonly port: number
@@ -215,6 +216,42 @@ async function callRouterMcpTool(
   }
 }
 
+async function callDaemonWatchdogOnce(conn: DaemonConnection): Promise<unknown> {
+  const res = await fetch(`http://127.0.0.1:${conn.port}/watchdog/once`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${conn.authToken}` },
+  })
+  if (!res.ok) {
+    const rawText = (await res.text().catch(() => '')).trim()
+    let message = rawText
+    if (rawText) {
+      try {
+        const parsedErr = JSON.parse(rawText) as { error?: string }
+        if (typeof parsedErr.error === 'string') message = parsedErr.error
+      } catch {}
+    }
+    throw new Error(message ? `Watchdog 调用失败 (HTTP ${res.status}): ${message}` : `Watchdog 调用失败: HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
+async function runWatchdogOnce(homeOverride?: string, settingsOverride?: string): Promise<unknown> {
+  const conn = loadDaemonConnection(homeOverride)
+  if (conn) {
+    return callDaemonWatchdogOnce(conn)
+  }
+  const paths = resolvePaths({ homeDir: homeOverride })
+  const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
+  const domain = new Domain({ dbPath: paths.dbPath, settings })
+  try {
+    const watchdog = new Watchdog({ domain })
+    const report = await watchdog.inspectOnce()
+    return { mode: 'offline', ...report }
+  } finally {
+    domain.close()
+  }
+}
+
 function usage(): string {
   return [
     '用法: super-agent <command> [options]',
@@ -222,7 +259,7 @@ function usage(): string {
     '命令:',
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
-    '  watchdog [--once]               执行只读 Watchdog 巡检（Ticket 03 待落地）',
+    '  watchdog [--once] [--home D] [--settings P]  执行休眠鲁棒 Watchdog 巡检与对账',
     '  rex                             启动只读 Rex 分屏观察器（Ticket 07 / M4 待落地）',
     '  status [--workspace D] [--surface S] [--all]  查看工单与池态势',
     '  read <ref> [--offset N] [--limit N]           分页查看事件/工单/证据详情',
@@ -266,7 +303,37 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'watchdog') {
-    throw new Error('watchdog 子命令尚未启用，将在 Ticket 03（休眠鲁棒 Watchdog 与对账）中落地')
+    const once = parsed.booleans.has('--once')
+    if (once) {
+      const report = await runWatchdogOnce(homeOverride, settingsOverride)
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
+      return
+    }
+    let running = false
+    const runTick = async () => {
+      if (running) return
+      running = true
+      try {
+        const report = await runWatchdogOnce(homeOverride, settingsOverride)
+        process.stdout.write(`${JSON.stringify(report)}\n`)
+      } finally {
+        running = false
+      }
+    }
+    await runTick()
+    const timer = setInterval(() => {
+      void runTick().catch(error => {
+        process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+      })
+    }, 60_000)
+    const shutdown = () => {
+      clearInterval(timer)
+      process.exit(0)
+    }
+    process.on('SIGINT', shutdown)
+    process.on('SIGTERM', shutdown)
+    await new Promise(() => {})
+    return
   }
 
   if (command === 'rex') {

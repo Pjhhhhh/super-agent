@@ -23,6 +23,7 @@ import {
 import { Domain, type DispatchSummary } from './domain.ts'
 import { ensurePaths, loadOrCreateAuthToken, resolvePaths, type SuperAgentPaths } from './paths.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
+import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.ts'
 
 interface JsonRpcRequest {
   readonly jsonrpc?: string
@@ -45,6 +46,11 @@ interface WorkerTokenRecord {
   readonly generation: number
 }
 
+export type CoordinatorWatchdogOptions = Omit<
+  WatchdogOptions,
+  'domain' | 'adapters' | 'clock' | 'clockMs' | 'monotonicMs'
+>
+
 export interface CoordinatorServerOptions {
   readonly paths?: SuperAgentPaths
   readonly settings?: HostRoutingSettings
@@ -55,6 +61,11 @@ export interface CoordinatorServerOptions {
   readonly adapters?: Partial<Record<AdapterKind, HostWorkerAdapter>>
   readonly panelHtmlProvider?: () => string
   readonly onTicketChanged?: (event: { type: string; data: unknown }) => void
+  readonly clock?: () => string
+  readonly clockMs?: () => number
+  readonly monotonicMs?: () => number
+  readonly watchdogIntervalMs?: number | null
+  readonly watchdogOptions?: CoordinatorWatchdogOptions
 }
 
 const DEFAULT_PANEL_HTML = `<!doctype html>
@@ -364,6 +375,7 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
 export class CoordinatorServer {
   readonly paths: SuperAgentPaths
   readonly domain: Domain
+  readonly watchdog: Watchdog
   readonly authToken: string
   private readonly adapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
   private readonly coalesceMs: number
@@ -376,6 +388,10 @@ export class CoordinatorServer {
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly debounceIds = new Map<string, Set<string>>()
   private readonly requestedPort?: number
+  private readonly watchdogIntervalMs: number | null
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null
+  private watchdogInFlight: Promise<WatchdogReport> | null = null
+  private stopped = false
   private server: Server | null = null
   private boundPort = 0
   private ownsDaemonInfo = false
@@ -391,15 +407,26 @@ export class CoordinatorServer {
     this.panelHtmlProvider = options.panelHtmlProvider ?? (() => DEFAULT_PANEL_HTML)
     this.onTicketChanged = options.onTicketChanged
     this.requestedPort = options.port
+    this.watchdogIntervalMs = options.watchdogIntervalMs === undefined ? 30_000 : options.watchdogIntervalMs
 
     const initialPort = options.port ?? settings.listenPort ?? 0
     this.domain = new Domain({
       dbPath: this.paths.dbPath,
       settings,
+      ...(options.clock ? { clock: options.clock } : {}),
+      ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       workerMcpUrl: `http://127.0.0.1:${initialPort}/mcp/worker`,
       tokenDir: this.paths.workerTokenDir,
       onLaunchPrepared: ctx => this.issueWorkerToken(ctx),
       onGenerationEnded: (assignmentId, generation) => this.revokeWorkerToken(assignmentId, generation),
+    })
+    this.watchdog = new Watchdog({
+      domain: this.domain,
+      adapters: this.adapters,
+      ...(options.clock ? { clock: options.clock } : {}),
+      ...(options.clockMs ? { clockMs: options.clockMs } : {}),
+      ...(options.monotonicMs ? { monotonicMs: options.monotonicMs } : {}),
+      ...options.watchdogOptions,
     })
   }
 
@@ -529,7 +556,14 @@ export class CoordinatorServer {
       this.boundPort = addr.port
       this.domain.setWorkerEndpoint(`http://127.0.0.1:${this.boundPort}/mcp/worker`)
       this.writeDaemonInfo(this.boundPort)
+      this.stopped = false
       await this.domain.reconcileStartup(this.adapters)
+      if (this.watchdogIntervalMs !== null && this.watchdogIntervalMs > 0) {
+        this.watchdogTimer = setInterval(() => {
+          void this.runWatchdogTick().catch(() => {})
+        }, this.watchdogIntervalMs)
+        this.watchdogTimer.unref?.()
+      }
       return this.boundPort
     } catch (error) {
       if (this.server) {
@@ -550,6 +584,14 @@ export class CoordinatorServer {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer)
+      this.watchdogTimer = null
+    }
+    if (this.watchdogInFlight) {
+      try { await this.watchdogInFlight } catch {}
+    }
     for (const timer of this.debounceTimers.values()) clearTimeout(timer)
     this.debounceTimers.clear()
     this.debounceIds.clear()
@@ -575,6 +617,9 @@ export class CoordinatorServer {
       this.ownsDaemonInfo = false
       try { unlinkSync(this.paths.daemonInfoPath) } catch {}
     }
+    if (this.watchdogInFlight) {
+      try { await this.watchdogInFlight } catch {}
+    }
     this.domain.close()
   }
 
@@ -585,6 +630,28 @@ export class CoordinatorServer {
       this.onTicketChanged?.({ type: 'dispatch.tick', data: summary })
     }
     return summary
+  }
+
+  async runWatchdogTick(): Promise<WatchdogReport> {
+    if (this.watchdogInFlight) return this.watchdogInFlight
+    const run = (async () => {
+      const report = await this.watchdog.inspectOnce()
+      if (!this.stopped) {
+        this.drainOutbox()
+        if (report.reconciled.some(entry => entry.applied)) {
+          this.onTicketChanged?.({ type: 'watchdog.reconciled', data: report })
+        }
+      }
+      return report
+    })()
+    this.watchdogInFlight = run
+    try {
+      return await run
+    } finally {
+      if (this.watchdogInFlight === run) {
+        this.watchdogInFlight = null
+      }
+    }
   }
 
   private checkHostAndOrigin(req: IncomingMessage, res: ServerResponse): boolean {
@@ -614,6 +681,24 @@ export class CoordinatorServer {
     }
     if (urlPath === '/mcp') {
       await this.handleRouterEndpoint(req, res)
+      return
+    }
+    if (urlPath === '/watchdog/once') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'Watchdog 端点仅接受 POST' })
+        return
+      }
+      if (!this.verifyRouterAuth(req, res)) return
+      if (this.stopped) {
+        sendJson(res, 503, { error: 'Coordinator 正在停机' })
+        return
+      }
+      try {
+        const report = await this.runWatchdogTick()
+        sendJson(res, 200, { mode: 'daemon', port: this.boundPort, ...report })
+      } catch (error) {
+        sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
+      }
       return
     }
     if (urlPath === '/healthz' && req.method === 'GET') {
