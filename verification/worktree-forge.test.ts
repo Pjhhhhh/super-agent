@@ -750,6 +750,78 @@ process.exit(1);
       assert.equal(mergeReq!.auth, 'token env-token-999')
       assert.equal(mergeReq!.body.Do, 'squash')
       assert.equal(mergeReq!.body.delete_branch_after_merge, true)
+
+      const otherHostTeaConfigPath = join(dir, 'other-host-tea-config.yml')
+      writeFileSync(
+        otherHostTeaConfigPath,
+        `logins:\n  - name: other-gitea\n    url: "https://other-gitea.example.invalid"\n    token: "secret-other-host-token"\n    default: true\n`,
+        'utf8',
+      )
+      const crossHostChannel = new ForgeChannel({
+        settings: settingsWithGitea,
+        workspaceManager: manager,
+        teaBin: teaUnauthedShim,
+        teaConfigPath: otherHostTeaConfigPath,
+        env: { GITEA_TOKEN: '' },
+      })
+      const reqCountBeforeCrossHost = restRequests.length
+      await assert.rejects(
+        () => crossHostChannel.deliver({
+          workspaceDir: repoDir,
+          gitDeliveryMode: 'push_pr',
+          title: 'feat: cross host leak guard',
+          body: 'must reject',
+        }),
+        /缺少认证令牌/,
+      )
+      assert.equal(restRequests.length, reqCountBeforeCrossHost, '不匹配主机的 default 登录令牌严禁发送至目标远端')
+      assert.equal(
+        restRequests.some(req => req.auth === 'token secret-other-host-token'),
+        false,
+        '严禁将其他主机 default 令牌泄露到当前远端',
+      )
+
+      const envOnlyGiteaChannel = new ForgeChannel({
+        settings: DEFAULT_HOST_ROUTING_SETTINGS,
+        workspaceManager: manager,
+        teaBin: '/nonexistent/tea',
+        teaConfigPath: join(dir, 'no-tea.yml'),
+        env: { GITEA_TOKEN: 'env-only-token-777' },
+      })
+      const envOnlyTarget = await envOnlyGiteaChannel.detectForgeTarget(repoDir)
+      assert.equal(envOnlyTarget.kind, 'gitea')
+      const envOnlyRes = await envOnlyGiteaChannel.deliver({
+        workspaceDir: repoDir,
+        gitDeliveryMode: 'push_pr',
+        title: 'feat: env token without settings baseUrl',
+        body: 'auto detected',
+      })
+      assert.equal(envOnlyRes.status, 'pr_created')
+      assert.equal(envOnlyRes.platform, 'gitea')
+      assert.equal(envOnlyRes.via, 'gitea-rest')
+      assert.equal(envOnlyRes.merged, false)
+      assert.equal(restRequests[restRequests.length - 1]!.auth, 'token env-only-token-777')
+
+      const mismatchedBaseChannel = new ForgeChannel({
+        settings: {
+          ...DEFAULT_HOST_ROUTING_SETTINGS,
+          gitea: { baseUrl: 'https://other-gitea.example.invalid' },
+        },
+        workspaceManager: manager,
+        teaBin: teaUnauthedShim,
+        teaConfigPath,
+        env: { GITEA_TOKEN: '' },
+      })
+      const mismatchedBaseRes = await mismatchedBaseChannel.deliver({
+        workspaceDir: repoDir,
+        gitDeliveryMode: 'push_pr',
+        title: 'feat: host matched baseUrl guard',
+        body: 'must use 127.0.0.1 not mismatched settings.gitea.baseUrl',
+      })
+      assert.equal(mismatchedBaseRes.status, 'pr_created')
+      assert.equal(mismatchedBaseRes.via, 'gitea-rest')
+      assert.ok(mismatchedBaseRes.prUrl?.startsWith(giteaBaseUrl))
+      assert.equal(restRequests[restRequests.length - 1]!.auth, 'token cfg-token-xyz')
     } finally {
       await new Promise<void>(resolveClose => server.close(() => resolveClose()))
     }

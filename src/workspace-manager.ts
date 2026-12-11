@@ -204,6 +204,12 @@ function atomicWriteJson(targetPath: string, payload: unknown): void {
   }
 }
 
+function extractStderrText(stderr: Buffer | string | undefined): string {
+  if (typeof stderr === 'string') return stderr.trim()
+  if (Buffer.isBuffer(stderr)) return stderr.toString('utf8').trim()
+  return ''
+}
+
 function parsePorcelainStatus(stdout: string): { readonly dirty: boolean; readonly files: readonly string[]; readonly conflicts: readonly string[] } {
   const lines = stdout
     .split('\n')
@@ -248,9 +254,7 @@ export class WorkspaceManager {
       return { ok: true, stdout: this.execGit(args, cwd) }
     } catch (error) {
       const err = error as { stderr?: Buffer | string; message?: string }
-      const stderr = typeof err.stderr === 'string'
-        ? err.stderr.trim()
-        : (Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8').trim() : '')
+      const stderr = extractStderrText(err.stderr)
       return { ok: false, message: stderr || err.message || 'git 命令执行失败' }
     }
   }

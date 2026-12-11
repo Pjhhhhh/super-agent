@@ -384,11 +384,9 @@ export class ForgeChannel {
 
   private findTeaLoginForHost(host: string, logins: readonly TeaLoginConfig[]): TeaLoginConfig | undefined {
     const lowerHost = host.toLowerCase()
-    const direct = logins.find(login =>
+    return logins.find(login =>
       hostnameFromUrl(login.url) === lowerHost || login.sshHost?.toLowerCase() === lowerHost,
     )
-    if (direct) return direct
-    return logins.find(login => login.default === true)
   }
 
   async detectForgeTarget(workspaceDir: string, remoteName = 'origin'): Promise<ForgeTarget> {
@@ -421,21 +419,23 @@ export class ForgeChannel {
     const configuredGiteaUrl = this.settings.gitea?.baseUrl?.trim()
     const configuredGiteaHost = hostnameFromUrl(configuredGiteaUrl)
     const teaLogins = this.readTeaLogins()
-    const matchingTeaLogin = teaLogins.find(login =>
-      hostnameFromUrl(login.url) === parsed.host || login.sshHost?.toLowerCase() === parsed.host,
-    )
+    const matchingTeaLogin = this.findTeaLoginForHost(parsed.host, teaLogins)
+    const hasGiteaEnvToken = Boolean(this.env.GITEA_TOKEN?.trim())
 
     const isGitea = (configuredGiteaHost !== null && configuredGiteaHost === parsed.host)
       || matchingTeaLogin !== undefined
       || this.giteaHosts.has(parsed.host)
       || parsed.host.includes('gitea')
+      || (hasGiteaEnvToken && configuredGiteaHost === null)
 
     if (isGitea) {
-      const baseUrl = stripTrailingSlash(
-        (configuredGiteaUrl && configuredGiteaHost === parsed.host ? configuredGiteaUrl : undefined)
-        ?? matchingTeaLogin?.url
-        ?? parsed.baseUrl,
-      )
+      const matchingConfiguredBase = configuredGiteaUrl && configuredGiteaHost === parsed.host
+        ? configuredGiteaUrl
+        : undefined
+      const matchingLoginUrl = matchingTeaLogin?.url && hostnameFromUrl(matchingTeaLogin.url) === parsed.host
+        ? matchingTeaLogin.url
+        : undefined
+      const baseUrl = stripTrailingSlash(matchingConfiguredBase ?? matchingLoginUrl ?? parsed.baseUrl)
       return {
         kind: 'gitea',
         host: parsed.host,
@@ -505,11 +505,17 @@ export class ForgeChannel {
     const token = envToken || login?.token?.trim()
     if (!token) {
       throw new Error(
-        `Gitea REST 回退缺少认证令牌：请配置 GITEA_TOKEN 或在 ${this.teaConfigPath} 中配置有效 token`,
+        `Gitea REST 回退缺少认证令牌：请配置 GITEA_TOKEN 或在 ${this.teaConfigPath} 中配置匹配主机 ${target.host} 的有效 token`,
       )
     }
     const configuredBase = this.settings.gitea?.baseUrl?.trim()
-    const baseUrl = stripTrailingSlash(configuredBase || login?.url || target.baseUrl)
+    const matchingConfiguredBase = configuredBase && hostnameFromUrl(configuredBase) === target.host
+      ? configuredBase
+      : undefined
+    const matchingLoginUrl = login?.url && hostnameFromUrl(login.url) === target.host
+      ? login.url
+      : undefined
+    const baseUrl = stripTrailingSlash(matchingConfiguredBase || matchingLoginUrl || target.baseUrl)
     return { baseUrl, token }
   }
 
