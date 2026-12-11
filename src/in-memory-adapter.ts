@@ -18,7 +18,6 @@ export interface InMemoryAdapterOptions {
   readonly onAfterStart?: (handle: WorkerHandle, ctx: LaunchContext) => Promise<void> | void
 }
 
-/** @author Pjh 用于单进程内存 SQLite 回归测试的 Executor 适配器，验证分池、崩溃恢复与静默不变量。 */
 export class InMemoryExecutorAdapter implements HostWorkerAdapter {
   readonly adapter = 'memory' as const
   private readonly sessions = new Map<string, InMemorySession>()

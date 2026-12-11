@@ -229,7 +229,6 @@ function toOutboxRecord(row: SqlRow): OutboxRecord {
   }
 }
 
-/** @author Pjh 用同一 SQLite WAL 事务提交 Engine 聚合、规范化索引与防裂脑账本。 */
 export class Store implements Repositories {
   readonly db: DatabaseSync
   private savepointSeq = 0
@@ -510,7 +509,6 @@ export class Store implements Repositories {
     for (const id of ids) update.run(at, id)
   }
 
-  /** @author Pjh 在单次事务内回查缓冲区引用并跳过已被 withdraw 标为 dropped 的消息，消除防抖撤回竞态。 */
   flushOutbox({
     source, thread, ids,
   }: { source?: string; thread?: string; ids?: readonly string[] } = {}): OutboxRecord[] {

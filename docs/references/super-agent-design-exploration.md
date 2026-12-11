@@ -40,7 +40,7 @@
 - **3.4 提前行动（Speculative Execution）**：基于环境信号在后台静默复现与尝试修复，确认有价值才交付、否则保持安静，用后台算力换取人类注意力。
 - **本项目对照**：
   - 沿用 `vendor/deepseek/core/` 的 `Intake`（`Trigger`/`Thread`）、`Evals`（确定性 `Gate` + 语义 `Assessment` → `Decision` / `Mandate`）与 `Subscription` 扇出模型。
-  - [http-mcp.ts](../../src/http-mcp.ts) 通过 `compactTicketForRouter` / `compactOutboxForRouter` 在控制面只内联紧凑摘要（省略长 `instructions` 原文，防止触发宿主大体积落盘导致二次读取），完整需求、报告与证据通过 [domain.ts](../../src/domain.ts) 的 `Domain.read(ref, { offset, limit })`（`sa_read`）链式分页展开。
+  - [http-mcp.ts](../../src/http-mcp.ts) 与 [domain.ts](../../src/domain.ts) 通过 `TicketSummaryView`、`compactTicketForRouter` 与 `compactOutboxForRouter` 在控制面与回调面（含 `sa_status`、`sa_worker_progress`、`sa_worker_report`）仅内联紧凑摘要（省略长 `instructions` 原文，防止触发宿主大体积落盘导致二次读取），完整需求、报告与证据通过 `Domain.read(ref, { offset, limit })`（`sa_read`）链式分页展开。
   - 原文 3.4 的“远端静默投机执行”在本项目中当前列为未启用可选扩展方向。
 
 ---
@@ -65,7 +65,7 @@
 ## 6. Watchdog（外部 Control Loop）
 
 - **原文设计**：分布式长跑系统不能仅靠进程存活探测，因为模型可能陷入无效循环或偏离目标；因此在主系统外引入独立的 `Watchdog` 控制回路，兼具基础设施故障恢复与模型语义进度诊断能力。
-- **本项目对照**：[watchdog.ts](../../src/watchdog.ts) 实现零模型开销的确定性巡检基线（`kern.waketime` 休眠检测 + 120s 唤醒宽限期、`agy-app` 60s 静默宽限期、等待 `Attention` 与 `429` 退避免超时、`needsReconcile` 代次 CAS 对账），并保留三阈值熔断的只读 `roles.watchdog` 诊断钩子（全机并发 1、单工单冷却 15m、同指纹最多 2 次）。
+- **本项目对照**：[watchdog.ts](../../src/watchdog.ts) 实现零模型开销的确定性巡检基线（异步 `readMacOsWakeTimeMsAsync` 休眠检测 + 120s 唤醒宽限期、有界并发 `probeQuiescenceOnce` 防阻塞、`agy-app` 60s 静默宽限期、等待 `Attention` 与 `429` 退避免超时、`needsReconcile` 代次 CAS 对账），并保留三阈值熔断的只读 `roles.watchdog` 诊断钩子（全机并发 1、单工单冷却 15m、同指纹最多 2 次）。
 
 ---
 
@@ -95,10 +95,10 @@
 | **2.1 Router 层** | 只读全局协调与拆单，不亲自动手干活，可用轻量模型 | `Auto-Route Gate` 写守卫 + `auto-route-hook.mjs` + `roles.router` 降档 | 已落地 |
 | **2.2 Worker 层** | 上下文隔离、完整工具、高阶模型、不直连人类 | `AgyAppAdapter` / `AgyCliAdapter` / `CodexAppServerAdapter` 三池隔离 | 已落地 |
 | **3.1~3.2 过滤与直通** | Fast Path 程序规则 + Slow Path 语义 + `Thread` 订阅直通 | `Gate + Assessment` 评估、`Subscription` 扇出、`sa_follow` 复用 | 已落地 |
-| **3.3 `Inline & Spill`** | 上下文当 Cache 管理：高频短摘要内联、长内容按引用链式召回 | `compactTicketForRouter` 紧凑载荷 + `sa_read`（`Domain.read`）分页展开 | 已落地 |
+| **3.3 `Inline & Spill`** | 上下文当 Cache 管理：高频短摘要内联、长内容按引用链式召回 | `TicketSummaryView` / `compactTicketForRouter` 紧凑载荷 + `sa_read` 分页展开 | 已落地 |
 | **3.4 提前行动** | 后台静默投机复现与修复，确认有效才交付 | 远端仓库自动投机修复暂不启用 | 可选扩展 |
 | **4.1 全双工异步** | 异步 `start()`/`stop()` 立即返回，后台完成再事件回投 | 默认 `sa_submit` 异步返回 + `/router/heartbeat` 顺风车回投 `Outbox` | 已落地 |
 | **4.2 多信道适配** | 按信道信息密度区分输出（IM 简短 vs PR 结构化） | 对话内简明汇总 + MCP App/`rex` 态势 + `gh`/`tea` 结构化 PR | 已落地 |
 | **5. 存算与环境分离** | 云端无状态 Loop + 数据库 + 端侧轻量 daemon | 本机 `launchd` 常驻单进程 `Coordinator` + SQLite WAL（不做云端托管） | 刻意不做（本机替代） |
-| **6. Watchdog** | 外部控制回路，兼顾存活探测与任务进展修复 | `kern.waketime` 宽限 + `agy-app` 60s 宽限 + CAS 对账 + 熔断诊断 | 已落地 |
+| **6. Watchdog** | 外部控制回路，兼顾存活探测与任务进展修复 | 异步 `kern.waketime` + 并发 `probeQuiescenceOnce` + `agy-app` 60s 宽限 + 熔断诊断 | 已落地 |
 | **8.4 凭据隔离** | 模型不直接接触敏感凭据即可调用受控能力 | Codex Seatbelt 阻断 `auth.token` + Worker 短期令牌走 `0600` `--token-file` | 已落地 |

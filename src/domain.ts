@@ -193,7 +193,6 @@ function defaultPolicy(): Policy {
   }
 }
 
-/** @author Pjh 收敛单一事务账本、三端分池配额、防裂脑两阶段派单与先静默后验收门禁。 */
 export class Domain {
   readonly db: DatabaseSync
   readonly store: Store
@@ -288,7 +287,6 @@ export class Domain {
 
   getSettings(): HostRoutingSettings { return this.settings }
 
-  /** @author Pjh 调整并发上限或 RoleModel 时不撤销既有效执行期 Mandate；待重验排队工单受 policyChanged 影响。 */
   updateSettings(next: HostRoutingSettings, policyVersion?: string): void {
     this.settings = next
     if (policyVersion && policyVersion !== this.policy.version) {
@@ -1048,7 +1046,6 @@ export class Domain {
     return `${base}\n\n[前置依赖产物]\n${lines}`
   }
 
-  /** @author Pjh 两阶段派单 Phase 1：事务内校验池配额/租约并切入 launching，保留 sa_engine_effect('launch')。 */
   beginLaunch(ticketId: string): DispatchHandle | null {
     return this.store.atomic(() => {
       const row = this.requireTicket(ticketId)
@@ -1108,7 +1105,6 @@ export class Domain {
     })
   }
 
-  /** @author Pjh 事务外拉起进程成功后第一时间落盘外部句柄，作为崩溃重启恢复核对依据。 */
   recordWorkerHandle(handle: WorkerHandle, ctx: LaunchContext): void {
     this.store.atomic(() => {
       const row = this.requireTicket(ctx.ticketId)
@@ -1147,7 +1143,6 @@ export class Domain {
     })
   }
 
-  /** @author Pjh 两阶段派单 Phase 2：按 (assignmentId, generation, launchAttemptId) CAS 切入 running 并删除 launch 意向。 */
   confirmLaunch({
     ticketId,
     assignmentId,
@@ -1273,7 +1268,6 @@ export class Domain {
     })
   }
 
-  /** @author Pjh 守护进程启动或崩溃恢复时核对遗留 launching / active 句柄，消灭双写脑裂。 */
   async reconcileStartup(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<string[]> {
     const reconciled: string[] = []
     const launching = this.store.listTicketIndices({ status: 'launching' })
@@ -1364,7 +1358,6 @@ export class Domain {
     return reconciled
   }
 
-  /** @author Pjh 保留同步 start() 兼容入口，供确定性状态机校验与直接绑定外部已起会话使用。 */
   start(id: string, { hostSessionId, hostTurnId = null, adapter = 'memory' }: {
     hostSessionId: string
     hostTurnId?: string | null
@@ -2212,7 +2205,6 @@ export class Domain {
     })
   }
 
-  /** @author Pjh 有序完工三条件：[1] 身份代次 CAS -> [2] confirmQuiescence 静默确权 -> [3] 验收门禁 -> 原子解锁。 */
   async verifyAndComplete(
     id: string,
     report: ReportInput,
@@ -2223,7 +2215,6 @@ export class Domain {
     return this.finishVerification(prepared, report, adapters)
   }
 
-  /** @author Pjh 保留无外部 I/O 场景的便捷完工封装；底层仍强制经由三条件验证管线。 */
   async complete(id: string, report: ReportInput, adapter?: HostWorkerAdapter): Promise<TicketView> {
     const adapters = adapter ? { [adapter.adapter]: adapter } : {}
     return this.verifyAndComplete(id, report, adapters)
@@ -2289,7 +2280,6 @@ export class Domain {
     })
   }
 
-  /** @author Pjh 针对 needs_reconcile 人工核对恢复：确认静默后才允许重试入池或取消放锁。 */
   async reconcile({
     opId,
     id,
@@ -2356,7 +2346,6 @@ export class Domain {
     })
   }
 
-  /** @author Pjh 单次调度周期：推进 Engine 时钟 -> 三池并发派单 -> 投递待发 Input -> 回收待停工单。 */
   async dispatchTick(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
     this.engine.evaluateDue()
     const launched: string[] = []
@@ -2652,7 +2641,6 @@ export class Domain {
     return [{ kind: 'attention', attentionKind, ref: attentionRef(id), ...rest }]
   }
 
-  /** @author Pjh 按引用与偏移分页召回事件、Thread、工单、执行轮与原始证据，避免主上下文膨胀。 */
   read(ref: string, { offset = 0, limit = 20 }: { offset?: number; limit?: number } = {}): ReadPage | undefined {
     requiredText(ref, '查询引用')
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
