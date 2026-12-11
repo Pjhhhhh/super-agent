@@ -1,0 +1,29 @@
+{
+  "name": "super-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "本机 Codex 单窗口多任务协调器",
+  "author": "Pjh",
+  "license": "MIT",
+  "bin": {
+    "sa": "bin/sa.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node --import tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "verify": "node --import tsx verification/e2e.ts"
+  },
+  "dependencies": {
+    "ws": "8.23.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "@types/ws": "8.18.2",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
+  }
+}
