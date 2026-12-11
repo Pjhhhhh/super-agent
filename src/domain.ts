@@ -114,6 +114,8 @@ export interface DomainOptions {
   readonly landingGate?: LandingGateCheck
   readonly maxGateRetries?: number
   readonly rateLimitBackoffMs?: number
+  readonly onLaunchPrepared?: (ctx: LaunchContext) => void
+  readonly onGenerationEnded?: (assignmentId: string, generation: number) => void
 }
 
 const SLOT_HOLDING_STATUSES = new Set<TicketStatus>([
@@ -176,11 +178,13 @@ export class Domain {
   private readonly engine: Engine
   private readonly now: () => string
   private readonly clockMs: () => number
-  private readonly workerMcpUrl: string
+  private workerMcpUrl: string
   private readonly tokenDir: string
-  private readonly landingGate: LandingGateCheck
+  private landingGate: LandingGateCheck
   private readonly maxGateRetries: number
   private readonly rateLimitBackoffMs: number
+  private onLaunchPrepared?: (ctx: LaunchContext) => void
+  private onGenerationEnded?: (assignmentId: string, generation: number) => void
   private readonly poolBackoffUntil = new Map<PoolKey, number>()
   private settings: HostRoutingSettings
   private policy: Policy
@@ -194,6 +198,8 @@ export class Domain {
     this.landingGate = options.landingGate ?? (async () => ({ passed: true }))
     this.maxGateRetries = options.maxGateRetries ?? 1
     this.rateLimitBackoffMs = options.rateLimitBackoffMs ?? 15_000
+    this.onLaunchPrepared = options.onLaunchPrepared
+    this.onGenerationEnded = options.onGenerationEnded
     this.policy = defaultPolicy()
     this.store = new Store(options.dbPath, this.now)
     this.db = this.store.db
@@ -229,6 +235,27 @@ export class Domain {
 
   markPoolRateLimited(poolKey: PoolKey, backoffMs = this.rateLimitBackoffMs): void {
     this.poolBackoffUntil.set(poolKey, this.clockMs() + backoffMs)
+  }
+
+  isPoolRateLimited(poolKey: PoolKey): boolean {
+    const until = this.poolBackoffUntil.get(poolKey) ?? 0
+    return this.clockMs() < until
+  }
+
+  setWorkerEndpoint(workerMcpUrl: string): void {
+    this.workerMcpUrl = workerMcpUrl
+  }
+
+  setLaunchLifecycleHandlers(handlers: {
+    onLaunchPrepared?: (ctx: LaunchContext) => void
+    onGenerationEnded?: (assignmentId: string, generation: number) => void
+  }): void {
+    this.onLaunchPrepared = handlers.onLaunchPrepared
+    this.onGenerationEnded = handlers.onGenerationEnded
+  }
+
+  setLandingGate(gate: LandingGateCheck): void {
+    this.landingGate = gate
   }
 
   private normalizeWorkspace(path: string): string {
@@ -796,6 +823,7 @@ export class Domain {
         workerMcpUrl: this.workerMcpUrl,
         workerTokenPath: join(this.tokenDir, `${row.id}-${assignment.id}-g${generation}.token`),
       }
+      this.onLaunchPrepared?.(ctx)
       return {
         ticketId: row.id,
         poolKey: row.poolKey,
@@ -925,6 +953,7 @@ export class Domain {
         return this.view(row)
       }
       this.store.releaseLease(row.id, assignmentId)
+      this.onGenerationEnded?.(assignmentId, generation)
       if (isRateLimit429) {
         this.markPoolRateLimited(poolKey)
         this.store.updateTicketIndex({
@@ -1359,6 +1388,7 @@ export class Domain {
         )
       }
       this.store.releaseLease(row.id, assignmentId)
+      this.onGenerationEnded?.(assignmentId, generation)
       this.store.updateTicketIndex({
         ...row,
         status: target,
@@ -1846,6 +1876,7 @@ export class Domain {
       this.engine.reply({ purpose: 'result', ticketId: core.id, text: finalSummary })
       this.store.saveWorkerHandle({ ...currentHandle, status: 'completed', endedAt: at })
       this.store.releaseLease(fresh.id)
+      this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
       this.store.updateTicketIndex({
         ...fresh,
         status: 'completed',
