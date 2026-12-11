@@ -395,19 +395,27 @@ async function mountPanel(coordinator: CoordinatorServer, client: McpClient) {
     }
   }
 
+  let pollFn: (() => void) | null = null
+  const docObj: {
+    activeElement: { tagName: string } | null
+    getElementById: () => FakeElement
+    createElement: (tag: string) => FakeElement
+    documentElement: { scrollHeight: number; style: { setProperty: (key: string, value: string) => void } }
+  } = {
+    activeElement: null,
+    getElementById: () => root,
+    createElement: (tag: string) => new FakeElement(tag),
+    documentElement: { scrollHeight: 640, style: { setProperty: (key: string, value: string) => { rootStyle[key] = value } } },
+  }
   const sandbox = {
-    document: {
-      getElementById: () => root,
-      createElement: (tag: string) => new FakeElement(tag),
-      documentElement: { scrollHeight: 640, style: { setProperty: (key: string, value: string) => { rootStyle[key] = value } } },
-    },
+    document: docObj,
     window: {
       parent: { postMessage: (message: RpcMessage) => { outbound.push(message); void respond(message) } },
       addEventListener: (type: string, listener: (event: { data: unknown }) => void) => {
         if (type === 'message') messageListeners.push(listener)
       },
     },
-    setInterval: () => 0,
+    setInterval: (fn: () => void) => { pollFn = fn; return 0 },
   }
   const script = /<script>([\s\S]*)<\/script>/.exec(renderPanelHtml())![1]!
   vm.runInNewContext(script, sandbox)
@@ -419,7 +427,17 @@ async function mountPanel(coordinator: CoordinatorServer, client: McpClient) {
     }
   }
   await settle()
-  return { root, rootStyle, outbound, toolCalls, deliver, settle, coordinator }
+  return {
+    root,
+    rootStyle,
+    outbound,
+    toolCalls,
+    deliver,
+    settle,
+    coordinator,
+    triggerPoll: () => { pollFn?.() },
+    setActiveElement: (el: { tagName: string } | null) => { docObj.activeElement = el },
+  }
 }
 
 test('5. 面板 SEP-1865 握手、(surface, workspace) 过滤、--all、无目录会话徽标、接管命令、控制/展开/Attention 审批与 Outbox 回执', async () => {
@@ -767,6 +785,108 @@ test('8. Token 用量解析/跨代次累加、CLI/面板/events.sock 展示与�
       assert.equal(coordinator.domain.getAutoRoutePolicy().surfaces['codex-cli'], 'passthrough')
 
       reader.socket.destroy()
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('9. Swarm 风格面板：4 Tab 切换、KPI 手风琴折叠、并发池跳转过滤、相同快照防重绘与轮询焦点保护', async () => {
+  await withTempDir(async dir => {
+    const { coordinator, adapter } = await startCoordinator(dir)
+    try {
+      const appClient = await openMcpClient(coordinator, { 'x-super-agent-surface': 'agy-app', 'x-super-agent-client-session': 'swarm-tab-1' })
+      const cliClient = await openMcpClient(coordinator, { 'x-super-agent-surface': 'agy-cli', 'x-super-agent-client-session': 'swarm-cli-1' })
+      const appTicket = await submitTicket(appClient, { surface: 'agy-app', clientSessionId: 'swarm-tab-1', title: 'App 调研工单', workspace: NO_WORKSPACE })
+      const cliTicket = await submitTicket(cliClient, { surface: 'agy-cli', clientSessionId: 'swarm-cli-1', title: 'CLI 执行工单', workspace: NO_WORKSPACE })
+      const workerToken = workerTokenOf(adapter, appTicket.assignmentId)
+      await callWorker(coordinator, workerToken, 'sa_worker_attention', { kind: 'approval', prompt: '允许执行验收脚本？', options: ['allow', 'deny'] })
+
+      const hostClient = await openMcpClient(coordinator)
+      const panel = await mountPanel(coordinator, hostClient)
+      const tabKeys = ['overview', 'tickets', 'sessions', 'outbox'] as const
+
+      const assertActiveTab = (expected: typeof tabKeys[number]) => {
+        for (const key of tabKeys) {
+          const tabBtn = panel.root.byAttr('data-tab', key)[0]!
+          const tabPanel = panel.root.byAttr('data-tab-panel', key)[0]!
+          assert.equal(tabBtn.attrs['data-active'], key === expected ? 'true' : 'false', `tab ${key} data-active`)
+          assert.equal(tabPanel.attrs['data-tab-hidden'], key === expected ? 'false' : 'true', `panel ${key} data-tab-hidden`)
+        }
+      }
+
+      assertActiveTab('overview')
+      assert.equal(panel.root.byAttr('data-role', 'policy-bar').length, 1)
+      assert.equal(panel.root.byAttr('data-role', 'kpi-summary').length, 1)
+      assert.equal(panel.root.byAttr('data-role', 'pools').length, 1)
+      assert.equal(panel.root.byAttr('data-role', 'filters').length, 1)
+      assert.equal(panel.root.byAttr('data-ticket-id', appTicket.id).length, 1)
+      assert.equal(panel.root.byAttr('data-ticket-id', cliTicket.id).length, 1)
+
+      const topbarBeforeTab = panel.root.byAttr('data-role', 'topbar')[0]!
+      const tabBarBeforeTab = panel.root.byAttr('data-role', 'tab-bar')[0]!
+      for (const nextTab of ['tickets', 'sessions', 'outbox', 'overview'] as const) {
+        panel.root.byAttr('data-tab', nextTab)[0]!.fire('click')
+        assertActiveTab(nextTab)
+      }
+      assert.equal(panel.root.byAttr('data-role', 'topbar')[0], topbarBeforeTab, '切 Tab 不得重建顶栏 DOM')
+      assert.equal(panel.root.byAttr('data-role', 'tab-bar')[0], tabBarBeforeTab, '切 Tab 不得重建 Tab 栏 DOM')
+
+      const kpiToggle = panel.root.byAttr('data-action', 'toggle-kpi')[0]!
+      const kpiSummary = panel.root.byAttr('data-role', 'kpi-summary')[0]!
+      assert.equal(kpiSummary.attrs['data-collapsed'], 'true')
+      kpiToggle.fire('click')
+      assert.equal(kpiSummary.attrs['data-collapsed'], 'false', '首次点击展开 KPI 摘要')
+      assert.equal(kpiToggle.attrs['data-collapsed'], 'false')
+      kpiToggle.fire('click')
+      assert.equal(kpiSummary.attrs['data-collapsed'], 'true', '再次点击收起 KPI 摘要')
+      assert.equal(panel.root.byAttr('data-role', 'topbar')[0], topbarBeforeTab, '折叠 KPI 不得重建整棵 DOM')
+
+      panel.root.byAttr('data-action', 'jump-attentions')[0]!.fire('click')
+      assertActiveTab('tickets')
+      panel.root.byAttr('data-tab', 'overview')[0]!.fire('click')
+      assertActiveTab('overview')
+
+      panel.root.byAttr('data-pool', 'agy-cli')[0]!.fire('click')
+      await panel.settle()
+      assertActiveTab('tickets')
+      assert.deepEqual(panel.toolCalls.at(-1), { name: 'sa_status', arguments: { surface: 'agy-cli' } })
+      assert.equal(panel.root.byAttr('data-role', 'surface-filter')[0]!.value, 'agy-cli')
+      assert.deepEqual(panel.root.find(el => 'data-ticket-id' in el.attrs).map(el => el.attrs['data-ticket-id']), [cliTicket.id])
+
+      const sameSnapshot = {
+        policy: coordinator.domain.getAutoRoutePolicy(),
+        tickets: [{ id: 'T-SNAP', poolKey: 'agy-app', surface: 'agy-app', workspace: NO_WORKSPACE, title: '稳态工单', status: 'running' }],
+        pools: [
+          { poolKey: 'agy-app', maxWorkers: 8, activeSlots: 1, queuedCount: 0, rateLimited: false },
+          { poolKey: 'agy-cli', maxWorkers: 8, activeSlots: 0, queuedCount: 0, rateLimited: false },
+          { poolKey: 'codex-cli', maxWorkers: 8, activeSlots: 0, queuedCount: 0, rateLimited: false },
+        ],
+        attentions: [],
+        outbox: [],
+        routerSessions: [],
+        workspaces: [NO_WORKSPACE],
+      }
+      panel.deliver({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: sameSnapshot } })
+      const topbarSnap = panel.root.byAttr('data-role', 'topbar')[0]!
+      const tabBarSnap = panel.root.byAttr('data-role', 'tab-bar')[0]!
+      const timeSnap = panel.root.byAttr('data-role', 'updated-at')[0]!
+
+      panel.deliver({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: JSON.parse(JSON.stringify(sameSnapshot)) } })
+      assert.equal(panel.root.byAttr('data-role', 'topbar')[0], topbarSnap, '相同快照重复投递应复用顶栏实例')
+      assert.equal(panel.root.byAttr('data-role', 'tab-bar')[0], tabBarSnap, '相同快照重复投递应复用 Tab 栏实例')
+      assert.equal(panel.root.byAttr('data-role', 'updated-at')[0], timeSnap, '相同快照应仅原地更新时间节点')
+
+      panel.setActiveElement({ tagName: 'INPUT' })
+      panel.triggerPoll()
+      await panel.settle()
+      assert.equal(panel.root.byAttr('data-role', 'topbar')[0], topbarSnap, '输入框聚焦时后台轮询不得重建 DOM')
+      assert.equal(panel.root.byAttr('data-ticket-id', 'T-SNAP').length, 1, '焦点保护期间保留当前视图')
+
+      panel.setActiveElement(null)
+      panel.triggerPoll()
+      await panel.settle()
+      assert.equal(panel.root.byAttr('data-ticket-id', cliTicket.id).length, 1, '失焦后下一次后台轮询应正常刷新最新快照')
     } finally {
       await coordinator.stop()
     }
