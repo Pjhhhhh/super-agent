@@ -604,7 +604,7 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
 
 test('12. router-mcp-bridge stdio 桥接零明文转发 initialize / tools/list / resources/read / sa_status', async () => {
   await withTempDir(async dir => {
-    const homeDir = join(dir, 'home')
+    const homeDir = join(dir, '.local', 'state', 'super-agent')
     const paths = resolvePaths({ homeDir })
     const server = new CoordinatorServer({
       paths,
@@ -614,8 +614,10 @@ test('12. router-mcp-bridge stdio 桥接零明文转发 initialize / tools/list 
     })
     await server.start()
     const bridgePath = resolve(process.cwd(), 'bin/router-mcp-bridge.mjs')
-    const bridge = spawn(process.execPath, [bridgePath, '--surface', 'codex-cli', '--home', homeDir], {
-      env: { ...process.env, SUPER_AGENT_HOME: homeDir },
+    const bridgeEnv: NodeJS.ProcessEnv = { ...process.env, HOME: dir }
+    delete bridgeEnv.SUPER_AGENT_HOME
+    const bridge = spawn(process.execPath, [bridgePath, '--surface', 'codex-cli'], {
+      env: bridgeEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
 
