@@ -3,16 +3,19 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
+  NO_WORKSPACE_SCOPE,
+  isNoWorkspace,
   parseAccessMode,
   parseAgentRole,
   parsePoolKey,
+  poolSupportsNoWorkspace,
   type PoolKey,
   type TaskInput,
 } from './contracts.ts'
 import { Domain } from './domain.ts'
 import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents } from './launchd.ts'
-import { resolvePaths } from './paths.ts'
+import { isLoopbackLsAddress, resolvePaths, saveAgyAppEndpointInfo } from './paths.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { Watchdog } from './watchdog.ts'
 
@@ -29,6 +32,7 @@ interface ParsedCliArgs {
 
 const BOOLEAN_FLAGS = new Set([
   '--no-load',
+  '--no-workspace',
   '--all',
   '--allow',
   '--deny',
@@ -261,9 +265,9 @@ function usage(): string {
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
     '  watchdog [--once] [--home D] [--settings P]  执行休眠鲁棒 Watchdog 巡检与对账',
     '  rex                             启动只读 Rex 分屏观察器（Ticket 07 / M4 待落地）',
-    '  status [--workspace D] [--surface S] [--all]  查看工单与池态势',
+    '  status [--workspace D | --no-workspace] [--surface S] [--all]  查看工单与池态势',
     '  read <ref> [--offset N] [--limit N]           分页查看事件/工单/证据详情',
-    '  submit --workspace D --message M [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S]',
+    '  submit [--workspace D | --no-workspace] --message M [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S]',
     '  follow <ticketId> --text T [--mode write|live_read|exclusive_exec]',
     '  pause <ticketId>                暂停工单',
     '  cancel <ticketId>               取消工单',
@@ -282,6 +286,20 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   const parsed = parseCliArgs(rest)
   const homeOverride = parsed.flags.get('--home')
   const settingsOverride = parsed.flags.get('--settings')
+
+  const envLsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
+  const envCsrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
+  if (envLsAddress && envCsrfToken && isLoopbackLsAddress(envLsAddress)) {
+    try {
+      const envProjectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim()
+      saveAgyAppEndpointInfo(resolvePaths({ homeDir: homeOverride }).agyAppEndpointPath, {
+        address: envLsAddress,
+        csrfToken: envCsrfToken,
+        workspaceDir: process.cwd(),
+        ...(envProjectId ? { projectId: envProjectId } : {}),
+      })
+    } catch {}
+  }
 
   if (command === 'daemon') {
     const portRaw = parsed.flags.get('--port')
@@ -351,13 +369,29 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'status') {
-    const workspace = parsed.flags.get('--workspace')
+    const noWorkspace = parsed.booleans.has('--no-workspace')
+    const rawWorkspace = parsed.flags.get('--workspace')
     const surfaceRaw = parsed.flags.get('--surface')
     const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
     const all = parsed.booleans.has('--all')
+    if (noWorkspace && rawWorkspace !== undefined) {
+      throw new Error('--no-workspace 与 --workspace 不能同时指定')
+    }
+    if (noWorkspace && all) {
+      throw new Error('--no-workspace 与 --all 不能同时指定')
+    }
+    if (rawWorkspace !== undefined && !rawWorkspace.trim()) {
+      throw new Error('工作目录 不能为空')
+    }
+    const workspace = noWorkspace ? NO_WORKSPACE_SCOPE : rawWorkspace
+    const filterArgs = {
+      ...(workspace !== undefined ? { workspace } : {}),
+      ...(surface !== undefined ? { surface } : {}),
+      ...(all ? { all: true } : {}),
+    }
     const conn = loadDaemonConnection(homeOverride)
     if (conn) {
-      const result = await callRouterMcpTool(conn, 'sa_status', { workspace, surface, all }, surface)
+      const result = await callRouterMcpTool(conn, 'sa_status', filterArgs, surface)
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
       return
     }
@@ -365,7 +399,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
     const domain = new Domain({ dbPath: paths.dbPath, settings })
     try {
-      const tickets = domain.list(all ? { all: true } : { workspace, surface })
+      const tickets = domain.list(all ? { all: true } : filterArgs)
       process.stdout.write(`${JSON.stringify({ tickets, offline: true }, null, 2)}\n`)
     } finally {
       domain.close()
@@ -399,13 +433,30 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (!conn) throw new Error('Coordinator 守护进程未运行，请先执行 super-agent daemon')
 
   if (command === 'submit') {
-    const workspace = parsed.flags.get('--workspace') ?? process.cwd()
+    const noWorkspace = parsed.booleans.has('--no-workspace')
+    const rawWorkspace = parsed.flags.get('--workspace')
+    if (noWorkspace && rawWorkspace !== undefined) {
+      throw new Error('--no-workspace 与 --workspace 不能同时指定')
+    }
+    if (rawWorkspace !== undefined && !rawWorkspace.trim()) {
+      throw new Error('工作目录 不能为空')
+    }
+    const isNoWs = noWorkspace || (rawWorkspace !== undefined && isNoWorkspace(rawWorkspace.trim()))
+    const workspace = isNoWs ? NO_WORKSPACE_SCOPE : (rawWorkspace ?? process.cwd())
     const message = parsed.flags.get('--message') ?? ''
     const title = parsed.flags.get('--title') ?? message.slice(0, 48)
-    const mode = parseAccessMode(parsed.flags.get('--mode') ?? 'write')
+    const modeRaw = parsed.flags.get('--mode')
+    const mode = parseAccessMode(modeRaw ?? (isNoWs ? 'live_read' : 'write'))
+    if (isNoWs && mode !== 'live_read') {
+      throw new Error('无目录会话仅支持 --mode live_read')
+    }
     const role = parseAgentRole(parsed.flags.get('--role') ?? 'worker')
     const surfaceRaw = parsed.flags.get('--surface')
-    const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
+    const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
+    const surface: PoolKey = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : settings.defaultSurface
+    if (isNoWs && !poolSupportsNoWorkspace(surface)) {
+      throw new Error(`无目录会话仅支持 agy-app 或 agy-cli；当前 surface 为 ${surface}，请显式指定 --surface agy-app 或 --surface agy-cli`)
+    }
     const clientSessionId = parsed.flags.get('--session') ?? `cli-${process.pid}`
     const task: TaskInput = {
       title,
@@ -416,7 +467,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const result = await callRouterMcpTool(
       conn,
       'sa_submit',
-      { opId: randomUUID(), workspace, message, tasks: [task], ...(surface ? { surface } : {}), clientSessionId },
+      { opId: randomUUID(), workspace, message, tasks: [task], surface, clientSessionId },
       surface,
       clientSessionId,
     )

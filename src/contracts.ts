@@ -5,6 +5,23 @@ import type { ReplyStatus } from '../vendor/deepseek/core/ports.ts'
 export const POOL_KEYS = ['agy-app', 'agy-cli', 'codex-cli'] as const
 export type PoolKey = (typeof POOL_KEYS)[number]
 
+export const NO_WORKSPACE_SCOPE = 'sa:no-workspace' as const
+export type NoWorkspaceScope = typeof NO_WORKSPACE_SCOPE
+
+export function isNoWorkspace(value: unknown): value is NoWorkspaceScope {
+  return value === NO_WORKSPACE_SCOPE
+}
+
+export const POOL_SUPPORTS_NO_WORKSPACE: Readonly<Record<PoolKey, boolean>> = {
+  'agy-app': true,
+  'agy-cli': true,
+  'codex-cli': false,
+}
+
+export function poolSupportsNoWorkspace(pool: PoolKey): boolean {
+  return POOL_SUPPORTS_NO_WORKSPACE[pool]
+}
+
 export type AdapterKind = 'agy-app' | 'agy-cli' | 'codex-app-server' | 'memory'
 export type AccessMode = 'live_read' | 'exclusive_exec' | 'write'
 export type AgentRole = 'router' | 'worker' | 'reviewer' | 'watchdog'

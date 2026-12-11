@@ -1,8 +1,10 @@
 /** @author Pjh 单例 Coordinator 环回 Streamable HTTP MCP 服务端、双端点鉴权、2 秒防抖合并与守护进程生命周期。 */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { dirname } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { AgyAppAdapter } from './adapters/agy-app.ts'
+import { AgyCliAdapter } from './adapters/agy-cli.ts'
 import {
   isPoolKey,
   parseAccessMode,
@@ -20,8 +22,15 @@ import {
   type PoolKey,
   type TaskInput,
 } from './contracts.ts'
-import { Domain, type DispatchSummary } from './domain.ts'
-import { ensurePaths, loadOrCreateAuthToken, resolvePaths, type SuperAgentPaths } from './paths.ts'
+import { Domain, type DispatchSummary, type ReportInput } from './domain.ts'
+import {
+  ensurePaths,
+  isLoopbackLsAddress,
+  loadOrCreateAuthToken,
+  resolvePaths,
+  saveAgyAppEndpointInfo,
+  type SuperAgentPaths,
+} from './paths.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.ts'
 
@@ -35,6 +44,7 @@ interface JsonRpcRequest {
 interface RouterSession {
   readonly id: string
   channel?: ChannelContext
+  pendingClientSessionId?: string
   readonly sseClients: Set<ServerResponse>
 }
 
@@ -80,13 +90,20 @@ const ROUTER_TOOLS = [
     description: '向 Coordinator 提交新工单并按来源入口分池拆单',
     inputSchema: {
       type: 'object',
-      required: ['workspace', 'message', 'tasks'],
+      required: ['message', 'tasks'],
       properties: {
         opId: { type: 'string' },
-        workspace: { type: 'string' },
+        workspace: {
+          type: 'string',
+          description: '目标工作目录路径；agy-app 与 agy-cli 无目录会话可省略或传 "sa:no-workspace"',
+        },
         repoCommonDir: { type: 'string' },
         message: { type: 'string' },
-        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
+        surface: {
+          type: 'string',
+          enum: ['agy-app', 'agy-cli', 'codex-cli'],
+          description: '发起端标识（未设置 x-super-agent-surface 头时必传）',
+        },
         clientSessionId: { type: 'string' },
         tasks: { type: 'array', items: { type: 'object' } },
       },
@@ -353,7 +370,10 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     const deps = Array.isArray(obj.dependencies)
       ? obj.dependencies.filter((d): d is string => typeof d === 'string')
       : undefined
-    const targetPool = isPoolKey(obj.targetPool) ? obj.targetPool : undefined
+    const targetPool = obj.targetPool !== undefined ? parsePoolKey(obj.targetPool, 'targetPool') : undefined
+    if (obj.isolateWorktree !== undefined && typeof obj.isolateWorktree !== 'boolean') {
+      throw new Error('isolateWorktree 必须为布尔值')
+    }
     const mode: AccessMode | 'read' = obj.mode === 'read' ? 'read' : parseAccessMode(obj.mode ?? 'live_read')
     const role = obj.role === 'analysis' ? 'analysis' : parseAgentRole(obj.role ?? 'worker')
     const gitDeliveryMode = obj.gitDeliveryMode !== undefined ? parseGitDeliveryMode(obj.gitDeliveryMode) : undefined
@@ -365,7 +385,7 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
       role,
       ...(deps !== undefined ? { dependencies: deps } : {}),
       ...(targetPool !== undefined ? { targetPool } : {}),
-      ...(typeof obj.isolateWorktree === 'boolean' ? { isolateWorktree: obj.isolateWorktree } : {}),
+      ...(obj.isolateWorktree !== undefined ? { isolateWorktree: obj.isolateWorktree } : {}),
       ...(gitDeliveryMode !== undefined ? { gitDeliveryMode } : {}),
     }
   })
@@ -391,6 +411,9 @@ export class CoordinatorServer {
   private readonly watchdogIntervalMs: number | null
   private watchdogTimer: ReturnType<typeof setInterval> | null = null
   private watchdogInFlight: Promise<WatchdogReport> | null = null
+  private activeDispatch: Promise<DispatchSummary> | null = null
+  private queuedDispatch: Promise<DispatchSummary> | null = null
+  private readonly pendingVerifications = new Set<Promise<void>>()
   private stopped = false
   private server: Server | null = null
   private boundPort = 0
@@ -401,7 +424,12 @@ export class CoordinatorServer {
     ensurePaths(this.paths)
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath())
-    this.adapters = options.adapters ?? {}
+    this.adapters = options.adapters !== undefined
+      ? { ...options.adapters }
+      : {
+          'agy-app': new AgyAppAdapter({ paths: this.paths }),
+          'agy-cli': new AgyCliAdapter({ paths: this.paths }),
+        }
     this.coalesceMs = options.coalesceMs ?? 2000
     this.allowOrigins = normalizeLocalOrigins(options.allowOrigins)
     this.panelHtmlProvider = options.panelHtmlProvider ?? (() => DEFAULT_PANEL_HTML)
@@ -420,6 +448,9 @@ export class CoordinatorServer {
       onLaunchPrepared: ctx => this.issueWorkerToken(ctx),
       onGenerationEnded: (assignmentId, generation) => this.revokeWorkerToken(assignmentId, generation),
     })
+    for (const adapter of Object.values(this.adapters)) {
+      if (adapter) this.bindAgyCliVerifyingCheck(adapter)
+    }
     this.watchdog = new Watchdog({
       domain: this.domain,
       adapters: this.adapters,
@@ -434,8 +465,53 @@ export class CoordinatorServer {
   get mcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp` }
   get workerMcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp/worker` }
 
+  private bindAgyCliVerifyingCheck(adapter: HostWorkerAdapter): void {
+    if (adapter instanceof AgyCliAdapter && !adapter.hasExplicitVerifyingCheck()) {
+      adapter.setVerifyingCheck(assignmentId => {
+        const h = this.domain.store.getWorkerHandle(assignmentId)
+        const t = h ? this.domain.store.getTicketIndex(h.ticketId) : undefined
+        return t?.status === 'verifying' && t.activeAssignmentId === assignmentId
+      })
+    }
+  }
+
   registerAdapter(kind: AdapterKind, adapter: HostWorkerAdapter): void {
+    this.bindAgyCliVerifyingCheck(adapter)
     this.adapters[kind] = adapter
+  }
+
+  async waitForPendingVerifications(): Promise<void> {
+    while (this.pendingVerifications.size > 0) {
+      await Promise.allSettled([...this.pendingVerifications])
+    }
+  }
+
+  private restoreActiveWorkerTokens(): void {
+    const keepFiles = new Set<string>()
+    const activeStatuses = new Set(['launching', 'running', 'waiting', 'verifying'])
+    for (const row of this.domain.store.listTicketIndices()) {
+      if (!activeStatuses.has(row.status) || !row.activeAssignmentId || row.activeGeneration <= 0) {
+        continue
+      }
+      const expectedPath = this.domain.workerTokenPathFor(row.id, row.activeAssignmentId, row.activeGeneration)
+      if (!existsSync(expectedPath)) continue
+      const rawToken = readFileSync(expectedPath, 'utf8').trim()
+      if (!rawToken) continue
+      const tokenHash = sha256Hex(rawToken)
+      this.workerTokens.set(tokenHash, {
+        tokenHash,
+        tokenPath: expectedPath,
+        ticketId: row.id,
+        assignmentId: row.activeAssignmentId,
+        generation: row.activeGeneration,
+      })
+      this.assignmentTokenIndex.set(this.assignmentKey(row.activeAssignmentId, row.activeGeneration), tokenHash)
+      keepFiles.add(basename(expectedPath))
+    }
+    for (const entry of readdirSync(this.paths.workerTokenDir)) {
+      if (!entry.endsWith('.token') || keepFiles.has(entry)) continue
+      try { unlinkSync(join(this.paths.workerTokenDir, entry)) } catch {}
+    }
   }
 
   private assignmentKey(assignmentId: string, generation: number): string {
@@ -558,6 +634,7 @@ export class CoordinatorServer {
       this.writeDaemonInfo(this.boundPort)
       this.stopped = false
       await this.domain.reconcileStartup(this.adapters)
+      this.restoreActiveWorkerTokens()
       if (this.watchdogIntervalMs !== null && this.watchdogIntervalMs > 0) {
         this.watchdogTimer = setInterval(() => {
           void this.runWatchdogTick().catch(() => {})
@@ -589,6 +666,13 @@ export class CoordinatorServer {
       clearInterval(this.watchdogTimer)
       this.watchdogTimer = null
     }
+    await this.waitForPendingVerifications()
+    if (this.activeDispatch) {
+      try { await this.activeDispatch } catch {}
+    }
+    if (this.queuedDispatch) {
+      try { await this.queuedDispatch } catch {}
+    }
     if (this.watchdogInFlight) {
       try { await this.watchdogInFlight } catch {}
     }
@@ -602,10 +686,8 @@ export class CoordinatorServer {
       session.sseClients.clear()
     }
     this.sessions.clear()
-    for (const keyStr of [...this.assignmentTokenIndex.keys()]) {
-      const [assignmentId, genRaw] = keyStr.split(':')
-      if (assignmentId && genRaw) this.revokeWorkerToken(assignmentId, Number(genRaw))
-    }
+    this.workerTokens.clear()
+    this.assignmentTokenIndex.clear()
     if (this.server) {
       const s = this.server
       this.server = null
@@ -623,13 +705,33 @@ export class CoordinatorServer {
     this.domain.close()
   }
 
-  async runDispatchTick(): Promise<DispatchSummary> {
+  private async executeSingleDispatchTick(): Promise<DispatchSummary> {
     const summary = await this.domain.dispatchTick(this.adapters)
-    this.drainOutbox()
-    if (summary.launched.length || summary.delivered.length || summary.stopped.length) {
-      this.onTicketChanged?.({ type: 'dispatch.tick', data: summary })
+    if (!this.stopped) {
+      this.drainOutbox()
+      if (summary.launched.length || summary.delivered.length || summary.stopped.length) {
+        this.onTicketChanged?.({ type: 'dispatch.tick', data: summary })
+      }
     }
     return summary
+  }
+
+  async runDispatchTick(): Promise<DispatchSummary> {
+    if (!this.activeDispatch) {
+      this.activeDispatch = this.executeSingleDispatchTick().finally(() => {
+        this.activeDispatch = null
+      })
+      return this.activeDispatch
+    }
+    if (!this.queuedDispatch) {
+      this.queuedDispatch = this.activeDispatch
+        .catch(() => {})
+        .then(() => {
+          this.queuedDispatch = null
+          return this.runDispatchTick()
+        })
+    }
+    return this.queuedDispatch
   }
 
   async runWatchdogTick(): Promise<WatchdogReport> {
@@ -788,16 +890,34 @@ export class CoordinatorServer {
     }
 
     if (method === 'initialize') {
+      const lsAddr = typeof req.headers['x-antigravity-ls-address'] === 'string'
+        ? req.headers['x-antigravity-ls-address'].trim()
+        : ''
+      const lsCsrf = typeof req.headers['x-antigravity-csrf-token'] === 'string'
+        ? req.headers['x-antigravity-csrf-token'].trim()
+        : ''
+      const lsProjectId = typeof req.headers['x-antigravity-project-id'] === 'string'
+        ? req.headers['x-antigravity-project-id'].trim()
+        : undefined
+      if (lsAddr && lsCsrf && isLoopbackLsAddress(lsAddr)) {
+        try {
+          saveAgyAppEndpointInfo(this.paths.agyAppEndpointPath, {
+            address: lsAddr,
+            csrfToken: lsCsrf,
+            ...(lsProjectId ? { projectId: lsProjectId } : {}),
+          })
+        } catch {}
+      }
+
       const sessionId = randomUUID()
       const headerSurface = req.headers['x-super-agent-surface']
       const headerClientId = req.headers['x-super-agent-client-session']
       let boundChannel: ChannelContext | undefined
-      if (headerSurface !== undefined || headerClientId !== undefined) {
+      let pendingClientSessionId: string | undefined
+      if (headerSurface !== undefined) {
         let surface: PoolKey
         try {
-          surface = headerSurface !== undefined
-            ? parsePoolKey(headerSurface, 'x-super-agent-surface')
-            : this.domain.getSettings().defaultSurface
+          surface = parsePoolKey(headerSurface, 'x-super-agent-surface')
         } catch (error) {
           sendJson(res, 400, rpcErr(rpcReq.id, -32602, error instanceof Error ? error.message : String(error)))
           return
@@ -806,10 +926,13 @@ export class CoordinatorServer {
           ? headerClientId.trim()
           : sessionId
         boundChannel = { surface, clientSessionId }
+      } else if (typeof headerClientId === 'string' && headerClientId.trim()) {
+        pendingClientSessionId = headerClientId.trim()
       }
       this.sessions.set(sessionId, {
         id: sessionId,
         channel: boundChannel,
+        pendingClientSessionId,
         sseClients: new Set(),
       })
       sendJson(res, 200, rpcOk(rpcReq.id, {
@@ -881,11 +1004,10 @@ export class CoordinatorServer {
     sendJson(res, 200, rpcErr(rpcReq.id, -32601, `未知 MCP 方法: ${method}`))
   }
 
-  private resolveSessionChannel(
-    session: RouterSession,
-    args: Record<string, unknown>,
-    bindDefault: boolean,
-  ): ChannelContext | undefined {
+  private parseChannelArgs(args: Record<string, unknown>): {
+    requestedSurface?: PoolKey
+    requestedClient?: string
+  } {
     const requestedSurface = args.surface !== undefined ? parsePoolKey(args.surface, 'surface') : undefined
     let requestedClient: string | undefined
     if (args.clientSessionId !== undefined) {
@@ -894,38 +1016,80 @@ export class CoordinatorServer {
       }
       requestedClient = args.clientSessionId.trim()
     }
+    return { requestedSurface, requestedClient }
+  }
 
+  private assertChannelConsistent(
+    bound: ChannelContext,
+    requestedSurface?: PoolKey,
+    requestedClient?: string,
+  ): void {
+    if (requestedSurface !== undefined && requestedSurface !== bound.surface) {
+      throw new Error(`会话已绑定 ${bound.surface}，禁止伪造切换至 ${requestedSurface}`)
+    }
+    if (requestedClient !== undefined && requestedClient !== bound.clientSessionId) {
+      throw new Error('会话已绑定 clientSessionId，禁止在同一 MCP 会话内冒用其他窗口标识')
+    }
+  }
+
+  private resolveSessionChannel(
+    session: RouterSession,
+    args: Record<string, unknown>,
+  ): ChannelContext | undefined {
+    const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
     if (session.channel) {
-      if (requestedSurface !== undefined && requestedSurface !== session.channel.surface) {
-        throw new Error(`会话已绑定 ${session.channel.surface}，禁止伪造切换至 ${requestedSurface}`)
-      }
-      if (requestedClient !== undefined && requestedClient !== session.channel.clientSessionId) {
-        throw new Error('会话已绑定 clientSessionId，禁止在同一 MCP 会话内冒用其他窗口标识')
-      }
+      this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
       return session.channel
     }
-
-    if (!bindDefault && requestedSurface === undefined && requestedClient === undefined) {
+    if (requestedSurface === undefined) {
+      if (requestedClient !== undefined) {
+        session.pendingClientSessionId = requestedClient
+      }
       return undefined
     }
-    const defaultSurface = this.domain.getSettings().defaultSurface
     session.channel = {
-      surface: requestedSurface ?? defaultSurface,
-      clientSessionId: requestedClient ?? session.id,
+      surface: requestedSurface,
+      clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.id,
     }
     this.flushPendingForSession(session)
     return session.channel
   }
 
-  private bindSessionChannel(session: RouterSession, args: Record<string, unknown>): ChannelContext {
-    return this.resolveSessionChannel(session, args, true)!
+  private peekSubmitChannel(session: RouterSession, args: Record<string, unknown>): ChannelContext {
+    const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
+    if (session.channel) {
+      this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
+      return session.channel
+    }
+    if (requestedSurface === undefined) {
+      throw new Error(
+        '当前 MCP 会话未绑定接入端（surface）；请在 sa_submit 参数中显式传入 surface（agy-app | agy-cli | codex-cli），或在请求头设置 x-super-agent-surface',
+      )
+    }
+    return {
+      surface: requestedSurface,
+      clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.id,
+    }
   }
 
   private buildPanelStructuredContent(args: Record<string, unknown>, sessionChannel?: ChannelContext) {
     const all = args.all === true
     const surface: PoolKey | undefined = isPoolKey(args.surface) ? args.surface : sessionChannel?.surface
-    const workspace = typeof args.workspace === 'string' && args.workspace.trim() ? args.workspace.trim() : undefined
-    const tickets = this.domain.list(all ? { all: true } : { workspace, surface })
+    let workspace: string | undefined
+    if (args.workspace !== undefined && args.workspace !== null) {
+      if (typeof args.workspace !== 'string' || !args.workspace.trim()) {
+        throw new Error('工作目录 不能为空')
+      }
+      workspace = args.workspace.trim()
+    }
+    const tickets = this.domain.list(
+      all
+        ? { all: true }
+        : {
+            ...(workspace !== undefined ? { workspace } : {}),
+            ...(surface !== undefined ? { surface } : {}),
+          },
+    )
     const allTickets = this.domain.list({ all: true })
     const settings = this.domain.getSettings()
     const pools = (['agy-app', 'agy-cli', 'codex-cli'] as const).map(poolKey => ({
@@ -953,15 +1117,28 @@ export class CoordinatorServer {
     const args = asObj(params.arguments)
 
     if (name === 'sa_submit') {
-      const channel = this.bindSessionChannel(session, args)
+      if (args.workspace !== undefined && args.workspace !== null && typeof args.workspace !== 'string') {
+        throw new Error('workspace 必须为字符串')
+      }
+      if (args.repoCommonDir !== undefined && args.repoCommonDir !== null && typeof args.repoCommonDir !== 'string') {
+        throw new Error('repoCommonDir 必须为字符串')
+      }
+      const candidateChannel = this.peekSubmitChannel(session, args)
+      const tasks = parseTaskInputs(args.tasks)
       const submitted = this.domain.submit({
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
-        workspace: String(args.workspace ?? ''),
-        ...(typeof args.repoCommonDir === 'string' && args.repoCommonDir ? { repoCommonDir: args.repoCommonDir } : {}),
+        workspace: args.workspace as string | null | undefined,
+        ...(args.repoCommonDir !== undefined && args.repoCommonDir !== null
+          ? { repoCommonDir: args.repoCommonDir as string }
+          : {}),
         message: String(args.message ?? ''),
-        tasks: parseTaskInputs(args.tasks),
-        channel,
+        tasks,
+        channel: candidateChannel,
       })
+      if (!session.channel) {
+        session.channel = candidateChannel
+        this.flushPendingForSession(session)
+      }
       const dispatch = await this.runDispatchTick()
       const tickets = submitted.map(item => this.domain.get(item.id) ?? item)
       this.onTicketChanged?.({ type: 'ticket.submitted', data: { tickets, dispatch } })
@@ -972,7 +1149,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_follow') {
-      this.resolveSessionChannel(session, args, false)
+      this.resolveSessionChannel(session, args)
       const mode = args.mode !== undefined ? parseAccessMode(args.mode) : undefined
       const followed = this.domain.follow({
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
@@ -990,7 +1167,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_status') {
-      const channel = this.resolveSessionChannel(session, args, false)
+      const channel = this.resolveSessionChannel(session, args)
       const structured = this.buildPanelStructuredContent(args, channel)
       return {
         content: [{ type: 'text', text: JSON.stringify(structured) }],
@@ -1011,7 +1188,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_control') {
-      this.resolveSessionChannel(session, args, false)
+      this.resolveSessionChannel(session, args)
       const actionRaw = String(args.action ?? '')
       if (actionRaw !== 'pause' && actionRaw !== 'cancel' && actionRaw !== 'resume') {
         throw new Error(`无效的控制动作: ${actionRaw}`)
@@ -1032,7 +1209,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_resolve_attention') {
-      this.resolveSessionChannel(session, args, false)
+      this.resolveSessionChannel(session, args)
       const resolved = this.domain.resolveAttention({
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         attentionId: String(args.attentionId ?? ''),
@@ -1049,7 +1226,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_open_panel') {
-      const channel = this.resolveSessionChannel(session, args, false)
+      const channel = this.resolveSessionChannel(session, args)
       const structured = this.buildPanelStructuredContent(args, channel)
       return {
         content: [{ type: 'text', text: `Super Agent 当前工单数: ${structured.tickets.length}` }],
@@ -1152,7 +1329,7 @@ export class CoordinatorServer {
 
       if (toolName === 'sa_worker_report') {
         const ticket = this.domain.get(tokenRecord.ticketId)
-        const view = await this.domain.verifyAndComplete(tokenRecord.ticketId, {
+        const reportInput: ReportInput = {
           assignmentId: tokenRecord.assignmentId,
           generation: tokenRecord.generation,
           requirementsVersion: typeof args.requirementsVersion === 'number'
@@ -1162,7 +1339,65 @@ export class CoordinatorServer {
           summary: String(args.summary ?? ''),
           accepted: args.accepted === true,
           ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
-        }, this.adapters)
+        }
+        const activeHandle = this.domain.store.getWorkerHandle(tokenRecord.assignmentId)
+        const agyAppAdapter = activeHandle?.adapter === 'agy-app' ? this.adapters['agy-app'] : undefined
+        if (reportInput.accepted && activeHandle && agyAppAdapter instanceof AgyAppAdapter) {
+          const quickProbe = await agyAppAdapter.probeQuiescenceOnce({
+            adapter: activeHandle.adapter,
+            assignmentId: activeHandle.assignmentId,
+            generation: activeHandle.generation,
+            hostSessionId: activeHandle.hostSessionId,
+            hostTurnId: activeHandle.hostTurnId,
+            pgid: activeHandle.pgid,
+          })
+          if (!quickProbe.quiescent) {
+            const prepared = this.domain.prepareVerification(tokenRecord.ticketId, reportInput)
+            if (!prepared.proceed) {
+              await this.runDispatchTick()
+              this.onTicketChanged?.({ type: 'worker.report', data: prepared.view })
+              sendJson(res, 200, rpcOk(id, {
+                content: [{ type: 'text', text: JSON.stringify(prepared.view) }],
+                structuredContent: prepared.view,
+              }))
+              return
+            }
+            const verifyingPayload = { id: tokenRecord.ticketId, status: 'verifying' as const }
+            sendJson(res, 200, rpcOk(id, {
+              content: [{ type: 'text', text: JSON.stringify(verifyingPayload) }],
+              structuredContent: verifyingPayload,
+            }))
+            let tracked!: Promise<void>
+            tracked = (async () => {
+              try {
+                const view = await this.domain.finishVerification(prepared, reportInput, this.adapters)
+                if (!this.stopped) {
+                  await this.runDispatchTick()
+                  this.drainOutbox()
+                  this.onTicketChanged?.({ type: 'worker.report', data: view })
+                }
+              } catch (error) {
+                const msg = error instanceof Error ? error.message : String(error)
+                const view = this.domain.needsReconcile(
+                  tokenRecord.ticketId,
+                  `静默确权异常: ${msg}`,
+                  tokenRecord.assignmentId,
+                  tokenRecord.generation,
+                )
+                if (!this.stopped) {
+                  this.drainOutbox()
+                  this.onTicketChanged?.({ type: 'worker.report', data: view })
+                }
+              } finally {
+                this.pendingVerifications.delete(tracked)
+              }
+            })()
+            this.pendingVerifications.add(tracked)
+            return
+          }
+        }
+
+        const view = await this.domain.verifyAndComplete(tokenRecord.ticketId, reportInput, this.adapters)
         await this.runDispatchTick()
         this.onTicketChanged?.({ type: 'worker.report', data: view })
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(view) }], structuredContent: view }))

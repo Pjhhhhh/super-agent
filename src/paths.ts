@@ -1,21 +1,31 @@
 /** @author Pjh 解析 $SUPER_AGENT_HOME、本机凭证与短路径 SUN_LEN 安全 Unix Socket 目录。 */
-import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { isNoWorkspace } from './contracts.ts'
 
 export interface SuperAgentPaths {
   readonly homeDir: string
   readonly dbPath: string
   readonly authTokenPath: string
   readonly daemonInfoPath: string
+  readonly agyAppEndpointPath: string
   readonly workerTokenDir: string
   readonly leaseDir: string
   readonly worktreeDir: string
   readonly logDir: string
   readonly socketDir: string
+  readonly emptyWorkspaceDir: string
   readonly eventsSockPath: string
   readonly codexSockPath: string
+}
+
+export interface AgyAppEndpointInfo {
+  readonly address: string
+  readonly csrfToken: string
+  readonly projects?: Readonly<Record<string, string>>
+  readonly updatedAt: string
 }
 
 export function resolveSuperAgentHome(override?: string): string {
@@ -51,11 +61,13 @@ export function resolvePaths({
     dbPath: join(home, 'state.sqlite'),
     authTokenPath: join(home, 'auth.token'),
     daemonInfoPath: join(home, 'daemon.json'),
+    agyAppEndpointPath: join(home, 'agy-app-endpoint.json'),
     workerTokenDir: join(home, 'worker-tokens'),
     leaseDir: join(home, 'leases'),
     worktreeDir: join(home, 'worktrees'),
     logDir: join(home, 'logs'),
     socketDir: sock,
+    emptyWorkspaceDir: join(sock, 'empty'),
     eventsSockPath: join(sock, 'events.sock'),
     codexSockPath: join(sock, 'codex.sock'),
   }
@@ -73,11 +85,136 @@ export function ensurePaths(paths: SuperAgentPaths): void {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     chmodSync(dir, 0o700)
   }
+  mkdirSync(paths.emptyWorkspaceDir, { recursive: true, mode: 0o700 })
+  chmodSync(paths.emptyWorkspaceDir, 0o555)
   for (const sockPath of [paths.eventsSockPath, paths.codexSockPath]) {
     if (Buffer.byteLength(sockPath, 'utf8') >= MAX_UNIX_SOCKET_BYTES) {
       throw new Error(`Unix Socket 路径须严格低于 ${MAX_UNIX_SOCKET_BYTES} 字节安全上限: ${sockPath}`)
     }
   }
+}
+
+export function normalizeLoopbackLsBaseUrl(rawAddress: string): string {
+  const trimmed = rawAddress.trim().replace(/\/+$/, '')
+  if (!trimmed) {
+    throw new Error('Antigravity ConversationService 地址必须为本机环回地址')
+  }
+  const hasScheme = /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(trimmed)
+  const withScheme = hasScheme ? trimmed : `http://${trimmed}`
+  let parsed: URL
+  try {
+    parsed = new URL(withScheme)
+  } catch {
+    throw new Error('Antigravity ConversationService 地址必须为本机环回地址')
+  }
+  const host = parsed.hostname.toLowerCase()
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+  const portOk = parsed.port === '' || (
+    /^\d+$/.test(parsed.port)
+    && Number(parsed.port) >= 1
+    && Number(parsed.port) <= 65535
+  )
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || !isLoopback
+    || !portOk
+    || parsed.username
+    || parsed.password
+    || parsed.search
+    || parsed.hash
+  ) {
+    throw new Error('Antigravity ConversationService 地址必须为本机环回地址')
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  return cleanPath ? `${parsed.origin}${cleanPath}` : parsed.origin
+}
+
+export function isLoopbackLsAddress(rawAddress: string): boolean {
+  try {
+    normalizeLoopbackLsBaseUrl(rawAddress)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function normalizeProjectWorkspacePath(rawWorkspace: string): string {
+  const trimmed = rawWorkspace.trim()
+  try {
+    return realpathSync(trimmed)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return resolve(trimmed)
+  }
+}
+
+export function loadAgyAppEndpointInfo(endpointPath: string): AgyAppEndpointInfo | null {
+  let raw: string
+  try {
+    raw = readFileSync(endpointPath, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+  const obj = parsed as Record<string, unknown>
+  const address = typeof obj.address === 'string' ? obj.address.trim() : ''
+  const csrfToken = typeof obj.csrfToken === 'string' ? obj.csrfToken.trim() : ''
+  if (!address || !csrfToken || !isLoopbackLsAddress(address)) return null
+  let projects: Record<string, string> | undefined
+  if (typeof obj.projects === 'object' && obj.projects !== null && !Array.isArray(obj.projects)) {
+    const entries: Record<string, string> = {}
+    for (const [k, v] of Object.entries(obj.projects as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim() && k.trim() && !isNoWorkspace(k.trim())) {
+        entries[k.trim()] = v.trim()
+      }
+    }
+    if (Object.keys(entries).length > 0) projects = entries
+  }
+  const updatedAt = typeof obj.updatedAt === 'string' && obj.updatedAt.trim()
+    ? obj.updatedAt.trim()
+    : new Date(0).toISOString()
+  return {
+    address,
+    csrfToken,
+    ...(projects ? { projects } : {}),
+    updatedAt,
+  }
+}
+
+export function saveAgyAppEndpointInfo(
+  endpointPath: string,
+  update: { address: string; csrfToken: string; workspaceDir?: string; projectId?: string },
+): void {
+  const normalizedAddress = normalizeLoopbackLsBaseUrl(update.address)
+  const csrfToken = update.csrfToken.trim()
+  if (!csrfToken) {
+    throw new Error('Antigravity ConversationService CSRF Token 不能为空')
+  }
+  const existing = loadAgyAppEndpointInfo(endpointPath)
+  const projects: Record<string, string> = { ...(existing?.projects ?? {}) }
+  const rawWorkspace = update.workspaceDir?.trim()
+  const rawProjectId = update.projectId?.trim()
+  if (rawWorkspace && !isNoWorkspace(rawWorkspace) && rawProjectId) {
+    projects[normalizeProjectWorkspacePath(rawWorkspace)] = rawProjectId
+  }
+  const record: AgyAppEndpointInfo = {
+    address: normalizedAddress,
+    csrfToken,
+    ...(Object.keys(projects).length > 0 ? { projects } : {}),
+    updatedAt: new Date().toISOString(),
+  }
+  mkdirSync(dirname(endpointPath), { recursive: true, mode: 0o700 })
+  const tmpPath = `${endpointPath}.${process.pid}.${randomUUID()}.tmp`
+  writeFileSync(tmpPath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
+  chmodSync(tmpPath, 0o600)
+  renameSync(tmpPath, endpointPath)
 }
 
 export function loadOrCreateAuthToken(authTokenPath: string): string {

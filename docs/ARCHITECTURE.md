@@ -87,7 +87,7 @@ Super Agent 是面向 macOS 本机多终端工作流的异步 AI 领班协调器
     - `POST/GET/DELETE /mcp`：暴露只读 `Router` 工具集（`sa_submit`、`sa_follow`、`sa_status`、`sa_read`、`sa_control`、`sa_resolve_attention`）与交互面板资源 `ui://super-agent/panel.html`；强制校验 `Authorization: Bearer <auth.token>`、严格 `Host === 127.0.0.1:<port>` 与本地非浏览器 `Origin` 白名单（拦截 DNS Rebinding 与跨站 CSRF）。
     - `POST /mcp/worker`：仅暴露 `Worker` 回调工具（`sa_worker_progress`、`sa_worker_attention`、`sa_worker_report`），路由层物理移除全部 `Router` 控制工具；鉴权使用硬绑定 `(ticketId, assignmentId, generation)` 的短期随机令牌，通过受限 `0600` 临时凭证文件或初始化通道传递（禁止写入进程 CLI 参数），一旦该 `generation` 终止立即吊销。
   - **会话绑定与同 UID 边界坦诚声明**：`ChannelRef` 完整填充为 `{ source: "local:<surface>", thread: "<clientSessionId>", address: { surface, clientSessionId, workspace } }`，在 MCP 握手与首报调用时与服务端 `Mcp-Session-Id`（桌面端多标签共享连接时辅以显式会话键）强绑定；守护重启导致 `Mcp-Session-Id` 失效时按 MCP 2025-03-26 规范返回 HTTP `404` 触发客户端自动重握，严防 `Outbox` 与 `Attention` 跨窗口串台。边界声明：`CodexAppServerAdapter` 通过 Seatbelt 阻断读取 `$SUPER_AGENT_HOME/auth.token`，而共享本机同 UID 的桌面端 `AgyAppAdapter` 与未沙箱化的本地构建脚本处于同一用户安全域内，短期令牌与路由分权防意外越权与串台而不防本机同 UID 恶意程序。
-  - **AGY 桌面与 CLI 数据目录隔离**：桌面 `agy app` 使用 `~/.gemini/antigravity`，`agy cli` `Worker` 固定使用绝对路径 `~/.gemini/antigravity-cli`，互不抢锁。
+  - **AGY 桌面与 CLI 数据目录隔离**：桌面 `agy app` 使用 `~/.gemini/antigravity`；`agy cli` `Worker` 固定向 `agy acp` 传入相对目录名 `--gemini-dir .gemini --app-data-dir antigravity-cli` 并显式保底非空 `HOME` 环境变量，稳定解析至 `~/.gemini/antigravity-cli`（`agy 1.5.28+` 语言服务拒绝绝对路径 `--app-data-dir`），二者互不抢锁且零污染目标仓库工作树。
 
 ### 3.4 `Executor` 与三端对口 `Worker` 池
 `Coordinator` 的异步调度器消费 `sa_engine_effect` 中的 `'launch'` / `'delivery'` / `'stop'` 意向，驱动满足以下完整契约的 `HostWorkerAdapter` 按池键 `poolKey`（`agy-app` / `agy-cli` / `codex-cli`）独立核算配额（开源默认每池 `8`，多核本机可设 `10 / 10 / 10`；单池满载仅 `continue` 跳过同池单而不阻塞另两端），统一施加全机 `guardrails.maxExclusiveExec`（默认 `4`）与同宿主 `429` 协同退避：
@@ -104,7 +104,7 @@ export interface LaunchContext {
   readonly role: AgentRole;
   readonly accessMode: AccessMode;
   readonly repoCommonDir: string;
-  readonly workspaceDir: string;          // 原目录或隔离 git worktree 绝对路径
+  readonly workspaceDir: string;          // 原目录、隔离 git worktree 绝对路径，或无目录哨兵 "sa:no-workspace"
   readonly instructions: string;
   readonly workerMcpUrl: string;          // http://127.0.0.1:<port>/mcp/worker
   readonly workerTokenPath: string;       // 0600 短期凭证文件路径（不经 argv 传递）
@@ -147,7 +147,8 @@ export interface HostWorkerAdapter {
 ```
 
 - **`AgyAppAdapter`（对口 `agy app`）**：通过 `$ANTIGRAVITY_LS_ADDRESS` 发现桌面端公开本地 `product.v1.ConversationService`（Connect HTTP+JSON：`CreateConversation`、`GetConversation`、`ListConversations`、`UpdateConversation`）在对应工作区下创建带 `super-agent` 分组标签的桌面原生后台对话，配合 `/mcp/worker` 上报进度与结果，可在左侧栏直接查看与接管；`confirmQuiescence` 通过 `GetConversation` 确认轮次处于空闲/终态且由该单显式派生的追踪辅助子进程已退出（严禁杀死共享桌面进程，也不因 `tsserver` 等无关 IDE 常驻进程死锁仓库）。
-- **`AgyCliAdapter`（对口 `agy cli`）**：统一使用 `agy acp --stdio --app-data-dir ~/.gemini/antigravity-cli`（**必须传绝对路径**，避免在目标仓库根生成状态文件污染 `git status`），以独立进程组（`detached: true`）拉起，注入只读/写入边界、关闭递归派单，支持终端 `agy --conversation <id>` 接管；`confirmQuiescence` 依据持久化 `pgid` 确认整个进程组彻底退出与目录写句柄释放。
+- **`AgyCliAdapter`（对口 `agy cli`）**：统一使用 `agy acp --stdio --gemini-dir .gemini --app-data-dir antigravity-cli` 配合显式非空 `HOME` 环境变量（解析至 `~/.gemini/antigravity-cli`；`agy 1.5.28+` 拒绝绝对路径 `--app-data-dir`），以独立进程组（`detached: true`）拉起，在 `session/request_permission` 拦截只读/无目录写操作、关闭递归派单，支持终端 `agy --conversation <id>` 接管；`confirmQuiescence` 在 `verifying` 收尾先优雅关闭主 `child.pid` 后，再依据持久化 `pgid` 非破坏性探测 `-pgid` 确认整个进程组彻底退出与目录写句柄释放。
+- **无目录会话（`sa:no-workspace`）边界**：仅对 `agy-app` 与 `agy-cli` 两池开放（单一能力表 `POOL_SUPPORTS_NO_WORKSPACE`，`codex-cli` 不开放）；`AgyAppAdapter` 在无目录会话中省略 `projectId`/`environmentId` 并打 `['super-agent', 'no-workspace']` 标签，`AgyCliAdapter` 固定以 `0o555` 只读静态空目录 `${socketDir}/empty` 作为 `cwd`；无目录工单恒锁定 `live_read` 访问模式与 `local_only` 交付模式，双向禁止与物理目录工单建立跨作用域依赖（无目录工单之间允许互相依赖并在启动指令中内联上游报告摘要），且免写 `sa_lease` 真并发执行。
 - **`CodexAppServerAdapter`（对口 `codex cli`）**：托管单个受管私有 `codex app-server`（运行于上述短路径 `codex.sock`，握手开启 `experimentalApi: true`），通过 `turn/start` 与 `turn/steer` 投递初始指令与增量输入；枚举外部可写 MCP 并逐项禁用后调用 `mcpServerStatus/list` 断言；按 `AccessMode` 装配 per-assignment Seatbelt 沙箱（仅放行目标 `workspaceDir` 与必要的 Git worktree 元数据目录，显式拒绝读取 `$SUPER_AGENT_HOME/auth.token`；权限升级时停旧轮另起新 `Assignment` 与新线程）；将原生命令审批桥接为 `sa_attention`；支持终端 `codex resume <threadId>` 接管；`confirmQuiescence` 通过 RPC `turn/interrupt` 完成回执叠加清理带 `SA_ASSIGNMENT_ID` 标签的受控子进程确认静默。
 - **`InMemoryExecutorAdapter`**：用于单进程内存 SQLite 回归测试验证两阶段派单、分池隔离、死锁预防与崩溃恢复不变量。
 
@@ -242,6 +243,6 @@ Worker 提交 ready Report ─▶ 转入 verifying 中间态
 ## 7. 分阶段实施路线
 
 - **Phase M1（`Coordinator` 与 `Watchdog` 底座）**：收敛 `Domain` + `Store` 消除 9 张旧影子表，落地 `sa_ticket_index` / `sa_worker_handle` / `sa_attention` / `sa_outbox` / `sa_lease`、两阶段派单、`(assignmentId, generation)` CAS、三池配额与有序完工门禁，接入基于 `kern.waketime` 的 `Watchdog` 与 `launchd` 常驻框架，并通过 `InMemoryExecutorAdapter` 跑通全量并发与崩溃恢复测试。
-- **Phase M2（三宿主对口 `Executor` 适配器与 `RoleModel` 装配）**：实现 `AgyAppAdapter`、`AgyCliAdapter`（绝对路径 `~/.gemini/antigravity-cli`）与 `CodexAppServerAdapter`（短路径 `codex.sock` + Seatbelt 隔离 `auth.token`），打通按角色注入 `RoleModel`、只读边界与 `Quiescence` 清理。
+- **Phase M2（三宿主对口 `Executor` 适配器与 `RoleModel` 装配）**：实现 `AgyAppAdapter`、`AgyCliAdapter`（相对目录名 `--gemini-dir .gemini --app-data-dir antigravity-cli` 配合显式 `HOME` 环境变量解析至 `~/.gemini/antigravity-cli`）与 `CodexAppServerAdapter`（短路径 `codex.sock` + Seatbelt 隔离 `auth.token`），打通按角色注入 `RoleModel`、只读边界与 `Quiescence` 清理。
 - **Phase M3（GitHub & Gitea 双托管 `Channel` 交付）**：落地 `git-common-dir` 归一化与 `<git-common-dir>/sa-lease.json` 单向只读镜像、`$SUPER_AGENT_HOME/worktrees/` 隔离与自动回收，以及 `gh` / `tea` 分支与 PR 创建闭环。
 - **Phase M4（三端控制面与 `Rex` 观察集成）**：完成 `/mcp`（含 `Host`/`Origin`/Bearer 校验与 `Mcp-Session-Id` 防串台）与 `/mcp/worker`、`super-agent` CLI、`agy app` MCP App 看板 `ui://super-agent/panel.html`、`codex cli` 状态栏以及 `events.sock` + `super-agent rex` 分屏观察器。

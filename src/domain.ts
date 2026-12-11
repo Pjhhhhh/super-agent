@@ -10,10 +10,13 @@ import {
 } from '../vendor/deepseek/core/index.ts'
 import {
   DEFAULT_HOST_ROUTING_SETTINGS,
+  NO_WORKSPACE_SCOPE,
+  isNoWorkspace,
   parseAccessMode,
   parseAgentRole,
   parseGitDeliveryMode,
   parsePoolKey,
+  poolSupportsNoWorkspace,
   type AccessMode,
   type AgentRole,
   type AssignmentStatus,
@@ -102,6 +105,13 @@ export interface DispatchSummary {
   readonly delivered: readonly string[]
   readonly stopped: readonly string[]
   readonly errors: readonly { ticketId: string; message: string }[]
+}
+
+export interface PreparedVerification {
+  readonly proceed: boolean
+  readonly handle?: WorkerHandleRow
+  readonly row: TicketIndexRow
+  readonly view: TicketView
 }
 
 export interface DomainOptions {
@@ -258,13 +268,29 @@ export class Domain {
     this.landingGate = gate
   }
 
+  workerTokenPathFor(ticketId: string, assignmentId: string, generation: number): string {
+    return join(this.tokenDir, `${ticketId}-${assignmentId}-g${generation}.token`)
+  }
+
   private normalizeWorkspace(path: string): string {
     requiredText(path, '工作目录')
-    try { return realpathSync(path) }
+    const trimmed = path.trim()
+    if (isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
+    try { return realpathSync(trimmed) }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      return resolve(path)
+      return resolve(trimmed)
     }
+  }
+
+  private resolveSubmitWorkspace(raw?: string | null): string {
+    if (raw === undefined || raw === null || raw === NO_WORKSPACE_SCOPE) {
+      return NO_WORKSPACE_SCOPE
+    }
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw new Error('工作目录 不能为空；无目录会话请省略 workspace 或传入 sa:no-workspace')
+    }
+    return this.normalizeWorkspace(raw)
   }
 
   private operation<T>(id: string, scope: string, apply: () => T): T {
@@ -398,7 +424,7 @@ export class Domain {
     const handle = this.store.getWorkerHandle(row.activeAssignmentId)
     const attention = this.store.getPendingAttentionForTicket(row.id)
     const blocked = row.status === 'queued' ? this.blockedReason(row) : null
-    const workspaceWriter = row.status === 'queued' && row.accessMode !== 'live_read'
+    const workspaceWriter = row.status === 'queued' && row.accessMode !== 'live_read' && !isNoWorkspace(row.workspaceDir)
       ? this.store.listLeases(row.workspaceDir).find(lease => lease.ticketId !== row.id)?.ticketId ?? null
       : null
     const instructions = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
@@ -477,7 +503,7 @@ export class Domain {
     if (filter?.all) {
       return this.store.listTicketIndices().map(row => this.view(row))
     }
-    const workspaceDir = filter?.workspace ? this.normalizeWorkspace(filter.workspace) : undefined
+    const workspaceDir = filter?.workspace !== undefined ? this.normalizeWorkspace(filter.workspace) : undefined
     return this.store.listTicketIndices({
       ...(workspaceDir !== undefined ? { workspaceDir } : {}),
       ...(filter?.surface !== undefined ? { surface: filter.surface } : {}),
@@ -486,16 +512,40 @@ export class Domain {
 
   submit(input: {
     opId: string
-    workspace: string
-    repoCommonDir?: string
+    workspace?: string | null
+    repoCommonDir?: string | null
     message: string
     tasks: readonly TaskInput[]
     channel?: ChannelContext
     eventRef?: string
   }): TicketView[] {
-    const workspaceDir = this.normalizeWorkspace(input.workspace)
-    const repoCommonDir = input.repoCommonDir ? this.normalizeWorkspace(input.repoCommonDir) : workspaceDir
     const surface = input.channel ? parsePoolKey(input.channel.surface, 'surface') : this.settings.defaultSurface
+    const workspaceDir = this.resolveSubmitWorkspace(input.workspace)
+    let repoCommonDir: string
+    if (isNoWorkspace(workspaceDir)) {
+      if (!poolSupportsNoWorkspace(surface)) {
+        throw new Error(`无目录会话仅支持 agy-app 与 agy-cli，当前接入端 ${surface} 不支持无目录工单`)
+      }
+      if (
+        input.repoCommonDir !== undefined
+        && input.repoCommonDir !== null
+        && !(typeof input.repoCommonDir === 'string' && isNoWorkspace(input.repoCommonDir.trim()))
+      ) {
+        throw new Error('无目录工单禁止指定物理 repoCommonDir')
+      }
+      if (input.eventRef !== undefined) {
+        throw new Error('无目录工单不支持关联本机目录事件 eventRef')
+      }
+      repoCommonDir = NO_WORKSPACE_SCOPE
+    } else if (input.repoCommonDir !== undefined && input.repoCommonDir !== null) {
+      requiredText(input.repoCommonDir, 'repoCommonDir')
+      if (isNoWorkspace(input.repoCommonDir.trim())) {
+        throw new Error('有目录工单的 repoCommonDir 不能为 sa:no-workspace')
+      }
+      repoCommonDir = this.normalizeWorkspace(input.repoCommonDir)
+    } else {
+      repoCommonDir = workspaceDir
+    }
     const clientSessionId = input.channel?.clientSessionId?.trim() || 'default'
     const channelRef = buildChannelRef({ surface, clientSessionId }, workspaceDir)
 
@@ -567,6 +617,7 @@ export class Domain {
     const firstSeq = this.store.nextTicketSeq()
     const ids = tasks.map((_task, index) => `T-${String(firstSeq + index).padStart(2, '0')}`)
     const aliases = new Map<string, string>()
+    const noWorkspace = isNoWorkspace(workspaceDir)
     const parsedTasks = tasks.map((task, index) => {
       requiredText(task.title, '工单标题')
       requiredText(task.instructions, '工单要求')
@@ -577,7 +628,29 @@ export class Domain {
         throw new Error('只读角色仅允许创建 live_read 工单')
       }
       const poolKey = this.resolveTargetPool(surface, role, accessMode, task.targetPool)
-      const gitDeliveryMode = parseGitDeliveryMode(task.gitDeliveryMode)
+      let gitDeliveryMode
+      let isolateWorktree: boolean
+      if (noWorkspace) {
+        if (!poolSupportsNoWorkspace(poolKey)) {
+          throw new Error(`执行池 ${poolKey} 不支持无目录会话（仅支持 agy-app | agy-cli）`)
+        }
+        if (accessMode !== 'live_read') {
+          throw new Error('无目录工单仅支持 live_read 访问模式')
+        }
+        if (task.isolateWorktree === true) {
+          throw new Error('无目录工单不支持 isolateWorktree')
+        }
+        gitDeliveryMode = task.gitDeliveryMode === undefined
+          ? 'local_only'
+          : parseGitDeliveryMode(task.gitDeliveryMode)
+        if (gitDeliveryMode !== 'local_only') {
+          throw new Error('无目录工单仅支持 local_only 交付模式')
+        }
+        isolateWorktree = false
+      } else {
+        gitDeliveryMode = parseGitDeliveryMode(task.gitDeliveryMode)
+        isolateWorktree = task.isolateWorktree === true
+      }
       if (task.key !== undefined) {
         requiredText(task.key, '批内工单标识')
         if (/^T-\d+$/i.test(task.key) || aliases.has(task.key)) throw new Error(`不可用的批内工单标识 ${task.key}`)
@@ -594,7 +667,7 @@ export class Domain {
         role,
         poolKey,
         gitDeliveryMode,
-        isolateWorktree: task.isolateWorktree === true,
+        isolateWorktree,
         rawDependencies,
       }
     })
@@ -603,7 +676,10 @@ export class Domain {
       const depId = aliases.get(dependency) ?? dependency.toUpperCase()
       if (ids.includes(depId)) return depId
       const existing = this.requireTicket(depId)
-      if (existing.repoCommonDir !== repoCommonDir && existing.workspaceDir !== workspaceDir) {
+      if (noWorkspace !== isNoWorkspace(existing.workspaceDir)) {
+        throw new Error(`禁止跨无目录会话与物理工作区建立工单依赖 (${depId})`)
+      }
+      if (!noWorkspace && existing.repoCommonDir !== repoCommonDir && existing.workspaceDir !== workspaceDir) {
         throw new Error(`依赖 ${depId} 属于其他仓库工作区`)
       }
       return depId
@@ -700,6 +776,7 @@ export class Domain {
     pendingExclusiveQueue: readonly TicketIndexRow[],
     reservedWorkspaces: ReadonlyMap<string, Set<AccessMode>>,
   ): boolean {
+    if (isNoWorkspace(candidate.workspaceDir)) return true
     const activeOnWorkspace = currentLeases.filter(
       lease => lease.workspaceDir === candidate.workspaceDir && lease.ticketId !== candidate.id,
     )
@@ -748,9 +825,11 @@ export class Domain {
       selected.push(candidate)
       poolFree[candidate.poolKey]--
       if (candidate.accessMode === 'exclusive_exec') exclusiveExecFree--
-      const modes = reservedWorkspaces.get(candidate.workspaceDir) ?? new Set<AccessMode>()
-      modes.add(candidate.accessMode)
-      reservedWorkspaces.set(candidate.workspaceDir, modes)
+      if (!isNoWorkspace(candidate.workspaceDir)) {
+        const modes = reservedWorkspaces.get(candidate.workspaceDir) ?? new Set<AccessMode>()
+        modes.add(candidate.accessMode)
+        reservedWorkspaces.set(candidate.workspaceDir, modes)
+      }
     }
     return selected
   }
@@ -771,7 +850,11 @@ export class Domain {
     const base = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
     const deps = Object.entries(dependencyReports)
     if (!deps.length) return base
-    const lines = deps.map(([depId, repRef]) => `- ${depId}: ${repRef}`).join('\n')
+    const lines = deps.map(([depId, repRef]) => {
+      const repId = repRef.startsWith('report:') ? repRef.slice('report:'.length) : repRef
+      const summary = this.getReport(repId)?.summary
+      return summary ? `- ${depId} (${repRef}): ${bounded(summary, 1200)}` : `- ${depId}: ${repRef}`
+    }).join('\n')
     return `${base}\n\n[前置依赖产物]\n${lines}`
   }
 
@@ -788,16 +871,18 @@ export class Domain {
       const generation = row.activeGeneration + 1
       const launchAttemptId = randomUUID()
       const at = this.now()
-      this.store.acquireLease({
-        workspaceDir: row.workspaceDir,
-        ticketId: row.id,
-        repoCommonDir: row.repoCommonDir,
-        assignmentId: assignment.id,
-        generation,
-        mode: row.accessMode,
-        dirty: false,
-        acquiredAt: at,
-      })
+      if (!isNoWorkspace(row.workspaceDir)) {
+        this.store.acquireLease({
+          workspaceDir: row.workspaceDir,
+          ticketId: row.id,
+          repoCommonDir: row.repoCommonDir,
+          assignmentId: assignment.id,
+          generation,
+          mode: row.accessMode,
+          dirty: false,
+          acquiredAt: at,
+        })
+      }
       this.store.updateTicketIndex({
         ...row,
         status: 'launching',
@@ -821,7 +906,7 @@ export class Domain {
         workspaceDir: row.workspaceDir,
         instructions: this.buildLaunchInstructions(row, dependencyReports),
         workerMcpUrl: this.workerMcpUrl,
-        workerTokenPath: join(this.tokenDir, `${row.id}-${assignment.id}-g${generation}.token`),
+        workerTokenPath: this.workerTokenPathFor(row.id, assignment.id, generation),
       }
       this.onLaunchPrepared?.(ctx)
       return {
@@ -1238,6 +1323,9 @@ export class Domain {
         throw new Error(`工单 ${row.id} 已撤回执行授权`)
       }
       const nextMode = mode !== undefined ? parseAccessMode(mode) : row.accessMode
+      if (isNoWorkspace(row.workspaceDir) && nextMode !== 'live_read') {
+        throw new Error('无目录工单仅支持 live_read 访问模式，禁止升级为 write 或 exclusive_exec')
+      }
       if ((row.role === 'reviewer' || row.role === 'router' || row.role === 'watchdog') && nextMode !== 'live_read') {
         throw new Error('只读角色仅允许 live_read 模式')
       }
@@ -1766,15 +1854,18 @@ export class Domain {
     })
   }
 
-  /** @author Pjh 有序完工三条件：[1] 身份代次 CAS -> [2] confirmQuiescence 静默确权 -> [3] 验收门禁 -> 原子解锁。 */
-  async verifyAndComplete(
-    id: string,
+  prepareVerification(id: string, report: ReportInput): PreparedVerification {
+    const start = this.beginVerification(id, report)
+    return { ...start, view: this.view(start.row) }
+  }
+
+  async finishVerification(
+    prepared: PreparedVerification,
     report: ReportInput,
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
   ): Promise<TicketView> {
-    const start = this.beginVerification(id, report)
-    if (!start.proceed || !start.handle) return this.view(start.row)
-    const handle = start.handle
+    if (!prepared.proceed || !prepared.handle) return prepared.view
+    const handle = prepared.handle
     const adapter = adapters[handle.adapter]
 
     const quiescence: QuiescenceState = adapter
@@ -1791,14 +1882,14 @@ export class Domain {
     if (!quiescence.quiescent) {
       const pidText = quiescence.remainingPids?.length ? ` [${quiescence.remainingPids.join(',')}]` : ''
       return this.needsReconcile(
-        start.row.id,
+        prepared.row.id,
         `静默确权未通过: ${quiescence.reason ?? '仍有活跃子进程'}${pidText}`,
         handle.assignmentId,
         handle.generation,
       )
     }
 
-    const stillVerifying = this.store.getTicketIndex(start.row.id)
+    const stillVerifying = this.store.getTicketIndex(prepared.row.id)
     if (
       !stillVerifying
       || stillVerifying.status !== 'verifying'
@@ -1806,7 +1897,7 @@ export class Domain {
       || stillVerifying.activeGeneration !== handle.generation
       || stillVerifying.stopTarget !== null
     ) {
-      return this.view(stillVerifying ?? start.row)
+      return this.view(stillVerifying ?? prepared.row)
     }
 
     const evidence = evidenceList(report.evidence)
@@ -1917,6 +2008,17 @@ export class Domain {
       })
       return this.view(this.requireTicket(fresh.id))
     })
+  }
+
+  /** @author Pjh 有序完工三条件：[1] 身份代次 CAS -> [2] confirmQuiescence 静默确权 -> [3] 验收门禁 -> 原子解锁。 */
+  async verifyAndComplete(
+    id: string,
+    report: ReportInput,
+    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
+  ): Promise<TicketView> {
+    const prepared = this.prepareVerification(id, report)
+    if (!prepared.proceed || !prepared.handle) return prepared.view
+    return this.finishVerification(prepared, report, adapters)
   }
 
   /** @author Pjh 保留无外部 I/O 场景的便捷完工封装；底层仍强制经由三条件验证管线。 */
@@ -2062,6 +2164,7 @@ export class Domain {
 
     const candidates = this.selectRunnable()
     for (const candidate of candidates) {
+      if (this.isPoolRateLimited(candidate.poolKey)) continue
       const plan = this.beginLaunch(candidate.id)
       if (!plan) continue
       const adapterKind = this.settings.pools[plan.poolKey].adapter

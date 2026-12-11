@@ -1,0 +1,1122 @@
+/** @author Pjh Ticket 05 端到端与契约验证：AGY App / AGY CLI 适配器、sa:no-workspace 全链路与控制面加固。 */
+import assert from 'node:assert/strict'
+import { execFile as execFileCb } from 'node:child_process'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import test from 'node:test'
+import { promisify } from 'node:util'
+import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
+import {
+  AgyCliAdapter,
+  DEFAULT_AGY_CLI_ARGS,
+  buildAgyCliResumeCommand,
+} from '../src/adapters/agy-cli.ts'
+import {
+  DEFAULT_HOST_ROUTING_SETTINGS,
+  NO_WORKSPACE_SCOPE,
+  isNoWorkspace,
+  poolSupportsNoWorkspace,
+  type HostRoutingSettings,
+  type HostWorkerAdapter,
+  type LaunchContext,
+  type WorkerHandle,
+} from '../src/contracts.ts'
+import { Domain } from '../src/domain.ts'
+import { CoordinatorServer } from '../src/http-mcp.ts'
+import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import {
+  ensurePaths,
+  loadAgyAppEndpointInfo,
+  resolvePaths,
+  saveAgyAppEndpointInfo,
+} from '../src/paths.ts'
+
+const execFile = promisify(execFileCb)
+
+function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), 'super-agent-t05-'))
+  return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
+}
+
+async function mcpInit(
+  port: number,
+  authToken: string,
+  extraHeaders: Record<string, string> = {},
+): Promise<{ status: number; sessionId: string | null }> {
+  const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${authToken}`,
+      ...extraHeaders,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+  })
+  return { status: res.status, sessionId: res.headers.get('mcp-session-id') }
+}
+
+async function mcpCall(
+  port: number,
+  authToken: string,
+  sessionId: string,
+  toolName: string,
+  args: Record<string, unknown>,
+  rpcId = 2,
+): Promise<{ status: number; json: { error?: { code: number; message: string }; result?: { structuredContent?: unknown } } }> {
+  const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${authToken}`,
+      'Mcp-Session-Id': sessionId,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: rpcId,
+      method: 'tools/call',
+      params: { name: toolName, arguments: args },
+    }),
+  })
+  const json = await res.json() as { error?: { code: number; message: string }; result?: { structuredContent?: unknown } }
+  return { status: res.status, json }
+}
+
+test('T05-1. 控制面防会话锁死、无目录入口边界校验与 CLI --no-workspace 联动', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coordinator = new CoordinatorServer({
+      paths,
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      adapters: { memory: adapter },
+    })
+    const port = await coordinator.start()
+
+    try {
+      assert.equal(isNoWorkspace(NO_WORKSPACE_SCOPE), true)
+      assert.equal(isNoWorkspace('/tmp/a'), false)
+      assert.equal(poolSupportsNoWorkspace('agy-app'), true)
+      assert.equal(poolSupportsNoWorkspace('agy-cli'), true)
+      assert.equal(poolSupportsNoWorkspace('codex-cli'), false)
+
+      const init1 = await mcpInit(port, coordinator.authToken)
+      assert.equal(init1.status, 200)
+      const sid1 = init1.sessionId!
+
+      const missingSurface = await mcpCall(port, coordinator.authToken, sid1, 'sa_submit', {
+        opId: 'missing-surface-1',
+        message: '未传 surface 应失败',
+        tasks: [{ title: 'NoSurface', instructions: 'x', mode: 'live_read', role: 'worker' }],
+      })
+      assert.ok(missingSurface.json.error?.message.includes('未绑定接入端'))
+
+      const okApp = await mcpCall(port, coordinator.authToken, sid1, 'sa_submit', {
+        opId: 'ok-app-no-ws',
+        surface: 'agy-app',
+        message: '补传 surface 省略 workspace 应成功',
+        tasks: [{ title: 'App-NoWs', instructions: '调研分析', mode: 'live_read', role: 'worker' }],
+      })
+      assert.equal(okApp.json.error, undefined)
+      const appTickets = (okApp.json.result?.structuredContent as {
+        tickets: { id: string; workspace: string; repoCommonDir: string; mode: string; gitDeliveryMode: string }[]
+      }).tickets
+      assert.equal(appTickets[0]?.workspace, NO_WORKSPACE_SCOPE)
+      assert.equal(appTickets[0]?.repoCommonDir, NO_WORKSPACE_SCOPE)
+      assert.equal(appTickets[0]?.mode, 'live_read')
+      assert.equal(appTickets[0]?.gitDeliveryMode, 'local_only')
+
+      const init2 = await mcpInit(port, coordinator.authToken)
+      const sid2 = init2.sessionId!
+      const codexRejected = await mcpCall(port, coordinator.authToken, sid2, 'sa_submit', {
+        opId: 'codex-no-ws-reject',
+        surface: 'codex-cli',
+        message: 'codex 不支持无目录',
+        tasks: [{ title: 'CodexNoWs', instructions: 'x', mode: 'live_read', role: 'worker' }],
+      })
+      assert.ok(codexRejected.json.error?.message.includes('仅支持 agy-app 与 agy-cli'))
+
+      const cliAfterReject = await mcpCall(port, coordinator.authToken, sid2, 'sa_submit', {
+        opId: 'cli-no-ws-after-reject',
+        surface: 'agy-cli',
+        message: '同会话改传 agy-cli 应立即成功，证明会话未被失败调用锁死',
+        tasks: [{ title: 'CliNoWs', instructions: 'y', mode: 'live_read', role: 'worker' }],
+      })
+      assert.equal(cliAfterReject.json.error, undefined)
+
+      const rejectedCases: { label: string; args: Record<string, unknown> }[] = [
+        {
+          label: '空字符串 workspace',
+          args: { workspace: '', message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'worker' }] },
+        },
+        {
+          label: '空白 workspace',
+          args: { workspace: '   ', message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'worker' }] },
+        },
+        {
+          label: '无目录传物理 repoCommonDir',
+          args: { repoCommonDir: repo, message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'worker' }] },
+        },
+        {
+          label: '有目录传 sa:no-workspace 作为 repoCommonDir',
+          args: { workspace: repo, repoCommonDir: NO_WORKSPACE_SCOPE, message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'worker' }] },
+        },
+        {
+          label: '无目录传 mode=write',
+          args: { message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'write', role: 'worker' }] },
+        },
+        {
+          label: '无目录传 mode=exclusive_exec',
+          args: { message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'exclusive_exec', role: 'worker' }] },
+        },
+        {
+          label: '无目录传 isolateWorktree=true',
+          args: { message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'worker', isolateWorktree: true }] },
+        },
+        {
+          label: '无目录传 gitDeliveryMode=push_pr',
+          args: { message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'worker', gitDeliveryMode: 'push_pr' }] },
+        },
+        {
+          label: '无目录传 targetPool=codex-cli',
+          args: { message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'reviewer', targetPool: 'codex-cli' }] },
+        },
+        {
+          label: '非法 targetPool',
+          args: { message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'reviewer', targetPool: 'bad-pool' }] },
+        },
+        {
+          label: '非布尔 isolateWorktree',
+          args: { workspace: repo, message: 'm', tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'worker', isolateWorktree: 'yes' }] },
+        },
+      ]
+
+      for (const [idx, item] of rejectedCases.entries()) {
+        const res = await mcpCall(port, coordinator.authToken, sid1, 'sa_submit', {
+          opId: `reject-${idx}`,
+          ...item.args,
+        })
+        assert.ok(res.json.error, `预期拒绝场景失败: ${item.label}`)
+      }
+
+      assert.throws(() => coordinator.domain.submit({
+        opId: 'no-ws-event-ref',
+        workspace: NO_WORKSPACE_SCOPE,
+        eventRef: 'event:evt-1',
+        message: '无目录禁止 eventRef',
+        channel: { surface: 'agy-app', clientSessionId: 'c1' },
+        tasks: [{ title: 't', instructions: 'i', mode: 'live_read', role: 'worker' }],
+      }), /eventRef/)
+
+      const followEscalate = await mcpCall(port, coordinator.authToken, sid1, 'sa_follow', {
+        opId: 'escalate-no-ws',
+        id: appTickets[0]!.id,
+        text: '尝试升权',
+        mode: 'write',
+      })
+      assert.ok(followEscalate.json.error?.message.includes('禁止升级'))
+
+      const emptyStatus = await mcpCall(port, coordinator.authToken, sid1, 'sa_status', { workspace: '   ' })
+      assert.ok(emptyStatus.json.error?.message.includes('不能为空'))
+
+      const cliBin = resolve(process.cwd(), 'bin/super-agent.mjs')
+      const { stdout: cliSubmitOut } = await execFile(cliBin, [
+        'submit',
+        '--home',
+        homeDir,
+        '--no-workspace',
+        '--surface',
+        'agy-app',
+        '--message',
+        'CLI 无目录默认 live_read 提交',
+      ], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41234',
+          ANTIGRAVITY_CSRF_TOKEN: 'cli-sync-csrf',
+          ANTIGRAVITY_PROJECT_ID: 'proj-sync-1',
+        },
+      })
+      const cliSubmitted = JSON.parse(cliSubmitOut) as {
+        tickets: { id: string; workspace: string; mode: string; gitDeliveryMode: string }[]
+      }
+      assert.equal(cliSubmitted.tickets[0]?.workspace, NO_WORKSPACE_SCOPE)
+      assert.equal(cliSubmitted.tickets[0]?.mode, 'live_read')
+      assert.equal(cliSubmitted.tickets[0]?.gitDeliveryMode, 'local_only')
+
+      const syncedEndpoint = loadAgyAppEndpointInfo(paths.agyAppEndpointPath)
+      assert.equal(syncedEndpoint?.address, 'http://127.0.0.1:41234')
+      assert.equal(syncedEndpoint?.csrfToken, 'cli-sync-csrf')
+      assert.equal(statSync(paths.agyAppEndpointPath).mode & 0o777, 0o600)
+
+      await assert.rejects(() => execFile(cliBin, [
+        'submit',
+        '--home',
+        homeDir,
+        '--no-workspace',
+        '--workspace',
+        repo,
+        '--surface',
+        'agy-app',
+        '--message',
+        '互斥参数应报错',
+      ], { encoding: 'utf8' }))
+
+      await assert.rejects(() => execFile(cliBin, [
+        'submit',
+        '--home',
+        homeDir,
+        '--no-workspace',
+        '--surface',
+        'agy-app',
+        '--mode',
+        'write',
+        '--message',
+        '无目录写模式应报错',
+      ], { encoding: 'utf8' }))
+
+      const { stdout: cliStatusOut } = await execFile(cliBin, [
+        'status',
+        '--home',
+        homeDir,
+        '--no-workspace',
+      ], { encoding: 'utf8' })
+      const cliStatus = JSON.parse(cliStatusOut) as { tickets: { id: string; workspace: string }[] }
+      assert.ok(cliStatus.tickets.length >= 3)
+      assert.ok(cliStatus.tickets.every(t => t.workspace === NO_WORKSPACE_SCOPE))
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('T05-2. 跨作用域依赖双向禁止与无目录批内依赖上游报告摘要内联', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const domain = new Domain({ dbPath: join(dir, 'state.sqlite') })
+    const adapter = new InMemoryExecutorAdapter()
+
+    try {
+      const [noWsT1, noWsT2] = domain.submit({
+        opId: 'no-ws-chain',
+        workspace: NO_WORKSPACE_SCOPE,
+        message: '无目录批内依赖链',
+        channel: { surface: 'agy-app', clientSessionId: 'app-1' },
+        tasks: [
+          { key: 'research', title: '上游调研', instructions: '调研协议', mode: 'live_read', role: 'worker' },
+          { key: 'summary', title: '下游汇总', instructions: '基于上游汇总', mode: 'live_read', role: 'worker', dependencies: ['research'] },
+        ],
+      })
+      assert.equal(noWsT1!.id, 'T-01')
+      assert.equal(noWsT2!.id, 'T-02')
+
+      const [physT3] = domain.submit({
+        opId: 'phys-ticket',
+        workspace: repo,
+        message: '物理工作区工单',
+        channel: { surface: 'agy-app', clientSessionId: 'app-1' },
+        tasks: [{ title: 'Phys', instructions: '操作仓库', mode: 'live_read', role: 'worker' }],
+      })
+      assert.equal(physT3!.id, 'T-03')
+
+      assert.throws(() => domain.submit({
+        opId: 'cross-phys-on-nows',
+        workspace: repo,
+        message: '物理工单依赖无目录工单应拒绝',
+        channel: { surface: 'agy-app', clientSessionId: 'app-1' },
+        tasks: [{ title: 'Bad1', instructions: 'x', mode: 'live_read', role: 'worker', dependencies: ['T-01'] }],
+      }), /禁止跨无目录会话与物理工作区/)
+
+      assert.throws(() => domain.submit({
+        opId: 'cross-nows-on-phys',
+        workspace: NO_WORKSPACE_SCOPE,
+        message: '无目录工单依赖物理工单应拒绝',
+        channel: { surface: 'agy-app', clientSessionId: 'app-1' },
+        tasks: [{ title: 'Bad2', instructions: 'x', mode: 'live_read', role: 'worker', dependencies: ['T-03'] }],
+      }), /禁止跨无目录会话与物理工作区/)
+
+      await domain.dispatchTick({ memory: adapter })
+      const runningT1 = domain.get('T-01')!
+      assert.equal(runningT1.status, 'running')
+      assert.equal(domain.get('T-02')?.status, 'waiting')
+
+      adapter.markExited(runningT1.assignmentId!)
+      await domain.verifyAndComplete('T-01', {
+        assignmentId: runningT1.assignmentId!,
+        generation: runningT1.generation,
+        requirementsVersion: 1,
+        summary: '上游调研关键结论 XYZ',
+        accepted: true,
+      }, { memory: adapter })
+
+      const tick2 = await domain.dispatchTick({ memory: adapter })
+      assert.ok(tick2.launched.includes('T-02'))
+      const t2Running = domain.get('T-02')!
+      const t2Session = adapter.inspectSession(t2Running.assignmentId!)!
+      assert.ok(
+        t2Session.ctx.instructions.includes('上游调研关键结论 XYZ'),
+        `下游指令应内联上游报告摘要，实际: ${t2Session.ctx.instructions}`,
+      )
+    } finally {
+      domain.close()
+    }
+  })
+})
+
+test('T05-3. 免锁真并发、单飞 runDispatchTick、同池 429 止损与重启恢复 workerTokens', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    let activeStartCalls = 0
+    let maxConcurrentDispatchStarts = 0
+    const startedTickets: string[] = []
+    let failFirstCliWith429 = true
+
+    class ControlledAdapter implements HostWorkerAdapter {
+      readonly adapter = 'memory' as const
+      readonly sessions = new Map<string, { ctx: LaunchContext; quiescent: boolean }>()
+
+      async startAssignment(ctx: LaunchContext): Promise<WorkerHandle> {
+        activeStartCalls++
+        maxConcurrentDispatchStarts = Math.max(maxConcurrentDispatchStarts, activeStartCalls)
+        startedTickets.push(ctx.ticketId)
+        await new Promise(r => setTimeout(r, 25))
+        activeStartCalls--
+        if (failFirstCliWith429 && ctx.ticketId === 'T-04') {
+          failFirstCliWith429 = false
+          const err = new Error('429 rate limited') as Error & { status: number }
+          err.status = 429
+          throw err
+        }
+        this.sessions.set(ctx.assignmentId, { ctx, quiescent: false })
+        return {
+          adapter: 'memory',
+          assignmentId: ctx.assignmentId,
+          generation: ctx.generation,
+          hostSessionId: `ctrl-${ctx.ticketId}`,
+          hostTurnId: 'turn-1',
+          pgid: null,
+        }
+      }
+
+      async deliverInput(_h: WorkerHandle, batch: readonly { attemptId: string }[]) {
+        return { attemptId: batch[0]?.attemptId ?? 'noop', accepted: false }
+      }
+      async requestStop() {}
+      async confirmQuiescence(handle: WorkerHandle) {
+        const s = this.sessions.get(handle.assignmentId)
+        return s?.quiescent === false ? { quiescent: false, reason: 'running' } : { quiescent: true }
+      }
+    }
+
+    const controlled = new ControlledAdapter()
+    const settings: HostRoutingSettings = {
+      ...DEFAULT_HOST_ROUTING_SETTINGS,
+      pools: {
+        'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], maxWorkers: 4 },
+        'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], maxWorkers: 4 },
+        'codex-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli'], maxWorkers: 4 },
+      },
+    }
+
+    const coordinator1 = new CoordinatorServer({
+      paths,
+      settings,
+      adapters: { memory: controlled },
+      watchdogIntervalMs: null,
+    })
+    await coordinator1.start()
+
+    try {
+      assert.throws(() => coordinator1.domain.store.acquireLease({
+        workspaceDir: NO_WORKSPACE_SCOPE,
+        ticketId: 'T-99',
+        repoCommonDir: NO_WORKSPACE_SCOPE,
+        assignmentId: 'a-99',
+        generation: 1,
+        mode: 'live_read',
+        dirty: false,
+        acquiredAt: new Date().toISOString(),
+      }), /禁止为无目录工单写入物理目录租约/)
+
+      coordinator1.domain.submit({
+        opId: 'conc-app',
+        workspace: NO_WORKSPACE_SCOPE,
+        message: '无目录同池并发 3 单',
+        channel: { surface: 'agy-app', clientSessionId: 'win-app' },
+        tasks: [
+          { title: 'A1', instructions: '1', mode: 'live_read', role: 'worker' },
+          { title: 'A2', instructions: '2', mode: 'live_read', role: 'worker' },
+          { title: 'A3', instructions: '3', mode: 'live_read', role: 'worker' },
+        ],
+      })
+      coordinator1.domain.submit({
+        opId: 'rate-limit-cli',
+        workspace: NO_WORKSPACE_SCOPE,
+        message: 'cli 池两单验证首单 429 后第二单同轮不撞限流',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-cli' },
+        tasks: [
+          { title: 'C1', instructions: '1', mode: 'live_read', role: 'worker' },
+          { title: 'C2', instructions: '2', mode: 'live_read', role: 'worker' },
+        ],
+      })
+
+      await Promise.all([
+        coordinator1.runDispatchTick(),
+        coordinator1.runDispatchTick(),
+        coordinator1.runDispatchTick(),
+      ])
+
+      assert.equal(maxConcurrentDispatchStarts, 1, 'runDispatchTick 单飞锁应禁止底层 dispatchTick 交错重入')
+      assert.equal(coordinator1.domain.store.listLeases().length, 0, '无目录工单并发运行期间 sa_lease 须全程为 0')
+      assert.equal(coordinator1.domain.get('T-01')?.status, 'running')
+      assert.equal(coordinator1.domain.get('T-02')?.status, 'running')
+      assert.equal(coordinator1.domain.get('T-03')?.status, 'running')
+      assert.equal(coordinator1.domain.get('T-04')?.status, 'queued', 'agy-cli 首单 429 应回退 queued')
+      assert.equal(coordinator1.domain.get('T-05')?.status, 'queued', 'agy-cli 同轮次剩余单应被实时复查跳过')
+      assert.equal(startedTickets.includes('T-05'), false, '同池 429 后 T-05 在退避期内严禁调用 startAssignment')
+
+      const t1 = coordinator1.domain.get('T-01')!
+      const t1TokenPath = coordinator1.domain.workerTokenPathFor(t1.id, t1.assignmentId!, t1.generation)
+      assert.equal(existsSync(t1TokenPath), true)
+      const originalToken = readFileSync(t1TokenPath, 'utf8').trim()
+
+      const orphanTokenPath = join(paths.workerTokenDir, 'T-99-orphan-g1.token')
+      writeFileSync(orphanTokenPath, 'stale-orphan-token\n', { mode: 0o600 })
+
+      await coordinator1.stop()
+      assert.equal(existsSync(t1TokenPath), true, 'stop() 严禁删除磁盘上仍在活跃期的 .token 文件')
+
+      const coordinator2 = new CoordinatorServer({
+        paths,
+        settings,
+        adapters: { memory: controlled },
+        watchdogIntervalMs: null,
+      })
+      const port2 = await coordinator2.start()
+      try {
+        assert.equal(existsSync(orphanTokenPath), false, 'start() 恢复令牌后应清理孤儿 .token 文件')
+
+        const progRes = await fetch(`http://127.0.0.1:${port2}/mcp/worker`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${originalToken}` },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'sa_worker_progress', arguments: { checkpoint: '重启后原令牌续传进度' } },
+          }),
+        })
+        assert.equal(progRes.status, 200, '守护重启后活跃 Worker 持原令牌回调不得 401')
+
+        controlled.sessions.get(t1.assignmentId!)!.quiescent = true
+        const reportRes = await fetch(`http://127.0.0.1:${port2}/mcp/worker`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${originalToken}` },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'sa_worker_report', arguments: { summary: '重启后顺利完工', accepted: true } },
+          }),
+        })
+        assert.equal(reportRes.status, 200)
+        assert.equal(coordinator2.domain.get('T-01')?.status, 'completed')
+        assert.equal(existsSync(t1TokenPath), false, '工单完工后原令牌磁盘文件应被彻底吊销清理')
+      } finally {
+        await coordinator2.stop()
+      }
+    } finally {
+      try { await coordinator1.stop() } catch {}
+    }
+  })
+})
+
+test('T05-4. AgyAppAdapter 环回 Mock Connect 服务、防 SSRF、隔离 worktree 与防因果自死锁', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const mainRepo = join(dir, 'main-repo')
+    const worktreeRepo = join(dir, 'wt-repo')
+    mkdirSync(mainRepo, { recursive: true })
+    mkdirSync(worktreeRepo, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+
+    const capturedRequests: {
+      path: string
+      headers: Record<string, string | string[] | undefined>
+      body: Record<string, unknown>
+    }[] = []
+    const runStates = new Map<string, string>()
+    let convSeq = 0
+
+    const mockServer: Server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (c: Buffer) => chunks.push(c))
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        const body = raw ? JSON.parse(raw) as Record<string, unknown> : {}
+        capturedRequests.push({ path: req.url ?? '/', headers: req.headers, body })
+        res.setHeader('Content-Type', 'application/json')
+
+        if (req.url === '/product.v1.ConversationService/CreateConversation') {
+          const id = `conv-mock-${++convSeq}`
+          runStates.set(id, 'RUN_STATE_RUNNING')
+          res.end(JSON.stringify({ conversation: { id, state: { runState: 'RUN_STATE_RUNNING' } } }))
+          return
+        }
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          const id = String(body.conversationId ?? '')
+          if (id === 'conv-missing-404') {
+            res.statusCode = 404
+            res.end(JSON.stringify({ code: 'not_found', message: 'not found' }))
+            return
+          }
+          const state = runStates.get(id) ?? 'RUN_STATE_IDLE'
+          res.end(JSON.stringify({ id, state: { runState: state } }))
+          return
+        }
+        if (req.url === '/product.v1.ConversationService/UpdateConversation') {
+          res.end(JSON.stringify({ id: body.conversationId, annotations: body.annotations }))
+          return
+        }
+        res.statusCode = 404
+        res.end(JSON.stringify({ code: 'not_found' }))
+      })
+    })
+
+    await new Promise<void>(resolveListen => mockServer.listen(0, '127.0.0.1', () => resolveListen()))
+    const addr = mockServer.address()
+    assert.ok(addr && typeof addr !== 'string')
+    const mockAddress = `127.0.0.1:${addr.port}`
+
+    try {
+      const evilAdapter = new AgyAppAdapter({
+        endpoint: { address: 'https://evil.example:443', csrfToken: 'secret-csrf' },
+      })
+      await assert.rejects(() => evilAdapter.startAssignment({
+        ticketId: 'T-EVIL',
+        assignmentId: 'a-evil',
+        generation: 1,
+        launchAttemptId: 'l-evil',
+        role: 'worker',
+        accessMode: 'live_read',
+        repoCommonDir: NO_WORKSPACE_SCOPE,
+        workspaceDir: NO_WORKSPACE_SCOPE,
+        instructions: 'ssrf check',
+        workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+        workerTokenPath: '/tmp/t',
+      }, { model: null }), /本机环回地址/)
+
+      saveAgyAppEndpointInfo(paths.agyAppEndpointPath, {
+        address: mockAddress,
+        csrfToken: 'mock-csrf-token',
+        workspaceDir: mainRepo,
+        projectId: 'proj-main-123',
+      })
+
+      const agyAppAdapter = new AgyAppAdapter({
+        paths,
+        quiescencePollMs: 30,
+        quiescenceTimeoutMs: 5_000,
+      })
+
+      const coordinator = new CoordinatorServer({
+        paths,
+        settings: DEFAULT_HOST_ROUTING_SETTINGS,
+        adapters: { 'agy-app': agyAppAdapter },
+        watchdogIntervalMs: null,
+      })
+      const port = await coordinator.start()
+
+      try {
+        coordinator.domain.submit({
+          opId: 'app-no-ws-1',
+          workspace: NO_WORKSPACE_SCOPE,
+          message: '无目录桌面工单',
+          channel: { surface: 'agy-app', clientSessionId: 'tab-1' },
+          tasks: [{ title: 'NoWsApp', instructions: '只读调研主题', mode: 'live_read', role: 'worker' }],
+        })
+        await coordinator.runDispatchTick()
+
+        const createNoWs = capturedRequests.find(r => r.path.endsWith('/CreateConversation'))!
+        assert.equal(createNoWs.headers['connect-protocol-version'], '1')
+        assert.equal(createNoWs.headers['x-antigravity-csrf-token'], 'mock-csrf-token')
+        assert.equal('projectId' in createNoWs.body, false, '无目录会话严禁传 projectId')
+        assert.equal('environmentId' in createNoWs.body, false, '无目录会话严禁传 environmentId')
+        assert.equal('model' in createNoWs.body, false, 'roleModel.model === null 时必须省略 model')
+        assert.deepEqual(createNoWs.body.tags, ['super-agent', 'no-workspace'])
+        const noWsPrompt = (createNoWs.body.prompt as { text: string }[])[0]!.text
+        assert.ok(noWsPrompt.includes('sa:no-workspace'))
+
+        const t1 = coordinator.domain.get('T-01')!
+        const t1TokenPath = coordinator.domain.workerTokenPathFor(t1.id, t1.assignmentId!, t1.generation)
+        const t1Token = readFileSync(t1TokenPath, 'utf8').trim()
+        const t1ConvId = t1.threadId!
+
+        assert.equal(runStates.get(t1ConvId), 'RUN_STATE_RUNNING')
+        const reportRes = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t1Token}` },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 42,
+            method: 'tools/call',
+            params: { name: 'sa_worker_report', arguments: { summary: '桌面端因果防死锁交付', accepted: true } },
+          }),
+        })
+        assert.equal(reportRes.status, 200)
+        const reportJson = await reportRes.json() as { result?: { structuredContent?: { status: string } } }
+        assert.equal(reportJson.result?.structuredContent?.status, 'verifying', '真实运行中桌面端应先刷 HTTP 200 verifying 解除阻塞')
+
+        setTimeout(() => {
+          runStates.set(t1ConvId, 'RUN_STATE_IDLE')
+        }, 100)
+
+        await coordinator.waitForPendingVerifications()
+        assert.equal(coordinator.domain.get('T-01')?.status, 'completed')
+        assert.equal(existsSync(t1TokenPath), false, '后台静默完成后必须吊销 Worker 令牌')
+
+        const wtHandle = await agyAppAdapter.startAssignment({
+          ticketId: 'T-WT',
+          assignmentId: 'a-wt',
+          generation: 1,
+          launchAttemptId: 'l-wt',
+          role: 'worker',
+          accessMode: 'write',
+          repoCommonDir: realpathSync(mainRepo),
+          workspaceDir: realpathSync(worktreeRepo),
+          instructions: '在隔离 worktree 修改',
+          workerMcpUrl: coordinator.workerMcpUrl,
+          workerTokenPath: '/tmp/unused',
+        }, { model: 'pro' })
+        const createWt = capturedRequests.filter(r => r.path.endsWith('/CreateConversation')).at(-1)!
+        assert.equal('projectId' in createWt.body, false, '隔离 worktree 严禁误传主仓 projectId')
+        assert.equal(createWt.body.model, 'pro')
+        assert.ok((createWt.body.prompt as { text: string }[])[0]!.text.includes(realpathSync(worktreeRepo)))
+
+        const unmappedDir = join(dir, 'unmapped-dir')
+        mkdirSync(unmappedDir, { recursive: true })
+        await agyAppAdapter.startAssignment({
+          ticketId: 'T-UNMAP',
+          assignmentId: 'a-unmap',
+          generation: 1,
+          launchAttemptId: 'l-unmap',
+          role: 'worker',
+          accessMode: 'live_read',
+          repoCommonDir: realpathSync(unmappedDir),
+          workspaceDir: realpathSync(unmappedDir),
+          instructions: '无 projectId 映射目录',
+          workerMcpUrl: coordinator.workerMcpUrl,
+          workerTokenPath: '/tmp/unused',
+        }, { model: null })
+        const createUnmapped = capturedRequests.filter(r => r.path.endsWith('/CreateConversation')).at(-1)!
+        assert.equal('projectId' in createUnmapped.body, false)
+        assert.ok((createUnmapped.body.prompt as { text: string }[])[0]!.text.includes(realpathSync(unmappedDir)))
+
+        const mainHandle = await agyAppAdapter.startAssignment({
+          ticketId: 'T-MAIN',
+          assignmentId: 'a-main',
+          generation: 1,
+          launchAttemptId: 'l-main',
+          role: 'worker',
+          accessMode: 'write',
+          repoCommonDir: realpathSync(mainRepo),
+          workspaceDir: realpathSync(mainRepo),
+          instructions: '主仓命中 projectId',
+          workerMcpUrl: coordinator.workerMcpUrl,
+          workerTokenPath: '/tmp/unused',
+        }, { model: null })
+        const createMain = capturedRequests.filter(r => r.path.endsWith('/CreateConversation')).at(-1)!
+        assert.equal(createMain.body.projectId, 'proj-main-123')
+
+        const deliverAck = await agyAppAdapter.deliverInput(mainHandle, [{
+          id: 'in-1',
+          attemptId: 'att-1',
+          kind: 'follow',
+          text: '追加要求',
+          ref: 'event:e1',
+        }])
+        assert.equal(deliverAck.accepted, false)
+
+        await agyAppAdapter.requestStop(wtHandle, 'user pause')
+        const updateReq = capturedRequests.find(r => r.path.endsWith('/UpdateConversation'))!
+        assert.deepEqual(updateReq.body, {
+          conversationId: wtHandle.hostSessionId,
+          annotations: { tags: ['super-agent', 'stop-requested'] },
+        })
+        assert.equal(capturedRequests.some(r => r.path.endsWith('/DeleteConversation')), false)
+
+        const missingQuiescence = await agyAppAdapter.probeQuiescenceOnce({
+          adapter: 'agy-app',
+          assignmentId: 'a-404',
+          generation: 1,
+          hostSessionId: 'conv-missing-404',
+          hostTurnId: null,
+          pgid: null,
+        })
+        assert.equal(missingQuiescence.quiescent, true)
+      } finally {
+        await coordinator.stop()
+      }
+    } finally {
+      await new Promise<void>(resolveClose => mockServer.close(() => resolveClose()))
+    }
+  })
+})
+
+test('T05-5. AgyCliAdapter 0555 静态空目录、相对参数约束、权限硬拦截与 PGID 静默/残留捕获', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+
+    assert.equal(statSync(paths.emptyWorkspaceDir).mode & 0o777, 0o555)
+    assert.throws(() => writeFileSync(join(paths.emptyWorkspaceDir, 'probe.txt'), 'deny'), /EACCES|EPERM/)
+
+    assert.deepEqual(
+      [...DEFAULT_AGY_CLI_ARGS],
+      ['acp', '--stdio', '--gemini-dir', '.gemini', '--app-data-dir', 'antigravity-cli'],
+    )
+    assert.throws(
+      () => new AgyCliAdapter({ paths, baseArgs: ['acp', '--stdio', '--app-data-dir', '/tmp/abs'] }),
+      /非绝对相对目录名/,
+    )
+    assert.equal(buildAgyCliResumeCommand('conv-abc-99'), 'agy --conversation conv-abc-99')
+    assert.throws(() => buildAgyCliResumeCommand(''), /无效的 hostSessionId/)
+    assert.throws(() => buildAgyCliResumeCommand('conv-1; rm -rf /'), /无效的 hostSessionId/)
+    assert.throws(() => buildAgyCliResumeCommand('conv-1\nwhoami'), /无效的 hostSessionId/)
+
+    const writeRepo = join(dir, 'write-repo')
+    mkdirSync(writeRepo, { recursive: true })
+    const mockAcpScript = join(dir, 'mock-acp.mjs')
+    const traceFile = join(dir, 'acp-trace.json')
+    const writeTraceFile = join(dir, 'acp-write-trace.json')
+    const realAuthTokenPath = realpathSync(paths.homeDir) + '/auth.token'
+    writeFileSync(mockAcpScript, `
+import { spawn } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
+
+let mcpUrl = ''
+let authHeader = ''
+let mode = 'clean'
+const trace = {
+  cwd: process.cwd(),
+  home: process.env.HOME || '',
+  hasLsAddress: 'ANTIGRAVITY_LS_ADDRESS' in process.env,
+  hasCsrfToken: 'ANTIGRAVITY_CSRF_TOKEN' in process.env,
+  permissions: [],
+}
+
+let rpcSeq = 100
+const pending = new Map()
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\\n')
+}
+function callClient(method, params) {
+  const id = ++rpcSeq
+  return new Promise(resolve => {
+    pending.set(id, resolve)
+    send({ jsonrpc: '2.0', id, method, params })
+  })
+}
+
+let buf = ''
+process.stdin.on('data', chunk => {
+  buf += chunk.toString('utf8')
+  let idx = buf.indexOf('\\n')
+  while (idx !== -1) {
+    const line = buf.slice(0, idx).trim()
+    buf = buf.slice(idx + 1)
+    if (line) void onMessage(JSON.parse(line))
+    idx = buf.indexOf('\\n')
+  }
+})
+
+async function onMessage(msg) {
+  if (!msg.method && msg.id && pending.has(msg.id)) {
+    const res = pending.get(msg.id)
+    pending.delete(msg.id)
+    res(msg.result)
+    return
+  }
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+    return
+  }
+  if (msg.method === 'session/new') {
+    const server = msg.params?.mcpServers?.[0]
+    mcpUrl = server?.url || ''
+    authHeader = server?.headers?.[0]?.value || ''
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sess-' + process.pid } })
+    return
+  }
+  if (msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+    return
+  }
+  if (msg.method === 'session/prompt') {
+    const promptText = msg.params?.prompt?.[0]?.text || ''
+    if (promptText.includes('SPAWN_ORPHAN')) mode = 'orphan'
+    else if (promptText.includes('HOLD_ONLY')) mode = 'hold'
+    else if (promptText.includes('WRITE_AUTH_CHECK')) mode = 'write_auth'
+    else mode = 'clean'
+
+    if (mode === 'write_auth') {
+      const authPerm = await callClient('session/request_permission', {
+        toolCall: {
+          kind: 'read',
+          title: 'read_file',
+          name: 'read_file',
+          rawInput: { path: ${JSON.stringify(realAuthTokenPath)} },
+        },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once' },
+          { optionId: 'reject_once', kind: 'reject_once' },
+        ],
+      })
+      const normalWritePerm = await callClient('session/request_permission', {
+        toolCall: {
+          kind: 'edit',
+          title: 'write_file',
+          name: 'write_file',
+          rawInput: { path: ${JSON.stringify(join(writeRepo, 'ok.txt'))} },
+        },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once' },
+          { optionId: 'reject_once', kind: 'reject_once' },
+        ],
+      })
+      writeFileSync(${JSON.stringify(writeTraceFile)}, JSON.stringify({ authPerm, normalWritePerm }))
+      await fetch(mcpUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: authHeader },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'sa_worker_report',
+            arguments: { summary: 'write 模式敏感路径拦截校验完工', accepted: true },
+          },
+        }),
+      }).catch(() => {})
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
+
+    const writePerm = await callClient('session/request_permission', {
+      toolCall: { kind: 'edit', title: 'write_file', name: 'write_file' },
+      options: [
+        { optionId: 'allow_once', kind: 'allow_once' },
+        { optionId: 'reject_once', kind: 'reject_once' },
+      ],
+    })
+    trace.permissions.push({ op: 'edit', result: writePerm })
+
+    const workerPerm = await callClient('session/request_permission', {
+      toolCall: { kind: 'other', title: 'super-agent-worker/sa_worker_report', name: 'sa_worker_report' },
+      options: [
+        { optionId: 'allow_once', kind: 'allow_once' },
+        { optionId: 'reject_once', kind: 'reject_once' },
+      ],
+    })
+    trace.permissions.push({ op: 'worker_report', result: workerPerm })
+
+    writeFileSync(${JSON.stringify(traceFile)}, JSON.stringify(trace))
+
+    if (mode === 'hold') {
+      return
+    }
+    if (mode === 'orphan') {
+      const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+        stdio: 'ignore',
+      })
+      sleeper.unref()
+    }
+
+    await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: authHeader },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'sa_worker_report',
+          arguments: { summary: 'ACP mock 完工汇报 (' + mode + ')', accepted: true },
+        },
+      }),
+    }).catch(() => {})
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+  }
+}
+`, { mode: 0o600 })
+
+    const prevLsAddress = process.env.ANTIGRAVITY_LS_ADDRESS
+    const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN
+    process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:59999'
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'should-be-stripped'
+
+    const agyCliAdapter = new AgyCliAdapter({
+      paths,
+      agyBin: process.execPath,
+      baseArgs: [mockAcpScript],
+      stopGraceMs: 1_500,
+    })
+
+    const coordinator = new CoordinatorServer({
+      paths,
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      adapters: { 'agy-cli': agyCliAdapter },
+      watchdogIntervalMs: null,
+    })
+    await coordinator.start()
+
+    const orphanPgidsToClean: number[] = []
+
+    try {
+      coordinator.domain.submit({
+        opId: 'cli-clean-1',
+        workspace: NO_WORKSPACE_SCOPE,
+        message: '无目录 ACP 正常完工测试',
+        channel: { surface: 'agy-cli', clientSessionId: 'term-1' },
+        tasks: [{ title: 'CliClean', instructions: 'CLEAN_RUN', mode: 'live_read', role: 'worker' }],
+      })
+      await coordinator.runDispatchTick()
+
+      const deadline1 = Date.now() + 5_000
+      while (Date.now() < deadline1 && coordinator.domain.get('T-01')?.status !== 'completed') {
+        await new Promise(r => setTimeout(r, 40))
+      }
+      const t1Done = coordinator.domain.get('T-01')!
+      assert.equal(t1Done.status, 'completed', '无残留子进程时 ACP 应顺利完成静默确权并 completed')
+
+      const trace = JSON.parse(readFileSync(traceFile, 'utf8')) as {
+        cwd: string
+        home: string
+        hasLsAddress: boolean
+        hasCsrfToken: boolean
+        permissions: { op: string; result: { outcome?: { outcome?: string; optionId?: string } } }[]
+      }
+      assert.equal(realpathSync(trace.cwd), realpathSync(paths.emptyWorkspaceDir))
+      assert.ok(trace.home.length > 0, '子进程 env.HOME 必须非空')
+      assert.equal(trace.hasLsAddress, false, '子进程 env 应剥离 ANTIGRAVITY_LS_ADDRESS')
+      assert.equal(trace.hasCsrfToken, false, '子进程 env 应剥离 ANTIGRAVITY_CSRF_TOKEN')
+      assert.equal(
+        trace.permissions.find(p => p.op === 'edit')?.result.outcome?.optionId,
+        'reject_once',
+        '无目录/live_read 写权限请求必须被硬拒绝',
+      )
+      assert.equal(
+        trace.permissions.find(p => p.op === 'worker_report')?.result.outcome?.optionId,
+        'allow_once',
+        'super-agent-worker 回调工具权限应放行',
+      )
+      assert.equal(readdirSync(paths.emptyWorkspaceDir).length, 0, '0555 空目录内应保持零文件生成')
+
+      coordinator.domain.submit({
+        opId: 'cli-hold-probe',
+        workspace: NO_WORKSPACE_SCOPE,
+        message: '验证纯探活 confirmQuiescence 不误杀存活进程',
+        channel: { surface: 'agy-cli', clientSessionId: 'term-1' },
+        tasks: [{ title: 'CliHold', instructions: 'HOLD_ONLY', mode: 'live_read', role: 'worker' }],
+      })
+      await coordinator.runDispatchTick()
+      const t2 = coordinator.domain.get('T-02')!
+      const t2Handle = coordinator.domain.store.getWorkerHandle(t2.assignmentId!)!
+      assert.ok(t2Handle.pgid && t2Handle.pgid > 0)
+      orphanPgidsToClean.push(t2Handle.pgid)
+      const probe = await agyCliAdapter.confirmQuiescence({
+        adapter: 'agy-cli',
+        assignmentId: t2Handle.assignmentId,
+        generation: t2Handle.generation,
+        hostSessionId: t2Handle.hostSessionId,
+        hostTurnId: t2Handle.hostTurnId,
+        pgid: t2Handle.pgid,
+      })
+      assert.equal(probe.quiescent, false, '非 verifying 纯探活不得杀死存活的 ACP 进程')
+      await agyCliAdapter.requestStop({
+        adapter: 'agy-cli',
+        assignmentId: t2Handle.assignmentId,
+        generation: t2Handle.generation,
+        hostSessionId: t2Handle.hostSessionId,
+        hostTurnId: t2Handle.hostTurnId,
+        pgid: t2Handle.pgid,
+      }, 'cleanup hold')
+
+      coordinator.domain.submit({
+        opId: 'cli-orphan-1',
+        workspace: NO_WORKSPACE_SCOPE,
+        message: '验证残留后台子进程被 confirmQuiescence 精准捕获转 needs_reconcile',
+        channel: { surface: 'agy-cli', clientSessionId: 'term-1' },
+        tasks: [{ title: 'CliOrphan', instructions: 'SPAWN_ORPHAN', mode: 'live_read', role: 'worker' }],
+      })
+      await coordinator.runDispatchTick()
+      const t3Start = coordinator.domain.get('T-03')!
+      const t3Handle = coordinator.domain.store.getWorkerHandle(t3Start.assignmentId!)!
+      if (t3Handle.pgid) orphanPgidsToClean.push(t3Handle.pgid)
+
+      const deadline3 = Date.now() + 5_000
+      while (Date.now() < deadline3 && coordinator.domain.get('T-03')?.status !== 'needs_reconcile') {
+        await new Promise(r => setTimeout(r, 40))
+      }
+      const t3After = coordinator.domain.get('T-03')!
+      assert.equal(t3After.status, 'needs_reconcile', '残留后台子进程必须被 -pgid 探活捕获并转 needs_reconcile')
+      assert.ok(t3After.waitReason?.includes('静默确权未通过'))
+
+      coordinator.domain.submit({
+        opId: 'cli-write-auth-guard',
+        workspace: writeRepo,
+        message: '验证 write 模式拦截 realpathSync(auth.token) 权限请求',
+        channel: { surface: 'agy-cli', clientSessionId: 'term-1' },
+        tasks: [{ title: 'CliWriteGuard', instructions: 'WRITE_AUTH_CHECK', mode: 'write', role: 'worker' }],
+      })
+      await coordinator.runDispatchTick()
+      const deadline4 = Date.now() + 5_000
+      while (Date.now() < deadline4 && coordinator.domain.get('T-04')?.status !== 'completed') {
+        await new Promise(r => setTimeout(r, 40))
+      }
+      assert.equal(coordinator.domain.get('T-04')?.status, 'completed')
+      const writeTrace = JSON.parse(readFileSync(writeTraceFile, 'utf8')) as {
+        authPerm: { outcome?: { optionId?: string } }
+        normalWritePerm: { outcome?: { optionId?: string } }
+      }
+      assert.equal(
+        writeTrace.authPerm.outcome?.optionId,
+        'reject_once',
+        'write 模式下经 realpathSync(auth.token) 请求权限必须被硬拒绝',
+      )
+      assert.equal(
+        writeTrace.normalWritePerm.outcome?.optionId,
+        'allow_once',
+        'write 模式下目标工作区内合法写请求应放行',
+      )
+    } finally {
+      for (const pgid of orphanPgidsToClean) {
+        try { process.kill(-pgid, 'SIGKILL') } catch {}
+      }
+      if (prevLsAddress === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS
+      else process.env.ANTIGRAVITY_LS_ADDRESS = prevLsAddress
+      if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN
+      else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf
+      await coordinator.stop()
+    }
+  })
+})

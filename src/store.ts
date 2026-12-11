@@ -7,9 +7,10 @@ import type {
   ReplyStatus, Thread, Ticket, Trigger, TriggerDisposition,
 } from '../vendor/deepseek/core/index.ts'
 import { threadKey } from '../vendor/deepseek/core/index.ts'
-import type {
-  AccessMode, AdapterKind, AgentRole, AssignmentStatus, AttentionKind, AttentionRecord,
-  AttentionStatus, GitDeliveryMode, LeaseRecord, OutboxRecord, PoolKey, TicketStatus,
+import {
+  isNoWorkspace,
+  type AccessMode, type AdapterKind, type AgentRole, type AssignmentStatus, type AttentionKind, type AttentionRecord,
+  type AttentionStatus, type GitDeliveryMode, type LeaseRecord, type OutboxRecord, type PoolKey, type TicketStatus,
 } from './contracts.ts'
 
 export interface TicketIndexRow {
@@ -709,6 +710,9 @@ export class Store implements Repositories {
   }
 
   acquireLease(lease: LeaseRecord): void {
+    if (isNoWorkspace(lease.workspaceDir) || isNoWorkspace(lease.repoCommonDir)) {
+      throw new Error('禁止为无目录工单写入物理目录租约 sa_lease')
+    }
     this.db.prepare(`
       INSERT INTO sa_lease (
         workspace_dir, ticket_id, repo_common_dir, assignment_id, generation, mode, dirty, acquired_at
