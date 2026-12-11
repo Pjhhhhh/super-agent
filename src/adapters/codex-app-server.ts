@@ -122,6 +122,7 @@ export type CodexApprovalMethod =
   | 'item/fileChange/requestApproval'
   | 'item/permissions/requestApproval'
   | 'item/tool/requestUserInput'
+  | 'mcpServer/elicitation/request'
   | 'execCommandApproval'
   | 'applyPatchApproval'
 
@@ -464,6 +465,19 @@ function extractApprovalSummary(
         options: opts,
       }
     }
+    case 'mcpServer/elicitation/request': {
+      const serverName = typeof params.serverName === 'string' && params.serverName.trim()
+        ? params.serverName.trim()
+        : '(未知 MCP)'
+      const message = typeof params.message === 'string' && params.message.trim()
+        ? params.message.trim()
+        : `Codex 请求调用 MCP 服务 ${serverName}`
+      return {
+        kind: 'approval',
+        prompt: message,
+        options: ['accept', 'decline'],
+      }
+    }
     case 'execCommandApproval': {
       const command = Array.isArray(params.command)
         ? params.command.map(String).join(' ')
@@ -530,6 +544,11 @@ function buildApprovalRpcResult(
       }
       return { answers }
     }
+    case 'mcpServer/elicitation/request': {
+      if (cancelled) return { action: 'cancel', content: null, _meta: null }
+      if (!decision.allow) return { action: 'decline', content: null, _meta: null }
+      return { action: 'accept', content: {}, _meta: null }
+    }
     case 'execCommandApproval':
     case 'applyPatchApproval': {
       if (cancelled) return { decision: 'abort' }
@@ -546,6 +565,7 @@ function isApprovalMethod(method: string): method is CodexApprovalMethod {
     || method === 'item/fileChange/requestApproval'
     || method === 'item/permissions/requestApproval'
     || method === 'item/tool/requestUserInput'
+    || method === 'mcpServer/elicitation/request'
     || method === 'execCommandApproval'
     || method === 'applyPatchApproval'
 }
@@ -954,6 +974,17 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     this.pendingApprovals.set(requestId, entry)
 
     try {
+      if (method === 'mcpServer/elicitation/request') {
+        const serverName = typeof params.serverName === 'string' ? params.serverName.trim() : ''
+        if (session && !session.stopped && this.allowedMcpServers.has(serverName)) {
+          if (!entry.resolved) {
+            entry.resolved = true
+            this.sendServerResponse(requestId, { action: 'accept', content: {}, _meta: null })
+          }
+          return
+        }
+      }
+
       if (!session || session.stopped || !this.attentionBridge) {
         const result = buildApprovalRpcResult(method, params, { allow: false }, Boolean(session?.stopped))
         if (!entry.resolved) {

@@ -1084,3 +1084,62 @@ test('8. 仅对已配置 mcp_servers 下发禁用覆盖，不为运行时插件 
     fix.cleanup()
   }
 })
+
+test('9. 支持 mcpServer/elicitation/request 协议并自动放行受权 super-agent-worker 回调面', async () => {
+  const fix = makeTempFixture()
+  const mockServer = await startMockCodexUnixServer({
+    configuredMcpServers: [],
+    initialMcpStatuses: [{ name: 'super-agent-worker', runtimeStatus: 'connected', tools: {} }],
+  })
+  const adapter = new CodexAppServerAdapter({
+    codexSocketPath: mockServer.socketPath,
+    superAgentHome: fix.homeDir,
+    authTokenPath: fix.authTokenPath,
+    autoSpawn: false,
+    discoverConfigMcpServers: false,
+  })
+
+  try {
+    const handle = await adapter.startAssignment({
+      ticketId: 'T-09',
+      assignmentId: 'asgn-mcp-elicitation',
+      generation: 1,
+      launchAttemptId: 'att-mcp-elicitation',
+      role: 'worker',
+      accessMode: 'live_read',
+      repoCommonDir: fix.repoCommonDir,
+      workspaceDir: fix.workspaceDir,
+      instructions: '验证 Worker MCP 回调面自主上报不被阻塞',
+      workerMcpUrl: 'http://127.0.0.1:43123/mcp/worker',
+      workerTokenPath: fix.workerTokenPath,
+    }, { model: null })
+
+    const allowedResp = await mockServer.sendServerRequest('mcpServer/elicitation/request', {
+      threadId: handle.hostSessionId,
+      turnId: handle.hostTurnId,
+      serverName: 'super-agent-worker',
+      environmentId: null,
+      mode: 'form',
+      _meta: { codex_approval_kind: 'mcp_tool_call' },
+      message: 'Allow super-agent-worker?',
+      requestedSchema: { type: 'object', properties: {} },
+    })
+    assert.deepEqual(allowedResp, { action: 'accept', content: {}, _meta: null })
+
+    const externalResp = await mockServer.sendServerRequest('mcpServer/elicitation/request', {
+      threadId: handle.hostSessionId,
+      turnId: handle.hostTurnId,
+      serverName: 'external-untrusted',
+      environmentId: null,
+      mode: 'form',
+      _meta: { codex_approval_kind: 'mcp_tool_call' },
+      message: 'Allow external-untrusted?',
+      requestedSchema: { type: 'object', properties: {} },
+    })
+    assert.deepEqual(externalResp, { action: 'decline', content: null, _meta: null })
+  } finally {
+    await adapter.close()
+    await mockServer.close()
+    fix.cleanup()
+  }
+})
