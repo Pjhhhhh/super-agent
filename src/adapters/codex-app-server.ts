@@ -17,8 +17,11 @@ import type {
 } from '../contracts.ts'
 import { resolvePaths } from '../paths.ts'
 import {
+  buildCodexHostGuardProfile,
+  buildSandboxExecArgs,
   buildSeatbeltProfile,
   canonicalizeSandboxPath,
+  SANDBOX_EXEC_PATH,
   writeSeatbeltProfileFile,
   type SeatbeltProfile,
 } from './seatbelt.ts'
@@ -307,9 +310,7 @@ export function findAssignmentProcessIds(
       list.push(pid)
       childrenByParent.set(ppid, list)
     }
-  } catch {
-    // 仅退回直接命中进程列表
-  }
+  } catch {}
 
   const collected = new Set<number>(roots)
   const queue = [...roots]
@@ -681,7 +682,19 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     const env: NodeJS.ProcessEnv = { ...process.env }
     if (this.codexHome) env.CODEX_HOME = this.codexHome
 
-    const child = spawn(this.codexBin, args, {
+    let command = this.codexBin
+    let spawnArgs = args
+    if (process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
+      const hostGuard = buildCodexHostGuardProfile({
+        superAgentHome: this.superAgentHome,
+        authTokenPath: this.authTokenPath,
+        seatbeltProfileDir: this.seatbeltProfileDir,
+      })
+      command = SANDBOX_EXEC_PATH
+      spawnArgs = buildSandboxExecArgs(hostGuard.profileText, this.codexBin, args)
+    }
+
+    const child = spawn(command, spawnArgs, {
       env,
       stdio: ['ignore', 'ignore', 'pipe'],
     })
@@ -828,17 +841,13 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   private sendServerResponse(id: CodexRequestId, result: Record<string, unknown>): void {
     try {
       this.sendRaw({ jsonrpc: '2.0', id, result })
-    } catch {
-      // 连接已断开时忽略孤立回复
-    }
+    } catch {}
   }
 
   private sendServerError(id: CodexRequestId, code: number, message: string): void {
     try {
       this.sendRaw({ jsonrpc: '2.0', id, error: { code, message } })
-    } catch {
-      // 连接已断开时忽略孤立错误回复
-    }
+    } catch {}
   }
 
   private handleIncomingMessage(msg: Record<string, unknown>): void {
@@ -979,17 +988,13 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       for (const name of Object.keys(mcpServers)) {
         if (!this.allowedMcpServers.has(name)) names.add(name)
       }
-    } catch {
-      // 服务端不支持 config/read 时继续依赖本地配置与 mcpServerStatus/list 发现
-    }
+    } catch {}
     try {
       const listed = await this.listMcpServerStatusesRaw()
       for (const server of listed) {
         if (!this.allowedMcpServers.has(server.name)) names.add(server.name)
       }
-    } catch {
-      // 允许初始化阶段跳过未就绪的列表查询，后续 startAssignment 会强制断言
-    }
+    } catch {}
     for (const allowed of this.allowedMcpServers) names.delete(allowed)
     this.discoveredExternalMcpNames = names
     return [...names].sort()
@@ -1180,20 +1185,37 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     const expectedTurnId = session?.activeTurnId ?? handle.hostTurnId ?? null
 
     if (expectedTurnId && (session?.turnActive ?? true)) {
-      const rawSteer = await this.sendRequest('turn/steer', {
-        threadId: handle.hostSessionId,
-        expectedTurnId,
-        input,
-      })
-      const turnId = typeof asRecord(rawSteer).turnId === 'string'
-        ? String(asRecord(rawSteer).turnId)
-        : expectedTurnId
-      if (session) {
-        session.activeTurnId = turnId
-        session.turnActive = true
-        session.threadStatus = 'active'
+      try {
+        const rawSteer = await this.sendRequest('turn/steer', {
+          threadId: handle.hostSessionId,
+          expectedTurnId,
+          input,
+        })
+        const turnId = typeof asRecord(rawSteer).turnId === 'string'
+          ? String(asRecord(rawSteer).turnId)
+          : expectedTurnId
+        if (session) {
+          session.activeTurnId = turnId
+          session.turnActive = true
+          session.threadStatus = 'active'
+        }
+        return { attemptId, accepted: true, hostTurnId: turnId }
+      } catch (error) {
+        const errStatus = typeof error === 'object' && error !== null && 'status' in error
+          ? Number((error as { status: unknown }).status)
+          : undefined
+        const msg = error instanceof Error ? error.message : String(error)
+        const canFallbackToStart = !session?.stopped
+          && this.ws !== null
+          && this.ws.readyState === WebSocket.OPEN
+          && errStatus !== 429
+          && !msg.includes('超时')
+        if (!canFallbackToStart) throw error
+        if (session) {
+          session.turnActive = false
+          session.threadStatus = 'idle'
+        }
       }
-      return { attemptId, accepted: true, hostTurnId: turnId }
     }
 
     const rawTurnStart = await this.sendRequest('turn/start', {
@@ -1271,9 +1293,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
           session.turnActive = false
           session.threadStatus = 'idle'
         }
-      } catch {
-        // 轮次已自然结束或连接断开时仍继续执行进程级清理
-      }
+      } catch {}
     }
 
     await this.terminateAssignmentProcesses(handle.assignmentId)
@@ -1309,9 +1329,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
             session.threadStatus = statusType
           }
         }
-      } catch {
-        // thread/read 不可用时保留本地追踪状态
-      }
+      } catch {}
     }
 
     if (turnStillActive) {

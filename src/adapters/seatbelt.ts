@@ -27,6 +27,18 @@ export interface SeatbeltProfile {
   readonly profileText: string
 }
 
+export interface CodexHostGuardOptions {
+  readonly superAgentHome: string
+  readonly authTokenPath?: string
+  readonly seatbeltProfileDir?: string
+}
+
+export interface CodexHostGuardProfile {
+  readonly superAgentHome: string
+  readonly authTokenPath: string
+  readonly profileText: string
+}
+
 export interface SeatbeltSpawnOptions {
   readonly profile: SeatbeltProfile
   readonly command: string
@@ -101,6 +113,53 @@ function pathVariants(rawPath: string, label: string): string[] {
   return uniquePaths([resolved, canonical])
 }
 
+function collectSensitiveStateFiles(superAgentHome: string, rawAuthTokenPath: string): string[] {
+  return uniquePaths([
+    ...pathVariants(rawAuthTokenPath, 'authTokenPath'),
+    ...pathVariants(join(superAgentHome, 'state.sqlite'), 'state.sqlite'),
+    ...pathVariants(join(superAgentHome, 'state.sqlite-wal'), 'state.sqlite-wal'),
+    ...pathVariants(join(superAgentHome, 'state.sqlite-shm'), 'state.sqlite-shm'),
+    ...pathVariants(join(superAgentHome, 'daemon.json'), 'daemon.json'),
+  ])
+}
+
+/**
+ * 为受管 codex app-server 守护进程树生成宿主级单调只拒（deny-only）Seatbelt 策略：
+ * 在 macOS XNU 嵌套沙箱语义下，父层显式 deny 对全部子进程及内部命令不可撤销。
+ */
+export function buildCodexHostGuardProfile(options: CodexHostGuardOptions): CodexHostGuardProfile {
+  const superAgentHome = canonicalizeSandboxPath(options.superAgentHome, 'superAgentHome')
+  const rawAuthTokenPath = options.authTokenPath?.trim() || join(options.superAgentHome, 'auth.token')
+  const authTokenPath = canonicalizeSandboxPath(rawAuthTokenPath, 'authTokenPath')
+
+  const lines: string[] = [
+    '(version 1)',
+    '(allow default)',
+  ]
+
+  for (const file of collectSensitiveStateFiles(options.superAgentHome, rawAuthTokenPath)) {
+    lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(file)}"))`)
+  }
+
+  const protectedWriteDirs = uniquePaths([
+    ...['worker-tokens', 'leases', 'logs', 'seatbelt'].flatMap(dirName =>
+      pathVariants(join(options.superAgentHome, dirName), dirName),
+    ),
+    ...(options.seatbeltProfileDir?.trim()
+      ? pathVariants(options.seatbeltProfileDir, 'seatbeltProfileDir')
+      : []),
+  ])
+  for (const dir of protectedWriteDirs) {
+    lines.push(`(deny file-write* (subpath "${escapeSbplString(dir)}"))`)
+  }
+
+  return {
+    superAgentHome,
+    authTokenPath,
+    profileText: `${lines.join('\n')}\n`,
+  }
+}
+
 /**
  * 为单次 Assignment 生成最小权限 macOS Seatbelt SBPL 策略：
  * - 默认拒绝所有文件系统写入；
@@ -155,19 +214,11 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
     lines.push(`(allow file-write* (subpath "${escapeSbplString(root)}"))`)
   }
 
-  const sensitiveFiles = uniquePaths([
-    ...pathVariants(rawAuthTokenPath, 'authTokenPath'),
-    ...pathVariants(join(options.superAgentHome, 'state.sqlite'), 'state.sqlite'),
-    ...pathVariants(join(options.superAgentHome, 'state.sqlite-wal'), 'state.sqlite-wal'),
-    ...pathVariants(join(options.superAgentHome, 'state.sqlite-shm'), 'state.sqlite-shm'),
-    ...pathVariants(join(options.superAgentHome, 'daemon.json'), 'daemon.json'),
-  ])
-
-  for (const file of sensitiveFiles) {
+  for (const file of collectSensitiveStateFiles(options.superAgentHome, rawAuthTokenPath)) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(file)}"))`)
   }
 
-  for (const dirName of ['worker-tokens', 'leases', 'logs']) {
+  for (const dirName of ['worker-tokens', 'leases', 'logs', 'seatbelt']) {
     for (const variant of pathVariants(join(options.superAgentHome, dirName), dirName)) {
       lines.push(`(deny file-write* (subpath "${escapeSbplString(variant)}"))`)
     }

@@ -14,6 +14,7 @@ import {
   type CodexMcpServerStatus,
 } from '../src/adapters/codex-app-server.ts'
 import {
+  buildCodexHostGuardProfile,
   buildSeatbeltProfile,
   execWithSeatbelt,
   SANDBOX_EXEC_PATH,
@@ -31,6 +32,7 @@ interface MockCodexServer {
   readonly calls: RecordedRpcCall[]
   readonly notificationsReceived: RecordedRpcCall[]
   setMcpServers(servers: readonly CodexMcpServerStatus[]): void
+  expireActiveTurnSilently(threadId: string): void
   sendServerRequest(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>>
   sendNotification(method: string, params: Record<string, unknown>): void
   close(): Promise<void>
@@ -246,6 +248,14 @@ async function startMockCodexUnixServer(options: {
     notificationsReceived,
     setMcpServers(servers) {
       mcpStatuses = [...servers]
+    },
+    expireActiveTurnSilently(threadId) {
+      const state = threadStates.get(threadId)
+      if (!state) return
+      const active = state.turns.find(t => t.id === state.activeTurnId)
+      if (active) active.status = 'completed'
+      state.status = 'idle'
+      state.activeTurnId = null
     },
     sendServerRequest(method, params) {
       return new Promise((resolve, reject) => {
@@ -466,6 +476,42 @@ test('2. 真实 /usr/bin/sandbox-exec Seatbelt 内核隔离：阻断 auth.token 
       })
       assert.notEqual(roAuth.code, 0, `${roMode} 下读取 auth.token 必须被内核拦截`)
     }
+    const hostGuard = buildCodexHostGuardProfile({
+      superAgentHome: fix.homeDir,
+      authTokenPath: fix.authTokenPath,
+    })
+    const hostGuardReadAuth = await execWithSeatbelt({
+      profile: {
+        accessMode: 'write',
+        workspaceDir: fix.workspaceDir,
+        repoCommonDir: fix.repoCommonDir,
+        superAgentHome: hostGuard.superAgentHome,
+        authTokenPath: hostGuard.authTokenPath,
+        workerTokenPath: null,
+        writableRoots: [],
+        profileText: hostGuard.profileText,
+      },
+      command: '/bin/cat',
+      args: [fix.authTokenPath],
+    })
+    assert.notEqual(hostGuardReadAuth.code, 0, '宿主级 Seatbelt 守卫策略必须拦截受管进程树读取 auth.token')
+    assert.match(hostGuardReadAuth.stderr, /Operation not permitted/i)
+
+    const hostGuardWriteTokenDir = await execWithSeatbelt({
+      profile: {
+        accessMode: 'write',
+        workspaceDir: fix.workspaceDir,
+        repoCommonDir: fix.repoCommonDir,
+        superAgentHome: hostGuard.superAgentHome,
+        authTokenPath: hostGuard.authTokenPath,
+        workerTokenPath: null,
+        writableRoots: [],
+        profileText: hostGuard.profileText,
+      },
+      command: '/bin/sh',
+      args: ['-c', `echo bad > "${join(fix.homeDir, 'worker-tokens', 'forged.token')}"`],
+    })
+    assert.notEqual(hostGuardWriteTokenDir.code, 0, '宿主级 Seatbelt 守卫策略必须禁止写入 worker-tokens 目录')
   } finally {
     fix.cleanup()
   }
@@ -573,10 +619,25 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
     assert.ok(steerCall, '活跃轮次投递输入必须调用 turn/steer')
     assert.equal(steerCall.params.expectedTurnId, 'turn_1_test')
 
+    mockServer.expireActiveTurnSilently(handle.hostSessionId)
+    const fallbackAck = await adapter.deliverInput(handle, [{
+      id: 'in-2',
+      attemptId: 'att-fallback-1',
+      kind: 'follow',
+      text: '轮次刚结束时的竞态增量输入',
+      ref: 'event:follow-2',
+      requirementsVersion: 3,
+    }])
+    assert.equal(fallbackAck.accepted, true, 'turn/steer 因轮次结束被拒时应自动回退 turn/start')
+    assert.equal(fallbackAck.attemptId, 'att-fallback-1')
+    assert.equal(fallbackAck.hostTurnId, 'turn_2_test')
+    const turnStarts = mockServer.calls.filter(c => c.method === 'turn/start')
+    assert.equal(turnStarts.length, 2, '回退路径应发起第二次 turn/start')
+
     const allowResp = await mockServer.sendServerRequest('item/commandExecution/requestApproval', {
       kind: 'command',
       threadId: handle.hostSessionId,
-      turnId: handle.hostTurnId,
+      turnId: fallbackAck.hostTurnId,
       itemId: 'item-cmd-1',
       startedAtMs: Date.now(),
       environmentId: null,
@@ -588,7 +649,7 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
     const denyResp = await mockServer.sendServerRequest('item/commandExecution/requestApproval', {
       kind: 'command',
       threadId: handle.hostSessionId,
-      turnId: handle.hostTurnId,
+      turnId: fallbackAck.hostTurnId,
       itemId: 'item-cmd-2',
       startedAtMs: Date.now(),
       environmentId: null,
@@ -599,7 +660,7 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
 
     const userInputResp = await mockServer.sendServerRequest('item/tool/requestUserInput', {
       threadId: handle.hostSessionId,
-      turnId: handle.hostTurnId,
+      turnId: fallbackAck.hostTurnId,
       itemId: 'item-ask-1',
       questions: [{ id: 'q1', header: '选择策略', question: '选择构建方案？', isOther: false, isSecret: false, options: null }],
       isBlocking: true,
@@ -625,7 +686,7 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
     await adapter.requestStop(handle, 'user_cancel')
     const interruptCall = mockServer.calls.find(c => c.method === 'turn/interrupt')
     assert.ok(interruptCall, 'requestStop 必须调用 turn/interrupt')
-    assert.deepEqual(interruptCall.params, { threadId: handle.hostSessionId, turnId: handle.hostTurnId })
+    assert.deepEqual(interruptCall.params, { threadId: handle.hostSessionId, turnId: fallbackAck.hostTurnId })
 
     const afterStopQuiescence = await adapter.confirmQuiescence(handle)
     assert.equal(afterStopQuiescence.quiescent, true, `停止并清理子进程后应确认静默: ${JSON.stringify(afterStopQuiescence)}`)
@@ -775,13 +836,14 @@ test('5. 与 Domain 集成：codex-cli 池派单、原生审批桥接落盘 sa_a
   }
 })
 
-test('6. 真实 codex app-server 短路径 Unix Socket 托管握手、config.toml 外部 MCP 禁用与优雅关闭', async () => {
+test('6. 真实 codex app-server 在宿主级 Seatbelt 守卫下短路径 Unix Socket 托管握手与外部 MCP 禁用', async () => {
   const dir = mkdtempSync(join('/tmp', 'sa-rc-'))
   const codexHome = join(dir, 'codex-home')
   const saHome = join(dir, 'sa-home')
   const sockPath = join(dir, 'codex.sock')
   mkdirSync(codexHome, { recursive: true, mode: 0o700 })
   mkdirSync(saHome, { recursive: true, mode: 0o700 })
+  writeFileSync(join(saHome, 'auth.token'), 'host-guard-secret-token\n', { mode: 0o600 })
   writeFileSync(
     join(codexHome, 'config.toml'),
     '[mcp_servers.fake_writable]\ncommand = "/usr/bin/false"\n',
