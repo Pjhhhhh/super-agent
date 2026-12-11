@@ -1,19 +1,203 @@
 /** @author Pjh */
-import { chmodSync, mkdirSync, openSync, closeSync } from 'node:fs'
+import { chmodSync, closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite'
 import type {
-  Assignment, Decision, DomainEvent, Executor, OutboundMessage, Repositories,
-  Thread, Ticket, Trigger, TriggerDisposition,
+  Assignment, ChannelRef, Decision, DomainEvent, Executor, OutboundMessage, Repositories,
+  ReplyStatus, Thread, Ticket, Trigger, TriggerDisposition,
 } from '../vendor/deepseek/core/index.ts'
 import { threadKey } from '../vendor/deepseek/core/index.ts'
+import type {
+  AccessMode, AdapterKind, AgentRole, AssignmentStatus, AttentionKind, AttentionRecord,
+  AttentionStatus, GitDeliveryMode, LeaseRecord, OutboxRecord, PoolKey, TicketStatus,
+} from './contracts.ts'
 
-/** @author Pjh 用同一 SQLite 写事务提交 Engine 聚合、派工队列与本机状态。 */
+export interface TicketIndexRow {
+  readonly seq: number
+  readonly id: string
+  readonly coreId: string
+  readonly surface: PoolKey
+  readonly poolKey: PoolKey
+  readonly repoCommonDir: string
+  readonly workspaceDir: string
+  readonly isolateWorktree: boolean
+  readonly title: string
+  readonly role: AgentRole
+  readonly accessMode: AccessMode
+  readonly gitDeliveryMode: GitDeliveryMode
+  readonly status: TicketStatus
+  readonly requirementsVersion: number
+  readonly activeAssignmentId: string | null
+  readonly activeGeneration: number
+  readonly launchAttemptId: string | null
+  readonly gateRetries: number
+  readonly dependencies: readonly string[]
+  readonly stopTarget: 'paused' | 'cancelled' | 'queued' | null
+  readonly waitReason: string | null
+  readonly summary: string | null
+  readonly latestReportId: string | null
+  readonly eventId: string
+  readonly threadKey: string
+  readonly checkpointAt: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+export interface WorkerHandleRow {
+  readonly assignmentId: string
+  readonly ticketId: string
+  readonly generation: number
+  readonly adapter: AdapterKind
+  readonly hostSessionId: string
+  readonly hostTurnId: string | null
+  readonly pgid: number | null
+  readonly launchAttemptId: string
+  readonly requirementsVersion: number
+  readonly accessMode: AccessMode
+  readonly workspaceDir: string
+  readonly dependencyReports: Readonly<Record<string, string>>
+  readonly status: AssignmentStatus
+  readonly startedAt: string
+  readonly endedAt: string | null
+}
+
+export interface EngineEffectRow {
+  readonly kind: 'launch' | 'delivery'
+  readonly id: string
+  readonly ticketId: string
+}
+
+type SqlRow = Record<string, SQLOutputValue>
+
+function textCol(row: SqlRow, key: string): string {
+  return String(row[key])
+}
+
+function nullableTextCol(row: SqlRow, key: string): string | null {
+  const value = row[key]
+  return value === null || value === undefined ? null : String(value)
+}
+
+function numCol(row: SqlRow, key: string): number {
+  return Number(row[key])
+}
+
+function nullableNumCol(row: SqlRow, key: string): number | null {
+  const value = row[key]
+  return value === null || value === undefined ? null : Number(value)
+}
+
+function parseJson<T>(raw: string): T {
+  return JSON.parse(raw) as T
+}
+
+function toTicketIndexRow(row: SqlRow): TicketIndexRow {
+  return {
+    seq: numCol(row, 'seq'),
+    id: textCol(row, 'id'),
+    coreId: textCol(row, 'core_id'),
+    surface: textCol(row, 'surface') as PoolKey,
+    poolKey: textCol(row, 'pool_key') as PoolKey,
+    repoCommonDir: textCol(row, 'repo_common_dir'),
+    workspaceDir: textCol(row, 'workspace_dir'),
+    isolateWorktree: numCol(row, 'isolate_worktree') === 1,
+    title: textCol(row, 'title'),
+    role: textCol(row, 'role') as AgentRole,
+    accessMode: textCol(row, 'access_mode') as AccessMode,
+    gitDeliveryMode: textCol(row, 'git_delivery_mode') as GitDeliveryMode,
+    status: textCol(row, 'status') as TicketStatus,
+    requirementsVersion: numCol(row, 'requirements_version'),
+    activeAssignmentId: nullableTextCol(row, 'active_assignment_id'),
+    activeGeneration: numCol(row, 'active_generation'),
+    launchAttemptId: nullableTextCol(row, 'launch_attempt_id'),
+    gateRetries: numCol(row, 'gate_retries'),
+    dependencies: parseJson<string[]>(textCol(row, 'dependencies_json')),
+    stopTarget: nullableTextCol(row, 'stop_target') as TicketIndexRow['stopTarget'],
+    waitReason: nullableTextCol(row, 'wait_reason'),
+    summary: nullableTextCol(row, 'summary'),
+    latestReportId: nullableTextCol(row, 'latest_report_id'),
+    eventId: textCol(row, 'event_id'),
+    threadKey: textCol(row, 'thread_key'),
+    checkpointAt: nullableTextCol(row, 'checkpoint_at'),
+    createdAt: textCol(row, 'created_at'),
+    updatedAt: textCol(row, 'updated_at'),
+  }
+}
+
+function toWorkerHandleRow(row: SqlRow): WorkerHandleRow {
+  return {
+    assignmentId: textCol(row, 'assignment_id'),
+    ticketId: textCol(row, 'ticket_id'),
+    generation: numCol(row, 'generation'),
+    adapter: textCol(row, 'adapter') as AdapterKind,
+    hostSessionId: textCol(row, 'host_session_id'),
+    hostTurnId: nullableTextCol(row, 'host_turn_id'),
+    pgid: nullableNumCol(row, 'pgid'),
+    launchAttemptId: textCol(row, 'launch_attempt_id'),
+    requirementsVersion: numCol(row, 'requirements_version'),
+    accessMode: textCol(row, 'access_mode') as AccessMode,
+    workspaceDir: textCol(row, 'workspace_dir'),
+    dependencyReports: parseJson<Record<string, string>>(textCol(row, 'dependency_reports_json')),
+    status: textCol(row, 'status') as AssignmentStatus,
+    startedAt: textCol(row, 'started_at'),
+    endedAt: nullableTextCol(row, 'ended_at'),
+  }
+}
+
+function toAttentionRecord(row: SqlRow): AttentionRecord {
+  const rawOptions = nullableTextCol(row, 'options_json')
+  const rawResponse = nullableTextCol(row, 'response_json')
+  return {
+    id: textCol(row, 'id'),
+    coreAttentionId: nullableTextCol(row, 'core_attention_id'),
+    ticketId: textCol(row, 'ticket_id'),
+    assignmentId: textCol(row, 'assignment_id'),
+    generation: numCol(row, 'generation'),
+    kind: textCol(row, 'kind') as AttentionKind,
+    prompt: textCol(row, 'prompt'),
+    options: rawOptions === null ? null : parseJson<string[]>(rawOptions),
+    status: textCol(row, 'status') as AttentionStatus,
+    response: rawResponse === null ? null : parseJson<unknown>(rawResponse),
+    createdAt: textCol(row, 'created_at'),
+    resolvedAt: nullableTextCol(row, 'resolved_at'),
+    expiresAt: nullableTextCol(row, 'expires_at'),
+  }
+}
+
+function toLeaseRecord(row: SqlRow): LeaseRecord {
+  return {
+    workspaceDir: textCol(row, 'workspace_dir'),
+    ticketId: textCol(row, 'ticket_id'),
+    repoCommonDir: textCol(row, 'repo_common_dir'),
+    assignmentId: textCol(row, 'assignment_id'),
+    generation: numCol(row, 'generation'),
+    mode: textCol(row, 'mode') as AccessMode,
+    dirty: numCol(row, 'dirty') === 1,
+    acquiredAt: textCol(row, 'acquired_at'),
+  }
+}
+
+function toOutboxRecord(row: SqlRow): OutboxRecord {
+  const ticketId = nullableTextCol(row, 'ticket_id')
+  return {
+    id: textCol(row, 'id'),
+    channel: parseJson<ChannelRef>(textCol(row, 'channel_json')),
+    kind: textCol(row, 'kind') as OutboxRecord['kind'],
+    ...(ticketId !== null ? { ticketId } : {}),
+    text: textCol(row, 'text'),
+    immediate: numCol(row, 'immediate') === 1,
+    status: textCol(row, 'status') as ReplyStatus,
+    createdAt: textCol(row, 'created_at'),
+    updatedAt: textCol(row, 'updated_at'),
+  }
+}
+
+/** @author Pjh 用同一 SQLite WAL 事务提交 Engine 聚合、规范化索引与防裂脑账本。 */
 export class Store implements Repositories {
   readonly db: DatabaseSync
-  private depth = 0
+  private savepointSeq = 0
 
-  constructor(path: string) {
+  constructor(path: string, private readonly now: () => string = () => new Date().toISOString()) {
     if (path !== ':memory:') {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
       closeSync(openSync(path, 'a', 0o600))
@@ -38,6 +222,98 @@ export class Store implements Repositories {
         CREATE TABLE IF NOT EXISTS sa_engine_event (
           seq INTEGER PRIMARY KEY, value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS sa_ticket_index (
+          seq INTEGER PRIMARY KEY,
+          id TEXT NOT NULL UNIQUE,
+          core_id TEXT NOT NULL UNIQUE,
+          surface TEXT NOT NULL,
+          pool_key TEXT NOT NULL,
+          repo_common_dir TEXT NOT NULL,
+          workspace_dir TEXT NOT NULL,
+          isolate_worktree INTEGER NOT NULL DEFAULT 0,
+          title TEXT NOT NULL,
+          role TEXT NOT NULL,
+          access_mode TEXT NOT NULL,
+          git_delivery_mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          requirements_version INTEGER NOT NULL,
+          active_assignment_id TEXT,
+          active_generation INTEGER NOT NULL DEFAULT 0,
+          launch_attempt_id TEXT,
+          gate_retries INTEGER NOT NULL DEFAULT 0,
+          dependencies_json TEXT NOT NULL,
+          stop_target TEXT,
+          wait_reason TEXT,
+          summary TEXT,
+          latest_report_id TEXT,
+          event_id TEXT NOT NULL,
+          thread_key TEXT NOT NULL,
+          checkpoint_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS sa_ticket_pool_queue ON sa_ticket_index(pool_key, status, seq);
+        CREATE INDEX IF NOT EXISTS sa_ticket_repo_status ON sa_ticket_index(repo_common_dir, status);
+        CREATE TABLE IF NOT EXISTS sa_worker_handle (
+          assignment_id TEXT PRIMARY KEY,
+          ticket_id TEXT NOT NULL,
+          generation INTEGER NOT NULL,
+          adapter TEXT NOT NULL,
+          host_session_id TEXT NOT NULL,
+          host_turn_id TEXT,
+          pgid INTEGER,
+          launch_attempt_id TEXT NOT NULL,
+          requirements_version INTEGER NOT NULL,
+          access_mode TEXT NOT NULL,
+          workspace_dir TEXT NOT NULL,
+          dependency_reports_json TEXT NOT NULL,
+          status TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          ended_at TEXT,
+          UNIQUE (ticket_id, generation)
+        );
+        CREATE TABLE IF NOT EXISTS sa_attention (
+          id TEXT PRIMARY KEY,
+          core_attention_id TEXT,
+          ticket_id TEXT NOT NULL,
+          assignment_id TEXT NOT NULL,
+          generation INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          options_json TEXT,
+          status TEXT NOT NULL,
+          response_json TEXT,
+          created_at TEXT NOT NULL,
+          resolved_at TEXT,
+          expires_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS sa_attention_ticket ON sa_attention(ticket_id, status);
+        CREATE TABLE IF NOT EXISTS sa_outbox (
+          id TEXT PRIMARY KEY,
+          channel_source TEXT NOT NULL,
+          channel_thread TEXT NOT NULL,
+          channel_json TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          ticket_id TEXT,
+          text TEXT NOT NULL,
+          immediate INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS sa_outbox_channel_pending ON sa_outbox(channel_source, channel_thread, status);
+        CREATE TABLE IF NOT EXISTS sa_lease (
+          workspace_dir TEXT NOT NULL,
+          ticket_id TEXT NOT NULL,
+          repo_common_dir TEXT NOT NULL,
+          assignment_id TEXT NOT NULL,
+          generation INTEGER NOT NULL,
+          mode TEXT NOT NULL,
+          dirty INTEGER NOT NULL DEFAULT 0,
+          acquired_at TEXT NOT NULL,
+          PRIMARY KEY (workspace_dir, ticket_id)
+        );
+        CREATE INDEX IF NOT EXISTS sa_lease_repo ON sa_lease(repo_common_dir, mode);
       `)
     } catch (error) {
       this.db.close()
@@ -45,30 +321,33 @@ export class Store implements Repositories {
     }
   }
 
-  /** @author Pjh 顶层先锁定写权限，嵌套 Engine 调用使用保存点。 */
+  /** @author Pjh 以真实 SQLite 事务状态为基准进入 BEGIN IMMEDIATE 或 SAVEPOINT，防止异常回滚脱节。 */
   atomic<T>(work: () => T): T {
-    const outer = this.depth === 0
-    const savepoint = `sa_atomic_${this.depth}`
+    const outer = !this.db.isTransaction
+    const savepoint = `sa_atomic_${++this.savepointSeq}`
     this.db.exec(outer ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${savepoint}`)
-    this.depth++
     try {
       const value = work()
       this.db.exec(outer ? 'COMMIT' : `RELEASE ${savepoint}`)
       return value
     } catch (error) {
-      this.db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`)
+      if (this.db.isTransaction) {
+        try {
+          this.db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`)
+        } catch {
+          // Retain the original failure when rollback itself is interrupted by SQLITE_BUSY/IO errors.
+        }
+      }
       throw error
-    } finally {
-      this.depth--
     }
   }
 
-  private get<T>(kind: string, id: string): T | undefined {
+  getDoc<T>(kind: string, id: string): T | undefined {
     const row = this.db.prepare('SELECT value FROM sa_aggregate WHERE kind=? AND id=?').get(kind, id)
-    return row && JSON.parse(String(row.value)) as T
+    return row ? parseJson<T>(String(row.value)) : undefined
   }
 
-  private save(kind: string, id: string, value: unknown): void {
+  saveDoc(kind: string, id: string, value: unknown): void {
     this.db.prepare(`
       INSERT INTO sa_aggregate VALUES (?, ?, ?)
       ON CONFLICT(kind, id) DO UPDATE SET value=excluded.value
@@ -76,31 +355,31 @@ export class Store implements Repositories {
   }
 
   private values<T>(sql: string, ...args: SQLInputValue[]): T[] {
-    return this.db.prepare(sql).all(...args).map(row => JSON.parse(String(row.value)) as T)
+    return this.db.prepare(sql).all(...args).map(row => parseJson<T>(String(row.value)))
   }
 
   readonly triggers = {
-    get: (id: string) => this.get<Trigger>('trigger', id),
+    get: (id: string) => this.getDoc<Trigger>('trigger', id),
     save: (trigger: Trigger) => this.atomic(() => {
-      this.save('trigger', trigger.id, trigger)
+      this.saveDoc('trigger', trigger.id, trigger)
       this.db.prepare('DELETE FROM sa_trigger_thread WHERE id=?').run(trigger.id)
       const insert = this.db.prepare('INSERT INTO sa_trigger_thread VALUES (?, ?, ?)')
       for (const ref of trigger.threads) insert.run(threadKey(ref), trigger.id, trigger.at)
     }),
-    disposition: (id: string) => this.get<TriggerDisposition>('disposition', id),
-    saveDisposition: (id: string, value: TriggerDisposition) => this.save('disposition', id, value),
+    disposition: (id: string) => this.getDoc<TriggerDisposition>('disposition', id),
+    saveDisposition: (id: string, value: TriggerDisposition) => this.saveDoc('disposition', id, value),
   }
 
   readonly threads = {
-    get: (id: string) => this.get<Thread>('thread', id),
-    save: (thread: Thread) => this.save('thread', thread.key, thread),
+    get: (id: string) => this.getDoc<Thread>('thread', id),
+    save: (thread: Thread) => this.saveDoc('thread', thread.key, thread),
     list: () => this.values<Thread>("SELECT value FROM sa_aggregate WHERE kind='thread' ORDER BY rowid"),
     active: () => this.threads.list().filter(thread => !!thread.evaluating || thread.pending.length > 0),
   }
 
   readonly tickets = {
-    get: (id: string) => this.get<Ticket>('ticket', id),
-    save: (ticket: Ticket) => this.save('ticket', ticket.id, ticket),
+    get: (id: string) => this.getDoc<Ticket>('ticket', id),
+    save: (ticket: Ticket) => this.saveDoc('ticket', ticket.id, ticket),
     list: () => this.values<Ticket>("SELECT value FROM sa_aggregate WHERE kind='ticket' ORDER BY rowid DESC"),
     open: () => this.tickets.list().filter(ticket => !ticket.ended),
     active: () => this.values<Ticket>(`
@@ -112,34 +391,115 @@ export class Store implements Repositories {
   }
 
   readonly decisions = {
-    get: (id: string) => this.get<Decision>('decision', id),
-    save: (decision: Decision) => this.save('decision', decision.id, decision),
+    get: (id: string) => this.getDoc<Decision>('decision', id),
+    save: (decision: Decision) => this.saveDoc('decision', decision.id, decision),
     byThread: (id: string) => this.values<Decision>(`
       SELECT value FROM sa_aggregate WHERE kind='decision' AND value ->> '$.threadKey'=? ORDER BY rowid
     `, id),
   }
 
   readonly outbox = {
-    send: (message: OutboundMessage) => {
-      if (!this.get('outbox', message.id)) this.save('outbox', message.id, { ...message, status: 'pending' })
+    send: (message: OutboundMessage) => this.enqueueOutbox(message, false),
+    status: (id: string): ReplyStatus | undefined => {
+      const row = this.db.prepare('SELECT status FROM sa_outbox WHERE id=?').get(id)
+      return row ? (String(row.status) as ReplyStatus) : undefined
     },
-    status: (id: string) => this.get<{ status: 'pending' | 'dropped' }>('outbox', id)?.status,
     withdraw: (id: string) => {
-      const message = this.get<OutboundMessage>('outbox', id)
-      if (message && this.outbox.status(id) === 'pending') this.save('outbox', id, { ...message, status: 'dropped' })
+      this.db.prepare("UPDATE sa_outbox SET status='dropped', updated_at=? WHERE id=? AND status='pending'")
+        .run(this.now(), id)
     },
   }
 
+  markOutboxImmediate(id: string): void {
+    this.db.prepare("UPDATE sa_outbox SET immediate=1, updated_at=? WHERE id=? AND status='pending'").run(this.now(), id)
+  }
+
+  enqueueOutbox(message: OutboundMessage, immediate: boolean): void {
+    const existing = this.db.prepare('SELECT immediate, status FROM sa_outbox WHERE id=?').get(message.id)
+    if (existing) {
+      if (immediate && Number(existing.immediate) === 0 && String(existing.status) === 'pending') {
+        this.db.prepare('UPDATE sa_outbox SET immediate=1, updated_at=? WHERE id=?').run(this.now(), message.id)
+      }
+      return
+    }
+    const at = this.now()
+    this.db.prepare(`
+      INSERT INTO sa_outbox (
+        id, channel_source, channel_thread, channel_json, kind, ticket_id, text, immediate, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+    `).run(
+      message.id,
+      message.channel.source,
+      message.channel.thread,
+      JSON.stringify(message.channel),
+      message.kind,
+      message.ticketId ?? null,
+      message.text,
+      immediate ? 1 : 0,
+      at,
+      at,
+    )
+  }
+
+  markOutboxSent(ids: readonly string[]): void {
+    if (!ids.length) return
+    const at = this.now()
+    const update = this.db.prepare("UPDATE sa_outbox SET status='sent', updated_at=? WHERE id=? AND status='pending'")
+    for (const id of ids) update.run(at, id)
+  }
+
+  /** @author Pjh 在单次事务内回查缓冲区引用并跳过已被 withdraw 标为 dropped 的消息，消除防抖撤回竞态。 */
+  flushOutbox({
+    source, thread, ids,
+  }: { source?: string; thread?: string; ids?: readonly string[] } = {}): OutboxRecord[] {
+    return this.atomic(() => {
+      let rows: SqlRow[]
+      if (source !== undefined && thread !== undefined) {
+        rows = this.db.prepare(
+          "SELECT * FROM sa_outbox WHERE channel_source=? AND channel_thread=? AND status='pending' ORDER BY rowid",
+        ).all(source, thread)
+      } else {
+        rows = this.db.prepare("SELECT * FROM sa_outbox WHERE status='pending' ORDER BY rowid").all()
+      }
+      const idFilter = ids ? new Set(ids) : null
+      const pending = rows.map(toOutboxRecord).filter(item => !idFilter || idFilter.has(item.id))
+      this.markOutboxSent(pending.map(item => item.id))
+      return pending.map(item => ({ ...item, status: 'sent' }))
+    })
+  }
+
+  listOutbox(status?: ReplyStatus): OutboxRecord[] {
+    const rows = status
+      ? this.db.prepare('SELECT * FROM sa_outbox WHERE status=? ORDER BY rowid').all(status)
+      : this.db.prepare('SELECT * FROM sa_outbox ORDER BY rowid').all()
+    return rows.map(toOutboxRecord)
+  }
+
   readonly executor: Executor = {
-    start: (ticket, assignment) => this.enqueue('launch', ticket.id, assignment),
-    deliver: (ticket, assignment) => this.enqueue('delivery', ticket.id, assignment),
+    start: (ticket, assignment) => this.enqueueEffect('launch', ticket.id, assignment),
+    deliver: (ticket, assignment) => this.enqueueEffect('delivery', ticket.id, assignment),
     stop: (_ticket, assignment) => {
       this.db.prepare('DELETE FROM sa_engine_effect WHERE id=?').run(assignment.id)
     },
   }
 
-  private enqueue(kind: 'launch' | 'delivery', ticketId: string, assignment: Assignment): void {
+  private enqueueEffect(kind: 'launch' | 'delivery', ticketId: string, assignment: Assignment): void {
     this.db.prepare('INSERT OR IGNORE INTO sa_engine_effect VALUES (?, ?, ?)').run(kind, assignment.id, ticketId)
+  }
+
+  hasEffect(kind: 'launch' | 'delivery', assignmentId: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM sa_engine_effect WHERE kind=? AND id=?').get(kind, assignmentId)
+  }
+
+  listEffects(kind?: 'launch' | 'delivery'): EngineEffectRow[] {
+    const rows = kind
+      ? this.db.prepare('SELECT kind, id, ticket_id FROM sa_engine_effect WHERE kind=? ORDER BY rowid').all(kind)
+      : this.db.prepare('SELECT kind, id, ticket_id FROM sa_engine_effect ORDER BY rowid').all()
+    return rows.map(row => ({
+      kind: textCol(row, 'kind') as EngineEffectRow['kind'],
+      id: textCol(row, 'id'),
+      ticketId: textCol(row, 'ticket_id'),
+    }))
   }
 
   launched(assignmentId: string): boolean {
@@ -157,5 +517,244 @@ export class Store implements Repositories {
   timeline(thread: string): string[] {
     return this.db.prepare('SELECT id FROM sa_trigger_thread WHERE thread=? ORDER BY at, id')
       .all(thread).map(row => String(row.id))
+  }
+
+  nextTicketSeq(): number {
+    const row = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM sa_ticket_index').get()
+    return Number(row?.seq ?? 0) + 1
+  }
+
+  insertTicketIndex(row: TicketIndexRow): void {
+    this.db.prepare(`
+      INSERT INTO sa_ticket_index (
+        seq, id, core_id, surface, pool_key, repo_common_dir, workspace_dir, isolate_worktree,
+        title, role, access_mode, git_delivery_mode, status, requirements_version,
+        active_assignment_id, active_generation, launch_attempt_id, gate_retries, dependencies_json,
+        stop_target, wait_reason, summary, latest_report_id, event_id, thread_key,
+        checkpoint_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      row.seq,
+      row.id,
+      row.coreId,
+      row.surface,
+      row.poolKey,
+      row.repoCommonDir,
+      row.workspaceDir,
+      row.isolateWorktree ? 1 : 0,
+      row.title,
+      row.role,
+      row.accessMode,
+      row.gitDeliveryMode,
+      row.status,
+      row.requirementsVersion,
+      row.activeAssignmentId,
+      row.activeGeneration,
+      row.launchAttemptId,
+      row.gateRetries,
+      JSON.stringify(row.dependencies),
+      row.stopTarget,
+      row.waitReason,
+      row.summary,
+      row.latestReportId,
+      row.eventId,
+      row.threadKey,
+      row.checkpointAt,
+      row.createdAt,
+      row.updatedAt,
+    )
+  }
+
+  updateTicketIndex(row: TicketIndexRow): void {
+    this.db.prepare(`
+      UPDATE sa_ticket_index SET
+        access_mode=?, status=?, requirements_version=?, active_assignment_id=?, active_generation=?,
+        launch_attempt_id=?, gate_retries=?, stop_target=?, wait_reason=?, summary=?,
+        latest_report_id=?, checkpoint_at=?, updated_at=?
+      WHERE id=?
+    `).run(
+      row.accessMode,
+      row.status,
+      row.requirementsVersion,
+      row.activeAssignmentId,
+      row.activeGeneration,
+      row.launchAttemptId,
+      row.gateRetries,
+      row.stopTarget,
+      row.waitReason,
+      row.summary,
+      row.latestReportId,
+      row.checkpointAt,
+      row.updatedAt,
+      row.id,
+    )
+  }
+
+  getTicketIndex(idOrCoreId: string): TicketIndexRow | undefined {
+    const row = this.db.prepare('SELECT * FROM sa_ticket_index WHERE id=? OR core_id=?')
+      .get(idOrCoreId.toUpperCase(), idOrCoreId)
+    return row ? toTicketIndexRow(row) : undefined
+  }
+
+  listTicketIndices(filter?: {
+    workspaceDir?: string
+    surface?: PoolKey
+    status?: TicketStatus
+  }): TicketIndexRow[] {
+    const clauses: string[] = []
+    const args: SQLInputValue[] = []
+    if (filter?.workspaceDir !== undefined) {
+      clauses.push('workspace_dir=?')
+      args.push(filter.workspaceDir)
+    }
+    if (filter?.surface !== undefined) {
+      clauses.push('surface=?')
+      args.push(filter.surface)
+    }
+    if (filter?.status !== undefined) {
+      clauses.push('status=?')
+      args.push(filter.status)
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    return this.db.prepare(`SELECT * FROM sa_ticket_index ${where} ORDER BY seq`).all(...args).map(toTicketIndexRow)
+  }
+
+  saveWorkerHandle(row: WorkerHandleRow): void {
+    this.db.prepare(`
+      INSERT INTO sa_worker_handle (
+        assignment_id, ticket_id, generation, adapter, host_session_id, host_turn_id, pgid,
+        launch_attempt_id, requirements_version, access_mode, workspace_dir,
+        dependency_reports_json, status, started_at, ended_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(assignment_id) DO UPDATE SET
+        adapter=excluded.adapter,
+        host_session_id=excluded.host_session_id,
+        host_turn_id=excluded.host_turn_id,
+        pgid=excluded.pgid,
+        requirements_version=excluded.requirements_version,
+        status=excluded.status,
+        ended_at=excluded.ended_at
+    `).run(
+      row.assignmentId,
+      row.ticketId,
+      row.generation,
+      row.adapter,
+      row.hostSessionId,
+      row.hostTurnId,
+      row.pgid,
+      row.launchAttemptId,
+      row.requirementsVersion,
+      row.accessMode,
+      row.workspaceDir,
+      JSON.stringify(row.dependencyReports),
+      row.status,
+      row.startedAt,
+      row.endedAt,
+    )
+  }
+
+  getWorkerHandle(assignmentId: string | null): WorkerHandleRow | undefined {
+    if (!assignmentId) return undefined
+    const row = this.db.prepare('SELECT * FROM sa_worker_handle WHERE assignment_id=?').get(assignmentId)
+    return row ? toWorkerHandleRow(row) : undefined
+  }
+
+  listWorkerHandlesByTicket(ticketId: string): WorkerHandleRow[] {
+    return this.db.prepare('SELECT * FROM sa_worker_handle WHERE ticket_id=? ORDER BY generation')
+      .all(ticketId).map(toWorkerHandleRow)
+  }
+
+  saveAttention(record: AttentionRecord): void {
+    this.db.prepare(`
+      INSERT INTO sa_attention (
+        id, core_attention_id, ticket_id, assignment_id, generation, kind, prompt,
+        options_json, status, response_json, created_at, resolved_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status=excluded.status,
+        response_json=excluded.response_json,
+        resolved_at=excluded.resolved_at,
+        expires_at=excluded.expires_at
+    `).run(
+      record.id,
+      record.coreAttentionId,
+      record.ticketId,
+      record.assignmentId,
+      record.generation,
+      record.kind,
+      record.prompt,
+      record.options === null ? null : JSON.stringify(record.options),
+      record.status,
+      record.response === null ? null : JSON.stringify(record.response),
+      record.createdAt,
+      record.resolvedAt,
+      record.expiresAt,
+    )
+  }
+
+  getAttention(id: string): AttentionRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM sa_attention WHERE id=?').get(id)
+    return row ? toAttentionRecord(row) : undefined
+  }
+
+  getPendingAttentionForTicket(ticketId: string): AttentionRecord | undefined {
+    const row = this.db.prepare(
+      "SELECT * FROM sa_attention WHERE ticket_id=? AND status='pending' ORDER BY rowid DESC LIMIT 1",
+    ).get(ticketId)
+    return row ? toAttentionRecord(row) : undefined
+  }
+
+  listAttentions(ticketId: string): AttentionRecord[] {
+    return this.db.prepare('SELECT * FROM sa_attention WHERE ticket_id=? ORDER BY rowid').all(ticketId).map(toAttentionRecord)
+  }
+
+  acquireLease(lease: LeaseRecord): void {
+    this.db.prepare(`
+      INSERT INTO sa_lease (
+        workspace_dir, ticket_id, repo_common_dir, assignment_id, generation, mode, dirty, acquired_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(workspace_dir, ticket_id) DO UPDATE SET
+        repo_common_dir=excluded.repo_common_dir,
+        assignment_id=excluded.assignment_id,
+        generation=excluded.generation,
+        mode=excluded.mode,
+        dirty=excluded.dirty,
+        acquired_at=excluded.acquired_at
+    `).run(
+      lease.workspaceDir,
+      lease.ticketId,
+      lease.repoCommonDir,
+      lease.assignmentId,
+      lease.generation,
+      lease.mode,
+      lease.dirty ? 1 : 0,
+      lease.acquiredAt,
+    )
+  }
+
+  markLeaseDirty(ticketId: string, assignmentId: string, generation: number, dirty: boolean): void {
+    this.db.prepare(
+      'UPDATE sa_lease SET dirty=? WHERE ticket_id=? AND assignment_id=? AND generation=?',
+    ).run(dirty ? 1 : 0, ticketId, assignmentId, generation)
+  }
+
+  releaseLease(ticketId: string, assignmentId?: string): void {
+    if (assignmentId !== undefined) {
+      this.db.prepare('DELETE FROM sa_lease WHERE ticket_id=? AND assignment_id=?').run(ticketId, assignmentId)
+      return
+    }
+    this.db.prepare('DELETE FROM sa_lease WHERE ticket_id=?').run(ticketId)
+  }
+
+  listLeases(workspaceDir?: string): LeaseRecord[] {
+    const rows = workspaceDir !== undefined
+      ? this.db.prepare('SELECT * FROM sa_lease WHERE workspace_dir=? ORDER BY rowid').all(workspaceDir)
+      : this.db.prepare('SELECT * FROM sa_lease ORDER BY rowid').all()
+    return rows.map(toLeaseRecord)
+  }
+
+  listTableNames(): string[] {
+    return this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+      .all().map(row => String(row.name))
   }
 }
