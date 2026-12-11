@@ -20,11 +20,8 @@ import {
 } from '../contracts.ts'
 import { resolvePaths } from '../paths.ts'
 import {
-  buildCodexHostGuardProfile,
-  buildSandboxExecArgs,
   buildSeatbeltProfile,
   canonicalizeSandboxPath,
-  SANDBOX_EXEC_PATH,
   writeSeatbeltProfileFile,
   type SeatbeltProfile,
 } from './seatbelt.ts'
@@ -711,19 +708,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     const env: NodeJS.ProcessEnv = { ...process.env }
     if (this.codexHome) env.CODEX_HOME = this.codexHome
 
-    let command = this.codexBin
-    let spawnArgs = args
-    if (process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
-      const hostGuard = buildCodexHostGuardProfile({
-        superAgentHome: this.superAgentHome,
-        authTokenPath: this.authTokenPath,
-        seatbeltProfileDir: this.seatbeltProfileDir,
-      })
-      command = SANDBOX_EXEC_PATH
-      spawnArgs = buildSandboxExecArgs(hostGuard.profileText, this.codexBin, args)
-    }
-
-    const child = spawn(command, spawnArgs, {
+    const child = spawn(this.codexBin, args, {
       env,
       stdio: ['ignore', 'ignore', 'pipe'],
     })
@@ -1083,10 +1068,36 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   private buildThreadConfigOverrides(
     ctx: LaunchContext,
     roleModel: RoleModel,
+    seatbeltProfile: SeatbeltProfile,
     seatbeltProfilePath: string,
     disabledMcpNames: readonly string[],
   ): Record<string, unknown> {
+    const filesystem: Record<string, 'none' | 'read' | 'write'> = {
+      '/': 'read',
+    }
+    for (const root of seatbeltProfile.writableRoots) {
+      filesystem[root] = 'write'
+    }
+    for (const sensitiveName of ['state.sqlite', 'state.sqlite-wal', 'state.sqlite-shm', 'daemon.json']) {
+      filesystem[canonicalizeSandboxPath(join(this.superAgentHome, sensitiveName), sensitiveName)] = 'none'
+    }
+    filesystem[seatbeltProfile.authTokenPath] = 'none'
+    for (const dirName of ['leases', 'logs', 'seatbelt']) {
+      filesystem[canonicalizeSandboxPath(join(this.superAgentHome, dirName), dirName)] = 'read'
+    }
+    filesystem[canonicalizeSandboxPath(join(this.superAgentHome, 'worker-tokens'), 'worker-tokens')] = 'none'
+    if (seatbeltProfile.workerTokenPath && seatbeltProfile.workerTokenPath !== seatbeltProfile.authTokenPath) {
+      filesystem[seatbeltProfile.workerTokenPath] = 'read'
+    }
+
     const config: Record<string, unknown> = {
+      default_permissions: 'sa_worker',
+      permissions: {
+        sa_worker: {
+          filesystem,
+          network: { enabled: false },
+        },
+      },
       'shell_environment_policy.set.SA_ASSIGNMENT_ID': ctx.assignmentId,
       'shell_environment_policy.set.SA_TICKET_ID': ctx.ticketId,
       'shell_environment_policy.set.SA_GENERATION': String(ctx.generation),
@@ -1142,7 +1153,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       approvalPolicy: 'on-request',
       sandbox,
       developerInstructions: buildWorkerDeveloperInstructions(ctx, seatbeltProfilePath),
-      config: this.buildThreadConfigOverrides(ctx, roleModel, seatbeltProfilePath, disabledMcpNames),
+      config: this.buildThreadConfigOverrides(ctx, roleModel, seatbeltProfile, seatbeltProfilePath, disabledMcpNames),
       ...(roleModel.model !== null ? { model: roleModel.model } : {}),
       ...(roleModel.provider !== undefined ? { modelProvider: roleModel.provider } : {}),
     }

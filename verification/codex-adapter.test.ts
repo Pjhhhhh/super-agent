@@ -17,6 +17,7 @@ import {
 import {
   buildCodexHostGuardProfile,
   buildSeatbeltProfile,
+  canonicalizeSandboxPath,
   execWithSeatbelt,
   SANDBOX_EXEC_PATH,
 } from '../src/adapters/seatbelt.ts'
@@ -599,6 +600,12 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
       false,
       '严禁在协议参数中直接明文传递 worker token 内容',
     )
+    assert.equal(cfg.default_permissions, 'sa_worker')
+    const perm = (cfg.permissions as Record<string, Record<string, unknown>>).sa_worker
+    const fsPerms = perm.filesystem as Record<string, string>
+    assert.equal(fsPerms[canonicalizeSandboxPath(fix.authTokenPath, 'authTokenPath')], 'none')
+    assert.equal(fsPerms[canonicalizeSandboxPath(fix.workspaceDir, 'workspaceDir')], 'write')
+    assert.deepEqual(perm.network, { enabled: false })
 
     const mcpListCalls = mockServer.calls.filter(c => c.method === 'mcpServerStatus/list')
     assert.ok(mcpListCalls.length >= 2, '应分页拉取全部 mcpServerStatus/list 结果并断言')
@@ -842,7 +849,7 @@ test('5. 与 Domain 集成：codex-cli 池派单、原生审批桥接落盘 sa_a
   }
 })
 
-test('6. 真实 codex app-server 在宿主级 Seatbelt 守卫下短路径 Unix Socket 托管握手与外部 MCP 禁用', async () => {
+test('6. 真实 codex app-server 短路径 Unix Socket 托管握手与外部 MCP/插件禁用', async () => {
   const dir = mkdtempSync(join('/tmp', 'sa-rc-'))
   const codexHome = join(dir, 'codex-home')
   const saHome = join(dir, 'sa-home')
