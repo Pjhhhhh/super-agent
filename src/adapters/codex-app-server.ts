@@ -1,0 +1,1390 @@
+/** @author Pjh Codex App Server 对口 Worker 池适配器：短路径 Unix Socket 托管、MCP 禁用断言、Seatbelt 沙箱与原生审批桥接。 */
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import WebSocket from 'ws'
+import type {
+  AccessMode,
+  AttentionKind,
+  DeliveryAck,
+  HostWorkerAdapter,
+  LaunchContext,
+  QuiescenceState,
+  RoleModel,
+  WorkerHandle,
+  WorkerInput,
+} from '../contracts.ts'
+import { resolvePaths } from '../paths.ts'
+import {
+  buildCodexHostGuardProfile,
+  buildSandboxExecArgs,
+  buildSeatbeltProfile,
+  canonicalizeSandboxPath,
+  SANDBOX_EXEC_PATH,
+  writeSeatbeltProfileFile,
+  type SeatbeltProfile,
+} from './seatbelt.ts'
+
+const MAX_UNIX_SOCKET_BYTES = 80
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+const DEFAULT_RPC_TIMEOUT_MS = 30_000
+const DEFAULT_STOP_GRACE_MS = 1_500
+const DEFAULT_KILL_WAIT_MS = 500
+const DEFAULT_ALLOWED_MCP_SERVERS = ['super-agent-worker'] as const
+
+export type CodexRequestId = string | number
+export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
+export type CodexTurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress'
+export type CodexMcpConnectionStatus =
+  | 'notStarted'
+  | 'starting'
+  | 'connected'
+  | 'authenticationRequired'
+  | 'failed'
+  | 'cancelled'
+  | 'disabled'
+
+export type CodexSandboxPolicy =
+  | { readonly type: 'readOnly'; readonly networkAccess: boolean }
+  | {
+    readonly type: 'workspaceWrite'
+    readonly writableRoots: readonly string[]
+    readonly networkAccess: boolean
+    readonly excludeTmpdirEnvVar: boolean
+    readonly excludeSlashTmp: boolean
+  }
+
+export interface CodexUserInputText {
+  readonly type: 'text'
+  readonly text: string
+  readonly text_elements: readonly unknown[]
+}
+
+export interface CodexInitializeParams {
+  readonly clientInfo: {
+    readonly name: string
+    readonly title: string | null
+    readonly version: string
+  }
+  readonly capabilities: {
+    readonly experimentalApi: boolean
+    readonly requestAttestation: boolean
+  }
+}
+
+export interface CodexInitializeResponse {
+  readonly userAgent: string
+  readonly codexHome: string
+  readonly platformFamily: string
+  readonly platformOs: string
+}
+
+export interface CodexMcpTool {
+  readonly name: string
+  readonly annotations?: unknown
+}
+
+export interface CodexMcpServerStatus {
+  readonly name: string
+  readonly runtimeStatus: CodexMcpConnectionStatus | null
+  readonly tools: Readonly<Record<string, CodexMcpTool | undefined>>
+  readonly toolsError?: string | null
+}
+
+export interface CodexListMcpServerStatusResponse {
+  readonly data: readonly CodexMcpServerStatus[]
+  readonly nextCursor: string | null
+}
+
+export interface CodexThreadStatus {
+  readonly type: 'notLoaded' | 'idle' | 'systemError' | 'active'
+  readonly activeFlags?: readonly string[]
+}
+
+export interface CodexTurn {
+  readonly id: string
+  readonly status: CodexTurnStatus
+}
+
+export interface CodexThread {
+  readonly id: string
+  readonly status: CodexThreadStatus
+  readonly turns?: readonly CodexTurn[]
+}
+
+export type CodexApprovalMethod =
+  | 'item/commandExecution/requestApproval'
+  | 'item/fileChange/requestApproval'
+  | 'item/permissions/requestApproval'
+  | 'item/tool/requestUserInput'
+  | 'execCommandApproval'
+  | 'applyPatchApproval'
+
+export interface CodexApprovalBridgeRequest {
+  readonly method: CodexApprovalMethod
+  readonly requestId: CodexRequestId
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly threadId: string
+  readonly turnId: string
+  readonly itemId: string
+  readonly kind: AttentionKind
+  readonly prompt: string
+  readonly options: readonly string[]
+  readonly rawParams: Record<string, unknown>
+}
+
+export interface CodexApprovalBridgeDecision {
+  readonly allow: boolean
+  readonly reply?: string
+  readonly scope?: 'turn' | 'session'
+  readonly answers?: Readonly<Record<string, readonly string[]>>
+}
+
+export type CodexAttentionBridge = (
+  request: CodexApprovalBridgeRequest,
+) => Promise<CodexApprovalBridgeDecision> | CodexApprovalBridgeDecision
+
+export interface CodexServerNotification {
+  readonly method: string
+  readonly params: Record<string, unknown>
+}
+
+export interface CodexAppServerAdapterOptions {
+  readonly codexSocketPath?: string
+  readonly superAgentHome?: string
+  readonly authTokenPath?: string
+  readonly seatbeltProfileDir?: string
+  readonly codexBin?: string
+  readonly codexHome?: string
+  readonly autoSpawn?: boolean
+  readonly discoverConfigMcpServers?: boolean
+  readonly allowedMcpServers?: readonly string[]
+  readonly disabledMcpServers?: readonly string[]
+  readonly connectTimeoutMs?: number
+  readonly rpcTimeoutMs?: number
+  readonly stopGraceMs?: number
+  readonly attentionBridge?: CodexAttentionBridge
+  readonly onNotification?: (notification: CodexServerNotification) => void
+  readonly processScanner?: (assignmentId: string) => readonly number[]
+}
+
+interface PendingRpc {
+  readonly resolve: (value: unknown) => void
+  readonly reject: (reason: Error) => void
+  readonly timer: ReturnType<typeof setTimeout>
+}
+
+interface ActiveSession {
+  readonly ctx: LaunchContext
+  readonly threadId: string
+  readonly seatbeltProfile: SeatbeltProfile
+  readonly seatbeltProfilePath: string
+  activeTurnId: string | null
+  turnActive: boolean
+  stopped: boolean
+  threadStatus: CodexThreadStatus['type']
+}
+
+interface PendingApprovalEntry {
+  readonly requestId: CodexRequestId
+  readonly method: CodexApprovalMethod
+  readonly threadId: string
+  resolved: boolean
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  return value as Record<string, unknown>
+}
+
+function isRequestId(value: unknown): value is CodexRequestId {
+  return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function formatTomlKeySegment(segment: string): string {
+  if (/^[A-Za-z0-9_-]+$/.test(segment)) return segment
+  return `"${segment.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+}
+
+/**
+ * 构造用户接管指定 Codex 执行线程的终端命令。
+ */
+export function buildCodexResumeCommand(threadId: string): string {
+  const trimmed = threadId.trim()
+  if (!trimmed || /[\s"'`$&|;<>\\\0\r\n]/.test(trimmed)) {
+    throw new Error(`无效的 Codex threadId，拒绝构造接管命令: ${threadId}`)
+  }
+  return `codex resume ${trimmed}`
+}
+
+/**
+ * 从 $CODEX_HOME/config.toml 只读解析已声明的 [mcp_servers.<name>] 名称列表。
+ */
+export function discoverConfiguredMcpServers(codexHome?: string): string[] {
+  const baseDir = codexHome?.trim() || process.env.CODEX_HOME?.trim() || join(homedir(), '.codex')
+  const configPath = join(baseDir, 'config.toml')
+  if (!existsSync(configPath)) return []
+  let content: string
+  try {
+    content = readFileSync(configPath, 'utf8')
+  } catch {
+    return []
+  }
+  const names = new Set<string>()
+  const headerRe = /^\s*\[mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))(?:\.[^\]\s]+)?\]\s*(?:#.*)?$/
+  for (const line of content.split(/\r?\n/)) {
+    const match = headerRe.exec(line)
+    const name = match?.[1] ?? match?.[2] ?? match?.[3]
+    if (name) names.add(name)
+  }
+  return [...names]
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+/**
+ * 扫描当前系统中携带 SA_ASSIGNMENT_ID=<assignmentId> 环境变量标签的进程及其子进程树。
+ */
+export function findAssignmentProcessIds(
+  assignmentId: string,
+  excludePids: ReadonlySet<number> = new Set(),
+): number[] {
+  const trimmed = assignmentId.trim()
+  if (!trimmed) return []
+  let envOutput = ''
+  try {
+    envOutput = execFileSync('/bin/ps', ['eww', '-axo', 'pid=,pgid=,command='], {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    })
+  } catch {
+    return []
+  }
+
+  const markerRe = new RegExp(`(?:^|\\s)SA_ASSIGNMENT_ID=${escapeRegExp(trimmed)}(?:\\s|$)`)
+  const roots = new Set<number>()
+  for (const rawLine of envOutput.split('\n')) {
+    const line = rawLine.trim()
+    if (!line || !markerRe.test(line)) continue
+    const match = /^(\d+)\s+\d+\s+/.exec(line)
+    if (!match) continue
+    const pid = Number(match[1])
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || excludePids.has(pid)) continue
+    roots.add(pid)
+  }
+
+  if (roots.size === 0) return []
+
+  const childrenByParent = new Map<number, number[]>()
+  try {
+    const treeOutput = execFileSync('/bin/ps', ['-axo', 'pid=,ppid='], {
+      encoding: 'utf8',
+      maxBuffer: 8 * 1024 * 1024,
+    })
+    for (const rawLine of treeOutput.split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(rawLine)
+      if (!match) continue
+      const pid = Number(match[1])
+      const ppid = Number(match[2])
+      if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) continue
+      const list = childrenByParent.get(ppid) ?? []
+      list.push(pid)
+      childrenByParent.set(ppid, list)
+    }
+  } catch {}
+
+  const collected = new Set<number>(roots)
+  const queue = [...roots]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    for (const childPid of childrenByParent.get(current) ?? []) {
+      if (childPid === process.pid || excludePids.has(childPid) || collected.has(childPid)) continue
+      collected.add(childPid)
+      queue.push(childPid)
+    }
+  }
+  return [...collected].sort((a, b) => a - b)
+}
+
+function isToolExplicitlyReadOnly(tool: CodexMcpTool | undefined): boolean {
+  if (!tool) return false
+  const annotations = asRecord(tool.annotations)
+  return annotations.readOnlyHint === true
+}
+
+function findDisallowedActiveMcpServers(
+  servers: readonly CodexMcpServerStatus[],
+  allowed: ReadonlySet<string>,
+): string[] {
+  const violations: string[] = []
+  for (const server of servers) {
+    if (allowed.has(server.name)) continue
+    const connectedOrStarting = server.runtimeStatus === 'connected' || server.runtimeStatus === 'starting'
+    const tools = Object.values(server.tools ?? {}).filter((item): item is CodexMcpTool => item !== undefined)
+    const writableTools = tools.filter(tool => !isToolExplicitlyReadOnly(tool))
+    if (connectedOrStarting || writableTools.length > 0) {
+      const detail = writableTools.length > 0
+        ? `tools=[${writableTools.map(t => t.name).slice(0, 5).join(',')}]`
+        : `status=${String(server.runtimeStatus)}`
+      violations.push(`${server.name}(${detail})`)
+    }
+  }
+  return violations
+}
+
+function mapAccessModeToSandbox(
+  accessMode: AccessMode,
+  writableRoots: readonly string[],
+): { readonly sandbox: CodexSandboxMode; readonly sandboxPolicy: CodexSandboxPolicy } {
+  switch (accessMode) {
+    case 'live_read':
+    case 'exclusive_exec':
+      return {
+        sandbox: 'read-only',
+        sandboxPolicy: { type: 'readOnly', networkAccess: false },
+      }
+    case 'write':
+      return {
+        sandbox: 'workspace-write',
+        sandboxPolicy: {
+          type: 'workspaceWrite',
+          writableRoots,
+          networkAccess: false,
+          excludeTmpdirEnvVar: true,
+          excludeSlashTmp: true,
+        },
+      }
+    default: {
+      const _exhaustive: never = accessMode
+      throw new Error(`未知 AccessMode: ${String(_exhaustive)}`)
+    }
+  }
+}
+
+function buildWorkerDeveloperInstructions(
+  ctx: LaunchContext,
+  seatbeltProfilePath: string,
+): string {
+  const modeRule = ctx.accessMode === 'write'
+    ? `当前访问模式为 write，仅允许在 ${ctx.workspaceDir} 及必要仓库元数据目录 ${ctx.repoCommonDir} 内写入。`
+    : `当前访问模式为 ${ctx.accessMode}，严禁修改工作区文件或执行写入操作。`
+  return [
+    `[Super Agent Worker 契约]`,
+    `ticketId=${ctx.ticketId} assignmentId=${ctx.assignmentId} generation=${ctx.generation} role=${ctx.role} accessMode=${ctx.accessMode}`,
+    modeRule,
+    `进度与完工回报端点: ${ctx.workerMcpUrl}`,
+    `短期凭证只读文件路径: ${ctx.workerTokenPath}（严禁通过命令行参数传递令牌，严禁读取 auth.token）`,
+    `隔离环境变量: SA_ASSIGNMENT_ID=${ctx.assignmentId}`,
+    `Seatbelt 策略快照: ${seatbeltProfilePath}`,
+  ].join('\n')
+}
+
+function formatWorkerInputBatch(batch: readonly WorkerInput[]): CodexUserInputText[] {
+  return batch.map(item => {
+    const versionTag = item.requirementsVersion !== undefined ? ` v${item.requirementsVersion}` : ''
+    return {
+      type: 'text',
+      text: `[${item.kind}${versionTag} ${item.ref}]\n${item.text}`,
+      text_elements: [],
+    }
+  })
+}
+
+function extractApprovalSummary(
+  method: CodexApprovalMethod,
+  params: Record<string, unknown>,
+): { readonly kind: AttentionKind; readonly prompt: string; readonly options: readonly string[] } {
+  switch (method) {
+    case 'item/commandExecution/requestApproval': {
+      const command = typeof params.command === 'string' && params.command.trim() ? params.command.trim() : '(未提供命令)'
+      const reason = typeof params.reason === 'string' && params.reason.trim() ? `；原因：${params.reason.trim()}` : ''
+      const cwd = typeof params.cwd === 'string' && params.cwd.trim() ? `（目录：${params.cwd.trim()}）` : ''
+      return {
+        kind: 'approval',
+        prompt: `Codex 请求执行命令审批：${command}${cwd}${reason}`,
+        options: ['accept', 'decline'],
+      }
+    }
+    case 'item/fileChange/requestApproval': {
+      const reason = typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim() : '修改工作区外文件'
+      const grantRoot = typeof params.grantRoot === 'string' && params.grantRoot.trim() ? `（目录：${params.grantRoot.trim()}）` : ''
+      return {
+        kind: 'approval',
+        prompt: `Codex 请求文件修改审批：${reason}${grantRoot}`,
+        options: ['accept', 'decline'],
+      }
+    }
+    case 'item/permissions/requestApproval': {
+      const reason = typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim() : '请求额外沙箱权限'
+      return {
+        kind: 'approval',
+        prompt: `Codex 请求权限扩展审批：${reason}`,
+        options: ['accept', 'decline'],
+      }
+    }
+    case 'item/tool/requestUserInput': {
+      const questions = Array.isArray(params.questions) ? params.questions : []
+      const firstQuestion = asRecord(questions[0])
+      const text = typeof firstQuestion.question === 'string' && firstQuestion.question.trim()
+        ? firstQuestion.question.trim()
+        : 'Codex 请求人工补充输入'
+      const opts = Array.isArray(firstQuestion.options)
+        ? firstQuestion.options.map(item => String(asRecord(item).label ?? '')).filter(Boolean)
+        : []
+      return {
+        kind: 'question',
+        prompt: text,
+        options: opts,
+      }
+    }
+    case 'execCommandApproval': {
+      const command = Array.isArray(params.command)
+        ? params.command.map(String).join(' ')
+        : String(params.command ?? '(未提供命令)')
+      return {
+        kind: 'approval',
+        prompt: `Codex 请求命令审批：${command}`,
+        options: ['approved', 'denied'],
+      }
+    }
+    case 'applyPatchApproval': {
+      const reason = typeof params.reason === 'string' && params.reason.trim() ? params.reason.trim() : '应用代码补丁'
+      return {
+        kind: 'approval',
+        prompt: `Codex 请求补丁审批：${reason}`,
+        options: ['approved', 'denied'],
+      }
+    }
+  }
+}
+
+function firstString(...values: readonly unknown[]): string {
+  for (const val of values) {
+    if (typeof val === 'string' && val.length > 0) return val
+  }
+  return ''
+}
+
+function buildApprovalRpcResult(
+  method: CodexApprovalMethod,
+  params: Record<string, unknown>,
+  decision: CodexApprovalBridgeDecision,
+  cancelled = false,
+): Record<string, unknown> {
+  switch (method) {
+    case 'item/commandExecution/requestApproval':
+    case 'item/fileChange/requestApproval': {
+      if (cancelled) return { decision: 'cancel' }
+      if (!decision.allow) return { decision: 'decline' }
+      return { decision: decision.scope === 'session' ? 'acceptForSession' : 'accept' }
+    }
+    case 'item/permissions/requestApproval':
+      return {
+        permissions: !cancelled && decision.allow ? asRecord(params.permissions) : {},
+        scope: decision.scope === 'session' ? 'session' : 'turn',
+      }
+    case 'item/tool/requestUserInput': {
+      const answers: Record<string, { readonly answers: readonly string[] }> = {}
+      if (!cancelled) {
+        if (decision.answers) {
+          for (const [qId, values] of Object.entries(decision.answers)) {
+            answers[qId] = { answers: [...values] }
+          }
+        } else {
+          const questions = Array.isArray(params.questions) ? params.questions : []
+          const replyText = decision.reply?.trim() || (decision.allow ? 'yes' : 'no')
+          for (const item of questions) {
+            const qId = asRecord(item).id
+            if (typeof qId === 'string' && qId) {
+              answers[qId] = { answers: [replyText] }
+            }
+          }
+        }
+      }
+      return { answers }
+    }
+    case 'execCommandApproval':
+    case 'applyPatchApproval': {
+      if (cancelled) return { decision: 'abort' }
+      if (!decision.allow) {
+        return { decision: { denied: { rejection: decision.reply?.trim() || 'Super Agent 拒绝该审批请求' } } }
+      }
+      return { decision: decision.scope === 'session' ? 'approved_for_session' : 'approved' }
+    }
+  }
+}
+
+function isApprovalMethod(method: string): method is CodexApprovalMethod {
+  return method === 'item/commandExecution/requestApproval'
+    || method === 'item/fileChange/requestApproval'
+    || method === 'item/permissions/requestApproval'
+    || method === 'item/tool/requestUserInput'
+    || method === 'execCommandApproval'
+    || method === 'applyPatchApproval'
+}
+
+/**
+ * 面向 codex-cli 池的对口执行适配器：
+ * - 在严格 < 80 字节短路径 Unix Socket 上连接或托管私有 codex app-server；
+ * - 握手开启 experimentalApi: true，禁用外部可写 MCP 并通过 mcpServerStatus/list 断言；
+ * - 按 AccessMode 生成 per-assignment Seatbelt 策略并注入 SA_ASSIGNMENT_ID，支持原生审批桥接与静默清理。
+ */
+export class CodexAppServerAdapter implements HostWorkerAdapter {
+  readonly adapter = 'codex-app-server' as const
+  readonly codexSocketPath: string
+  readonly superAgentHome: string
+  readonly authTokenPath: string
+  private readonly seatbeltProfileDir: string
+  private readonly codexBin: string
+  private readonly codexHome?: string
+  private readonly autoSpawn: boolean
+  private readonly discoverConfigMcpServers: boolean
+  private readonly allowedMcpServers: ReadonlySet<string>
+  private readonly configuredDisabledMcpServers: readonly string[]
+  private readonly connectTimeoutMs: number
+  private readonly rpcTimeoutMs: number
+  private readonly stopGraceMs: number
+  private readonly attentionBridge?: CodexAttentionBridge
+  private readonly onNotification?: (notification: CodexServerNotification) => void
+  private readonly processScanner?: (assignmentId: string) => readonly number[]
+
+  private managedProcess: ChildProcess | null = null
+  private managedStderrTail = ''
+  private ws: WebSocket | null = null
+  private initializedInfo: CodexInitializeResponse | null = null
+  private connectPromise: Promise<void> | null = null
+  private nextRpcId = 1
+  private readonly pendingRpcs = new Map<CodexRequestId, PendingRpc>()
+  private readonly sessionsByAssignment = new Map<string, ActiveSession>()
+  private readonly assignmentByThread = new Map<string, string>()
+  private readonly pendingApprovals = new Map<CodexRequestId, PendingApprovalEntry>()
+  private discoveredExternalMcpNames = new Set<string>()
+  private closed = false
+
+  constructor(options: CodexAppServerAdapterOptions = {}) {
+    const resolvedPaths = resolvePaths({
+      ...(options.superAgentHome ? { homeDir: options.superAgentHome } : {}),
+    })
+    this.superAgentHome = resolvedPaths.homeDir
+    this.authTokenPath = options.authTokenPath?.trim() || resolvedPaths.authTokenPath
+    this.codexSocketPath = options.codexSocketPath?.trim() || resolvedPaths.codexSockPath
+    const socketBytes = Buffer.byteLength(this.codexSocketPath, 'utf8')
+    if (socketBytes >= MAX_UNIX_SOCKET_BYTES) {
+      throw new Error(`codexSocketPath 须严格低于 ${MAX_UNIX_SOCKET_BYTES} 字节 (实际 ${socketBytes}): ${this.codexSocketPath}`)
+    }
+
+    this.seatbeltProfileDir = options.seatbeltProfileDir?.trim() || join(this.superAgentHome, 'seatbelt')
+    this.codexBin = options.codexBin?.trim() || 'codex'
+    this.codexHome = options.codexHome
+    this.autoSpawn = options.autoSpawn ?? true
+    this.discoverConfigMcpServers = options.discoverConfigMcpServers ?? true
+    this.allowedMcpServers = new Set([
+      ...DEFAULT_ALLOWED_MCP_SERVERS,
+      ...(options.allowedMcpServers ?? []),
+    ])
+    this.configuredDisabledMcpServers = [...(options.disabledMcpServers ?? [])]
+    this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
+    this.stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
+    this.attentionBridge = options.attentionBridge
+    this.onNotification = options.onNotification
+    this.processScanner = options.processScanner
+  }
+
+  get serverInfo(): CodexInitializeResponse | null {
+    return this.initializedInfo
+  }
+
+  getResumeCommand(handle: Pick<WorkerHandle, 'hostSessionId'>): string {
+    return buildCodexResumeCommand(handle.hostSessionId)
+  }
+
+  getSeatbeltProfile(assignmentId: string): SeatbeltProfile | undefined {
+    return this.sessionsByAssignment.get(assignmentId)?.seatbeltProfile
+  }
+
+  private collectPreSpawnDisabledMcpNames(): string[] {
+    const names = new Set<string>(this.configuredDisabledMcpServers)
+    if (this.discoverConfigMcpServers) {
+      for (const discovered of discoverConfiguredMcpServers(this.codexHome)) {
+        names.add(discovered)
+      }
+    }
+    for (const allowed of this.allowedMcpServers) names.delete(allowed)
+    return [...names].sort()
+  }
+
+  private openSocketOnce(timeoutMs: number): Promise<WebSocket> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws+unix://${this.codexSocketPath}:/`)
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try { ws.terminate() } catch {}
+        reject(new Error(`连接 Codex App Server Unix Socket 超时 (${timeoutMs}ms): ${this.codexSocketPath}`))
+      }, timeoutMs)
+
+      ws.once('open', () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(ws)
+      })
+      ws.once('error', err => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      })
+    })
+  }
+
+  private spawnManagedAppServer(): void {
+    if (this.managedProcess && this.managedProcess.exitCode === null && !this.managedProcess.killed) {
+      return
+    }
+    const sockDir = dirname(this.codexSocketPath)
+    mkdirSync(sockDir, { recursive: true, mode: 0o700 })
+    if (existsSync(this.codexSocketPath)) {
+      try { unlinkSync(this.codexSocketPath) } catch {}
+    }
+
+    const disabledNames = this.collectPreSpawnDisabledMcpNames()
+    const args: string[] = [
+      'app-server',
+      '--listen',
+      `unix://${this.codexSocketPath}`,
+    ]
+    for (const serverName of disabledNames) {
+      args.push('-c', `mcp_servers.${formatTomlKeySegment(serverName)}.enabled=false`)
+    }
+
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    if (this.codexHome) env.CODEX_HOME = this.codexHome
+
+    let command = this.codexBin
+    let spawnArgs = args
+    if (process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
+      const hostGuard = buildCodexHostGuardProfile({
+        superAgentHome: this.superAgentHome,
+        authTokenPath: this.authTokenPath,
+        seatbeltProfileDir: this.seatbeltProfileDir,
+      })
+      command = SANDBOX_EXEC_PATH
+      spawnArgs = buildSandboxExecArgs(hostGuard.profileText, this.codexBin, args)
+    }
+
+    const child = spawn(command, spawnArgs, {
+      env,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    })
+    this.managedStderrTail = ''
+    child.stderr?.on('data', (chunk: Buffer) => {
+      this.managedStderrTail = (this.managedStderrTail + chunk.toString('utf8')).slice(-4096)
+    })
+    child.unref()
+    child.on('exit', () => {
+      if (this.managedProcess === child) this.managedProcess = null
+    })
+    this.managedProcess = child
+  }
+
+  private attachSocketListeners(ws: WebSocket): void {
+    ws.on('message', raw => {
+      const text = typeof raw === 'string' ? raw : raw.toString('utf8')
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        return
+      }
+      this.handleIncomingMessage(asRecord(parsed))
+    })
+
+    const handleDisconnect = (reason: string) => {
+      if (this.ws === ws) {
+        this.ws = null
+        this.initializedInfo = null
+      }
+      for (const [id, pending] of this.pendingRpcs.entries()) {
+        clearTimeout(pending.timer)
+        pending.reject(new Error(reason))
+        this.pendingRpcs.delete(id)
+      }
+    }
+
+    ws.on('close', () => handleDisconnect('Codex App Server 连接已关闭'))
+    ws.on('error', err => handleDisconnect(`Codex App Server 连接异常: ${err.message}`))
+  }
+
+  private async connectAndInitialize(): Promise<void> {
+    if (this.closed) throw new Error('CodexAppServerAdapter 已关闭')
+    let ws: WebSocket | null = null
+    try {
+      ws = await this.openSocketOnce(Math.min(this.connectTimeoutMs, 1500))
+    } catch (initialError) {
+      if (!this.autoSpawn) throw initialError
+      this.spawnManagedAppServer()
+      const deadline = Date.now() + this.connectTimeoutMs
+      let lastErr: Error = initialError instanceof Error ? initialError : new Error(String(initialError))
+      while (Date.now() < deadline) {
+        if (this.managedProcess && this.managedProcess.exitCode !== null) {
+          const detail = this.managedStderrTail.trim() ? `: ${this.managedStderrTail.trim()}` : ''
+          throw new Error(`受管 codex app-server 提前退出 (code=${this.managedProcess.exitCode})${detail}`)
+        }
+        try {
+          ws = await this.openSocketOnce(Math.min(1000, Math.max(100, deadline - Date.now())))
+          break
+        } catch (err) {
+          lastErr = err instanceof Error ? err : new Error(String(err))
+          await sleep(100)
+        }
+      }
+      if (!ws) throw lastErr
+    }
+
+    this.ws = ws
+    this.attachSocketListeners(ws)
+
+    const initParams: CodexInitializeParams = {
+      clientInfo: {
+        name: 'super-agent',
+        title: 'Super Agent Coordinator',
+        version: '0.1.0',
+      },
+      capabilities: {
+        experimentalApi: true,
+        requestAttestation: false,
+      },
+    }
+    const rawInit = await this.sendRequest('initialize', initParams)
+    const initObj = asRecord(rawInit)
+    this.initializedInfo = {
+      userAgent: String(initObj.userAgent ?? ''),
+      codexHome: String(initObj.codexHome ?? ''),
+      platformFamily: String(initObj.platformFamily ?? ''),
+      platformOs: String(initObj.platformOs ?? ''),
+    }
+    this.sendNotification('initialized')
+    await this.refreshConfiguredExternalMcpNames()
+  }
+
+  async ensureConnected(): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.initializedInfo) return
+    if (!this.connectPromise) {
+      this.connectPromise = this.connectAndInitialize().finally(() => {
+        this.connectPromise = null
+      })
+    }
+    await this.connectPromise
+  }
+
+  private sendRaw(payload: Record<string, unknown>): void {
+    const ws = this.ws
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Codex App Server Socket 未就绪')
+    }
+    ws.send(JSON.stringify(payload))
+  }
+
+  private sendNotification(method: string, params?: unknown): void {
+    this.sendRaw({
+      jsonrpc: '2.0',
+      method,
+      ...(params !== undefined ? { params } : {}),
+    })
+  }
+
+  private sendRequest(method: string, params?: unknown): Promise<unknown> {
+    const id = this.nextRpcId++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(id)
+        reject(new Error(`Codex RPC ${method} 超时 (${this.rpcTimeoutMs}ms)`))
+      }, this.rpcTimeoutMs)
+      this.pendingRpcs.set(id, { resolve, reject, timer })
+      try {
+        this.sendRaw({
+          jsonrpc: '2.0',
+          id,
+          method,
+          ...(params !== undefined ? { params } : {}),
+        })
+      } catch (error) {
+        clearTimeout(timer)
+        this.pendingRpcs.delete(id)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
+  }
+
+  private sendServerResponse(id: CodexRequestId, result: Record<string, unknown>): void {
+    try {
+      this.sendRaw({ jsonrpc: '2.0', id, result })
+    } catch {}
+  }
+
+  private sendServerError(id: CodexRequestId, code: number, message: string): void {
+    try {
+      this.sendRaw({ jsonrpc: '2.0', id, error: { code, message } })
+    } catch {}
+  }
+
+  private handleIncomingMessage(msg: Record<string, unknown>): void {
+    const hasId = isRequestId(msg.id)
+    const method = typeof msg.method === 'string' ? msg.method : null
+
+    if (hasId && ('result' in msg || 'error' in msg)) {
+      const pending = this.pendingRpcs.get(msg.id as CodexRequestId)
+      if (!pending) return
+      clearTimeout(pending.timer)
+      this.pendingRpcs.delete(msg.id as CodexRequestId)
+      if ('error' in msg && msg.error !== undefined && msg.error !== null) {
+        const errObj = asRecord(msg.error)
+        const errMessage = typeof errObj.message === 'string' ? errObj.message : JSON.stringify(msg.error)
+        const err = new Error(errMessage) as Error & { code?: number; status?: number }
+        if (typeof errObj.code === 'number') err.code = errObj.code
+        if (errObj.code === 429 || /\b429\b|rate.?limit/i.test(errMessage)) err.status = 429
+        pending.reject(err)
+      } else {
+        pending.resolve(msg.result)
+      }
+      return
+    }
+
+    if (hasId && method) {
+      void this.handleServerRequest(msg.id as CodexRequestId, method, asRecord(msg.params))
+      return
+    }
+
+    if (method) {
+      this.handleServerNotification(method, asRecord(msg.params))
+    }
+  }
+
+  private handleServerNotification(method: string, params: Record<string, unknown>): void {
+    const threadId = typeof params.threadId === 'string' ? params.threadId : null
+    if (threadId) {
+      const assignmentId = this.assignmentByThread.get(threadId)
+      const session = assignmentId ? this.sessionsByAssignment.get(assignmentId) : undefined
+      if (session) {
+        if (method === 'turn/started') {
+          const turn = asRecord(params.turn)
+          if (typeof turn.id === 'string') session.activeTurnId = turn.id
+          session.turnActive = true
+          session.threadStatus = 'active'
+        } else if (method === 'turn/completed') {
+          const turn = asRecord(params.turn)
+          if (typeof turn.id !== 'string' || !session.activeTurnId || session.activeTurnId === turn.id) {
+            session.turnActive = false
+            session.threadStatus = 'idle'
+          }
+        } else if (method === 'thread/status/changed') {
+          const statusObj = asRecord(params.status)
+          const statusType = statusObj.type
+          if (statusType === 'active' || statusType === 'idle' || statusType === 'notLoaded' || statusType === 'systemError') {
+            session.threadStatus = statusType
+            if (statusType !== 'active') session.turnActive = false
+          }
+        } else if (method === 'thread/closed') {
+          session.turnActive = false
+          session.threadStatus = 'notLoaded'
+        }
+      }
+    }
+    this.onNotification?.({ method, params })
+  }
+
+  private async handleServerRequest(
+    requestId: CodexRequestId,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<void> {
+    if (!isApprovalMethod(method)) {
+      this.sendServerError(requestId, -32601, `Super Agent 未实现服务端请求方法: ${method}`)
+      return
+    }
+
+    const threadId = firstString(params.threadId, params.conversationId)
+    const turnId = firstString(params.turnId)
+    const itemId = firstString(params.itemId, params.callId) || String(requestId)
+
+    const assignmentId = this.assignmentByThread.get(threadId)
+    const session = assignmentId ? this.sessionsByAssignment.get(assignmentId) : undefined
+    const entry: PendingApprovalEntry = { requestId, method, threadId, resolved: false }
+    this.pendingApprovals.set(requestId, entry)
+
+    try {
+      if (!session || session.stopped || !this.attentionBridge) {
+        const result = buildApprovalRpcResult(method, params, { allow: false }, Boolean(session?.stopped))
+        if (!entry.resolved) {
+          entry.resolved = true
+          this.sendServerResponse(requestId, result)
+        }
+        return
+      }
+
+      const summary = extractApprovalSummary(method, params)
+      const decision = await this.attentionBridge({
+        method,
+        requestId,
+        ticketId: session.ctx.ticketId,
+        assignmentId: session.ctx.assignmentId,
+        generation: session.ctx.generation,
+        threadId,
+        turnId,
+        itemId,
+        kind: summary.kind,
+        prompt: summary.prompt,
+        options: summary.options,
+        rawParams: params,
+      })
+
+      if (!entry.resolved) {
+        entry.resolved = true
+        const result = buildApprovalRpcResult(method, params, decision, session.stopped)
+        this.sendServerResponse(requestId, result)
+      }
+    } catch {
+      if (!entry.resolved) {
+        entry.resolved = true
+        this.sendServerResponse(requestId, buildApprovalRpcResult(method, params, { allow: false }, false))
+      }
+    } finally {
+      this.pendingApprovals.delete(requestId)
+    }
+  }
+
+  private async refreshConfiguredExternalMcpNames(cwd?: string): Promise<string[]> {
+    const names = new Set<string>(this.collectPreSpawnDisabledMcpNames())
+    for (const prev of this.discoveredExternalMcpNames) names.add(prev)
+    try {
+      const raw = await this.sendRequest('config/read', {
+        includeLayers: false,
+        ...(cwd ? { cwd } : {}),
+      })
+      const cfg = asRecord(asRecord(raw).config)
+      const mcpServers = asRecord(cfg.mcp_servers)
+      for (const name of Object.keys(mcpServers)) {
+        if (!this.allowedMcpServers.has(name)) names.add(name)
+      }
+    } catch {}
+    try {
+      const listed = await this.listMcpServerStatusesRaw()
+      for (const server of listed) {
+        if (!this.allowedMcpServers.has(server.name)) names.add(server.name)
+      }
+    } catch {}
+    for (const allowed of this.allowedMcpServers) names.delete(allowed)
+    this.discoveredExternalMcpNames = names
+    return [...names].sort()
+  }
+
+  private async listMcpServerStatusesRaw(threadId?: string): Promise<CodexMcpServerStatus[]> {
+    const all: CodexMcpServerStatus[] = []
+    let cursor: string | null = null
+    for (let page = 0; page < 32; page++) {
+      const raw = await this.sendRequest('mcpServerStatus/list', {
+        detail: 'toolsAndAuthOnly',
+        ...(threadId ? { threadId } : {}),
+        ...(cursor ? { cursor } : {}),
+      })
+      const obj = asRecord(raw)
+      const data = Array.isArray(obj.data) ? obj.data : []
+      for (const item of data) {
+        const rec = asRecord(item)
+        if (typeof rec.name !== 'string') continue
+        const rawTools = asRecord(rec.tools)
+        const tools: Record<string, CodexMcpTool> = {}
+        for (const [toolKey, toolVal] of Object.entries(rawTools)) {
+          const toolObj = asRecord(toolVal)
+          tools[toolKey] = {
+            name: typeof toolObj.name === 'string' ? toolObj.name : toolKey,
+            ...(toolObj.annotations !== undefined ? { annotations: toolObj.annotations } : {}),
+          }
+        }
+        const status = typeof rec.runtimeStatus === 'string'
+          ? (rec.runtimeStatus as CodexMcpConnectionStatus)
+          : null
+        all.push({
+          name: rec.name,
+          runtimeStatus: status,
+          tools,
+          ...(typeof rec.toolsError === 'string' || rec.toolsError === null ? { toolsError: rec.toolsError } : {}),
+        })
+      }
+      cursor = typeof obj.nextCursor === 'string' && obj.nextCursor ? obj.nextCursor : null
+      if (!cursor) break
+    }
+    return all
+  }
+
+  async listMcpServerStatuses(threadId?: string): Promise<CodexMcpServerStatus[]> {
+    await this.ensureConnected()
+    return this.listMcpServerStatusesRaw(threadId)
+  }
+
+  async assertExternalWritableMcpDisabled(threadId?: string): Promise<void> {
+    const statuses = await this.listMcpServerStatuses(threadId)
+    const violations = findDisallowedActiveMcpServers(statuses, this.allowedMcpServers)
+    if (violations.length > 0) {
+      throw new Error(`外部可写 MCP 未禁用，拒绝启动 Codex Worker: ${violations.join(', ')}`)
+    }
+  }
+
+  private buildThreadConfigOverrides(
+    ctx: LaunchContext,
+    roleModel: RoleModel,
+    seatbeltProfilePath: string,
+    disabledMcpNames: readonly string[],
+  ): Record<string, unknown> {
+    const config: Record<string, unknown> = {
+      'shell_environment_policy.set.SA_ASSIGNMENT_ID': ctx.assignmentId,
+      'shell_environment_policy.set.SA_TICKET_ID': ctx.ticketId,
+      'shell_environment_policy.set.SA_GENERATION': String(ctx.generation),
+      'shell_environment_policy.set.SA_ROLE': ctx.role,
+      'shell_environment_policy.set.SA_ACCESS_MODE': ctx.accessMode,
+      'shell_environment_policy.set.SA_WORKER_MCP_URL': ctx.workerMcpUrl,
+      'shell_environment_policy.set.SA_WORKER_TOKEN_PATH': ctx.workerTokenPath,
+      'shell_environment_policy.set.SA_SEATBELT_PROFILE_PATH': seatbeltProfilePath,
+    }
+    for (const serverName of disabledMcpNames) {
+      config[`mcp_servers.${formatTomlKeySegment(serverName)}.enabled`] = false
+    }
+    if (roleModel.reasoningEffort !== undefined) {
+      config.model_reasoning_effort = roleModel.reasoningEffort
+    }
+    return config
+  }
+
+  async startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle> {
+    await this.ensureConnected()
+    const canonicalWorkspace = canonicalizeSandboxPath(ctx.workspaceDir, 'workspaceDir')
+    const canonicalRepoCommon = canonicalizeSandboxPath(ctx.repoCommonDir, 'repoCommonDir')
+    const workspaceRoots = [...new Set([canonicalWorkspace, canonicalRepoCommon])]
+
+    const seatbeltProfile = buildSeatbeltProfile({
+      accessMode: ctx.accessMode,
+      workspaceDir: canonicalWorkspace,
+      repoCommonDir: canonicalRepoCommon,
+      superAgentHome: this.superAgentHome,
+      authTokenPath: this.authTokenPath,
+      workerTokenPath: ctx.workerTokenPath,
+    })
+    const seatbeltProfilePath = writeSeatbeltProfileFile(
+      this.seatbeltProfileDir,
+      ctx.assignmentId,
+      ctx.generation,
+      seatbeltProfile,
+    )
+
+    const disabledMcpNames = await this.refreshConfiguredExternalMcpNames(canonicalWorkspace)
+    const { sandbox, sandboxPolicy } = mapAccessModeToSandbox(ctx.accessMode, seatbeltProfile.writableRoots)
+
+    const threadStartParams: Record<string, unknown> = {
+      cwd: canonicalWorkspace,
+      runtimeWorkspaceRoots: workspaceRoots,
+      approvalPolicy: 'on-request',
+      sandbox,
+      developerInstructions: buildWorkerDeveloperInstructions(ctx, seatbeltProfilePath),
+      config: this.buildThreadConfigOverrides(ctx, roleModel, seatbeltProfilePath, disabledMcpNames),
+      ...(roleModel.model !== null ? { model: roleModel.model } : {}),
+      ...(roleModel.provider !== undefined ? { modelProvider: roleModel.provider } : {}),
+    }
+
+    const rawThreadStart = await this.sendRequest('thread/start', threadStartParams)
+    const threadObj = asRecord(asRecord(rawThreadStart).thread)
+    const threadId = typeof threadObj.id === 'string' && threadObj.id.trim() ? threadObj.id.trim() : ''
+    if (!threadId) {
+      throw new Error('Codex thread/start 响应缺少有效的 thread.id')
+    }
+
+    const session: ActiveSession = {
+      ctx,
+      threadId,
+      seatbeltProfile,
+      seatbeltProfilePath,
+      activeTurnId: null,
+      turnActive: false,
+      stopped: false,
+      threadStatus: 'idle',
+    }
+    this.sessionsByAssignment.set(ctx.assignmentId, session)
+    this.assignmentByThread.set(threadId, ctx.assignmentId)
+
+    try {
+      await this.assertExternalWritableMcpDisabled(threadId)
+
+      const turnStartParams: Record<string, unknown> = {
+        threadId,
+        input: [{ type: 'text', text: ctx.instructions, text_elements: [] }],
+        cwd: canonicalWorkspace,
+        runtimeWorkspaceRoots: workspaceRoots,
+        approvalPolicy: 'on-request',
+        sandboxPolicy,
+        ...(roleModel.model !== null ? { model: roleModel.model } : {}),
+        ...(roleModel.reasoningEffort !== undefined ? { effort: roleModel.reasoningEffort } : {}),
+      }
+      const rawTurnStart = await this.sendRequest('turn/start', turnStartParams)
+      const turnObj = asRecord(asRecord(rawTurnStart).turn)
+      const turnId = typeof turnObj.id === 'string' && turnObj.id.trim() ? turnObj.id.trim() : ''
+      if (!turnId) {
+        throw new Error('Codex turn/start 响应缺少有效的 turn.id')
+      }
+      session.activeTurnId = turnId
+      session.turnActive = turnObj.status !== 'completed' && turnObj.status !== 'interrupted' && turnObj.status !== 'failed'
+      session.threadStatus = session.turnActive ? 'active' : 'idle'
+
+      return {
+        adapter: this.adapter,
+        assignmentId: ctx.assignmentId,
+        generation: ctx.generation,
+        hostSessionId: threadId,
+        hostTurnId: turnId,
+      }
+    } catch (error) {
+      session.stopped = true
+      session.turnActive = false
+      this.sessionsByAssignment.delete(ctx.assignmentId)
+      this.assignmentByThread.delete(threadId)
+      throw error
+    }
+  }
+
+  async deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
+    const attemptId = batch[0]?.attemptId ?? `${handle.assignmentId}:empty`
+    if (batch.length === 0) return { attemptId, accepted: true, ...(handle.hostTurnId ? { hostTurnId: handle.hostTurnId } : {}) }
+
+    const session = this.sessionsByAssignment.get(handle.assignmentId)
+    if (session?.stopped) {
+      return { attemptId, accepted: false }
+    }
+
+    await this.ensureConnected()
+    const input = formatWorkerInputBatch(batch)
+    const expectedTurnId = session?.activeTurnId ?? handle.hostTurnId ?? null
+
+    if (expectedTurnId && (session?.turnActive ?? true)) {
+      try {
+        const rawSteer = await this.sendRequest('turn/steer', {
+          threadId: handle.hostSessionId,
+          expectedTurnId,
+          input,
+        })
+        const turnId = typeof asRecord(rawSteer).turnId === 'string'
+          ? String(asRecord(rawSteer).turnId)
+          : expectedTurnId
+        if (session) {
+          session.activeTurnId = turnId
+          session.turnActive = true
+          session.threadStatus = 'active'
+        }
+        return { attemptId, accepted: true, hostTurnId: turnId }
+      } catch (error) {
+        const errStatus = typeof error === 'object' && error !== null && 'status' in error
+          ? Number((error as { status: unknown }).status)
+          : undefined
+        const msg = error instanceof Error ? error.message : String(error)
+        const canFallbackToStart = !session?.stopped
+          && this.ws !== null
+          && this.ws.readyState === WebSocket.OPEN
+          && errStatus !== 429
+          && !msg.includes('超时')
+        if (!canFallbackToStart) throw error
+        if (session) {
+          session.turnActive = false
+          session.threadStatus = 'idle'
+        }
+      }
+    }
+
+    const rawTurnStart = await this.sendRequest('turn/start', {
+      threadId: handle.hostSessionId,
+      input,
+    })
+    const turnObj = asRecord(asRecord(rawTurnStart).turn)
+    const turnId = typeof turnObj.id === 'string' ? turnObj.id : undefined
+    if (session && turnId) {
+      session.activeTurnId = turnId
+      session.turnActive = turnObj.status !== 'completed' && turnObj.status !== 'interrupted' && turnObj.status !== 'failed'
+      session.threadStatus = session.turnActive ? 'active' : 'idle'
+    }
+    return { attemptId, accepted: Boolean(turnId), ...(turnId ? { hostTurnId: turnId } : {}) }
+  }
+
+  private scanAssignmentProcesses(assignmentId: string): number[] {
+    if (this.processScanner) {
+      return [...new Set(this.processScanner(assignmentId))].filter(
+        pid => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && pid !== this.managedProcess?.pid,
+      )
+    }
+    const exclude = new Set<number>()
+    if (this.managedProcess?.pid) exclude.add(this.managedProcess.pid)
+    return findAssignmentProcessIds(assignmentId, exclude)
+  }
+
+  private async terminateAssignmentProcesses(assignmentId: string): Promise<number[]> {
+    let pids = this.scanAssignmentProcesses(assignmentId)
+    if (pids.length === 0) return []
+
+    for (const pid of pids) {
+      try { process.kill(pid, 'SIGTERM') } catch {}
+    }
+
+    const graceDeadline = Date.now() + this.stopGraceMs
+    while (Date.now() < graceDeadline) {
+      pids = this.scanAssignmentProcesses(assignmentId).filter(isPidAlive)
+      if (pids.length === 0) return []
+      await sleep(50)
+    }
+
+    for (const pid of pids) {
+      try { process.kill(pid, 'SIGKILL') } catch {}
+    }
+
+    const killDeadline = Date.now() + DEFAULT_KILL_WAIT_MS
+    while (Date.now() < killDeadline) {
+      pids = this.scanAssignmentProcesses(assignmentId).filter(isPidAlive)
+      if (pids.length === 0) return []
+      await sleep(50)
+    }
+    return this.scanAssignmentProcesses(assignmentId).filter(isPidAlive)
+  }
+
+  async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {
+    const session = this.sessionsByAssignment.get(handle.assignmentId)
+    if (session) session.stopped = true
+
+    for (const [reqId, pending] of this.pendingApprovals.entries()) {
+      if (pending.threadId !== handle.hostSessionId || pending.resolved) continue
+      pending.resolved = true
+      this.sendServerResponse(reqId, buildApprovalRpcResult(pending.method, {}, { allow: false }, true))
+      this.pendingApprovals.delete(reqId)
+    }
+
+    const turnId = session?.activeTurnId ?? handle.hostTurnId ?? null
+    if (turnId && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        await this.sendRequest('turn/interrupt', {
+          threadId: handle.hostSessionId,
+          turnId,
+        })
+        if (session) {
+          session.turnActive = false
+          session.threadStatus = 'idle'
+        }
+      } catch {}
+    }
+
+    await this.terminateAssignmentProcesses(handle.assignmentId)
+  }
+
+  async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
+    const remainingPids = this.scanAssignmentProcesses(handle.assignmentId)
+    const session = this.sessionsByAssignment.get(handle.assignmentId)
+
+    let turnStillActive = session?.turnActive ?? false
+    if ((turnStillActive || !session) && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        const rawRead = await this.sendRequest('thread/read', {
+          threadId: handle.hostSessionId,
+          includeTurns: true,
+        })
+        const threadObj = asRecord(asRecord(rawRead).thread)
+        const statusType = asRecord(threadObj.status).type
+        const turns = Array.isArray(threadObj.turns) ? threadObj.turns : []
+        const latestTurn = turns.length > 0 ? asRecord(turns[turns.length - 1]) : null
+        const latestInProgress = latestTurn?.status === 'inProgress'
+
+        if (statusType === 'active' || latestInProgress) {
+          turnStillActive = true
+          if (session) {
+            session.turnActive = true
+            session.threadStatus = 'active'
+          }
+        } else if (statusType === 'idle' || statusType === 'notLoaded' || statusType === 'systemError') {
+          turnStillActive = false
+          if (session) {
+            session.turnActive = false
+            session.threadStatus = statusType
+          }
+        }
+      } catch {}
+    }
+
+    if (turnStillActive) {
+      return {
+        quiescent: false,
+        reason: 'Codex 执行轮仍处于运行态',
+        ...(remainingPids.length > 0 ? { remainingPids } : {}),
+      }
+    }
+
+    if (remainingPids.length > 0) {
+      return {
+        quiescent: false,
+        reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程',
+        remainingPids,
+      }
+    }
+
+    return { quiescent: true, remainingPids: [] }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    const ws = this.ws
+    this.ws = null
+    this.initializedInfo = null
+    if (ws) {
+      await new Promise<void>(resolve => {
+        if (ws.readyState === WebSocket.CLOSED) {
+          resolve()
+          return
+        }
+        ws.once('close', () => resolve())
+        try { ws.close() } catch { resolve() }
+        setTimeout(() => {
+          try { ws.terminate() } catch {}
+          resolve()
+        }, 500)
+      })
+    }
+
+    const child = this.managedProcess
+    this.managedProcess = null
+    if (child && child.exitCode === null) {
+      await new Promise<void>(resolve => {
+        child.once('exit', () => resolve())
+        try { child.kill('SIGTERM') } catch { resolve() }
+        setTimeout(() => {
+          try { child.kill('SIGKILL') } catch {}
+          resolve()
+        }, 1500)
+      })
+      if (existsSync(this.codexSocketPath)) {
+        try { unlinkSync(this.codexSocketPath) } catch {}
+      }
+    }
+  }
+}
