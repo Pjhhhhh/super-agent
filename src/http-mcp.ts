@@ -7,11 +7,13 @@ import { AgyAppAdapter } from './adapters/agy-app.ts'
 import { AgyCliAdapter } from './adapters/agy-cli.ts'
 import { CodexAppServerAdapter } from './adapters/codex-app-server.ts'
 import {
+  aggregateTokenUsage,
   isPoolKey,
   parseAccessMode,
   parseAgentRole,
   parseGitDeliveryMode,
   parsePoolKey,
+  parseTokenUsage,
   POOL_KEYS,
   type AccessMode,
   type AdapterKind,
@@ -23,6 +25,7 @@ import {
   type OutboxRecord,
   type PoolKey,
   type TaskInput,
+  type TokenUsageSummary,
 } from './contracts.ts'
 import { Domain, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
@@ -219,6 +222,7 @@ const WORKER_TOOLS = [
       properties: {
         checkpoint: { type: 'string' },
         evidence: {},
+        tokenUsage: { type: 'object' },
       },
     },
   },
@@ -248,6 +252,7 @@ const WORKER_TOOLS = [
         requirementsVersion: { type: 'integer' },
         turnId: { type: 'string' },
         evidence: {},
+        tokenUsage: { type: 'object' },
       },
     },
   },
@@ -429,14 +434,19 @@ export class CoordinatorServer {
     if (options.adapters !== undefined) {
       this.adapters = { ...options.adapters }
     } else {
+      const recordUsage = (assignmentId: string, generation: number, usage: TokenUsageSummary) => {
+        const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
+        if (updated) this.notifyChange('worker.usage', updated)
+      }
       this.ownedCodexAdapter = new CodexAppServerAdapter({
         superAgentHome: this.paths.homeDir,
         codexSocketPath: this.paths.codexSockPath,
         authTokenPath: this.paths.authTokenPath,
+        onTokenUsage: recordUsage,
       })
       this.adapters = {
         'agy-app': new AgyAppAdapter({ paths: this.paths }),
-        'agy-cli': new AgyCliAdapter({ paths: this.paths }),
+        'agy-cli': new AgyCliAdapter({ paths: this.paths, onTokenUsage: recordUsage }),
         'codex-app-server': this.ownedCodexAdapter,
       }
     }
@@ -481,12 +491,13 @@ export class CoordinatorServer {
   get workerMcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp/worker` }
 
   private bindAgyCliVerifyingCheck(adapter: HostWorkerAdapter): void {
-    if (adapter instanceof AgyCliAdapter && !adapter.hasExplicitVerifyingCheck()) {
-      adapter.setVerifyingCheck(assignmentId => {
-        const h = this.domain.store.getWorkerHandle(assignmentId)
-        const t = h ? this.domain.store.getTicketIndex(h.ticketId) : undefined
-        return t?.status === 'verifying' && t.activeAssignmentId === assignmentId
-      })
+    const check = (assignmentId: string) => {
+      const h = this.domain.store.getWorkerHandle(assignmentId)
+      const t = h ? this.domain.store.getTicketIndex(h.ticketId) : undefined
+      return t?.status === 'verifying' && t.activeAssignmentId === assignmentId
+    }
+    if ((adapter instanceof AgyCliAdapter || adapter instanceof CodexAppServerAdapter) && !adapter.hasExplicitVerifyingCheck()) {
+      adapter.setVerifyingCheck(check)
     }
   }
 
@@ -1135,9 +1146,11 @@ export class CoordinatorServer {
       const pending = this.domain.store.getPendingAttentionForTicket(ticket.id)
       return pending ? [{ ...pending, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace }] : []
     })
+    const pools = this.buildPools(allTickets)
     return {
       filter: all ? { all: true } : { surface: surface ?? null, workspace: workspace ?? null },
-      pools: this.buildPools(allTickets),
+      pools,
+      totalTokenUsage: aggregateTokenUsage(allTickets.map(ticket => ticket.tokenUsage)),
       tickets,
       attentions,
       leases: this.domain.store.listLeases(),
@@ -1148,13 +1161,17 @@ export class CoordinatorServer {
 
   private buildPools(allTickets = this.domain.list({ all: true })) {
     const settings = this.domain.getSettings()
-    return POOL_KEYS.map(poolKey => ({
-      poolKey,
-      maxWorkers: settings.pools[poolKey].maxWorkers,
-      activeSlots: allTickets.filter(t => t.poolKey === poolKey && t.holdsSlot).length,
-      queuedCount: allTickets.filter(t => t.poolKey === poolKey && t.status === 'queued').length,
-      rateLimited: this.domain.isPoolRateLimited(poolKey),
-    }))
+    return POOL_KEYS.map(poolKey => {
+      const poolTickets = allTickets.filter(t => t.poolKey === poolKey)
+      return {
+        poolKey,
+        maxWorkers: settings.pools[poolKey].maxWorkers,
+        activeSlots: poolTickets.filter(t => t.holdsSlot).length,
+        queuedCount: poolTickets.filter(t => t.status === 'queued').length,
+        rateLimited: this.domain.isPoolRateLimited(poolKey),
+        tokenUsage: aggregateTokenUsage(poolTickets.map(t => t.tokenUsage)),
+      }
+    })
   }
 
   private recentOutbox(allTickets = this.domain.list({ all: true })): OutboxRecord[] {
@@ -1348,6 +1365,11 @@ export class CoordinatorServer {
 
     try {
       if (toolName === 'sa_worker_progress') {
+        const parsedUsage = parseTokenUsage(args.tokenUsage, 'worker-report')
+        if (parsedUsage) {
+          const updatedUsage = this.domain.recordTokenUsage(tokenRecord.assignmentId, tokenRecord.generation, parsedUsage)
+          if (updatedUsage) this.notifyChange('worker.usage', updatedUsage)
+        }
         const view = this.domain.progress(tokenRecord.ticketId, {
           assignmentId: tokenRecord.assignmentId,
           generation: tokenRecord.generation,
@@ -1380,6 +1402,11 @@ export class CoordinatorServer {
       }
 
       if (toolName === 'sa_worker_report') {
+        const parsedUsage = parseTokenUsage(args.tokenUsage, 'worker-report')
+        if (parsedUsage) {
+          const updatedUsage = this.domain.recordTokenUsage(tokenRecord.assignmentId, tokenRecord.generation, parsedUsage)
+          if (updatedUsage) this.notifyChange('worker.usage', updatedUsage)
+        }
         const ticket = this.domain.get(tokenRecord.ticketId)
         const reportInput: ReportInput = {
           assignmentId: tokenRecord.assignmentId,
@@ -1393,9 +1420,12 @@ export class CoordinatorServer {
           ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
         }
         const activeHandle = this.domain.store.getWorkerHandle(tokenRecord.assignmentId)
-        const agyAppAdapter = activeHandle?.adapter === 'agy-app' ? this.adapters['agy-app'] : undefined
-        if (reportInput.accepted && activeHandle && agyAppAdapter instanceof AgyAppAdapter) {
-          const quickProbe = await agyAppAdapter.probeQuiescenceOnce({
+        const activeAdapter = activeHandle ? this.adapters[activeHandle.adapter] : undefined
+        const canProbeAsync = activeHandle !== undefined && (
+          activeAdapter instanceof AgyAppAdapter || activeAdapter instanceof CodexAppServerAdapter
+        )
+        if (reportInput.accepted && activeHandle && canProbeAsync) {
+          const quickProbe = await activeAdapter.probeQuiescenceOnce({
             adapter: activeHandle.adapter,
             assignmentId: activeHandle.assignmentId,
             generation: activeHandle.generation,

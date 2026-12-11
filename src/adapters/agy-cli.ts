@@ -5,11 +5,13 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import {
   isNoWorkspace,
+  parseTokenUsage,
   type DeliveryAck,
   type HostWorkerAdapter,
   type LaunchContext,
   type QuiescenceState,
   type RoleModel,
+  type TokenUsageSummary,
   type WorkerHandle,
   type WorkerInput,
 } from '../contracts.ts'
@@ -32,6 +34,7 @@ export interface AgyCliAdapterOptions {
   readonly handshakeTimeoutMs?: number
   readonly stopGraceMs?: number
   readonly isTicketVerifying?: (assignmentId: string) => boolean
+  readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
 }
 
 interface PendingRpc {
@@ -245,6 +248,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private readonly handshakeTimeoutMs: number
   private readonly stopGraceMs: number
   private verifyingCheck?: (assignmentId: string) => boolean
+  private readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
 
   constructor(private readonly options: AgyCliAdapterOptions) {
     this.agyBin = options.agyBin ?? 'agy'
@@ -253,6 +257,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
     this.stopGraceMs = options.stopGraceMs ?? 2_000
     this.verifyingCheck = options.isTicketVerifying
+    this.onTokenUsage = options.onTokenUsage
   }
 
   hasExplicitVerifyingCheck(): boolean {
@@ -354,6 +359,16 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     })
   }
 
+  private reportUsagePayload(session: ManagedAgyCliSession, payload: unknown): void {
+    const obj = asRecord(payload)
+    const meta = asRecord(obj._meta)
+    const candidate = obj.tokenUsage ?? obj.usage ?? meta.usage ?? obj
+    const parsed = parseTokenUsage(candidate, 'agy-cli')
+    if (parsed) {
+      this.onTokenUsage?.(session.ctx.assignmentId, session.ctx.generation, parsed)
+    }
+  }
+
   private handleInboundLine(session: ManagedAgyCliSession, line: string): void {
     let parsed: unknown
     try {
@@ -364,6 +379,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const msg = asRecord(parsed)
     const hasMethod = typeof msg.method === 'string' && msg.method.length > 0
     const hasId = msg.id !== undefined
+
+    if (hasMethod && !hasId) {
+      if (msg.method === 'session/update') {
+        this.reportUsagePayload(session, msg.params)
+      }
+      return
+    }
 
     if (hasMethod && hasId) {
       const rpcId = (typeof msg.id === 'string' || typeof msg.id === 'number' || msg.id === null) ? msg.id : null
@@ -446,8 +468,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     void this.sendRequest(session, 'session/prompt', {
       sessionId: session.sessionId,
       prompt: [{ type: 'text', text }],
-    }).then(() => {
+    }).then(result => {
       if (session.turnSeq === turnToken) {
+        this.reportUsagePayload(session, result)
         session.promptInFlight = false
         try { session.child.stdin?.end() } catch {}
       }

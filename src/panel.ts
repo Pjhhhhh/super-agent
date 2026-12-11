@@ -47,6 +47,14 @@ const PANEL_SCRIPT = String.raw`
     return poolKey === 'codex-cli' ? 'codex resume ' + threadId : 'agy --conversation ' + threadId;
   }
 
+  function formatTokenUsageText(usage) {
+    if (!usage) return '未上报';
+    var parts = ['in ' + usage.inputTokens, 'cached ' + usage.cachedInputTokens, 'out ' + usage.outputTokens];
+    if (usage.reasoningOutputTokens > 0) parts.push('reason ' + usage.reasoningOutputTokens);
+    var cost = typeof usage.costUsd === 'number' ? ' · $' + Number(usage.costUsd).toFixed(4) : '';
+    return usage.totalTokens + ' tok (' + parts.join(' / ') + ')' + cost;
+  }
+
   function uuid() {
     if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
     return 'op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -226,10 +234,11 @@ const PANEL_SCRIPT = String.raw`
   }
 
   function renderPools(data) {
-    var box = h('section', { 'data-role': 'pools' }, h('h2', { text: '并发池' }));
+    var box = h('section', { 'data-role': 'pools' },
+      h('h2', { text: '并发池 · Token 汇总: ' + formatTokenUsageText(data.totalTokenUsage) }));
     (data.pools || []).forEach(function (pool) {
       box.append(h('div', { className: 'pool', 'data-pool': pool.poolKey,
-        text: pool.poolKey + '  运行 ' + pool.activeSlots + '/' + pool.maxWorkers + '  排队 ' + pool.queuedCount + (pool.rateLimited ? '  限流退避中' : '') }));
+        text: pool.poolKey + '  运行 ' + pool.activeSlots + '/' + pool.maxWorkers + '  排队 ' + pool.queuedCount + (pool.rateLimited ? '  限流退避中' : '') + '  ·  Token: ' + formatTokenUsageText(pool.tokenUsage) }));
     });
     return box;
   }
@@ -249,6 +258,7 @@ const PANEL_SCRIPT = String.raw`
       workspaceBadge,
       h('span', { text: ticket.title }));
     var box = h('div', { className: 'ticket', 'data-ticket-id': ticket.id }, head);
+    box.append(h('div', { className: 'muted', 'data-role': 'token-usage', text: 'Token 用量: ' + formatTokenUsageText(ticket.tokenUsage) }));
     if (ticket.waitReason) box.append(h('div', { className: 'muted', text: '等待: ' + ticket.waitReason }));
 
     var takeover = takeoverCommand(ticket.poolKey, ticket.threadId);

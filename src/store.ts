@@ -10,7 +10,8 @@ import { threadKey } from '../vendor/deepseek/core/index.ts'
 import {
   isNoWorkspace,
   type AccessMode, type AdapterKind, type AgentRole, type AssignmentStatus, type AttentionKind, type AttentionRecord,
-  type AttentionStatus, type GitDeliveryMode, type LeaseRecord, type OutboxRecord, type PoolKey, type TicketStatus,
+  type AttentionStatus, type GitDeliveryMode, type LeaseRecord, type OutboxRecord, type PoolKey,
+  type TicketStatus, type TokenUsageSummary,
 } from './contracts.ts'
 
 export interface TicketIndexRow {
@@ -57,6 +58,7 @@ export interface WorkerHandleRow {
   readonly accessMode: AccessMode
   readonly workspaceDir: string
   readonly dependencyReports: Readonly<Record<string, string>>
+  readonly tokenUsage?: TokenUsageSummary | null
   readonly status: AssignmentStatus
   readonly startedAt: string
   readonly endedAt: string | null
@@ -126,6 +128,7 @@ function toTicketIndexRow(row: SqlRow): TicketIndexRow {
 }
 
 function toWorkerHandleRow(row: SqlRow): WorkerHandleRow {
+  const rawUsage = nullableTextCol(row, 'usage_json')
   return {
     assignmentId: textCol(row, 'assignment_id'),
     ticketId: textCol(row, 'ticket_id'),
@@ -139,6 +142,7 @@ function toWorkerHandleRow(row: SqlRow): WorkerHandleRow {
     accessMode: textCol(row, 'access_mode') as AccessMode,
     workspaceDir: textCol(row, 'workspace_dir'),
     dependencyReports: parseJson<Record<string, string>>(textCol(row, 'dependency_reports_json')),
+    tokenUsage: rawUsage === null ? null : parseJson<TokenUsageSummary>(rawUsage),
     status: textCol(row, 'status') as AssignmentStatus,
     startedAt: textCol(row, 'started_at'),
     endedAt: nullableTextCol(row, 'ended_at'),
@@ -268,6 +272,7 @@ export class Store implements Repositories {
           access_mode TEXT NOT NULL,
           workspace_dir TEXT NOT NULL,
           dependency_reports_json TEXT NOT NULL,
+          usage_json TEXT,
           status TEXT NOT NULL,
           started_at TEXT NOT NULL,
           ended_at TEXT,
@@ -316,6 +321,10 @@ export class Store implements Repositories {
         );
         CREATE INDEX IF NOT EXISTS sa_lease_repo ON sa_lease(repo_common_dir, mode);
       `)
+      const handleCols = this.db.prepare('PRAGMA table_info(sa_worker_handle)').all() as Array<{ name?: string }>
+      if (!handleCols.some(col => col.name === 'usage_json')) {
+        this.db.exec('ALTER TABLE sa_worker_handle ADD COLUMN usage_json TEXT')
+      }
     } catch (error) {
       this.db.close()
       throw error
@@ -621,18 +630,20 @@ export class Store implements Repositories {
   }
 
   saveWorkerHandle(row: WorkerHandleRow): void {
+    const usageJson = row.tokenUsage ? JSON.stringify(row.tokenUsage) : null
     this.db.prepare(`
       INSERT INTO sa_worker_handle (
         assignment_id, ticket_id, generation, adapter, host_session_id, host_turn_id, pgid,
         launch_attempt_id, requirements_version, access_mode, workspace_dir,
-        dependency_reports_json, status, started_at, ended_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        dependency_reports_json, usage_json, status, started_at, ended_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(assignment_id) DO UPDATE SET
         adapter=excluded.adapter,
         host_session_id=excluded.host_session_id,
         host_turn_id=excluded.host_turn_id,
         pgid=excluded.pgid,
         requirements_version=excluded.requirements_version,
+        usage_json=COALESCE(excluded.usage_json, sa_worker_handle.usage_json),
         status=excluded.status,
         ended_at=excluded.ended_at
     `).run(
@@ -648,10 +659,18 @@ export class Store implements Repositories {
       row.accessMode,
       row.workspaceDir,
       JSON.stringify(row.dependencyReports),
+      usageJson,
       row.status,
       row.startedAt,
       row.endedAt,
     )
+  }
+
+  updateWorkerUsage(assignmentId: string, generation: number, usage: TokenUsageSummary): boolean {
+    const res = this.db.prepare(
+      'UPDATE sa_worker_handle SET usage_json=? WHERE assignment_id=? AND generation=?',
+    ).run(JSON.stringify(usage), assignmentId, generation)
+    return Number(res.changes) > 0
   }
 
   getWorkerHandle(assignmentId: string | null): WorkerHandleRow | undefined {

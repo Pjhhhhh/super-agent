@@ -16,11 +16,13 @@ import { resolvePaths } from '../src/paths.ts'
 import {
   buildTakeoverCommand,
   formatStatusBoard,
+  formatTokenUsage,
   formatWorkspaceLabel,
   launchRexObserver,
   runWatchObserver,
   type BoardSnapshot,
 } from '../src/rex-observer.ts'
+import { aggregateTokenUsage, parseTokenUsage } from '../src/contracts.ts'
 
 const execFile = promisify(execFileCb)
 const NO_WORKSPACE = 'sa:no-workspace'
@@ -175,7 +177,7 @@ test('1. events.sock：0o600 短路径、连接即 snapshot、单调 seq 增量�
       const snapshot = await reader.waitFor(frame => frame.type === 'snapshot', 'snapshot')
       assert.equal(snapshot.seq, 0)
       assert.deepEqual(Object.keys((snapshot as { data: object }).data).sort(), [
-        'attentions', 'filter', 'leases', 'outbox', 'pools', 'tickets', 'workspaces',
+        'attentions', 'filter', 'leases', 'outbox', 'pools', 'tickets', 'totalTokenUsage', 'workspaces',
       ])
 
       const half = await openEventsReader(paths.eventsSockPath)
@@ -658,6 +660,65 @@ test('7. CLI 真实入口：watch --once、status 对齐无目录/接管字段�
 
       const direct = await launchRexObserver({ dryRun: true, env: {}, observerCommand: ['obs', 'watch'] })
       assert.deepEqual(direct.command, ['rex', 'new', 'super-agent', '--', 'obs', 'watch'])
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('8. Token 用量解析/跨代次累加、CLI/面板/events.sock 展示与未上报诚实回退', async () => {
+  assert.equal(formatTokenUsage(null), '未上报')
+  assert.equal(parseTokenUsage({ status: 'ok' }, 'agy-cli'), null)
+  const u1 = parseTokenUsage({ input_tokens: 100, cached_input_tokens: 20, output_tokens: 50, total_tokens: 150, cost_usd: 0.0015 }, 'worker-report')!
+  const u2 = parseTokenUsage({ inputTokens: 200, cachedInputTokens: 30, outputTokens: 100, totalTokens: 300, costUsd: 0.0035 }, 'codex-app-server')!
+  const sum = aggregateTokenUsage([u1, u2])!
+  assert.equal(sum.totalTokens, 450)
+  assert.equal(sum.inputTokens, 300)
+  assert.equal(sum.cachedInputTokens, 50)
+  assert.equal(sum.outputTokens, 150)
+  assert.equal(sum.costUsd, 0.005)
+  assert.match(formatTokenUsage(sum), /450 tok \(in 300 \/ cached 50 \/ out 150\) · \$0\.0050/)
+
+  const board = formatStatusBoard({
+    pools: [{ poolKey: 'agy-app', maxWorkers: 8, activeSlots: 0, queuedCount: 0, rateLimited: false }],
+    tickets: [{ id: 'T-01', poolKey: 'agy-app', surface: 'agy-app', workspace: NO_WORKSPACE, title: '未上报示例', status: 'running' }],
+    attentions: [],
+    outbox: [],
+  })
+  assert.ok(board.includes('Token 汇总: 未上报'))
+  assert.ok(board.includes('Token: 未上报'))
+
+  await withTempDir(async dir => {
+    const { coordinator, homeDir } = await startCoordinator(dir)
+    const cliBin = resolve(process.cwd(), 'bin/super-agent.mjs')
+    try {
+      const reader = await openEventsReader(coordinator.paths.eventsSockPath)
+      await reader.waitFor(frame => frame.type === 'snapshot', 'snapshot')
+      const client = await openMcpClient(coordinator)
+      const t1 = await submitTicket(client, { surface: 'agy-app', clientSessionId: 'tok-tab', title: 'Panel Token', workspace: NO_WORKSPACE })
+      const t1View = coordinator.domain.get(t1.id)!
+      const tok = readFileSync(coordinator.domain.workerTokenPathFor(t1View.id, t1View.assignmentId!, t1View.generation), 'utf8').trim()
+
+      await callWorker(coordinator, tok, 'sa_worker_progress', {
+        checkpoint: '50%',
+        tokenUsage: { inputTokens: 120, cachedInputTokens: 40, outputTokens: 80, totalTokens: 200, costUsd: 0.002 },
+      })
+      const usageFrame = await reader.waitFor(frame => frame.type === 'worker.usage', 'worker.usage delta')
+      assert.equal(usageFrame.type, 'worker.usage')
+
+      const panel = await mountPanel(coordinator, client)
+      const poolText = panel.root.byAttr('data-pool', 'agy-app')[0]!.textContent
+      assert.ok(poolText.includes('200 tok'))
+      assert.ok(panel.root.byAttr('data-role', 'token-usage')[0]!.textContent.includes('200 tok'))
+
+      const { stdout: statusOut } = await execFile(cliBin, ['status', '--all', '--home', homeDir], { encoding: 'utf8' })
+      const parsedStatus = JSON.parse(statusOut) as { totalTokenUsage?: { totalTokens: number } | null; tickets: { tokenUsageText?: string }[] }
+      assert.equal(parsedStatus.totalTokenUsage?.totalTokens, 200)
+      assert.match(parsedStatus.tickets[0]!.tokenUsageText ?? '', /200 tok/)
+
+      const { stdout: watchOut } = await execFile(cliBin, ['watch', '--once', '--home', homeDir], { encoding: 'utf8' })
+      assert.ok(watchOut.includes('200 tok (in 120 / cached 40 / out 80) · $0.0020'))
+      reader.socket.destroy()
     } finally {
       await coordinator.stop()
     }

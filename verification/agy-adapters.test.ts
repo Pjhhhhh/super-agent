@@ -15,6 +15,7 @@ import {
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
@@ -42,6 +43,7 @@ import {
   resolvePaths,
   saveAgyAppEndpointInfo,
 } from '../src/paths.ts'
+import { Store } from '../src/store.ts'
 
 const execFile = promisify(execFileCb)
 
@@ -1119,4 +1121,99 @@ async function onMessage(msg) {
       await coordinator.stop()
     }
   })
+})
+
+test('T05-6. Store 旧库 usage_json 幂等迁移与 AgyCliAdapter usage 上报/未上报真实采集', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'super-agent-agy-tok-'))
+  try {
+    const legacyDbPath = join(dir, 'legacy.sqlite')
+    const rawDb = new DatabaseSync(legacyDbPath)
+    rawDb.exec(`
+      CREATE TABLE sa_worker_handle (
+        assignment_id TEXT PRIMARY KEY,
+        ticket_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        adapter TEXT NOT NULL,
+        host_session_id TEXT NOT NULL,
+        host_turn_id TEXT,
+        pgid INTEGER,
+        launch_attempt_id TEXT NOT NULL,
+        requirements_version INTEGER NOT NULL,
+        access_mode TEXT NOT NULL,
+        workspace_dir TEXT NOT NULL,
+        dependency_reports_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        UNIQUE (ticket_id, generation)
+      );
+    `)
+    rawDb.close()
+
+    const migrated = new Store(legacyDbPath)
+    const cols = migrated.db.prepare('PRAGMA table_info(sa_worker_handle)').all() as Array<{ name?: string }>
+    assert.ok(cols.some(col => col.name === 'usage_json'), 'Store 启动必须幂等补齐 usage_json 列')
+    migrated.db.close()
+
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+    const acpBin = join(dir, 'fake-agy-usage.mjs')
+    writeFileSync(acpBin, `#!/usr/bin/env node
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n')
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-sess-u1' } }) + '\\n')
+  } else if (msg.method === 'session/prompt') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { usage: { inputTokens: 210, cachedInputTokens: 50, outputTokens: 90, totalTokens: 300, costUsd: 0.0042 } },
+    }) + '\\n')
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n')
+  }
+})
+`, { mode: 0o755 })
+
+    const observed: Array<{ assignmentId: string; generation: number; totalTokens: number; costUsd?: number | null }> = []
+    const adapter = new AgyCliAdapter({
+      paths,
+      agyBin: acpBin,
+      baseArgs: ['acp'],
+      onTokenUsage: (assignmentId, generation, usage) => {
+        observed.push({ assignmentId, generation, totalTokens: usage.totalTokens, costUsd: usage.costUsd })
+      },
+    })
+    const tokenFile = join(paths.workerTokenDir, 'tok-agy-usage.token')
+    writeFileSync(tokenFile, 'tok-agy-1', { mode: 0o600 })
+    const handle = await adapter.startAssignment({
+      ticketId: 'T-01',
+      assignmentId: 'A-U1',
+      generation: 1,
+      launchAttemptId: 'L-1',
+      role: 'worker',
+      accessMode: 'live_read',
+      repoCommonDir: NO_WORKSPACE_SCOPE,
+      workspaceDir: NO_WORKSPACE_SCOPE,
+      instructions: 'report usage',
+      workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+      workerTokenPath: tokenFile,
+    }, { model: null })
+
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline && observed.length === 0) {
+      await new Promise(r => setTimeout(r, 20))
+    }
+    assert.equal(observed.length, 1)
+    assert.equal(observed[0]?.totalTokens, 300)
+    assert.equal(observed[0]?.costUsd, 0.0042)
+    await adapter.requestStop(handle, 'done')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

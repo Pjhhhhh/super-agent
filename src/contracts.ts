@@ -193,6 +193,21 @@ export interface LandingGateResult {
 
 export type LandingGateCheck = (ctx: LandingGateContext) => Promise<LandingGateResult> | LandingGateResult
 
+export type TokenUsageSource = 'codex-app-server' | 'agy-cli' | 'agy-app' | 'worker-report' | 'aggregated'
+
+export interface TokenUsageSummary {
+  readonly totalTokens: number
+  readonly inputTokens: number
+  readonly cachedInputTokens: number
+  readonly cacheWriteInputTokens: number
+  readonly outputTokens: number
+  readonly reasoningOutputTokens: number
+  readonly modelContextWindow?: number | null
+  readonly costUsd?: number | null
+  readonly source: TokenUsageSource
+  readonly updatedAt: string
+}
+
 export interface AttentionRecord {
   readonly id: string
   readonly coreAttentionId: string | null
@@ -258,6 +273,7 @@ export interface TicketView {
   readonly dependencies: readonly string[]
   readonly checkpointAt: string | null
   readonly stopTarget: 'paused' | 'cancelled' | 'queued' | null
+  readonly tokenUsage: TokenUsageSummary | null
   readonly createdAt: string
   readonly updatedAt: string
   readonly ref: string
@@ -284,6 +300,7 @@ export interface AssignmentView {
   readonly workspace: string
   readonly status: AssignmentStatus
   readonly dependencyReports: Readonly<Record<string, string>>
+  readonly tokenUsage: TokenUsageSummary | null
   readonly startedAt: string
   readonly endedAt: string | null
   readonly ref: string
@@ -320,4 +337,134 @@ export function parseGitDeliveryMode(value: unknown): GitDeliveryMode {
   if (value === undefined) return 'push_pr'
   if (value === 'local_only' || value === 'push_pr' || value === 'auto_merge_authorized') return value
   throw new Error('Git 交付策略无效')
+}
+
+function readTokenCounter(obj: Record<string, unknown>, ...keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = obj[key]
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      return Math.trunc(value)
+    }
+  }
+  return undefined
+}
+
+function readNonNegativeFloat(obj: Record<string, unknown>, ...keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = obj[key]
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      return value
+    }
+  }
+  return undefined
+}
+
+export function parseTokenUsage(
+  raw: unknown,
+  source: TokenUsageSource,
+  updatedAt = new Date().toISOString(),
+): TokenUsageSummary | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const root = raw as Record<string, unknown>
+  const obj = typeof root.total === 'object' && root.total !== null && !Array.isArray(root.total)
+    ? (root.total as Record<string, unknown>)
+    : root
+
+  const totalRaw = readTokenCounter(obj, 'totalTokens', 'total_tokens', 'total')
+  const inputRaw = readTokenCounter(obj, 'inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens')
+  const cachedRaw = readTokenCounter(obj, 'cachedInputTokens', 'cached_input_tokens', 'cacheReadInputTokens', 'cache_read_input_tokens')
+  const cacheWriteRaw = readTokenCounter(obj, 'cacheWriteInputTokens', 'cache_write_input_tokens', 'cacheCreationInputTokens', 'cache_creation_input_tokens')
+  const outputRaw = readTokenCounter(obj, 'outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens')
+  const reasoningRaw = readTokenCounter(obj, 'reasoningOutputTokens', 'reasoning_output_tokens', 'reasoningTokens', 'reasoning_tokens')
+
+  if (
+    totalRaw === undefined
+    && inputRaw === undefined
+    && cachedRaw === undefined
+    && cacheWriteRaw === undefined
+    && outputRaw === undefined
+    && reasoningRaw === undefined
+  ) {
+    return null
+  }
+
+  const inputTokens = inputRaw ?? 0
+  const cachedInputTokens = cachedRaw ?? 0
+  const cacheWriteInputTokens = cacheWriteRaw ?? 0
+  const outputTokens = outputRaw ?? 0
+  const reasoningOutputTokens = reasoningRaw ?? 0
+  const totalTokens = totalRaw ?? (inputTokens + outputTokens)
+  const contextWindow = readTokenCounter(root, 'modelContextWindow', 'model_context_window', 'contextWindow', 'context_window')
+    ?? readTokenCounter(obj, 'modelContextWindow', 'model_context_window')
+  const costUsd = readNonNegativeFloat(root, 'costUsd', 'cost_usd', 'totalCostUsd', 'total_cost_usd')
+    ?? readNonNegativeFloat(obj, 'costUsd', 'cost_usd')
+
+  return {
+    totalTokens,
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    ...(contextWindow !== undefined ? { modelContextWindow: contextWindow } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    source: typeof root.source === 'string' && (
+      root.source === 'codex-app-server'
+      || root.source === 'agy-cli'
+      || root.source === 'agy-app'
+      || root.source === 'worker-report'
+      || root.source === 'aggregated'
+    ) ? root.source : source,
+    updatedAt: typeof root.updatedAt === 'string' && root.updatedAt ? root.updatedAt : updatedAt,
+  }
+}
+
+export function aggregateTokenUsage(
+  items: readonly (TokenUsageSummary | null | undefined)[],
+): TokenUsageSummary | null {
+  const valid = items.filter((item): item is TokenUsageSummary => item !== null && item !== undefined)
+  if (valid.length === 0) return null
+  if (valid.length === 1) return valid[0]!
+
+  let totalTokens = 0
+  let inputTokens = 0
+  let cachedInputTokens = 0
+  let cacheWriteInputTokens = 0
+  let outputTokens = 0
+  let reasoningOutputTokens = 0
+  let updatedAt = valid[0]!.updatedAt
+  let modelContextWindow: number | null | undefined = undefined
+  let costSum = 0
+  let allHaveCost = true
+
+  for (const item of valid) {
+    totalTokens += item.totalTokens
+    inputTokens += item.inputTokens
+    cachedInputTokens += item.cachedInputTokens
+    cacheWriteInputTokens += item.cacheWriteInputTokens
+    outputTokens += item.outputTokens
+    reasoningOutputTokens += item.reasoningOutputTokens
+    if (item.updatedAt > updatedAt) updatedAt = item.updatedAt
+    if (typeof item.modelContextWindow === 'number' && item.modelContextWindow > 0) {
+      modelContextWindow = Math.max(modelContextWindow ?? 0, item.modelContextWindow)
+    }
+    if (typeof item.costUsd === 'number' && Number.isFinite(item.costUsd) && item.costUsd >= 0) {
+      costSum += item.costUsd
+    } else {
+      allHaveCost = false
+    }
+  }
+
+  return {
+    totalTokens,
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    ...(modelContextWindow !== undefined ? { modelContextWindow } : {}),
+    ...(allHaveCost ? { costUsd: Number(costSum.toFixed(6)) } : {}),
+    source: 'aggregated',
+    updatedAt,
+  }
 }
