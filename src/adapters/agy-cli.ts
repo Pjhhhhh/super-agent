@@ -1,0 +1,619 @@
+/** @author Pjh 对口 agy cli 的 ACP stdio 独立进程组适配器，负责数据目录隔离、只读权限拦截与 PGID 静默核验。 */
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { chmodSync, mkdirSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute } from 'node:path'
+import {
+  isNoWorkspace,
+  type DeliveryAck,
+  type HostWorkerAdapter,
+  type LaunchContext,
+  type QuiescenceState,
+  type RoleModel,
+  type WorkerHandle,
+  type WorkerInput,
+} from '../contracts.ts'
+import type { SuperAgentPaths } from '../paths.ts'
+
+export const DEFAULT_AGY_CLI_ARGS = [
+  'acp',
+  '--stdio',
+  '--gemini-dir',
+  '.gemini',
+  '--app-data-dir',
+  'antigravity-cli',
+] as const
+
+export interface AgyCliAdapterOptions {
+  readonly paths: SuperAgentPaths
+  readonly agyBin?: string
+  readonly baseArgs?: readonly string[]
+  readonly homeEnvDir?: string
+  readonly handshakeTimeoutMs?: number
+  readonly stopGraceMs?: number
+  readonly isTicketVerifying?: (assignmentId: string) => boolean
+}
+
+interface PendingRpc {
+  readonly resolve: (value: unknown) => void
+  readonly reject: (error: Error) => void
+  readonly timer?: ReturnType<typeof setTimeout>
+}
+
+interface ManagedAgyCliSession {
+  readonly child: ChildProcess
+  readonly pgid: number | null
+  readonly ctx: LaunchContext
+  sessionId: string
+  turnSeq: number
+  promptInFlight: boolean
+  exited: boolean
+  readonly exitPromise: Promise<void>
+  readonly pendingRequests: Map<number, PendingRpc>
+  nextRpcId: number
+  stderrTail: string
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  return value as Record<string, unknown>
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function isRateLimitSignal(code: unknown, message: string): boolean {
+  if (code === 429) return true
+  const upper = message.toUpperCase()
+  return upper.includes('429') || upper.includes('RATE_LIMIT') || upper.includes('RESOURCE_EXHAUSTED')
+}
+
+function withStatus429(message: string): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number }
+  err.status = 429
+  return err
+}
+
+function validateRelativeDirFlags(args: readonly string[]): void {
+  const flags = ['--gemini-dir', '--app-data-dir']
+  for (let i = 0; i < args.length; i++) {
+    const current = args[i]!
+    for (const flag of flags) {
+      let value: string | undefined
+      if (current === flag) {
+        value = args[i + 1]
+      } else if (current.startsWith(`${flag}=`)) {
+        value = current.slice(flag.length + 1)
+      }
+      if (value !== undefined) {
+        const trimmed = value.trim()
+        if (!trimmed || isAbsolute(trimmed) || trimmed.startsWith('~')) {
+          throw new Error(`agy acp 参数 ${flag} 必须为非绝对相对目录名: ${value}`)
+        }
+      }
+    }
+  }
+}
+
+function isPgidAlive(pgid: number): boolean {
+  if (!Number.isSafeInteger(pgid) || pgid <= 0) return false
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function listPgidPids(pgid: number): number[] {
+  try {
+    const output = execFileSync('pgrep', ['-g', String(pgid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    const pids = output
+      .split(/\s+/)
+      .map(token => Number(token.trim()))
+      .filter(pid => Number.isSafeInteger(pid) && pid > 0)
+    return pids.length > 0 ? pids : [pgid]
+  } catch {
+    return [pgid]
+  }
+}
+
+export function buildAgyCliResumeCommand(hostSessionId: string): string {
+  return `agy --conversation ${hostSessionId}`
+}
+
+export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
+  const workspaceSection = isNoWorkspace(ctx.workspaceDir)
+    ? '无目录只读会话（sa:no-workspace，accessMode=live_read），严禁创建、修改或删除任何本地文件，严禁执行写命令。'
+    : [
+        `workspaceDir: ${ctx.workspaceDir}`,
+        `repoCommonDir: ${ctx.repoCommonDir}`,
+        `accessMode: ${ctx.accessMode}`,
+      ].join('\n')
+
+  return [
+    '[Super Agent Worker Assignment]',
+    `ticketId: ${ctx.ticketId}`,
+    `assignmentId: ${ctx.assignmentId}`,
+    `generation: ${ctx.generation}`,
+    `role: ${ctx.role}`,
+    '',
+    '[执行纪律]',
+    '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
+    `- 请通过已挂载的 super-agent-worker MCP 工具（sa_worker_progress、sa_worker_attention、sa_worker_report）向 ${ctx.workerMcpUrl} 上报进展与完工结论。`,
+    '',
+    '[工作区边界]',
+    workspaceSection,
+    '',
+    '[工单指令]',
+    ctx.instructions,
+  ].join('\n')
+}
+
+interface PermissionOption {
+  readonly optionId: string
+  readonly kind: string
+}
+
+function parsePermissionOptions(rawOptions: unknown): PermissionOption[] {
+  if (!Array.isArray(rawOptions)) return []
+  const result: PermissionOption[] = []
+  for (const item of rawOptions) {
+    const obj = asRecord(item)
+    const optionId = typeof obj.optionId === 'string' && obj.optionId.trim() ? obj.optionId.trim() : ''
+    if (!optionId) continue
+    const kind = typeof obj.kind === 'string' ? obj.kind.toLowerCase() : ''
+    result.push({ optionId, kind })
+  }
+  return result
+}
+
+function selectPermissionOutcome(
+  options: readonly PermissionOption[],
+  allow: boolean,
+): Record<string, unknown> {
+  if (allow) {
+    const chosen = options.find(opt => opt.kind === 'allow_once')
+      ?? options.find(opt => opt.kind.includes('allow'))
+    if (chosen) {
+      return { outcome: { outcome: 'selected', optionId: chosen.optionId } }
+    }
+    return { outcome: { outcome: 'cancelled' } }
+  }
+  const rejected = options.find(opt => opt.kind.includes('reject') || opt.kind.includes('deny'))
+  if (rejected) {
+    return { outcome: { outcome: 'selected', optionId: rejected.optionId } }
+  }
+  return { outcome: { outcome: 'cancelled' } }
+}
+
+const READ_ONLY_KINDS = new Set(['read', 'search', 'fetch'])
+const WRITE_OR_EXEC_PATTERN = /(write|edit|delete|remove|create|patch|apply|exec|shell|bash|command|terminal|run_|mkdir|touch|chmod|chown|mv|rm)/i
+const WORKER_TOOL_PATTERN = /(super-agent-worker|sa_worker_progress|sa_worker_attention|sa_worker_report)/i
+
+function firstNonEmptyString(...candidates: readonly unknown[]): string {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim()
+    }
+  }
+  return ''
+}
+
+function isReadOnlyPermissionAllowed(params: Record<string, unknown>): boolean {
+  const toolCall = asRecord(params.toolCall)
+  const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
+  const title = typeof toolCall.title === 'string' ? toolCall.title : ''
+  const name = firstNonEmptyString(toolCall.name, params.toolName)
+  const combinedLabel = `${name} ${title}`.trim()
+
+  if (WORKER_TOOL_PATTERN.test(combinedLabel)) {
+    return true
+  }
+  if (READ_ONLY_KINDS.has(kind) && !WRITE_OR_EXEC_PATTERN.test(combinedLabel)) {
+    return true
+  }
+  return false
+}
+
+export class AgyCliAdapter implements HostWorkerAdapter {
+  readonly adapter = 'agy-cli' as const
+  private readonly sessions = new Map<string, ManagedAgyCliSession>()
+  private readonly agyBin: string
+  private readonly baseArgs: readonly string[]
+  private readonly handshakeTimeoutMs: number
+  private readonly stopGraceMs: number
+  private verifyingCheck?: (assignmentId: string) => boolean
+
+  constructor(private readonly options: AgyCliAdapterOptions) {
+    this.agyBin = options.agyBin ?? 'agy'
+    this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_AGY_CLI_ARGS]
+    validateRelativeDirFlags(this.baseArgs)
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
+    this.stopGraceMs = options.stopGraceMs ?? 2_000
+    this.verifyingCheck = options.isTicketVerifying
+  }
+
+  hasExplicitVerifyingCheck(): boolean {
+    return this.verifyingCheck !== undefined
+  }
+
+  setVerifyingCheck(check: (assignmentId: string) => boolean): void {
+    this.verifyingCheck = check
+  }
+
+  private writeJsonRpc(session: ManagedAgyCliSession, payload: Record<string, unknown>): void {
+    const stdin = session.child.stdin
+    if (!stdin || stdin.destroyed || stdin.writableEnded) {
+      throw new Error('agy acp 子进程标准输入已关闭')
+    }
+    stdin.write(`${JSON.stringify(payload)}\n`)
+  }
+
+  private sendRequest(
+    session: ManagedAgyCliSession,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    const id = ++session.nextRpcId
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs !== undefined && timeoutMs > 0
+        ? setTimeout(() => {
+            session.pendingRequests.delete(id)
+            reject(new Error(`agy acp 请求 ${method} 超时 (${timeoutMs}ms)`))
+          }, timeoutMs)
+        : undefined
+      session.pendingRequests.set(id, { resolve, reject, timer })
+      try {
+        this.writeJsonRpc(session, { jsonrpc: '2.0', id, method, params })
+      } catch (error) {
+        if (timer) clearTimeout(timer)
+        session.pendingRequests.delete(id)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
+  }
+
+  private sendNotification(session: ManagedAgyCliSession, method: string, params: Record<string, unknown>): void {
+    try {
+      this.writeJsonRpc(session, { jsonrpc: '2.0', method, params })
+    } catch {}
+  }
+
+  private handlePermissionRequest(
+    session: ManagedAgyCliSession,
+    rpcId: string | number | null,
+    params: Record<string, unknown>,
+  ): void {
+    const serialized = JSON.stringify(params)
+    const touchesAuthToken = serialized.includes(this.options.paths.authTokenPath)
+    const readOnlyMode = isNoWorkspace(session.ctx.workspaceDir) || session.ctx.accessMode === 'live_read'
+    const allow = !touchesAuthToken && (readOnlyMode ? isReadOnlyPermissionAllowed(params) : true)
+    const options = parsePermissionOptions(params.options)
+    const result = selectPermissionOutcome(options, allow)
+    try {
+      this.writeJsonRpc(session, { jsonrpc: '2.0', id: rpcId, result })
+    } catch {}
+  }
+
+  private attachProtocolReader(session: ManagedAgyCliSession): void {
+    let buffer = ''
+    session.child.stdout?.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8')
+      let newlineIdx = buffer.indexOf('\n')
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx).trim()
+        buffer = buffer.slice(newlineIdx + 1)
+        if (line) this.handleInboundLine(session, line)
+        newlineIdx = buffer.indexOf('\n')
+      }
+    })
+    session.child.stderr?.on('data', (chunk: Buffer) => {
+      session.stderrTail = `${session.stderrTail}${chunk.toString('utf8')}`.slice(-2048)
+    })
+  }
+
+  private handleInboundLine(session: ManagedAgyCliSession, line: string): void {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      return
+    }
+    const msg = asRecord(parsed)
+    const hasMethod = typeof msg.method === 'string' && msg.method.length > 0
+    const hasId = msg.id !== undefined
+
+    if (hasMethod && hasId) {
+      const rpcId = (typeof msg.id === 'string' || typeof msg.id === 'number' || msg.id === null) ? msg.id : null
+      const params = asRecord(msg.params)
+      if (msg.method === 'session/request_permission') {
+        this.handlePermissionRequest(session, rpcId, params)
+      } else {
+        try {
+          this.writeJsonRpc(session, {
+            jsonrpc: '2.0',
+            id: rpcId,
+            error: { code: -32601, message: `Unsupported client method: ${String(msg.method)}` },
+          })
+        } catch {}
+      }
+      return
+    }
+
+    if (!hasMethod && typeof msg.id === 'number') {
+      const pending = session.pendingRequests.get(msg.id)
+      if (!pending) return
+      session.pendingRequests.delete(msg.id)
+      if (pending.timer) clearTimeout(pending.timer)
+      if (msg.error !== undefined) {
+        const errObj = asRecord(msg.error)
+        const errMsg = typeof errObj.message === 'string' ? errObj.message : JSON.stringify(msg.error)
+        const err = isRateLimitSignal(errObj.code, errMsg)
+          ? withStatus429(errMsg)
+          : new Error(errMsg)
+        pending.reject(err)
+      } else {
+        pending.resolve(msg.result)
+      }
+    }
+  }
+
+  private async tryApplyRoleModel(
+    session: ManagedAgyCliSession,
+    sessionId: string,
+    roleModel: RoleModel,
+  ): Promise<void> {
+    const modelId = typeof roleModel.model === 'string' && roleModel.model.trim()
+      ? roleModel.model.trim()
+      : null
+    if (modelId) {
+      try {
+        await this.sendRequest(session, 'session/set_model', { sessionId, modelId }, this.handshakeTimeoutMs)
+      } catch (error) {
+        if ((error as { status?: number }).status === 429) throw error
+        try {
+          await this.sendRequest(
+            session,
+            'session/set_config_option',
+            { sessionId, configId: 'model', value: modelId },
+            this.handshakeTimeoutMs,
+          )
+        } catch (fallbackError) {
+          if ((fallbackError as { status?: number }).status === 429) throw fallbackError
+        }
+      }
+    }
+    if (roleModel.reasoningEffort) {
+      const mapped = roleModel.reasoningEffort === 'max' ? 'xhigh' : roleModel.reasoningEffort
+      try {
+        await this.sendRequest(
+          session,
+          'session/set_config_option',
+          { sessionId, configId: 'thought_level', value: mapped },
+          this.handshakeTimeoutMs,
+        )
+      } catch (error) {
+        if ((error as { status?: number }).status === 429) throw error
+      }
+    }
+  }
+
+  private startAsyncPrompt(session: ManagedAgyCliSession, text: string): void {
+    session.promptInFlight = true
+    const turnToken = ++session.turnSeq
+    void this.sendRequest(session, 'session/prompt', {
+      sessionId: session.sessionId,
+      prompt: [{ type: 'text', text }],
+    }).then(() => {
+      if (session.turnSeq === turnToken) {
+        session.promptInFlight = false
+        try { session.child.stdin?.end() } catch {}
+      }
+    }).catch(() => {
+      if (session.turnSeq === turnToken) {
+        session.promptInFlight = false
+      }
+    })
+  }
+
+  async startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle> {
+    const noWorkspace = isNoWorkspace(ctx.workspaceDir)
+    let effectiveCwd: string
+    if (noWorkspace) {
+      mkdirSync(this.options.paths.emptyWorkspaceDir, { recursive: true, mode: 0o700 })
+      chmodSync(this.options.paths.emptyWorkspaceDir, 0o555)
+      effectiveCwd = this.options.paths.emptyWorkspaceDir
+    } else {
+      effectiveCwd = ctx.workspaceDir
+    }
+
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    delete env.ANTIGRAVITY_LS_ADDRESS
+    delete env.ANTIGRAVITY_CSRF_TOKEN
+    delete env.ANTIGRAVITY_CONVERSATION_ID
+    delete env.ANTIGRAVITY_PROJECT_ID
+    env.HOME = this.options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
+    env.SA_TICKET_ID = ctx.ticketId
+    env.SA_ASSIGNMENT_ID = ctx.assignmentId
+    env.SA_GENERATION = String(ctx.generation)
+
+    const child = spawn(this.agyBin, [...this.baseArgs], {
+      cwd: effectiveCwd,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    })
+
+    let resolveExit!: () => void
+    const exitPromise = new Promise<void>(resolve => { resolveExit = resolve })
+    const session: ManagedAgyCliSession = {
+      child,
+      pgid: child.pid ?? null,
+      ctx,
+      sessionId: '',
+      turnSeq: 0,
+      promptInFlight: false,
+      exited: false,
+      exitPromise,
+      pendingRequests: new Map(),
+      nextRpcId: 0,
+      stderrTail: '',
+    }
+
+    const rejectPendingOnExit = (reason: string) => {
+      for (const [reqId, pending] of session.pendingRequests.entries()) {
+        session.pendingRequests.delete(reqId)
+        if (pending.timer) clearTimeout(pending.timer)
+        const err = isRateLimitSignal(undefined, `${reason} ${session.stderrTail}`)
+          ? withStatus429(reason)
+          : new Error(reason)
+        pending.reject(err)
+      }
+    }
+
+    child.once('error', error => {
+      session.exited = true
+      session.promptInFlight = false
+      rejectPendingOnExit(`agy acp 进程启动失败: ${error.message}`)
+      resolveExit()
+    })
+    child.once('exit', (code, signal) => {
+      session.exited = true
+      session.promptInFlight = false
+      rejectPendingOnExit(`agy acp 子进程提前退出 (code=${String(code)}, signal=${String(signal)})`)
+      resolveExit()
+    })
+
+    this.attachProtocolReader(session)
+
+    try {
+      await this.sendRequest(
+        session,
+        'initialize',
+        { protocolVersion: 1, clientCapabilities: {} },
+        this.handshakeTimeoutMs,
+      )
+      const workerToken = readFileSync(ctx.workerTokenPath, 'utf8').trim()
+      if (!workerToken) {
+        throw new Error(`Worker 令牌文件为空: ${ctx.workerTokenPath}`)
+      }
+      const createdRaw = await this.sendRequest(
+        session,
+        'session/new',
+        {
+          cwd: effectiveCwd,
+          mcpServers: [{
+            type: 'http',
+            name: 'super-agent-worker',
+            url: ctx.workerMcpUrl,
+            headers: [{ name: 'Authorization', value: `Bearer ${workerToken}` }],
+          }],
+        },
+        this.handshakeTimeoutMs,
+      )
+      const created = asRecord(createdRaw)
+      const sessionId = typeof created.sessionId === 'string' && created.sessionId.trim()
+        ? created.sessionId.trim()
+        : ''
+      if (!sessionId) {
+        throw new Error('agy acp session/new 未返回有效的 sessionId')
+      }
+      session.sessionId = sessionId
+      await this.tryApplyRoleModel(session, sessionId, roleModel)
+      this.sessions.set(ctx.assignmentId, session)
+      this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
+
+      return {
+        adapter: this.adapter,
+        assignmentId: ctx.assignmentId,
+        generation: ctx.generation,
+        hostSessionId: sessionId,
+        hostTurnId: `turn-${ctx.generation}-1`,
+        pgid: session.pgid,
+      }
+    } catch (error) {
+      this.sessions.delete(ctx.assignmentId)
+      try { child.stdin?.end() } catch {}
+      if (session.pgid && session.pgid > 0) {
+        try { process.kill(-session.pgid, 'SIGKILL') } catch {}
+      }
+      throw error
+    }
+  }
+
+  async deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
+    const attemptId = batch[0]?.attemptId ?? 'noop'
+    const session = this.sessions.get(handle.assignmentId)
+    if (!session || session.exited || session.promptInFlight) {
+      return { attemptId, accepted: false }
+    }
+    const stdin = session.child.stdin
+    if (!stdin || stdin.destroyed || stdin.writableEnded) {
+      return { attemptId, accepted: false }
+    }
+    const mergedText = batch.map(item => `[${item.kind}] ${item.text}`).join('\n\n')
+    const nextTurnNum = session.turnSeq + 1
+    this.startAsyncPrompt(session, mergedText)
+    return {
+      attemptId,
+      accepted: true,
+      hostTurnId: `turn-${handle.generation}-${nextTurnNum}`,
+    }
+  }
+
+  async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {
+    const session = this.sessions.get(handle.assignmentId)
+    if (session && !session.exited) {
+      this.sendNotification(session, 'session/cancel', { sessionId: handle.hostSessionId })
+      try { session.child.stdin?.end() } catch {}
+    }
+
+    const pgid = handle.pgid
+    if (pgid && pgid > 0) {
+      try { process.kill(-pgid, 'SIGTERM') } catch {}
+      const deadline = Date.now() + this.stopGraceMs
+      while (Date.now() < deadline && isPgidAlive(pgid)) {
+        await sleep(25)
+      }
+      if (isPgidAlive(pgid)) {
+        try { process.kill(-pgid, 'SIGKILL') } catch {}
+        const killDeadline = Date.now() + 300
+        while (Date.now() < killDeadline && isPgidAlive(pgid)) {
+          await sleep(20)
+        }
+      }
+    }
+  }
+
+  async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
+    const session = this.sessions.get(handle.assignmentId)
+    if (session && !session.exited && this.verifyingCheck?.(handle.assignmentId) === true) {
+      try { session.child.stdin?.end() } catch {}
+      if (session.child.pid && session.child.pid > 0) {
+        try { process.kill(session.child.pid, 'SIGTERM') } catch {}
+      }
+      await Promise.race([session.exitPromise, sleep(this.stopGraceMs)])
+    }
+
+    const pgid = handle.pgid
+    if (!pgid || pgid <= 0) {
+      return { quiescent: true }
+    }
+    if (!isPgidAlive(pgid)) {
+      this.sessions.delete(handle.assignmentId)
+      return { quiescent: true }
+    }
+    const remainingPids = listPgidPids(pgid)
+    return {
+      quiescent: false,
+      reason: '进程组仍存在未退出的子进程',
+      remainingPids,
+    }
+  }
+}

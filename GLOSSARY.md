@@ -67,7 +67,7 @@ _Avoid_: 人工干预项、弹窗审批
 ### 角色与工作区隔离
 
 **Router**:
-面向当前目录的只读主会话（`Main Session`），负责执行 **Eval** 研判、稳定拆单、决定并发度，并在空闲时汇总 **Outbox** 回报。
+面向当前工作目录或无目录会话（`sa:no-workspace`）的只读主会话（`Main Session`），负责执行 **Eval** 研判、稳定拆单、决定并发度，并在空闲时汇总 **Outbox** 回报。
 _Avoid_: 前台助手、ControlSurface
 
 **Coordinator**:
@@ -87,7 +87,7 @@ _Avoid_: 子代理容器、执行器
 _Avoid_: HealthWatchdog、心跳定时器
 
 **Access Mode**:
-授予当前 **Assignment** 的目标目录访问级别，分为实时只读（`live_read`）、独占检查（`exclusive_exec`）与写入（`write`）。
+授予当前 **Assignment** 的目标目录访问级别，分为实时只读（`live_read`）、独占检查（`exclusive_exec`）与写入（`write`）。对于不绑定本地目录的无目录会话（`sa:no-workspace`），访问级别恒锁定为 `live_read`，不分配物理目录租约。
 _Avoid_: 目录锁、读写标志
 
 **Quiescence**:

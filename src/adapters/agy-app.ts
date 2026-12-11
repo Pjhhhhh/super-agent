@@ -1,0 +1,266 @@
+/** @author Pjh 对口 agy app 的本机 ConversationService 适配器，支持环回三层端点发现与无目录会话。 */
+import {
+  isNoWorkspace,
+  type DeliveryAck,
+  type HostWorkerAdapter,
+  type LaunchContext,
+  type QuiescenceState,
+  type RoleModel,
+  type WorkerHandle,
+  type WorkerInput,
+} from '../contracts.ts'
+import {
+  loadAgyAppEndpointInfo,
+  normalizeLoopbackLsBaseUrl,
+  type SuperAgentPaths,
+} from '../paths.ts'
+
+export interface AgyAppEndpoint {
+  readonly address: string
+  readonly csrfToken: string
+  readonly projects?: Readonly<Record<string, string>>
+}
+
+export interface AgyAppAdapterOptions {
+  readonly paths?: SuperAgentPaths
+  readonly endpoint?: AgyAppEndpoint
+  readonly resolveEndpoint?: () => AgyAppEndpoint | null
+  readonly fetchImpl?: typeof fetch
+  readonly quiescencePollMs?: number
+  readonly quiescenceTimeoutMs?: number
+}
+
+interface ConnectCallResult {
+  readonly status: number
+  readonly notFound: boolean
+  readonly body: Record<string, unknown>
+}
+
+const MISSING_ENDPOINT_ERROR =
+  '无法连接 Antigravity 桌面端 ConversationService：未找到有效的 ANTIGRAVITY_LS_ADDRESS 与 ANTIGRAVITY_CSRF_TOKEN（请在 Antigravity 桌面端终端执行一次 super-agent status 同步端点凭证）'
+
+function pickNonEmptyString(...candidates: readonly unknown[]): string | undefined {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim()
+    }
+  }
+  return undefined
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  return value as Record<string, unknown>
+}
+
+function makeRateLimitError(message: string): Error & { status: number } {
+  const error = new Error(message) as Error & { status: number }
+  error.status = 429
+  return error
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+export function buildAgyAppWorkerPrompt(ctx: LaunchContext): string {
+  const workspaceSection = isNoWorkspace(ctx.workspaceDir)
+    ? '无目录只读会话（sa:no-workspace，accessMode=live_read），严禁创建或修改本地文件。'
+    : [
+        `workspaceDir: ${ctx.workspaceDir}`,
+        `repoCommonDir: ${ctx.repoCommonDir}`,
+        `accessMode: ${ctx.accessMode}`,
+      ].join('\n')
+
+  return [
+    `[Super Agent Worker Assignment]`,
+    `ticketId: ${ctx.ticketId}`,
+    `assignmentId: ${ctx.assignmentId}`,
+    `generation: ${ctx.generation}`,
+    `role: ${ctx.role}`,
+    '',
+    '[执行纪律]',
+    '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
+    `- 请通过 Worker 回调端点 ${ctx.workerMcpUrl}（短期凭证文件 ${ctx.workerTokenPath}，禁止泄露到日志或命令参数）上报进展（sa_worker_progress）、人工阻塞项（sa_worker_attention）与完工结论（sa_worker_report）。`,
+    '',
+    '[工作区边界]',
+    workspaceSection,
+    '',
+    '[工单指令]',
+    ctx.instructions,
+  ].join('\n')
+}
+
+export class AgyAppAdapter implements HostWorkerAdapter {
+  readonly adapter = 'agy-app' as const
+  private readonly fetchImpl: typeof fetch
+  private readonly quiescencePollMs: number
+  private readonly quiescenceTimeoutMs: number
+
+  constructor(private readonly options: AgyAppAdapterOptions = {}) {
+    this.fetchImpl = options.fetchImpl ?? fetch
+    this.quiescencePollMs = options.quiescencePollMs ?? 200
+    this.quiescenceTimeoutMs = options.quiescenceTimeoutMs ?? 15_000
+  }
+
+  private resolveEndpoint(): { baseUrl: string; endpoint: AgyAppEndpoint } {
+    const injected = this.options.resolveEndpoint?.() ?? this.options.endpoint ?? null
+    const cached = !injected && this.options.paths
+      ? loadAgyAppEndpointInfo(this.options.paths.agyAppEndpointPath)
+      : null
+    const envAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim() ?? ''
+    const envCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim() ?? ''
+    const fromEnv: AgyAppEndpoint | null = !injected && !cached && envAddress && envCsrf
+      ? { address: envAddress, csrfToken: envCsrf }
+      : null
+
+    const endpoint = injected ?? cached ?? fromEnv
+    if (!endpoint || !endpoint.address.trim() || !endpoint.csrfToken.trim()) {
+      throw new Error(MISSING_ENDPOINT_ERROR)
+    }
+    const baseUrl = normalizeLoopbackLsBaseUrl(endpoint.address)
+    return { baseUrl, endpoint }
+  }
+
+  private async callConversationService(
+    method: 'CreateConversation' | 'GetConversation' | 'UpdateConversation',
+    payload: Record<string, unknown>,
+  ): Promise<ConnectCallResult> {
+    const { baseUrl, endpoint } = this.resolveEndpoint()
+    const url = `${baseUrl}/product.v1.ConversationService/${method}`
+    const response = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': endpoint.csrfToken.trim(),
+      },
+      body: JSON.stringify(payload),
+    })
+
+    const rawText = await response.text()
+    let parsed: Record<string, unknown> = {}
+    if (rawText.trim()) {
+      try {
+        parsed = asRecord(JSON.parse(rawText))
+      } catch {
+        parsed = {}
+      }
+    }
+
+    const connectCode = typeof parsed.code === 'string' ? parsed.code.toLowerCase() : ''
+    if (response.status === 429 || connectCode === 'resource_exhausted') {
+      const detail = typeof parsed.message === 'string' && parsed.message ? parsed.message : `HTTP ${response.status}`
+      throw makeRateLimitError(`Antigravity ConversationService 限流 (${method}): ${detail}`)
+    }
+
+    if (response.status === 404 || connectCode === 'not_found') {
+      return { status: response.status, notFound: true, body: parsed }
+    }
+
+    if (!response.ok) {
+      const detail = typeof parsed.message === 'string' && parsed.message
+        ? parsed.message
+        : (rawText.trim() || `HTTP ${response.status}`)
+      throw new Error(`Antigravity ConversationService ${method} 失败: ${detail}`)
+    }
+
+    return { status: response.status, notFound: false, body: parsed }
+  }
+
+  private resolveProjectId(ctx: LaunchContext, endpoint: AgyAppEndpoint): string | undefined {
+    if (isNoWorkspace(ctx.workspaceDir) || !endpoint.projects) return undefined
+    const direct = endpoint.projects[ctx.workspaceDir]?.trim()
+    if (direct) return direct
+    if (ctx.workspaceDir === ctx.repoCommonDir) {
+      const common = endpoint.projects[ctx.repoCommonDir]?.trim()
+      if (common) return common
+    }
+    return undefined
+  }
+
+  async startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle> {
+    const { endpoint } = this.resolveEndpoint()
+    const noWorkspace = isNoWorkspace(ctx.workspaceDir)
+    const projectId = this.resolveProjectId(ctx, endpoint)
+    const model = typeof roleModel.model === 'string' && roleModel.model.trim()
+      ? roleModel.model.trim()
+      : undefined
+
+    const requestBody: Record<string, unknown> = {
+      title: `[Super Agent] ${ctx.ticketId} (g${ctx.generation})`,
+      tags: noWorkspace ? ['super-agent', 'no-workspace'] : ['super-agent'],
+      prompt: [{ text: buildAgyAppWorkerPrompt(ctx) }],
+      ...(!noWorkspace && projectId !== undefined ? { projectId } : {}),
+      ...(model !== undefined ? { model } : {}),
+    }
+
+    const result = await this.callConversationService('CreateConversation', requestBody)
+    const conversation = asRecord(result.body.conversation)
+    const conversationId = pickNonEmptyString(conversation.id, result.body.id) ?? ''
+
+    if (!conversationId) {
+      throw new Error('Antigravity CreateConversation 未返回有效的 conversation.id')
+    }
+
+    return {
+      adapter: this.adapter,
+      assignmentId: ctx.assignmentId,
+      generation: ctx.generation,
+      hostSessionId: conversationId,
+      hostTurnId: null,
+      pgid: null,
+    }
+  }
+
+  async deliverInput(_handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
+    return {
+      attemptId: batch[0]?.attemptId ?? 'noop',
+      accepted: false,
+    }
+  }
+
+  async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {
+    await this.callConversationService('UpdateConversation', {
+      conversationId: handle.hostSessionId,
+      annotations: { tags: ['super-agent', 'stop-requested'] },
+    })
+  }
+
+  async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
+    const result = await this.callConversationService('GetConversation', {
+      conversationId: handle.hostSessionId,
+    })
+    if (result.notFound) {
+      return { quiescent: true }
+    }
+    const directState = asRecord(result.body.state)
+    const nestedConversation = asRecord(result.body.conversation)
+    const nestedState = asRecord(nestedConversation.state)
+    const runState = pickNonEmptyString(directState.runState, nestedState.runState)
+
+    if (runState === 'RUN_STATE_IDLE') {
+      return { quiescent: true }
+    }
+    return {
+      quiescent: false,
+      reason: `Antigravity 桌面对话仍在运行 (${runState ?? 'UNKNOWN'})`,
+    }
+  }
+
+  async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
+    let latest = await this.probeQuiescenceOnce(handle)
+    if (latest.quiescent || this.quiescenceTimeoutMs <= 0) {
+      return latest
+    }
+    const deadline = Date.now() + this.quiescenceTimeoutMs
+    while (Date.now() < deadline) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      await sleep(Math.min(this.quiescencePollMs, remaining))
+      latest = await this.probeQuiescenceOnce(handle)
+      if (latest.quiescent) return latest
+    }
+    return latest
+  }
+}
