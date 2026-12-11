@@ -540,7 +540,8 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
         'T-01',
       ], { encoding: 'utf8' }))
 
-      await assert.rejects(() => execFile(cliBin, ['rex'], { encoding: 'utf8' }))
+      const { stdout: rexDryOut } = await execFile(cliBin, ['rex', '--dry-run', '--home', homeDir], { encoding: 'utf8' })
+      assert.equal((JSON.parse(rexDryOut) as { dryRun: boolean }).dryRun, true)
 
       const { stdout: submitOut } = await execFile(cliBin, [
         'submit',

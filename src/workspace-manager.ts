@@ -4,24 +4,22 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import type {
-  AccessMode,
-  LandingGateCheck,
-  LandingGateContext,
-  LandingGateResult,
-  LeaseRecord,
-  TicketStatus,
+import {
+  NO_WORKSPACE_SCOPE,
+  isNoWorkspace,
+  type AccessMode,
+  type LandingGateCheck,
+  type LandingGateContext,
+  type LandingGateResult,
+  type LeaseRecord,
+  type NoWorkspaceScope,
+  type TicketStatus,
 } from './contracts.ts'
 import { resolvePaths, type SuperAgentPaths } from './paths.ts'
 
 const execFileAsync = promisify(execFileCb)
 
-export const NO_WORKSPACE_SCOPE = 'sa:no-workspace' as const
-export type NoWorkspaceScope = typeof NO_WORKSPACE_SCOPE
-
-export function isNoWorkspace(value: unknown): value is NoWorkspaceScope {
-  return value === NO_WORKSPACE_SCOPE
-}
+export { NO_WORKSPACE_SCOPE, isNoWorkspace, type NoWorkspaceScope }
 
 export type SemanticBranchType = 'feat' | 'fix' | 'docs' | 'refactor' | 'chore' | 'test'
 

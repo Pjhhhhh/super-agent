@@ -81,9 +81,9 @@ test('2. 三端 10/10/10 分池互不饿死、429 同池协同退避与跨池 Re
         message: 'Codex 队列占满 2 槽',
         channel: { surface: 'codex-cli', clientSessionId: 'win-codex-1' },
         tasks: [
-          { title: 'C1', instructions: '任务 C1', mode: 'live_read', role: 'worker' },
-          { title: 'C2', instructions: '任务 C2', mode: 'live_read', role: 'worker' },
-          { title: 'C3', instructions: '任务 C3 排队', mode: 'live_read', role: 'worker' },
+          { title: 'C1', instructions: '工单 C1', mode: 'live_read', role: 'worker' },
+          { title: 'C2', instructions: '工单 C2', mode: 'live_read', role: 'worker' },
+          { title: 'C3', instructions: '工单 C3 排队', mode: 'live_read', role: 'worker' },
         ],
       })
       domain.submit({
@@ -450,4 +450,7 @@ test('5. 有序完工门禁 ([1] CAS -> [2] confirmQuiescence -> [3] LandingGate
 
 import './coordinator-mcp-cli.test.ts'
 import './watchdog.test.ts'
-
+import './codex-adapter.test.ts'
+import './agy-adapters.test.ts'
+import './worktree-forge.test.ts'
+import './observer-panel.test.ts'

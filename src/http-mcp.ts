@@ -5,12 +5,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { basename, dirname, join } from 'node:path'
 import { AgyAppAdapter } from './adapters/agy-app.ts'
 import { AgyCliAdapter } from './adapters/agy-cli.ts'
+import { CodexAppServerAdapter } from './adapters/codex-app-server.ts'
 import {
   isPoolKey,
   parseAccessMode,
   parseAgentRole,
   parseGitDeliveryMode,
   parsePoolKey,
+  POOL_KEYS,
   type AccessMode,
   type AdapterKind,
   type ChannelContext,
@@ -23,6 +25,8 @@ import {
   type TaskInput,
 } from './contracts.ts'
 import { Domain, type DispatchSummary, type ReportInput } from './domain.ts'
+import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
+import { renderPanelHtml } from './panel.ts'
 import {
   ensurePaths,
   isLoopbackLsAddress,
@@ -78,11 +82,7 @@ export interface CoordinatorServerOptions {
   readonly watchdogOptions?: CoordinatorWatchdogOptions
 }
 
-const DEFAULT_PANEL_HTML = `<!doctype html>
-<html lang="zh-CN">
-<head><meta charset="utf-8"><title>Super Agent</title></head>
-<body><main id="app">Super Agent 控制台面板加载中</main></body>
-</html>`
+const RECENT_OUTBOX_LIMIT = 20
 
 const ROUTER_TOOLS = [
   {
@@ -402,6 +402,8 @@ export class CoordinatorServer {
   private readonly allowOrigins: ReadonlySet<string>
   private readonly panelHtmlProvider: () => string
   private readonly onTicketChanged?: (event: { type: string; data: unknown }) => void
+  private readonly eventStream: EventStreamServer
+  private readonly ownedCodexAdapter?: CodexAppServerAdapter
   private readonly sessions = new Map<string, RouterSession>()
   private readonly workerTokens = new Map<string, WorkerTokenRecord>()
   private readonly assignmentTokenIndex = new Map<string, string>()
@@ -424,16 +426,29 @@ export class CoordinatorServer {
     ensurePaths(this.paths)
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath())
-    this.adapters = options.adapters !== undefined
-      ? { ...options.adapters }
-      : {
-          'agy-app': new AgyAppAdapter({ paths: this.paths }),
-          'agy-cli': new AgyCliAdapter({ paths: this.paths }),
-        }
+    if (options.adapters !== undefined) {
+      this.adapters = { ...options.adapters }
+    } else {
+      this.ownedCodexAdapter = new CodexAppServerAdapter({
+        superAgentHome: this.paths.homeDir,
+        codexSocketPath: this.paths.codexSockPath,
+        authTokenPath: this.paths.authTokenPath,
+      })
+      this.adapters = {
+        'agy-app': new AgyAppAdapter({ paths: this.paths }),
+        'agy-cli': new AgyCliAdapter({ paths: this.paths }),
+        'codex-app-server': this.ownedCodexAdapter,
+      }
+    }
     this.coalesceMs = options.coalesceMs ?? 2000
     this.allowOrigins = normalizeLocalOrigins(options.allowOrigins)
-    this.panelHtmlProvider = options.panelHtmlProvider ?? (() => DEFAULT_PANEL_HTML)
+    this.panelHtmlProvider = options.panelHtmlProvider ?? renderPanelHtml
     this.onTicketChanged = options.onTicketChanged
+    this.eventStream = new EventStreamServer({
+      socketPath: this.paths.eventsSockPath,
+      snapshotProvider: () => this.buildPanelStructuredContent({ all: true }),
+      ...(options.clock ? { clock: options.clock } : {}),
+    })
     this.requestedPort = options.port
     this.watchdogIntervalMs = options.watchdogIntervalMs === undefined ? 30_000 : options.watchdogIntervalMs
 
@@ -632,6 +647,7 @@ export class CoordinatorServer {
       this.boundPort = addr.port
       this.domain.setWorkerEndpoint(`http://127.0.0.1:${this.boundPort}/mcp/worker`)
       this.writeDaemonInfo(this.boundPort)
+      await this.eventStream.start()
       this.stopped = false
       await this.domain.reconcileStartup(this.adapters)
       this.restoreActiveWorkerTokens()
@@ -643,6 +659,7 @@ export class CoordinatorServer {
       }
       return this.boundPort
     } catch (error) {
+      await this.eventStream.stop()
       if (this.server) {
         const active = this.server
         this.server = null
@@ -688,6 +705,7 @@ export class CoordinatorServer {
     this.sessions.clear()
     this.workerTokens.clear()
     this.assignmentTokenIndex.clear()
+    await this.eventStream.stop()
     if (this.server) {
       const s = this.server
       this.server = null
@@ -702,7 +720,22 @@ export class CoordinatorServer {
     if (this.watchdogInFlight) {
       try { await this.watchdogInFlight } catch {}
     }
+    await this.ownedCodexAdapter?.close()
     this.domain.close()
+  }
+
+  private notifyChange(type: string, data: unknown): void {
+    if ((STREAM_EVENT_TYPES as readonly string[]).includes(type)) {
+      const base = typeof data === 'object' && data !== null && !Array.isArray(data) ? data : { value: data }
+      const resync = type === 'dispatch.tick' ? { tickets: this.domain.list({ all: true }) } : {}
+      this.eventStream.publish(type as StreamEventType, {
+        ...base,
+        ...resync,
+        pools: this.buildPools(),
+        outbox: this.recentOutbox(),
+      })
+    }
+    this.onTicketChanged?.({ type, data })
   }
 
   private async executeSingleDispatchTick(): Promise<DispatchSummary> {
@@ -710,7 +743,7 @@ export class CoordinatorServer {
     if (!this.stopped) {
       this.drainOutbox()
       if (summary.launched.length || summary.delivered.length || summary.stopped.length) {
-        this.onTicketChanged?.({ type: 'dispatch.tick', data: summary })
+        this.notifyChange('dispatch.tick', summary)
       }
     }
     return summary
@@ -740,8 +773,15 @@ export class CoordinatorServer {
       const report = await this.watchdog.inspectOnce()
       if (!this.stopped) {
         this.drainOutbox()
-        if (report.reconciled.some(entry => entry.applied)) {
-          this.onTicketChanged?.({ type: 'watchdog.reconciled', data: report })
+        const applied = report.reconciled.some(entry => entry.applied)
+        this.notifyChange('watchdog.tick', {
+          checkedAt: report.checkedAt,
+          inspectedCount: report.inspectedCount,
+          reconciledCount: report.reconciled.length,
+          ...(applied ? { tickets: this.domain.list({ all: true }) } : {}),
+        })
+        if (applied) {
+          this.notifyChange('watchdog.reconciled', report)
         }
       }
       return report
@@ -1091,25 +1131,37 @@ export class CoordinatorServer {
           },
     )
     const allTickets = this.domain.list({ all: true })
-    const settings = this.domain.getSettings()
-    const pools = (['agy-app', 'agy-cli', 'codex-cli'] as const).map(poolKey => ({
-      poolKey,
-      maxWorkers: settings.pools[poolKey].maxWorkers,
-      activeSlots: allTickets.filter(t => t.poolKey === poolKey && t.holdsSlot).length,
-      queuedCount: allTickets.filter(t => t.poolKey === poolKey && t.status === 'queued').length,
-      rateLimited: this.domain.isPoolRateLimited(poolKey),
-    }))
     const attentions = allTickets.flatMap(ticket => {
       const pending = this.domain.store.getPendingAttentionForTicket(ticket.id)
       return pending ? [{ ...pending, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace }] : []
     })
     return {
       filter: all ? { all: true } : { surface: surface ?? null, workspace: workspace ?? null },
-      pools,
+      pools: this.buildPools(allTickets),
       tickets,
       attentions,
       leases: this.domain.store.listLeases(),
+      workspaces: [...new Set(allTickets.map(ticket => ticket.workspace))],
+      outbox: this.recentOutbox(allTickets),
     }
+  }
+
+  private buildPools(allTickets = this.domain.list({ all: true })) {
+    const settings = this.domain.getSettings()
+    return POOL_KEYS.map(poolKey => ({
+      poolKey,
+      maxWorkers: settings.pools[poolKey].maxWorkers,
+      activeSlots: allTickets.filter(t => t.poolKey === poolKey && t.holdsSlot).length,
+      queuedCount: allTickets.filter(t => t.poolKey === poolKey && t.status === 'queued').length,
+      rateLimited: this.domain.isPoolRateLimited(poolKey),
+    }))
+  }
+
+  private recentOutbox(allTickets = this.domain.list({ all: true })): OutboxRecord[] {
+    const idByCoreId = new Map(allTickets.map(ticket => [ticket.coreId, ticket.id]))
+    return this.domain.store.listOutbox().slice(-RECENT_OUTBOX_LIMIT).map(item => (
+      item.ticketId !== undefined ? { ...item, ticketId: idByCoreId.get(item.ticketId) ?? item.ticketId } : item
+    ))
   }
 
   private async executeRouterTool(session: RouterSession, params: Record<string, unknown>) {
@@ -1141,7 +1193,7 @@ export class CoordinatorServer {
       }
       const dispatch = await this.runDispatchTick()
       const tickets = submitted.map(item => this.domain.get(item.id) ?? item)
-      this.onTicketChanged?.({ type: 'ticket.submitted', data: { tickets, dispatch } })
+      this.notifyChange('ticket.submitted', { tickets, dispatch })
       return {
         content: [{ type: 'text', text: JSON.stringify({ tickets, dispatch }) }],
         structuredContent: { tickets, dispatch },
@@ -1159,7 +1211,7 @@ export class CoordinatorServer {
       })
       const dispatch = await this.runDispatchTick()
       const ticket = this.domain.get(followed.id) ?? followed
-      this.onTicketChanged?.({ type: 'ticket.followed', data: { ticket, dispatch } })
+      this.notifyChange('ticket.followed', { ticket, dispatch })
       return {
         content: [{ type: 'text', text: JSON.stringify({ ticket, dispatch }) }],
         structuredContent: { ticket, dispatch },
@@ -1201,7 +1253,7 @@ export class CoordinatorServer {
       })
       const dispatch = await this.runDispatchTick()
       const ticket = this.domain.get(controlled.id) ?? controlled
-      this.onTicketChanged?.({ type: 'ticket.controlled', data: { ticket, dispatch } })
+      this.notifyChange('ticket.controlled', { ticket, dispatch })
       return {
         content: [{ type: 'text', text: JSON.stringify({ ticket, dispatch }) }],
         structuredContent: { ticket, dispatch },
@@ -1218,7 +1270,7 @@ export class CoordinatorServer {
       })
       const dispatch = await this.runDispatchTick()
       const ticket = this.domain.get(resolved.id) ?? resolved
-      this.onTicketChanged?.({ type: 'attention.resolved', data: { ticket, dispatch } })
+      this.notifyChange('attention.resolved', { ticket, dispatch })
       return {
         content: [{ type: 'text', text: JSON.stringify({ ticket, dispatch }) }],
         structuredContent: { ticket, dispatch },
@@ -1302,7 +1354,7 @@ export class CoordinatorServer {
           ...(typeof args.checkpoint === 'string' ? { checkpoint: args.checkpoint } : {}),
           ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
         })
-        this.onTicketChanged?.({ type: 'worker.progress', data: view })
+        this.notifyChange('worker.progress', view)
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(view) }], structuredContent: view }))
         return
       }
@@ -1322,7 +1374,7 @@ export class CoordinatorServer {
           ...(typeof args.dirtyWorktree === 'boolean' ? { dirtyWorktree: args.dirtyWorktree } : {}),
         })
         this.drainOutbox()
-        this.onTicketChanged?.({ type: 'worker.attention', data: record })
+        this.notifyChange('worker.attention', { ...record, ticket: this.domain.get(record.ticketId) })
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(record) }], structuredContent: record }))
         return
       }
@@ -1355,7 +1407,7 @@ export class CoordinatorServer {
             const prepared = this.domain.prepareVerification(tokenRecord.ticketId, reportInput)
             if (!prepared.proceed) {
               await this.runDispatchTick()
-              this.onTicketChanged?.({ type: 'worker.report', data: prepared.view })
+              this.notifyChange('worker.report', prepared.view)
               sendJson(res, 200, rpcOk(id, {
                 content: [{ type: 'text', text: JSON.stringify(prepared.view) }],
                 structuredContent: prepared.view,
@@ -1374,7 +1426,7 @@ export class CoordinatorServer {
                 if (!this.stopped) {
                   await this.runDispatchTick()
                   this.drainOutbox()
-                  this.onTicketChanged?.({ type: 'worker.report', data: view })
+                  this.notifyChange('worker.report', view)
                 }
               } catch (error) {
                 const msg = error instanceof Error ? error.message : String(error)
@@ -1386,7 +1438,7 @@ export class CoordinatorServer {
                 )
                 if (!this.stopped) {
                   this.drainOutbox()
-                  this.onTicketChanged?.({ type: 'worker.report', data: view })
+                  this.notifyChange('worker.report', view)
                 }
               } finally {
                 this.pendingVerifications.delete(tracked)
@@ -1399,7 +1451,7 @@ export class CoordinatorServer {
 
         const view = await this.domain.verifyAndComplete(tokenRecord.ticketId, reportInput, this.adapters)
         await this.runDispatchTick()
-        this.onTicketChanged?.({ type: 'worker.report', data: view })
+        this.notifyChange('worker.report', view)
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(view) }], structuredContent: view }))
         return
       }
