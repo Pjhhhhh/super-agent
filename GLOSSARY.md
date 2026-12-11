@@ -1,6 +1,6 @@
 # Super Agent
 
-遵循上游 `dsh-superagent-prototype`（MIT）核心概念的主动式领班协调领域，用于协调多入口输入、工单状态机、双宿主隔离执行与双托管平台交付。
+遵循上游 `dsh-superagent-prototype`（MIT）核心概念的主动式领班协调领域，用于协调三端入口输入、工单状态机、三端对口隔离执行（双宿主 CLI / App）与双托管平台交付。
 
 ## Language
 
