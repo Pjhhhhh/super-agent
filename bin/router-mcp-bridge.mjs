@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, statSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -105,6 +105,12 @@ function buildInitHeaders(authToken) {
   }
   if (isMultiplexed) {
     headers['x-super-agent-multiplexed'] = '1'
+  }
+  try {
+    const cwd = realpathSync(process.cwd())
+    if (cwd) headers['x-super-agent-workspace'] = cwd
+  } catch {
+    if (process.cwd()) headers['x-super-agent-workspace'] = process.cwd()
   }
   const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
   const lsCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()

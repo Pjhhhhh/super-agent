@@ -10,7 +10,7 @@
 
 ## 核心能力
 
-- **全双工异步 `Router` 与 `Auto-Route Gate`**：`agy cli`、`agy app`（含 MCP App 面板）与 `codex cli` 共用统一 `source:local` 入口。`auto-route` 模式下，前台只读 `Router` 经 `/mcp` 派单后立即交还主会话，后续由 `/router/heartbeat` 在下次发话时顺路带回 `pending Outbox` 摘要；仅在显式要求同步等待时调用 `sa_wait`（上限 120s）。支持 `super-agent on|off` 与 `/sa on|off` 切换回原生直通。
+- **全双工异步 `Router` 与默认 `Auto-Route Gate`**：`agy cli`、`agy app`（含 MCP App 面板）与 `codex cli` 共用统一 `source:local` 入口，默认开启 `auto-route`（`/sa off` 与 `super-agent off` 可切回原生直通，守护离线自动 Fail-Open）。`sa_submit` 自动继承 AGY/Codex 当前执行目录；`PostToolUse` 派单后强制立即停轮交还主会话，AGY 端经 `super-agent await-outbox` 订阅 `events.sock` 实现零 Token 响应式唤醒，Codex 端直接结束本轮等待 `/router/heartbeat` 顺风车回投 `pending Outbox`，并在 macOS 上触发派单/完工/Attention 非阻塞桌面提示；仅在显式要求同步等待时调用 `sa_wait`（上限 120s）。
 - **紧凑 `Inline & Spill` 与按需召回**：`sa_submit`、`sa_follow`、`sa_wait`、`sa_control`、`sa_resolve_attention`、`sa_status`、`sa_worker_progress` 与 `sa_worker_report` 均返回省略 `instructions` 全文的 `TicketSummaryView` 紧凑载荷，完整指令与证据通过 `sa_read` 分页展开。
 - **单守护进程分池与非阻塞 `Watchdog`**：macOS `launchd` 保活唯一 `Coordinator` 进程，内置 Streamable HTTP MCP 并配套多路复用 `bin/router-mcp-bridge.mjs`（按 `mtimeMs` 缓存配置）；按 `agy-app`、`agy-cli`、`codex-cli` 划分独立并发池（默认每池 `8`，可配 `10 / 10 / 10`）与 `ChannelRef` 防串台回投；`Watchdog` 通过并发 `probeQuiescenceOnce` 与异步 `kern.waketime` 实现毫秒级无阻塞巡检。
 - **三端对口 `Worker` 与双托管交付**：在同一 `Executor` 端口下提供 `AgyAppAdapter`、`AgyCliAdapter` 与 `CodexAppServerAdapter`；支持 `live_read` / `exclusive_exec` / `write` 三态租约、可选 `git worktree` 隔离、`gh`/`tea` PR 交付及 `super-agent rex` 只读分屏观察。

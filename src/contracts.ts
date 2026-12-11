@@ -207,7 +207,7 @@ export interface AutoRoutePolicy {
 
 export const DEFAULT_AUTO_ROUTE_POLICY: AutoRoutePolicy = {
   version: 1,
-  defaultMode: 'passthrough',
+  defaultMode: 'auto-route',
   surfaces: {
     'agy-app': 'inherit',
     'agy-cli': 'inherit',

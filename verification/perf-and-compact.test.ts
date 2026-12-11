@@ -1,17 +1,23 @@
 /** @author Pjh 协议精简、O(1) 投影、Watchdog 瞬时探活与 Transcript 增量/负缓存回归测试。 */
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFile as execFileCb, spawn } from 'node:child_process'
+import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { promisify } from 'node:util'
 import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
 import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import { readCodexRolloutUsage, resolveCodexRolloutPath } from '../src/adapters/codex-transcript.ts'
-import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
+import { DEFAULT_AUTO_ROUTE_POLICY, DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
+
+const execFile = promisify(execFileCb)
+const CLI_BIN = resolve(process.cwd(), 'bin/super-agent.mjs')
+const HOOK_BIN = resolve(process.cwd(), 'bin/auto-route-hook.mjs')
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'sa-perf-test-'))
@@ -263,5 +269,166 @@ test('P4. codex-transcript 缺失会话负缓存生效，避免重复目录扫�
 
     const second = readCodexRolloutUsage({ codexHomeDir: codexHome, threadId })
     assert.equal(second, null, '15s TTL 内应命中负缓存直接返回 null 而不重复递归扫描')
+  })
+})
+
+async function runHookInput(args: string[], input: Record<string, unknown>): Promise<{ code: number; stdout: string; stderr: string }> {
+  return await new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [HOOK_BIN, ...args], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env },
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', d => { stdout += String(d) })
+    child.stderr.on('data', d => { stderr += String(d) })
+    child.on('error', reject)
+    child.on('close', code => resolvePromise({ code: code ?? 1, stdout, stderr }))
+    child.stdin.end(JSON.stringify(input))
+  })
+}
+
+test('P5. 默认 auto-route、目录自动继承、schedule 拦截、PostToolUse 派单停轮与 await-outbox 响应式唤醒', async () => {
+  assert.equal(DEFAULT_AUTO_ROUTE_POLICY.defaultMode, 'auto-route')
+
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-wakeup')
+    mkdirSync(workspace, { recursive: true })
+    const realWorkspace = realpathSync(workspace)
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      settings: makeMemorySettings(),
+      adapters: { memory: adapter },
+      coalesceMs: 30,
+    })
+    await coordinator.start()
+
+    try {
+      // 1) initialize 携带 x-super-agent-workspace，sa_submit 省略 workspace 与 workspace='.' 均自动继承
+      const initRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coordinator.authToken}`,
+          'x-super-agent-workspace': workspace,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      const sid = initRes.headers.get('mcp-session-id')!
+
+      const submitOmitted = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coordinator.authToken}`,
+          'Mcp-Session-Id': sid,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'sa_submit',
+            arguments: {
+              opId: 'p5-omit-ws',
+              surface: 'agy-app',
+              clientSessionId: 'conv-p5-1',
+              message: '省略 workspace 测试',
+              tasks: [{ title: 't1', instructions: 'run', mode: 'write', role: 'worker' }],
+            },
+          },
+        }),
+      })
+      const submitJson = (await submitOmitted.json()) as { result: { structuredContent: any } }
+      const sc = submitJson.result.structuredContent
+      assert.equal(sc.workspace, realWorkspace)
+      assert.ok(String(sc.notice).includes(realWorkspace))
+      const ticketId = sc.tickets[0].id as string
+
+      // 2) PreToolUse 拦截 AGY schedule，放行 super-agent await-outbox
+      const denySchedule = await runHookInput(
+        ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+        {
+          conversationId: 'conv-p5-1',
+          toolCall: { name: 'schedule', args: { DurationSeconds: 10, Prompt: 'poll' } },
+          workspacePaths: [workspace],
+        },
+      )
+      assert.equal(denySchedule.code, 0)
+      const denyJson = JSON.parse(denySchedule.stdout)
+      assert.equal(denyJson.decision, 'deny')
+      assert.ok(String(denyJson.reason).includes('schedule'))
+
+      const allowAwait = await runHookInput(
+        ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+        {
+          conversationId: 'conv-p5-1',
+          toolCall: { name: 'run_command', args: { CommandLine: `super-agent await-outbox --session conv-p5-1 --surface agy-app --home ${homeDir}` } },
+          workspacePaths: [workspace],
+        },
+      )
+      assert.equal(allowAwait.code, 0)
+      assert.equal(JSON.parse(allowAwait.stdout).decision, 'allow')
+
+      // 3) PostToolUse on sa_submit：AGY 注入 await-outbox 唤醒+停轮指令，Codex 注入立即结束本轮指令
+      const postAgy = await runHookInput(
+        ['--host', 'agy', '--event', 'PostToolUse', '--home', homeDir],
+        {
+          conversationId: 'conv-p5-1',
+          toolCall: { name: 'sa_submit', args: { surface: 'agy-app' } },
+          toolResponse: { isError: false },
+          workspacePaths: [workspace],
+        },
+      )
+      assert.equal(postAgy.code, 0)
+      const postAgyText = JSON.parse(postAgy.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      assert.ok(postAgyText.includes('[Super Agent 已派单]') && postAgyText.includes('await-outbox'))
+
+      const postCodex = await runHookInput(
+        ['--host', 'codex', '--event', 'PostToolUse', '--home', homeDir],
+        {
+          session_id: 'codex-p5-1',
+          tool_name: 'mcp__super-agent__sa_submit',
+          tool_input: { surface: 'codex-cli' },
+          tool_response: { isError: false },
+          cwd: workspace,
+        },
+      )
+      assert.equal(postCodex.code, 0)
+      const postCodexCtx = JSON.parse(postCodex.stdout).hookSpecificOutput?.additionalContext ?? ''
+      assert.ok(postCodexCtx.includes('[Super Agent 已派单]') && postCodexCtx.includes('直接结束本轮归还主会话'))
+
+      // 4) await-outbox 订阅 events.sock 并在工单完成时秒级唤醒退出
+      const awaitProc = execFile(
+        CLI_BIN,
+        ['await-outbox', '--session', 'conv-p5-1', '--surface', 'agy-app', '--home', homeDir, '--timeout', '10'],
+        { encoding: 'utf8' },
+      )
+      await coordinator.runDispatchTick()
+      const ticketAfterSpawn = coordinator.domain.get(ticketId)!
+      adapter.markExited(ticketAfterSpawn.assignmentId!)
+      const workerToken = readFileSync(
+        coordinator.domain.workerTokenPathFor(ticketId, ticketAfterSpawn.assignmentId!, ticketAfterSpawn.generation),
+        'utf8',
+      ).trim()
+      await fetch(`http://127.0.0.1:${coordinator.port}/mcp/worker`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'sa_worker_report', arguments: { summary: 'p5 done', accepted: true } },
+        }),
+      })
+      const { stdout: wakeupOut } = await awaitProc
+      assert.ok(wakeupOut.includes('[Super Agent Wakeup]') && wakeupOut.includes(ticketId) && wakeupOut.includes('completed'))
+    } finally {
+      await coordinator.stop()
+    }
   })
 })

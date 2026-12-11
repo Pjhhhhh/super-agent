@@ -1,6 +1,7 @@
 /** @author Pjh Super Agent 确定性主命令 CLI（统一使用 super-agent 主命令）。 */
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { connect } from 'node:net'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -89,6 +90,8 @@ const VALUE_FLAGS = new Set([
   '--prompt',
   '--options',
   '--evidence',
+  '--ticket',
+  '--timeout',
 ])
 
 function parseCliArgs(args: readonly string[]): ParsedCliArgs {
@@ -415,6 +418,7 @@ function usage(): string {
     '  cancel <ticketId>               取消工单',
     '  resume <ticketId>               恢复暂停/失败工单',
     '  approve <attentionId> [--allow|--deny] [--reply R]',
+    '  await-outbox [--session S] [--surface S] [--ticket T1,T2] [--timeout Sec]  阻塞等待指定会话/工单的终态或 Attention 唤醒',
     '  worker-progress --token-file F [--url U] --checkpoint T [--evidence JSON]',
     '  worker-attention --token-file F [--url U] [--kind question|approval] --prompt T [--options a,b] [--dirty]',
     '  worker-report --token-file F [--url U] [--accepted|--rejected] --summary T [--evidence JSON]',
@@ -840,6 +844,140 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ...(reply !== undefined ? { reply } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return
+  }
+
+  if (command === 'await-outbox') {
+    const sessionId = parsed.flags.get('--session')?.trim()
+    const surfaceRaw = parsed.flags.get('--surface')?.trim()
+    const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
+    const ticketRaw = parsed.flags.get('--ticket')?.trim()
+    const ticketSet = ticketRaw
+      ? new Set(ticketRaw.split(',').map(s => s.trim().toUpperCase()).filter(Boolean))
+      : null
+    const timeoutRaw = parsed.flags.get('--timeout')
+    const timeoutSec = timeoutRaw !== undefined
+      ? parseIntFlag(timeoutRaw, '--timeout', { min: 1, max: 3600 })
+      : 600
+    const terminalStatuses = new Set(['completed', 'failed', 'cancelled', 'needs_reconcile'])
+    const formatTicketLine = (t: any) => {
+      const id = String(t?.id ?? '')
+      const status = String(t?.status ?? '')
+      const ws = String(t?.workspace ?? '')
+      const summary = String(t?.summary ?? t?.waitReason ?? t?.title ?? '').replace(/\s+/g, ' ').slice(0, 160)
+      return `[Super Agent Wakeup] ${id} (${status}) [${ws}]: ${summary}`
+    }
+    const formatAttentionLine = (a: any) => {
+      const id = String(a?.id ?? '')
+      const ticketId = String(a?.ticketId ?? '')
+      const prompt = String(a?.prompt ?? '').replace(/\s+/g, ' ').slice(0, 160)
+      return `[Super Agent Wakeup] ${ticketId} (attention:${id}): ${prompt}`
+    }
+    const matchesScope = (item: any): boolean => {
+      if (ticketSet && ticketSet.size > 0) {
+        return ticketSet.has(String(item?.id ?? item?.ticketId ?? '').toUpperCase())
+      }
+      if (sessionId && String(item?.clientSessionId ?? '') !== sessionId) return false
+      if (surface && String(item?.surface ?? '') !== surface) return false
+      return true
+    }
+
+    // 先检查一次现状，防“先完工后订阅”竞态
+    const preStatus = await callRouterMcpTool(conn, 'sa_status', {
+      ...(surface ? { surface } : {}),
+      all: true,
+    }) as { tickets?: any[]; attentions?: any[] }
+    const preAtt = (preStatus.attentions ?? []).find(a => matchesScope(a))
+    if (preAtt) {
+      process.stdout.write(`${formatAttentionLine(preAtt)}\n`)
+      return
+    }
+    const preTickets = (preStatus.tickets ?? []).filter(t => matchesScope(t))
+    if (preTickets.length > 0 && preTickets.every(t => terminalStatuses.has(String(t.status)))) {
+      for (const t of preTickets) {
+        process.stdout.write(`${formatTicketLine(t)}\n`)
+      }
+      return
+    }
+
+    const paths = resolvePaths({ homeDir: homeOverride })
+    await new Promise<void>(resolveWait => {
+      let settled = false
+      let buffer = ''
+      const socket = connect(paths.eventsSockPath)
+      const finish = (line?: string) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (line) process.stdout.write(`${line}\n`)
+        try { socket.destroy() } catch {}
+        resolveWait()
+      }
+      const timer = setTimeout(() => {
+        finish('[Super Agent Wakeup] timeout')
+      }, timeoutSec * 1000)
+
+      socket.setEncoding('utf8')
+      socket.on('data', chunk => {
+        buffer += chunk
+        let nl = buffer.indexOf('\n')
+        while (nl !== -1) {
+          const rawLine = buffer.slice(0, nl).trim()
+          buffer = buffer.slice(nl + 1)
+          nl = buffer.indexOf('\n')
+          if (!rawLine) continue
+          let frame: any
+          try { frame = JSON.parse(rawLine) } catch { continue }
+          if (frame.type === 'snapshot') {
+            const snapAtt = (frame.data?.attentions ?? []).find((a: any) => matchesScope(a))
+            if (snapAtt) {
+              finish(formatAttentionLine(snapAtt))
+              return
+            }
+            const snapTickets = (frame.data?.tickets ?? []).filter((t: any) => matchesScope(t))
+            if (snapTickets.length > 0 && snapTickets.every((t: any) => terminalStatuses.has(String(t.status)))) {
+              finish(snapTickets.map(formatTicketLine).join('\n'))
+              return
+            }
+            continue
+          }
+          if (frame.type === 'worker.attention') {
+            const att = frame.data
+            const t = att?.ticket
+            if (
+              (ticketSet && ticketSet.has(String(att?.ticketId ?? '').toUpperCase()))
+              || (!ticketSet && t && matchesScope(t))
+            ) {
+              finish(formatAttentionLine(att))
+              return
+            }
+            continue
+          }
+          if (frame.type === 'worker.report' || frame.type === 'ticket.controlled') {
+            const t = frame.data?.ticket ?? frame.data
+            if (t && matchesScope(t) && terminalStatuses.has(String(t.status))) {
+              finish(formatTicketLine(t))
+              return
+            }
+            continue
+          }
+          if (frame.type === 'watchdog.tick' || frame.type === 'dispatch.tick') {
+            const ts = Array.isArray(frame.data?.tickets) ? frame.data.tickets.filter(matchesScope) : []
+            const done = ts.filter((t: any) => terminalStatuses.has(String(t.status)))
+            if (done.length > 0) {
+              finish(done.map(formatTicketLine).join('\n'))
+              return
+            }
+          }
+        }
+      })
+      socket.on('error', () => {
+        finish('[Super Agent Wakeup] events.sock disconnected')
+      })
+      socket.on('end', () => {
+        finish('[Super Agent Wakeup] stream ended')
+      })
+    })
     return
   }
 

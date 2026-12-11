@@ -1,4 +1,5 @@
 /** @author Pjh 单例 Coordinator 环回 Streamable HTTP MCP 服务端、双端点鉴权、2 秒防抖合并与守护进程生命周期。 */
+import { execFile } from 'node:child_process'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -70,6 +71,7 @@ interface RouterSession {
   readonly id: string
   readonly multiplexed: boolean
   channel?: ChannelContext
+  defaultWorkspace?: string
   pendingClientSessionId?: string
   readonly sseClients: Set<ServerResponse>
 }
@@ -257,7 +259,7 @@ const ROUTER_TOOLS = [
   },
   {
     name: 'sa_wait',
-    description: '阻塞等待指定工单（或当前会话名下未终态工单）收敛或触发待审批 Attention（默认 45s，上限 120s）',
+    description: '阻塞等待指定工单收敛或触发 Attention（仅在用户明确要求同步等待时调用，常规异步派单严禁使用）',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1177,6 +1179,9 @@ export class CoordinatorServer {
       const headerSurface = req.headers['x-super-agent-surface']
       const headerClientId = req.headers['x-super-agent-client-session']
       const headerMultiplexed = req.headers['x-super-agent-multiplexed'] === '1'
+      const headerWorkspace = typeof req.headers['x-super-agent-workspace'] === 'string'
+        ? req.headers['x-super-agent-workspace'].trim()
+        : ''
       let boundChannel: ChannelContext | undefined
       let pendingClientSessionId: string | undefined
       let multiplexed = headerMultiplexed
@@ -1202,6 +1207,7 @@ export class CoordinatorServer {
         id: sessionId,
         multiplexed,
         channel: boundChannel,
+        ...(headerWorkspace ? { defaultWorkspace: headerWorkspace } : {}),
         pendingClientSessionId,
         sseClients: new Set(),
       })
@@ -1953,10 +1959,22 @@ export class CoordinatorServer {
         throw new Error('repoCommonDir 必须为字符串')
       }
       const candidateChannel = this.peekSubmitChannel(session, args)
+      const explicitRaw = typeof args.workspace === 'string' ? args.workspace.trim() : undefined
+      let resolvedWorkspace: string | null | undefined = explicitRaw === undefined || explicitRaw === '.' || explicitRaw === './'
+        ? undefined
+        : explicitRaw
+      if (explicitRaw === undefined || explicitRaw === '.' || explicitRaw === './') {
+        const routerRow = this.domain.store.getRouterSession(candidateChannel.surface, candidateChannel.clientSessionId)
+        if (routerRow?.workspaceDir && !isNoWorkspace(routerRow.workspaceDir)) {
+          resolvedWorkspace = routerRow.workspaceDir
+        } else if (session.defaultWorkspace && !isNoWorkspace(session.defaultWorkspace)) {
+          resolvedWorkspace = session.defaultWorkspace
+        }
+      }
       const tasks = parseTaskInputs(args.tasks)
       const submitted = this.domain.submit({
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
-        workspace: args.workspace as string | null | undefined,
+        workspace: resolvedWorkspace,
         ...(args.repoCommonDir !== undefined && args.repoCommonDir !== null
           ? { repoCommonDir: args.repoCommonDir as string }
           : {}),
@@ -1972,9 +1990,17 @@ export class CoordinatorServer {
       const tickets = submitted.map(item => this.domain.get(item.id) ?? item)
       this.notifyChange('ticket.submitted', { tickets, dispatch })
       const compactTickets = tickets.map(compactTicketForRouter)
+      const effectiveWorkspace = compactTickets[0]?.workspace ?? resolvedWorkspace ?? 'sa:no-workspace'
+      const ticketSummary = compactTickets.map(t => `${t.id}(${t.title})`).join('、')
+      const notice = `已派单 ${ticketSummary} 在 ${effectiveWorkspace} 后台执行；主会话已释放，完工将自动唤醒/回投。`
+      this.sendDesktopNotification(
+        'Super Agent 已派单',
+        `${compactTickets.map(t => t.id).join(',')} · ${basename(effectiveWorkspace) || effectiveWorkspace}`,
+        `${compactTickets[0]?.title ?? '后台任务'}（已在执行目录启动，主会话已释放）`,
+      )
       return {
-        content: [{ type: 'text', text: JSON.stringify({ tickets: compactTickets, dispatch }) }],
-        structuredContent: { tickets: compactTickets, dispatch },
+        content: [{ type: 'text', text: JSON.stringify({ workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch }) }],
+        structuredContent: { workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch },
       }
     }
 
@@ -2169,6 +2195,11 @@ export class CoordinatorServer {
         })
         this.drainOutbox()
         this.notifyChange('worker.attention', { ...record, ticket: this.domain.get(record.ticketId) })
+        this.sendDesktopNotification(
+          'Super Agent 需要你确认',
+          `${record.ticketId} · ${record.kind}`,
+          truncateText(record.prompt, 120),
+        )
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(record) }], structuredContent: record }))
         return
       }
@@ -2230,6 +2261,13 @@ export class CoordinatorServer {
                   await this.runDispatchTick()
                   this.drainOutbox()
                   this.notifyChange('worker.report', view)
+                  if (view.status === 'completed' || view.status === 'failed' || view.status === 'needs_reconcile') {
+                    this.sendDesktopNotification(
+                      view.status === 'completed' ? 'Super Agent 工单已完成' : 'Super Agent 工单需关注',
+                      `${view.id} · ${view.status}`,
+                      truncateText(view.summary ?? view.waitReason ?? view.title, 120),
+                    )
+                  }
                 }
               } catch (error) {
                 const msg = error instanceof Error ? error.message : String(error)
@@ -2242,6 +2280,11 @@ export class CoordinatorServer {
                 if (!this.stopped) {
                   this.drainOutbox()
                   this.notifyChange('worker.report', view)
+                  this.sendDesktopNotification(
+                    'Super Agent 工单需关注',
+                    `${view.id} · needs_reconcile`,
+                    truncateText(msg, 120),
+                  )
                 }
               } finally {
                 this.pendingVerifications.delete(tracked)
@@ -2255,6 +2298,13 @@ export class CoordinatorServer {
         const view = await this.domain.verifyAndComplete(tokenRecord.ticketId, reportInput, this.adapters)
         await this.runDispatchTick()
         this.notifyChange('worker.report', view)
+        if (view.status === 'completed' || view.status === 'failed' || view.status === 'needs_reconcile') {
+          this.sendDesktopNotification(
+            view.status === 'completed' ? 'Super Agent 工单已完成' : 'Super Agent 工单需关注',
+            `${view.id} · ${view.status}`,
+            truncateText(view.summary ?? view.waitReason ?? view.title, 120),
+          )
+        }
         const compactView = compactTicketForRouter(view)
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(compactView) }], structuredContent: compactView }))
         return
@@ -2264,6 +2314,26 @@ export class CoordinatorServer {
     } catch (error) {
       sendJson(res, 200, rpcErr(id, -32000, error instanceof Error ? error.message : String(error)))
     }
+  }
+
+  private sendDesktopNotification(title: string, subtitle: string, message: string): void {
+    if (process.platform !== 'darwin') return
+    if (process.env.SA_DISABLE_NOTIFICATIONS === '1') return
+    if (this.requestedPort === 0) return
+    try {
+      execFile(
+        'osascript',
+        [
+          '-e',
+          'on run argv\ndisplay notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)\nend run',
+          title,
+          subtitle,
+          message,
+        ],
+        { timeout: 2000 },
+        () => {},
+      )
+    } catch {}
   }
 
   private findOnlineSessions(source: string, thread: string): RouterSession[] {
