@@ -1,8 +1,8 @@
 /** @author Pjh 对口 agy cli 的 ACP stdio 独立进程组适配器，负责数据目录隔离、只读权限拦截与 PGID 静默核验。 */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, mkdirSync, readFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import {
   isNoWorkspace,
   type DeliveryAck,
@@ -122,8 +122,25 @@ function listPgidPids(pgid: number): number[] {
   }
 }
 
+const UNSAFE_SESSION_ID_PATTERN = /[\s"'`$&|;<>\\\u0000-\u001f\u007f]/
+
 export function buildAgyCliResumeCommand(hostSessionId: string): string {
+  if (typeof hostSessionId !== 'string' || !hostSessionId || UNSAFE_SESSION_ID_PATTERN.test(hostSessionId)) {
+    throw new Error('无效的 hostSessionId：必须非空且不得包含空白、控制字符或 Shell 元字符')
+  }
   return `agy --conversation ${hostSessionId}`
+}
+
+function expandPathVariants(targetPath: string): string[] {
+  const variants = new Set<string>([targetPath])
+  try {
+    variants.add(realpathSync(targetPath))
+  } catch {
+    try {
+      variants.add(join(realpathSync(dirname(targetPath)), basename(targetPath)))
+    } catch {}
+  }
+  return [...variants]
 }
 
 export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
@@ -285,15 +302,34 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     } catch {}
   }
 
+  private touchesSensitiveStatePath(serializedParams: string, ownWorkerTokenPath: string): boolean {
+    let sanitized = serializedParams
+    for (const ownVariant of expandPathVariants(ownWorkerTokenPath)) {
+      sanitized = sanitized.split(ownVariant).join('')
+    }
+    const protectedPaths = [
+      this.options.paths.authTokenPath,
+      this.options.paths.dbPath,
+      this.options.paths.daemonInfoPath,
+      this.options.paths.workerTokenDir,
+    ]
+    for (const protectedPath of protectedPaths) {
+      for (const variant of expandPathVariants(protectedPath)) {
+        if (sanitized.includes(variant)) return true
+      }
+    }
+    return false
+  }
+
   private handlePermissionRequest(
     session: ManagedAgyCliSession,
     rpcId: string | number | null,
     params: Record<string, unknown>,
   ): void {
     const serialized = JSON.stringify(params)
-    const touchesAuthToken = serialized.includes(this.options.paths.authTokenPath)
+    const touchesSensitive = this.touchesSensitiveStatePath(serialized, session.ctx.workerTokenPath)
     const readOnlyMode = isNoWorkspace(session.ctx.workspaceDir) || session.ctx.accessMode === 'live_read'
-    const allow = !touchesAuthToken && (readOnlyMode ? isReadOnlyPermissionAllowed(params) : true)
+    const allow = !touchesSensitive && (readOnlyMode ? isReadOnlyPermissionAllowed(params) : true)
     const options = parsePermissionOptions(params.options)
     const result = selectPermissionOutcome(options, allow)
     try {

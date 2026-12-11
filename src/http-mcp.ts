@@ -1378,12 +1378,16 @@ export class CoordinatorServer {
                 }
               } catch (error) {
                 const msg = error instanceof Error ? error.message : String(error)
-                this.domain.needsReconcile(
+                const view = this.domain.needsReconcile(
                   tokenRecord.ticketId,
                   `静默确权异常: ${msg}`,
                   tokenRecord.assignmentId,
                   tokenRecord.generation,
                 )
+                if (!this.stopped) {
+                  this.drainOutbox()
+                  this.onTicketChanged?.({ type: 'worker.report', data: view })
+                }
               } finally {
                 this.pendingVerifications.delete(tracked)
               }

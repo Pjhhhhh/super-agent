@@ -649,7 +649,7 @@ test('T05-4. AgyAppAdapter 环回 Mock Connect 服务、防 SSRF、隔离 worktr
         coordinator.domain.submit({
           opId: 'app-no-ws-1',
           workspace: NO_WORKSPACE_SCOPE,
-          message: '无目录桌面任务',
+          message: '无目录桌面工单',
           channel: { surface: 'agy-app', clientSessionId: 'tab-1' },
           tasks: [{ title: 'NoWsApp', instructions: '只读调研主题', mode: 'live_read', role: 'worker' }],
         })
@@ -799,9 +799,16 @@ test('T05-5. AgyCliAdapter 0555 静态空目录、相对参数约束、权限硬
       /非绝对相对目录名/,
     )
     assert.equal(buildAgyCliResumeCommand('conv-abc-99'), 'agy --conversation conv-abc-99')
+    assert.throws(() => buildAgyCliResumeCommand(''), /无效的 hostSessionId/)
+    assert.throws(() => buildAgyCliResumeCommand('conv-1; rm -rf /'), /无效的 hostSessionId/)
+    assert.throws(() => buildAgyCliResumeCommand('conv-1\nwhoami'), /无效的 hostSessionId/)
 
+    const writeRepo = join(dir, 'write-repo')
+    mkdirSync(writeRepo, { recursive: true })
     const mockAcpScript = join(dir, 'mock-acp.mjs')
     const traceFile = join(dir, 'acp-trace.json')
+    const writeTraceFile = join(dir, 'acp-write-trace.json')
+    const realAuthTokenPath = realpathSync(paths.homeDir) + '/auth.token'
     writeFileSync(mockAcpScript, `
 import { spawn } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
@@ -868,7 +875,51 @@ async function onMessage(msg) {
     const promptText = msg.params?.prompt?.[0]?.text || ''
     if (promptText.includes('SPAWN_ORPHAN')) mode = 'orphan'
     else if (promptText.includes('HOLD_ONLY')) mode = 'hold'
+    else if (promptText.includes('WRITE_AUTH_CHECK')) mode = 'write_auth'
     else mode = 'clean'
+
+    if (mode === 'write_auth') {
+      const authPerm = await callClient('session/request_permission', {
+        toolCall: {
+          kind: 'read',
+          title: 'read_file',
+          name: 'read_file',
+          rawInput: { path: ${JSON.stringify(realAuthTokenPath)} },
+        },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once' },
+          { optionId: 'reject_once', kind: 'reject_once' },
+        ],
+      })
+      const normalWritePerm = await callClient('session/request_permission', {
+        toolCall: {
+          kind: 'edit',
+          title: 'write_file',
+          name: 'write_file',
+          rawInput: { path: ${JSON.stringify(join(writeRepo, 'ok.txt'))} },
+        },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once' },
+          { optionId: 'reject_once', kind: 'reject_once' },
+        ],
+      })
+      writeFileSync(${JSON.stringify(writeTraceFile)}, JSON.stringify({ authPerm, normalWritePerm }))
+      await fetch(mcpUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: authHeader },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'sa_worker_report',
+            arguments: { summary: 'write 模式敏感路径拦截校验完工', accepted: true },
+          },
+        }),
+      }).catch(() => {})
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      return
+    }
 
     const writePerm = await callClient('session/request_permission', {
       toolCall: { kind: 'edit', title: 'write_file', name: 'write_file' },
@@ -1029,6 +1080,34 @@ async function onMessage(msg) {
       const t3After = coordinator.domain.get('T-03')!
       assert.equal(t3After.status, 'needs_reconcile', '残留后台子进程必须被 -pgid 探活捕获并转 needs_reconcile')
       assert.ok(t3After.waitReason?.includes('静默确权未通过'))
+
+      coordinator.domain.submit({
+        opId: 'cli-write-auth-guard',
+        workspace: writeRepo,
+        message: '验证 write 模式拦截 realpathSync(auth.token) 权限请求',
+        channel: { surface: 'agy-cli', clientSessionId: 'term-1' },
+        tasks: [{ title: 'CliWriteGuard', instructions: 'WRITE_AUTH_CHECK', mode: 'write', role: 'worker' }],
+      })
+      await coordinator.runDispatchTick()
+      const deadline4 = Date.now() + 5_000
+      while (Date.now() < deadline4 && coordinator.domain.get('T-04')?.status !== 'completed') {
+        await new Promise(r => setTimeout(r, 40))
+      }
+      assert.equal(coordinator.domain.get('T-04')?.status, 'completed')
+      const writeTrace = JSON.parse(readFileSync(writeTraceFile, 'utf8')) as {
+        authPerm: { outcome?: { optionId?: string } }
+        normalWritePerm: { outcome?: { optionId?: string } }
+      }
+      assert.equal(
+        writeTrace.authPerm.outcome?.optionId,
+        'reject_once',
+        'write 模式下经 realpathSync(auth.token) 请求权限必须被硬拒绝',
+      )
+      assert.equal(
+        writeTrace.normalWritePerm.outcome?.optionId,
+        'allow_once',
+        'write 模式下目标工作区内合法写请求应放行',
+      )
     } finally {
       for (const pgid of orphanPgidsToClean) {
         try { process.kill(-pgid, 'SIGKILL') } catch {}
