@@ -1,0 +1,111 @@
+/** @author Pjh 读取并校验本机 ~/.config/super-agent/settings.json，缺省时回退开源继承默认配置。 */
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import {
+  DEFAULT_HOST_ROUTING_SETTINGS,
+  POOL_KEYS,
+  parsePoolKey,
+  type HostRoutingSettings,
+  type PoolKey,
+  type ReasoningEffort,
+  type RoleModel,
+  type SurfacePoolConfig,
+} from './contracts.ts'
+
+export function defaultSettingsPath(): string {
+  const override = process.env.SUPER_AGENT_SETTINGS?.trim()
+  if (override) return resolve(override)
+  return join(homedir(), '.config', 'super-agent', 'settings.json')
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function parseReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') {
+    return value
+  }
+  return undefined
+}
+
+function mergeRoleModel(raw: unknown, fallback: RoleModel): RoleModel {
+  const obj = asRecord(raw)
+  if (!obj) return fallback
+  const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : null
+  const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
+  const reasoningEffort = parseReasoningEffort(obj.reasoningEffort)
+  return {
+    model,
+    ...(provider !== undefined ? { provider } : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  }
+}
+
+function mergePool(raw: unknown, fallback: SurfacePoolConfig): SurfacePoolConfig {
+  const obj = asRecord(raw)
+  if (!obj) return fallback
+  const maxWorkers = typeof obj.maxWorkers === 'number' && Number.isSafeInteger(obj.maxWorkers) && obj.maxWorkers > 0
+    ? obj.maxWorkers
+    : fallback.maxWorkers
+  const rawRoles = asRecord(obj.roles)
+  return {
+    maxWorkers,
+    adapter: fallback.adapter,
+    roles: {
+      router: mergeRoleModel(rawRoles?.router, fallback.roles.router),
+      worker: mergeRoleModel(rawRoles?.worker, fallback.roles.worker),
+      ...(rawRoles?.reviewer !== undefined || fallback.roles.reviewer !== undefined
+        ? { reviewer: mergeRoleModel(rawRoles?.reviewer, fallback.roles.reviewer ?? fallback.roles.worker) }
+        : {}),
+      watchdog: mergeRoleModel(rawRoles?.watchdog, fallback.roles.watchdog),
+    },
+  }
+}
+
+export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): HostRoutingSettings {
+  if (!existsSync(settingsPath)) return DEFAULT_HOST_ROUTING_SETTINGS
+  const parsed = asRecord(JSON.parse(readFileSync(settingsPath, 'utf8')))
+  if (!parsed) throw new Error(`配置文件格式无效: ${settingsPath}`)
+
+  const listenPort = typeof parsed.listenPort === 'number' && Number.isSafeInteger(parsed.listenPort)
+    && parsed.listenPort > 0 && parsed.listenPort <= 65535
+    ? parsed.listenPort
+    : undefined
+
+  const defaultSurface: PoolKey = parsed.defaultSurface !== undefined
+    ? parsePoolKey(parsed.defaultSurface, 'defaultSurface')
+    : DEFAULT_HOST_ROUTING_SETTINGS.defaultSurface
+
+  const rawGuardrails = asRecord(parsed.guardrails)
+  const maxExclusiveExec = typeof rawGuardrails?.maxExclusiveExec === 'number'
+    && Number.isSafeInteger(rawGuardrails.maxExclusiveExec)
+    && rawGuardrails.maxExclusiveExec > 0
+    ? rawGuardrails.maxExclusiveExec
+    : DEFAULT_HOST_ROUTING_SETTINGS.guardrails.maxExclusiveExec
+
+  const rawGitea = asRecord(parsed.gitea)
+  const giteaBaseUrl = typeof rawGitea?.baseUrl === 'string' && rawGitea.baseUrl.trim()
+    ? rawGitea.baseUrl.trim()
+    : undefined
+
+  const rawPools = asRecord(parsed.pools)
+  const pools: Record<PoolKey, SurfacePoolConfig> = {
+    'agy-app': mergePool(rawPools?.[POOL_KEYS[0]], DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app']),
+    'agy-cli': mergePool(rawPools?.[POOL_KEYS[1]], DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli']),
+    'codex-cli': mergePool(rawPools?.[POOL_KEYS[2]], DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli']),
+  }
+
+  return {
+    schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : DEFAULT_HOST_ROUTING_SETTINGS.schemaVersion,
+    ...(listenPort !== undefined ? { listenPort } : {}),
+    defaultSurface,
+    routing: 'same-surface',
+    guardrails: { maxExclusiveExec },
+    ...(giteaBaseUrl !== undefined ? { gitea: { baseUrl: giteaBaseUrl } } : {}),
+    pools,
+  }
+}

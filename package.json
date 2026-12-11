@@ -3,11 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "本机 Codex 单窗口多任务协调器",
+  "description": "面向 macOS 多终端与双托管平台的异步 AI 领班协调器",
   "author": "Pjh",
   "license": "MIT",
   "bin": {
-    "sa": "bin/sa.mjs"
+    "super-agent": "bin/super-agent.mjs"
   },
   "engines": {
     "node": ">=24.0.0"
