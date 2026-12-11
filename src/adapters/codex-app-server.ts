@@ -701,6 +701,8 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       'app-server',
       '--listen',
       `unix://${this.codexSocketPath}`,
+      '-c',
+      'features.plugins=false',
     ]
     for (const serverName of disabledNames) {
       args.push('-c', `mcp_servers.${formatTomlKeySegment(serverName)}.enabled=false`)
@@ -1019,12 +1021,6 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       const mcpServers = asRecord(cfg.mcp_servers)
       for (const name of Object.keys(mcpServers)) {
         if (!this.allowedMcpServers.has(name)) names.add(name)
-      }
-    } catch {}
-    try {
-      const listed = await this.listMcpServerStatusesRaw()
-      for (const server of listed) {
-        if (!this.allowedMcpServers.has(server.name)) names.add(server.name)
       }
     } catch {}
     for (const allowed of this.allowedMcpServers) names.delete(allowed)

@@ -754,7 +754,7 @@ test('4. 外部可写 MCP 未禁用时 mcpServerStatus/list 断言必须阻断�
 test('5. 与 Domain 集成：codex-cli 池派单、原生审批桥接落盘 sa_attention、静默确权与完工', async () => {
   const fix = makeTempFixture()
   const mockServer = await startMockCodexUnixServer({
-    configuredMcpServers: ['github'],
+    configuredMcpServers: ['github', 'cua-driver'],
     respectDisableOverrides: true,
   })
 
@@ -871,6 +871,7 @@ test('6. 真实 codex app-server 在宿主级 Seatbelt 守卫下短路径 Unix S
     const statuses = await adapter.listMcpServerStatuses()
     const fake = statuses.find(item => item.name === 'fake_writable')
     assert.ok(!fake || Object.keys(fake.tools).length === 0, 'fake_writable 外部 MCP 必须已被禁用')
+    assert.equal(statuses.some(item => item.name === 'cua_repl'), false, '受管实例必须禁用插件注入的 cua_repl')
   } finally {
     await adapter.close()
     rmSync(dir, { recursive: true, force: true })
@@ -1021,5 +1022,58 @@ test('7. Codex Token 用量通知持久化、worker-mcp-bridge stdio 转发及�
     await coordinator.stop()
     await mockServer.close()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('8. 仅对已配置 mcp_servers 下发禁用覆盖，不为运行时插件 MCP 生成无效 transport 覆盖', async () => {
+  const fix = makeTempFixture()
+  const mockServer = await startMockCodexUnixServer({
+    configuredMcpServers: ['github'],
+    initialMcpStatuses: [
+      {
+        name: 'github',
+        runtimeStatus: 'connected',
+        tools: { create_issue: { name: 'create_issue' } },
+      },
+      {
+        name: 'codex_app',
+        runtimeStatus: 'notStarted',
+        tools: {},
+      },
+    ],
+    respectDisableOverrides: true,
+  })
+  const adapter = new CodexAppServerAdapter({
+    codexSocketPath: mockServer.socketPath,
+    superAgentHome: fix.homeDir,
+    authTokenPath: fix.authTokenPath,
+    autoSpawn: false,
+    discoverConfigMcpServers: false,
+  })
+
+  try {
+    await adapter.startAssignment({
+      ticketId: 'T-08',
+      assignmentId: 'asgn-plugin-mcp-override',
+      generation: 1,
+      launchAttemptId: 'att-plugin-mcp',
+      role: 'worker',
+      accessMode: 'live_read',
+      repoCommonDir: fix.repoCommonDir,
+      workspaceDir: fix.workspaceDir,
+      instructions: '验证运行时插件 MCP 不触发无效覆盖',
+      workerMcpUrl: 'http://127.0.0.1:43123/mcp/worker',
+      workerTokenPath: fix.workerTokenPath,
+    }, { model: null })
+
+    const threadStart = mockServer.calls.find(c => c.method === 'thread/start')
+    assert.ok(threadStart, '必须发送 thread/start')
+    const cfg = threadStart.params.config as Record<string, unknown>
+    assert.equal(cfg['mcp_servers.github.enabled'], false)
+    assert.equal(cfg['mcp_servers.codex_app.enabled'], undefined)
+  } finally {
+    await adapter.close()
+    await mockServer.close()
+    fix.cleanup()
   }
 })
