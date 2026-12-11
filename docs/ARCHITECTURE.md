@@ -1,6 +1,6 @@
 # Super Agent 架构设计说明书
 
-Super Agent 是面向 macOS 本机多终端工作流的异步 AI 领班协调器，基于 DeepSeek 开源领域内核 `vendor/deepseek/core/`（MIT）构建，统一协调三个本地入口——**Antigravity 桌面应用（`agy app`）**、**Antigravity 终端（`agy cli`）**与 **Codex 终端（`codex cli`）**（底层对应 `agy` 与 `codex` 双宿主运行环境）——在同一只读主控入口与单个常驻 `Coordinator` 守护进程下完成多仓并发拆单、工作区锁隔离、异常巡检与 PR 交付。
+Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器，基于 DeepSeek 开源领域内核 `vendor/deepseek/core/`（MIT）构建，统一协调三个本地入口——**Antigravity 桌面应用（`agy app`）**、**Antigravity 终端（`agy cli`）**与 **Codex 终端（`codex cli`）**（底层对应 `agy` 与 `codex` 双宿主运行环境）——在同一只读主控入口与单个常驻 `Coordinator` 守护进程下完成多仓并发拆单、工作区锁隔离、异常巡检与 PR 交付。
 
 领域核心词汇以根目录 [GLOSSARY.md](../GLOSSARY.md) 为唯一真源，关键架构权衡见 [docs/adr/](adr/)。
 
@@ -64,12 +64,12 @@ Super Agent 是面向 macOS 本机多终端工作流的异步 AI 领班协调器
   - **`git worktree` 分配与回收**：当建单显式传入 `isolateWorktree: true`，或同一 `repoCommonDir` 同时存在 2 张以上处于运行态的 `write` 工单时，`Channel` 自动在 `$SUPER_AGENT_HOME/worktrees/<repoHash8>/<ticketId>-g<generation>` 检出语义分支；工单顺利提交 PR 或被 `cancel` 且工作树干净后自动回收该 worktree，若携带未提交现场进入 `needs_reconcile` 则保留现场供人工核对。
 
 ### 3.2 `Router`（只读主会话与后台 `Assessor` 双通路）
-- **交互主通路（前台只读 `Main Session` 与自动路由门控）**：面向当前工作目录或无目录会话的 `agy app` / `agy cli` / `codex cli` 可经 `Auto-Route Gate`（`auto-route` vs `passthrough`）切换：开启后经双宿主生命周期 Hook 识别并豁免后台 `Worker` 身份，使前台会话在每轮发话前登记为 `sa_router_session` 并强制通过 `/mcp`（`sa_submit` / `sa_follow` / `sa_wait` / `sa_resolve_attention`）拆单与同轮等待回传，同时保留仅查 `Router` 自身协调 Token（扣除基线）+ 派生 `Worker` Token 的两分账汇总。
+- **交互主通路（前台只读 `Main Session` 与全双工自动路由门控）**：面向当前工作目录或无目录会话的 `agy app` / `agy cli` / `codex cli` 可经 `Auto-Route Gate`（`auto-route` vs `passthrough`）切换：开启后经双宿主生命周期 Hook 识别并豁免后台 `Worker` 身份，使前台会话在每轮发话前登记为 `sa_router_session`，禁止主会话预先通读待改源码，统一通过 `/mcp`（`sa_submit` / `sa_follow` / `sa_resolve_attention`）派发并默认全双工异步立即返回；`/router/heartbeat` 在用户下次发话（`status="active"`）时顺风车 flush 最近 `pending Outbox` 汇总回投，仅当用户显式要求同步等待时才调用 `sa_wait`（默认 `45s`、上限 `120s`）。同时保留仅查 `Router` 自身协调 Token（扣除基线）+ 派生 `Worker` Token 的两分账汇总。
 - **非交互旁路（`Engine.Assessor`）**：当后台 `event` 触发且无活跃前台主会话承接时，`Coordinator` 通过 `Engine` 的 `Assessor.request` 接口，使用 `settings.defaultSurface` 对应池的 `roles.router` 模型拉起一次性只读评估会话，调用 `decide` 完成自动研判。
-- **按引用分页召回**：延续并扩展 `Domain.read(ref, { offset, limit })`（常称 `Inline & Spill` 召回模式）：主返回体仅内联短摘要，超长需求、命令输出与原始证据落库并在需要时按 `Event → Thread → Ticket → Assignment → Report → Evidence` 链式分页展开。
+- **按引用分页召回与紧凑载荷**：延续并扩展 `Domain.read(ref, { offset, limit })`（`Inline & Spill` 召回模式）：控制面工具（`sa_submit`、`sa_follow`、`sa_wait`、`sa_control`、`sa_resolve_attention`）仅内联紧凑摘要（省略长 `instructions` 原文，避免触发宿主大体积落盘），超长需求、命令输出与原始证据落库并在需要时按 `Event → Thread → Ticket → Assignment → Report → Evidence` 链式分页展开。
 
 ### 3.3 `Coordinator`（单守护进程、`SAVEPOINT` 收敛与 HTTP MCP 安全契约）
-- **账本收敛（消除双表冗余）**：Phase M1 移除原型 `src/domain.ts` 中与 `sa_aggregate` 重复的 9 张 `sa_local_*` 影子表，统一由 `Store` 在单一 `node:sqlite`（WAL + `FULL` 同步）库内维护 `sa_aggregate`、`sa_trigger_thread`、`sa_engine_effect`、`sa_engine_event` 与 4 张规范化索引/运行表：
+- **单真源账本**：由 `Store` 在单一 `node:sqlite`（WAL + `FULL` 同步）库内维护 `sa_aggregate`、`sa_trigger_thread`、`sa_engine_effect`、`sa_engine_event`、`sa_outbox`、`sa_router_session` 与 4 张规范化索引/运行表：
   - `sa_ticket_index`：承载 `surface`、`pool_key`、`status`、`access_mode`、`requirements_version`、`isolation_mode` 与依赖关系索引（将历史 `'read'` 迁为 `'live_read'`）；
   - `sa_worker_handle`：持久化 `(ticket_id, assignment_id, generation)`、外部句柄、`pid`/`pgid` 与 `launch_attempt_id`；
   - `sa_attention`：原生提问/安全审批独立表（`id, ticket_id, assignment_id, generation, kind ['question'|'approval'], prompt, options_json, status ['pending'|'resolved'|'expired'|'withdrawn'], response_json, expires_at`）；
@@ -147,7 +147,7 @@ export interface HostWorkerAdapter {
 }
 ```
 
-- **`AgyAppAdapter`（对口 `agy app`）**：通过 `$ANTIGRAVITY_LS_ADDRESS` 发现桌面端公开本地 `product.v1.ConversationService`（Connect HTTP+JSON：`CreateConversation`、`GetConversation`、`ListConversations`、`UpdateConversation`）在对应工作区下创建带 `super-agent` 分组标签的桌面原生后台对话，配合 `/mcp/worker` 上报进度与结果，可在左侧栏直接查看与接管；`confirmQuiescence` 通过 `GetConversation` 确认轮次处于空闲/终态且由该单显式派生的追踪辅助子进程已退出（严禁杀死共享桌面进程，也不因 `tsserver` 等无关 IDE 常驻进程死锁仓库）。
+- **`AgyAppAdapter`（对口 `agy app`）**：通过 `$ANTIGRAVITY_LS_ADDRESS` 发现桌面端公开本地 `product.v1.ConversationService`（Connect HTTP+JSON：`CreateConversation`、`GetConversation`、`ListConversations`、`UpdateConversation`）在对应工作区下创建带 `super-agent` 分组标签的桌面原生后台对话并自动归档隐藏（`autoArchive` 默认 `true`），内置 `super-agent worker-progress / worker-attention / worker-report` 一键 CLI（经 `--token-file` 读取短期凭证并校验环回 `/mcp/worker`）上报进展与结果，可在侧栏归档列表直接查看与接管；`confirmQuiescence` 通过 `GetConversation` 确认轮次处于空闲/终态且结合 `transcript.jsonl` 确认无未完成后台任务（严禁杀死共享桌面进程，也不因 `tsserver` 等无关 IDE 常驻进程死锁仓库）。
 - **`AgyCliAdapter`（对口 `agy cli`）**：统一使用 `agy acp --stdio --gemini-dir .gemini --app-data-dir antigravity-cli` 配合显式非空 `HOME` 环境变量（解析至 `~/.gemini/antigravity-cli`；`agy 1.5.28+` 拒绝绝对路径 `--app-data-dir`），以独立进程组（`detached: true`）拉起，在 `session/request_permission` 拦截只读/无目录写操作、关闭递归派单，支持终端 `agy --conversation <id>` 接管；`confirmQuiescence` 在 `verifying` 收尾先优雅关闭主 `child.pid` 后，再依据持久化 `pgid` 非破坏性探测 `-pgid` 确认整个进程组彻底退出与目录写句柄释放。
 - **无目录会话（`sa:no-workspace`）边界**：仅对 `agy-app` 与 `agy-cli` 两池开放（单一能力表 `POOL_SUPPORTS_NO_WORKSPACE`，`codex-cli` 不开放）；`AgyAppAdapter` 在无目录会话中省略 `projectId`/`environmentId` 并打 `['super-agent', 'no-workspace']` 标签，`AgyCliAdapter` 固定以 `0o555` 只读静态空目录 `${socketDir}/empty` 作为 `cwd`；无目录工单恒锁定 `live_read` 访问模式与 `local_only` 交付模式，双向禁止与物理目录工单建立跨作用域依赖（无目录工单之间允许互相依赖并在启动指令中内联上游报告摘要），且免写 `sa_lease` 真并发执行。
 - **`CodexAppServerAdapter`（对口 `codex cli`）**：托管单个受管私有 `codex app-server`（运行于上述短路径 `codex.sock`，握手开启 `experimentalApi: true`），通过 `turn/start` 与 `turn/steer` 投递初始指令与增量输入；枚举外部可写 MCP 并逐项禁用后调用 `mcpServerStatus/list` 断言；按 `AccessMode` 装配 per-assignment Seatbelt 沙箱（仅放行目标 `workspaceDir` 与必要的 Git worktree 元数据目录，显式拒绝读取 `$SUPER_AGENT_HOME/auth.token`；权限升级时停旧轮另起新 `Assignment` 与新线程）；将原生命令审批桥接为 `sa_attention`；支持终端 `codex resume <threadId>` 接管；`confirmQuiescence` 通过 RPC `turn/interrupt` 完成回执叠加清理带 `SA_ASSIGNMENT_ID` 标签的受控子进程确认静默。
@@ -156,7 +156,7 @@ export interface HostWorkerAdapter {
 ### 3.5 `Watchdog`（休眠鲁棒巡检与熔断恢复）
 - **运行形态与零开销豁免**：确定性健康巡检随 `Coordinator` 定时调度运行，并辅以 `launchd` 轻量只读探活入口 `super-agent watchdog --once`；等待人工答复 `Attention` 与处于同宿主 `429` 退避中的工单完全豁免超时，零模型 Token 消耗。
 - **macOS 合盖与 DarkWake 防误判**：将心跳单调偏移持久化落盘，并读取系统内核参数 `kern.waketime`（`sysctl`）识别硬件刚唤醒与 DarkWake 窗口（不单纯依赖会随重启归零的内存差值），唤醒后自动叠加默认 `120s` 宽限期，彻底消除整批活跃工单并发误判。
-- **CAS 对账与诊断熔断**：仅当越过可配置硬超时（默认 `30m` 无进展）或连续同因失败超过阈值时，先确定性以 `(ticketId, assignmentId, generation)` CAS 向 `Coordinator` 发起 `needsReconcile` 对账；若开启只读 AI 诊断，由严格熔断器限流（全机最大并发 `1`、单工单冷却 `15m`、同错误特征最多诊断 `2` 次）后才按所在池 `roles.watchdog` 拉起只读排查。
+- **CAS 对账与诊断熔断**：仅当越过可配置硬超时（默认 `30m` 无进展）或连续同因失败超过阈值时，先确定性以 `(ticketId, assignmentId, generation)` CAS 向 `Coordinator` 发起 `needsReconcile` 对账（`agy-app` 适配器额外享有 `60s` 静默宽限期，结合 `transcript.jsonl` 修改时间防止运行刚结束即误判孤儿）；若开启只读 AI 诊断，由严格熔断器限流（全机最大并发 `1`、单工单冷却 `15m`、同错误特征最多诊断 `2` 次）后才按所在池 `roles.watchdog` 拉起只读排查。
 
 ---
 
@@ -218,7 +218,7 @@ Worker 提交 ready Report ─▶ 转入 verifying 中间态
          └─ 全部通过 ──▶ 原子置 completed、释放 AccessMode 租约与池运行槽、推进下游依赖 Ticket
 ```
 
-- **严格先静默后验收及 `Domain` Bug 修复基线**：Phase M1 必须修正原型 `src/domain.ts` 中两项缺陷——1) 禁止 `needs_reconcile` 状态的工单调用 `complete()` 直接跳过静默与验收门禁；2) 对非 Codex 适配器或回执早于 `setTurn()` 到达的场景允许在 `(assignmentId, generation)` 强一致前提下补齐或豁免 `turnId`，避免合法完工被误判为 `stale` 丢单。
+- **严格先静默后验收及 `Domain` 门禁基线**：禁止 `needs_reconcile` 状态的工单调用 `complete()` 直接跳过静默与验收门禁；对非 Codex 适配器或回执早于 `setTurn()` 到达的场景允许在 `(assignmentId, generation)` 强一致前提下补齐或豁免 `turnId`，避免合法完工被误判为 `stale` 丢单。
 - **防 Hold-and-Wait 死锁与三态租约兼容规则**：
   - 同目录级别，`write` **隐式包含**该目录独占执行权（持 `write` 者可在自身 `workspaceDir` 内直接跑单测，仅在调用重构建/验收命令或进入第 `[3]` 步验收门禁时占用 `guardrails.maxExclusiveExec` 计数令牌，不再对同一工单要求二次升级并互斥持有两套 `AccessMode` 租约），配合按 `seq` + 老化加权防饥饿调度，从机制上根除 Hold-and-Wait 死锁。
   - 同一原目录（未隔离 `git worktree` 时）`write` / `exclusive_exec` 与并发 `live_read` 互斥（或在干净 `HEAD` worktree 快照上读取），避免在代码改造与 `rebase` 中途发生文件撕裂或 `.git/index.lock` 争抢。
@@ -238,12 +238,3 @@ Worker 提交 ready Report ─▶ 转入 verifying 中间态
 | **控制入口与观察界面** | `@deepseek-ai/dsh` + `Cordis` + Web Panel + `tmux` | 去 DSH 化：本地三端（`agy cli`/`app`、`codex cli`）+ `launchd` + `super-agent rex` 观察 |
 | **Worker 端口与 `RoleModel`** | 面向 `dsh-superagent-router` / `worker` 预设 | 按三端对口分池：`AgyAppAdapter`、`AgyCliAdapter` 与 `CodexAppServerAdapter` 各自配置 `RoleModel` |
 | **仓库支持与交付通道** | 绑定单一 `github.com` 仓库与 `gh` CLI | `SQLite sa_lease` 单一真源 + `<git-common-dir>/sa-lease.json` 只读镜像 + 可选 `worktree`，覆盖本地、`gh` 与 `tea` |
-
----
-
-## 7. 分阶段实施路线
-
-- **Phase M1（`Coordinator` 与 `Watchdog` 底座）**：收敛 `Domain` + `Store` 消除 9 张旧影子表，落地 `sa_ticket_index` / `sa_worker_handle` / `sa_attention` / `sa_outbox` / `sa_lease`、两阶段派单、`(assignmentId, generation)` CAS、三池配额与有序完工门禁，接入基于 `kern.waketime` 的 `Watchdog` 与 `launchd` 常驻框架，并通过 `InMemoryExecutorAdapter` 跑通全量并发与崩溃恢复测试。
-- **Phase M2（三宿主对口 `Executor` 适配器与 `RoleModel` 装配）**：实现 `AgyAppAdapter`、`AgyCliAdapter`（相对目录名 `--gemini-dir .gemini --app-data-dir antigravity-cli` 配合显式 `HOME` 环境变量解析至 `~/.gemini/antigravity-cli`）与 `CodexAppServerAdapter`（短路径 `codex.sock` + Seatbelt 隔离 `auth.token`），打通按角色注入 `RoleModel`、只读边界与 `Quiescence` 清理。
-- **Phase M3（GitHub & Gitea 双托管 `Channel` 交付）**：落地 `git-common-dir` 归一化与 `<git-common-dir>/sa-lease.json` 单向只读镜像、`$SUPER_AGENT_HOME/worktrees/` 隔离与自动回收，以及 `gh` / `tea` 分支与 PR 创建闭环。
-- **Phase M4（三端控制面与 `Rex` 观察集成）**：完成 `/mcp`（含 `Host`/`Origin`/Bearer 校验与 `Mcp-Session-Id` 防串台）与 `/mcp/worker`、`super-agent` CLI、`agy app` MCP App 看板 `ui://super-agent/panel.html`、`codex cli` 状态栏以及 `events.sock` + `super-agent rex` 分屏观察器。
