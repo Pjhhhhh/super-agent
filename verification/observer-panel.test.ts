@@ -710,9 +710,15 @@ test('8. Token 用量解析/跨代次累加、CLI/面板/events.sock 展示与�
       assert.equal(usageFrame.type, 'worker.usage')
 
       const panel = await mountPanel(coordinator, client)
+      assert.ok(panel.root.byAttr('data-role', 'kpi-summary').length === 1, '必须渲染三栏 KPI 总览')
+      assert.ok(panel.root.byAttr('data-role', 'pool-bar').length === 3, '必须渲染三端并发池容量条')
       const poolText = panel.root.byAttr('data-pool', 'agy-app')[0]!.textContent
       assert.ok(poolText.includes('200 tok'))
       assert.ok(panel.root.byAttr('data-role', 'token-usage')[0]!.textContent.includes('200 tok'))
+
+      panel.deliver({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { tickets: [], pools: [], attentions: [], outbox: [], workspaces: [] } } })
+      assert.equal(panel.root.byAttr('data-role', 'empty-tickets').length, 1, '空工单时必须渲染引导空态卡片')
+      assert.ok(!panel.root.textContent.includes(NO_WORKSPACE), '空态引导不得泄漏哨兵 sa:no-workspace')
 
       const { stdout: statusOut } = await execFile(cliBin, ['status', '--all', '--home', homeDir], { encoding: 'utf8' })
       const parsedStatus = JSON.parse(statusOut) as { totalTokenUsage?: { totalTokens: number } | null; tickets: { tokenUsageText?: string }[] }
