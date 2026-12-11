@@ -10,8 +10,8 @@
 
 ## 核心能力
 
-- **三端一致 `Source` 与 `Router` 交互**：`agy cli`、`agy app`（含 MCP App 交互视图）与 `codex cli` 共用统一 `source:local` 与角色感知 MCP 入口；只读 `Router` 会话负责 `Eval` 研判、稳定拆单、`Inline & Spill` 链式召回与结果汇总。
-- **`Coordinator` 单进程分池直连与零串台**：由 macOS `launchd` 保活唯一 `Coordinator` 守护进程并内置本机 Streamable HTTP MCP（三端 URL 直连同一进程，零额外 MCP 子进程）；按 `agy app`、`agy cli`、`codex cli` 划分独立并发池（默认每池 `8`，本机可配 `10 / 10 / 10`）与精确到会话的 `ChannelRef` 原路回投，兼顾三端不互饿、原路不串台与单库 `SAVEPOINT` 原子写锁及三条件解锁。
+- **三端一致 `Source` 与 `Router` 交互**：`agy cli`、`agy app`（含 MCP App 交互视图）与 `codex cli` 共用统一 `source:local` 与角色感知 MCP 入口；只读 `Router` 会话负责 `Eval` 研判、稳定拆单、`Domain.read` 链式分页召回（`Inline & Spill`）与结果汇总。
+- **`Coordinator` 单进程分池直连与零串台**：由 macOS `launchd` 保活唯一 `Coordinator` 守护进程并内置本机 Streamable HTTP MCP（三端 URL 直连同一进程，零额外 MCP 子进程）；按 `agy app`、`agy cli`、`codex cli` 划分独立并发池（默认每池 `8`，本机可配 `10 / 10 / 10`）与精确到会话的 `ChannelRef` 原路回投，兼顾三端不互饿、原路不串台与单库 `SAVEPOINT` 原子写锁及先静默后验收解锁。
 - **三端一一对口 `Worker` 池与 `RoleModel`**：在同一 `Executor` 端口下提供 `AgyAppAdapter`（`ConversationService` 桌面原生后台对话）、`AgyCliAdapter`（`agy acp` CLI 后台会话）与 `CodexAppServerAdapter`（私有 `codex app-server`），默认严格本端对本端调度并支持按角色绑定 `RoleModel`。
 - **双托管 `Channel` 与 `Rex` 只读观察**：通过 `live_read` / `exclusive_exec` / `write` 三态 `AccessMode` 及可选 `git worktree` 隔离并发，按远端自动路由 `gh`（GitHub）与 `tea`（Gitea）创建 PR 交付；`rex` 仅作只读多窗格实时观察器，不劫持终端快捷键。
 
