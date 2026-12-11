@@ -76,7 +76,7 @@ test('8. Watchdog 真实 sysctl kern.waketime 解析、睡眠跃迁与持久化 
         workspace: repo,
         message: '验证合盖休眠 40m 后 120s 宽限期防误判',
         channel: { surface: 'codex-cli', clientSessionId: 'sleep-win' },
-        tasks: [{ title: 'Sleep-Task', instructions: '长耗时任务', mode: 'write', role: 'worker' }],
+        tasks: [{ title: 'Sleep-Ticket', instructions: '长耗时工单', mode: 'write', role: 'worker' }],
       })
       await domain.dispatchTick({ memory: adapter })
       assert.equal(domain.get('T-01')?.status, 'running')
@@ -152,7 +152,7 @@ test('8. Watchdog 真实 sysctl kern.waketime 解析、睡眠跃迁与持久化 
         opId: 'darkwake-t1',
         workspace: join(dir, 'repo-dw'),
         message: '验证无 kern.waketime 时单调偏移跃迁防误判',
-        tasks: [{ title: 'DarkWake-Task', instructions: '运行中', mode: 'live_read', role: 'worker' }],
+        tasks: [{ title: 'DarkWake-Ticket', instructions: '运行中', mode: 'live_read', role: 'worker' }],
       })
       await domain.dispatchTick({ memory: adapter })
 
@@ -326,6 +326,57 @@ test('9. Watchdog Attention/429 零诊断豁免、孤儿检测与过期代次 (a
       assert.equal(raceReport.reconciled[0]?.applied, false)
       assert.equal(domain.get('T-03')?.status, 'completed')
       assert.equal(diagnoseCalls, 1)
+
+      domain.submit({
+        opId: 'attention-race-sub',
+        workspace: join(dir, 'repo-att-race'),
+        message: 'confirmQuiescence 竞态期间并发转 waiting 防误判',
+        channel: { surface: 'codex-cli', clientSessionId: 'codex-att-race' },
+        tasks: [{ title: 'Att-Race', instructions: '并发挂起 Attention', mode: 'live_read', role: 'worker' }],
+      })
+      await domain.dispatchTick({ memory: adapter })
+      const t4 = domain.get('T-04')!
+      assert.equal(t4.status, 'running')
+
+      let resolveAttRace!: (value: QuiescenceState) => void
+      const attRacePromise = new Promise<QuiescenceState>(resolveFn => { resolveAttRace = resolveFn })
+      const attRacingAdapter: HostWorkerAdapter = {
+        adapter: 'memory',
+        startAssignment: (ctx, model) => adapter.startAssignment(ctx, model),
+        deliverInput: (handle, batch) => adapter.deliverInput(handle, batch),
+        requestStop: (handle, reason) => adapter.requestStop(handle, reason),
+        confirmQuiescence: async (handle: WorkerHandle) => {
+          if (handle.assignmentId === t4.assignmentId) return attRacePromise
+          return adapter.confirmQuiescence(handle)
+        },
+      }
+      const attRacingWatchdog = new Watchdog({
+        domain,
+        adapters: { memory: attRacingAdapter },
+        clock: clock.now,
+        clockMs: clock.wallMs,
+        monotonicMs: clock.monoMs,
+        wakeTimeProvider: () => null,
+        diagnose: () => {
+          diagnoseCalls++
+          return { summary: '并发切入 waiting 时不得触发诊断' }
+        },
+      })
+      const attInspectPromise = attRacingWatchdog.inspectOnce()
+      domain.raiseAttention({
+        id: 'T-04',
+        assignmentId: t4.assignmentId!,
+        generation: t4.generation,
+        kind: 'approval',
+        prompt: '巡检挂起期间并发发起审批',
+      })
+      assert.equal(domain.get('T-04')?.status, 'waiting')
+      resolveAttRace({ quiescent: true })
+      const attRaceReport = await attInspectPromise
+      const t4Entry = attRaceReport.reconciled.find(entry => entry.ticketId === 'T-04')
+      assert.equal(t4Entry?.applied, false)
+      assert.equal(domain.get('T-04')?.status, 'waiting', '并发切入 waiting 的工单不得被误置 needs_reconcile')
+      assert.equal(diagnoseCalls, 1)
     } finally {
       domain.close()
     }
@@ -346,9 +397,9 @@ test('10. Watchdog 诊断熔断器三阈值拦截：全局并发 1、单单冷�
         message: '验证熔断器 3 条硬阈值',
         channel: { surface: 'codex-cli', clientSessionId: 'breaker-win' },
         tasks: [
-          { title: 'B1', instructions: '任务 1', mode: 'live_read', role: 'worker' },
-          { title: 'B2', instructions: '任务 2', mode: 'live_read', role: 'worker' },
-          { title: 'B3', instructions: '任务 3', mode: 'live_read', role: 'worker' },
+          { title: 'B1', instructions: '工单 1', mode: 'live_read', role: 'worker' },
+          { title: 'B2', instructions: '工单 2', mode: 'live_read', role: 'worker' },
+          { title: 'B3', instructions: '工单 3', mode: 'live_read', role: 'worker' },
         ],
       })
       await domain.dispatchTick({ memory: adapter })

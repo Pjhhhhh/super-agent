@@ -370,22 +370,28 @@ export class Watchdog {
     })
   }
 
-  /** @author Pjh 按 (ticketId, assignmentId, generation) CAS 请求 needsReconcile；代次已变化或已处于终态时静默拒收。 */
+  /** @author Pjh 按 (ticketId, assignmentId, generation) CAS 请求 needsReconcile；状态已退出活跃巡检集或代次变化时拒收。 */
   requestReconcile(target: WatchdogReconcileRequest): WatchdogReconcileResult {
-    const before = this.domain.store.getTicketIndex(target.ticketId)
-    if (!before) return { applied: false, ticket: undefined }
-    const wasAlreadyReconcile = before.status === 'needs_reconcile'
-    const after = this.domain.needsReconcile(
-      target.ticketId,
-      target.reason,
-      target.assignmentId,
-      target.generation,
-    )
-    const applied = !wasAlreadyReconcile
-      && after.status === 'needs_reconcile'
-      && after.assignmentId === target.assignmentId
-      && after.generation === target.generation
-    return { applied, ticket: after }
+    return this.domain.store.atomic(() => {
+      const before = this.domain.store.getTicketIndex(target.ticketId)
+      if (
+        !before
+        || !ACTIVE_WATCHDOG_STATUSES.has(before.status)
+        || this.domain.isPoolRateLimited(before.poolKey)
+      ) {
+        return { applied: false, ticket: this.domain.get(target.ticketId) }
+      }
+      const after = this.domain.needsReconcile(
+        target.ticketId,
+        target.reason,
+        target.assignmentId,
+        target.generation,
+      )
+      const applied = after.status === 'needs_reconcile'
+        && after.assignmentId === target.assignmentId
+        && after.generation === target.generation
+      return { applied, ticket: after }
+    })
   }
 
   private tryReserveDiagnosisSlot(
@@ -510,7 +516,7 @@ export class Watchdog {
         if (quiescence.quiescent) {
           return {
             anomaly: 'orphan_quiescent',
-            reason: 'Watchdog 检测到孤儿工单: 执行器已静默退出但未汇报结果',
+            reason: 'Watchdog 检测到孤儿工单: Worker 已静默退出但未汇报结果',
           }
         }
       } else if (handle.adapter !== 'memory' && handle.pgid !== null && handle.pgid > 0) {
