@@ -217,6 +217,7 @@ const WORKER_TOOLS = [
   {
     name: 'sa_worker_progress',
     description: '向 Coordinator 上报当前执行代次的进展检查点或证据',
+    annotations: { destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -229,6 +230,7 @@ const WORKER_TOOLS = [
   {
     name: 'sa_worker_attention',
     description: '挂起当前执行轮并创建需要人类答复或审批的 Attention 阻塞项',
+    annotations: { destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['kind', 'prompt'],
@@ -243,6 +245,7 @@ const WORKER_TOOLS = [
   {
     name: 'sa_worker_report',
     description: '提交当前执行代次的结构化完工报告触发有序静默与门禁验收',
+    annotations: { destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['summary', 'accepted'],
