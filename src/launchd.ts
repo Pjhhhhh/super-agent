@@ -124,9 +124,7 @@ export function installLaunchdAgents(options: LaunchdInstallOptions): LaunchdIns
     for (const plist of [daemonPlistPath, watchdogPlistPath]) {
       try {
         execFileSync('launchctl', ['bootout', `gui/${uid}`, plist], { stdio: 'ignore' })
-      } catch {
-        // Ignore when agent is not currently loaded.
-      }
+      } catch {}
       execFileSync('launchctl', ['bootstrap', `gui/${uid}`, plist], { stdio: 'pipe' })
     }
   }

@@ -20,17 +20,103 @@ interface DaemonConnection {
   readonly authToken: string
 }
 
-function readFlag(args: readonly string[], name: string): string | undefined {
-  for (let i = 0; i < args.length; i++) {
-    const current = args[i]!
-    if (current === name) return args[i + 1]
-    if (current.startsWith(`${name}=`)) return current.slice(name.length + 1)
-  }
-  return undefined
+interface ParsedCliArgs {
+  readonly flags: ReadonlyMap<string, string>
+  readonly booleans: ReadonlySet<string>
+  readonly positionals: readonly string[]
 }
 
-function hasFlag(args: readonly string[], name: string): boolean {
-  return args.includes(name)
+const BOOLEAN_FLAGS = new Set([
+  '--no-load',
+  '--all',
+  '--allow',
+  '--deny',
+  '--once',
+  '--help',
+  '-h',
+])
+
+const VALUE_FLAGS = new Set([
+  '--home',
+  '--settings',
+  '--port',
+  '--plist-dir',
+  '--workspace',
+  '--surface',
+  '--offset',
+  '--limit',
+  '--message',
+  '--title',
+  '--mode',
+  '--role',
+  '--session',
+  '--text',
+  '--reply',
+])
+
+function parseCliArgs(args: readonly string[]): ParsedCliArgs {
+  const flags = new Map<string, string>()
+  const booleans = new Set<string>()
+  const positionals: string[] = []
+  let stopFlags = false
+
+  for (let i = 0; i < args.length; i++) {
+    const current = args[i]!
+    if (stopFlags) {
+      positionals.push(current)
+      continue
+    }
+    if (current === '--') {
+      stopFlags = true
+      continue
+    }
+    if (!current.startsWith('-') || current === '-') {
+      positionals.push(current)
+      continue
+    }
+    const eqIdx = current.indexOf('=')
+    if (eqIdx !== -1) {
+      const name = current.slice(0, eqIdx)
+      const value = current.slice(eqIdx + 1)
+      if (BOOLEAN_FLAGS.has(name)) {
+        throw new Error(`布尔选项 ${name} 不接受参数值`)
+      }
+      if (!VALUE_FLAGS.has(name)) {
+        throw new Error(`未知选项: ${name}`)
+      }
+      if (!value) {
+        throw new Error(`选项 ${name} 缺少参数值`)
+      }
+      flags.set(name, value)
+      continue
+    }
+    if (BOOLEAN_FLAGS.has(current)) {
+      booleans.add(current)
+      continue
+    }
+    if (VALUE_FLAGS.has(current)) {
+      const next = args[i + 1]
+      if (next === undefined || (next.startsWith('--') && next.length > 2)) {
+        throw new Error(`选项 ${current} 缺少参数值`)
+      }
+      flags.set(current, next)
+      i++
+      continue
+    }
+    throw new Error(`未知选项: ${current}`)
+  }
+
+  return { flags, booleans, positionals }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
 }
 
 function parseIntFlag(
@@ -52,9 +138,16 @@ function parseIntFlag(
 function loadDaemonConnection(homeOverride?: string): DaemonConnection | null {
   const paths = resolvePaths({ homeDir: homeOverride })
   if (!existsSync(paths.daemonInfoPath) || !existsSync(paths.authTokenPath)) return null
-  const info = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8')) as { port?: unknown }
+  let info: { pid?: unknown; port?: unknown }
+  try {
+    info = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8')) as { pid?: unknown; port?: unknown }
+  } catch {
+    return null
+  }
+  const pid = typeof info.pid === 'number' ? info.pid : Number(info.pid)
+  if (!isPidAlive(pid)) return null
   const port = typeof info.port === 'number' ? info.port : Number(info.port)
-  if (!Number.isSafeInteger(port) || port <= 0) return null
+  if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) return null
   const authToken = readFileSync(paths.authTokenPath, 'utf8').trim()
   return authToken ? { port, authToken } : null
 }
@@ -105,9 +198,7 @@ async function callRouterMcpTool(
           const parsedErr = JSON.parse(rawText) as { error?: { message?: string } | string }
           if (typeof parsedErr.error === 'string') message = parsedErr.error
           else if (typeof parsedErr.error?.message === 'string') message = parsedErr.error.message
-        } catch {
-          // Keep raw response text when server returned non-JSON error body.
-        }
+        } catch {}
       }
       throw new Error(message ? `MCP 调用失败 (HTTP ${callRes.status}): ${message}` : `MCP 调用失败: HTTP ${callRes.status}`)
     }
@@ -151,11 +242,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     return
   }
 
-  const homeOverride = readFlag(rest, '--home')
-  const settingsOverride = readFlag(rest, '--settings')
+  const parsed = parseCliArgs(rest)
+  const homeOverride = parsed.flags.get('--home')
+  const settingsOverride = parsed.flags.get('--settings')
 
   if (command === 'daemon') {
-    const portRaw = readFlag(rest, '--port')
+    const portRaw = parsed.flags.get('--port')
     const port = portRaw !== undefined ? parseIntFlag(portRaw, '--port', { min: 1, max: 65535 }) : undefined
     const server = new CoordinatorServer({
       paths: resolvePaths({ homeDir: homeOverride }),
@@ -183,8 +275,8 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   if (command === 'install-launchd') {
     const paths = resolvePaths({ homeDir: homeOverride })
-    const plistDir = readFlag(rest, '--plist-dir')
-    const load = !hasFlag(rest, '--no-load')
+    const plistDir = parsed.flags.get('--plist-dir')
+    const load = !parsed.booleans.has('--no-load')
     const cliEntry = fileURLToPath(import.meta.url)
     const res = installLaunchdAgents({ paths, cliEntry, plistDir, load })
     process.stdout.write(`${JSON.stringify(res)}\n`)
@@ -192,10 +284,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'status') {
-    const workspace = readFlag(rest, '--workspace')
-    const surfaceRaw = readFlag(rest, '--surface')
+    const workspace = parsed.flags.get('--workspace')
+    const surfaceRaw = parsed.flags.get('--surface')
     const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
-    const all = hasFlag(rest, '--all')
+    const all = parsed.booleans.has('--all')
     const conn = loadDaemonConnection(homeOverride)
     if (conn) {
       const result = await callRouterMcpTool(conn, 'sa_status', { workspace, surface, all }, surface)
@@ -215,10 +307,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'read') {
-    const ref = rest.find(arg => !arg.startsWith('-'))
+    const ref = parsed.positionals[0]
     if (!ref) throw new Error('read 命令需要提供 <ref>')
-    const offsetRaw = readFlag(rest, '--offset')
-    const limitRaw = readFlag(rest, '--limit')
+    const offsetRaw = parsed.flags.get('--offset')
+    const limitRaw = parsed.flags.get('--limit')
     const offset = offsetRaw !== undefined ? parseIntFlag(offsetRaw, '--offset', { min: 0 }) : 0
     const limit = limitRaw !== undefined ? parseIntFlag(limitRaw, '--limit', { min: 1, max: 100 }) : 20
     const conn = loadDaemonConnection(homeOverride)
@@ -240,14 +332,14 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (!conn) throw new Error('Coordinator 守护进程未运行，请先执行 super-agent daemon')
 
   if (command === 'submit') {
-    const workspace = readFlag(rest, '--workspace') ?? process.cwd()
-    const message = readFlag(rest, '--message') ?? ''
-    const title = readFlag(rest, '--title') ?? message.slice(0, 48)
-    const mode = parseAccessMode(readFlag(rest, '--mode') ?? 'write')
-    const role = parseAgentRole(readFlag(rest, '--role') ?? 'worker')
-    const surfaceRaw = readFlag(rest, '--surface')
+    const workspace = parsed.flags.get('--workspace') ?? process.cwd()
+    const message = parsed.flags.get('--message') ?? ''
+    const title = parsed.flags.get('--title') ?? message.slice(0, 48)
+    const mode = parseAccessMode(parsed.flags.get('--mode') ?? 'write')
+    const role = parseAgentRole(parsed.flags.get('--role') ?? 'worker')
+    const surfaceRaw = parsed.flags.get('--surface')
     const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
-    const clientSessionId = readFlag(rest, '--session') ?? `cli-${process.pid}`
+    const clientSessionId = parsed.flags.get('--session') ?? `cli-${process.pid}`
     const task: TaskInput = {
       title,
       instructions: message,
@@ -266,9 +358,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'follow') {
-    const id = rest.find(arg => !arg.startsWith('-'))
-    const text = readFlag(rest, '--text')
-    const modeRaw = readFlag(rest, '--mode')
+    const id = parsed.positionals[0]
+    const text = parsed.flags.get('--text')
+    const modeRaw = parsed.flags.get('--mode')
     const mode = modeRaw !== undefined ? parseAccessMode(modeRaw) : undefined
     if (!id || !text) throw new Error('follow 需要提供 <ticketId> 和 --text')
     const result = await callRouterMcpTool(conn, 'sa_follow', {
@@ -282,7 +374,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'pause' || command === 'cancel' || command === 'resume') {
-    const id = rest.find(arg => !arg.startsWith('-'))
+    const id = parsed.positionals[0]
     if (!id) throw new Error(`${command} 需要提供 <ticketId>`)
     const result = await callRouterMcpTool(conn, 'sa_control', { opId: randomUUID(), id, action: command })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
@@ -290,10 +382,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'approve') {
-    const attentionId = rest.find(arg => !arg.startsWith('-'))
+    const attentionId = parsed.positionals[0]
     if (!attentionId) throw new Error('approve 需要提供 <attentionId>')
-    const allow = !hasFlag(rest, '--deny')
-    const reply = readFlag(rest, '--reply')
+    const allow = !parsed.booleans.has('--deny')
+    const reply = parsed.flags.get('--reply')
     const result = await callRouterMcpTool(conn, 'sa_resolve_attention', {
       opId: randomUUID(),
       attentionId,

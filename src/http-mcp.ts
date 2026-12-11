@@ -441,7 +441,7 @@ export class CoordinatorServer {
     this.workerTokens.delete(tokenHash)
     this.assignmentTokenIndex.delete(keyStr)
     if (record) {
-      try { unlinkSync(record.tokenPath) } catch { /* Ignore missing file on cleanup. */ }
+      try { unlinkSync(record.tokenPath) } catch {}
     }
   }
 
@@ -490,7 +490,7 @@ export class CoordinatorServer {
         if (isPidAlive(existingPid)) {
           throw new Error(`Coordinator 守护进程已在运行 (pid=${existingPid}, port=${existingPort})，拒绝重复启动`)
         }
-        try { unlinkSync(this.paths.daemonInfoPath) } catch { /* Ignore raced unlink. */ }
+        try { unlinkSync(this.paths.daemonInfoPath) } catch {}
       }
     }
     throw new Error(`无法获取 Coordinator 单例锁: ${this.paths.daemonInfoPath}`)
@@ -539,11 +539,11 @@ export class CoordinatorServer {
         active.closeAllConnections?.()
         await closed
       } else {
-        try { server.close() } catch { /* Ignore unstarted server close. */ }
+        try { server.close() } catch {}
       }
       if (this.ownsDaemonInfo) {
         this.ownsDaemonInfo = false
-        try { unlinkSync(this.paths.daemonInfoPath) } catch { /* Ignore missing daemon info file. */ }
+        try { unlinkSync(this.paths.daemonInfoPath) } catch {}
       }
       throw error
     }
@@ -555,7 +555,7 @@ export class CoordinatorServer {
     this.debounceIds.clear()
     for (const session of this.sessions.values()) {
       for (const sse of session.sseClients) {
-        try { sse.end() } catch { /* Ignore closed SSE stream. */ }
+        try { sse.end() } catch {}
       }
       session.sseClients.clear()
     }
@@ -573,7 +573,7 @@ export class CoordinatorServer {
     }
     if (this.ownsDaemonInfo) {
       this.ownsDaemonInfo = false
-      try { unlinkSync(this.paths.daemonInfoPath) } catch { /* Ignore missing daemon info file. */ }
+      try { unlinkSync(this.paths.daemonInfoPath) } catch {}
     }
     this.domain.close()
   }
@@ -828,6 +828,7 @@ export class CoordinatorServer {
       surface: requestedSurface ?? defaultSurface,
       clientSessionId: requestedClient ?? session.id,
     }
+    this.flushPendingForSession(session)
     return session.channel
   }
 
@@ -1125,7 +1126,7 @@ export class CoordinatorServer {
           client.write(frame)
         } catch {
           session.sseClients.delete(client)
-          try { client.destroy() } catch { /* Ignore closed SSE stream. */ }
+          try { client.destroy() } catch {}
         }
       }
     }

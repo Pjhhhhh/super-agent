@@ -390,25 +390,81 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
           { title: 'Fail-Branch', instructions: '触发 fail 分支', mode: 'live_read', role: 'worker' },
           { title: 'Interrupt-Branch', instructions: '触发 confirmInterrupted 分支', mode: 'live_read', role: 'worker' },
           { title: 'Reconcile-Branch', instructions: '触发 needsReconcile 分支', mode: 'live_read', role: 'worker' },
+          { title: 'Follow-Waiting-Branch', instructions: '触发 waiting 后 follow 分支', mode: 'live_read', role: 'worker' },
         ],
       })
       await coordinator.runDispatchTick()
       const failTicket = coordinator.domain.get('T-02')!
       const intTicket = coordinator.domain.get('T-03')!
       const recTicket = coordinator.domain.get('T-04')!
+      const waitTicket = coordinator.domain.get('T-05')!
       const failTokenPath = adapter.inspectSession(failTicket.assignmentId!)!.ctx.workerTokenPath
       const intTokenPath = adapter.inspectSession(intTicket.assignmentId!)!.ctx.workerTokenPath
       const recTokenPath = adapter.inspectSession(recTicket.assignmentId!)!.ctx.workerTokenPath
+      const waitTokenPath = adapter.inspectSession(waitTicket.assignmentId!)!.ctx.workerTokenPath
       assert.equal(existsSync(failTokenPath), true)
       assert.equal(existsSync(intTokenPath), true)
       assert.equal(existsSync(recTokenPath), true)
+      assert.equal(existsSync(waitTokenPath), true)
 
       coordinator.domain.fail('T-02', '模拟执行失败', failTicket.assignmentId!, failTicket.generation)
       coordinator.domain.confirmInterrupted('T-03', intTicket.assignmentId!, intTicket.generation, '模拟中断')
       coordinator.domain.needsReconcile('T-04', '模拟需核对', recTicket.assignmentId!, recTicket.generation)
+      const waitAtt = coordinator.domain.raiseAttention({
+        id: 'T-05',
+        assignmentId: waitTicket.assignmentId!,
+        generation: waitTicket.generation,
+        kind: 'question',
+        prompt: '等待中将被 follow 替代',
+      })
+      coordinator.domain.follow({ opId: 'follow-on-waiting', id: 'T-05', text: '直接补充新要求继续' })
       assert.equal(existsSync(failTokenPath), false)
       assert.equal(existsSync(intTokenPath), false)
       assert.equal(existsSync(recTokenPath), false)
+      assert.equal(existsSync(waitTokenPath), false)
+      assert.equal(coordinator.domain.get('T-05')?.status, 'queued')
+      assert.equal(coordinator.domain.store.getAttention(waitAtt.id)?.status, 'withdrawn')
+
+      coordinator.domain.store.enqueueOutbox({
+        id: 'offline-pending-reconnect',
+        channel: {
+          source: 'local:agy-cli',
+          thread: 'late-bind-tab',
+          address: { surface: 'agy-cli', clientSessionId: 'late-bind-tab', workspace: repo },
+        },
+        kind: 'notice',
+        ticketId: 'T-05',
+        text: '离线积压消息延迟绑定即刻送达',
+      }, false)
+      const lateInit = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coordinator.authToken}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 20, method: 'initialize', params: {} }),
+      })
+      assert.equal(lateInit.status, 200)
+      const lateSessionId = lateInit.headers.get('mcp-session-id')!
+      const lateSse = await openSseReader(port, coordinator.authToken, lateSessionId)
+      const lateBindRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coordinator.authToken}`,
+          'Mcp-Session-Id': lateSessionId,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 21,
+          method: 'tools/call',
+          params: { name: 'sa_status', arguments: { surface: 'agy-cli', clientSessionId: 'late-bind-tab' } },
+        }),
+      })
+      assert.equal(lateBindRes.status, 200)
+      const lateSseText = await lateSse.readUntil('离线积压消息延迟绑定即刻送达', 3000)
+      assert.equal(lateSseText.includes('离线积压消息延迟绑定即刻送达'), true)
+      lateSse.close()
 
       sseA.close()
       sseB.close()
@@ -447,6 +503,18 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
     const paths = resolvePaths({ homeDir })
     loadOrCreateAuthToken(paths.authTokenPath)
     writeFileSync(paths.daemonInfoPath, JSON.stringify({ pid: 999999, port: 65000 }), { mode: 0o600 })
+
+    const { stdout: offlineStatusOut } = await execFile(cliBin, [
+      'status',
+      '--home',
+      homeDir,
+      '--all',
+    ], { encoding: 'utf8' })
+    const offlineStatus = JSON.parse(offlineStatusOut) as { offline?: boolean; tickets: unknown[] }
+    assert.equal(offlineStatus.offline, true)
+
+    await assert.rejects(() => execFile(cliBin, ['daemon', '--port'], { encoding: 'utf8' }))
+
     const server = new CoordinatorServer({ paths, adapters: { memory: new InMemoryExecutorAdapter() } })
     await server.start()
     try {
@@ -465,11 +533,11 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
 
       await assert.rejects(() => execFile(cliBin, [
         'read',
-        'T-01',
         '--home',
         homeDir,
         '--limit',
         '0',
+        'T-01',
       ], { encoding: 'utf8' }))
 
       await assert.rejects(() => execFile(cliBin, ['watchdog', '--once'], { encoding: 'utf8' }))
@@ -504,7 +572,19 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
       assert.equal(statusJson.tickets.length, 1)
       assert.equal(statusJson.tickets[0]?.poolKey, 'codex-cli')
 
-      const { stdout: pauseOut } = await execFile(cliBin, ['pause', 'T-01', '--home', homeDir], { encoding: 'utf8' })
+      const { stdout: readOut } = await execFile(cliBin, [
+        'read',
+        '--home',
+        homeDir,
+        '--limit',
+        '5',
+        'T-01',
+      ], { encoding: 'utf8' })
+      const readJson = JSON.parse(readOut) as { ref: string; items: unknown[] }
+      assert.equal(readJson.ref, 'ticket:T-01')
+      assert.ok(readJson.items.length > 0)
+
+      const { stdout: pauseOut } = await execFile(cliBin, ['pause', '--home', homeDir, 'T-01'], { encoding: 'utf8' })
       const paused = JSON.parse(pauseOut) as { ticket: { status: string } }
       assert.equal(paused.ticket.status, 'paused')
     } finally {

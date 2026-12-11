@@ -1243,6 +1243,26 @@ export class Domain {
       }
       const core = this.coreTicket(row)
       const activeHandle = this.activeHandle(row)
+      const at = this.now()
+      if (row.status === 'waiting') {
+        const pendingAttention = this.store.getPendingAttentionForTicket(row.id)
+        if (pendingAttention) {
+          this.store.saveAttention({ ...pendingAttention, status: 'withdrawn', resolvedAt: at })
+        }
+        if (!core.ended && runningAssignment(core)) {
+          this.engine.report(core.id, { state: 'progress', summary: '补充要求替代挂起 Attention', question: null })
+        }
+        if (activeHandle && activeHandle.status === 'waiting') {
+          this.store.saveWorkerHandle({ ...activeHandle, status: 'stopped', endedAt: at })
+          const existingLease = this.store.listLeases(row.workspaceDir).find(
+            lease => lease.ticketId === row.id && lease.assignmentId === activeHandle.assignmentId,
+          )
+          if (existingLease && !existingLease.dirty) {
+            this.store.releaseLease(row.id, activeHandle.assignmentId)
+          }
+          this.onGenerationEnded?.(activeHandle.assignmentId, activeHandle.generation)
+        }
+      }
       const needsRestart = !activeHandle || row.status === 'paused' || row.status === 'failed' || row.status === 'waiting'
       if (needsRestart) {
         this.ensurePendingAssignmentForResume(core, '补充要求触发重新入池')
