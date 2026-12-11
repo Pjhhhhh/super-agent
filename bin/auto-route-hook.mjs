@@ -1,0 +1,632 @@
+#!/usr/bin/env node
+/**
+ * 零依赖原生 ESM 双宿主生命周期 Hook（<40ms 冷启动，严格 Fail-Open）。
+ * @author Pjh
+ */
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+
+const VALID_SURFACES = new Set(['agy-app', 'agy-cli', 'codex-cli'])
+const NO_WORKSPACE = 'sa:no-workspace'
+const MAX_UNIX_SOCKET_BYTES = 80
+const WORKER_MARKERS = ['[Super Agent Worker Assignment]', '[Super Agent Worker 契约]', '[Super Agent Incremental Input]']
+
+const FILE_WRITE_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'create_file',
+  'delete_file',
+  'move_file',
+  'replace',
+  'Write',
+  'Edit',
+  'MultiEdit',
+  'ApplyPatch',
+  'apply_patch',
+  'NotebookEdit',
+])
+const SHELL_TOOLS = new Set(['run_command', 'Bash', 'exec_command', 'shell', 'shell_command'])
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  'status', 'diff', 'log', 'show', 'rev-parse', 'branch', 'ls-files', 'remote', 'describe', 'tag',
+])
+const SAFE_READ_COMMANDS = new Set([
+  'ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'rg', 'grep', 'which', 'command', 'echo', 'printf',
+  'true', 'false', 'test', '[', 'stat', 'readlink', 'realpath', 'basename', 'dirname',
+])
+
+function parseArgs(argv) {
+  let host = ''
+  let event = ''
+  let homeDir = ''
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (a === '--host' && argv[i + 1]) host = argv[++i].trim()
+    else if (a.startsWith('--host=')) host = a.slice(7).trim()
+    else if (a === '--event' && argv[i + 1]) event = argv[++i].trim()
+    else if (a.startsWith('--event=')) event = a.slice(8).trim()
+    else if (a === '--home' && argv[i + 1]) homeDir = argv[++i].trim()
+    else if (a.startsWith('--home=')) homeDir = a.slice(7).trim()
+  }
+  return { host, event, homeDir }
+}
+
+function resolveHomeDir(override) {
+  return override || process.env.SUPER_AGENT_HOME?.trim() || join(homedir(), '.local', 'state', 'super-agent')
+}
+
+function resolveSocketDir(homeDir) {
+  const baseTmp = process.env.TMPDIR?.trim() || tmpdir() || '/tmp'
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0
+  const hash8 = createHash('sha256').update(homeDir).digest('hex').slice(0, 8)
+  const candidate = join(baseTmp, `sa-${uid}-${hash8}`)
+  const maxBytes = Math.max(
+    Buffer.byteLength(join(candidate, 'events.sock'), 'utf8'),
+    Buffer.byteLength(join(candidate, 'codex.sock'), 'utf8'),
+  )
+  return maxBytes < MAX_UNIX_SOCKET_BYTES ? candidate : join('/tmp', `sa-${uid}-${hash8}`)
+}
+
+function sha256Hex(value) {
+  return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function safeWriteAtomic(filePath, data) {
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 })
+  chmodSync(tmpPath, 0o600)
+  renameSync(tmpPath, filePath)
+}
+
+function detectSurface(host, input) {
+  if (host === 'codex') return 'codex-cli'
+  const tp = typeof input.transcriptPath === 'string' ? input.transcriptPath.replaceAll('\\', '/') : ''
+  const ad = typeof input.artifactDirectoryPath === 'string' ? input.artifactDirectoryPath.replaceAll('\\', '/') : ''
+  const combined = `${tp}\0${ad}`
+  if (combined.includes('/antigravity-cli/') || combined.includes('/antigravity-cli')) return 'agy-cli'
+  if (combined.includes('/antigravity/') || combined.includes('/antigravity')) return 'agy-app'
+  const appDataDir = typeof input.appDataDir === 'string' ? input.appDataDir.trim() : ''
+  if (appDataDir === 'antigravity-cli') return 'agy-cli'
+  if (appDataDir === 'antigravity') return 'agy-app'
+  if (process.env.ANTIGRAVITY_LS_ADDRESS?.trim() && !process.env.TERM_PROGRAM?.trim()) return 'agy-app'
+  return 'agy-cli'
+}
+
+function extractSessionId(host, input) {
+  const raw = host === 'codex'
+    ? (input.session_id ?? input.sessionId ?? input.thread_id ?? process.env.CODEX_THREAD_ID ?? '')
+    : (input.conversationId ?? input.session_id ?? input.sessionId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? '')
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+function extractWorkspace(host, input) {
+  const norm = p => {
+    const abs = resolve(p)
+    try { return realpathSync(abs) } catch { return abs }
+  }
+  if (host === 'agy') {
+    if (Array.isArray(input.workspacePaths)) {
+      const valid = input.workspacePaths.filter(p => typeof p === 'string' && p.trim()).map(p => p.trim())
+      return valid.length === 0 ? NO_WORKSPACE : norm(valid[0])
+    }
+    return NO_WORKSPACE
+  }
+  const c = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : process.cwd()
+  return norm(c)
+}
+
+function readTranscriptHead(transcriptPath) {
+  if (!transcriptPath || !existsSync(transcriptPath)) return ''
+  try {
+    const fd = openSync(transcriptPath, 'r')
+    try {
+      const buf = Buffer.allocUnsafe(4096)
+      const n = readSync(fd, buf, 0, 4096, 0)
+      return buf.subarray(0, n).toString('utf8')
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return ''
+  }
+}
+
+function isKnownWorkerSession(homeDir, sessionId, input, promptText) {
+  if (process.env.SA_WORKER_HOST === '1' || process.env.SA_ASSIGNMENT_ID?.trim() || process.env.SA_TICKET_ID?.trim()) {
+    return true
+  }
+  if (promptText && WORKER_MARKERS.some(m => promptText.includes(m))) {
+    if (sessionId) {
+      try {
+        safeWriteAtomic(join(homeDir, 'worker-claims', `${sha256Hex(sessionId)}.json`), {
+          sessionId,
+          claimedAt: new Date().toISOString(),
+        })
+      } catch {}
+    }
+    return true
+  }
+  if (sessionId) {
+    try {
+      if (existsSync(join(homeDir, 'worker-claims', `${sha256Hex(sessionId)}.json`))) return true
+    } catch {}
+    try {
+      const wsFile = join(homeDir, 'worker-sessions.json')
+      if (existsSync(wsFile)) {
+        const parsed = JSON.parse(readFileSync(wsFile, 'utf8'))
+        if (Array.isArray(parsed?.sessionIds) && parsed.sessionIds.includes(sessionId)) return true
+      }
+    } catch {}
+  }
+  const tp = typeof input.transcriptPath === 'string' ? input.transcriptPath : (typeof input.transcript_path === 'string' ? input.transcript_path : '')
+  if (tp) {
+    const head = readTranscriptHead(tp)
+    if (WORKER_MARKERS.some(m => head.includes(m))) {
+      if (sessionId) {
+        try {
+          safeWriteAtomic(join(homeDir, 'worker-claims', `${sha256Hex(sessionId)}.json`), {
+            sessionId,
+            claimedAt: new Date().toISOString(),
+          })
+        } catch {}
+      }
+      return true
+    }
+  }
+  return false
+}
+
+function loadPolicy(homeDir) {
+  const def = {
+    version: 1,
+    defaultMode: 'passthrough',
+    surfaces: { 'agy-app': 'inherit', 'agy-cli': 'inherit', 'codex-cli': 'inherit' },
+    updatedAt: '1970-01-01T00:00:00.000Z',
+  }
+  try {
+    const p = join(homeDir, 'auto-route-policy.json')
+    if (!existsSync(p)) return def
+    const parsed = JSON.parse(readFileSync(p, 'utf8'))
+    return {
+      version: typeof parsed?.version === 'number' ? parsed.version : 1,
+      defaultMode: parsed?.defaultMode === 'auto-route' ? 'auto-route' : 'passthrough',
+      surfaces: {
+        'agy-app': ['inherit', 'auto-route', 'passthrough'].includes(parsed?.surfaces?.['agy-app']) ? parsed.surfaces['agy-app'] : 'inherit',
+        'agy-cli': ['inherit', 'auto-route', 'passthrough'].includes(parsed?.surfaces?.['agy-cli']) ? parsed.surfaces['agy-cli'] : 'inherit',
+        'codex-cli': ['inherit', 'auto-route', 'passthrough'].includes(parsed?.surfaces?.['codex-cli']) ? parsed.surfaces['codex-cli'] : 'inherit',
+      },
+      updatedAt: typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : def.updatedAt,
+    }
+  } catch {
+    return def
+  }
+}
+
+function resolveEffectiveMode(policy, surface) {
+  const override = policy.surfaces?.[surface] ?? 'inherit'
+  return override === 'inherit' ? policy.defaultMode : override
+}
+
+function readLiveDaemon(homeDir) {
+  try {
+    const daemonPath = join(homeDir, 'daemon.json')
+    const tokenPath = join(homeDir, 'auth.token')
+    if (!existsSync(daemonPath) || !existsSync(tokenPath)) return null
+    const info = JSON.parse(readFileSync(daemonPath, 'utf8'))
+    const pid = Number(info?.pid)
+    const port = Number(info?.port)
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(port) || port <= 0) return null
+    try {
+      process.kill(pid, 0)
+    } catch {
+      return null
+    }
+    const sockDir = typeof info?.socketDir === 'string' && info.socketDir.trim()
+      ? info.socketDir.trim()
+      : resolveSocketDir(homeDir)
+    if (!existsSync(join(sockDir, 'events.sock'))) return null
+    const authToken = readFileSync(tokenPath, 'utf8').trim()
+    if (!authToken) return null
+    return { pid, port, authToken }
+  } catch {
+    return null
+  }
+}
+
+function maybeSyncAgyAppEndpoint(homeDir, surface, workspace) {
+  if (surface !== 'agy-app') return
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
+  if (!addr || !csrf) return
+  try {
+    const u = new URL(/^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(addr) ? addr : `http://${addr}`)
+    const h = u.hostname.toLowerCase()
+    if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h)) return
+    const endpointPath = join(homeDir, 'agy-app-endpoint.json')
+    let projects = {}
+    if (existsSync(endpointPath)) {
+      try {
+        const old = JSON.parse(readFileSync(endpointPath, 'utf8'))
+        if (old?.projects && typeof old.projects === 'object') projects = { ...old.projects }
+      } catch {}
+    }
+    const projectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim()
+    if (projectId && workspace && workspace !== NO_WORKSPACE) {
+      projects[workspace] = projectId
+    }
+    safeWriteAtomic(endpointPath, {
+      address: `${u.origin}${u.pathname.replace(/\/+$/, '')}`,
+      csrfToken: csrf,
+      ...(Object.keys(projects).length ? { projects } : {}),
+      updatedAt: new Date().toISOString(),
+    })
+  } catch {}
+}
+
+function canonicalizePath(rawPath, baseDir) {
+  const trimmed = rawPath.trim()
+  const abs = trimmed.startsWith('/') ? resolve(trimmed) : resolve(baseDir, trimmed)
+  if (existsSync(abs)) {
+    try { return realpathSync(abs) } catch { return abs }
+  }
+  const trailing = []
+  let current = abs
+  while (true) {
+    const parent = dirname(current)
+    if (parent === current) break
+    trailing.unshift(basename(current))
+    current = parent
+    if (existsSync(current)) {
+      try { return join(realpathSync(current), ...trailing) } catch { return abs }
+    }
+  }
+  return abs
+}
+
+function extractWriteTargets(toolName, args) {
+  if (toolName === 'ApplyPatch' || toolName === 'apply_patch') {
+    const patchText = typeof args.patch === 'string' ? args.patch : (typeof args.input === 'string' ? args.input : '')
+    const targets = []
+    const regex = /^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s+(.+)$|^\*\*\*\s+Move\s+to:\s+(.+)$/gm
+    let match
+    while ((match = regex.exec(patchText)) !== null) {
+      const target = (match[1] ?? match[2] ?? '').trim()
+      if (target) targets.push(target)
+    }
+    return targets
+  }
+  const paths = []
+  for (const key of ['TargetFile', 'Path', 'file_path', 'path', 'notebook_path', 'destination', 'source']) {
+    if (typeof args[key] === 'string' && args[key].trim()) paths.push(args[key].trim())
+  }
+  if (Array.isArray(args.edits)) {
+    for (const item of args.edits) {
+      const p = item?.file_path ?? item?.Path
+      if (typeof p === 'string' && p.trim()) paths.push(p.trim())
+    }
+  }
+  return paths
+}
+
+function isSafeArtifact(canonicalTarget, sessionId) {
+  if (!sessionId || sessionId.includes('..') || sessionId.includes('/')) return false
+  const home = homedir()
+  const prefixes = [
+    canonicalizePath(join(home, '.gemini', 'antigravity', 'brain', sessionId), home),
+    canonicalizePath(join(home, '.gemini', 'antigravity-cli', 'brain', sessionId), home),
+  ]
+  return prefixes.some(p => canonicalTarget === p || canonicalTarget.startsWith(`${p}/`))
+}
+
+function isReadOnlyShell(commandLine) {
+  const trimmed = commandLine.trim()
+  if (!trimmed) return true
+  if (trimmed.includes('$(') || trimmed.includes('`') || trimmed.includes('\n')) return false
+  const segments = trimmed.split(/(?:\s*&&\s*|\s*\|\|\s*|\s*;\s*|\s*\|\s*)/)
+  for (const segRaw of segments) {
+    const seg = segRaw.trim()
+    if (!seg) continue
+    if (/(^|[^0-9&])>>?/.test(seg)) {
+      const cleaned = seg.replace(/(?:\d*>>?\s*\/dev\/null|\d*>&\d+)/g, '')
+      if (/(^|[^0-9&])>>?/.test(cleaned)) return false
+    }
+    const tokens = seg.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []
+    let idx = 0
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++
+    const cmdRaw = tokens[idx]
+    if (!cmdRaw) continue
+    const cmd = basename(cmdRaw.replace(/^["']|["']$/g, ''))
+    if (cmd === 'super-agent') continue
+    if (cmd === 'git') {
+      const sub = tokens[idx + 1]?.replace(/^["']|["']$/g, '') ?? ''
+      if (!READ_ONLY_GIT_SUBCOMMANDS.has(sub)) return false
+      if (sub === 'branch' && tokens.slice(idx + 2).some(t => /^-[dDmMcC]/.test(t))) return false
+      continue
+    }
+    if (cmd === 'find') {
+      if (tokens.slice(idx + 1).some(t => /^-?(?:delete|exec|execdir|ok|okdir|fprint)/.test(t))) return false
+      continue
+    }
+    if (cmd === 'sed') {
+      if (tokens.slice(idx + 1).some(t => /^-[A-Za-z]*i/.test(t))) return false
+      continue
+    }
+    if (!SAFE_READ_COMMANDS.has(cmd)) return false
+  }
+  return true
+}
+
+function formatHostOutput(host, event, result) {
+  if (host === 'agy') {
+    if (event === 'PreToolUse') {
+      return result.deny ? { decision: 'deny', reason: result.reason } : { decision: 'allow' }
+    }
+    if (event === 'Stop') return { decision: '' }
+    if (result.context) {
+      return { injectSteps: [{ systemMessage: { systemMessage: result.context } }] }
+    }
+    return {}
+  }
+  if (event === 'PreToolUse') {
+    return result.deny ? { decision: 'block', reason: result.reason } : {}
+  }
+  if (event === 'Stop') return {}
+  if (result.context) {
+    return {
+      hookSpecificOutput: {
+        hookEventName: event || 'UserPromptSubmit',
+        additionalContext: result.context,
+      },
+    }
+  }
+  return {}
+}
+
+async function postCoordinator(daemon, path, body, timeoutMs = 800) {
+  const res = await fetch(`http://127.0.0.1:${daemon.port}${path}`, {
+    method: 'POST',
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${daemon.authToken}`,
+    },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) return null
+  return await res.json()
+}
+
+function buildRouterDirective({ surface, sessionId, workspace, hb }) {
+  const tickets = Array.isArray(hb?.activeTickets) ? hb.activeTickets : []
+  const attentions = Array.isArray(hb?.pendingAttentions) ? hb.pendingAttentions : []
+  const lines = [
+    '<super-agent-context trust="local-policy">',
+    `[Super Agent Auto-Route Gate: ON] 你当前作为只读 Router（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}"）运行。`,
+    '- 纯概念问答/简单只读解释可直接秒回，不建工单；',
+    '- 凡涉及修改代码、编写文档、运行测试构建或多步代码调研的工作，必须先按需要只读勘察后调用 super-agent MCP 的 sa_submit（或 sa_follow / sa_resolve_attention）拆单派发给 Worker，调用参数必须原样携带上述 surface、clientSessionId、workspace；',
+    '- 派单后除非用户明示“放后台跑”，否则同一轮紧接着调用 sa_wait（可在仍未收敛时续调）等待本批工单完成或穿透 Attention 提问，再向用户汇总交付结果。',
+  ]
+  if (tickets.length > 0) {
+    lines.push(`- 当前会话活跃工单: ${tickets.map(t => `${t.id}[${t.status}:${t.mode}] ${String(t.title ?? '').slice(0, 48)}`).join(' ; ')}`)
+  }
+  if (attentions.length > 0) {
+    lines.push(`- 挂起待答复 Attention: ${attentions.map(a => `${a.id}(${a.ticketId}): ${String(a.prompt ?? '').slice(0, 80)}`).join(' ; ')}`)
+  }
+  lines.push('</super-agent-context>')
+  return lines.join('\n')
+}
+
+async function runHook() {
+  const opts = parseArgs(process.argv.slice(2))
+  const rawInput = await new Promise(resolveInput => {
+    let data = ''
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      resolveInput(data)
+    }
+    process.stdin.setEncoding('utf8')
+    process.stdin.on('data', chunk => { data += chunk })
+    process.stdin.on('end', finish)
+    process.stdin.on('error', finish)
+    setTimeout(finish, 900)
+  })
+
+  const input = rawInput.trim() ? JSON.parse(rawInput.replace(/^\uFEFF/, '')) : {}
+  const host = opts.host === 'codex' || opts.host === 'agy'
+    ? opts.host
+    : (input.hook_event_name || input.session_id || input.cwd ? 'codex' : 'agy')
+  const event = opts.event || (typeof input.hook_event_name === 'string' ? input.hook_event_name : input.hookEventName) || ''
+  const homeDir = resolveHomeDir(opts.homeDir)
+  const surface = detectSurface(host, input)
+  const sessionId = extractSessionId(host, input)
+  const workspace = extractWorkspace(host, input)
+  const promptText = String(input.lastUserInput ?? input.prompt ?? '').trim()
+
+  maybeSyncAgyAppEndpoint(homeDir, surface, workspace)
+
+  if (host === 'codex' && event === 'Stop' && input.stop_hook_active === true) {
+    return formatHostOutput(host, event, {})
+  }
+
+  if (isKnownWorkerSession(homeDir, sessionId, input, promptText)) {
+    return formatHostOutput(host, event, {})
+  }
+
+  const slashMatch = /^\/sa(?:\s+(on|off|status|passthrough|auto-route)(?:\s+(agy-app|agy-cli|codex-cli|inherit))?)?$/i.exec(promptText)
+  if (
+    slashMatch
+    && ((host === 'agy' && event === 'PreInvocation' && Number(input.invocationNum ?? 0) === 0)
+      || (host === 'codex' && event === 'UserPromptSubmit'))
+  ) {
+    const cmd = (slashMatch[1] || 'status').toLowerCase()
+    const targetSurface = slashMatch[2]?.toLowerCase()
+    const policy = loadPolicy(homeDir)
+    const daemon = readLiveDaemon(homeDir)
+    if (cmd === 'status') {
+      const cur = resolveEffectiveMode(policy, surface)
+      return formatHostOutput(host, event, {
+        context: `[Super Agent Auto-Route Policy] 当前接入端 ${surface} 生效模式=${cur}（default=${policy.defaultMode}, override=${policy.surfaces[surface]}, daemon=${daemon ? 'online' : 'offline'}）。请直接向用户一句话确认上述状态，不要调用其他工具。`,
+      })
+    }
+    const nextDecision = (cmd === 'on' || cmd === 'auto-route') ? 'auto-route' : 'passthrough'
+    const patch = targetSurface && VALID_SURFACES.has(targetSurface)
+      ? { surface: targetSurface, mode: nextDecision }
+      : (targetSurface === 'inherit'
+          ? { surface, mode: 'inherit' }
+          : { defaultMode: nextDecision, resetSurfaces: true })
+    let nextPolicy = policy
+    if (daemon) {
+      const updated = await postCoordinator(daemon, '/policy', patch, 900)
+      if (updated?.policy) nextPolicy = updated.policy
+    }
+    if (!daemon) {
+      nextPolicy = {
+        version: policy.version + 1,
+        defaultMode: patch.defaultMode ?? policy.defaultMode,
+        surfaces: {
+          ...policy.surfaces,
+          ...(patch.surface && patch.mode ? { [patch.surface]: patch.mode } : {}),
+          ...(patch.defaultMode ? { 'agy-app': 'inherit', 'agy-cli': 'inherit', 'codex-cli': 'inherit' } : {}),
+        },
+        updatedAt: new Date().toISOString(),
+      }
+      safeWriteAtomic(join(homeDir, 'auto-route-policy.json'), nextPolicy)
+    }
+    const eff = resolveEffectiveMode(nextPolicy, surface)
+    return formatHostOutput(host, event, {
+      context: `[Super Agent Auto-Route Policy] 已切换完成：default=${nextPolicy.defaultMode}，当前 ${surface} 生效=${eff}。请向用户一句话确认切换完成，不要调用其他工具。`,
+    })
+  }
+
+  const policy = loadPolicy(homeDir)
+  const effectiveMode = resolveEffectiveMode(policy, surface)
+  if (effectiveMode !== 'auto-route') {
+    return formatHostOutput(host, event, {})
+  }
+
+  const daemon = readLiveDaemon(homeDir)
+  if (!daemon) {
+    return formatHostOutput(host, event, {})
+  }
+
+  if (event === 'PreToolUse') {
+    const toolCall = input.toolCall && typeof input.toolCall === 'object' ? input.toolCall : null
+    const toolName = String(toolCall?.name ?? input.tool_name ?? input.toolName ?? '').trim()
+    const toolArgs = (toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args
+      : (input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {}))
+
+    if (
+      toolName.startsWith('sa_')
+      || toolName.startsWith('mcp__super-agent__')
+      || toolName.startsWith('mcp__super_agent__')
+      || (toolName === 'call_mcp_tool' && toolArgs.ServerName === 'super-agent')
+    ) {
+      return formatHostOutput(host, event, {})
+    }
+
+    const deny = reason => formatHostOutput(host, event, {
+      deny: true,
+      reason: `${reason}当前自动路由（Auto-Route Gate）已启用，前台 ${surface} 主会话保持只读 Router 角色。请调用 sa_submit（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}", tasks=[...]）派发给 Worker 执行，并调用 sa_wait 在本轮等待并汇总结果。`,
+    })
+
+    if (FILE_WRITE_TOOLS.has(toolName)) {
+      const targets = extractWriteTargets(toolName, toolArgs)
+      if (targets.length === 0) return deny(`禁止主会话直接调用写工具 ${toolName}。`)
+      const baseDir = workspace === NO_WORKSPACE ? homedir() : workspace
+      const allSafe = targets.every(t => isSafeArtifact(canonicalizePath(t, baseDir), sessionId))
+      return allSafe ? formatHostOutput(host, event, {}) : deny(`禁止主会话直接修改文件（${targets[0]}）。`)
+    }
+
+    if (SHELL_TOOLS.has(toolName)) {
+      const cmdLine = String(toolArgs.CommandLine ?? toolArgs.command ?? toolArgs.cmd ?? '').trim()
+      if (!cmdLine || isReadOnlyShell(cmdLine)) return formatHostOutput(host, event, {})
+      return deny(`禁止主会话直接执行变更型 Shell 命令（${cmdLine.slice(0, 80)}）。`)
+    }
+
+    return formatHostOutput(host, event, {})
+  }
+
+  const transcriptPath = typeof input.transcriptPath === 'string'
+    ? input.transcriptPath
+    : (typeof input.transcript_path === 'string' ? input.transcript_path : undefined)
+
+  if (event === 'SessionStart') {
+    if (sessionId) {
+      await postCoordinator(daemon, '/router/heartbeat', {
+        surface,
+        clientSessionId: sessionId,
+        workspace,
+        status: 'idle',
+        transcriptPath,
+        isSessionStart: true,
+      }, 700)
+    }
+    return formatHostOutput(host, event, {})
+  }
+
+  if (event === 'Stop') {
+    if (sessionId) {
+      await postCoordinator(daemon, '/router/heartbeat', {
+        surface,
+        clientSessionId: sessionId,
+        workspace,
+        status: 'idle',
+        transcriptPath,
+      }, 700)
+    }
+    return formatHostOutput(host, event, {})
+  }
+
+  if (
+    (host === 'agy' && event === 'PreInvocation' && Number(input.invocationNum ?? 0) === 0)
+    || (host === 'codex' && event === 'UserPromptSubmit')
+  ) {
+    if (!sessionId) {
+      return formatHostOutput(host, event, {})
+    }
+    const hb = await postCoordinator(daemon, '/router/heartbeat', {
+      surface,
+      clientSessionId: sessionId,
+      workspace,
+      status: 'active',
+      transcriptPath,
+      title: promptText.slice(0, 100) || undefined,
+    }, 900)
+    if (hb?.isWorker) {
+      return formatHostOutput(host, event, {})
+    }
+    return formatHostOutput(host, event, {
+      context: buildRouterDirective({ surface, sessionId, workspace, hb }),
+    })
+  }
+
+  return formatHostOutput(host, event, {})
+}
+
+runHook()
+  .catch(() => ({}))
+  .then(out => {
+    try {
+      writeSync(1, `${JSON.stringify(out ?? {})}\n`)
+    } catch {}
+    process.exit(0)
+  })

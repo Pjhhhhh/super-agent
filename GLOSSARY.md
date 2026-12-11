@@ -23,7 +23,7 @@ _Avoid_: 会话流、聊天窗口
 _Avoid_: 回调地址、输出端
 
 **Policy**:
-控制谁可发起工作、命中哪些评估规则以及启用何种接受模式的版本化规则集，修改策略版本不撤销既有 **Mandate**。
+控制谁可发起工作、命中哪些评估规则以及启用何种接受模式的版本化规则集，修改策略版本不撤销既有 **Mandate**。在本地三端入口（`source:local`：`agy-app`、`agy-cli`、`codex-cli`）下，`Policy` 同时承载版本化的自动路由门控（`Auto-Route Gate`，含默认路由策略与按接入端 `inherit | auto-route | passthrough` 覆盖），仅决定前台宿主新发话是否默认进入只读 **Router** 发起 **Eval**（与暂停待处理评估的 `Policy.paused` 严格区分），切换门控不撤销既有 **Mandate**，也不阻塞显式 `sa_submit`。
 _Avoid_: 全局开关、权限表
 
 **Eval**:
@@ -64,10 +64,14 @@ _Avoid_: 进度回执、结果包
 当 **Worker** 提出需要人类拍板的问题或原生安全审批请求时，挂载在 **Ticket** 上等待答复的阻塞项。
 _Avoid_: 人工干预项、弹窗审批
 
+**Outbox**:
+按 **Channel** 排队并防抖合并或即时投递外部输出（`acknowledgement` / `reply` / `notice`）的待发账本。
+_Avoid_: 消息回执、回调队列
+
 ### 角色与工作区隔离
 
 **Router**:
-面向当前工作目录或无目录会话（`sa:no-workspace`）的只读主会话（`Main Session`），负责执行 **Eval** 研判、稳定拆单、决定并发度，并在空闲时汇总 **Outbox** 回报。
+面向当前工作目录或无目录会话（`sa:no-workspace`）的只读主会话（`Main Session`），仅在生效 **Policy** 为 `auto-route`（或显式调用协调入口）时承担 **Eval** 研判、稳定拆单、决定并发度，并在空闲时汇总 **Outbox** 回投；其自身产生的协调 Token 开销与后台隔离 **Worker** 执行开销分账核算。
 _Avoid_: 前台助手、ControlSurface
 
 **Coordinator**:

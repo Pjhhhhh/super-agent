@@ -5,18 +5,32 @@ import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   NO_WORKSPACE_SCOPE,
+  POOL_KEYS,
   isNoWorkspace,
   parseAccessMode,
   parseAgentRole,
+  parseAutoRouteDecisionMode,
+  parseAutoRouteMode,
   parsePoolKey,
   poolSupportsNoWorkspace,
+  resolveSurfaceAutoRoute,
+  type AutoRouteDecisionMode,
+  type AutoRouteMode,
+  type AutoRoutePolicy,
   type PoolKey,
   type TaskInput,
 } from './contracts.ts'
 import { Domain } from './domain.ts'
+import { installHostHooks } from './hooks-config.ts'
 import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents } from './launchd.ts'
-import { isLoopbackLsAddress, resolvePaths, saveAgyAppEndpointInfo } from './paths.ts'
+import {
+  isLoopbackLsAddress,
+  loadAutoRoutePolicyFile,
+  resolvePaths,
+  saveAgyAppEndpointInfo,
+  saveAutoRoutePolicyFile,
+} from './paths.ts'
 import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { Watchdog } from './watchdog.ts'
@@ -40,6 +54,8 @@ const BOOLEAN_FLAGS = new Set([
   '--deny',
   '--once',
   '--dry-run',
+  '--uninstall',
+  '--reset',
   '--help',
   '-h',
 ])
@@ -49,6 +65,8 @@ const VALUE_FLAGS = new Set([
   '--settings',
   '--port',
   '--plist-dir',
+  '--agy-hooks',
+  '--codex-hooks',
   '--workspace',
   '--surface',
   '--offset',
@@ -288,6 +306,10 @@ function usage(): string {
     '命令:',
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
+    '  install-hooks [--uninstall] [--dry-run] [--agy-hooks P] [--codex-hooks P]  安装或卸载三端自动路由 Hook',
+    '  on [--surface S] [--reset]      开启默认或指定端自动路由（新发话进入只读 Router；Coordinator 常驻不变）',
+    '  off [--surface S] [--reset]     切回默认或指定端原生直通（离线可用；在途工单不受影响）',
+    '  policy [status]                 查看当前 Auto-Route Policy 与三端解析生效态',
     '  watchdog [--once] [--home D] [--settings P]  执行休眠鲁棒 Watchdog 巡检与对账',
     '  watch [--once] [--workspace D | --no-workspace] [--surface S] [--home D]  订阅 events.sock 只读渲染看板',
     '  rex [--dry-run] [--home D]      拉起只读 Rex 分屏观察器（rex new / rex split --focus=false）',
@@ -421,6 +443,91 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const cliEntry = fileURLToPath(import.meta.url)
     const res = installLaunchdAgents({ paths, cliEntry, plistDir, load })
     process.stdout.write(`${JSON.stringify(res)}\n`)
+    return
+  }
+
+  if (command === 'install-hooks') {
+    const res = installHostHooks({
+      agyHooksPath: parsed.flags.get('--agy-hooks'),
+      codexHooksPath: parsed.flags.get('--codex-hooks'),
+      uninstall: parsed.booleans.has('--uninstall'),
+      dryRun: parsed.booleans.has('--dry-run'),
+    })
+    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`)
+    return
+  }
+
+  if (command === 'on' || command === 'off' || command === 'policy') {
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const conn = loadDaemonConnection(homeOverride)
+    const applyPatchOffline = (patch: {
+      defaultMode?: AutoRouteDecisionMode
+      surface?: PoolKey
+      mode?: AutoRouteMode
+      resetSurfaces?: boolean
+    }): AutoRoutePolicy => {
+      const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
+      const domain = new Domain({ dbPath: paths.dbPath, settings })
+      try {
+        const next = domain.setAutoRoutePolicy(patch)
+        saveAutoRoutePolicyFile(paths.autoRoutePolicyPath, next)
+        return next
+      } finally {
+        domain.close()
+      }
+    }
+    const formatPolicySummary = (policy: AutoRoutePolicy) => {
+      const effective: Record<string, unknown> = {}
+      for (const s of POOL_KEYS) effective[s] = resolveSurfaceAutoRoute(policy, s)
+      return { policy, effective }
+    }
+
+    if (command === 'policy') {
+      const sub = parsed.positionals[0]
+      if (!sub || sub === 'status') {
+        if (conn) {
+          const res = await callRouterMcpTool(conn, 'sa_policy', { action: 'get' }) as { policy: AutoRoutePolicy }
+          process.stdout.write(`${JSON.stringify(formatPolicySummary(res.policy), null, 2)}\n`)
+          return
+        }
+        const disk = existsSync(paths.autoRoutePolicyPath)
+          ? loadAutoRoutePolicyFile(paths.autoRoutePolicyPath)
+          : (() => {
+              const domain = new Domain({ dbPath: paths.dbPath })
+              try { return domain.getAutoRoutePolicy() } finally { domain.close() }
+            })()
+        process.stdout.write(`${JSON.stringify({ ...formatPolicySummary(disk), offline: true }, null, 2)}\n`)
+        return
+      }
+      if (sub === 'set') {
+        const modeRaw = parsed.positionals[1] ?? parsed.flags.get('--mode')
+        const surfaceRaw = parsed.flags.get('--surface')
+        const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
+        const patch = surface
+          ? { surface, mode: parseAutoRouteMode(modeRaw) }
+          : { defaultMode: parseAutoRouteDecisionMode(modeRaw), resetSurfaces: true }
+        const policy = conn
+          ? ((await callRouterMcpTool(conn, 'sa_policy', { action: 'set', ...patch })) as { policy: AutoRoutePolicy }).policy
+          : applyPatchOffline(patch)
+        process.stdout.write(`${JSON.stringify(formatPolicySummary(policy), null, 2)}\n`)
+        return
+      }
+      throw new Error(`policy 未知子参数: ${sub}`)
+    }
+
+    const decision: AutoRouteDecisionMode = command === 'on' ? 'auto-route' : 'passthrough'
+    const surfaceRaw = parsed.flags.get('--surface')
+    const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
+    const patch = surface
+      ? { surface, mode: decision }
+      : { defaultMode: decision, resetSurfaces: true }
+    const policy = conn
+      ? ((await callRouterMcpTool(conn, 'sa_policy', { action: 'set', ...patch })) as { policy: AutoRoutePolicy }).policy
+      : applyPatchOffline(patch)
+    const notice = command === 'on'
+      ? '已启用自动路由（新发话进入只读 Router；Coordinator 常驻不变）'
+      : '已切回原生直通（新发话由宿主直接执行；在途 Ticket 与显式 sa_submit 不受影响）'
+    process.stdout.write(`${JSON.stringify({ notice, ...formatPolicySummary(policy), offline: !conn }, null, 2)}\n`)
     return
   }
 

@@ -2,21 +2,31 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { AgyAppAdapter } from './adapters/agy-app.ts'
 import { AgyCliAdapter } from './adapters/agy-cli.ts'
+import { readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter } from './adapters/codex-app-server.ts'
+import { readCodexRolloutUsage } from './adapters/codex-transcript.ts'
 import {
   aggregateTokenUsage,
+  isNoWorkspace,
   isPoolKey,
+  isSameTokenUsage,
   parseAccessMode,
   parseAgentRole,
+  parseAutoRouteDecisionMode,
+  parseAutoRouteMode,
   parseGitDeliveryMode,
   parsePoolKey,
   parseTokenUsage,
   POOL_KEYS,
+  resolveSurfaceAutoRoute,
+  subtractTokenUsage,
   type AccessMode,
   type AdapterKind,
+  type AutoRoutePolicy,
   type ChannelContext,
   type ControlAction,
   type HostRoutingSettings,
@@ -24,8 +34,12 @@ import {
   type LaunchContext,
   type OutboxRecord,
   type PoolKey,
+  type RouterSessionView,
   type TaskInput,
+  type TicketStatus,
+  type TicketView,
   type TokenUsageSummary,
+  type WorkerHandle,
 } from './contracts.ts'
 import { Domain, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
@@ -33,9 +47,12 @@ import { renderPanelHtml } from './panel.ts'
 import {
   ensurePaths,
   isLoopbackLsAddress,
+  loadAutoRoutePolicyFile,
   loadOrCreateAuthToken,
   resolvePaths,
   saveAgyAppEndpointInfo,
+  saveAutoRoutePolicyFile,
+  saveWorkerSessionsFile,
   type SuperAgentPaths,
 } from './paths.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
@@ -50,9 +67,21 @@ interface JsonRpcRequest {
 
 interface RouterSession {
   readonly id: string
+  readonly multiplexed: boolean
   channel?: ChannelContext
   pendingClientSessionId?: string
   readonly sseClients: Set<ServerResponse>
+}
+
+type WaitWakeReason = 'settled' | 'attention' | 'blocked' | 'timeout' | 'empty' | 'cancelled' | 'daemon_stopping'
+
+interface WaitRegistration {
+  readonly ticketIds: readonly string[] | null
+  readonly surface?: PoolKey
+  readonly clientSessionId?: string
+  readonly resolve: (result: Record<string, unknown>) => void
+  readonly timer: ReturnType<typeof setTimeout>
+  settled: boolean
 }
 
 interface WorkerTokenRecord {
@@ -186,6 +215,35 @@ const ROUTER_TOOLS = [
         reply: { type: 'string' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'sa_wait',
+    description: '阻塞等待指定工单（或当前会话名下未终态工单）收敛或触发待审批 Attention（默认 25s，上限 50s）',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ticketIds: { type: 'array', items: { type: 'string' } },
+        timeoutMs: { type: 'integer', minimum: 100, maximum: 50000 },
+        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
+        clientSessionId: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'sa_policy',
+    description: '查询或更新本地三端 Auto-Route Policy 自动路由门控（不撤销既有运行中工单 Mandate）',
+    _meta: { ui: { visibility: ['model', 'app'] } },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        opId: { type: 'string' },
+        action: { type: 'string', enum: ['get', 'set'] },
+        defaultMode: { type: 'string', enum: ['auto-route', 'passthrough'] },
+        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
+        mode: { type: 'string', enum: ['inherit', 'auto-route', 'passthrough'] },
+        resetSurfaces: { type: 'boolean' },
       },
     },
   },
@@ -417,6 +475,8 @@ export class CoordinatorServer {
   private readonly assignmentTokenIndex = new Map<string, string>()
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly debounceIds = new Map<string, Set<string>>()
+  private readonly waitQueue = new Set<WaitRegistration>()
+  private readonly transcriptPollAt = new Map<string, number>()
   private readonly requestedPort?: number
   private readonly watchdogIntervalMs: number | null
   private watchdogTimer: ReturnType<typeof setInterval> | null = null
@@ -474,6 +534,7 @@ export class CoordinatorServer {
       workerMcpUrl: `http://127.0.0.1:${initialPort}/mcp/worker`,
       tokenDir: this.paths.workerTokenDir,
       onLaunchPrepared: ctx => this.issueWorkerToken(ctx),
+      onWorkerHandleSaved: handle => this.syncWorkerSessionsMirror(handle),
       onGenerationEnded: (assignmentId, generation) => this.revokeWorkerToken(assignmentId, generation),
     })
     for (const adapter of Object.values(this.adapters)) {
@@ -640,6 +701,50 @@ export class CoordinatorServer {
     renameSync(tmpPath, this.paths.daemonInfoPath)
   }
 
+  private syncAutoRoutePolicyMirror(): AutoRoutePolicy {
+    const policy = this.domain.getAutoRoutePolicy()
+    try {
+      saveAutoRoutePolicyFile(this.paths.autoRoutePolicyPath, policy)
+    } catch {}
+    return policy
+  }
+
+  private reconcileAutoRoutePolicyFromDisk(): AutoRoutePolicy {
+    const dbPolicy = this.domain.getAutoRoutePolicy()
+    const diskPolicy = loadAutoRoutePolicyFile(this.paths.autoRoutePolicyPath)
+    if (
+      existsSync(this.paths.autoRoutePolicyPath)
+      && (diskPolicy.version > dbPolicy.version || diskPolicy.updatedAt > dbPolicy.updatedAt)
+    ) {
+      let current = this.domain.setAutoRoutePolicy({
+        defaultMode: diskPolicy.defaultMode,
+        resetSurfaces: true,
+      })
+      for (const s of POOL_KEYS) {
+        if (diskPolicy.surfaces[s] !== 'inherit') {
+          current = this.domain.setAutoRoutePolicy({ surface: s, mode: diskPolicy.surfaces[s] })
+        }
+      }
+      saveAutoRoutePolicyFile(this.paths.autoRoutePolicyPath, current)
+      return current
+    }
+    saveAutoRoutePolicyFile(this.paths.autoRoutePolicyPath, dbPolicy)
+    return dbPolicy
+  }
+
+  private syncWorkerSessionsMirror(newHandle?: WorkerHandle): void {
+    try {
+      const ids = this.domain.store.listAllWorkerHostSessionIds(5000)
+      saveWorkerSessionsFile(this.paths.workerSessionsPath, ids)
+      if (newHandle?.hostSessionId) {
+        const claimPath = join(this.paths.workerClaimsDir, `${sha256Hex(newHandle.hostSessionId)}.json`)
+        if (existsSync(claimPath)) {
+          try { unlinkSync(claimPath) } catch {}
+        }
+      }
+    } catch {}
+  }
+
   async start(): Promise<number> {
     if (this.server) return this.boundPort
     this.acquireDaemonLock()
@@ -661,10 +766,13 @@ export class CoordinatorServer {
       this.boundPort = addr.port
       this.domain.setWorkerEndpoint(`http://127.0.0.1:${this.boundPort}/mcp/worker`)
       this.writeDaemonInfo(this.boundPort)
+      this.reconcileAutoRoutePolicyFromDisk()
+      this.syncWorkerSessionsMirror()
       await this.eventStream.start()
       this.stopped = false
       await this.domain.reconcileStartup(this.adapters)
       this.restoreActiveWorkerTokens()
+      this.syncWorkerSessionsMirror()
       if (this.watchdogIntervalMs !== null && this.watchdogIntervalMs > 0) {
         this.watchdogTimer = setInterval(() => {
           void this.runWatchdogTick().catch(() => {})
@@ -693,6 +801,7 @@ export class CoordinatorServer {
 
   async stop(): Promise<void> {
     this.stopped = true
+    this.wakeAllWaiters('daemon_stopping')
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer)
       this.watchdogTimer = null
@@ -739,14 +848,22 @@ export class CoordinatorServer {
   }
 
   private notifyChange(type: string, data: unknown): void {
+    this.evaluateWaiters()
     if ((STREAM_EVENT_TYPES as readonly string[]).includes(type)) {
       const base = typeof data === 'object' && data !== null && !Array.isArray(data) ? data : { value: data }
-      const resync = type === 'dispatch.tick' ? { tickets: this.domain.list({ all: true }) } : {}
+      const allTickets = this.domain.list({ all: true })
+      const resync = type === 'dispatch.tick' ? { tickets: allTickets } : {}
+      const routerData = this.buildRouterSessionsSnapshot(allTickets)
       this.eventStream.publish(type as StreamEventType, {
         ...base,
         ...resync,
-        pools: this.buildPools(),
-        outbox: this.recentOutbox(),
+        policy: this.domain.getAutoRoutePolicy(),
+        routerSessions: routerData.allRouterSessions,
+        routerSelfTokenUsage: routerData.routerSelfTokenUsage,
+        workerPoolTokenUsage: routerData.workerPoolTokenUsage,
+        totalTokenUsage: routerData.totalTokenUsage,
+        pools: this.buildPools(allTickets),
+        outbox: this.recentOutbox(allTickets),
       })
     }
     this.onTicketChanged?.({ type, data })
@@ -756,7 +873,7 @@ export class CoordinatorServer {
     const summary = await this.domain.dispatchTick(this.adapters)
     if (!this.stopped) {
       this.drainOutbox()
-      if (summary.launched.length || summary.delivered.length || summary.stopped.length) {
+      if (summary.launched.length || summary.delivered.length || summary.stopped.length || summary.errors.length) {
         this.notifyChange('dispatch.tick', summary)
       }
     }
@@ -837,6 +954,14 @@ export class CoordinatorServer {
     }
     if (urlPath === '/mcp') {
       await this.handleRouterEndpoint(req, res)
+      return
+    }
+    if (urlPath === '/router/heartbeat') {
+      await this.handleRouterHeartbeat(req, res)
+      return
+    }
+    if (urlPath === '/policy') {
+      await this.handlePolicyEndpoint(req, res)
       return
     }
     if (urlPath === '/watchdog/once') {
@@ -966,8 +1091,10 @@ export class CoordinatorServer {
       const sessionId = randomUUID()
       const headerSurface = req.headers['x-super-agent-surface']
       const headerClientId = req.headers['x-super-agent-client-session']
+      const headerMultiplexed = req.headers['x-super-agent-multiplexed'] === '1'
       let boundChannel: ChannelContext | undefined
       let pendingClientSessionId: string | undefined
+      let multiplexed = headerMultiplexed
       if (headerSurface !== undefined) {
         let surface: PoolKey
         try {
@@ -976,15 +1103,19 @@ export class CoordinatorServer {
           sendJson(res, 400, rpcErr(rpcReq.id, -32602, error instanceof Error ? error.message : String(error)))
           return
         }
-        const clientSessionId = typeof headerClientId === 'string' && headerClientId.trim()
-          ? headerClientId.trim()
-          : sessionId
-        boundChannel = { surface, clientSessionId }
-      } else if (typeof headerClientId === 'string' && headerClientId.trim()) {
+        if (typeof headerClientId === 'string' && headerClientId.trim() && !headerMultiplexed) {
+          boundChannel = { surface, clientSessionId: headerClientId.trim() }
+          multiplexed = false
+        } else {
+          boundChannel = { surface, clientSessionId: sessionId }
+        }
+      } else if (typeof headerClientId === 'string' && headerClientId.trim() && !headerMultiplexed) {
         pendingClientSessionId = headerClientId.trim()
+        multiplexed = false
       }
       this.sessions.set(sessionId, {
         id: sessionId,
+        multiplexed,
         channel: boundChannel,
         pendingClientSessionId,
         sseClients: new Set(),
@@ -1048,7 +1179,7 @@ export class CoordinatorServer {
     }
     if (method === 'tools/call') {
       try {
-        const result = await this.executeRouterTool(session, rpcReq.params ?? {})
+        const result = await this.executeRouterTool(session, rpcReq.params ?? {}, req)
         sendJson(res, 200, rpcOk(rpcReq.id, result))
       } catch (error) {
         sendJson(res, 200, rpcErr(rpcReq.id, -32000, error instanceof Error ? error.message : String(error)))
@@ -1091,6 +1222,19 @@ export class CoordinatorServer {
     args: Record<string, unknown>,
   ): ChannelContext | undefined {
     const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
+    if (session.multiplexed) {
+      const surface = requestedSurface ?? session.channel?.surface
+      if (surface === undefined) {
+        if (requestedClient !== undefined) {
+          session.pendingClientSessionId = requestedClient
+        }
+        return undefined
+      }
+      return {
+        surface,
+        clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.channel?.clientSessionId ?? session.id,
+      }
+    }
     if (session.channel) {
       this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
       return session.channel
@@ -1111,6 +1255,18 @@ export class CoordinatorServer {
 
   private peekSubmitChannel(session: RouterSession, args: Record<string, unknown>): ChannelContext {
     const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
+    if (session.multiplexed) {
+      const surface = requestedSurface ?? session.channel?.surface
+      if (surface === undefined) {
+        throw new Error(
+          '当前 MCP 会话未绑定接入端（surface）；请在 sa_submit 参数中显式传入 surface（agy-app | agy-cli | codex-cli），或在请求头设置 x-super-agent-surface',
+        )
+      }
+      return {
+        surface,
+        clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.channel?.clientSessionId ?? session.id,
+      }
+    }
     if (session.channel) {
       this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
       return session.channel
@@ -1123,6 +1279,137 @@ export class CoordinatorServer {
     return {
       surface: requestedSurface,
       clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.id,
+    }
+  }
+
+  private sampleRouterSessionUsage(options: {
+    readonly surface: PoolKey
+    readonly clientSessionId: string
+    readonly transcriptPath?: string | null
+  }): TokenUsageSummary | null {
+    if (options.surface === 'codex-cli') {
+      return readCodexRolloutUsage({
+        ...(options.transcriptPath ? { transcriptPath: options.transcriptPath } : {}),
+        threadId: options.clientSessionId,
+      })
+    }
+    const brainDir = options.surface === 'agy-cli'
+      ? join(homedir(), '.gemini', 'antigravity-cli', 'brain')
+      : join(homedir(), '.gemini', 'antigravity', 'brain')
+    return readAgyTranscriptUsage({
+      ...(options.transcriptPath ? { transcriptPath: options.transcriptPath } : {}),
+      brainDir,
+      conversationId: options.clientSessionId,
+      source: options.surface,
+    })
+  }
+
+  private refreshTranscriptUsagesThrottled(): void {
+    const nowMs = Date.now()
+    for (const row of this.domain.store.listRouterSessions()) {
+      if (row.status !== 'active' && !row.transcriptPath) continue
+      const key = `router:${row.surface}:${row.clientSessionId}`
+      const prevAt = this.transcriptPollAt.get(key) ?? 0
+      if (nowMs - prevAt < 2000) continue
+      this.transcriptPollAt.set(key, nowMs)
+      const cumulative = this.sampleRouterSessionUsage({
+        surface: row.surface,
+        clientSessionId: row.clientSessionId,
+        transcriptPath: row.transcriptPath,
+      })
+      const selfUsage = subtractTokenUsage(cumulative, row.baselineUsage)
+      if (selfUsage && !isSameTokenUsage(row.tokenUsage, selfUsage)) {
+        this.domain.store.upsertRouterSession({
+          ...row,
+          tokenUsage: selfUsage,
+          updatedAt: new Date().toISOString(),
+        })
+      }
+    }
+    for (const ticket of this.domain.store.listTicketIndices()) {
+      if (ticket.status !== 'running' && ticket.status !== 'waiting') continue
+      if (!ticket.activeAssignmentId) continue
+      const handle = this.domain.store.getWorkerHandle(ticket.activeAssignmentId)
+      if (!handle || (handle.adapter !== 'agy-app' && handle.adapter !== 'agy-cli')) continue
+      const key = `worker:${handle.assignmentId}:${handle.generation}`
+      const prevAt = this.transcriptPollAt.get(key) ?? 0
+      if (nowMs - prevAt < 2000) continue
+      this.transcriptPollAt.set(key, nowMs)
+      const brainDir = handle.adapter === 'agy-cli'
+        ? join(homedir(), '.gemini', 'antigravity-cli', 'brain')
+        : join(homedir(), '.gemini', 'antigravity', 'brain')
+      const usage = readAgyTranscriptUsage({
+        brainDir,
+        conversationId: handle.hostSessionId,
+        source: handle.adapter,
+      })
+      if (usage && !isSameTokenUsage(handle.tokenUsage, usage)) {
+        this.domain.recordTokenUsage(handle.assignmentId, handle.generation, usage)
+      }
+    }
+  }
+
+  private buildRouterSessionsSnapshot(
+    allTickets: readonly TicketView[],
+    filter?: { readonly surface?: PoolKey; readonly workspace?: string; readonly all?: boolean },
+  ): {
+    readonly allRouterSessions: RouterSessionView[]
+    readonly filteredRouterSessions: RouterSessionView[]
+    readonly routerSelfTokenUsage: TokenUsageSummary | null
+    readonly workerPoolTokenUsage: TokenUsageSummary | null
+    readonly totalTokenUsage: TokenUsageSummary | null
+  } {
+    const rawRows = this.domain.store.listRouterSessions()
+    const allRouterSessions: RouterSessionView[] = []
+    for (const row of rawRows) {
+      if (
+        !row.clientSessionId
+        || row.clientSessionId.startsWith('cli-')
+        || row.clientSessionId.startsWith('bridge-')
+        || this.domain.store.isKnownWorkerHostSessionId(row.clientSessionId)
+      ) {
+        continue
+      }
+      const ownedTickets = allTickets.filter(
+        t => t.surface === row.surface && t.clientSessionId === row.clientSessionId,
+      )
+      const activeTicketCount = ownedTickets.filter(
+        t => !['completed', 'cancelled', 'failed', 'paused'].includes(t.status),
+      ).length
+      const spawnedWorkerTokenUsage = aggregateTokenUsage(ownedTickets.map(t => t.tokenUsage))
+      const attributedTokenUsage = aggregateTokenUsage([row.tokenUsage, spawnedWorkerTokenUsage])
+      const isPartial = row.tokenUsage === null && spawnedWorkerTokenUsage !== null
+      allRouterSessions.push({
+        surface: row.surface,
+        clientSessionId: row.clientSessionId,
+        workspace: row.workspaceDir,
+        status: row.status,
+        title: row.title,
+        selfTokenUsage: row.tokenUsage,
+        spawnedWorkerTokenUsage,
+        attributedTokenUsage,
+        isPartial,
+        ticketIds: ownedTickets.map(t => t.id),
+        activeTicketCount,
+        updatedAt: row.updatedAt,
+      })
+    }
+    const filteredRouterSessions = filter?.all
+      ? allRouterSessions
+      : allRouterSessions.filter(item => {
+          if (filter?.surface !== undefined && item.surface !== filter.surface) return false
+          if (filter?.workspace !== undefined && item.workspace !== filter.workspace) return false
+          return true
+        })
+    const routerSelfTokenUsage = aggregateTokenUsage(allRouterSessions.map(s => s.selfTokenUsage))
+    const workerPoolTokenUsage = aggregateTokenUsage(allTickets.map(t => t.tokenUsage))
+    const totalTokenUsage = aggregateTokenUsage([routerSelfTokenUsage, workerPoolTokenUsage])
+    return {
+      allRouterSessions,
+      filteredRouterSessions,
+      routerSelfTokenUsage,
+      workerPoolTokenUsage,
+      totalTokenUsage,
     }
   }
 
@@ -1150,14 +1437,22 @@ export class CoordinatorServer {
       return pending ? [{ ...pending, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace }] : []
     })
     const pools = this.buildPools(allTickets)
+    const routerData = this.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace })
     return {
       filter: all ? { all: true } : { surface: surface ?? null, workspace: workspace ?? null },
+      policy: this.domain.getAutoRoutePolicy(),
       pools,
-      totalTokenUsage: aggregateTokenUsage(allTickets.map(ticket => ticket.tokenUsage)),
+      routerSessions: routerData.filteredRouterSessions,
+      routerSelfTokenUsage: routerData.routerSelfTokenUsage,
+      workerPoolTokenUsage: routerData.workerPoolTokenUsage,
+      totalTokenUsage: routerData.totalTokenUsage,
       tickets,
       attentions,
       leases: this.domain.store.listLeases(),
-      workspaces: [...new Set(allTickets.map(ticket => ticket.workspace))],
+      workspaces: [...new Set([
+        ...allTickets.map(ticket => ticket.workspace),
+        ...routerData.allRouterSessions.map(session => session.workspace),
+      ])],
       outbox: this.recentOutbox(allTickets),
     }
   }
@@ -1184,9 +1479,338 @@ export class CoordinatorServer {
     ))
   }
 
-  private async executeRouterTool(session: RouterSession, params: Record<string, unknown>) {
+  private evaluateWaitTargets(
+    reg: Pick<WaitRegistration, 'ticketIds' | 'surface' | 'clientSessionId'>,
+  ): {
+    readonly wake: boolean
+    readonly wokenBy: WaitWakeReason
+    readonly settled: boolean
+    readonly remainingActiveIds: readonly string[]
+    readonly tickets: readonly TicketView[]
+    readonly attentions: readonly Record<string, unknown>[]
+    readonly outbox: readonly OutboxRecord[]
+  } {
+    const allTickets = this.domain.list({ all: true })
+    const terminalOrPaused = new Set<TicketStatus>(['completed', 'failed', 'cancelled', 'paused', 'needs_reconcile'])
+    const blockedUpstream = new Set<TicketStatus>(['failed', 'cancelled', 'paused', 'needs_reconcile'])
+    let targets: TicketView[]
+    if (reg.ticketIds && reg.ticketIds.length > 0) {
+      const idSet = new Set(reg.ticketIds.map(id => id.toUpperCase()))
+      targets = allTickets.filter(t => idSet.has(t.id))
+    } else {
+      targets = allTickets.filter(t => {
+        if (reg.surface !== undefined && t.surface !== reg.surface) return false
+        if (reg.clientSessionId !== undefined && t.clientSessionId !== reg.clientSessionId) return false
+        return !terminalOrPaused.has(t.status)
+      })
+    }
+
+    const ticketById = new Map(allTickets.map(t => [t.id, t]))
+    const pendingAttentions = targets.flatMap(t => {
+      const pending = this.domain.store.getPendingAttentionForTicket(t.id)
+      return pending ? [{ ...pending, poolKey: t.poolKey, surface: t.surface, workspace: t.workspace }] : []
+    })
+    const remainingActiveIds = targets.filter(t => !terminalOrPaused.has(t.status)).map(t => t.id)
+    const outbox = this.recentOutbox(allTickets).filter(
+      item => !item.ticketId || targets.some(t => t.id === item.ticketId),
+    )
+
+    const basePayload = {
+      remainingActiveIds,
+      tickets: targets,
+      attentions: pendingAttentions,
+      outbox,
+    }
+
+    if (targets.length === 0) {
+      return { wake: true, wokenBy: 'empty', settled: true, ...basePayload }
+    }
+    if (pendingAttentions.length > 0) {
+      return { wake: true, wokenBy: 'attention', settled: false, ...basePayload }
+    }
+    if (remainingActiveIds.length === 0) {
+      return { wake: true, wokenBy: 'settled', settled: true, ...basePayload }
+    }
+    const anyFailedOrReconcile = targets.some(t => t.status === 'failed' || t.status === 'needs_reconcile')
+    const allRemainingDepBlocked = targets
+      .filter(t => !terminalOrPaused.has(t.status))
+      .every(t => t.dependencies.some(depId => {
+        const upstream = ticketById.get(depId)
+        return upstream !== undefined && blockedUpstream.has(upstream.status)
+      }))
+    if (anyFailedOrReconcile || allRemainingDepBlocked) {
+      return { wake: true, wokenBy: 'blocked', settled: false, ...basePayload }
+    }
+    return { wake: false, wokenBy: 'timeout', settled: false, ...basePayload }
+  }
+
+  private resolveWaiter(reg: WaitRegistration, wokenBy: WaitWakeReason, evaluated?: ReturnType<CoordinatorServer['evaluateWaitTargets']>): void {
+    if (reg.settled) return
+    reg.settled = true
+    clearTimeout(reg.timer)
+    this.waitQueue.delete(reg)
+    const snapshot = evaluated ?? this.evaluateWaitTargets(reg)
+    const payload = {
+      wokenBy,
+      settled: wokenBy === 'settled' || wokenBy === 'empty',
+      remainingActiveIds: snapshot.remainingActiveIds,
+      attentions: snapshot.attentions,
+      tickets: snapshot.tickets,
+      outbox: snapshot.outbox,
+    }
+    reg.resolve({
+      content: [{ type: 'text', text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    })
+  }
+
+  private evaluateWaiters(): void {
+    for (const reg of [...this.waitQueue]) {
+      const evaluated = this.evaluateWaitTargets(reg)
+      if (evaluated.wake) {
+        this.resolveWaiter(reg, evaluated.wokenBy, evaluated)
+      }
+    }
+  }
+
+  private wakeAllWaiters(reason: WaitWakeReason): void {
+    for (const reg of [...this.waitQueue]) {
+      this.resolveWaiter(reg, reason)
+    }
+  }
+
+  private async handleRouterHeartbeat(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'Heartbeat 端点仅接受 POST' })
+      return
+    }
+    if (!this.verifyRouterAuth(req, res)) return
+    let body: unknown
+    try {
+      body = await readJsonBody(req)
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const obj = asObj(body)
+    let surface: PoolKey
+    try {
+      surface = parsePoolKey(obj.surface, 'surface')
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const clientSessionId = typeof obj.clientSessionId === 'string' ? obj.clientSessionId.trim() : ''
+    if (!clientSessionId) {
+      sendJson(res, 400, { error: 'clientSessionId 不能为空' })
+      return
+    }
+    if (
+      clientSessionId.startsWith('cli-')
+      || clientSessionId.startsWith('bridge-')
+      || this.domain.store.isKnownWorkerHostSessionId(clientSessionId)
+    ) {
+      sendJson(res, 200, {
+        isWorker: true,
+        policy: this.domain.getAutoRoutePolicy(),
+        effectiveMode: 'passthrough',
+        activeTickets: [],
+        pendingAttentions: [],
+      })
+      return
+    }
+
+    const rawWorkspace = typeof obj.workspace === 'string' && obj.workspace.trim()
+      ? obj.workspace.trim()
+      : 'sa:no-workspace'
+    const workspace = isNoWorkspace(rawWorkspace) ? 'sa:no-workspace' : rawWorkspace
+    const status: 'active' | 'idle' = obj.status === 'active' ? 'active' : 'idle'
+    const transcriptPath = typeof obj.transcriptPath === 'string' && obj.transcriptPath.trim()
+      ? obj.transcriptPath.trim()
+      : null
+    const title = typeof obj.title === 'string' && obj.title.trim()
+      ? obj.title.trim().slice(0, 120)
+      : null
+    const isSessionStart = obj.isSessionStart === true
+    const nowIso = new Date().toISOString()
+
+    const existing = this.domain.store.getRouterSession(surface, clientSessionId)
+    const cumulativeUsage = this.sampleRouterSessionUsage({
+      surface,
+      clientSessionId,
+      transcriptPath: transcriptPath ?? existing?.transcriptPath,
+    })
+    const baselineUsage = existing?.baselineUsage !== undefined
+      ? existing.baselineUsage
+      : (isSessionStart ? null : cumulativeUsage)
+    const selfUsage = subtractTokenUsage(cumulativeUsage, baselineUsage) ?? existing?.tokenUsage ?? null
+
+    const changed = !existing
+      || existing.status !== status
+      || existing.workspaceDir !== workspace
+      || (transcriptPath !== null && existing.transcriptPath !== transcriptPath)
+      || !isSameTokenUsage(existing.tokenUsage, selfUsage)
+
+    if (changed) {
+      this.domain.store.upsertRouterSession({
+        surface,
+        clientSessionId,
+        workspaceDir: workspace,
+        status,
+        transcriptPath: transcriptPath ?? existing?.transcriptPath ?? null,
+        title: title ?? existing?.title ?? null,
+        baselineUsage: baselineUsage ?? null,
+        tokenUsage: selfUsage,
+        createdAt: existing?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      })
+      this.notifyChange('router.updated', { surface, clientSessionId, status })
+    }
+
+    const policy = this.domain.getAutoRoutePolicy()
+    const resolvedPolicy = resolveSurfaceAutoRoute(policy, surface)
+    const sessionTickets = this.domain.list({ surface }).filter(t => t.clientSessionId === clientSessionId)
+    const activeTickets = sessionTickets
+      .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
+      .slice(-6)
+      .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode }))
+    const pendingAttentions = sessionTickets.flatMap(t => {
+      const pending = this.domain.store.getPendingAttentionForTicket(t.id)
+      return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
+    })
+
+    sendJson(res, 200, {
+      isWorker: false,
+      policy,
+      effectiveMode: resolvedPolicy.effective,
+      activeTickets,
+      pendingAttentions,
+    })
+  }
+
+  private async handlePolicyEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.verifyRouterAuth(req, res)) return
+    if (req.method === 'GET') {
+      sendJson(res, 200, { policy: this.domain.getAutoRoutePolicy() })
+      return
+    }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'Policy 端点仅接受 GET/POST' })
+      return
+    }
+    let body: unknown
+    try {
+      body = await readJsonBody(req)
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const obj = asObj(body)
+    try {
+      const next = this.domain.setAutoRoutePolicy({
+        ...(obj.defaultMode !== undefined ? { defaultMode: parseAutoRouteDecisionMode(obj.defaultMode) } : {}),
+        ...(obj.surface !== undefined ? { surface: parsePoolKey(obj.surface, 'surface') } : {}),
+        ...(obj.mode !== undefined ? { mode: parseAutoRouteMode(obj.mode) } : {}),
+        ...(typeof obj.resetSurfaces === 'boolean' ? { resetSurfaces: obj.resetSurfaces } : {}),
+      })
+      this.syncAutoRoutePolicyMirror()
+      this.notifyChange('policy.updated', { policy: next })
+      sendJson(res, 200, { policy: next })
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  private async executeRouterTool(session: RouterSession, params: Record<string, unknown>, req?: IncomingMessage) {
     const name = typeof params.name === 'string' ? params.name : ''
     const args = asObj(params.arguments)
+
+    if (name === 'sa_policy') {
+      const action = typeof args.action === 'string' ? args.action : 'get'
+      if (action === 'set') {
+        const next = this.domain.setAutoRoutePolicy({
+          ...(args.defaultMode !== undefined ? { defaultMode: parseAutoRouteDecisionMode(args.defaultMode) } : {}),
+          ...(args.surface !== undefined ? { surface: parsePoolKey(args.surface, 'surface') } : {}),
+          ...(args.mode !== undefined ? { mode: parseAutoRouteMode(args.mode) } : {}),
+          ...(typeof args.resetSurfaces === 'boolean' ? { resetSurfaces: args.resetSurfaces } : {}),
+        })
+        this.syncAutoRoutePolicyMirror()
+        this.notifyChange('policy.updated', { policy: next })
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ policy: next }) }],
+          structuredContent: { policy: next },
+        }
+      }
+      const policy = this.domain.getAutoRoutePolicy()
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ policy }) }],
+        structuredContent: { policy },
+      }
+    }
+
+    if (name === 'sa_wait') {
+      const channel = this.resolveSessionChannel(session, args)
+      const ticketIds = Array.isArray(args.ticketIds)
+        ? args.ticketIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map(id => id.trim())
+        : null
+      const rawTimeout = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
+        ? Math.trunc(args.timeoutMs)
+        : 25_000
+      const timeoutMs = Math.max(100, Math.min(50_000, rawTimeout))
+      const surface = args.surface !== undefined ? parsePoolKey(args.surface, 'surface') : channel?.surface
+      const clientSessionId = typeof args.clientSessionId === 'string' && args.clientSessionId.trim()
+        ? args.clientSessionId.trim()
+        : channel?.clientSessionId
+
+      const initial = this.evaluateWaitTargets({ ticketIds, surface, clientSessionId })
+      if (initial.wake) {
+        const payload = {
+          wokenBy: initial.wokenBy,
+          settled: initial.settled,
+          remainingActiveIds: initial.remainingActiveIds,
+          attentions: initial.attentions,
+          tickets: initial.tickets,
+          outbox: initial.outbox,
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload,
+        }
+      }
+
+      if (this.stopped) {
+        const payload = {
+          wokenBy: 'daemon_stopping' as const,
+          settled: false,
+          remainingActiveIds: initial.remainingActiveIds,
+          attentions: initial.attentions,
+          tickets: initial.tickets,
+          outbox: initial.outbox,
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload,
+        }
+      }
+
+      return await new Promise<Record<string, unknown>>(resolve => {
+        const reg: WaitRegistration = {
+          ticketIds,
+          surface,
+          clientSessionId,
+          resolve,
+          settled: false,
+          timer: setTimeout(() => {
+            this.resolveWaiter(reg, 'timeout')
+          }, timeoutMs),
+        }
+        this.waitQueue.add(reg)
+        const onClose = () => {
+          this.resolveWaiter(reg, 'cancelled')
+        }
+        req?.once('close', onClose)
+      })
+    }
 
     if (name === 'sa_submit') {
       if (args.workspace !== undefined && args.workspace !== null && typeof args.workspace !== 'string') {
@@ -1207,7 +1831,7 @@ export class CoordinatorServer {
         tasks,
         channel: candidateChannel,
       })
-      if (!session.channel) {
+      if (!session.multiplexed && !session.channel) {
         session.channel = candidateChannel
         this.flushPendingForSession(session)
       }
@@ -1239,6 +1863,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_status') {
+      this.refreshTranscriptUsagesThrottled()
       const channel = this.resolveSessionChannel(session, args)
       const structured = this.buildPanelStructuredContent(args, channel)
       return {
@@ -1298,6 +1923,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_open_panel') {
+      this.refreshTranscriptUsagesThrottled()
       const channel = this.resolveSessionChannel(session, args)
       const structured = this.buildPanelStructuredContent(args, channel)
       return {

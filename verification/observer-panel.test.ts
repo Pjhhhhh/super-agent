@@ -177,7 +177,18 @@ test('1. events.sock：0o600 短路径、连接即 snapshot、单调 seq 增量�
       const snapshot = await reader.waitFor(frame => frame.type === 'snapshot', 'snapshot')
       assert.equal(snapshot.seq, 0)
       assert.deepEqual(Object.keys((snapshot as { data: object }).data).sort(), [
-        'attentions', 'filter', 'leases', 'outbox', 'pools', 'tickets', 'totalTokenUsage', 'workspaces',
+        'attentions',
+        'filter',
+        'leases',
+        'outbox',
+        'policy',
+        'pools',
+        'routerSelfTokenUsage',
+        'routerSessions',
+        'tickets',
+        'totalTokenUsage',
+        'workerPoolTokenUsage',
+        'workspaces',
       ])
 
       const half = await openEventsReader(paths.eventsSockPath)
@@ -727,6 +738,34 @@ test('8. Token 用量解析/跨代次累加、CLI/面板/events.sock 展示与�
 
       const { stdout: watchOut } = await execFile(cliBin, ['watch', '--once', '--home', homeDir], { encoding: 'utf8' })
       assert.ok(watchOut.includes('200 tok (in 120 / cached 40 / out 80) · $0.0020'))
+
+      assert.ok(panel.root.byAttr('data-role', 'policy-bar').length === 1, '必须渲染 Policy 自动路由顶栏')
+      panel.root.byAttr('data-action', 'enable-auto-route')[0]!.fire('click')
+      await panel.settle()
+      assert.equal(coordinator.domain.getAutoRoutePolicy().defaultMode, 'auto-route', '面板空态按钮应一键开启默认自动路由')
+      assert.ok(panel.root.byAttr('data-role', 'policy-default-badge')[0]!.textContent.includes('自动路由: 已启用'))
+      panel.deliver({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            policy: coordinator.domain.getAutoRoutePolicy(),
+            tickets: [],
+            pools: [],
+            attentions: [],
+            outbox: [],
+            workspaces: [],
+          },
+        },
+      })
+      assert.ok(panel.root.textContent.includes('自动路由已启用，等待下一轮新发话'))
+
+      const surfaceSel = panel.root.byAttr('data-surface', 'codex-cli')[0]!
+      surfaceSel.value = 'passthrough'
+      surfaceSel.fire('change')
+      await panel.settle()
+      assert.equal(coordinator.domain.getAutoRoutePolicy().surfaces['codex-cli'], 'passthrough')
+
       reader.socket.destroy()
     } finally {
       await coordinator.stop()

@@ -10,11 +10,16 @@ import {
 } from '../vendor/deepseek/core/index.ts'
 import {
   aggregateTokenUsage,
+  DEFAULT_AUTO_ROUTE_POLICY,
   DEFAULT_HOST_ROUTING_SETTINGS,
-  NO_WORKSPACE_SCOPE,
   isNoWorkspace,
+  isSameTokenUsage,
+  NO_WORKSPACE_SCOPE,
   parseAccessMode,
   parseAgentRole,
+  parseAutoRouteDecisionMode,
+  parseAutoRouteMode,
+  parseAutoRoutePolicy,
   parseGitDeliveryMode,
   parsePoolKey,
   poolSupportsNoWorkspace,
@@ -24,6 +29,9 @@ import {
   type AssignmentView,
   type AttentionKind,
   type AttentionRecord,
+  type AutoRouteDecisionMode,
+  type AutoRouteMode,
+  type AutoRoutePolicy,
   type ChannelContext,
   type ControlAction,
   type HostRoutingSettings,
@@ -127,6 +135,7 @@ export interface DomainOptions {
   readonly maxGateRetries?: number
   readonly rateLimitBackoffMs?: number
   readonly onLaunchPrepared?: (ctx: LaunchContext) => void
+  readonly onWorkerHandleSaved?: (handle: WorkerHandle) => void
   readonly onGenerationEnded?: (assignmentId: string, generation: number) => void
 }
 
@@ -196,10 +205,52 @@ export class Domain {
   private readonly maxGateRetries: number
   private readonly rateLimitBackoffMs: number
   private onLaunchPrepared?: (ctx: LaunchContext) => void
+  private onWorkerHandleSaved?: (handle: WorkerHandle) => void
   private onGenerationEnded?: (assignmentId: string, generation: number) => void
   private readonly poolBackoffUntil = new Map<PoolKey, number>()
   private settings: HostRoutingSettings
   private policy: Policy
+
+  getAutoRoutePolicy(): AutoRoutePolicy {
+    const saved = this.store.getDoc<unknown>('policy', 'auto_route')
+    if (!saved) return DEFAULT_AUTO_ROUTE_POLICY
+    return parseAutoRoutePolicy(saved)
+  }
+
+  setAutoRoutePolicy(patch: {
+    readonly defaultMode?: AutoRouteDecisionMode
+    readonly surface?: PoolKey
+    readonly mode?: AutoRouteMode
+    readonly resetSurfaces?: boolean
+  }): AutoRoutePolicy {
+    return this.store.atomic(() => {
+      const current = this.getAutoRoutePolicy()
+      let defaultMode = current.defaultMode
+      let surfaces = { ...current.surfaces }
+      if (patch.defaultMode !== undefined) {
+        defaultMode = parseAutoRouteDecisionMode(patch.defaultMode)
+        if (patch.resetSurfaces !== false && patch.surface === undefined) {
+          surfaces = {
+            'agy-app': 'inherit',
+            'agy-cli': 'inherit',
+            'codex-cli': 'inherit',
+          }
+        }
+      }
+      if (patch.surface !== undefined && patch.mode !== undefined) {
+        const s = parsePoolKey(patch.surface, 'surface')
+        surfaces[s] = parseAutoRouteMode(patch.mode)
+      }
+      const next: AutoRoutePolicy = {
+        version: current.version + 1,
+        defaultMode,
+        surfaces,
+        updatedAt: this.now(),
+      }
+      this.store.saveDoc('policy', 'auto_route', next)
+      return next
+    })
+  }
 
   constructor(options: DomainOptions) {
     this.now = options.clock ?? (() => new Date().toISOString())
@@ -211,6 +262,7 @@ export class Domain {
     this.maxGateRetries = options.maxGateRetries ?? 1
     this.rateLimitBackoffMs = options.rateLimitBackoffMs ?? 15_000
     this.onLaunchPrepared = options.onLaunchPrepared
+    this.onWorkerHandleSaved = options.onWorkerHandleSaved
     this.onGenerationEnded = options.onGenerationEnded
     this.policy = defaultPolicy()
     this.store = new Store(options.dbPath, this.now)
@@ -433,11 +485,18 @@ export class Domain {
     const status: TicketStatus = blocked ? 'waiting' : row.status
     const assignmentView = handle ? this.toAssignmentView(handle) : null
     const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
+    let clientSessionId = row.clientSessionId
+    if (clientSessionId === 'default') {
+      const coreTicket = this.store.tickets.get(row.coreId)
+      const coreThread = coreTicket?.channels?.[0]?.thread?.trim()
+      if (coreThread) clientSessionId = coreThread
+    }
     return {
       id: row.id,
       coreId: row.coreId,
       surface: row.surface,
       poolKey: row.poolKey,
+      clientSessionId,
       repoCommonDir: row.repoCommonDir,
       workspace: row.workspaceDir,
       isolateWorktree: row.isolateWorktree,
@@ -585,6 +644,7 @@ export class Domain {
         tasks: input.tasks,
         precheck: event !== undefined,
         surface,
+        clientSessionId,
         channelRef,
       })
     })
@@ -608,6 +668,7 @@ export class Domain {
     tasks,
     precheck,
     surface,
+    clientSessionId,
     channelRef,
   }: {
     workspaceDir: string
@@ -616,6 +677,7 @@ export class Domain {
     tasks: readonly TaskInput[]
     precheck: boolean
     surface: PoolKey
+    clientSessionId: string
     channelRef: ChannelRef
   }): string[] {
     if (!Array.isArray(tasks) || !tasks.length) throw new Error('至少需要一项工作')
@@ -736,6 +798,7 @@ export class Domain {
         coreId: decision.ticketId,
         surface,
         poolKey: entry.poolKey,
+        clientSessionId,
         repoCommonDir,
         workspaceDir,
         isolateWorktree: entry.isolateWorktree,
@@ -948,12 +1011,14 @@ export class Domain {
         endedAt: null,
       })
     })
+    this.onWorkerHandleSaved?.(handle)
   }
 
   recordTokenUsage(assignmentId: string, generation: number, usage: TokenUsageSummary): TicketView | null {
     return this.store.atomic(() => {
       const handle = this.store.getWorkerHandle(assignmentId)
       if (!handle || handle.generation !== generation) return null
+      if (isSameTokenUsage(handle.tokenUsage, usage)) return null
       if (!this.store.updateWorkerUsage(assignmentId, generation, usage)) return null
       const row = this.store.getTicketIndex(handle.ticketId)
       return row ? this.view(row) : null
@@ -2283,6 +2348,7 @@ export class Domain {
             handle.assignmentId,
             handle.generation,
           )
+          errors.push({ ticketId: row.id, message: `停止确认未静默: ${q.reason ?? '仍有残留子进程'}` })
         }
       }
     }

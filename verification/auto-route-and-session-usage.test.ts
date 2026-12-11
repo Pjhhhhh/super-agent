@@ -1,0 +1,489 @@
+/** @author Pjh 自动路由门控（Policy）、双宿主 Hook 安装与隔离执行、多路复用非阻塞 sa_wait 与会话级 Token 分账 E2E 测试。 */
+import assert from 'node:assert/strict'
+import { execFile as execFileCb, spawn } from 'node:child_process'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import test from 'node:test'
+import { promisify } from 'node:util'
+import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
+import { readCodexRolloutUsage } from '../src/adapters/codex-transcript.ts'
+import { CoordinatorServer } from '../src/http-mcp.ts'
+import { evaluatePreToolGuard, installHostHooks } from '../src/hooks-config.ts'
+import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { resolvePaths } from '../src/paths.ts'
+
+const execFile = promisify(execFileCb)
+const CLI_BIN = resolve(process.cwd(), 'bin/super-agent.mjs')
+const HOOK_BIN = resolve(process.cwd(), 'bin/auto-route-hook.mjs')
+const BRIDGE_BIN = resolve(process.cwd(), 'bin/router-mcp-bridge.mjs')
+const NO_WORKSPACE = 'sa:no-workspace'
+
+function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), 'super-agent-auto-route-'))
+  return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
+}
+
+async function runHookSubprocess(args: readonly string[], stdinPayload: Record<string, unknown>, env: NodeJS.ProcessEnv = {}) {
+  return await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [HOOK_BIN, ...args], {
+      env: { ...process.env, ...env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', c => { stdout += c })
+    child.stderr.on('data', c => { stderr += c })
+    child.on('error', reject)
+    child.on('close', code => resolvePromise({ code, stdout, stderr }))
+    child.stdin.end(JSON.stringify(stdinPayload))
+  })
+}
+
+test('1. install-hooks 双宿主 hooks.json 幂等无损合并与卸载', async () => {
+  await withTempDir(async dir => {
+    const agyHooksPath = join(dir, 'agy-hooks.json')
+    const codexHooksPath = join(dir, 'codex-hooks.json')
+
+    writeFileSync(agyHooksPath, JSON.stringify({
+      'safety-guard': {
+        PreToolUse: [{ matcher: 'run_command', hooks: [{ type: 'command', command: '/bin/bash guard.sh', timeout: 5 }] }],
+      },
+      'orca-status': {
+        Stop: [{ type: 'command', command: '/bin/sh orca.sh Stop', timeout: 10 }],
+      },
+    }, null, 2))
+    writeFileSync(codexHooksPath, JSON.stringify({
+      hooks: {
+        SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command', command: 'node adhd.mjs', timeout: 5 }] }],
+        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/bin/bash safety.sh', timeout: 5 }] }],
+      },
+    }, null, 2))
+
+    const r1 = installHostHooks({ agyHooksPath, codexHooksPath })
+    assert.equal(r1.agyUpdated, true)
+    assert.equal(r1.codexUpdated, true)
+    installHostHooks({ agyHooksPath, codexHooksPath })
+
+    const agy = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as Record<string, any>
+    assert.ok(agy['safety-guard'] && agy['orca-status'], '必须保留既有 Antigravity hooks')
+    const group = agy['super-agent-auto-route']
+    assert.equal(group.SessionStart.length, 1)
+    assert.equal(group.SessionStart[0].type, 'command', 'Antigravity SessionStart 必须为扁平对象')
+    assert.equal(group.PreInvocation[0].type, 'command', 'Antigravity PreInvocation 必须为扁平对象')
+    assert.equal(group.Stop[0].type, 'command', 'Antigravity Stop 必须为扁平对象')
+    assert.ok(Array.isArray(group.PreToolUse[0].hooks), 'Antigravity PreToolUse 必须为 matcher+hooks 包装对象')
+    assert.ok(String(group.PreToolUse[0].matcher).includes('write_to_file'))
+
+    const codex = JSON.parse(readFileSync(codexHooksPath, 'utf8')) as { hooks: Record<string, any[]> }
+    assert.equal(codex.hooks.SessionStart.length, 2, 'Codex SessionStart 两次安装后必须幂等无重复')
+    assert.equal(codex.hooks.PreToolUse.length, 2)
+    assert.equal(codex.hooks.UserPromptSubmit.length, 1)
+    assert.equal(codex.hooks.UserPromptSubmit[0].matcher, undefined, 'UserPromptSubmit 不应设置多余 matcher')
+    assert.equal(codex.hooks.Stop.length, 1)
+
+    await execFile(CLI_BIN, ['install-hooks', '--uninstall', '--agy-hooks', agyHooksPath, '--codex-hooks', codexHooksPath], { encoding: 'utf8' })
+    const agyAfter = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as Record<string, unknown>
+    assert.equal('super-agent-auto-route' in agyAfter, false)
+    assert.ok('safety-guard' in agyAfter)
+    const codexAfter = JSON.parse(readFileSync(codexHooksPath, 'utf8')) as { hooks: Record<string, any[]> }
+    assert.equal(codexAfter.hooks.SessionStart.length, 1)
+    assert.equal(codexAfter.hooks.UserPromptSubmit, undefined)
+  })
+})
+
+test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量误判、四层 Worker 豁免与写拦截', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo')
+    mkdirSync(workspace, { recursive: true })
+    const realWorkspace = realpathSync(workspace)
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 50 })
+    await coordinator.start()
+
+    try {
+      // 1) 默认 passthrough：零注入、PreToolUse 放行
+      const passPrompt = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'conv-native-1',
+          invocationNum: 0,
+          lastUserInput: '改一下 README',
+          workspacePaths: [workspace],
+          transcriptPath: join(dir, '.gemini', 'antigravity', 'brain', 'conv-native-1', 'transcript.jsonl'),
+        },
+      )
+      assert.equal(passPrompt.code, 0)
+      assert.deepEqual(JSON.parse(passPrompt.stdout), {})
+
+      // 2) CLI 在线切换开启 + 查询 Policy
+      await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
+      const { stdout: policyOut } = await execFile(CLI_BIN, ['policy', '--home', homeDir], { encoding: 'utf8' })
+      assert.equal(JSON.parse(policyOut).policy.defaultMode, 'auto-route')
+
+      // 3) Antigravity anti-env-pollution: 父环境带 ANTIGRAVITY_LS_ADDRESS 但 transcriptPath 在 antigravity-cli，且 workspacePaths=[] -> agy-cli + sa:no-workspace
+      const agyCliPrompt = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'conv-cli-nows',
+          invocationNum: 0,
+          lastUserInput: '总结一下',
+          workspacePaths: [],
+          transcriptPath: join(dir, '.gemini', 'antigravity-cli', 'brain', 'conv-cli-nows', '.system_generated', 'logs', 'transcript.jsonl'),
+        },
+        { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49999' },
+      )
+      const agyCliParsed = JSON.parse(agyCliPrompt.stdout) as { injectSteps?: { systemMessage: { systemMessage: string } }[] }
+      const injectedText = agyCliParsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      assert.ok(injectedText.includes('surface="agy-cli"'))
+      assert.ok(injectedText.includes(`workspace="${NO_WORKSPACE}"`))
+      assert.ok(injectedText.includes('clientSessionId="conv-cli-nows"'))
+
+      // invocationNum === 1 时不重复注入
+      const inv1 = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        { conversationId: 'conv-cli-nows', invocationNum: 1, lastUserInput: '总结一下', workspacePaths: [] },
+      )
+      assert.deepEqual(JSON.parse(inv1.stdout), {})
+
+      // 4) PreToolUse 守卫：写工作区拦截（AGY deny / Codex block），放行 super-agent MCP / 只读 / 会话 artifact / 纯只读 Shell，拦拼接写
+      const denyAgyWrite = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+        {
+          conversationId: 'conv-app-1',
+          workspacePaths: [workspace],
+          transcriptPath: join(dir, '.gemini', 'antigravity', 'brain', 'conv-app-1', 'transcript.jsonl'),
+          toolCall: { name: 'write_to_file', args: { TargetFile: join(workspace, 'a.ts') } },
+        },
+      )
+      assert.equal(JSON.parse(denyAgyWrite.stdout).decision, 'deny')
+
+      const denyCodexPatch = await runHookSubprocess(
+        ['--host', 'codex', '--event', 'PreToolUse', '--home', homeDir],
+        {
+          session_id: 'thr-codex-1',
+          cwd: workspace,
+          tool_name: 'ApplyPatch',
+          tool_input: { patch: '*** Begin Patch\n*** Update File: src/app.ts\n*** End Patch' },
+        },
+      )
+      assert.equal(JSON.parse(denyCodexPatch.stdout).decision, 'block')
+
+      const allowMcp = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+        {
+          conversationId: 'conv-app-1',
+          workspacePaths: [workspace],
+          toolCall: { name: 'call_mcp_tool', args: { ServerName: 'super-agent', ToolName: 'sa_submit' } },
+        },
+      )
+      assert.equal(JSON.parse(allowMcp.stdout).decision, 'allow')
+
+      const denyCompoundShell = await runHookSubprocess(
+        ['--host', 'codex', '--event', 'PreToolUse', '--home', homeDir],
+        {
+          session_id: 'thr-codex-1',
+          cwd: workspace,
+          tool_name: 'Bash',
+          tool_input: { command: 'super-agent status && touch hacked.txt' },
+        },
+      )
+      assert.equal(JSON.parse(denyCompoundShell.stdout).decision, 'block')
+
+      const allowReadShell = await runHookSubprocess(
+        ['--host', 'codex', '--event', 'PreToolUse', '--home', homeDir],
+        {
+          session_id: 'thr-codex-1',
+          cwd: workspace,
+          tool_name: 'Bash',
+          tool_input: { command: 'git status && rg -n Router src' },
+        },
+      )
+      assert.deepEqual(JSON.parse(allowReadShell.stdout), {})
+
+      // Artifact 白名单测试（含 agy-cli）
+      const guardArt = evaluatePreToolGuard({
+        toolName: 'write_to_file',
+        toolArgs: { TargetFile: join(dir, 'home-fake', '.gemini', 'antigravity-cli', 'brain', 'sess-art', 'plan.md') },
+        surface: 'agy-cli',
+        sessionId: 'sess-art',
+        workspace: realWorkspace,
+        homeDir: join(dir, 'home-fake'),
+      })
+      assert.equal(guardArt.allow, true)
+
+      // 5) Worker 四层豁免：首轮 [Super Agent Worker Assignment] 自登记 worker-claims，后续 PreToolUse 必须放行
+      const workerPrompt = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'worker-app-first-turn',
+          invocationNum: 0,
+          lastUserInput: '[Super Agent Worker Assignment]\nticketId: T-99\n写文件',
+          workspacePaths: [workspace],
+          transcriptPath: join(dir, '.gemini', 'antigravity', 'brain', 'worker-app-first-turn', 'transcript.jsonl'),
+        },
+      )
+      assert.deepEqual(JSON.parse(workerPrompt.stdout), {})
+      const workerToolAfterClaim = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+        {
+          conversationId: 'worker-app-first-turn',
+          workspacePaths: [workspace],
+          toolCall: { name: 'write_to_file', args: { TargetFile: join(workspace, 'b.ts') } },
+        },
+      )
+      assert.equal(JSON.parse(workerToolAfterClaim.stdout).decision, 'allow')
+
+      // 6) 对话内 /sa off 秒切
+      const slashOff = await runHookSubprocess(
+        ['--host', 'codex', '--event', 'UserPromptSubmit', '--home', homeDir],
+        { session_id: 'thr-codex-1', cwd: workspace, prompt: '/sa off' },
+      )
+      assert.ok(JSON.parse(slashOff.stdout).hookSpecificOutput.additionalContext.includes('passthrough'))
+      assert.equal(coordinator.domain.getAutoRoutePolicy().defaultMode, 'passthrough')
+    } finally {
+      await coordinator.stop()
+    }
+
+    // 7) 守护离线态：即便磁盘仍为 auto-route，Hook 也必须 Fail-Open 放行，且 `super-agent off` 可离线切换
+    await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
+    const offlineWrite = await runHookSubprocess(
+      ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+      {
+        conversationId: 'conv-offline',
+        workspacePaths: [workspace],
+        toolCall: { name: 'write_to_file', args: { TargetFile: join(workspace, 'c.ts') } },
+      },
+    )
+    assert.equal(JSON.parse(offlineWrite.stdout).decision, 'allow', '守护未存活时必须 Fail-Open 不锁死编辑器')
+    const { stdout: offRes } = await execFile(CLI_BIN, ['off', '--home', homeDir], { encoding: 'utf8' })
+    assert.equal(JSON.parse(offRes).offline, true)
+    assert.equal(JSON.parse(offRes).policy.defaultMode, 'passthrough')
+  })
+})
+
+test('3. 多路复用桥接并发飞行：sa_wait 挂起期间不阻塞同桥接并发调用，且 Attention/完工秒级唤醒', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-wait')
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 40 })
+    await coordinator.start()
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
+    delete cleanEnv.ANTIGRAVITY_CONVERSATION_ID
+    delete cleanEnv.ANTIGRAVITY_LS_ADDRESS
+    delete cleanEnv.ANTIGRAVITY_CSRF_TOKEN
+    delete cleanEnv.ANTIGRAVITY_PROJECT_ID
+    delete cleanEnv.CODEX_THREAD_ID
+    delete cleanEnv.CODEX_SANDBOX
+    const bridge = spawn(process.execPath, [BRIDGE_BIN, '--home', homeDir], {
+      env: cleanEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const rl = createInterface({ input: bridge.stdout })
+    const pending = new Map<number, (msg: any) => void>()
+    rl.on('line', line => {
+      const msg = JSON.parse(line)
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const resolveFn = pending.get(msg.id)!
+        pending.delete(msg.id)
+        resolveFn(msg)
+      }
+    })
+    const sendRpc = (id: number, method: string, params: Record<string, unknown> = {}) => new Promise<any>(resolveFn => {
+      pending.set(id, resolveFn)
+      bridge.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+    })
+
+    try {
+      const init = await sendRpc(1, 'initialize', {})
+      assert.ok(init.result?.serverInfo?.name === 'super-agent')
+
+      const submitRes = await sendRpc(2, 'tools/call', {
+        name: 'sa_submit',
+        arguments: {
+          opId: 'sub-wait-1',
+          surface: 'agy-app',
+          clientSessionId: 'real-tab-1',
+          workspace,
+          message: '测试并发唤醒',
+          tasks: [{ title: 'Wait-Task', instructions: '运行中', mode: 'live_read', role: 'worker' }],
+        },
+      })
+      assert.equal(submitRes.error, undefined, submitRes.error?.message ?? '')
+      const ticket = submitRes.result.structuredContent.tickets[0]
+      assert.equal(ticket.clientSessionId, 'real-tab-1')
+
+      // 挂起 sa_wait 10s，同时在同桥接并发发 sa_status 并模拟 Worker 完工，验证绝不死锁且立即唤醒
+      const waitPromise = sendRpc(3, 'tools/call', {
+        name: 'sa_wait',
+        arguments: { ticketIds: [ticket.id], timeoutMs: 10_000, surface: 'agy-app', clientSessionId: 'real-tab-1' },
+      })
+
+      // 传入另一个窗口 clientSessionId='real-tab-2' 验证多路复用动态切换不撞 assertChannelConsistent
+      const statusWhileWaiting = await sendRpc(4, 'tools/call', {
+        name: 'sa_status',
+        arguments: { surface: 'agy-app', clientSessionId: 'real-tab-2', all: true },
+      })
+      assert.equal(statusWhileWaiting.error, undefined)
+      assert.equal(statusWhileWaiting.result.structuredContent.tickets.length, 1)
+
+      adapter.markExited(ticket.assignmentId)
+      const token = readFileSync(coordinator.domain.workerTokenPathFor(ticket.id, ticket.assignmentId, ticket.generation), 'utf8').trim()
+      const wRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp/worker`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 10,
+          method: 'tools/call',
+          params: { name: 'sa_worker_report', arguments: { summary: 'done', accepted: true } },
+        }),
+      })
+      assert.equal(wRes.status, 200)
+
+      const waitResult = await waitPromise
+      const payload = waitResult.result.structuredContent
+      assert.equal(payload.wokenBy, 'settled')
+      assert.equal(payload.settled, true)
+      assert.equal(payload.tickets[0].status, 'completed')
+    } finally {
+      rl.close()
+      bridge.stdin.end()
+      await coordinator.stop()
+    }
+  })
+})
+
+test('4. 双宿主转录 Token 采集与会前基线扣除、Router/Worker 严格两分账无重计', async () => {
+  await withTempDir(async dir => {
+    // 验证 Codex rollout 尾部逆向解析：取最后一条 total_token_usage（不累加多行、不二次叠加 cached_input_tokens）
+    const rolloutPath = join(dir, 'rollout-codex-test.jsonl')
+    writeFileSync(rolloutPath, [
+      JSON.stringify({
+        timestamp: '2026-12-11T08:00:00Z',
+        type: 'event_msg',
+        payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 700, output_tokens: 100, reasoning_output_tokens: 50, total_tokens: 1100 } } },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-11T08:01:00Z',
+        type: 'event_msg',
+        payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 2500, cached_input_tokens: 2000, output_tokens: 300, reasoning_output_tokens: 120, total_tokens: 2800 }, model_context_window: 200000 } },
+      }),
+    ].join('\n') + '\n')
+
+    const codexUsage = readCodexRolloutUsage({ transcriptPath: rolloutPath })!
+    assert.equal(codexUsage.inputTokens, 2500, 'Codex input_tokens 已含 cached，严禁二次累加')
+    assert.equal(codexUsage.cachedInputTokens, 2000)
+    assert.equal(codexUsage.outputTokens, 300)
+    assert.equal(codexUsage.totalTokens, 2800)
+
+    // 验证 AGY transcript 增量字节游标（包含半行并发保护）
+    const agyTranscriptPath = join(dir, 'agy-transcript.jsonl')
+    writeFileSync(agyTranscriptPath, `${JSON.stringify({ step_index: 1, input_tokens: 100, cache_read_tokens: 400, output_tokens: 50, created_at: '2026-12-11T08:00:00Z' })}\n{"step_index":2,"in`)
+    const uPart1 = readAgyTranscriptUsage({ transcriptPath: agyTranscriptPath, source: 'agy-app' })!
+    assert.equal(uPart1.inputTokens, 500)
+    assert.equal(uPart1.totalTokens, 550)
+    writeFileSync(agyTranscriptPath, [
+      JSON.stringify({ step_index: 1, input_tokens: 100, cache_read_tokens: 400, output_tokens: 50, created_at: '2026-12-11T08:00:00Z' }),
+      JSON.stringify({ step_index: 2, input_tokens: 50, cache_read_tokens: 100, output_tokens: 25, created_at: '2026-12-11T08:01:00Z' }),
+    ].join('\n') + '\n')
+    const uPart2 = readAgyTranscriptUsage({ transcriptPath: agyTranscriptPath, source: 'agy-app' })!
+    assert.equal(uPart2.inputTokens, 650)
+    assert.equal(uPart2.totalTokens, 725)
+
+    // 验证基线扣除 + 两分账总和严格可加（Router 自身 + Worker 池 = totalTokenUsage）
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-acct')
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() }, coalesceMs: 40 })
+    await coordinator.start()
+    try {
+      const routerRollout = join(dir, 'router-rollout.jsonl')
+      writeFileSync(routerRollout, `${JSON.stringify({
+        timestamp: '2026-12-11T08:00:00Z',
+        type: 'event_msg',
+        payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 500, total_tokens: 10500 } } },
+      })}\n`)
+
+      // 首次心跳视为中途切入：记录基线 10500 -> 自身净增 0
+      const hb1 = await fetch(`http://127.0.0.1:${coordinator.port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({ surface: 'codex-cli', clientSessionId: 'thr-router-1', workspace, status: 'active', transcriptPath: routerRollout }),
+      })
+      assert.equal(hb1.status, 200)
+
+      // 之后该 Router 会话消耗 1200 新 Token
+      writeFileSync(routerRollout, [
+        JSON.stringify({
+          timestamp: '2026-12-11T08:00:00Z',
+          type: 'event_msg',
+          payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 500, total_tokens: 10500 } } },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-11T08:02:00Z',
+          type: 'event_msg',
+          payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 11000, cached_input_tokens: 8800, output_tokens: 700, total_tokens: 11700 } } },
+        }),
+      ].join('\n') + '\n')
+
+      await fetch(`http://127.0.0.1:${coordinator.port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({ surface: 'codex-cli', clientSessionId: 'thr-router-1', workspace, status: 'idle', transcriptPath: routerRollout }),
+      })
+
+      const tickets = coordinator.domain.submit({
+        opId: 'sub-acct-1',
+        workspace,
+        message: '验证两分账',
+        channel: { surface: 'codex-cli', clientSessionId: 'thr-router-1' },
+        tasks: [{ title: 'Worker-1', instructions: 'run', mode: 'live_read', role: 'worker' }],
+      })
+      await coordinator.runDispatchTick()
+      const wToken = readFileSync(coordinator.domain.workerTokenPathFor(tickets[0]!.id, coordinator.domain.get(tickets[0]!.id)!.assignmentId!, 1), 'utf8').trim()
+      await fetch(`http://127.0.0.1:${coordinator.port}/mcp/worker`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${wToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 21,
+          method: 'tools/call',
+          params: { name: 'sa_worker_progress', arguments: { checkpoint: 'ok', tokenUsage: { inputTokens: 3000, cachedInputTokens: 1000, outputTokens: 500, totalTokens: 3500 } } },
+        }),
+      })
+
+      const initRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}`, 'x-super-agent-multiplexed': '1' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      const sid = initRes.headers.get('mcp-session-id')!
+      const statusRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}`, 'Mcp-Session-Id': sid },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'sa_status', arguments: { all: true } } }),
+      })
+      const statusData = (await statusRes.json() as any).result.structuredContent
+      assert.equal(statusData.routerSelfTokenUsage.totalTokens, 1200, '必须扣除历史原生基线 10500，仅计入 1200')
+      assert.equal(statusData.workerPoolTokenUsage.totalTokens, 3500)
+      assert.equal(statusData.totalTokenUsage.totalTokens, 4700, '总消耗必须严格等于 1200 + 3500，绝不重计')
+      assert.equal(statusData.routerSessions.length, 1)
+      assert.equal(statusData.routerSessions[0].selfTokenUsage.totalTokens, 1200)
+      assert.equal(statusData.routerSessions[0].spawnedWorkerTokenUsage.totalTokens, 3500)
+      assert.equal(statusData.routerSessions[0].attributedTokenUsage.totalTokens, 4700)
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})

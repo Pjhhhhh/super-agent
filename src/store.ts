@@ -20,6 +20,7 @@ export interface TicketIndexRow {
   readonly coreId: string
   readonly surface: PoolKey
   readonly poolKey: PoolKey
+  readonly clientSessionId: string
   readonly repoCommonDir: string
   readonly workspaceDir: string
   readonly isolateWorktree: boolean
@@ -64,6 +65,19 @@ export interface WorkerHandleRow {
   readonly endedAt: string | null
 }
 
+export interface RouterSessionRow {
+  readonly surface: PoolKey
+  readonly clientSessionId: string
+  readonly workspaceDir: string
+  readonly status: 'active' | 'idle'
+  readonly transcriptPath: string | null
+  readonly title: string | null
+  readonly baselineUsage: TokenUsageSummary | null
+  readonly tokenUsage: TokenUsageSummary | null
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
 export interface EngineEffectRow {
   readonly kind: 'launch' | 'delivery'
   readonly id: string
@@ -101,6 +115,7 @@ function toTicketIndexRow(row: SqlRow): TicketIndexRow {
     coreId: textCol(row, 'core_id'),
     surface: textCol(row, 'surface') as PoolKey,
     poolKey: textCol(row, 'pool_key') as PoolKey,
+    clientSessionId: nullableTextCol(row, 'client_session_id') ?? 'default',
     repoCommonDir: textCol(row, 'repo_common_dir'),
     workspaceDir: textCol(row, 'workspace_dir'),
     isolateWorktree: numCol(row, 'isolate_worktree') === 1,
@@ -122,6 +137,23 @@ function toTicketIndexRow(row: SqlRow): TicketIndexRow {
     eventId: textCol(row, 'event_id'),
     threadKey: textCol(row, 'thread_key'),
     checkpointAt: nullableTextCol(row, 'checkpoint_at'),
+    createdAt: textCol(row, 'created_at'),
+    updatedAt: textCol(row, 'updated_at'),
+  }
+}
+
+function toRouterSessionRow(row: SqlRow): RouterSessionRow {
+  const rawBaseline = nullableTextCol(row, 'baseline_usage_json')
+  const rawUsage = nullableTextCol(row, 'usage_json')
+  return {
+    surface: textCol(row, 'surface') as PoolKey,
+    clientSessionId: textCol(row, 'client_session_id'),
+    workspaceDir: textCol(row, 'workspace_dir'),
+    status: textCol(row, 'status') === 'active' ? 'active' : 'idle',
+    transcriptPath: nullableTextCol(row, 'transcript_path'),
+    title: nullableTextCol(row, 'title'),
+    baselineUsage: rawBaseline === null ? null : parseJson<TokenUsageSummary>(rawBaseline),
+    tokenUsage: rawUsage === null ? null : parseJson<TokenUsageSummary>(rawUsage),
     createdAt: textCol(row, 'created_at'),
     updatedAt: textCol(row, 'updated_at'),
   }
@@ -233,6 +265,7 @@ export class Store implements Repositories {
           core_id TEXT NOT NULL UNIQUE,
           surface TEXT NOT NULL,
           pool_key TEXT NOT NULL,
+          client_session_id TEXT NOT NULL DEFAULT 'default',
           repo_common_dir TEXT NOT NULL,
           workspace_dir TEXT NOT NULL,
           isolate_worktree INTEGER NOT NULL DEFAULT 0,
@@ -320,7 +353,25 @@ export class Store implements Repositories {
           PRIMARY KEY (workspace_dir, ticket_id)
         );
         CREATE INDEX IF NOT EXISTS sa_lease_repo ON sa_lease(repo_common_dir, mode);
+        CREATE TABLE IF NOT EXISTS sa_router_session (
+          surface TEXT NOT NULL,
+          client_session_id TEXT NOT NULL,
+          workspace_dir TEXT NOT NULL,
+          status TEXT NOT NULL,
+          transcript_path TEXT,
+          title TEXT,
+          baseline_usage_json TEXT,
+          usage_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (surface, client_session_id)
+        );
       `)
+      const ticketCols = this.db.prepare('PRAGMA table_info(sa_ticket_index)').all() as Array<{ name?: string }>
+      if (!ticketCols.some(col => col.name === 'client_session_id')) {
+        this.db.exec("ALTER TABLE sa_ticket_index ADD COLUMN client_session_id TEXT NOT NULL DEFAULT 'default'")
+      }
+      this.db.exec('CREATE INDEX IF NOT EXISTS sa_ticket_client_session ON sa_ticket_index(surface, client_session_id, status)')
       const handleCols = this.db.prepare('PRAGMA table_info(sa_worker_handle)').all() as Array<{ name?: string }>
       if (!handleCols.some(col => col.name === 'usage_json')) {
         this.db.exec('ALTER TABLE sa_worker_handle ADD COLUMN usage_json TEXT')
@@ -537,18 +588,19 @@ export class Store implements Repositories {
   insertTicketIndex(row: TicketIndexRow): void {
     this.db.prepare(`
       INSERT INTO sa_ticket_index (
-        seq, id, core_id, surface, pool_key, repo_common_dir, workspace_dir, isolate_worktree,
+        seq, id, core_id, surface, pool_key, client_session_id, repo_common_dir, workspace_dir, isolate_worktree,
         title, role, access_mode, git_delivery_mode, status, requirements_version,
         active_assignment_id, active_generation, launch_attempt_id, gate_retries, dependencies_json,
         stop_target, wait_reason, summary, latest_report_id, event_id, thread_key,
         checkpoint_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.seq,
       row.id,
       row.coreId,
       row.surface,
       row.poolKey,
+      row.clientSessionId,
       row.repoCommonDir,
       row.workspaceDir,
       row.isolateWorktree ? 1 : 0,
@@ -682,6 +734,69 @@ export class Store implements Repositories {
   listWorkerHandlesByTicket(ticketId: string): WorkerHandleRow[] {
     return this.db.prepare('SELECT * FROM sa_worker_handle WHERE ticket_id=? ORDER BY generation')
       .all(ticketId).map(toWorkerHandleRow)
+  }
+
+  listAllWorkerHostSessionIds(limit = 5000): string[] {
+    const safeLimit = Math.max(1, Math.trunc(limit))
+    return this.db.prepare(
+      'SELECT host_session_id FROM sa_worker_handle ORDER BY rowid DESC LIMIT ?',
+    ).all(safeLimit).map(row => String(row.host_session_id))
+  }
+
+  isKnownWorkerHostSessionId(hostSessionId: string): boolean {
+    const trimmed = hostSessionId.trim()
+    if (!trimmed) return false
+    return !!this.db.prepare('SELECT 1 FROM sa_worker_handle WHERE host_session_id=? LIMIT 1').get(trimmed)
+  }
+
+  getRouterSession(surface: PoolKey, clientSessionId: string): RouterSessionRow | undefined {
+    const row = this.db.prepare(
+      'SELECT * FROM sa_router_session WHERE surface=? AND client_session_id=?',
+    ).get(surface, clientSessionId)
+    return row ? toRouterSessionRow(row) : undefined
+  }
+
+  upsertRouterSession(row: RouterSessionRow): void {
+    this.db.prepare(`
+      INSERT INTO sa_router_session (
+        surface, client_session_id, workspace_dir, status, transcript_path, title,
+        baseline_usage_json, usage_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(surface, client_session_id) DO UPDATE SET
+        workspace_dir=excluded.workspace_dir,
+        status=excluded.status,
+        transcript_path=COALESCE(excluded.transcript_path, sa_router_session.transcript_path),
+        title=COALESCE(excluded.title, sa_router_session.title),
+        baseline_usage_json=COALESCE(sa_router_session.baseline_usage_json, excluded.baseline_usage_json),
+        usage_json=COALESCE(excluded.usage_json, sa_router_session.usage_json),
+        updated_at=excluded.updated_at
+    `).run(
+      row.surface,
+      row.clientSessionId,
+      row.workspaceDir,
+      row.status,
+      row.transcriptPath,
+      row.title,
+      row.baselineUsage ? JSON.stringify(row.baselineUsage) : null,
+      row.tokenUsage ? JSON.stringify(row.tokenUsage) : null,
+      row.createdAt,
+      row.updatedAt,
+    )
+  }
+
+  listRouterSessions(filter?: { workspaceDir?: string; surface?: PoolKey }): RouterSessionRow[] {
+    const clauses: string[] = []
+    const args: SQLInputValue[] = []
+    if (filter?.workspaceDir !== undefined) {
+      clauses.push('workspace_dir=?')
+      args.push(filter.workspaceDir)
+    }
+    if (filter?.surface !== undefined) {
+      clauses.push('surface=?')
+      args.push(filter.surface)
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    return this.db.prepare(`SELECT * FROM sa_router_session ${where} ORDER BY updated_at DESC`).all(...args).map(toRouterSessionRow)
   }
 
   saveAttention(record: AttentionRecord): void {

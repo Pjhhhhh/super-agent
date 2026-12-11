@@ -3,7 +3,12 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { isNoWorkspace } from './contracts.ts'
+import {
+  DEFAULT_AUTO_ROUTE_POLICY,
+  isNoWorkspace,
+  parseAutoRoutePolicy,
+  type AutoRoutePolicy,
+} from './contracts.ts'
 
 export interface SuperAgentPaths {
   readonly homeDir: string
@@ -11,6 +16,9 @@ export interface SuperAgentPaths {
   readonly authTokenPath: string
   readonly daemonInfoPath: string
   readonly agyAppEndpointPath: string
+  readonly autoRoutePolicyPath: string
+  readonly workerSessionsPath: string
+  readonly workerClaimsDir: string
   readonly workerTokenDir: string
   readonly leaseDir: string
   readonly worktreeDir: string
@@ -62,6 +70,9 @@ export function resolvePaths({
     authTokenPath: join(home, 'auth.token'),
     daemonInfoPath: join(home, 'daemon.json'),
     agyAppEndpointPath: join(home, 'agy-app-endpoint.json'),
+    autoRoutePolicyPath: join(home, 'auto-route-policy.json'),
+    workerSessionsPath: join(home, 'worker-sessions.json'),
+    workerClaimsDir: join(home, 'worker-claims'),
     workerTokenDir: join(home, 'worker-tokens'),
     leaseDir: join(home, 'leases'),
     worktreeDir: join(home, 'worktrees'),
@@ -76,6 +87,7 @@ export function resolvePaths({
 export function ensurePaths(paths: SuperAgentPaths): void {
   for (const dir of [
     paths.homeDir,
+    paths.workerClaimsDir,
     paths.workerTokenDir,
     paths.leaseDir,
     paths.worktreeDir,
@@ -229,4 +241,43 @@ export function loadOrCreateAuthToken(authTokenPath: string): string {
   writeFileSync(authTokenPath, `${token}\n`, { mode: 0o600 })
   chmodSync(authTokenPath, 0o600)
   return token
+}
+
+function writePrivateJsonAtomic(filePath: string, payload: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+  chmodSync(tmpPath, 0o600)
+  renameSync(tmpPath, filePath)
+}
+
+export function loadAutoRoutePolicyFile(policyPath: string): AutoRoutePolicy {
+  try {
+    const raw = readFileSync(policyPath, 'utf8')
+    return parseAutoRoutePolicy(JSON.parse(raw))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return DEFAULT_AUTO_ROUTE_POLICY
+    if (error instanceof SyntaxError) return DEFAULT_AUTO_ROUTE_POLICY
+    throw error
+  }
+}
+
+export function saveAutoRoutePolicyFile(policyPath: string, policy: AutoRoutePolicy): void {
+  writePrivateJsonAtomic(policyPath, policy)
+}
+
+export function saveWorkerSessionsFile(filePath: string, hostSessionIds: readonly string[]): void {
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const id of hostSessionIds) {
+    const trimmed = id.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    unique.push(trimmed)
+    if (unique.length >= 5000) break
+  }
+  writePrivateJsonAtomic(filePath, {
+    sessionIds: unique,
+    updatedAt: new Date().toISOString(),
+  })
 }
