@@ -17,7 +17,7 @@ import { Domain } from './domain.ts'
 import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents } from './launchd.ts'
 import { isLoopbackLsAddress, resolvePaths, saveAgyAppEndpointInfo } from './paths.ts'
-import { buildTakeoverCommand, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
+import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { Watchdog } from './watchdog.ts'
 
@@ -266,6 +266,7 @@ function decorateTickets(result: unknown): unknown {
   const tickets = (result as { tickets: Record<string, unknown>[] }).tickets.map(ticket => ({
     ...ticket,
     workspaceLabel: formatWorkspaceLabel(String(ticket.workspace ?? '')),
+    tokenUsageText: formatTokenUsage((ticket.tokenUsage ?? null) as Parameters<typeof formatTokenUsage>[0]),
     takeoverCommand: buildTakeoverCommand(
       ticket.poolKey as PoolKey,
       typeof ticket.threadId === 'string' ? ticket.threadId : null,

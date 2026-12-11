@@ -9,6 +9,7 @@ import {
   type Assignment, type ChannelRef, type Policy, type ThreadRef, type Ticket, type Trigger,
 } from '../vendor/deepseek/core/index.ts'
 import {
+  aggregateTokenUsage,
   DEFAULT_HOST_ROUTING_SETTINGS,
   NO_WORKSPACE_SCOPE,
   isNoWorkspace,
@@ -38,6 +39,7 @@ import {
   type TaskInput,
   type TicketStatus,
   type TicketView,
+  type TokenUsageSummary,
   type WorkerHandle,
   type WorkerInput,
 } from './contracts.ts'
@@ -430,6 +432,7 @@ export class Domain {
     const instructions = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
     const status: TicketStatus = blocked ? 'waiting' : row.status
     const assignmentView = handle ? this.toAssignmentView(handle) : null
+    const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
     return {
       id: row.id,
       coreId: row.coreId,
@@ -456,6 +459,7 @@ export class Domain {
       dependencies: row.dependencies,
       checkpointAt: row.checkpointAt,
       stopTarget: row.stopTarget,
+      tokenUsage,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
       ref: ticketRef(row.id),
@@ -484,6 +488,7 @@ export class Domain {
       workspace: handle.workspaceDir,
       status: handle.status,
       dependencyReports: handle.dependencyReports,
+      tokenUsage: handle.tokenUsage ?? null,
       startedAt: handle.startedAt,
       endedAt: handle.endedAt,
       ref: `assignment:${handle.assignmentId}`,
@@ -942,6 +947,16 @@ export class Domain {
         startedAt: this.now(),
         endedAt: null,
       })
+    })
+  }
+
+  recordTokenUsage(assignmentId: string, generation: number, usage: TokenUsageSummary): TicketView | null {
+    return this.store.atomic(() => {
+      const handle = this.store.getWorkerHandle(assignmentId)
+      if (!handle || handle.generation !== generation) return null
+      if (!this.store.updateWorkerUsage(assignmentId, generation, usage)) return null
+      const row = this.store.getTicketIndex(handle.ticketId)
+      return row ? this.view(row) : null
     })
   }
 

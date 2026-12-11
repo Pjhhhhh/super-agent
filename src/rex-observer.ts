@@ -6,7 +6,12 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { buildAgyCliResumeCommand } from './adapters/agy-cli.ts'
 import { buildCodexResumeCommand } from './adapters/codex-app-server.ts'
-import { isNoWorkspace, type PoolKey } from './contracts.ts'
+import {
+  aggregateTokenUsage,
+  isNoWorkspace,
+  type PoolKey,
+  type TokenUsageSummary,
+} from './contracts.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -23,6 +28,7 @@ export interface BoardTicket {
   readonly threadId?: string | null
   readonly waitReason?: string | null
   readonly summary?: string | null
+  readonly tokenUsage?: TokenUsageSummary | null
 }
 
 export interface BoardPool {
@@ -31,6 +37,7 @@ export interface BoardPool {
   readonly activeSlots: number
   readonly queuedCount: number
   readonly rateLimited: boolean
+  readonly tokenUsage?: TokenUsageSummary | null
 }
 
 export interface BoardAttention {
@@ -51,6 +58,7 @@ export interface BoardOutbox {
 
 export interface BoardSnapshot {
   readonly pools: readonly BoardPool[]
+  readonly totalTokenUsage?: TokenUsageSummary | null
   readonly tickets: readonly BoardTicket[]
   readonly attentions: readonly BoardAttention[]
   readonly outbox: readonly BoardOutbox[]
@@ -64,6 +72,16 @@ export interface BoardFilter {
 export function formatWorkspaceLabel(workspace: string): string {
   if (isNoWorkspace(workspace)) return NO_WORKSPACE_LABEL
   return basename(workspace) || workspace
+}
+
+export function formatTokenUsage(usage: TokenUsageSummary | null | undefined): string {
+  if (!usage) return '未上报'
+  const parts = [`in ${usage.inputTokens}`, `cached ${usage.cachedInputTokens}`, `out ${usage.outputTokens}`]
+  if (usage.reasoningOutputTokens > 0) parts.push(`reason ${usage.reasoningOutputTokens}`)
+  const cost = typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd)
+    ? ` · $${usage.costUsd.toFixed(4)}`
+    : ''
+  return `${usage.totalTokens} tok (${parts.join(' / ')})${cost}`
 }
 
 export function buildTakeoverCommand(poolKey: PoolKey, threadId: string | null | undefined): string | null {
@@ -89,17 +107,23 @@ export function formatStatusBoard(
   const tickets = snapshot.tickets.filter(ticket => matchesFilter(ticket, filter))
   const visibleIds = new Set(tickets.map(ticket => ticket.id))
   const attentions = snapshot.attentions.filter(item => item.status !== 'resolved' && visibleIds.has(item.ticketId))
-  const lines: string[] = [`Super Agent 看板${options.seq !== undefined ? ` · seq ${options.seq}` : ''}`]
+  const totalUsage = snapshot.totalTokenUsage ?? aggregateTokenUsage(tickets.map(ticket => ticket.tokenUsage))
+  const lines: string[] = [
+    `Super Agent 看板${options.seq !== undefined ? ` · seq ${options.seq}` : ''} · Token 汇总: ${formatTokenUsage(totalUsage)}`,
+  ]
 
   lines.push('池:')
   for (const pool of snapshot.pools) {
-    lines.push(`  ${pool.poolKey}  运行 ${pool.activeSlots}/${pool.maxWorkers}  排队 ${pool.queuedCount}${pool.rateLimited ? '  限流退避中' : ''}`)
+    lines.push(
+      `  ${pool.poolKey}  运行 ${pool.activeSlots}/${pool.maxWorkers}  排队 ${pool.queuedCount}${pool.rateLimited ? '  限流退避中' : ''}  Token: ${formatTokenUsage(pool.tokenUsage)}`,
+    )
   }
 
   lines.push(`工单 (${tickets.length}):`)
   if (tickets.length === 0) lines.push('  （无）')
   for (const ticket of tickets) {
     lines.push(`  ${ticket.id}  [${ticket.status}]  ${ticket.surface}  ${formatWorkspaceLabel(ticket.workspace)}  ${ticket.title}`)
+    lines.push(`      Token: ${formatTokenUsage(ticket.tokenUsage)}`)
     if (ticket.waitReason) lines.push(`      等待: ${ticket.waitReason}`)
     const takeover = buildTakeoverCommand(ticket.poolKey, ticket.threadId)
     if (takeover) lines.push(`      接管: ${takeover}`)
@@ -150,9 +174,12 @@ class BoardState {
   applySnapshot(frame: ObserverFrame): void {
     const data = asRecord(frame.data)
     this.seq = frame.seq
+    const tickets = Array.isArray(data.tickets) ? data.tickets as BoardTicket[] : []
     this.snapshot = {
       pools: Array.isArray(data.pools) ? data.pools as BoardPool[] : [],
-      tickets: Array.isArray(data.tickets) ? data.tickets as BoardTicket[] : [],
+      totalTokenUsage: (data.totalTokenUsage as TokenUsageSummary | null | undefined)
+        ?? aggregateTokenUsage(tickets.map(ticket => ticket.tokenUsage)),
+      tickets,
       attentions: Array.isArray(data.attentions) ? data.attentions as BoardAttention[] : [],
       outbox: Array.isArray(data.outbox) ? data.outbox as BoardOutbox[] : [],
     }
@@ -178,7 +205,18 @@ class BoardState {
       const resolvedTicket = asRecord(data.ticket)
       attentions = attentions.filter(item => item.ticketId !== resolvedTicket.id)
     }
-    this.snapshot = { pools, tickets, attentions, outbox }
+    const poolUsageMap = new Map<PoolKey, TokenUsageSummary | null>()
+    for (const key of ['agy-app', 'agy-cli', 'codex-cli'] as const) {
+      poolUsageMap.set(key, aggregateTokenUsage(tickets.filter(t => t.poolKey === key).map(t => t.tokenUsage)))
+    }
+    pools = pools.map(pool => ({ ...pool, tokenUsage: poolUsageMap.get(pool.poolKey) ?? pool.tokenUsage ?? null }))
+    this.snapshot = {
+      pools,
+      totalTokenUsage: aggregateTokenUsage(tickets.map(ticket => ticket.tokenUsage)),
+      tickets,
+      attentions,
+      outbox,
+    }
 
     const subject = incoming[0]?.id ?? (typeof data.ticketId === 'string' ? data.ticketId : '')
     this.recent.push(`#${frame.seq} ${frame.type}${subject ? ` ${String(subject)}` : ''}`)

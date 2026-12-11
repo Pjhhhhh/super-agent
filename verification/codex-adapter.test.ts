@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Server as HttpServer } from 'node:http'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { WebSocketServer, type WebSocket } from 'ws'
 import {
   buildCodexResumeCommand,
@@ -21,6 +22,8 @@ import {
 } from '../src/adapters/seatbelt.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type LaunchContext, type RoleModel } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
+import { CoordinatorServer } from '../src/http-mcp.ts'
+import { resolvePaths } from '../src/paths.ts'
 
 interface RecordedRpcCall {
   readonly method: string
@@ -586,6 +589,9 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
     const cfg = threadStart.params.config as Record<string, unknown>
     assert.equal(cfg['mcp_servers.github.enabled'], false)
     assert.equal(cfg['mcp_servers.cua-driver.enabled'], false)
+    assert.equal(cfg['mcp_servers.super-agent-worker.enabled'], true)
+    assert.equal(cfg['mcp_servers.super-agent-worker.command'], process.execPath)
+    assert.equal(cfg['mcp_servers.super-agent-worker.env.SA_WORKER_TOKEN_PATH'], fix.workerTokenPath)
     assert.equal(cfg['shell_environment_policy.set.SA_ASSIGNMENT_ID'], launchCtx.assignmentId)
     assert.equal(cfg['shell_environment_policy.set.SA_WORKER_TOKEN_PATH'], fix.workerTokenPath)
     assert.equal(
@@ -867,6 +873,153 @@ test('6. 真实 codex app-server 在宿主级 Seatbelt 守卫下短路径 Unix S
     assert.ok(!fake || Object.keys(fake.tools).length === 0, 'fake_writable 外部 MCP 必须已被禁用')
   } finally {
     await adapter.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('7. Codex Token 用量通知持久化、worker-mcp-bridge stdio 转发及异步静默防死锁', async () => {
+  const dir = mkdtempSync(join('/tmp', 'sa-codex-tok-'))
+  const homeDir = join(dir, 'sa-home')
+  const workspaceDir = join(dir, 'repo')
+  mkdirSync(homeDir, { recursive: true, mode: 0o700 })
+  mkdirSync(workspaceDir, { recursive: true })
+  const paths = resolvePaths({ homeDir })
+  const mockServer = await startMockCodexUnixServer({
+    initialMcpStatuses: [{ name: 'super-agent-worker', runtimeStatus: 'connected', tools: {} }],
+  })
+  let onUsage: (assignmentId: string, generation: number, usage: NonNullable<import('../src/contracts.ts').TokenUsageSummary>) => void = () => {}
+  const codexAdapter = new CodexAppServerAdapter({
+    codexSocketPath: mockServer.socketPath,
+    superAgentHome: homeDir,
+    autoSpawn: false,
+    discoverConfigMcpServers: false,
+    quiescencePollMs: 25,
+    quiescenceTimeoutMs: 3000,
+    onTokenUsage: (assignmentId, generation, usage) => onUsage(assignmentId, generation, usage),
+  })
+  const coordinator = new CoordinatorServer({
+    paths,
+    adapters: { 'codex-app-server': codexAdapter },
+    settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, defaultSurface: 'codex-cli' },
+    coalesceMs: 30,
+  })
+  onUsage = (assignmentId, generation, usage) => {
+    coordinator.domain.recordTokenUsage(assignmentId, generation, usage)
+  }
+  await coordinator.start()
+
+  try {
+    const [ticket] = coordinator.domain.submit({
+      opId: 'op-codex-tok-1',
+      workspace: workspaceDir,
+      message: '验证 Codex Token 用量与 stdio 桥接',
+      channel: { surface: 'codex-cli', clientSessionId: 'cli-tok' },
+      tasks: [{ title: 'Codex Token', instructions: '读取第一行并上报', mode: 'live_read', role: 'worker' }],
+    })
+    await coordinator.runDispatchTick()
+    const running = coordinator.domain.get(ticket!.id)!
+    assert.equal(running.status, 'running')
+
+    mockServer.sendNotification('thread/tokenUsage/updated', {
+      threadId: running.threadId,
+      turnId: running.turnId,
+      tokenUsage: {
+        total: {
+          totalTokens: 1500,
+          inputTokens: 1000,
+          cachedInputTokens: 400,
+          cacheWriteInputTokens: 0,
+          outputTokens: 500,
+          reasoningOutputTokens: 120,
+        },
+        last: {
+          totalTokens: 1500,
+          inputTokens: 1000,
+          cachedInputTokens: 400,
+          cacheWriteInputTokens: 0,
+          outputTokens: 500,
+          reasoningOutputTokens: 120,
+        },
+        modelContextWindow: 258400,
+      },
+    })
+
+    const waitDeadline = Date.now() + 2000
+    while (Date.now() < waitDeadline && !coordinator.domain.get(ticket!.id)?.tokenUsage) {
+      await new Promise(r => setTimeout(r, 20))
+    }
+    const withUsage = coordinator.domain.get(ticket!.id)!
+    assert.equal(withUsage.tokenUsage?.totalTokens, 1500)
+    assert.equal(withUsage.tokenUsage?.cachedInputTokens, 400)
+    assert.equal(withUsage.tokenUsage?.reasoningOutputTokens, 120)
+    assert.equal(withUsage.tokenUsage?.modelContextWindow, 258400)
+    assert.equal(withUsage.tokenUsage?.source, 'codex-app-server')
+
+    const bridgePath = resolve(process.cwd(), 'bin/worker-mcp-bridge.mjs')
+    const tokenPath = coordinator.domain.workerTokenPathFor(ticket!.id, running.assignmentId!, running.generation)
+    const bridge = spawn(process.execPath, [bridgePath], {
+      env: {
+        ...process.env,
+        SA_WORKER_MCP_URL: coordinator.workerMcpUrl,
+        SA_WORKER_TOKEN_PATH: tokenPath,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+
+    const bridgeLines: string[] = []
+    let stdoutBuf = ''
+    bridge.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8')
+      let nl = stdoutBuf.indexOf('\n')
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim()
+        stdoutBuf = stdoutBuf.slice(nl + 1)
+        if (line) bridgeLines.push(line)
+        nl = stdoutBuf.indexOf('\n')
+      }
+    })
+    const waitBridgeReply = async (rpcId: number) => {
+      const dl = Date.now() + 3000
+      while (Date.now() < dl) {
+        const found = bridgeLines.find(line => JSON.parse(line).id === rpcId)
+        if (found) return JSON.parse(found) as { result?: { structuredContent?: Record<string, unknown> }; error?: unknown }
+        await new Promise(r => setTimeout(r, 20))
+      }
+      throw new Error(`bridge 响应超时: id=${rpcId}`)
+    }
+
+    bridge.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`)
+    await waitBridgeReply(1)
+    bridge.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`)
+
+    bridge.stdin.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'sa_worker_report',
+        arguments: { summary: '经 stdio 桥接成功上报', accepted: true },
+      },
+    })}\n`)
+    const reportReply = await waitBridgeReply(2)
+    assert.equal(reportReply.error, undefined)
+    assert.equal(reportReply.result?.structuredContent?.status, 'verifying')
+
+    mockServer.sendNotification('turn/completed', {
+      threadId: running.threadId,
+      turn: { id: running.turnId, status: 'completed' },
+    })
+    await coordinator.waitForPendingVerifications()
+    const completed = coordinator.domain.get(ticket!.id)!
+    assert.equal(completed.status, 'completed')
+    assert.equal(completed.tokenUsage?.totalTokens, 1500)
+
+    bridge.stdin.end()
+    await new Promise(resolveExit => bridge.once('exit', resolveExit))
+  } finally {
+    await codexAdapter.close()
+    await coordinator.stop()
+    await mockServer.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })

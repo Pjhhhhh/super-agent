@@ -3,17 +3,20 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import WebSocket from 'ws'
-import type {
-  AccessMode,
-  AttentionKind,
-  DeliveryAck,
-  HostWorkerAdapter,
-  LaunchContext,
-  QuiescenceState,
-  RoleModel,
-  WorkerHandle,
-  WorkerInput,
+import {
+  parseTokenUsage,
+  type AccessMode,
+  type AttentionKind,
+  type DeliveryAck,
+  type HostWorkerAdapter,
+  type LaunchContext,
+  type QuiescenceState,
+  type RoleModel,
+  type TokenUsageSummary,
+  type WorkerHandle,
+  type WorkerInput,
 } from '../contracts.ts'
 import { resolvePaths } from '../paths.ts'
 import {
@@ -31,7 +34,11 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
 const DEFAULT_STOP_GRACE_MS = 1_500
 const DEFAULT_KILL_WAIT_MS = 500
+const DEFAULT_QUIESCENCE_POLL_MS = 200
+const DEFAULT_QUIESCENCE_TIMEOUT_MS = 15_000
 const DEFAULT_ALLOWED_MCP_SERVERS = ['super-agent-worker'] as const
+
+const WORKER_BRIDGE_PATH = fileURLToPath(new URL('../../bin/worker-mcp-bridge.mjs', import.meta.url))
 
 export type CodexRequestId = string | number
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
@@ -166,8 +173,12 @@ export interface CodexAppServerAdapterOptions {
   readonly connectTimeoutMs?: number
   readonly rpcTimeoutMs?: number
   readonly stopGraceMs?: number
+  readonly quiescencePollMs?: number
+  readonly quiescenceTimeoutMs?: number
+  readonly isTicketVerifying?: (assignmentId: string) => boolean
   readonly attentionBridge?: CodexAttentionBridge
   readonly onNotification?: (notification: CodexServerNotification) => void
+  readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   readonly processScanner?: (assignmentId: string) => readonly number[]
 }
 
@@ -563,8 +574,12 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   private readonly connectTimeoutMs: number
   private readonly rpcTimeoutMs: number
   private readonly stopGraceMs: number
+  private readonly quiescencePollMs: number
+  private readonly quiescenceTimeoutMs: number
+  private verifyingCheck?: (assignmentId: string) => boolean
   private readonly attentionBridge?: CodexAttentionBridge
   private readonly onNotification?: (notification: CodexServerNotification) => void
+  private readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   private readonly processScanner?: (assignmentId: string) => readonly number[]
 
   private managedProcess: ChildProcess | null = null
@@ -605,9 +620,21 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
     this.stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
+    this.quiescencePollMs = options.quiescencePollMs ?? DEFAULT_QUIESCENCE_POLL_MS
+    this.quiescenceTimeoutMs = options.quiescenceTimeoutMs ?? DEFAULT_QUIESCENCE_TIMEOUT_MS
+    this.verifyingCheck = options.isTicketVerifying
     this.attentionBridge = options.attentionBridge
     this.onNotification = options.onNotification
+    this.onTokenUsage = options.onTokenUsage
     this.processScanner = options.processScanner
+  }
+
+  hasExplicitVerifyingCheck(): boolean {
+    return this.verifyingCheck !== undefined
+  }
+
+  setVerifyingCheck(check: (assignmentId: string) => boolean): void {
+    this.verifyingCheck = check
   }
 
   get serverInfo(): CodexInitializeResponse | null {
@@ -909,6 +936,11 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         } else if (method === 'thread/closed') {
           session.turnActive = false
           session.threadStatus = 'notLoaded'
+        } else if (method === 'thread/tokenUsage/updated' && assignmentId) {
+          const parsed = parseTokenUsage(params.tokenUsage, 'codex-app-server')
+          if (parsed) {
+            this.onTokenUsage?.(assignmentId, session.ctx.generation, parsed)
+          }
         }
       }
     }
@@ -1070,6 +1102,13 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
     for (const serverName of disabledMcpNames) {
       config[`mcp_servers.${formatTomlKeySegment(serverName)}.enabled`] = false
+    }
+    if (existsSync(ctx.workerTokenPath)) {
+      config['mcp_servers.super-agent-worker.command'] = process.execPath
+      config['mcp_servers.super-agent-worker.args'] = [WORKER_BRIDGE_PATH]
+      config['mcp_servers.super-agent-worker.env.SA_WORKER_MCP_URL'] = ctx.workerMcpUrl
+      config['mcp_servers.super-agent-worker.env.SA_WORKER_TOKEN_PATH'] = ctx.workerTokenPath
+      config['mcp_servers.super-agent-worker.enabled'] = true
     }
     if (roleModel.reasoningEffort !== undefined) {
       config.model_reasoning_effort = roleModel.reasoningEffort
@@ -1299,7 +1338,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     await this.terminateAssignmentProcesses(handle.assignmentId)
   }
 
-  async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
+  async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
     const remainingPids = this.scanAssignmentProcesses(handle.assignmentId)
     const session = this.sessionsByAssignment.get(handle.assignmentId)
 
@@ -1349,6 +1388,19 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
 
     return { quiescent: true, remainingPids: [] }
+  }
+
+  async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
+    let latest = await this.probeQuiescenceOnce(handle)
+    if (latest.quiescent || !this.verifyingCheck?.(handle.assignmentId) || this.quiescenceTimeoutMs <= 0) {
+      return latest
+    }
+    const deadline = Date.now() + this.quiescenceTimeoutMs
+    while (!latest.quiescent && Date.now() < deadline) {
+      await sleep(Math.min(this.quiescencePollMs, Math.max(10, deadline - Date.now())))
+      latest = await this.probeQuiescenceOnce(handle)
+    }
+    return latest
   }
 
   async close(): Promise<void> {
