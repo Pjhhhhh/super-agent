@@ -196,7 +196,7 @@ function isKnownWorkerSession(homeDir, sessionId, input, promptText) {
 function loadPolicy(homeDir) {
   const def = {
     version: 1,
-    defaultMode: 'passthrough',
+    defaultMode: 'auto-route',
     surfaces: { 'agy-app': 'inherit', 'agy-cli': 'inherit', 'codex-cli': 'inherit' },
     updatedAt: '1970-01-01T00:00:00.000Z',
   }
@@ -421,8 +421,8 @@ function buildRouterDirective({ surface, sessionId, workspace, hb }) {
     '<super-agent-context trust="local-policy">',
     `[Super Agent Auto-Route Gate: ON] 你当前作为只读 Router（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}"）运行。`,
     '- 纯概念问答/简单只读解释可直接秒回，不建工单；',
-    '- 涉及改码、写文档、测试构建或多步调研时，禁止主会话预先通读待改源码或跑构建/测试命令；仅按用户诉求（最多 1 次轻量路径确认）直接调 sa_submit（或 sa_follow 复用当前会话/Pinned 长期会话下同任务活跃工单），原样携带 surface、clientSessionId、workspace（改文件必传物理目录，sa:no-workspace 仅限 mode="live_read"）；',
-    '- 默认全双工异步立即返回：sa_submit 成功后简短告知工单号与目标即可结束本轮，不调 sa_wait 死等；仅当用户明确要求同步等结果时，才调一次长 sa_wait（如 timeoutMs: 110000）；严禁使用 schedule 或反复 read_file / run_command 盯梢 Worker 日志；',
+    '- 涉及改码、写文档、测试构建或多步调研时，禁止主会话预先通读待改源码或跑构建/测试命令；仅按用户诉求（最多 1 次轻量路径确认）直接调 sa_submit（或 sa_follow 复用活跃工单），原样携带 surface、clientSessionId、workspace；',
+    '- 默认全双工异步立即返回：sa_submit 成功后立即结束本轮交还主会话，不调 sa_wait 死等；严禁使用 schedule 或反复 read_file / run_command 盯梢 Worker 日志；仅当用户明确要求同步等结果时，才调一次长 sa_wait（如 timeoutMs: 110000）；',
   ]
   if (outbox.length > 0) {
     lines.push(`- 刚送达的后台工单回执 (Outbox，请在回复开头先顺带汇总，需详情再按 sa_read 展开): ${outbox.map(o => `${o.ticketId ? `[${o.ticketId}] ` : ''}${String(o.text ?? '').slice(0, 120)}`).join(' ; ')}`)
@@ -552,6 +552,10 @@ async function runHook() {
       reason: `${reason}当前自动路由（Auto-Route Gate）已启用，前台 ${surface} 主会话保持只读 Router 角色。请调用 sa_submit（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}", tasks=[...]）派发给 Worker 执行；派单后默认异步立即返回（仅在用户明确要求同步等待时再调 sa_wait）。`,
     })
 
+    if (toolName === 'schedule') {
+      return deny('禁止主会话使用 schedule 定时轮询盯梢后台工单（应使用 super-agent await-outbox 响应式唤醒或等待回投）。')
+    }
+
     if (FILE_WRITE_TOOLS.has(toolName)) {
       const targets = extractWriteTargets(toolName, toolArgs)
       if (targets.length === 0) return deny(`禁止主会话直接调用写工具 ${toolName}。`)
@@ -567,6 +571,31 @@ async function runHook() {
     }
 
     return formatHostOutput(host, event, {})
+  }
+
+  if (event === 'PostToolUse') {
+    const toolCall = input.toolCall && typeof input.toolCall === 'object' ? input.toolCall : null
+    const toolName = String(toolCall?.name ?? input.tool_name ?? input.toolName ?? '').trim()
+    const toolArgs = (toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args
+      : (input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : {}))
+    const isSaSubmit = toolName === 'sa_submit'
+      || toolName.endsWith('__sa_submit')
+      || (toolName === 'call_mcp_tool' && toolArgs.ServerName === 'super-agent' && toolArgs.ToolName === 'sa_submit')
+    const hasToolError = Boolean(input.error || input.tool_error || toolCall?.error)
+    if (!isSaSubmit || hasToolError) {
+      return formatHostOutput(host, event, {})
+    }
+    const effectiveWs = typeof toolArgs.workspace === 'string' && toolArgs.workspace.trim()
+      ? toolArgs.workspace.trim()
+      : workspace
+    if (host === 'agy') {
+      return formatHostOutput(host, event, {
+        context: `[Super Agent 已派单] 任务已在 ${effectiveWs} 后台启动。若尚未挂起唤醒监听，请仅执行一次后台 run_command（WaitMsBeforeAsync: 500）运行 \`super-agent await-outbox --session "${sessionId}" --surface "${surface}"\`，随后立刻用 1~2 句话告知用户工单号与执行目录并结束本轮，严禁再调用 sa_wait / sa_status / schedule。`,
+      })
+    }
+    return formatHostOutput(host, event, {
+      context: `[Super Agent 已派单] 任务已在 ${effectiveWs} 后台启动。请立刻用 1~2 句话告知用户工单号、任务目标与执行目录并直接结束本轮归还主会话，严禁再调用 sa_wait / sa_status 或任何等待命令。`,
+    })
   }
 
   const transcriptPath = typeof input.transcriptPath === 'string'

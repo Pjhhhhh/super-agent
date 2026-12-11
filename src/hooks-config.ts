@@ -29,9 +29,10 @@ export interface InstallHooksResult {
 
 const AGY_HOOK_GROUP = 'super-agent-auto-route'
 const AGY_WRITE_MATCHER =
-  'write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|delete_file|move_file|replace|run_command'
+  'write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|delete_file|move_file|replace|run_command|schedule'
 const CODEX_WRITE_MATCHER =
   'Write|Edit|MultiEdit|ApplyPatch|apply_patch|NotebookEdit|Bash|exec_command|shell|shell_command'
+const POST_SUBMIT_MATCHER = 'sa_submit|mcp__super-agent__sa_submit|mcp__super_agent__sa_submit|call_mcp_tool'
 
 const DEFAULT_HOOK_SCRIPT_PATH = fileURLToPath(new URL('../bin/auto-route-hook.mjs', import.meta.url))
 
@@ -126,6 +127,18 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
           ],
         },
       ],
+      PostToolUse: [
+        {
+          matcher: POST_SUBMIT_MATCHER,
+          hooks: [
+            {
+              type: 'command',
+              command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'PostToolUse'),
+              timeout: 5,
+            },
+          ],
+        },
+      ],
       Stop: [
         {
           type: 'command',
@@ -147,6 +160,7 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
     { event: 'SessionStart', matcher: 'startup|resume|clear|compact' },
     { event: 'UserPromptSubmit' },
     { event: 'PreToolUse', matcher: CODEX_WRITE_MATCHER },
+    { event: 'PostToolUse', matcher: POST_SUBMIT_MATCHER },
     { event: 'Stop' },
   ]
   for (const spec of codexEvents) {

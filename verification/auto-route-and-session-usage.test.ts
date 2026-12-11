@@ -108,7 +108,21 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
     await coordinator.start()
 
     try {
-      // 1) 默认 passthrough：零注入、PreToolUse 放行
+      // 1) 默认 auto-route：注入只读路由指令；切到 passthrough 后零注入放行
+      const defaultPrompt = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'conv-native-1',
+          invocationNum: 0,
+          lastUserInput: '改一下 README',
+          workspacePaths: [workspace],
+          transcriptPath: join(dir, '.gemini', 'antigravity', 'brain', 'conv-native-1', 'transcript.jsonl'),
+        },
+      )
+      assert.equal(defaultPrompt.code, 0)
+      assert.ok(JSON.parse(defaultPrompt.stdout).injectSteps?.[0]?.systemMessage?.systemMessage?.includes('[Super Agent Auto-Route Gate: ON]'))
+
+      await execFile(CLI_BIN, ['off', '--home', homeDir], { encoding: 'utf8' })
       const passPrompt = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
@@ -537,7 +551,7 @@ test('5. Coordinator 重启后桥接自动重连并下发 list_changed 通知，
 
       const getBefore = await sendRpc(2, 'tools/call', { name: 'sa_policy', arguments: { action: 'get' } })
       assert.equal(getBefore.error, undefined)
-      assert.equal(getBefore.result.structuredContent.policy.defaultMode, 'passthrough')
+      assert.equal(getBefore.result.structuredContent.policy.defaultMode, 'auto-route')
 
       // 模拟 Coordinator 升级重启，旧 Mcp-Session-Id 失效并返回 404
       await coordinator.stop()
@@ -546,13 +560,13 @@ test('5. Coordinator 重启后桥接自动重连并下发 list_changed 通知，
 
       // 并发触发 404 重连，验证单飞仅发送一次 tools/resources list_changed 且 sa_policy 调用成功
       const [setRes, statusRes] = await Promise.all([
-        sendRpc(3, 'tools/call', { name: 'sa_policy', arguments: { opId: 'pol-reconnect-1', action: 'set', defaultMode: 'auto-route' } }),
+        sendRpc(3, 'tools/call', { name: 'sa_policy', arguments: { opId: 'pol-reconnect-1', action: 'set', defaultMode: 'passthrough' } }),
         sendRpc(4, 'tools/call', { name: 'sa_status', arguments: { all: true } }),
       ])
       assert.equal(setRes.error, undefined, setRes.error?.message ?? '')
-      assert.equal(setRes.result.structuredContent.policy.defaultMode, 'auto-route')
+      assert.equal(setRes.result.structuredContent.policy.defaultMode, 'passthrough')
       assert.equal(statusRes.error, undefined, statusRes.error?.message ?? '')
-      assert.equal(statusRes.result.structuredContent.policy.defaultMode, 'auto-route')
+      assert.equal(statusRes.result.structuredContent.policy.defaultMode, 'passthrough')
 
       assert.equal(notifications.filter(n => n.method === 'notifications/tools/list_changed').length, 1)
       assert.equal(notifications.filter(n => n.method === 'notifications/resources/list_changed').length, 1)
@@ -588,7 +602,7 @@ test('6. sa_wait 120s 上限、sa_submit tasks Schema 与全双工异步 Router 
       const tools = ((await listRes.json()) as { result: { tools: Array<{ name: string; description: string; inputSchema: any }> } }).result.tools
       const waitTool = tools.find(t => t.name === 'sa_wait')!
       assert.equal(waitTool.inputSchema.properties.timeoutMs.maximum, 120000)
-      assert.ok(waitTool.description.includes('默认 45s，上限 120s'))
+      assert.ok(waitTool.description.includes('仅在用户明确要求同步等待时调用') && waitTool.description.includes('常规异步派单严禁使用'))
 
       const submitTool = tools.find(t => t.name === 'sa_submit')!
       const taskItemProps = submitTool.inputSchema.properties.tasks.items.properties
@@ -611,7 +625,7 @@ test('6. sa_wait 120s 上限、sa_submit tasks Schema 与全双工异步 Router 
       assert.ok(directive.includes('禁止主会话预先通读待改源码'), 'Router 应禁止预先通读待改源码')
       assert.ok(directive.includes('timeoutMs: 110000'), '显式同步等待时应建议长 sa_wait (110000ms)')
       assert.ok(directive.includes('schedule') && directive.includes('read_file') && directive.includes('run_command'), '应禁止使用 schedule 或反复读日志/跑命令盯梢')
-      assert.ok(directive.includes('sa_follow') && directive.includes('Pinned'), '应提示同一会话追问优先复用 sa_follow')
+      assert.ok(directive.includes('sa_follow') && directive.includes('复用活跃工单'), '应提示同一会话追问优先复用 sa_follow')
     } finally {
       await coordinator.stop()
     }
