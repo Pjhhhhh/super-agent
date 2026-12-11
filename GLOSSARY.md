@@ -1,0 +1,95 @@
+# Super Agent
+
+遵循上游 `dsh-superagent-prototype`（MIT）核心概念的主动式领班协调领域，用于协调多入口输入、工单状态机、双宿主隔离执行与双托管平台交付。
+
+## Language
+
+### 来源、评估与授权
+
+**Source**:
+持续产生外部事件的入口实现与实例配置，覆盖本机终端会话（`source:local`）与远端代码托管事件。
+_Avoid_: Webhook 钩子、事件源
+
+**Trigger**:
+由某个 **Source** 产出的单条不可变原始事件，包含发起人身份与所在 **Thread** 引用，是审计与去重的基本单元。
+_Avoid_: 消息事件、请求包
+
+**Thread**:
+归属同一上下文、按时间先后排列的 **Trigger** 序列，每次最多允许运行一个 **Eval**。
+_Avoid_: 会话流、聊天窗口
+
+**Channel**:
+对应 **Thread** 的写入与回复通道，承接 **Router** 确认、中间提问、分支推送与合并请求等外部输出。
+_Avoid_: 回调地址、输出端
+
+**Policy**:
+控制谁可发起工作、命中哪些评估规则以及启用何种接受模式的版本化规则集，修改策略版本不撤销既有 **Mandate**。
+_Avoid_: 全局开关、权限表
+
+**Eval**:
+面向 **Thread** 上一批 **Trigger** 的两层判断过程，先经确定性 `Gate` 核查身份与来源资格，再由语义 `Assessment` 作出 **Decision**。
+_Avoid_: 路由判断、预分类
+
+**Decision**:
+**Eval** 产出的裁决结果，取 `accept`、`stop`、`ignore` 或 `unavailable` 之一。
+_Avoid_: 评估结论、路由结果
+
+**Mandate**:
+经 **Eval** 接单后授予某个 **Ticket** 的不可变授权凭证，记录授权强度、工作范围与当时生效的 **Policy** 版本。
+_Avoid_: 执行令牌、权限票据
+
+### 工单、订阅与调度
+
+**Ticket**:
+持有一份 **Mandate** 与关联 **Channel** 的可调度工作单元，拥有独立编号、依赖关系与全周期证据。
+_Avoid_: 任务、子任务、Job
+
+**Subscription**:
+**Ticket** 与某个 **Thread** 之间的订阅关联，通过扇出（`Fan-out`）将后续新消息送达对应工单的 **Executor**。
+_Avoid_: 监听关系、主题绑定
+
+**Input**:
+投递至 **Ticket** 的待消费上下文单元，包括人工追问、策略变更通知与系统提示。
+_Avoid_: 队列切片、消息包
+
+**Assignment**:
+将一个 **Ticket** 绑定到特定 **Executor** 实例执行的一轮具体分派。
+_Avoid_: 作业轮次、Run
+
+**Report**:
+**Assignment** 向协调系统汇报的结构化状态结论，取 `progress`、`waiting`、`ready`、`blocked`、`failed` 或 `dropped`。
+_Avoid_: 进度回执、结果包
+
+**Attention**:
+当 **Worker** 提出需要人类拍板的问题或原生安全审批请求时，挂载在 **Ticket** 上等待答复的阻塞项。
+_Avoid_: 人工干预项、弹窗审批
+
+### 角色与工作区隔离
+
+**Router**:
+面向当前目录的只读主会话（`Main Session`），负责执行 **Eval** 研判、稳定拆单、决定并发度，并在空闲时汇总 **Outbox** 回报。
+_Avoid_: 前台助手、ControlSurface
+
+**Coordinator**:
+负责维持状态机、事务账本、并发槽位与合并回投的常驻协调守护模块。
+_Avoid_: OrchestratorLedger、总控网关
+
+**Executor**:
+遵循内核抽象端口（`start` / `deliver` / `stop`）、具体拉起并管理后台运行实例的执行端口实现。
+_Avoid_: WorkerRuntime、执行驱动
+
+**Worker**:
+由 **Executor** 为单一 **Ticket** 分配并运行在受控 **Access Mode** 下的隔离执行会话（`Executor Session`）。
+_Avoid_: 子代理容器、执行器
+
+**Watchdog**:
+独立运行的只读巡检角色，在正常等待与休眠期间保持零模型开销，仅在真实停滞或连续失败时发起诊断并向 **Coordinator** 请求恢复。
+_Avoid_: HealthWatchdog、心跳定时器
+
+**Access Mode**:
+授予当前 **Assignment** 的目标目录访问级别，分为实时只读（`live_read`）、独占检查（`exclusive_exec`）与写入（`write`）。
+_Avoid_: 目录锁、读写标志
+
+**Quiescence**:
+某个 **Assignment** 及其派生进程组均已退出、写文件句柄已释放的静默状态，是归还并发槽与写入占用的前置条件。
+_Avoid_: 进程结束、执行完成

@@ -1,0 +1,30 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+*.tsbuildinfo
+
+# OS & Editor
+.DS_Store
+*.swp
+*.swo
+
+# Local Agent Runtime, Scratch & Temp Workdirs
+.codex/
+.gemini/
+.plan/
+.scratch/
+.archify/
+*.finalize.json
+*.finalize-summary.json
+*.browser-check.json
+*.delivery.json
+*.delivery-receipt.json
+
+# SQLite State & Local Sessions
+*.sqlite
+*.sqlite-*
+*.db
+codex-session-*.md
+
+# Unscrubbed Historical Local Architecture Research (quarantined locally)
+docs/research/
