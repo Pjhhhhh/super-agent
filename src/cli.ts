@@ -1,6 +1,7 @@
 /** @author Pjh Super Agent 确定性主命令 CLI（统一使用 super-agent 主命令）。 */
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   NO_WORKSPACE_SCOPE,
@@ -16,6 +17,7 @@ import { Domain } from './domain.ts'
 import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents } from './launchd.ts'
 import { isLoopbackLsAddress, resolvePaths, saveAgyAppEndpointInfo } from './paths.ts'
+import { buildTakeoverCommand, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { Watchdog } from './watchdog.ts'
 
@@ -37,6 +39,7 @@ const BOOLEAN_FLAGS = new Set([
   '--allow',
   '--deny',
   '--once',
+  '--dry-run',
   '--help',
   '-h',
 ])
@@ -256,6 +259,27 @@ async function runWatchdogOnce(homeOverride?: string, settingsOverride?: string)
   }
 }
 
+function decorateTickets(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || !Array.isArray((result as { tickets?: unknown }).tickets)) {
+    return result
+  }
+  const tickets = (result as { tickets: Record<string, unknown>[] }).tickets.map(ticket => ({
+    ...ticket,
+    workspaceLabel: formatWorkspaceLabel(String(ticket.workspace ?? '')),
+    takeoverCommand: buildTakeoverCommand(
+      ticket.poolKey as PoolKey,
+      typeof ticket.threadId === 'string' ? ticket.threadId : null,
+    ),
+  }))
+  return { ...result, tickets }
+}
+
+function normalizeWatchWorkspace(raw: string): string {
+  const trimmed = raw.trim()
+  if (isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
+  try { return realpathSync(trimmed) } catch { return resolve(trimmed) }
+}
+
 function usage(): string {
   return [
     '用法: super-agent <command> [options]',
@@ -264,7 +288,8 @@ function usage(): string {
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
     '  watchdog [--once] [--home D] [--settings P]  执行休眠鲁棒 Watchdog 巡检与对账',
-    '  rex                             启动只读 Rex 分屏观察器（Ticket 07 / M4 待落地）',
+    '  watch [--once] [--workspace D | --no-workspace] [--surface S] [--home D]  订阅 events.sock 只读渲染看板',
+    '  rex [--dry-run] [--home D]      拉起只读 Rex 分屏观察器（rex new / rex split --focus=false）',
     '  status [--workspace D | --no-workspace] [--surface S] [--all]  查看工单与池态势',
     '  read <ref> [--offset N] [--limit N]           分页查看事件/工单/证据详情',
     '  submit [--workspace D | --no-workspace] --message M [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S]',
@@ -355,7 +380,37 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'rex') {
-    throw new Error('rex 观察器子命令尚未启用，将在 Ticket 07（M4 MCP App 面板与 Rex 观察集成）中落地')
+    const launch = await launchRexObserver({
+      ...(homeOverride !== undefined ? { homeDir: homeOverride } : {}),
+      dryRun: parsed.booleans.has('--dry-run'),
+      ...(process.env.SUPER_AGENT_REX_BIN?.trim() ? { rexBin: process.env.SUPER_AGENT_REX_BIN.trim() } : {}),
+    })
+    process.stdout.write(`${JSON.stringify(launch)}\n`)
+    return
+  }
+
+  if (command === 'watch') {
+    const noWorkspace = parsed.booleans.has('--no-workspace')
+    const rawWorkspace = parsed.flags.get('--workspace')
+    const surfaceRaw = parsed.flags.get('--surface')
+    if (noWorkspace && rawWorkspace !== undefined) {
+      throw new Error('--no-workspace 与 --workspace 不能同时指定')
+    }
+    const workspace = noWorkspace ? NO_WORKSPACE_SCOPE : rawWorkspace !== undefined ? normalizeWatchWorkspace(rawWorkspace) : undefined
+    const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
+    const controller = new AbortController()
+    process.on('SIGINT', () => controller.abort())
+    process.on('SIGTERM', () => controller.abort())
+    await runWatchObserver({
+      socketPath: resolvePaths({ homeDir: homeOverride }).eventsSockPath,
+      once: parsed.booleans.has('--once'),
+      filter: {
+        ...(workspace !== undefined ? { workspace } : {}),
+        ...(surface !== undefined ? { surface } : {}),
+      },
+      signal: controller.signal,
+    })
+    return
   }
 
   if (command === 'install-launchd') {
@@ -392,7 +447,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const conn = loadDaemonConnection(homeOverride)
     if (conn) {
       const result = await callRouterMcpTool(conn, 'sa_status', filterArgs, surface)
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+      process.stdout.write(`${JSON.stringify(decorateTickets(result), null, 2)}\n`)
       return
     }
     const paths = resolvePaths({ homeDir: homeOverride })
@@ -400,7 +455,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const domain = new Domain({ dbPath: paths.dbPath, settings })
     try {
       const tickets = domain.list(all ? { all: true } : filterArgs)
-      process.stdout.write(`${JSON.stringify({ tickets, offline: true }, null, 2)}\n`)
+      process.stdout.write(`${JSON.stringify(decorateTickets({ tickets, offline: true }), null, 2)}\n`)
     } finally {
       domain.close()
     }

@@ -1,0 +1,665 @@
+/** @author Pjh Ticket 07 E2E 验证：events.sock 事件流、MCP App 面板（含无目录会话）、watch/rex 只读观察器与 Attention/Outbox 回执链路。 */
+import assert from 'node:assert/strict'
+import { execFile as execFileCb } from 'node:child_process'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { connect, type Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import test from 'node:test'
+import { promisify } from 'node:util'
+import vm from 'node:vm'
+import { EventStreamServer, type StreamFrame } from '../src/event-stream.ts'
+import { CoordinatorServer } from '../src/http-mcp.ts'
+import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { renderPanelHtml } from '../src/panel.ts'
+import { resolvePaths } from '../src/paths.ts'
+import {
+  buildTakeoverCommand,
+  formatStatusBoard,
+  formatWorkspaceLabel,
+  launchRexObserver,
+  runWatchObserver,
+  type BoardSnapshot,
+} from '../src/rex-observer.ts'
+
+const execFile = promisify(execFileCb)
+const NO_WORKSPACE = 'sa:no-workspace'
+const PANEL_URI = 'ui://super-agent/panel.html'
+
+function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), 'super-agent-t07-'))
+  return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolveFn => setTimeout(resolveFn, ms))
+}
+
+async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`等待超时: ${label}`)
+    await sleep(15)
+  }
+}
+
+interface McpClient {
+  readonly sessionId: string
+  request(method: string, params?: Record<string, unknown>): Promise<{ result?: any; error?: { message: string } }>
+  call(name: string, args?: Record<string, unknown>): Promise<any>
+}
+
+async function openMcpClient(
+  coordinator: CoordinatorServer,
+  headers: Record<string, string> = {},
+): Promise<McpClient> {
+  const url = `http://127.0.0.1:${coordinator.port}/mcp`
+  const base = { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` }
+  const init = await fetch(url, {
+    method: 'POST',
+    headers: { ...base, ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+  })
+  assert.equal(init.status, 200)
+  const sessionId = init.headers.get('mcp-session-id')!
+  let seq = 1
+  const request: McpClient['request'] = async (method, params = {}) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { ...base, 'Mcp-Session-Id': sessionId },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++seq, method, params }),
+    })
+    return await res.json() as { result?: any; error?: { message: string } }
+  }
+  return {
+    sessionId,
+    request,
+    call: async (name, args = {}) => {
+      const payload = await request('tools/call', { name, arguments: args })
+      if (payload.error) throw new Error(payload.error.message)
+      return payload.result.structuredContent
+    },
+  }
+}
+
+async function callWorker(coordinator: CoordinatorServer, token: string, name: string, args: Record<string, unknown>) {
+  const res = await fetch(`http://127.0.0.1:${coordinator.port}/mcp/worker`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  })
+  assert.equal(res.status, 200)
+  const payload = await res.json() as { result?: { structuredContent: any }; error?: { message: string } }
+  assert.equal(payload.error, undefined, payload.error?.message ?? '')
+  return payload.result!.structuredContent
+}
+
+function workerTokenOf(adapter: InMemoryExecutorAdapter, assignmentId: string): string {
+  return readFileSync(adapter.inspectSession(assignmentId)!.ctx.workerTokenPath, 'utf8').trim()
+}
+
+interface EventsReader {
+  readonly socket: Socket
+  readonly frames: StreamFrame[]
+  waitFor(predicate: (frame: StreamFrame) => boolean, label: string): Promise<StreamFrame>
+}
+
+async function openEventsReader(socketPath: string): Promise<EventsReader> {
+  const socket = connect(socketPath)
+  await new Promise<void>((resolveFn, reject) => {
+    socket.once('connect', resolveFn)
+    socket.once('error', reject)
+  })
+  socket.on('error', () => {})
+  const frames: StreamFrame[] = []
+  let buffer = ''
+  socket.setEncoding('utf8')
+  socket.on('data', (chunk: string) => {
+    buffer += chunk
+    let newline = buffer.indexOf('\n')
+    while (newline !== -1) {
+      frames.push(JSON.parse(buffer.slice(0, newline)) as StreamFrame)
+      buffer = buffer.slice(newline + 1)
+      newline = buffer.indexOf('\n')
+    }
+  })
+  return {
+    socket,
+    frames,
+    waitFor: async (predicate, label) => {
+      let found: StreamFrame | undefined
+      await waitUntil(() => (found = frames.find(predicate)) !== undefined, label)
+      return found!
+    },
+  }
+}
+
+async function startCoordinator(dir: string, extra: { coalesceMs?: number } = {}) {
+  const homeDir = join(dir, 'home')
+  const paths = resolvePaths({ homeDir })
+  const adapter = new InMemoryExecutorAdapter()
+  const coordinator = new CoordinatorServer({ paths, adapters: { memory: adapter }, coalesceMs: 60, ...extra })
+  await coordinator.start()
+  return { coordinator, adapter, paths, homeDir }
+}
+
+async function submitTicket(
+  client: McpClient,
+  args: { workspace?: string; surface: string; clientSessionId: string; title: string; mode?: string },
+) {
+  const result = await client.call('sa_submit', {
+    opId: `op-${args.title}`,
+    ...(args.workspace !== undefined ? { workspace: args.workspace } : {}),
+    message: args.title,
+    surface: args.surface,
+    clientSessionId: args.clientSessionId,
+    tasks: [{ title: args.title, instructions: args.title, mode: args.mode ?? 'live_read', role: 'worker' }],
+  })
+  return result.tickets[0] as { id: string; assignmentId: string; workspace: string; threadId: string | null }
+}
+
+test('1. events.sock：0o600 短路径、连接即 snapshot、单调 seq 增量帧、断连/半关闭不崩溃、陈旧 socket 复用与停机清理', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coordinator = new CoordinatorServer({ paths, adapters: { memory: adapter }, coalesceMs: 60 })
+    writeFileSync(paths.eventsSockPath, 'stale', { mode: 0o600 })
+    await coordinator.start()
+
+    try {
+      assert.ok(Buffer.byteLength(paths.eventsSockPath, 'utf8') < 80)
+      assert.equal(statSync(paths.eventsSockPath).mode & 0o777, 0o600)
+
+      const reader = await openEventsReader(paths.eventsSockPath)
+      const snapshot = await reader.waitFor(frame => frame.type === 'snapshot', 'snapshot')
+      assert.equal(snapshot.seq, 0)
+      assert.deepEqual(Object.keys((snapshot as { data: object }).data).sort(), [
+        'attentions', 'filter', 'leases', 'outbox', 'pools', 'tickets', 'workspaces',
+      ])
+
+      const half = await openEventsReader(paths.eventsSockPath)
+      await half.waitFor(frame => frame.type === 'snapshot', 'half snapshot')
+      half.socket.end()
+      const abrupt = await openEventsReader(paths.eventsSockPath)
+      await abrupt.waitFor(frame => frame.type === 'snapshot', 'abrupt snapshot')
+      abrupt.socket.destroy()
+
+      const client = await openMcpClient(coordinator)
+      const ticket = await submitTicket(client, {
+        surface: 'agy-app', clientSessionId: 'tab-seq', title: '无目录事件流', workspace: NO_WORKSPACE,
+      })
+      await client.call('sa_control', { id: ticket.id, action: 'pause', surface: 'agy-app', clientSessionId: 'tab-seq' })
+
+      await reader.waitFor(frame => frame.type === 'ticket.controlled', 'ticket.controlled')
+      await waitUntil(() => half.socket.destroyed, '半关闭连接被服务端优雅回收')
+      const deltaSeqs = reader.frames.filter(frame => frame.type !== 'snapshot').map(frame => frame.seq)
+      assert.ok(deltaSeqs.length >= 2)
+      deltaSeqs.forEach((seq, index) => {
+        if (index > 0) assert.ok(seq > deltaSeqs[index - 1]!, `seq 必须严格递增: ${deltaSeqs.join(',')}`)
+      })
+      assert.equal(deltaSeqs[0], 1)
+      assert.ok(reader.frames.some(frame => frame.type === 'ticket.submitted'))
+
+      const late = await openEventsReader(paths.eventsSockPath)
+      const lateSnapshot = await late.waitFor(frame => frame.type === 'snapshot', 'late snapshot')
+      assert.equal(lateSnapshot.seq, deltaSeqs[deltaSeqs.length - 1])
+      assert.equal((lateSnapshot as { data: { tickets: unknown[] } }).data.tickets.length, 1)
+
+      assert.equal((await client.call('sa_status', { all: true })).tickets.length, 1, '断连后 Coordinator 仍可服务')
+      reader.socket.destroy()
+      half.socket.destroy()
+      late.socket.destroy()
+    } finally {
+      await coordinator.stop()
+    }
+    assert.equal(existsSync(paths.eventsSockPath), false, '停机必须移除 events.sock')
+  })
+})
+
+test('2. EventStreamServer：占用中拒绝重复绑定，慢连接被清理且不拖累其他订阅者', async () => {
+  await withTempDir(async dir => {
+    const socketPath = join(dir, 'e.sock')
+    const stream = new EventStreamServer({ socketPath, snapshotProvider: () => ({ ok: true }), maxBufferedBytes: 600 * 1024 })
+    await stream.start()
+    try {
+      const duplicate = new EventStreamServer({ socketPath, snapshotProvider: () => ({}) })
+      await assert.rejects(() => duplicate.start(), /已被其他进程占用/)
+
+      const fast = await openEventsReader(socketPath)
+      await fast.waitFor(frame => frame.type === 'snapshot', 'fast snapshot')
+      const slow = connect(socketPath)
+      slow.on('error', () => {})
+      await new Promise<void>(resolveFn => slow.once('connect', resolveFn))
+      slow.pause()
+      await waitUntil(() => stream.clientCount === 2, '两个订阅者')
+
+      const padding = 'x'.repeat(256 * 1024)
+      for (let i = 0; i < 40; i++) {
+        stream.publish('watchdog.tick', { i, padding })
+        await sleep(10)
+      }
+      await waitUntil(() => stream.clientCount === 1, '慢连接被清理')
+      await fast.waitFor(frame => frame.seq === 40, '快速订阅者收齐 40 帧')
+      assert.equal(fast.frames.filter(frame => frame.type === 'watchdog.tick').length, 40)
+      fast.socket.destroy()
+      slow.destroy()
+    } finally {
+      await stream.stop()
+    }
+    assert.equal(existsSync(socketPath), false)
+    assert.equal(stream.publish('watchdog.tick', {}), null)
+  })
+})
+
+test('3. 面板资源：text/html;profile=mcp-app、default-src none 且零外链，sa_open_panel 暴露 aux_pane/global 入口元数据', async () => {
+  await withTempDir(async dir => {
+    const { coordinator } = await startCoordinator(dir)
+    try {
+      const client = await openMcpClient(coordinator, { 'x-super-agent-surface': 'agy-app', 'x-super-agent-client-session': 'tab-meta' })
+      const listed = await client.request('resources/list')
+      assert.deepEqual(listed.result.resources.map((r: { uri: string; mimeType: string }) => [r.uri, r.mimeType]), [
+        [PANEL_URI, 'text/html;profile=mcp-app'],
+      ])
+      const read = await client.request('resources/read', { uri: PANEL_URI })
+      const content = read.result.contents[0] as { mimeType: string; text: string }
+      assert.equal(content.mimeType, 'text/html;profile=mcp-app')
+      assert.equal(content.text, renderPanelHtml())
+      assert.ok(Buffer.byteLength(content.text, 'utf8') < 10 * 1024 * 1024)
+
+      const html = content.text
+      assert.ok(html.includes(`default-src 'none'`))
+      for (const forbidden of [
+        /<script[^>]*\ssrc=/i, /<link\b/i, /@import/i, /url\(/i, /<iframe/i, /<img\b/i, /<form\b/i, /<base\b/i,
+        /\bfetch\(/, /XMLHttpRequest/, /WebSocket/, /EventSource/, /https?:\/\//i, /\beval\(/, /\binnerHTML\b/,
+      ]) {
+        assert.doesNotMatch(html, forbidden, `面板不得包含 ${forbidden}`)
+      }
+      assert.ok(html.includes('ui/initialize') && html.includes('ui/notifications/initialized'))
+
+      const tools = (await client.request('tools/list')).result.tools as { name: string; _meta?: any }[]
+      const openPanel = tools.find(tool => tool.name === 'sa_open_panel')!
+      assert.deepEqual(openPanel._meta, {
+        ui: { resourceUri: PANEL_URI, visibility: ['model', 'app'] },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: 'Super Agent' },
+            { type: 'global', title: 'Super Agent' },
+          ],
+        },
+      })
+      for (const name of ['sa_status', 'sa_read', 'sa_control', 'sa_resolve_attention']) {
+        assert.deepEqual(tools.find(tool => tool.name === name)!._meta.ui.visibility, ['model', 'app'])
+      }
+      const opened = await client.call('sa_open_panel', {})
+      assert.deepEqual(opened.tickets, [])
+      assert.deepEqual(opened.workspaces, [])
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('4. 默认装配（无注入适配器）可启停且 events.sock 随生命周期创建/移除', async () => {
+  await withTempDir(async dir => {
+    const paths = resolvePaths({ homeDir: join(dir, 'home') })
+    const coordinator = new CoordinatorServer({ paths })
+    await coordinator.start()
+    assert.ok(existsSync(paths.eventsSockPath))
+    const client = await openMcpClient(coordinator)
+    assert.deepEqual((await client.call('sa_status', { all: true })).pools.map((p: { poolKey: string }) => p.poolKey), ['agy-app', 'agy-cli', 'codex-cli'])
+    await coordinator.stop()
+    assert.equal(existsSync(paths.eventsSockPath), false)
+  })
+})
+
+class FakeElement {
+  readonly attrs: Record<string, string> = {}
+  readonly listeners = new Map<string, ((event: unknown) => void)[]>()
+  children: (FakeElement | string)[] = []
+  value = ''
+  checked = false
+  disabled = false
+  className = ''
+
+  constructor(readonly tagName: string) {}
+
+  setAttribute(name: string, value: unknown): void { this.attrs[name] = String(value) }
+  append(...nodes: (FakeElement | string)[]): void { this.children.push(...nodes) }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
+  }
+  fire(type: string): void { for (const listener of this.listeners.get(type) ?? []) listener({ target: this }) }
+  get textContent(): string {
+    return this.children.map(child => (typeof child === 'string' ? child : child.textContent)).join('')
+  }
+  set textContent(value: string) { this.children = value === '' ? [] : [value] }
+  find(predicate: (el: FakeElement) => boolean): FakeElement[] {
+    const hits: FakeElement[] = predicate(this) ? [this] : []
+    for (const child of this.children) if (typeof child !== 'string') hits.push(...child.find(predicate))
+    return hits
+  }
+  byAttr(name: string, value: string): FakeElement[] { return this.find(el => el.attrs[name] === value) }
+  options(): string[] { return this.find(el => el.tagName === 'option').map(el => el.textContent) }
+}
+
+interface RpcMessage { jsonrpc: string; id?: number; method?: string; params?: any }
+
+async function mountPanel(coordinator: CoordinatorServer, client: McpClient) {
+  const root = new FakeElement('main')
+  const rootStyle: Record<string, string> = {}
+  const outbound: RpcMessage[] = []
+  const toolCalls: { name: string; arguments: Record<string, unknown> }[] = []
+  const messageListeners: ((event: { data: unknown }) => void)[] = []
+  let inflight = 0
+
+  const deliver = (data: unknown) => { for (const listener of messageListeners) listener({ data }) }
+  const respond = async (message: RpcMessage) => {
+    inflight++
+    try {
+      if (message.method === 'ui/initialize') {
+        deliver({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            protocolVersion: message.params.protocolVersion,
+            hostCapabilities: { serverTools: {} },
+            hostContext: { theme: 'dark', styles: { variables: { '--color-background-primary': '#101010', 'not-a-var': 'x' } } },
+          },
+        })
+      } else if (message.method === 'tools/call') {
+        toolCalls.push(JSON.parse(JSON.stringify({ name: message.params.name, arguments: message.params.arguments })))
+        const payload = await client.request('tools/call', message.params)
+        deliver({ jsonrpc: '2.0', id: message.id, ...(payload.error ? { error: payload.error } : { result: payload.result }) })
+      } else if (message.method === 'com.google.antigravity/toggle-aux-pane') {
+        deliver({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } })
+      }
+    } finally {
+      inflight--
+    }
+  }
+
+  const sandbox = {
+    document: {
+      getElementById: () => root,
+      createElement: (tag: string) => new FakeElement(tag),
+      documentElement: { scrollHeight: 640, style: { setProperty: (key: string, value: string) => { rootStyle[key] = value } } },
+    },
+    window: {
+      parent: { postMessage: (message: RpcMessage) => { outbound.push(message); void respond(message) } },
+      addEventListener: (type: string, listener: (event: { data: unknown }) => void) => {
+        if (type === 'message') messageListeners.push(listener)
+      },
+    },
+    setInterval: () => 0,
+  }
+  const script = /<script>([\s\S]*)<\/script>/.exec(renderPanelHtml())![1]!
+  vm.runInNewContext(script, sandbox)
+
+  const settle = async () => {
+    for (let stable = 0; stable < 3;) {
+      await sleep(10)
+      stable = inflight === 0 ? stable + 1 : 0
+    }
+  }
+  await settle()
+  return { root, rootStyle, outbound, toolCalls, deliver, settle, coordinator }
+}
+
+test('5. 面板 SEP-1865 握手、(surface, workspace) 过滤、--all、无目录会话徽标、接管命令、控制/展开/Attention 审批与 Outbox 回执', async () => {
+  await withTempDir(async dir => {
+    const { coordinator, adapter } = await startCoordinator(dir)
+    const repo = join(dir, 'repo-board')
+    try {
+      const sseClient = await openMcpClient(coordinator, { 'x-super-agent-surface': 'agy-app', 'x-super-agent-client-session': 'tab-panel' })
+      const sse = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        headers: { Authorization: `Bearer ${coordinator.authToken}`, 'Mcp-Session-Id': sseClient.sessionId },
+      })
+      assert.equal(sse.status, 200)
+      const sseReader = sse.body!.getReader()
+      const sseChunks: string[] = []
+      void (async () => {
+        const decoder = new TextDecoder()
+        for (;;) {
+          const { value, done } = await sseReader.read().catch(() => ({ value: undefined, done: true }))
+          if (done) return
+          sseChunks.push(decoder.decode(value))
+        }
+      })()
+
+      const noWs = await submitTicket(sseClient, { surface: 'agy-app', clientSessionId: 'tab-panel', title: '无目录调研', workspace: NO_WORKSPACE })
+      const withWs = await submitTicket(sseClient, { surface: 'agy-app', clientSessionId: 'tab-panel', title: '有目录写入', workspace: repo, mode: 'write' })
+      const cliTicket = await submitTicket(await openMcpClient(coordinator), { surface: 'agy-cli', clientSessionId: 'cli-1', title: 'CLI 无目录单', workspace: NO_WORKSPACE })
+      assert.equal(noWs.workspace, NO_WORKSPACE)
+
+      const hostClient = await openMcpClient(coordinator)
+      const panel = await mountPanel(coordinator, hostClient)
+
+      assert.equal(panel.outbound[0]!.method, 'ui/initialize')
+      assert.equal(panel.outbound[0]!.params.appInfo.name, 'super-agent-panel')
+      assert.equal(typeof panel.outbound[0]!.params.protocolVersion, 'string')
+      assert.equal(panel.outbound[1]!.method, 'ui/notifications/initialized')
+      assert.equal(panel.outbound[1]!.id, undefined, 'initialized 为通知，不带 id')
+      assert.equal(panel.rootStyle['--color-background-primary'], '#101010')
+      assert.equal(panel.rootStyle['not-a-var'], undefined, '仅应用 -- 前缀的宿主样式变量')
+      assert.deepEqual(panel.toolCalls[0], { name: 'sa_status', arguments: {} })
+
+      const rowOf = (id: string) => panel.root.byAttr('data-ticket-id', id)[0]!
+      assert.equal(panel.root.byAttr('data-ticket-id', noWs.id).length, 1)
+      const noWsBadge = rowOf(noWs.id).byAttr('data-role', 'workspace')[0]!
+      assert.equal(noWsBadge.textContent, '无目录会话')
+      assert.match(noWsBadge.className, /nows/)
+      assert.equal(rowOf(noWs.id).byAttr('data-action', 'open-directory').length, 0, '无目录会话不得提供打开目录')
+      assert.equal(rowOf(cliTicket.id).byAttr('data-role', 'workspace')[0]!.textContent, '无目录会话')
+      assert.equal(rowOf(withWs.id).byAttr('data-role', 'workspace')[0]!.textContent, 'repo-board')
+      assert.equal(rowOf(withWs.id).byAttr('data-action', 'open-directory').length, 1)
+      assert.ok(!panel.root.textContent.includes(NO_WORKSPACE), '面板文本不得泄漏哨兵 sa:no-workspace')
+
+      const takeover = rowOf(noWs.id).byAttr('data-role', 'takeover')[0]!
+      assert.equal(takeover.textContent, `agy --conversation ${noWs.threadId}`)
+      assert.equal(rowOf(cliTicket.id).byAttr('data-role', 'takeover')[0]!.textContent, `agy --conversation ${cliTicket.threadId}`)
+
+      const surfaceSelect = panel.root.byAttr('data-role', 'surface-filter')[0]!
+      const workspaceSelect = () => panel.root.byAttr('data-role', 'workspace-filter')[0]!
+      assert.ok(workspaceSelect().options().includes('无目录会话'))
+      assert.ok(workspaceSelect().options().includes(repo))
+      assert.ok(!workspaceSelect().options().includes(NO_WORKSPACE))
+
+      workspaceSelect().value = NO_WORKSPACE
+      workspaceSelect().fire('change')
+      await panel.settle()
+      assert.deepEqual(panel.toolCalls.at(-1), { name: 'sa_status', arguments: { workspace: NO_WORKSPACE } })
+      assert.equal(panel.root.byAttr('data-ticket-id', withWs.id).length, 0)
+      assert.equal(panel.root.byAttr('data-ticket-id', noWs.id).length, 1)
+      assert.equal(panel.root.byAttr('data-ticket-id', cliTicket.id).length, 1)
+
+      surfaceSelect.value = 'agy-cli'
+      surfaceSelect.fire('change')
+      await panel.settle()
+      assert.deepEqual(panel.toolCalls.at(-1), { name: 'sa_status', arguments: { surface: 'agy-cli', workspace: NO_WORKSPACE } })
+      assert.deepEqual(panel.root.find(el => 'data-ticket-id' in el.attrs).map(el => el.attrs['data-ticket-id']), [cliTicket.id])
+
+      const allToggle = panel.root.byAttr('data-role', 'all-toggle')[0]!
+      allToggle.checked = true
+      allToggle.fire('change')
+      await panel.settle()
+      assert.deepEqual(panel.toolCalls.at(-1), { name: 'sa_status', arguments: { all: true } })
+      assert.equal(panel.root.find(el => 'data-ticket-id' in el.attrs).length, 3)
+
+      rowOf(withWs.id).byAttr('data-action', 'pause')[0]!.fire('click')
+      await panel.settle()
+      assert.equal(panel.toolCalls.at(-2)!.name, 'sa_control')
+      assert.equal(panel.toolCalls.at(-2)!.arguments.action, 'pause')
+      assert.ok(['pause_requested', 'paused'].includes(coordinator.domain.get(withWs.id)!.status))
+
+      rowOf(noWs.id).byAttr('data-action', 'expand')[0]!.fire('click')
+      await panel.settle()
+      assert.equal(panel.toolCalls.at(-1)!.name, 'sa_read')
+      assert.equal(panel.toolCalls.at(-1)!.arguments.ref, coordinator.domain.get(noWs.id)!.ref)
+      assert.ok(rowOf(noWs.id).byAttr('data-role', 'detail').length > 0)
+
+      const workerToken = workerTokenOf(adapter, noWs.assignmentId)
+      const approval = await callWorker(coordinator, workerToken, 'sa_worker_attention', {
+        kind: 'approval', prompt: '允许读取外部文档？', options: ['allow', 'deny'],
+      })
+      await waitUntil(() => sseChunks.join('').includes('允许读取外部文档？'), 'SSE 实时回执')
+      await waitUntil(() => coordinator.domain.store.listOutbox().some(item => item.status === 'sent' && item.text.includes('允许读取外部文档？')), 'Outbox 标记 sent')
+
+      panel.root.byAttr('data-action', 'refresh')[0]!.fire('click')
+      await panel.settle()
+      const attentionBox = panel.root.byAttr('data-attention-id', approval.id)[0]!
+      assert.ok(attentionBox.textContent.includes('允许读取外部文档？'))
+      const receipt = panel.root.find(el => 'data-outbox-status' in el.attrs && el.textContent.includes('允许读取外部文档？'))[0]!
+      assert.equal(receipt.attrs['data-outbox-status'], 'sent')
+
+      attentionBox.byAttr('data-action', 'allow')[0]!.fire('click')
+      await panel.settle()
+      assert.equal(coordinator.domain.store.getAttention(approval.id)?.status, 'resolved')
+      assert.equal(panel.root.byAttr('data-attention-id', approval.id).length, 0, '审批后看板移除该 Attention')
+
+      await coordinator.runDispatchTick()
+      const g2Ticket = coordinator.domain.get(noWs.id)!
+      const secondToken = workerTokenOf(adapter, g2Ticket.assignmentId!)
+      const question = await callWorker(coordinator, secondToken, 'sa_worker_attention', { kind: 'question', prompt: '输出语言？' })
+      panel.root.byAttr('data-action', 'refresh')[0]!.fire('click')
+      await panel.settle()
+      const questionBox = panel.root.byAttr('data-attention-id', question.id)[0]!
+      questionBox.byAttr('data-role', 'attention-reply')[0]!.value = '使用简体中文'
+      questionBox.byAttr('data-action', 'reply')[0]!.fire('click')
+      await panel.settle()
+      const resolvedQuestion = coordinator.domain.store.getAttention(question.id)!
+      assert.equal(resolvedQuestion.status, 'resolved')
+      assert.ok(JSON.stringify(resolvedQuestion.response).includes('使用简体中文'))
+
+      panel.deliver({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { tickets: [], pools: [], attentions: [], outbox: [], workspaces: [] } } })
+      assert.equal(panel.root.find(el => 'data-ticket-id' in el.attrs).length, 0, '宿主 tool-result 通知应直接驱动渲染')
+      await sseReader.cancel().catch(() => {})
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('6. 终端观察器渲染：无目录会话标签与筛选、接管命令，watch 持续流只读订阅增量', async () => {
+  assert.equal(formatWorkspaceLabel(NO_WORKSPACE), '无目录会话')
+  assert.equal(formatWorkspaceLabel('/work/projects/alpha'), 'alpha')
+  assert.equal(buildTakeoverCommand('codex-cli', 'thr-1'), 'codex resume thr-1')
+  assert.equal(buildTakeoverCommand('agy-app', 'conv-1'), 'agy --conversation conv-1')
+  assert.equal(buildTakeoverCommand('agy-cli', 'bad id; rm'), null)
+  assert.equal(buildTakeoverCommand('agy-cli', null), null)
+
+  const snapshot: BoardSnapshot = {
+    pools: [{ poolKey: 'agy-app', maxWorkers: 8, activeSlots: 1, queuedCount: 0, rateLimited: false }],
+    tickets: [
+      { id: 'T-01', poolKey: 'agy-app', surface: 'agy-app', workspace: NO_WORKSPACE, title: '调研', status: 'running', threadId: 'conv-9' },
+      { id: 'T-02', poolKey: 'codex-cli', surface: 'codex-cli', workspace: '/work/alpha', title: '实现', status: 'waiting', threadId: 'thr-9' },
+    ],
+    attentions: [{ id: 'A-1', ticketId: 'T-02', kind: 'approval', prompt: '批准？' }],
+    outbox: [],
+  }
+  const board = formatStatusBoard(snapshot, { seq: 7 })
+  assert.ok(board.includes('无目录会话') && board.includes('alpha'))
+  assert.ok(!board.includes(NO_WORKSPACE))
+  assert.ok(board.includes('接管: agy --conversation conv-9') && board.includes('接管: codex resume thr-9'))
+  assert.ok(board.includes('A-1'))
+
+  const onlyNoWs = formatStatusBoard(snapshot, { filter: { workspace: NO_WORKSPACE } })
+  assert.ok(onlyNoWs.includes('T-01') && !onlyNoWs.includes('T-02') && !onlyNoWs.includes('A-1'))
+
+  await withTempDir(async dir => {
+    const { coordinator, paths } = await startCoordinator(dir)
+    const controller = new AbortController()
+    let output = ''
+    try {
+      const watching = runWatchObserver({
+        socketPath: paths.eventsSockPath,
+        out: { write: chunk => { output += chunk } },
+        signal: controller.signal,
+        retryMs: 20,
+      })
+      await waitUntil(() => output.includes('Super Agent 看板'), '初始快照渲染')
+      const client = await openMcpClient(coordinator)
+      await submitTicket(client, { surface: 'agy-cli', clientSessionId: 'cli-w', title: '观察器增量', workspace: NO_WORKSPACE })
+      await waitUntil(() => output.includes('ticket.submitted') && output.includes('观察器增量'), '增量帧渲染')
+      assert.ok(output.includes('无目录会话') && !output.includes(NO_WORKSPACE))
+      controller.abort()
+      await watching
+    } finally {
+      await coordinator.stop()
+    }
+  })
+
+  await withTempDir(async dir => {
+    const missing = join(dir, 'nope.sock')
+    await assert.rejects(() => runWatchObserver({ socketPath: missing, once: true, out: { write: () => {} } }))
+  })
+})
+
+test('7. CLI 真实入口：watch --once、status 对齐无目录/接管字段、rex --dry-run 与 rex 垫片（不触碰真实 Rex）', async () => {
+  await withTempDir(async dir => {
+    const { coordinator, homeDir } = await startCoordinator(dir)
+    const cliBin = resolve(process.cwd(), 'bin/super-agent.mjs')
+    try {
+      const client = await openMcpClient(coordinator)
+      const noWs = await submitTicket(client, { surface: 'agy-app', clientSessionId: 'cli-tab', title: 'CLI 无目录', workspace: NO_WORKSPACE })
+      await submitTicket(client, { surface: 'agy-app', clientSessionId: 'cli-tab', title: 'CLI 有目录', workspace: join(dir, 'repo-cli'), mode: 'write' })
+
+      const { stdout: once } = await execFile(cliBin, ['watch', '--once', '--home', homeDir], { encoding: 'utf8' })
+      assert.ok(once.includes('Super Agent 看板'))
+      assert.ok(once.includes(noWs.id) && once.includes('无目录会话') && once.includes('repo-cli'))
+      assert.ok(!once.includes(NO_WORKSPACE))
+      assert.ok(once.includes(`接管: agy --conversation ${noWs.threadId}`))
+
+      const { stdout: onlyNoWs } = await execFile(cliBin, ['watch', '--once', '--no-workspace', '--home', homeDir], { encoding: 'utf8' })
+      assert.ok(onlyNoWs.includes('无目录会话') && !onlyNoWs.includes('repo-cli'))
+
+      const { stdout: statusOut } = await execFile(cliBin, ['status', '--no-workspace', '--home', homeDir], { encoding: 'utf8' })
+      const status = JSON.parse(statusOut) as { tickets: { workspaceLabel: string; takeoverCommand: string | null; workspace: string }[] }
+      assert.equal(status.tickets.length, 1)
+      assert.equal(status.tickets[0]!.workspace, NO_WORKSPACE)
+      assert.equal(status.tickets[0]!.workspaceLabel, '无目录会话')
+      assert.equal(status.tickets[0]!.takeoverCommand, `agy --conversation ${noWs.threadId}`)
+
+      await assert.rejects(() => execFile(cliBin, ['watch', '--once', '--no-workspace', '--workspace', dir, '--home', homeDir]))
+
+      const { stdout: usageOut } = await execFile(cliBin, ['--help'], { encoding: 'utf8' })
+      assert.ok(usageOut.includes('watch') && usageOut.includes('rex') && !usageOut.includes('待落地'))
+
+      const { stdout: newDry } = await execFile(cliBin, ['rex', '--dry-run', '--home', homeDir], {
+        encoding: 'utf8',
+        env: { ...process.env, REX_BLOCK: '' },
+      })
+      const newPlan = JSON.parse(newDry) as { dryRun: boolean; mode: string; command: string[] }
+      assert.equal(newPlan.dryRun, true)
+      assert.equal(newPlan.mode, 'new')
+      assert.deepEqual(newPlan.command.slice(0, 4), ['rex', 'new', 'super-agent', '--'])
+      assert.deepEqual(newPlan.command.slice(-3), ['watch', '--home', homeDir])
+
+      const { stdout: splitDry } = await execFile(cliBin, ['rex', '--dry-run', '--home', homeDir], {
+        encoding: 'utf8',
+        env: { ...process.env, REX_BLOCK: 'blk-42' },
+      })
+      const splitPlan = JSON.parse(splitDry) as { mode: string; command: string[] }
+      assert.equal(splitPlan.mode, 'split')
+      assert.deepEqual(splitPlan.command.slice(0, 6), ['rex', 'split', '-b', 'blk-42', '--split=right', '--focus=false'])
+
+      const argsFile = join(dir, 'rex-args.txt')
+      const shim = join(dir, 'rex-shim.sh')
+      writeFileSync(shim, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\n`)
+      chmodSync(shim, 0o755)
+      const { stdout: shimOut } = await execFile(cliBin, ['rex', '--home', homeDir], {
+        encoding: 'utf8',
+        env: { ...process.env, REX_BLOCK: 'blk-7', SUPER_AGENT_REX_BIN: shim },
+      })
+      assert.equal((JSON.parse(shimOut) as { dryRun: boolean }).dryRun, false)
+      const shimArgs = readFileSync(argsFile, 'utf8').trim().split('\n')
+      assert.deepEqual(shimArgs.slice(0, 6), ['split', '-b', 'blk-7', '--split=right', '--focus=false', '--'])
+      assert.ok(shimArgs.includes('watch') && shimArgs.includes(homeDir))
+
+      const direct = await launchRexObserver({ dryRun: true, env: {}, observerCommand: ['obs', 'watch'] })
+      assert.deepEqual(direct.command, ['rex', 'new', 'super-agent', '--', 'obs', 'watch'])
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})

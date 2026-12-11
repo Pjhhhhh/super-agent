@@ -450,4 +450,7 @@ test('5. 有序完工门禁 ([1] CAS -> [2] confirmQuiescence -> [3] LandingGate
 
 import './coordinator-mcp-cli.test.ts'
 import './watchdog.test.ts'
-
+import './codex-adapter.test.ts'
+import './agy-adapters.test.ts'
+import './worktree-forge.test.ts'
+import './observer-panel.test.ts'
