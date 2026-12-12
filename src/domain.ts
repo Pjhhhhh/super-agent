@@ -1768,10 +1768,13 @@ export class Domain {
             && ['completed', 'failed', 'paused', 'waiting'].includes(row.status)
             && !this.activeHandle(row)
           if (canResume) {
+            const nextVersion = row.requirementsVersion + 1
+            this.appendRequirement(row.id, { version: nextVersion, triggerId: trigger.id, mode: row.accessMode })
             this.ensurePendingAssignmentForResume(core, '订阅 Thread 收到新事件自动唤醒')
             this.store.updateTicketIndex({
               ...row,
               status: 'queued',
+              requirementsVersion: nextVersion,
               waitReason: null,
               summary: null,
               latestReportId: null,
