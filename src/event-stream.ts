@@ -13,6 +13,7 @@ export const STREAM_EVENT_TYPES = [
   'worker.usage',
   'policy.updated',
   'router.updated',
+  'event.ingested',
   'watchdog.tick',
   'dispatch.tick',
 ] as const

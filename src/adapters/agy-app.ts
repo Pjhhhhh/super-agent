@@ -110,7 +110,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
   private readonly fetchImpl: typeof fetch
   private readonly quiescencePollMs: number
   private readonly quiescenceTimeoutMs: number
-  private readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
+  private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   private readonly transcriptBrainDir: string
   private readonly autoArchive: boolean
 
@@ -121,6 +121,14 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     this.onTokenUsage = options.onTokenUsage
     this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(homedir(), '.gemini', 'antigravity', 'brain')
     this.autoArchive = options.autoArchive ?? true
+  }
+
+  hasExplicitTokenUsageCallback(): boolean {
+    return this.onTokenUsage !== undefined
+  }
+
+  setTokenUsageCallback(cb: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void): void {
+    this.onTokenUsage = cb
   }
 
   private transcriptPathFor(hostSessionId: string): string | null {

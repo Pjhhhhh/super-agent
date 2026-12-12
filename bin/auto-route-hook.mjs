@@ -521,6 +521,29 @@ async function runHook() {
     })
   }
 
+  const isPromptTurn = (host === 'agy' && event === 'PreInvocation' && Number(input.invocationNum ?? 0) === 0)
+    || (host === 'codex' && event === 'UserPromptSubmit')
+  const fastFollowMatch = isPromptTurn ? promptText.match(/^\/(?:sa-follow|t)\s+(T-\d+)\s+([\s\S]+)$/i) : null
+  if (fastFollowMatch) {
+    const ticketId = fastFollowMatch[1].toUpperCase()
+    const followText = fastFollowMatch[2].trim()
+    const daemon = readLiveDaemon(homeDir)
+    if (daemon && followText) {
+      const res = await postCoordinator(daemon, '/events', {
+        source: 'local',
+        thread: `local:${ticketId}`,
+        workspace,
+        text: followText,
+        human: true,
+      }, 1500)
+      if (res && res.route === 'fast_path_direct') {
+        return formatHostOutput(host, event, {
+          context: `[Super Agent Fast Path 直通] 已通过 Thread 订阅直接将补充指令送达工单 ${ticketId}（绕过 Router，0 拆单开销）。请向用户一句话确认已直通工单 ${ticketId} 并直接结束本轮，不要调用任何其他工具。`,
+        })
+      }
+    }
+  }
+
   const policy = loadPolicy(homeDir)
   const effectiveMode = resolveEffectiveMode(policy, surface)
   if (effectiveMode !== 'auto-route') {

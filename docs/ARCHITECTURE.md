@@ -88,11 +88,12 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
 - **本机目录布局、`SUN_LEN` 短路径 Socket 与统一 CLI**：
   - `$SUPER_AGENT_HOME` 默认 `~/.local/state/super-agent/`（`0700`）；配置文件位于 `~/.config/super-agent/settings.json`（`0600`）。
   - `events.sock` 与 `codex.sock` 统一置于 `${TMPDIR:-/tmp}/sa-<uid>-<homeHash8>/`（`0700`，路径严格低于 80 字节，规避 macOS 104 字节 `SUN_LEN` 限制）。
-  - 主命令固定为 `super-agent`，覆盖 `daemon`、`install-launchd`、`install-hooks`、`on|off|policy`、`watchdog --once`、`status [--all]`、`read <ref>`、`pause|cancel|resume`、`approve`、`rex` 与 `worker-progress|worker-attention|worker-report`。
+  - 主命令固定为 `super-agent`，覆盖 `daemon`、`install-launchd`、`install-hooks`、`on|off|policy`、`watchdog --once`、`status [--all]`、`read <ref>`、`pause|cancel|resume`、`approve`、`event`、`subscribe|unsubscribe`、`await-outbox`、`rex` 与 `worker-progress|worker-attention|worker-report`。
 - **环回 Streamable HTTP MCP 拓扑、桥接与鉴权规则**：
   - **单进程服务与多路复用桥接**：由 `launchd` 保活单个 `Coordinator` 进程，在 `http://127.0.0.1:<port>` 提供 Streamable HTTP MCP；URL 直连宿主直接接入，stdio 宿主通过多路复用 `bin/router-mcp-bridge.mjs`（按 `mtimeMs` 缓存 `daemon.json` 与 `auth.token`，401 或网络错误时主动失效重试）转发并支持 `notifications/cancelled` 并发取消。
   - **双端点分权与 HTTP 安全校验**：
-    - `/mcp`：暴露只读 `Router` 工具与面板资源 `ui://super-agent/panel.html`，强制校验 `Authorization: Bearer <auth.token>`、`Host === 127.0.0.1:<port>` 与本地 `Origin` 白名单。
+    - `/mcp`：暴露只读 `Router` 工具（含 `sa_subscribe` 与 `sa_submit.threads`）与面板资源 `ui://super-agent/panel.html`，强制校验 `Authorization: Bearer <auth.token>`、`Host === 127.0.0.1:<port>` 与本地 `Origin` 白名单。
+    - `/events`：接收外部或 Hook（如 `/t <ticketId>`）投递的 `Trigger` 事件；命中已订阅 `Thread` 时走 **Fast Path** 直接推入或唤醒对应 `Worker`（0 `Router` Token），未订阅事件走 **Slow Path** 写入在线 `Router` 的 `Outbox` 待评估。
     - `/router/heartbeat`：供双宿主本地 Hook 同步 `Router` 会话状态与增量 Token 用量，并内联返还活跃工单、挂起 `Attention` 与顺风车 `Outbox`。
     - `/mcp/worker`：仅暴露 `sa_worker_progress`、`sa_worker_attention`、`sa_worker_report`，硬绑定 `(ticketId, assignmentId, generation)` 短期令牌（通过 `0600` 凭证文件传递），`generation` 终止即吊销。
   - **会话绑定与同 UID 边界**：`ChannelRef` 绑定 `{ source: "local:<surface>", thread: "<clientSessionId>", address: { surface, clientSessionId, workspace } }`，守护重启返回 HTTP `404` 触发重握防串台。边界声明：`CodexAppServerAdapter` 通过 Seatbelt 阻断读取 `auth.token`；共享同 UID 的 `AgyAppAdapter` 与未沙箱化本地构建脚本处于同一用户安全域内。
