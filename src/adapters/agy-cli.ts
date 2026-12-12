@@ -252,7 +252,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private readonly stopGraceMs: number
   private readonly transcriptBrainDir: string
   private verifyingCheck?: (assignmentId: string) => boolean
-  private readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
+  private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
 
   constructor(private readonly options: AgyCliAdapterOptions) {
     this.agyBin = options.agyBin ?? 'agy'
@@ -272,6 +272,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   setVerifyingCheck(check: (assignmentId: string) => boolean): void {
     this.verifyingCheck = check
+  }
+
+  hasExplicitTokenUsageCallback(): boolean {
+    return this.onTokenUsage !== undefined
+  }
+
+  setTokenUsageCallback(cb: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void): void {
+    this.onTokenUsage = cb
   }
 
   private writeJsonRpc(session: ManagedAgyCliSession, payload: Record<string, unknown>): void {
@@ -380,9 +388,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
-  private syncTranscriptUsage(assignmentId: string, generation: number, hostSessionId: string): void {
+  private syncTranscriptUsage(assignmentId: string, generation: number, hostSessionId: string): boolean {
     const session = this.sessions.get(assignmentId)
-    if (session?.protocolUsageReported || !hostSessionId) return
+    if (session?.protocolUsageReported) return true
+    if (!hostSessionId) return false
     const usage = readAgyTranscriptUsage({
       brainDir: this.transcriptBrainDir,
       conversationId: hostSessionId,
@@ -390,7 +399,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     })
     if (usage) {
       this.onTokenUsage?.(assignmentId, generation, usage)
+      return true
     }
+    return false
   }
 
   private handleInboundLine(session: ManagedAgyCliSession, line: string): void {
@@ -713,11 +724,17 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
     const pgid = handle.pgid
     if (!pgid || pgid <= 0) {
-      this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
+      if (!this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)) {
+        await sleep(150)
+        this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
+      }
       return { quiescent: true }
     }
     if (!isPgidAlive(pgid)) {
-      this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
+      if (!this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)) {
+        await sleep(150)
+        this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
+      }
       this.sessions.delete(handle.assignmentId)
       return { quiescent: true }
     }

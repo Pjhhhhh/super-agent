@@ -39,7 +39,7 @@
 - **3.3 上下文组织（`Inline & Spill` 与链式召回）**：把有限上下文窗口当作 Cache 管理——近期高频关联信息（ID、前后相邻消息/摘要）直接 **Inline** 进上下文省去往返，超长或低频内容 **Spill** 到窗口外仅留引用，沿 `Trigger → Thread → Worker → Report` 引用图逐跳**链式召回（Chain of Recall）**。
 - **3.4 提前行动（Speculative Execution）**：基于环境信号在后台静默复现与尝试修复，确认有价值才交付、否则保持安静，用后台算力换取人类注意力。
 - **本项目对照**：
-  - 沿用 `vendor/deepseek/core/` 的 `Intake`（`Trigger`/`Thread`）、`Evals`（确定性 `Gate` + 语义 `Assessment` → `Decision` / `Mandate`）与 `Subscription` 扇出模型。
+  - 沿用 `vendor/deepseek/core/` 的 `Intake`（`Trigger`/`Thread`）、`Evals`（确定性 `Gate` + 语义 `Assessment` → `Decision` / `Mandate`）与 `Subscription` 扇出模型，并通过 `POST /events`、`sa_submit.threads`、`sa_subscribe`、`super-agent event` 与 Hook `/t <ticketId>` 落地 **Fast Path 订阅直通**（同 `Thread` 事件直接推入或唤醒对应 `Worker`，0 `Router` Token）与 **Slow Path 落盘通知**。
   - [http-mcp.ts](../../src/http-mcp.ts) 与 [domain.ts](../../src/domain.ts) 通过 `TicketSummaryView`、`compactTicketForRouter` 与 `compactOutboxForRouter` 在控制面与回调面（含 `sa_status`、`sa_worker_progress`、`sa_worker_report`）仅内联紧凑摘要（省略长 `instructions` 原文，防止触发宿主大体积落盘导致二次读取），完整需求、报告与证据通过 `Domain.read(ref, { offset, limit })`（`sa_read`）链式分页展开。
   - 原文 3.4 的“远端静默投机执行”在本项目中当前列为未启用可选扩展方向。
 

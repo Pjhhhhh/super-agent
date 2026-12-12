@@ -155,6 +155,19 @@ const topicThread = (workspace: string, topic: string): ThreadRef => ({
   source: 'local-event',
   id: key(workspace, topic),
 })
+
+export function parseThreadRef(raw: string): ThreadRef {
+  if (typeof raw !== 'string') throw new Error('thread 必须为字符串')
+  const trimmed = raw.trim()
+  const idx = trimmed.indexOf(':')
+  if (idx <= 0 || idx === trimmed.length - 1) {
+    throw new Error(`无效的 thread 格式（须为 source:id，如 github:owner/repo#42）: ${raw}`)
+  }
+  const source = trimmed.slice(0, idx).trim()
+  const id = trimmed.slice(idx + 1).trim()
+  if (!source || !id) throw new Error(`无效的 thread 格式: ${raw}`)
+  return { source, id }
+}
 const ticketRef = (id: string) => `ticket:${id}`
 const eventRef = (id: string) => `event:${id}`
 const reportRef = (id: string) => `report:${id}`
@@ -702,6 +715,7 @@ export class Domain {
     tasks: readonly TaskInput[]
     channel?: ChannelContext
     eventRef?: string
+    threads?: readonly string[]
   }): TicketView[] {
     const surface = input.channel ? parsePoolKey(input.channel.surface, 'surface') : this.settings.defaultSurface
     const workspaceDir = this.resolveSubmitWorkspace(input.workspace)
@@ -757,6 +771,7 @@ export class Domain {
           at: this.now(),
         }, [])
       }
+      const submitThreads = (input.threads ?? []).map(parseThreadRef)
       return this.createTickets({
         workspaceDir,
         repoCommonDir,
@@ -766,6 +781,7 @@ export class Domain {
         surface,
         clientSessionId,
         channelRef,
+        extraThreads: submitThreads,
       })
     })
     return ids.map(id => this.view(this.requireTicket(id)))
@@ -790,6 +806,7 @@ export class Domain {
     surface,
     clientSessionId,
     channelRef,
+    extraThreads = [],
   }: {
     workspaceDir: string
     repoCommonDir: string
@@ -799,6 +816,7 @@ export class Domain {
     surface: PoolKey
     clientSessionId: string
     channelRef: ChannelRef
+    extraThreads?: readonly ThreadRef[]
   }): string[] {
     if (!Array.isArray(tasks) || !tasks.length) throw new Error('至少需要一项工作')
     const firstSeq = this.store.nextTicketSeq()
@@ -889,18 +907,27 @@ export class Domain {
     for (const [index, entry] of parsedTasks.entries()) {
       const id = ids[index]!
       const thread = localThread(id)
+      const taskThreads = (entry.task.threads ?? []).map(parseThreadRef)
+      const allThreads = [thread, ...extraThreads, ...taskThreads].filter((ref, pos, arr) =>
+        arr.findIndex(item => item.source === ref.source && item.id === ref.id) === pos,
+      )
       const text = entry.task.instructions === event?.text ? '' : entry.task.instructions
       const trigger = this.makeTrigger({
         id: key('split', eventId, id),
-        threads: [thread],
+        threads: allThreads,
         text,
         eventId,
         human: !precheck,
         channel: channelRef,
       })
       const existingThreads = this.store.getDoc<string[]>('event_threads', eventId) ?? []
-      if (!existingThreads.includes(threadKey(thread))) {
-        this.store.saveDoc('event_threads', eventId, [...existingThreads, threadKey(thread)])
+      const updatedThreads = [...existingThreads]
+      for (const ref of allThreads) {
+        const tk = threadKey(ref)
+        if (!updatedThreads.includes(tk)) updatedThreads.push(tk)
+      }
+      if (updatedThreads.length !== existingThreads.length) {
+        this.store.saveDoc('event_threads', eventId, updatedThreads)
       }
       this.engine.receive(trigger)
       const decision = this.engine.decide(trigger.id, {
@@ -1604,6 +1631,187 @@ export class Domain {
       return ticketId
     })
     return this.view(this.requireTicket(ticketId))
+  }
+
+  subscribeThread({
+    opId,
+    ticketId,
+    thread,
+    contextOnly = false,
+  }: {
+    opId: string
+    ticketId: string
+    thread: string
+    contextOnly?: boolean
+  }): { readonly ticketId: string; readonly threadKey: string; readonly contextOnly: boolean } {
+    const ref = parseThreadRef(thread)
+    const initial = this.requireTicket(ticketId)
+    return this.operation(opId, `subscribe:${initial.id}:${threadKey(ref)}`, () => {
+      const row = this.requireTicket(initial.id)
+      if (TERMINAL_STATUSES.has(row.status) && row.status !== 'completed') {
+        throw new Error(`工单 ${row.id} 当前状态 (${row.status}) 不支持绑定 Thread`)
+      }
+      if (contextOnly) {
+        this.engine.followForContext(row.coreId, ref)
+      } else {
+        this.engine.bindThread(row.coreId, ref, false)
+      }
+      return {
+        ticketId: row.id,
+        threadKey: threadKey(ref),
+        contextOnly,
+      }
+    })
+  }
+
+  unsubscribeThread({
+    opId,
+    thread,
+    ticketId,
+    reason,
+  }: {
+    opId: string
+    thread: string
+    ticketId?: string
+    reason?: string
+  }): { readonly threadKey: string; readonly ticketId: string | null; readonly unsubscribed: boolean } {
+    const ref = parseThreadRef(thread)
+    const normalizedKey = threadKey(ref)
+    return this.operation(opId, `unsubscribe:${ticketId ?? 'all'}:${normalizedKey}`, () => {
+      if (ticketId) {
+        const row = this.requireTicket(ticketId)
+        this.engine.markUnrelated(row.coreId, normalizedKey, reason?.trim() || '用户取消订阅')
+        return { threadKey: normalizedKey, ticketId: row.id, unsubscribed: true }
+      }
+      const unsubscribed = this.engine.unsubscribe(normalizedKey)
+      return { threadKey: normalizedKey, ticketId: null, unsubscribed }
+    })
+  }
+
+  ingestEvent(input: {
+    opId: string
+    source: string
+    thread: string
+    workspace?: string
+    text: string
+    human?: boolean
+    actorId?: string
+    metadata?: Record<string, unknown>
+  }): {
+    readonly route: 'fast_path_direct' | 'slow_path_router' | 'duplicate' | 'filtered'
+    readonly eventRef: string
+    readonly threadKey: string
+    readonly fanoutTicketIds: readonly string[]
+  } {
+    requiredText(input.source, 'source')
+    requiredText(input.text, 'text')
+    const ref = parseThreadRef(input.thread)
+    const normalizedThreadKey = threadKey(ref)
+    const resolvedWorkspace = input.workspace?.trim()
+      ? this.resolveSubmitWorkspace(input.workspace)
+      : NO_WORKSPACE_SCOPE
+
+    return this.operation(input.opId, `ingest:${input.source}:${normalizedThreadKey}`, () => {
+      const eventId = key('evt', input.opId)
+      const at = this.now()
+      const human = input.human !== false
+      const trigger: Trigger = {
+        id: key('trigger', eventId),
+        source: input.source.trim(),
+        threads: [ref],
+        text: input.text,
+        human,
+        at,
+        actor: {
+          source: input.source.trim(),
+          id: input.actorId?.trim() || (human ? 'owner' : 'bot'),
+        },
+        addressed: 'direct',
+        meta: {
+          eventId,
+          ...(input.metadata ?? {}),
+        },
+      }
+      this.saveEventRecord({
+        id: eventId,
+        workspace: resolvedWorkspace,
+        source: 'event',
+        summary: bounded(input.text),
+        text: input.text,
+        triggerId: trigger.id,
+        at,
+      }, [ref])
+
+      const received = this.engine.receive(trigger)
+      if (received === 'duplicate' || received === 'filtered') {
+        return {
+          route: received,
+          eventRef: eventRef(eventId),
+          threadKey: normalizedThreadKey,
+          fanoutTicketIds: [],
+        }
+      }
+
+      const disposition = this.store.triggers.disposition(trigger.id)
+      const fanoutCoreIds = disposition?.fanout ?? []
+      if (fanoutCoreIds.length > 0) {
+        const allRows = this.store.listTicketIndices()
+        const byCoreId = new Map(allRows.map(row => [row.coreId, row]))
+        const fanoutTicketIds: string[] = []
+        for (const coreId of fanoutCoreIds) {
+          const row = byCoreId.get(coreId)
+          if (!row) continue
+          fanoutTicketIds.push(row.id)
+          const core = this.coreTicket(row)
+          const canResume = human
+            && core.ended?.by !== 'human'
+            && ['completed', 'failed', 'paused', 'waiting'].includes(row.status)
+            && !this.activeHandle(row)
+          if (canResume) {
+            this.ensurePendingAssignmentForResume(core, '订阅 Thread 收到新事件自动唤醒')
+            this.store.updateTicketIndex({
+              ...row,
+              status: 'queued',
+              waitReason: null,
+              summary: null,
+              latestReportId: null,
+              updatedAt: at,
+            })
+          }
+        }
+        return {
+          route: 'fast_path_direct',
+          eventRef: eventRef(eventId),
+          threadKey: normalizedThreadKey,
+          fanoutTicketIds,
+        }
+      }
+
+      const routerSessions = this.store.listRouterSessions()
+        .filter(s => resolvedWorkspace === NO_WORKSPACE_SCOPE || s.workspaceDir === resolvedWorkspace)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      const targetRouter = routerSessions.find(s => s.status === 'active')
+        ?? routerSessions[0]
+        ?? this.store.listRouterSessions().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+      if (targetRouter) {
+        this.store.enqueueOutbox({
+          id: key('slow-event', eventId),
+          channel: buildChannelRef({
+            surface: targetRouter.surface,
+            clientSessionId: targetRouter.clientSessionId,
+          }, targetRouter.workspaceDir),
+          kind: 'notice',
+          text: `[新事件待评估] ${eventRef(eventId)} (${normalizedThreadKey}): ${bounded(input.text, 120)}（可调用 sa_submit 关联 eventRef 或 sa_read 展开）`,
+        }, true)
+      }
+
+      return {
+        route: 'slow_path_router',
+        eventRef: eventRef(eventId),
+        threadKey: normalizedThreadKey,
+        fanoutTicketIds: [],
+      }
+    })
   }
 
   control({ opId, id, action }: { opId: string; id: string; action: ControlAction }): TicketView {

@@ -142,6 +142,12 @@ const ROUTER_TOOLS = [
           description: '发起端标识（未设置 x-super-agent-surface 头时必传）',
         },
         clientSessionId: { type: 'string' },
+        eventRef: { type: 'string', description: '可选：关联的本机待评估事件引用（event:<id>）' },
+        threads: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：建单并自动订阅的 Thread 列表（如 github:owner/repo#42、topic:auth），后续同 Thread 事件将 Fast Path 直通该 Worker',
+        },
         tasks: {
           type: 'array',
           description: '待派发的子任务列表',
@@ -174,6 +180,11 @@ const ROUTER_TOOLS = [
                 enum: ['local_only', 'push_pr', 'auto_merge_authorized'],
                 description: 'Git 交付策略',
               },
+              threads: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '可选：该子任务单独订阅的 Thread 列表（source:id）',
+              },
             },
           },
         },
@@ -193,6 +204,22 @@ const ROUTER_TOOLS = [
         mode: { type: 'string', enum: ['live_read', 'exclusive_exec', 'write', 'read'] },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'sa_subscribe',
+    description: '为工单订阅或退订外部/话题 Thread（如 github:owner/repo#42、topic:auth），支持后续同 Thread 事件 Fast Path 直通 Worker',
+    inputSchema: {
+      type: 'object',
+      required: ['action', 'thread'],
+      properties: {
+        opId: { type: 'string' },
+        action: { type: 'string', enum: ['subscribe', 'unsubscribe'] },
+        ticketId: { type: 'string', description: 'subscribe 时必传；unsubscribe 时可选（省略则退订该 Thread 下全部工单）' },
+        thread: { type: 'string', description: 'Thread 标识（source:id 格式）' },
+        contextOnly: { type: 'boolean', description: 'subscribe 时可选：仅作只读上下文订阅（默认 false）' },
+        reason: { type: 'string', description: 'unsubscribe 时可选退订原因' },
       },
     },
   },
@@ -527,6 +554,9 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     const mode: AccessMode | 'read' = obj.mode === 'read' ? 'read' : parseAccessMode(obj.mode ?? 'live_read')
     const role = obj.role === 'analysis' ? 'analysis' : parseAgentRole(obj.role ?? 'worker')
     const gitDeliveryMode = obj.gitDeliveryMode !== undefined ? parseGitDeliveryMode(obj.gitDeliveryMode) : undefined
+    const threads = Array.isArray(obj.threads)
+      ? obj.threads.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      : undefined
     return {
       ...(typeof obj.key === 'string' ? { key: obj.key } : {}),
       title: String(obj.title ?? ''),
@@ -537,6 +567,7 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
       ...(targetPool !== undefined ? { targetPool } : {}),
       ...(obj.isolateWorktree !== undefined ? { isolateWorktree: obj.isolateWorktree } : {}),
       ...(gitDeliveryMode !== undefined ? { gitDeliveryMode } : {}),
+      ...(threads !== undefined ? { threads } : {}),
     }
   })
 }
@@ -645,6 +676,15 @@ export class CoordinatorServer {
     }
     if ((adapter instanceof AgyCliAdapter || adapter instanceof CodexAppServerAdapter) && !adapter.hasExplicitVerifyingCheck()) {
       adapter.setVerifyingCheck(check)
+    }
+    if (
+      (adapter instanceof AgyCliAdapter || adapter instanceof AgyAppAdapter || adapter instanceof CodexAppServerAdapter)
+      && !adapter.hasExplicitTokenUsageCallback()
+    ) {
+      adapter.setTokenUsageCallback((assignmentId, generation, usage) => {
+        const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
+        if (updated) this.notifyChange('worker.usage', updated)
+      })
     }
   }
 
@@ -1051,6 +1091,10 @@ export class CoordinatorServer {
       await this.handlePolicyEndpoint(req, res)
       return
     }
+    if (urlPath === '/events') {
+      await this.handleEventsEndpoint(req, res)
+      return
+    }
     if (urlPath === '/watchdog/once') {
       if (req.method !== 'POST') {
         sendJson(res, 405, { error: 'Watchdog 端点仅接受 POST' })
@@ -1425,13 +1469,17 @@ export class CoordinatorServer {
       }
     }
     for (const ticket of this.domain.store.listTicketIndices()) {
-      if (ticket.status !== 'running' && ticket.status !== 'waiting') continue
+      const isActive = ticket.status === 'running' || ticket.status === 'waiting'
+      const updatedMs = Date.parse(ticket.updatedAt)
+      const isRecentMissing = !isActive && Number.isFinite(updatedMs) && (nowMs - updatedMs) <= 300_000
+      if (!isActive && !isRecentMissing) continue
       if (!ticket.activeAssignmentId) continue
       const handle = this.domain.store.getWorkerHandle(ticket.activeAssignmentId)
       if (!handle || (handle.adapter !== 'agy-app' && handle.adapter !== 'agy-cli')) continue
+      if (!isActive && handle.tokenUsage !== null) continue
       const key = `worker:${handle.assignmentId}:${handle.generation}`
       const prevAt = this.transcriptPollAt.get(key) ?? 0
-      if (nowMs - prevAt < 2000) continue
+      if (nowMs - prevAt < (isActive ? 2000 : 30_000)) continue
       this.transcriptPollAt.set(key, nowMs)
       const brainDir = handle.adapter === 'agy-cli'
         ? join(homedir(), '.gemini', 'antigravity-cli', 'brain')
@@ -1827,6 +1875,45 @@ export class CoordinatorServer {
     })
   }
 
+  private async handleEventsEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.verifyRouterAuth(req, res)) return
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'Events 端点仅接受 POST' })
+      return
+    }
+    let body: unknown
+    try {
+      body = await readJsonBody(req)
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const obj = asObj(body)
+    try {
+      const result = this.domain.ingestEvent({
+        opId: typeof obj.opId === 'string' && obj.opId.trim() ? obj.opId.trim() : randomUUID(),
+        source: String(obj.source ?? ''),
+        thread: String(obj.thread ?? ''),
+        ...(typeof obj.workspace === 'string' ? { workspace: obj.workspace } : {}),
+        text: String(obj.text ?? ''),
+        ...(typeof obj.human === 'boolean' ? { human: obj.human } : {}),
+        ...(typeof obj.actorId === 'string' ? { actorId: obj.actorId } : {}),
+        ...(obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)
+          ? { metadata: obj.metadata as Record<string, unknown> }
+          : {}),
+      })
+      if (result.route === 'fast_path_direct') {
+        await this.runDispatchTick()
+      } else if (result.route === 'slow_path_router') {
+        this.drainOutbox()
+      }
+      this.notifyChange('event.ingested', result)
+      sendJson(res, 200, result)
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
   private async handlePolicyEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!this.verifyRouterAuth(req, res)) return
     if (req.method === 'GET') {
@@ -1972,12 +2059,18 @@ export class CoordinatorServer {
         }
       }
       const tasks = parseTaskInputs(args.tasks)
+      const threads = Array.isArray(args.threads)
+        ? args.threads.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        : undefined
+      const eventRefArg = typeof args.eventRef === 'string' && args.eventRef.trim() ? args.eventRef.trim() : undefined
       const submitted = this.domain.submit({
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         workspace: resolvedWorkspace,
         ...(args.repoCommonDir !== undefined && args.repoCommonDir !== null
           ? { repoCommonDir: args.repoCommonDir as string }
           : {}),
+        ...(eventRefArg ? { eventRef: eventRefArg } : {}),
+        ...(threads && threads.length ? { threads } : {}),
         message: String(args.message ?? ''),
         tasks,
         channel: candidateChannel,
@@ -2020,6 +2113,42 @@ export class CoordinatorServer {
       return {
         content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
         structuredContent: { ticket: compactTicket, dispatch },
+      }
+    }
+
+    if (name === 'sa_subscribe') {
+      this.resolveSessionChannel(session, args)
+      const action = String(args.action ?? 'subscribe').trim()
+      const opId = typeof args.opId === 'string' && args.opId ? args.opId : randomUUID()
+      const thread = String(args.thread ?? '')
+      if (action === 'unsubscribe') {
+        const result = this.domain.unsubscribeThread({
+          opId,
+          thread,
+          ...(typeof args.ticketId === 'string' && args.ticketId.trim() ? { ticketId: args.ticketId.trim() } : {}),
+          ...(typeof args.reason === 'string' && args.reason.trim() ? { reason: args.reason.trim() } : {}),
+        })
+        this.notifyChange('ticket.followed', result)
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+          structuredContent: result,
+        }
+      }
+      if (action !== 'subscribe') {
+        throw new Error(`无效的 sa_subscribe action: ${action}`)
+      }
+      const ticketId = String(args.ticketId ?? '').trim()
+      if (!ticketId) throw new Error('subscribe 操作必须传入 ticketId')
+      const result = this.domain.subscribeThread({
+        opId,
+        ticketId,
+        thread,
+        contextOnly: args.contextOnly === true,
+      })
+      this.notifyChange('ticket.followed', result)
+      return {
+        content: [{ type: 'text', text: JSON.stringify(result) }],
+        structuredContent: result,
       }
     }
 

@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
+import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import { readCodexRolloutUsage, resolveCodexRolloutPath } from '../src/adapters/codex-transcript.ts'
 import { DEFAULT_AUTO_ROUTE_POLICY, DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
@@ -427,6 +428,242 @@ test('P5. 默认 auto-route、目录自动继承、schedule 拦截、PostToolUse
       })
       const { stdout: wakeupOut } = await awaitProc
       assert.ok(wakeupOut.includes('[Super Agent Wakeup]') && wakeupOut.includes(ticketId) && wakeupOut.includes('completed'))
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('P6. 外部注入无显式 onTokenUsage 的 AgyCliAdapter 自动绑定回调并采集 transcript Token', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-agy-usage')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+
+    const fakeSessionId = 'fake-agy-usage-sess-1'
+    const fakeLogsDir = join(dir, '.gemini', 'antigravity-cli', 'brain', fakeSessionId, '.system_generated', 'logs')
+    mkdirSync(fakeLogsDir, { recursive: true })
+    const fakeScript = join(dir, 'fake-agy.mjs')
+    writeFileSync(fakeScript, `
+      import { writeFileSync } from 'node:fs'
+      import readline from 'node:readline'
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+      rl.on('line', line => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n')
+        } else if (msg.method === 'session/new') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: '${fakeSessionId}' } }) + '\\n')
+        } else if (msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n')
+        } else if (msg.method === 'session/prompt') {
+          writeFileSync('${join(fakeLogsDir, 'transcript.jsonl')}', JSON.stringify({
+            step_index: 1,
+            input_tokens: 1200,
+            cache_read_tokens: 300,
+            output_tokens: 80,
+            created_at: '2026-12-12T00:00:01Z',
+          }) + '\\n')
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n')
+          setTimeout(() => process.exit(0), 20)
+        }
+      })
+    `)
+
+    const agyCliAdapter = new AgyCliAdapter({
+      paths,
+      agyBin: process.execPath,
+      baseArgs: [fakeScript],
+      homeEnvDir: dir,
+    })
+    assert.equal(agyCliAdapter.hasExplicitTokenUsageCallback(), false)
+
+    const settings: HostRoutingSettings = {
+      ...DEFAULT_HOST_ROUTING_SETTINGS,
+      pools: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
+        'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], adapter: 'agy-cli', maxWorkers: 4 },
+      },
+    }
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      settings,
+      adapters: { 'agy-cli': agyCliAdapter },
+      coalesceMs: 30,
+    })
+    await coordinator.start()
+    try {
+      assert.equal(agyCliAdapter.hasExplicitTokenUsageCallback(), true, 'CoordinatorServer 必须自动绑定 onTokenUsage')
+      const submitted = coordinator.domain.submit({
+        opId: 'p6-sub-1',
+        workspace,
+        message: '验证 AgyCliAdapter 自动 Token 采集',
+        channel: { surface: 'agy-cli', clientSessionId: 'p6-router-1' },
+        tasks: [{ title: 'P6 Task', instructions: 'run', mode: 'write', role: 'worker' }],
+      })
+      const ticketId = submitted[0]!.id
+      await coordinator.runDispatchTick()
+
+      // 等待 fake-agy 写完 transcript 并退出
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline) {
+        const cur = coordinator.domain.get(ticketId)
+        if (cur?.tokenUsage && cur.tokenUsage.totalTokens > 0) break
+        await new Promise(r => setTimeout(r, 40))
+      }
+      const finalTicket = coordinator.domain.get(ticketId)!
+      assert.ok(finalTicket.tokenUsage, 'ticket.tokenUsage 不得为 null')
+      assert.equal(finalTicket.tokenUsage.inputTokens, 1500)
+      assert.equal(finalTicket.tokenUsage.outputTokens, 80)
+      assert.equal(finalTicket.tokenUsage.totalTokens, 1580)
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_subscribe、Slow Path 与 Hook /t 直通', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-threads')
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      settings: makeMemorySettings(),
+      adapters: { memory: adapter },
+      coalesceMs: 30,
+    })
+    await coordinator.start()
+
+    try {
+      const initRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coordinator.authToken}`,
+          'x-super-agent-workspace': workspace,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      const sid = initRes.headers.get('mcp-session-id')!
+
+      const callRouter = async (id: number, name: string, args: Record<string, unknown>) => {
+        const res = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${coordinator.authToken}`,
+            'Mcp-Session-Id': sid,
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+        })
+        return (await res.json()) as { result: { structuredContent: any } }
+      }
+
+      // 注册活跃 Router 会话以接收 Slow Path 通知
+      await fetch(`http://127.0.0.1:${coordinator.port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({ surface: 'codex-cli', clientSessionId: 'p7-router', workspace, status: 'active' }),
+      })
+
+      // 1) sa_submit 绑定 github:demo/repo#42
+      const subRes = await callRouter(2, 'sa_submit', {
+        opId: 'p7-sub-1',
+        surface: 'codex-cli',
+        clientSessionId: 'p7-router',
+        threads: ['github:demo/repo#42'],
+        message: '处理 PR #42',
+        tasks: [{ title: 'PR #42', instructions: 'fix PR', mode: 'write', role: 'worker' }],
+      })
+      const ticketId = subRes.result.structuredContent.tickets[0].id as string
+      const runningTicket = coordinator.domain.get(ticketId)!
+      assert.ok(runningTicket.assignmentId)
+
+      // 2) POST /events 发送同 Thread 事件 -> Fast Path 直通在跑 Worker，绕过 Router
+      const fastEvtRes = await fetch(`http://127.0.0.1:${coordinator.port}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({
+          opId: 'p7-evt-fast',
+          source: 'github',
+          thread: 'github:demo/repo#42',
+          workspace,
+          text: 'CI 报错：请顺便修掉 lint',
+          human: true,
+        }),
+      })
+      const fastEvt = (await fastEvtRes.json()) as { route: string; fanoutTicketIds: string[] }
+      assert.equal(fastEvt.route, 'fast_path_direct')
+      assert.deepEqual(fastEvt.fanoutTicketIds, [ticketId])
+      const delivered = adapter.inspectSession(runningTicket.assignmentId!)?.deliveredInputs ?? []
+      assert.ok(delivered.some(d => d.text.includes('CI 报错：请顺便修掉 lint')), 'Fast Path 必须直通给在跑 Worker')
+
+      // 3) CLI super-agent event 发送同 Thread 事件同样 Fast Path 直通
+      const { stdout: cliEvtOut } = await execFile(
+        CLI_BIN,
+        ['event', '--home', homeDir, '--source', 'github', '--thread', 'github:demo/repo#42', '--workspace', workspace, '--text', 'CLI 直通补充'],
+        { encoding: 'utf8' },
+      )
+      assert.equal(JSON.parse(cliEvtOut).route, 'fast_path_direct')
+      assert.ok((adapter.inspectSession(runningTicket.assignmentId!)?.deliveredInputs ?? []).some(d => d.text.includes('CLI 直通补充')))
+
+      // 4) sa_subscribe 动态绑定新 Thread（contextOnly），随后退订
+      const dynSub = await callRouter(3, 'sa_subscribe', {
+        opId: 'p7-dyn-sub',
+        action: 'subscribe',
+        ticketId,
+        thread: 'topic:auth-fix',
+        contextOnly: true,
+      })
+      assert.equal(dynSub.result.structuredContent.threadKey, 'topic:auth-fix')
+
+      const dynUnsub = await callRouter(4, 'sa_subscribe', {
+        opId: 'p7-dyn-unsub',
+        action: 'unsubscribe',
+        ticketId,
+        thread: 'topic:auth-fix',
+      })
+      assert.equal(dynUnsub.result.structuredContent.unsubscribed, true)
+
+      // 5) 未订阅 Thread 事件 -> Slow Path 进 Router Outbox
+      const slowEvtRes = await fetch(`http://127.0.0.1:${coordinator.port}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({
+          opId: 'p7-evt-slow',
+          source: 'github',
+          thread: 'github:demo/repo#999',
+          workspace,
+          text: '全新未订阅 Issue #999',
+          human: true,
+        }),
+      })
+      const slowEvt = (await slowEvtRes.json()) as { route: string; fanoutTicketIds: string[] }
+      assert.equal(slowEvt.route, 'slow_path_router')
+      assert.deepEqual(slowEvt.fanoutTicketIds, [])
+      const outbox = coordinator.domain.store.listRecentOutbox(20)
+      assert.ok(outbox.some(item => item.text.includes('[新事件待评估]') && item.text.includes('github:demo/repo#999')))
+
+      // 6) Hook /t T-01 补充说明实进程直通测试
+      const hookFast = await runHookInput(
+        ['--host', 'codex', '--event', 'UserPromptSubmit', '--home', homeDir],
+        {
+          session_id: 'p7-router',
+          prompt: `/t ${ticketId} 请加一段单元测试`,
+          cwd: workspace,
+        },
+      )
+      assert.equal(hookFast.code, 0)
+      const ctx = JSON.parse(hookFast.stdout).hookSpecificOutput?.additionalContext ?? ''
+      assert.ok(ctx.includes('Fast Path 直通') && ctx.includes(ticketId))
+      assert.ok((adapter.inspectSession(runningTicket.assignmentId!)?.deliveredInputs ?? []).some(d => d.text.includes('请加一段单元测试')))
     } finally {
       await coordinator.stop()
     }

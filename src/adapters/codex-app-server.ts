@@ -657,7 +657,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   private verifyingCheck?: (assignmentId: string) => boolean
   private readonly attentionBridge?: CodexAttentionBridge
   private readonly onNotification?: (notification: CodexServerNotification) => void
-  private readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
+  private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   private readonly processScanner?: (assignmentId: string) => readonly number[]
 
   private managedProcess: ChildProcess | null = null
@@ -713,6 +713,14 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
 
   setVerifyingCheck(check: (assignmentId: string) => boolean): void {
     this.verifyingCheck = check
+  }
+
+  hasExplicitTokenUsageCallback(): boolean {
+    return this.onTokenUsage !== undefined
+  }
+
+  setTokenUsageCallback(cb: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void): void {
+    this.onTokenUsage = cb
   }
 
   get serverInfo(): CodexInitializeResponse | null {

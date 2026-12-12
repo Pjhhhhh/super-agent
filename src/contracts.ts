@@ -119,6 +119,7 @@ export interface TaskInput {
   readonly targetPool?: PoolKey
   readonly isolateWorktree?: boolean
   readonly gitDeliveryMode?: GitDeliveryMode
+  readonly threads?: readonly string[]
 }
 
 export interface LaunchContext {

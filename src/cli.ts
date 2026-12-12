@@ -60,6 +60,8 @@ const BOOLEAN_FLAGS = new Set([
   '--dry-run',
   '--uninstall',
   '--reset',
+  '--bot',
+  '--context',
   '--help',
   '-h',
 ])
@@ -92,6 +94,9 @@ const VALUE_FLAGS = new Set([
   '--evidence',
   '--ticket',
   '--timeout',
+  '--source',
+  '--thread',
+  '--actor',
 ])
 
 function parseCliArgs(args: readonly string[]): ParsedCliArgs {
@@ -418,6 +423,9 @@ function usage(): string {
     '  cancel <ticketId>               取消工单',
     '  resume <ticketId>               恢复暂停/失败工单',
     '  approve <attentionId> [--allow|--deny] [--reply R]',
+    '  event --source S --thread source:id --text T [--workspace W] [--bot] [--actor A]',
+    '  subscribe <ticketId> --thread source:id [--context]',
+    '  unsubscribe --thread source:id [--ticket T]',
     '  await-outbox [--session S] [--surface S] [--ticket T1,T2] [--timeout Sec]  阻塞等待指定会话/工单的终态或 Attention 唤醒',
     '  worker-progress --token-file F [--url U] --checkpoint T [--evidence JSON]',
     '  worker-attention --token-file F [--url U] [--kind question|approval] --prompt T [--options a,b] [--dirty]',
@@ -819,6 +827,70 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       id,
       text,
       ...(mode !== undefined ? { mode } : {}),
+    })
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return
+  }
+
+  if (command === 'event') {
+    const source = parsed.flags.get('--source')?.trim() ?? ''
+    const thread = parsed.flags.get('--thread')?.trim() ?? ''
+    const text = parsed.flags.get('--text') ?? ''
+    const workspace = parsed.flags.get('--workspace')?.trim()
+    const actorId = parsed.flags.get('--actor')?.trim()
+    const human = !parsed.booleans.has('--bot')
+    if (!source || !thread || !text.trim()) {
+      throw new Error('event 需要提供 --source <src> --thread <source:id> --text <msg>')
+    }
+    const res = await fetch(`http://127.0.0.1:${conn.port}/events`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${conn.authToken}`,
+      },
+      body: JSON.stringify({
+        opId: randomUUID(),
+        source,
+        thread,
+        text,
+        human,
+        ...(workspace ? { workspace } : {}),
+        ...(actorId ? { actorId } : {}),
+      }),
+    })
+    const body = await res.json() as Record<string, unknown>
+    if (!res.ok) {
+      throw new Error(typeof body.error === 'string' ? body.error : `event 上报失败 (${res.status})`)
+    }
+    process.stdout.write(`${JSON.stringify(body, null, 2)}\n`)
+    return
+  }
+
+  if (command === 'subscribe') {
+    const ticketId = parsed.positionals[0]
+    const thread = parsed.flags.get('--thread')?.trim() ?? ''
+    const contextOnly = parsed.booleans.has('--context')
+    if (!ticketId || !thread) throw new Error('subscribe 需要提供 <ticketId> 和 --thread <source:id>')
+    const result = await callRouterMcpTool(conn, 'sa_subscribe', {
+      opId: randomUUID(),
+      action: 'subscribe',
+      ticketId,
+      thread,
+      contextOnly,
+    })
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return
+  }
+
+  if (command === 'unsubscribe') {
+    const thread = parsed.flags.get('--thread')?.trim() ?? ''
+    const ticketId = parsed.flags.get('--ticket')?.trim() ?? parsed.positionals[0]
+    if (!thread) throw new Error('unsubscribe 需要提供 --thread <source:id>')
+    const result = await callRouterMcpTool(conn, 'sa_subscribe', {
+      opId: randomUUID(),
+      action: 'unsubscribe',
+      thread,
+      ...(ticketId ? { ticketId } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
