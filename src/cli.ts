@@ -34,6 +34,7 @@ import {
 } from './paths.ts'
 import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
+import { SourcePoller } from './source-poller.ts'
 import { Watchdog } from './watchdog.ts'
 
 interface DaemonConnection {
@@ -51,6 +52,7 @@ const BOOLEAN_FLAGS = new Set([
   '--no-load',
   '--no-workspace',
   '--all',
+  '--include-archived',
   '--allow',
   '--deny',
   '--accepted',
@@ -424,6 +426,7 @@ function usage(): string {
     '  resume <ticketId>               恢复暂停/失败工单',
     '  approve <attentionId> [--allow|--deny] [--reply R]',
     '  event --source S --thread source:id --text T [--workspace W] [--bot] [--actor A]',
+    '  poll-sources [--once]           轮询外部 GitHub / Gitea 评论事件源',
     '  subscribe <ticketId> --thread source:id [--context]',
     '  unsubscribe --thread source:id [--ticket T]',
     '  await-outbox [--session S] [--surface S] [--ticket T1,T2] [--timeout Sec]  阻塞等待指定会话/工单的终态或 Attention 唤醒',
@@ -715,6 +718,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const surfaceRaw = parsed.flags.get('--surface')
     const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
     const all = parsed.booleans.has('--all')
+    const includeArchived = parsed.booleans.has('--include-archived')
     if (noWorkspace && rawWorkspace !== undefined) {
       throw new Error('--no-workspace 与 --workspace 不能同时指定')
     }
@@ -729,6 +733,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ...(workspace !== undefined ? { workspace } : {}),
       ...(surface !== undefined ? { surface } : {}),
       ...(all ? { all: true } : {}),
+      ...(includeArchived ? { includeArchived: true } : {}),
     }
     const conn = loadDaemonConnection(homeOverride)
     if (conn) {
@@ -740,8 +745,48 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
     const domain = new Domain({ dbPath: paths.dbPath, settings })
     try {
-      const tickets = domain.list(all ? { all: true } : filterArgs)
-      process.stdout.write(`${JSON.stringify(decorateTickets({ tickets, offline: true }), null, 2)}\n`)
+      const tickets = domain.list(all ? { all: true, includeArchived } : filterArgs)
+      const archivedCount = domain.countArchived(all ? { all: true } : {
+        ...(workspace !== undefined ? { workspace } : {}),
+        ...(surface !== undefined ? { surface } : {}),
+      })
+      process.stdout.write(`${JSON.stringify(decorateTickets({
+        tickets,
+        archivedCount,
+        archiveRetentionDays: domain.getArchiveRetentionDays(),
+        offline: true,
+      }), null, 2)}\n`)
+    } finally {
+      domain.close()
+    }
+    return
+  }
+
+  if (command === 'poll-sources') {
+    const conn = !settingsOverride ? loadDaemonConnection(homeOverride) : null
+    if (conn) {
+      const res = await fetch(`http://127.0.0.1:${conn.port}/sources/poll`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${conn.authToken}`,
+        },
+        body: '{}',
+      })
+      const body = await res.json() as Record<string, unknown>
+      if (!res.ok) {
+        throw new Error(typeof body.error === 'string' ? body.error : `poll-sources 失败 (${res.status})`)
+      }
+      process.stdout.write(`${JSON.stringify(body, null, 2)}\n`)
+      return
+    }
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
+    const domain = new Domain({ dbPath: paths.dbPath, settings })
+    try {
+      const poller = new SourcePoller({ domain, settings })
+      const report = await poller.pollOnce()
+      process.stdout.write(`${JSON.stringify({ ...report, offline: true }, null, 2)}\n`)
     } finally {
       domain.close()
     }

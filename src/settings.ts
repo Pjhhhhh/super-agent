@@ -92,6 +92,43 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
     ? rawGitea.baseUrl.trim()
     : undefined
 
+  const archiveRetentionDays = typeof parsed.archiveRetentionDays === 'number'
+    && Number.isSafeInteger(parsed.archiveRetentionDays)
+    && parsed.archiveRetentionDays >= 0
+    ? parsed.archiveRetentionDays
+    : (DEFAULT_HOST_ROUTING_SETTINGS.archiveRetentionDays ?? 14)
+
+  const rawSources = asRecord(parsed.sources)
+  const sources = rawSources
+    ? {
+        enabled: Boolean(rawSources.enabled),
+        ...(typeof rawSources.intervalMs === 'number'
+          && Number.isSafeInteger(rawSources.intervalMs)
+          && rawSources.intervalMs > 0
+          ? { intervalMs: rawSources.intervalMs }
+          : {}),
+        targets: Array.isArray(rawSources.targets)
+          ? rawSources.targets
+              .map(item => {
+                const rec = asRecord(item)
+                if (!rec) return null
+                const kind: 'github' | 'gitea' | null = rec.kind === 'github' ? 'github' : (rec.kind === 'gitea' ? 'gitea' : null)
+                const repo = typeof rec.repo === 'string' ? rec.repo.trim() : ''
+                if (!kind || !repo) return null
+                const baseUrl = typeof rec.baseUrl === 'string' && rec.baseUrl.trim() ? rec.baseUrl.trim() : undefined
+                const enabled = typeof rec.enabled === 'boolean' ? rec.enabled : undefined
+                return {
+                  kind,
+                  repo,
+                  ...(baseUrl ? { baseUrl } : {}),
+                  ...(enabled !== undefined ? { enabled } : {}),
+                }
+              })
+              .filter((x): x is NonNullable<typeof x> => x !== null)
+          : [],
+      }
+    : undefined
+
   const rawPools = asRecord(parsed.pools)
   const pools: Record<PoolKey, SurfacePoolConfig> = {
     'agy-app': mergePool(rawPools?.[POOL_KEYS[0]], DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app']),
@@ -105,7 +142,9 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
     defaultSurface,
     routing: 'same-surface',
     guardrails: { maxExclusiveExec },
+    archiveRetentionDays,
     ...(giteaBaseUrl !== undefined ? { gitea: { baseUrl: giteaBaseUrl } } : {}),
+    ...(sources !== undefined ? { sources } : {}),
     pools,
   }
 }

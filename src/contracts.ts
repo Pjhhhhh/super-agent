@@ -64,6 +64,19 @@ export interface SurfacePoolConfig {
   }
 }
 
+export interface SourceTargetConfig {
+  readonly kind: 'github' | 'gitea'
+  readonly repo: string
+  readonly baseUrl?: string
+  readonly enabled?: boolean
+}
+
+export interface SourcePollerConfig {
+  readonly enabled: boolean
+  readonly intervalMs?: number
+  readonly targets: readonly SourceTargetConfig[]
+}
+
 export interface HostRoutingSettings {
   readonly schemaVersion: number
   readonly listenPort?: number
@@ -72,9 +85,11 @@ export interface HostRoutingSettings {
   readonly guardrails: {
     readonly maxExclusiveExec: number
   }
+  readonly archiveRetentionDays?: number
   readonly gitea?: {
     readonly baseUrl?: string
   }
+  readonly sources?: SourcePollerConfig
   readonly pools: Record<PoolKey, SurfacePoolConfig>
 }
 
@@ -85,6 +100,7 @@ export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {
   defaultSurface: 'codex-cli',
   routing: 'same-surface',
   guardrails: { maxExclusiveExec: 4 },
+  archiveRetentionDays: 14,
   pools: {
     'agy-app': {
       maxWorkers: 8,
