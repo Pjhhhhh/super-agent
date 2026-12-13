@@ -993,9 +993,20 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
     const clientSessionId = parsed.flags.get('--session')?.trim()
     if (!clientSessionId) throw new Error('inbox 需要 --session')
-    const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
+    const noWorkspace = parsed.booleans.has('--no-workspace')
+    const rawWorkspace = parsed.flags.get('--workspace')
+    if (noWorkspace && rawWorkspace !== undefined) {
+      throw new Error('--no-workspace 与 --workspace 不能同时指定')
+    }
+    const workspace = noWorkspace || (rawWorkspace !== undefined && isNoWorkspace(rawWorkspace))
+      ? NO_WORKSPACE_SCOPE
+      : realpathSync(rawWorkspace ?? process.cwd())
+    if (isNoWorkspace(workspace) && !poolSupportsNoWorkspace(surface)) {
+      throw new Error(`入口 ${surface} 不支持无目录会话`)
+    }
     const abort = new AbortController()
     const socket = parsed.flags.get('--codex-socket')
+    if (socket && isNoWorkspace(workspace)) throw new Error('--codex-socket 不支持无目录会话')
     if (socket && surface !== 'codex-cli') throw new Error('--codex-socket 仅适用于受控 Codex 前台')
     if (socket) {
       const workerSock = resolvePaths({ homeDir: homeOverride }).codexSockPath
