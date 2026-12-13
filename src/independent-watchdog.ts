@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync, renameSync, mkdirSync, chmodSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { TicketStatus } from './contracts.ts'
@@ -72,7 +72,7 @@ interface Observation {
   workerVersion: number | null
 }
 
-function explain(row: Observation, ageMs: number | null, repeated: boolean, inWakeGrace: boolean) {
+function explain(row: Observation, ageMs: number | null, repeated: boolean, inWakeGrace: boolean, hardTimeoutMs = DEFAULT_HARD_TIMEOUT_MS) {
   switch (row.status) {
     case 'waiting': return { signal: 'waiting', reason: '等待人工答复或审批，请核对原请求' }
     case 'queued': return row.rateLimited
@@ -94,13 +94,13 @@ function explain(row: Observation, ageMs: number | null, repeated: boolean, inWa
     }
     if (repeated) return { signal: 'repeated', reason: '同一代次最近三份进展与证据相同，请检查是否反复执行同一步' }
   }
-  if (ageMs >= DEFAULT_HARD_TIMEOUT_MS) {
+  if (ageMs >= hardTimeoutMs) {
     return { signal: 'stalled', reason: '超过巡检时限仍未记录新进展，请核对宿主和产物，勿直接重跑' }
   }
   if (row.status === 'verifying') return { signal: 'verifying', reason: '报告已到，等待静默或交付验收' }
   if (row.status === 'launching') return { signal: 'launching', reason: '启动请求尚未确认' }
   if (row.status !== 'running') return { signal: 'stopping', reason: '已请求停止，等待原执行退出' }
-  if (ageMs >= DEFAULT_HARD_TIMEOUT_MS / 2) return { signal: 'slow', reason: '较长时间没有新检查点，尚未超过巡检时限' }
+  if (ageMs >= hardTimeoutMs / 2) return { signal: 'slow', reason: '较长时间没有新检查点，尚未超过巡检时限' }
   return { signal: 'recent', reason: '最近启动或记录过进展' }
 }
 
@@ -117,9 +117,17 @@ const repeatedProgress = `
     AND r.value ->> '$.assignmentId' = ?1 AND r.value ->> '$.generation' = ?2
     AND r.value ->> '$.requirementsVersion' = ?3 AND r.value ->> '$.state' = 'progress'`
 
-function readSnapshot(path: string, ticketId: string | undefined, now: number, wakeTime: number | null) {
+const WORKTREE_TICKET_PATTERN = /(?:^|[-_])(T-\d+)(?:$|[-_])/i
+
+function readSnapshot(
+  paths: SuperAgentPaths,
+  ticketId: string | undefined,
+  now: number,
+  wakeTime: number | null,
+  policy: { readonly hardTimeoutMs: number; readonly wakeGraceMs: number },
+) {
   const normalizedId = ticketId?.trim() ? ticketId.trim().toUpperCase() : undefined
-  const db = new DatabaseSync(path, { readOnly: true, timeout: 250 })
+  const db = new DatabaseSync(paths.dbPath, { readOnly: true, timeout: 250 })
   try {
     db.exec('BEGIN')
     const heartbeat = db.prepare(`
@@ -127,7 +135,7 @@ function readSnapshot(path: string, ticketId: string | undefined, now: number, w
       FROM sa_aggregate WHERE kind='watchdog_state' AND id='heartbeat'
     `).get()
     const inWakeGrace = Number(heartbeat?.graceUntilMs) > now ||
-      (wakeTime !== null && wakeTime <= now && now - wakeTime < DEFAULT_WAKE_GRACE_MS)
+      (wakeTime !== null && wakeTime <= now && now - wakeTime < policy.wakeGraceMs)
     const rows = db.prepare(`
       SELECT t.id AS ticketId, t.active_assignment_id AS assignmentId, t.active_generation AS generation,
         t.status, t.updated_at AS updatedAt, t.checkpoint_at AS checkpointAt, h.started_at AS startedAt,
@@ -150,9 +158,10 @@ function readSnapshot(path: string, ticketId: string | undefined, now: number, w
       const repeated = status === 'running' && !!assignmentId && !!checkpointAt &&
         check.get({ '1': assignmentId, '2': generation, '3': row.version })?.repeated === 1
       return { ticketId, assignmentId, generation, status, checkpointAt, updatedAt, ageMs,
-        ...explain(row, ageMs, repeated, inWakeGrace) }
+        ...explain(row, ageMs, repeated, inWakeGrace, policy.hardTimeoutMs) }
     })
-    return { ledger: 'available', heartbeatAt: heartbeat?.updatedAt ?? null, inWakeGrace, tickets }
+    const infrastructure = inspectInfrastructure(db, paths, now, policy.hardTimeoutMs)
+    return { ledger: 'available', heartbeatAt: heartbeat?.updatedAt ?? null, inWakeGrace, tickets, infrastructure }
   } finally {
     db.close()
   }
@@ -177,6 +186,14 @@ export function listWatchdogPolicyHistory(paths: SuperAgentPaths): WatchdogPolic
   const file = watchdogPolicyHistoryPath(paths)
   if (!existsSync(file)) return []
   return JSON.parse(readFileSync(file, 'utf8')) as WatchdogPolicyEntry[]
+}
+
+export function getActiveWatchdogPolicy(paths: SuperAgentPaths): { hardTimeoutMs: number; wakeGraceMs: number } {
+  const latest = listWatchdogPolicyHistory(paths).at(-1)
+  return {
+    hardTimeoutMs: latest?.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS,
+    wakeGraceMs: latest?.wakeGraceMs ?? DEFAULT_WAKE_GRACE_MS,
+  }
 }
 
 export function applyWatchdogPolicyAdjustment(
@@ -206,8 +223,10 @@ export function applyWatchdogPolicyAdjustment(
   }
   const file = watchdogPolicyHistoryPath(paths)
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-  writeFileSync(file, JSON.stringify([...history, entry], null, 2) + '\n', { mode: 0o600 })
-  chmodSync(file, 0o600)
+  const tmpFile = `${file}.tmp-${process.pid}-${Date.now()}`
+  writeFileSync(tmpFile, JSON.stringify([...history, entry], null, 2) + '\n', { mode: 0o600 })
+  chmodSync(tmpFile, 0o600)
+  renameSync(tmpFile, file)
   return entry
 }
 
@@ -225,21 +244,28 @@ export function rollbackWatchdogPolicy(paths: SuperAgentPaths, targetVersion: nu
   })
 }
 
-function inspectInfrastructure(db: DatabaseSync, paths: SuperAgentPaths, now: number) {
+function inspectInfrastructure(
+  db: DatabaseSync,
+  paths: SuperAgentPaths,
+  now: number,
+  hardTimeoutMs = DEFAULT_HARD_TIMEOUT_MS,
+) {
   const activeIds = new Set(
     (db.prepare("SELECT id FROM sa_ticket_index WHERE status NOT IN ('completed', 'cancelled', 'failed')").all() as Array<{ id: string }>)
-      .map(r => r.id),
+      .map(r => r.id.toUpperCase()),
   )
   const orphanedLeases = (db.prepare('SELECT ticket_id AS ticketId, workspace_dir AS workspaceDir, dirty FROM sa_lease').all() as Array<{ ticketId: string; workspaceDir: string; dirty: number }>)
-    .filter(l => !activeIds.has(l.ticketId))
+    .filter(l => !activeIds.has(l.ticketId.toUpperCase()))
     .map(l => ({ ticketId: l.ticketId, workspaceDir: l.workspaceDir, dirty: l.dirty === 1 }))
-  const staleCutoff = new Date(now - DEFAULT_HARD_TIMEOUT_MS).toISOString()
+  const staleCutoff = new Date(now - hardTimeoutMs).toISOString()
   const staleOutbox = (db.prepare("SELECT id, ticket_id AS ticketId, created_at AS createdAt FROM sa_outbox WHERE status='pending' AND created_at < ?").all(staleCutoff) as Array<{ id: string; ticketId: string | null; createdAt: string }>)
   let orphanedWorktrees: string[] = []
   if (existsSync(paths.worktreeDir)) {
     orphanedWorktrees = readdirSync(paths.worktreeDir).filter(name => {
       if (name.startsWith('.')) return false
-      return ![...activeIds].some(id => name.includes(id))
+      const matched = WORKTREE_TICKET_PATTERN.exec(name)
+      if (!matched) return true
+      return !activeIds.has(matched[1]!.toUpperCase())
     })
   }
   return { orphanedWorktrees, orphanedLeases, staleOutbox }
@@ -254,16 +280,10 @@ export class IndependentWatchdog {
       (this.options.wakeTime ?? readMacOsWakeTimeMsAsync)(),
     ])
     const now = (this.options.now ?? Date.now)()
-    const report = { mode: 'observe', checkedAt: new Date(now).toISOString(), coordinator }
+    const policy = getActiveWatchdogPolicy(this.paths)
+    const report = { mode: 'observe', checkedAt: new Date(now).toISOString(), coordinator, policy }
     try {
-      const snapshot = readSnapshot(this.paths.dbPath, ticketId, now, wakeTime)
-      const db = new DatabaseSync(this.paths.dbPath, { readOnly: true, timeout: 250 })
-      try {
-        const infrastructure = inspectInfrastructure(db, this.paths, now)
-        return { ...report, ...snapshot, infrastructure }
-      } finally {
-        db.close()
-      }
+      return { ...report, ...readSnapshot(this.paths, ticketId, now, wakeTime, policy) }
     } catch (error) {
       // Even a locked or unavailable ledger must not hide Coordinator failure.
       const code = (error as { errcode?: number }).errcode

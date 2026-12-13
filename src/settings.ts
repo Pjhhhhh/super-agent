@@ -57,10 +57,23 @@ function mergeRoleModel(raw: unknown, fallback: RoleModel): RoleModel {
   const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : null
   const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
   const reasoningEffort = parseReasoningEffort(obj.reasoningEffort)
+  const fallbacks = Array.isArray(obj.fallbacks)
+    ? obj.fallbacks
+        .map(item => {
+          const entry = asRecord(item)
+          if (!entry) return null
+          const fm = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : null
+          const fp = typeof entry.provider === 'string' && entry.provider.trim() ? entry.provider.trim() : undefined
+          const fe = parseReasoningEffort(entry.reasoningEffort)
+          return { model: fm, ...(fp !== undefined ? { provider: fp } : {}), ...(fe !== undefined ? { reasoningEffort: fe } : {}) } satisfies RoleModel
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+    : undefined
   return {
     model,
     ...(provider !== undefined ? { provider } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(fallbacks && fallbacks.length > 0 ? { fallbacks } : {}),
   }
 }
 

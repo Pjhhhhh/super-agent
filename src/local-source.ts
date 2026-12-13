@@ -154,6 +154,13 @@ export function ingestLocalSource(domain: Domain, obj: EventInput): Result | und
     const advisory = plan?.advisory
     if (prior) {
       if (obj.draftFor !== undefined && prior.retracted) throw new Error('原事件已撤回，无法生成草稿')
+      if (prior.retracted) {
+        return {
+          route: 'retracted', thread, eventRef: prior.eventRef, threadKey: prior.threadKey, fanoutTicketIds: [],
+          ...advisory,
+          ...(prior.outOfOrder ? { outOfOrder: true } : {}),
+        }
+      }
       return {
         route: 'duplicate', thread, eventRef: prior.eventRef, threadKey: prior.threadKey, fanoutTicketIds: [],
         ...advisory,
@@ -165,8 +172,8 @@ export function ingestLocalSource(domain: Domain, obj: EventInput): Result | und
     let outOfOrder = false
     if (occurredAt !== undefined) {
       const highWaterKey = `source_watermark:${thread}`
-      const prevMax = domain.store.getDoc<number>(highWaterKey, 'maxMs') ?? 0
-      if (occurredAt < prevMax) outOfOrder = true
+      const prevMax = domain.store.getDoc<number>(highWaterKey, 'maxMs')
+      if (prevMax !== undefined && occurredAt < prevMax) outOfOrder = true
       else domain.store.saveDoc(highWaterKey, 'maxMs', occurredAt)
     }
     const notice = advisory?.conflicts?.length ? '日程冲突，建议改期。' : ''

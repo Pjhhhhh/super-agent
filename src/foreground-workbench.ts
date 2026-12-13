@@ -1,7 +1,7 @@
 /** @author Pjh VPS AGY 网页工作台与 SSH 接管的本机语义适配器（纯离线契约与校验，不调用远端服务）。 */
 import { isAbsolute, relative, resolve } from 'node:path'
-import { realpathSync } from 'node:fs'
 import type { PoolKey } from './contracts.ts'
+import { canonicalPath } from './paths.ts'
 import type { Store } from './store.ts'
 
 export interface WorkbenchIdentity {
@@ -28,11 +28,6 @@ export interface WorkbenchSystemTurn {
   readonly human: false
   readonly authorizesNewWork: false
   readonly text: string
-}
-
-function canonicalPath(path: string): string {
-  const abs = resolve(path)
-  try { return realpathSync(abs) } catch { return abs }
 }
 
 /** 校验工作台/SSH 的账号、执行位置与宿主机/容器目录映射，返回规范化宿主机目录。 */

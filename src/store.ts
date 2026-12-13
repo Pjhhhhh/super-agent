@@ -7,6 +7,7 @@ import type {
   ReplyStatus, Thread, Ticket, Trigger, TriggerDisposition,
 } from '../vendor/deepseek/core/index.ts'
 import { threadKey } from '../vendor/deepseek/core/index.ts'
+import { scanAndRedactSecrets } from './privacy-guard.ts'
 import {
   isNoWorkspace,
   type AccessMode, type AdapterKind, type AgentRole, type AssignmentStatus, type AttentionKind, type AttentionRecord,
@@ -555,7 +556,7 @@ export class Store implements Repositories {
       JSON.stringify(target),
       message.kind,
       message.ticketId ?? null,
-      message.text,
+      scanAndRedactSecrets(message.text).redacted,
       immediate ? 1 : 0,
       at,
       at,

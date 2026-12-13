@@ -1,7 +1,6 @@
-/** @author Pjh 父子工单（Subagent / Agent Team）持久化关系、权限单调收敛校验与调度元数据。 */
-import { isAbsolute, relative, resolve } from 'node:path'
-import { realpathSync } from 'node:fs'
+/** @author Pjh 父子工单持久化关系、权限单调收敛校验与调度元数据。 */
 import { isNoWorkspace, type AccessMode, type GitDeliveryMode, type TicketStatus } from './contracts.ts'
+import { isPathInsideOrSame } from './paths.ts'
 import type { Store, TicketIndexRow } from './store.ts'
 
 export interface TicketSchedulingMeta {
@@ -27,15 +26,9 @@ const SPAWN_BLOCKED_STATUSES = new Set<TicketStatus>([
   'pause_requested', 'paused', 'cancel_requested', 'cancelled', 'needs_reconcile', 'completed', 'failed',
 ])
 
-function canonicalDir(dir: string): string {
-  if (isNoWorkspace(dir)) return dir
-  const abs = resolve(dir)
-  try { return realpathSync(abs) } catch { return abs }
-}
-
 function isInsideOrSame(childDir: string, parentDir: string): boolean {
-  const rel = relative(canonicalDir(parentDir), canonicalDir(childDir))
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  if (isNoWorkspace(childDir) || isNoWorkspace(parentDir)) return childDir === parentDir
+  return isPathInsideOrSame(childDir, parentDir)
 }
 
 export function normalizePriority(value: unknown): number {

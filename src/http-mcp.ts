@@ -66,7 +66,8 @@ import { ingestLocalSource } from './local-source.ts'
 import { decisionMemoryTool, callDecisionMemory } from './decision-memory.ts'
 import { outboxWorkspace } from './store.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
-import { IndependentWatchdog } from './independent-watchdog.ts'
+import { buildWorkbenchSystemTurn, takeOverWorkbenchForeground, type ProjectMapping, type WorkbenchIdentity } from './foreground-workbench.ts'
+import { getActiveWatchdogPolicy, IndependentWatchdog } from './independent-watchdog.ts'
 import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.ts'
 
 interface JsonRpcRequest {
@@ -770,6 +771,7 @@ export class CoordinatorServer {
     this.watchdog = new Watchdog({
       domain: this.domain,
       adapters: this.adapters,
+      policyResolver: () => getActiveWatchdogPolicy(this.paths),
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       ...(options.monotonicMs ? { monotonicMs: options.monotonicMs } : {}),
@@ -1531,6 +1533,18 @@ export class CoordinatorServer {
         sendJson(res, 400, { error: '缺少 ticket 参数' })
         return
       }
+      const workspace = reqUrl.searchParams.get('workspace')?.trim()
+      if (workspace) {
+        const rawSurface = reqUrl.searchParams.get('surface')?.trim()
+        const rawSession = reqUrl.searchParams.get('clientSessionId')?.trim()
+        const channel = rawSurface && rawSession
+          ? { surface: parsePoolKey(rawSurface, 'surface'), clientSessionId: rawSession }
+          : undefined
+        if (!this.domain.canReadReference(ticketId.toUpperCase(), workspace, channel)) {
+          sendJson(res, 403, { error: '目标不属于当前工作区' })
+          return
+        }
+      }
       const explanation = await new IndependentWatchdog(this.paths).explainTicket(ticketId)
       sendJson(res, 200, explanation)
       return
@@ -1542,6 +1556,18 @@ export class CoordinatorServer {
       if (!outboxId) {
         sendJson(res, 400, { error: '缺少 outboxId 参数' })
         return
+      }
+      const workspace = reqUrl.searchParams.get('workspace')?.trim()
+      if (workspace) {
+        const rawSurface = reqUrl.searchParams.get('surface')?.trim()
+        const rawSession = reqUrl.searchParams.get('clientSessionId')?.trim()
+        const channel = rawSurface && rawSession
+          ? { surface: parsePoolKey(rawSurface, 'surface'), clientSessionId: rawSession }
+          : undefined
+        if (!this.domain.canReadReference(`delivery:${outboxId}`, workspace, channel)) {
+          sendJson(res, 403, { error: '目标不属于当前工作区' })
+          return
+        }
       }
       const audit = getDeliveryAudit(this.domain.store, outboxId)
       if (!audit) {
@@ -2242,11 +2268,32 @@ export class CoordinatorServer {
       if (body.action === 'takeover') {
         const expected = body.foregroundRevision
         if (typeof expected !== 'number' || !Number.isSafeInteger(expected)) throw new Error('请指定前台版本')
-        const change = this.domain.store.takeOverTicket(id, surface, workspace, clientSessionId, expected)
+        const useWorkbench = body.workbenchIdentity && typeof body.workbenchIdentity === 'object'
+          && Array.isArray(body.projectMappings)
+        const change = useWorkbench
+          ? takeOverWorkbenchForeground(this.domain.store, body.projectMappings as readonly ProjectMapping[], {
+              ticketId: id,
+              identity: body.workbenchIdentity as WorkbenchIdentity,
+              expectedRevision: expected,
+            })
+          : this.domain.store.takeOverTicket(id, surface, workspace, clientSessionId, expected)
         this.outboxRelay.releaseTransferred(change.moved)
         this.drainOutbox()
-        this.notifyChange('ticket.controlled', { ticket: this.domain.get(id) })
-        return sendJson(res, 200, { id, foregroundRevision: change.revision, pending: change.moved.length })
+        const ticketView = this.domain.get(id)
+        this.notifyChange('ticket.controlled', { ticket: ticketView })
+        return sendJson(res, 200, {
+          id,
+          foregroundRevision: change.revision,
+          pending: change.moved.length,
+          ...(useWorkbench ? {
+            systemTurn: buildWorkbenchSystemTurn({
+              eventId: `takeover:${id}:${change.revision}`,
+              ticketId: id,
+              summary: ticketView?.summary ?? `前台已接管至 ${clientSessionId}`,
+              foregroundRevision: change.revision,
+            }),
+          } : {}),
+        })
       }
       this.checkForeground(id, { surface, clientSessionId }, body.foregroundRevision)
       if (body.action === 'trial') {
@@ -2782,14 +2829,32 @@ export class CoordinatorServer {
       const scoped = session.workspaceBound && session.defaultWorkspace
         ? {...args, workspace:session.defaultWorkspace, all:false} : args
       const structured = this.buildPanelStructuredContent(scoped, channel)
+      const requestedId = typeof args.id === 'string' && /^T-\d+$/i.test(args.id.trim())
+        ? args.id.trim().toUpperCase() : undefined
+      const subtaskTree = requestedId && structured.tickets.some(t => t.id === requestedId)
+        ? (() => {
+            const tree = this.domain.getSubtaskTree(requestedId)
+            return tree.children.length > 0 || tree.parent.parentTicketId
+              ? {
+                  parentId: tree.parent.parentTicketId ?? null,
+                  childIds: tree.children.map(c => c.id),
+                  activeCount: tree.activeCount,
+                  failed: tree.failed,
+                  reports: tree.reports,
+                  tokenUsage: tree.tokenUsage,
+                }
+              : undefined
+          })()
+        : undefined
       const compactTextPayload = {
         ...structured,
+        ...(subtaskTree ? { subtaskTree } : {}),
         tickets: structured.tickets.map(compactTicketForRouter),
         outbox: compactOutboxForRouter(structured.outbox, RECENT_OUTBOX_LIMIT),
       }
       return {
         content: [{ type: 'text', text: JSON.stringify(compactTextPayload) }],
-        structuredContent: structured,
+        structuredContent: subtaskTree ? { ...structured, subtaskTree } : structured,
       }
     }
 
@@ -2890,8 +2955,12 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_diagnose') {
+      const channel = this.resolveSessionChannel(session, args)
       const id = String(args.id ?? '').trim().toUpperCase()
       if (!/^T-\d+$/.test(id)) throw new Error('sa_diagnose 需要有效的工单编号')
+      if (session.workspaceBound && session.defaultWorkspace && !this.domain.canReadReference(id, session.defaultWorkspace, channel)) {
+        throw new Error('目标不属于当前工作区')
+      }
       const explanation = await new IndependentWatchdog(this.paths).explainTicket(id)
       return {
         content: [{ type: 'text', text: JSON.stringify(explanation) }],

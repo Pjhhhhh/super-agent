@@ -600,7 +600,13 @@ async function runHook() {
     let info = null
     if (daemon) {
       try {
-        const res = await fetch(`http://127.0.0.1:${daemon.port}/watchdog/explain?ticket=${encodeURIComponent(id)}`, {
+        const query = new URLSearchParams({
+          ticket: id,
+          workspace,
+          surface,
+          clientSessionId: sessionId,
+        })
+        const res = await fetch(`http://127.0.0.1:${daemon.port}/watchdog/explain?${query.toString()}`, {
           method: 'GET',
           signal: AbortSignal.timeout(1500),
           headers: { Authorization: `Bearer ${daemon.authToken}` },

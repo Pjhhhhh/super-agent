@@ -72,6 +72,7 @@ import {
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
 import { selectRoleModel } from './model-router.ts'
+import { scanAndRedactSecrets } from './privacy-guard.ts'
 
 interface Trial {
   readonly reviewId: string
@@ -1233,16 +1234,17 @@ export class Domain {
     let exclusiveExecFree = this.settings.guardrails.maxExclusiveExec - this.countExclusiveExec(allRows)
 
     const queued = allRows.filter(row => row.status === 'queued')
-    const runnableUnblocked = queued
-      .filter(row => !this.blockedReason(row))
-      .sort((a, b) => {
-        const ageA = Math.max(0, (nowMs - Date.parse(a.createdAt)) / 60_000)
-        const ageB = Math.max(0, (nowMs - Date.parse(b.createdAt)) / 60_000)
-        const scoreA = getTicketMeta(this.store, a.id).priority + ageA
-        const scoreB = getTicketMeta(this.store, b.id).priority + ageB
-        if (scoreB !== scoreA) return scoreB - scoreA
-        return a.seq - b.seq
-      })
+    const unblocked = queued.filter(row => !this.blockedReason(row))
+    const priorities = new Map<string, number>()
+    for (const row of unblocked) priorities.set(row.id, getTicketMeta(this.store, row.id).priority)
+    const runnableUnblocked = unblocked.sort((a, b) => {
+      const ageA = Math.max(0, (nowMs - Date.parse(a.createdAt)) / 60_000)
+      const ageB = Math.max(0, (nowMs - Date.parse(b.createdAt)) / 60_000)
+      const scoreA = (priorities.get(a.id) ?? 0) + ageA
+      const scoreB = (priorities.get(b.id) ?? 0) + ageB
+      if (scoreB !== scoreA) return scoreB - scoreA
+      return a.seq - b.seq
+    })
     const pendingExclusiveQueue = runnableUnblocked.filter(row => row.accessMode !== 'live_read')
 
     const reservedWorkspaces = new Map<string, Set<AccessMode>>()
@@ -1393,6 +1395,7 @@ export class Domain {
       role,
       complexity: meta.complexity ?? 'standard',
       baseModel,
+      ...(baseModel.fallbacks ? { fallbackModels: baseModel.fallbacks } : {}),
       failedAttempts: row.gateRetries,
       spentTokens: tokenUsage?.totalTokens ?? null,
       budgetTokens: meta.budgetTokens ?? null,
@@ -1406,13 +1409,13 @@ export class Domain {
   private buildLaunchInstructions(row: TicketIndexRow, dependencyReports: Record<string, string>): string {
     const base = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
     const deps = Object.entries(dependencyReports)
-    if (!deps.length) return base
+    if (!deps.length) return scanAndRedactSecrets(base).redacted
     const lines = deps.map(([depId, repRef]) => {
       const repId = repRef.startsWith('report:') ? repRef.slice('report:'.length) : repRef
       const summary = this.getReport(repId)?.summary
       return summary ? `- ${depId} (${repRef}): ${bounded(summary, 1200)}` : `- ${depId}: ${repRef}`
     }).join('\n')
-    return `${base}\n\n[前置依赖产物]\n${lines}`
+    return scanAndRedactSecrets(`${base}\n\n[前置依赖产物]\n${lines}`).redacted
   }
 
   beginLaunch(ticketId: string): DispatchHandle | null {
@@ -2620,6 +2623,9 @@ export class Domain {
       if (current.kind === 'question' && !answerText) throw new Error('提问类 Attention 需要提供回复正文')
 
       const at = this.now()
+      if (this.store.getDoc('approval_once', current.id)) {
+        throw new Error(`Attention ${current.id} 的单次审批已消费，禁止重复使用`)
+      }
       const scopeBinding = input.scope === 'once'
         ? {
             scope: 'once',
@@ -3262,7 +3268,18 @@ export class Domain {
     await Promise.all([...executors].map(async executor => {
       for (const candidate of candidates.filter(item => executorFor(item.poolKey) === executor)) {
         if (this.isPoolRateLimited(candidate.poolKey)) continue
-        const plan = this.beginLaunch(candidate.id)
+        let plan: DispatchHandle | null
+        try {
+          plan = this.beginLaunch(candidate.id)
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error)
+          const latest = this.store.getTicketIndex(candidate.id)
+          if (latest && latest.status === 'queued') {
+            this.store.updateTicketIndex({ ...latest, status: 'paused', waitReason: msg, updatedAt: this.now() })
+          }
+          errors.push({ ticketId: candidate.id, message: msg })
+          continue
+        }
         if (!plan) continue
         const adapterKind = this.settings.pools[plan.poolKey].adapter
         const adapter = adapters[adapterKind] ?? adapters.memory
@@ -3678,8 +3695,9 @@ export class Domain {
   private describeAttention(id: string): unknown[] | undefined {
     const attention = this.store.getAttention(id)
     if (!attention) return undefined
+    const onceBinding = this.store.getDoc('approval_once', id)
     const { kind: attentionKind, ...rest } = attention
-    return [{ kind: 'attention', attentionKind, ref: attentionRef(id), ...rest }]
+    return [{ kind: 'attention', attentionKind, ref: attentionRef(id), ...rest, ...(onceBinding ? { onceBinding } : {}) }]
   }
 
   read(ref: string, { offset = 0, limit = 20 }: { offset?: number; limit?: number } = {}): ReadPage | undefined {

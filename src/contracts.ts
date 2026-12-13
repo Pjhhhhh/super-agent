@@ -51,6 +51,7 @@ export interface RoleModel {
   readonly provider?: string
   readonly model: string | null
   readonly reasoningEffort?: ReasoningEffort
+  readonly fallbacks?: readonly RoleModel[]
 }
 
 export interface SurfacePoolConfig {

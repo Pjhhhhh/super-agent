@@ -47,6 +47,7 @@ import {
 import {
   acceptA2A,
   answerA2AAttention,
+  cancelA2A,
   completeA2A,
   delegateA2A,
   raiseA2AAttention,
@@ -571,11 +572,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       process.stdout.write(JSON.stringify(completeA2A(home, peer, id, parsed.flags.get('--summary') ?? '', parsed.flags.get('--report') ?? ''), null, 2) + '\n')
       return
     }
+    if (sub === 'cancel') {
+      process.stdout.write(JSON.stringify(cancelA2A(home, peer, id), null, 2) + '\n')
+      return
+    }
     if (sub === 'revoke') {
       process.stdout.write(JSON.stringify(revokeA2A(home, peer, id), null, 2) + '\n')
       return
     }
-    throw new Error('a2a 仅支持 delegate | accept | progress | attention | answer | complete | revoke | audit')
+    throw new Error('a2a 仅支持 delegate | accept | progress | attention | answer | complete | cancel | revoke | audit')
   }
   const settingsOverride = parsed.flags.get('--settings')
 

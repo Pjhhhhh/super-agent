@@ -103,7 +103,13 @@ export function delegateA2A(input: {
     if (existingId) {
       const existing = readDoc<DelegationRecord>(db, 'main', 'a2a_task', existingId)
       if (existing) {
-        if (existing.scope !== input.scope || existing.maxMode !== maxMode) {
+        if (
+          existing.scope !== input.scope
+          || existing.maxMode !== maxMode
+          || existing.toHome !== toHome
+          || existing.budgetTokens !== (input.budgetTokens ?? null)
+          || existing.expiresAt !== input.expiresAt
+        ) {
           throw new Error('A2A opId 已用于不同委派意图')
         }
         return existing
@@ -130,12 +136,19 @@ function transitionA2A(
   peerHome: string,
   id: string,
   action: string,
+  expectedActor: 'from' | 'to',
   updater: (current: DelegationRecord, nowIso: string) => DelegationRecord,
   nowIso = new Date().toISOString(),
 ): DelegationRecord {
-  return withPeer(actorHome, peerHome, (db, actorId, peerId) => {
+  return withPeer(actorHome, peerHome, (db, actorId, peerId, resolvedActorHome, resolvedPeerHome) => {
     const current = readDoc<DelegationRecord>(db, 'main', 'a2a_task', id)
     if (!current) throw new Error(`找不到 A2A 委派 ${id}`)
+    const actorOk = expectedActor === 'from'
+      ? resolvedActorHome === current.fromHome && resolvedPeerHome === current.toHome
+      : resolvedActorHome === current.toHome && resolvedPeerHome === current.fromHome
+    if (!actorOk) {
+      throw new Error(`A2A 角色方向不匹配：${action} 仅允许 ${expectedActor === 'from' ? '发起方' : '接收方'}执行`)
+    }
     const next = updater(current, nowIso)
     writeDoc(db, 'main', 'a2a_task', id, next)
     writeDoc(db, 'peer', 'a2a_task', id, next)
@@ -145,49 +158,64 @@ function transitionA2A(
   }) as DelegationRecord
 }
 
+function assertNotExpired(cur: DelegationRecord, at: string) {
+  if (Date.parse(cur.expiresAt) <= Date.parse(at)) throw new Error('委派已过期')
+}
+
 export function acceptA2A(toHome: string, fromHome: string, id: string, nowIso = new Date().toISOString()) {
-  return transitionA2A(toHome, fromHome, id, 'accept', (cur, at) => {
+  return transitionA2A(toHome, fromHome, id, 'accept', 'to', (cur, at) => {
     if (cur.status !== 'offered') throw new Error(`当前状态 ${cur.status} 不能接受委派`)
-    if (Date.parse(cur.expiresAt) <= Date.parse(at)) throw new Error('委派已过期')
+    assertNotExpired(cur, at)
     return { ...cur, status: 'accepted', updatedAt: at }
   }, nowIso)
 }
 
 export function reportA2AProgress(toHome: string, fromHome: string, id: string, progress: string, nowIso = new Date().toISOString()) {
   assertNoSecrets(progress, 'A2A 进度')
-  return transitionA2A(toHome, fromHome, id, 'progress', (cur, at) => {
+  return transitionA2A(toHome, fromHome, id, 'progress', 'to', (cur, at) => {
     if (!['accepted', 'running', 'waiting'].includes(cur.status)) throw new Error(`当前状态 ${cur.status} 不能上报进度`)
+    assertNotExpired(cur, at)
     return { ...cur, status: 'running', progress, updatedAt: at }
   }, nowIso)
 }
 
 export function raiseA2AAttention(toHome: string, fromHome: string, id: string, prompt: string, nowIso = new Date().toISOString()) {
   assertNoSecrets(prompt, 'A2A Attention')
-  return transitionA2A(toHome, fromHome, id, 'attention', (cur, at) => {
+  return transitionA2A(toHome, fromHome, id, 'attention', 'to', (cur, at) => {
     if (!['accepted', 'running'].includes(cur.status)) throw new Error(`当前状态 ${cur.status} 不能发起 Attention`)
+    assertNotExpired(cur, at)
     return { ...cur, status: 'waiting', attention: { id: `att-${randomUUID().slice(0, 8)}`, prompt, answer: null }, updatedAt: at }
   }, nowIso)
 }
 
 export function answerA2AAttention(fromHome: string, toHome: string, id: string, answer: string, nowIso = new Date().toISOString()) {
   assertNoSecrets(answer, 'A2A Attention 答复')
-  return transitionA2A(fromHome, toHome, id, 'answer_attention', (cur, at) => {
+  return transitionA2A(fromHome, toHome, id, 'answer_attention', 'from', (cur, at) => {
     if (cur.status !== 'waiting' || !cur.attention) throw new Error('当前无待答复 Attention')
+    assertNotExpired(cur, at)
     return { ...cur, status: 'running', attention: { ...cur.attention, answer }, updatedAt: at }
   }, nowIso)
 }
 
 export function completeA2A(toHome: string, fromHome: string, id: string, summary: string, reportRef: string, nowIso = new Date().toISOString()) {
   assertNoSecrets(summary, 'A2A 结果')
-  return transitionA2A(toHome, fromHome, id, 'complete', (cur, at) => {
+  return transitionA2A(toHome, fromHome, id, 'complete', 'to', (cur, at) => {
     if (!['accepted', 'running'].includes(cur.status)) throw new Error(`当前状态 ${cur.status} 不能完成`)
+    assertNotExpired(cur, at)
     return { ...cur, status: 'completed', resultSummary: summary, reportRef, updatedAt: at }
   }, nowIso)
 }
 
+export function cancelA2A(fromHome: string, toHome: string, id: string, nowIso = new Date().toISOString()) {
+  return transitionA2A(fromHome, toHome, id, 'cancel', 'from', (cur, at) => {
+    if (cur.status === 'completed' || cur.status === 'revoked' || cur.status === 'cancelled') return cur
+    return { ...cur, status: 'cancelled', updatedAt: at }
+  }, nowIso)
+}
+
 export function revokeA2A(fromHome: string, toHome: string, id: string, nowIso = new Date().toISOString()) {
-  return transitionA2A(fromHome, toHome, id, 'revoke', (cur, at) => {
-    if (cur.status === 'completed' || cur.status === 'revoked') return cur
+  return transitionA2A(fromHome, toHome, id, 'revoke', 'from', (cur, at) => {
+    if (cur.status === 'completed' || cur.status === 'revoked' || cur.status === 'cancelled') return cur
     return { ...cur, status: 'revoked', updatedAt: at }
   }, nowIso)
 }

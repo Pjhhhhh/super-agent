@@ -1,7 +1,7 @@
 /** @author Pjh 隔离试修显式预授权规则（限定目录、来源、操作范围、有效期、最大次数与即时撤回）。 */
 import { randomUUID } from 'node:crypto'
-import { isAbsolute, relative, resolve } from 'node:path'
-import { realpathSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
+import { canonicalPath, isPathInsideOrSame } from './paths.ts'
 import type { Store } from './store.ts'
 
 export interface TrialPreauthRule {
@@ -18,8 +18,7 @@ export interface TrialPreauthRule {
 
 function canonicalDir(dir: string): string {
   if (!isAbsolute(dir)) throw new Error('预授权目录必须为绝对路径')
-  const abs = resolve(dir)
-  try { return realpathSync(abs) } catch { return abs }
+  return canonicalPath(dir)
 }
 
 function validUtc(iso: string): string {
@@ -52,8 +51,12 @@ export function grantTrialPreauth(
   if (Date.parse(expiresAt) <= Date.parse(nowIso)) {
     throw new Error('预授权有效期已过')
   }
+  const id = input.id?.trim() || `preauth-${randomUUID().slice(0, 8)}`
+  if (store.getDoc<TrialPreauthRule>('trial_preauth', id)) {
+    throw new Error(`预授权规则 ${id} 已存在，禁止覆盖或重置额度`)
+  }
   const rule: TrialPreauthRule = {
-    id: input.id?.trim() || `preauth-${randomUUID().slice(0, 8)}`,
+    id,
     workspace,
     allowedSources,
     maxTrials: input.maxTrials,
@@ -94,8 +97,7 @@ export function consumeTrialPreauth(
     if (!rule.allowedSources.includes(input.source)) {
       throw new Error(`来源 ${input.source} 未在预授权规则 ${rule.id} 允许列表中`)
     }
-    const rel = relative(rule.workspace, canonicalDir(input.workspace))
-    if (rel.startsWith('..') || isAbsolute(rel)) {
+    if (!isPathInsideOrSame(canonicalDir(input.workspace), rule.workspace)) {
       throw new Error(`工作区超出预授权规则 ${rule.id} 范围`)
     }
     if (rule.usedTrials >= rule.maxTrials) {

@@ -40,7 +40,7 @@
 
 ## 3. 历史故障基线复验
 
-- **A/01–A/04、B/05–B/08、C/09–C/10、D/11、E/12**：全部保留并在 `npm run verify:isolated`（**184/184**）中持续通过。
+- **A/01–A/04、B/05–B/08、C/09–C/10、D/11、E/12**：全部保留并在 `npm run verify:isolated`（**188/188**）中持续通过。
 - **T-10 / T-11**：仅在隔离副本与模拟宿主中复验通过，未操作正式工单 T-10 / T-11。
 
 ## 4. 真实入口验收与接线修复
@@ -56,7 +56,8 @@
 
 ## 5. 最终验证记录
 
-- **隔离回归**：`cd .scratch/sa-full && npm run verify:isolated`（`tsc --noEmit` 退出 0，`tests 184 / pass 184 / fail 0 / cancelled 0 / skipped 0`，耗时 `41230ms`）。
+- **隔离回归**：`cd .scratch/sa-full && npm run verify:isolated`（`tsc --noEmit` 退出 0，`tests 188 / pass 188 / fail 0 / cancelled 0 / skipped 0`，耗时 `40427ms`）。
+- **代码审查修复回归**：新增 `verification/review-hardening.test.ts`（4 条），闭环修复 `725b2f9` 审查发现的全部 P0/P1/P2 问题（预算超限隔离不阻塞同池、`/watchdog/explain` / `/router/delivery-audit` / `sa_diagnose` / Hook 跨目录隔离、A2A 角色方向/过期/取消、Watchdog 动态策略生效与原子写及 `T-1`/`T-10` worktree 精准匹配、`preauth` 防覆盖、`fallbackModels` 接线、Outbox 与启动提示词脱敏、`local-source` 撤回重放返回 `retracted`、`POST /router/foreground` 工作台接管、`sa_status` `subtaskTree`、`paths.ts` 路径工具去重、`GLOSSARY.md` 父子工单术语对齐）。
 - **离线真实二进制协议**：`SA_NATIVE_CODEX_BIN=/Users/pjh/.local/bin/codex SA_NATIVE_AGY_BIN=/Users/pjh/.local/bin/agy node --import tsx --test verification/native-codex.test.ts verification/native-agy.test.ts`（2/2 通过：`Antigravity ACP Server 1.5.29`、真实 `codex app-server`）。
 - **本地基准**：`npm run benchmark:local`（退出 0，四组各 5 轮均 `unfinished: 0, undelivered: 0, repeated: 0, misrouted: 0, overDeadline: 0`）。
 - **临时目录与边界核对**：`/tmp/sa-501-*` `TMP_BEFORE=915` → `TMP_AFTER=915`（零新增泄漏）；`vendor/deepseek/core/` 与 `4f44854` 零差异；正式 Mac `auto-route-policy.json` 保持版本 7、`defaultMode: "passthrough"`。
