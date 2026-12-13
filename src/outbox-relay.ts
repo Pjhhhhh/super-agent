@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process'
 import type { ServerResponse } from 'node:http'
 import type { ChannelContext, OutboxRecord, PoolKey } from './contracts.ts'
 import { outboxWorkspace, type OutboxScope, type Store } from './store.ts'
+import { recordDeliveryAttempt, recordDeliveryAttemptFailure, recordDeliveryConfirmed } from './delivery-audit.ts'
 import { randomUUID } from 'node:crypto'
 
 export interface RelaySessionLike {
@@ -77,21 +78,36 @@ export class OutboxRelay {
     return this.options.store.pendingOutbox(scope).filter(item => !this.inFlight.has(item.id))
   }
 
-  private reserve(scope: OutboxScope, messages: readonly OutboxRecord[], timeoutMs = this.ackTimeoutMs): string {
+  private reserve(
+    scope: OutboxScope,
+    messages: readonly OutboxRecord[],
+    timeoutMs = this.ackTimeoutMs,
+    transport: 'sse' | 'heartbeat' | 'inbox' = 'sse',
+  ): string {
     const ackId = randomUUID()
     const ids = messages.map(m => m.id)
-    const timeout = setTimeout(() => this.release(ackId), timeoutMs)
+    const attemptedAt = new Date().toISOString()
+    for (const id of ids) {
+      recordDeliveryAttempt(this.options.store, id, { ackId, transport, attemptedAt })
+    }
+    const timeout = setTimeout(() => this.release(ackId, 'ack_timeout'), timeoutMs)
     timeout.unref()
     this.attempts.set(ackId, { scope, ids, timeout })
     for (const id of ids) this.inFlight.add(id)
     return ackId
   }
 
-  private release(ackId: string): void {
+  private release(ackId: string, error?: string): void {
     const attempt = this.attempts.get(ackId)
     if (!attempt) return
     clearTimeout(attempt.timeout)
     attempt.detach?.()
+    if (error) {
+      const at = new Date().toISOString()
+      for (const id of attempt.ids) {
+        recordDeliveryAttemptFailure(this.options.store, id, ackId, error, at)
+      }
+    }
     for (const id of attempt.ids) this.inFlight.delete(id)
     this.attempts.delete(ackId)
   }
@@ -100,26 +116,53 @@ export class OutboxRelay {
     if (!ids.length) return
     const transferred = new Set(ids)
     for (const [ackId, attempt] of this.attempts) {
-      if (attempt.ids.some(id => transferred.has(id))) this.release(ackId)
+      if (attempt.ids.some(id => transferred.has(id))) this.release(ackId, 'transferred')
     }
   }
 
-  private confirm(ackId: string): number {
+  private confirm(
+    ackId: string,
+    stages?: {
+      readonly nativeCompletedAt?: string
+      readonly foregroundVisibleAt?: string
+      readonly userReadAt?: string
+    },
+  ): number {
     const attempt = this.attempts.get(ackId)
     if (!attempt) return 0
     try {
-      return this.options.store.flushOutbox({ ...attempt.scope, ids: attempt.ids }).length
+      const flushed = this.options.store.flushOutbox({ ...attempt.scope, ids: attempt.ids })
+      const acceptedAt = new Date().toISOString()
+      for (const item of flushed) {
+        recordDeliveryConfirmed(this.options.store, item.id, {
+          hostAcceptedAt: acceptedAt,
+          ...(stages?.nativeCompletedAt ? { nativeCompletedAt: stages.nativeCompletedAt } : {}),
+          ...(stages?.foregroundVisibleAt ? { foregroundVisibleAt: stages.foregroundVisibleAt } : {}),
+          ...(stages?.userReadAt ? { userReadAt: stages.userReadAt } : {}),
+        })
+      }
+      return flushed.length
     } finally {
       this.release(ackId)
     }
   }
 
-  acknowledge(surface: PoolKey, clientSessionId: string, workspace: string, ackIds: readonly string[]): number {
+  acknowledge(
+    surface: PoolKey,
+    clientSessionId: string,
+    workspace: string,
+    ackIds: readonly string[],
+    stages?: {
+      readonly nativeCompletedAt?: string
+      readonly foregroundVisibleAt?: string
+      readonly userReadAt?: string
+    },
+  ): number {
     let count = 0
     for (const id of ackIds) {
       const scope = this.attempts.get(id)?.scope
       if (scope?.source === 'local:' + surface && scope.thread === clientSessionId
-          && scope.workspace === outboxWorkspace(workspace)) count += this.confirm(id)
+          && scope.workspace === outboxWorkspace(workspace)) count += this.confirm(id, stages)
     }
     return count
   }
@@ -172,7 +215,12 @@ export class OutboxRelay {
       const available = messages.filter(item => !this.inFlight.has(item.id))
       if (!available.length) return
       const data = buildData(session, available)
-      const ackId = this.reserve(scope, available, session.whenIdle ? Math.max(120_000, this.ackTimeoutMs) : this.ackTimeoutMs)
+      const ackId = this.reserve(
+        scope,
+        available,
+        session.whenIdle ? Math.max(120_000, this.ackTimeoutMs) : this.ackTimeoutMs,
+        session.whenIdle ? 'inbox' : 'sse',
+      )
       const release = () => {
         session.sseClients.delete(client)
         this.release(ackId)
@@ -269,10 +317,10 @@ export class OutboxRelay {
     this.clearChannelDebounce(scope)
     const items = this.pending(scope)
     if (!items.length) return []
-    const ackId = this.reserve(scope, items)
+    const ackId = this.reserve(scope, items, this.ackTimeoutMs, 'heartbeat')
     if (delivery !== 'explicit') {
       delivery.once('finish', () => this.confirm(ackId))
-      delivery.once('close', () => this.release(ackId))
+      delivery.once('close', () => this.release(ackId, 'stream_closed'))
     }
     if (items.length <= MAX_INLINE_HEARTBEAT_ITEMS) {
       return items.map(item => ({

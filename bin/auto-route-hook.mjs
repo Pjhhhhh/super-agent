@@ -594,11 +594,17 @@ async function runHook() {
   }
 
   const takeover = isPromptTurn && /^\/sa\s+takeover\s+(T-\d+)\s+(\d+)$/i.exec(promptText)
-  const directControl = isPromptTurn && /^(暂停|取消|停止)\s*(T-\d+)(?:\s+v(\d+))?$/i.exec(promptText)
+  const directControl = isPromptTurn && /^(暂停|取消|停止|恢复)\s*(T-\d+)(?:\s+v(\d+))?$/i.exec(promptText)
   if (sessionId && (takeover || (directControl && resolveEffectiveMode(loadPolicy(homeDir), surface) === 'auto-route'))) {
     const daemon = readLiveDaemon(homeDir)
     const id = (takeover ? takeover[1] : directControl[2]).toUpperCase()
-    const action = takeover ? 'takeover' : directControl[1] === '暂停' ? 'pause' : 'cancel'
+    const action = takeover
+      ? 'takeover'
+      : directControl[1] === '暂停'
+        ? 'pause'
+        : directControl[1] === '恢复'
+          ? 'resume'
+          : 'cancel'
     const foregroundRevision = Number(takeover ? takeover[2] : directControl[3] ?? '0')
     const result = daemon && await postCoordinator(daemon, '/router/foreground', {
       surface, clientSessionId: sessionId, workspace, id, action, foregroundRevision, opId: randomUUID(),

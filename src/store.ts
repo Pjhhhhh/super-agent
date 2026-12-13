@@ -560,6 +560,19 @@ export class Store implements Repositories {
       at,
       at,
     )
+    this.saveDoc('delivery_audit', message.id, {
+      outboxId: message.id,
+      ticketId: message.ticketId ?? null,
+      source: channel.source,
+      thread: channel.thread,
+      workspace: target.address.workspace ?? null,
+      generatedAt: at,
+      attempts: [],
+      hostAcceptedAt: null,
+      nativeCompletedAt: null,
+      foregroundVisibleAt: null,
+      userReadAt: null,
+    })
   }
 
   pendingOutbox({ source, thread, workspace, ids }: OutboxScope): OutboxRecord[] {

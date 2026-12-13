@@ -2208,10 +2208,11 @@ export class CoordinatorServer {
         await this.scheduleDispatch()
         return sendJson(res, 200, compactTicketForRouter(started))
       }
-      if (body.action !== 'pause' && body.action !== 'cancel') throw new Error('无效前台操作')
+      if (body.action !== 'pause' && body.action !== 'cancel' && body.action !== 'resume') throw new Error('无效前台操作')
       const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId : randomUUID()
       const result = this.domain.control({ opId, id, action: body.action })
-      await this.scheduleControls()
+      if (body.action === 'resume') await this.scheduleDispatch()
+      else await this.scheduleControls()
       this.notifyChange('ticket.controlled', { ticket: this.domain.get(id) })
       sendJson(res, 200, { id, opId, status: this.domain.get(id)?.status ?? result.status })
     } catch (error) {
@@ -2278,7 +2279,14 @@ export class CoordinatorServer {
       : existsSync(rawWorkspace) ? realpathSync(rawWorkspace) : rawWorkspace
     if (Array.isArray(obj.ackOutbox)) {
       const ids = obj.ackOutbox.filter((v): v is string => typeof v === 'string')
-      const acknowledged = this.outboxRelay.acknowledge(surface, clientSessionId, workspace, ids)
+      const rawStages = obj.deliveryStages && typeof obj.deliveryStages === 'object'
+        ? obj.deliveryStages as Record<string, unknown> : undefined
+      const stages = rawStages ? {
+        ...(typeof rawStages.nativeCompletedAt === 'string' ? { nativeCompletedAt: rawStages.nativeCompletedAt } : {}),
+        ...(typeof rawStages.foregroundVisibleAt === 'string' ? { foregroundVisibleAt: rawStages.foregroundVisibleAt } : {}),
+        ...(typeof rawStages.userReadAt === 'string' ? { userReadAt: rawStages.userReadAt } : {}),
+      } : undefined
+      const acknowledged = this.outboxRelay.acknowledge(surface, clientSessionId, workspace, ids, stages)
       sendJson(res, 200, {acknowledged})
       return
     }

@@ -69,6 +69,8 @@ import {
   normalizePriority,
   saveTicketMeta,
 } from './subtasks.ts'
+import { getDeliveryAudit } from './delivery-audit.ts'
+import { consumeTrialPreauth } from './trial-preauth.ts'
 
 interface Trial {
   readonly reviewId: string
@@ -2564,6 +2566,7 @@ export class Domain {
     native?: boolean
     reply?: string
     allow?: boolean
+    scope?: 'once'
   }): TicketView {
     const attention = this.store.getAttention(input.attentionId)
     if (!attention) throw new Error(`找不到 Attention ${input.attentionId}`)
@@ -2587,15 +2590,34 @@ export class Domain {
       if (current.kind === 'approval' && typeof input.allow !== 'boolean') throw new Error('审批需要明确批准或拒绝')
       let answerText = input.reply?.trim() ?? ''
       if (!answerText && current.kind === 'approval') {
-        answerText = input.allow ? '已批准继续执行' : '已拒绝该敏感操作'
+        answerText = input.allow
+          ? (input.scope === 'once' ? '已单次批准继续执行' : '已批准继续执行')
+          : '已拒绝该敏感操作'
       }
       if (current.kind === 'question' && !answerText) throw new Error('提问类 Attention 需要提供回复正文')
 
       const at = this.now()
+      const scopeBinding = input.scope === 'once'
+        ? {
+            scope: 'once',
+            ticketId: row.id,
+            assignmentId: handle.assignmentId,
+            generation: handle.generation,
+            requirementsVersion: row.requirementsVersion,
+            attentionId: current.id,
+          }
+        : undefined
+      if (scopeBinding) {
+        this.store.saveDoc('approval_once', current.id, { ...scopeBinding, consumedAt: at })
+      }
       this.store.saveAttention({
         ...current,
         status: 'resolved',
-        response: { ...(input.allow !== undefined ? { allow: input.allow } : {}), reply: answerText },
+        response: {
+          ...(input.allow !== undefined ? { allow: input.allow } : {}),
+          ...(scopeBinding ? { scope: 'once' } : {}),
+          reply: answerText,
+        },
         resolvedAt: at,
       })
 
@@ -3456,6 +3478,12 @@ export class Domain {
       case 'evidence': return ticket(this.getReport(id.split(':')[0]!)?.ticketId)
       case 'input': return ticket(id.split(':')[0])
       case 'attention': return ticket(this.store.getAttention(id)?.ticketId)
+      case 'delivery': {
+        const audit = getDeliveryAudit(this.store, id)
+        if (!audit) return false
+        if (audit.ticketId) return ticket(audit.ticketId)
+        return audit.workspace === scope && (!channel || audit.source === 'local:' + channel.surface)
+      }
       case 'thread': {
         const thread = this.store.threads.get(id)
         if (!thread) return false
@@ -3652,6 +3680,11 @@ export class Domain {
       case 'trigger': items = this.describeTrigger(id); break
       case 'input': items = this.describeInput(id); break
       case 'attention': items = this.describeAttention(id); break
+      case 'delivery': {
+        const audit = getDeliveryAudit(this.store, id)
+        items = audit ? [{ kind: 'delivery', ref: `delivery:${id}`, ...audit }] : undefined
+        break
+      }
       default: return undefined
     }
     if (!items) return undefined
