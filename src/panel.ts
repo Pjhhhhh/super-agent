@@ -782,7 +782,9 @@ const PANEL_SCRIPT = String.raw`
 
   function formatTokenUsageText(usage) {
     if (!usage) return '未上报';
-    const parts = ['in ' + usage.inputTokens, 'cached ' + usage.cachedInputTokens, 'out ' + usage.outputTokens];
+    const uncached = Math.max(0, Number(usage.inputTokens || 0) - Number(usage.cachedInputTokens || 0));
+    const hitRate = usage.inputTokens > 0 ? Math.round((usage.cachedInputTokens / usage.inputTokens) * 100) : 0;
+    const parts = ['new in ' + uncached, 'cached ' + usage.cachedInputTokens + ' (' + hitRate + '%)', 'out ' + usage.outputTokens];
     if (usage.reasoningOutputTokens > 0) parts.push('reason ' + usage.reasoningOutputTokens);
     const cost = typeof usage.costUsd === 'number' ? ' · $' + Number(usage.costUsd).toFixed(4) : '';
     return usage.totalTokens + ' tok (' + parts.join(' / ') + ')' + cost;

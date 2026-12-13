@@ -416,6 +416,8 @@ async function postCoordinator(daemon, path, body, timeoutMs = 800) {
 function buildRouterDirective({ surface, sessionId, workspace, hb }) {
   const tickets = Array.isArray(hb?.activeTickets) ? hb.activeTickets : []
   const attentions = Array.isArray(hb?.pendingAttentions) ? hb.pendingAttentions : []
+  const wsTickets = Array.isArray(hb?.workspaceActiveTickets) ? hb.workspaceActiveTickets : []
+  const wsAttentions = Array.isArray(hb?.workspacePendingAttentions) ? hb.workspacePendingAttentions : []
   const outbox = Array.isArray(hb?.deliveredOutbox) ? hb.deliveredOutbox : []
   const lines = [
     '<super-agent-context trust="local-policy">',
@@ -432,6 +434,12 @@ function buildRouterDirective({ surface, sessionId, workspace, hb }) {
   }
   if (attentions.length > 0) {
     lines.push(`- 挂起待答复 Attention: ${attentions.map(a => `${a.id}(${a.ticketId}): ${String(a.prompt ?? '').slice(0, 80)}`).join(' ; ')}`)
+  }
+  if (wsTickets.length > 0) {
+    lines.push(`- 同目录历史窗口在途工单 (Session Rollover 可直接 sa_follow / /t <T-xx> 接续): ${wsTickets.map(t => `${t.id}[${t.status}:${t.mode}] ${String(t.title ?? '').slice(0, 48)}`).join(' ; ')}`)
+  }
+  if (wsAttentions.length > 0) {
+    lines.push(`- 同目录挂起待答复 Attention (Session Rollover): ${wsAttentions.map(a => `${a.id}(${a.ticketId}): ${String(a.prompt ?? '').slice(0, 80)}`).join(' ; ')}`)
   }
   lines.push('</super-agent-context>')
   return lines.join('\n')

@@ -610,3 +610,26 @@ export function aggregateTokenUsage(
     updatedAt,
   }
 }
+
+export interface EffectiveTokenBreakdown {
+  readonly uncachedInputTokens: number
+  readonly cachedInputTokens: number
+  readonly outputTokens: number
+  readonly totalTokens: number
+  readonly cacheHitRate: number
+}
+
+export function computeEffectiveTokens(usage: TokenUsageSummary | null | undefined): EffectiveTokenBreakdown | null {
+  if (!usage) return null
+  const uncachedInputTokens = Math.max(0, usage.inputTokens - usage.cachedInputTokens)
+  const cacheHitRate = usage.inputTokens > 0
+    ? Number(((usage.cachedInputTokens / usage.inputTokens) * 100).toFixed(1))
+    : 0
+  return {
+    uncachedInputTokens,
+    cachedInputTokens: usage.cachedInputTokens,
+    outputTokens: usage.outputTokens,
+    totalTokens: usage.totalTokens,
+    cacheHitRate,
+  }
+}

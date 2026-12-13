@@ -35,6 +35,7 @@ export interface AgyCliAdapterOptions {
   readonly transcriptBrainDir?: string
   readonly handshakeTimeoutMs?: number
   readonly stopGraceMs?: number
+  readonly idleKeepAliveMs?: number
   readonly isTicketVerifying?: (assignmentId: string) => boolean
   readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
 }
@@ -58,6 +59,7 @@ interface ManagedAgyCliSession {
   nextRpcId: number
   stderrTail: string
   protocolUsageReported: boolean
+  idleTimer?: ReturnType<typeof setTimeout>
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -250,6 +252,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private readonly baseArgs: readonly string[]
   private readonly handshakeTimeoutMs: number
   private readonly stopGraceMs: number
+  private readonly idleKeepAliveMs: number
   private readonly transcriptBrainDir: string
   private verifyingCheck?: (assignmentId: string) => boolean
   private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
@@ -260,6 +263,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     validateRelativeDirFlags(this.baseArgs)
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
     this.stopGraceMs = options.stopGraceMs ?? 2_000
+    this.idleKeepAliveMs = options.idleKeepAliveMs ?? 90_000
     const effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
     this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(effectiveHome, '.gemini', 'antigravity-cli', 'brain')
     this.verifyingCheck = options.isTicketVerifying
@@ -497,7 +501,44 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
+  private clearIdleTimer(session: ManagedAgyCliSession): void {
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = undefined
+    }
+  }
+
+  private armIdleTimer(session: ManagedAgyCliSession): void {
+    this.clearIdleTimer(session)
+    if (session.exited) return
+    if (this.idleKeepAliveMs <= 0) {
+      try { session.child.stdin?.end() } catch {}
+      return
+    }
+    session.idleTimer = setTimeout(() => {
+      session.idleTimer = undefined
+      if (!session.exited && !session.promptInFlight) {
+        try { session.child.stdin?.end() } catch {}
+      }
+    }, this.idleKeepAliveMs)
+    session.idleTimer.unref?.()
+  }
+
+  close(): void {
+    for (const session of this.sessions.values()) {
+      this.clearIdleTimer(session)
+      if (!session.exited) {
+        try { session.child.stdin?.end() } catch {}
+        if (session.pgid && session.pgid > 0) {
+          try { process.kill(-session.pgid, 'SIGTERM') } catch {}
+        }
+      }
+    }
+    this.sessions.clear()
+  }
+
   private startAsyncPrompt(session: ManagedAgyCliSession, text: string): void {
+    this.clearIdleTimer(session)
     session.promptInFlight = true
     const turnToken = ++session.turnSeq
     void this.sendRequest(session, 'session/prompt', {
@@ -508,7 +549,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         this.reportUsagePayload(session, result)
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
-        try { session.child.stdin?.end() } catch {}
+        this.armIdleTimer(session)
       }
     }).catch(() => {
       if (session.turnSeq === turnToken) {
@@ -582,6 +623,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       resolveExit()
     })
     child.once('exit', (code, signal) => {
+      this.clearIdleTimer(session)
       session.exited = true
       session.promptInFlight = false
       if (session.sessionId) {
@@ -670,6 +712,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {
     const session = this.sessions.get(handle.assignmentId)
+    if (session) this.clearIdleTimer(session)
     if (session && !session.exited) {
       this.sendNotification(session, 'session/cancel', { sessionId: handle.hostSessionId })
       try { session.child.stdin?.end() } catch {}
@@ -715,6 +758,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
     const session = this.sessions.get(handle.assignmentId)
     if (session && !session.exited && this.verifyingCheck?.(handle.assignmentId) === true) {
+      this.clearIdleTimer(session)
       try { session.child.stdin?.end() } catch {}
       if (session.child.pid && session.child.pid > 0) {
         try { process.kill(session.child.pid, 'SIGTERM') } catch {}

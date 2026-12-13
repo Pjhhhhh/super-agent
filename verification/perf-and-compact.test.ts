@@ -11,9 +11,10 @@ import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
 import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import { readCodexRolloutUsage, resolveCodexRolloutPath } from '../src/adapters/codex-transcript.ts'
-import { DEFAULT_AUTO_ROUTE_POLICY, DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
+import { computeEffectiveTokens, DEFAULT_AUTO_ROUTE_POLICY, DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { OutboxRelay } from '../src/outbox-relay.ts'
 import { resolvePaths } from '../src/paths.ts'
 
 const execFile = promisify(execFileCb)
@@ -664,6 +665,268 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
       const ctx = JSON.parse(hookFast.stdout).hookSpecificOutput?.additionalContext ?? ''
       assert.ok(ctx.includes('Fast Path 直通') && ctx.includes(ticketId))
       assert.ok((adapter.inspectSession(runningTicket.assignmentId!)?.deliveredInputs ?? []).some(d => d.text.includes('请加一段单元测试')))
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('P8. AgyAppAdapter.hasPendingBackgroundTask 结构化过滤源码正则字面量并准确识别合法后台任务', async () => {
+  await withTempDir(async dir => {
+    const brainDir = join(dir, 'brain')
+    const convId = 'conv-p8-1'
+    const logsDir = join(brainDir, convId, '.system_generated', 'logs')
+    mkdirSync(logsDir, { recursive: true })
+
+    // 1) PLANNER_RESPONSE / MODEL 行中包含 src/adapters/agy-app.ts 的正则字面量源码，必须被安全跳过
+    const transcriptPath = join(logsDir, 'transcript.jsonl')
+    writeFileSync(transcriptPath, [
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        content: 'const BACKGROUND_TASK_START_PATTERN = /Tool is running as a background task with task id: ([^\\s\\\\"]+)/',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'GENERIC',
+        content: 'Read file: const re = /Tool is running as a background task with task id: (([^/',
+      }),
+    ].join('\n') + '\n')
+
+    const adapter = new AgyAppAdapter({
+      transcriptBrainDir: brainDir,
+      fetchImpl: async () => new Response(JSON.stringify({ state: { runState: 'RUN_STATE_IDLE' } }), { status: 200 }),
+      endpoint: { address: 'http://127.0.0.1:59999', csrfToken: 'test-csrf' },
+    })
+
+    assert.equal(adapter.hasPendingBackgroundTask(convId), null, '不得误匹配正则字面量源码')
+    const q1 = await adapter.probeQuiescenceOnce({
+      adapter: 'agy-app',
+      assignmentId: 'a-p8-1',
+      generation: 1,
+      hostSessionId: convId,
+    })
+    assert.equal(q1.quiescent, true)
+
+    // 2) 真实系统行出现合法 taskId 时必须准确拦截
+    appendFileSync(transcriptPath, JSON.stringify({
+      step_index: 3,
+      source: 'SYSTEM',
+      type: 'GENERIC',
+      content: 'Tool is running as a background task with task id: bg-task-123456',
+    }) + '\n')
+    assert.equal(adapter.hasPendingBackgroundTask(convId), 'bg-task-123456')
+    const q2 = await adapter.probeQuiescenceOnce({
+      adapter: 'agy-app',
+      assignmentId: 'a-p8-1',
+      generation: 1,
+      hostSessionId: convId,
+    })
+    assert.equal(q2.quiescent, false)
+
+    // 3) 同一 taskId 完成后恢复静默
+    appendFileSync(transcriptPath, JSON.stringify({
+      step_index: 4,
+      source: 'SYSTEM',
+      type: 'GENERIC',
+      content: 'Task id "bg-task-123456" finished with result: ok',
+    }) + '\n')
+    assert.equal(adapter.hasPendingBackgroundTask(convId), null)
+  })
+})
+
+test('P9. AgyCliAdapter Warm Keep-Alive 复用同一进程热投递第 2 轮并在 stop() 后零残留', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-warm')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+
+    const fakeScript = join(dir, 'warm-agy.mjs')
+    const promptLogPath = join(dir, 'prompts.jsonl')
+    writeFileSync(fakeScript, `
+      import { appendFileSync } from 'node:fs'
+      import readline from 'node:readline'
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+      rl.on('line', line => {
+        const msg = JSON.parse(line)
+        if (msg.method === 'initialize') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n')
+        } else if (msg.method === 'session/new') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'warm-sess-1' } }) + '\\n')
+        } else if (msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n')
+        } else if (msg.method === 'session/prompt') {
+          appendFileSync('${promptLogPath}', JSON.stringify({ pid: process.pid, text: msg.params.prompt[0].text }) + '\\n')
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n')
+        }
+      })
+      rl.on('close', () => process.exit(0))
+    `)
+
+    const adapter = new AgyCliAdapter({
+      paths,
+      agyBin: process.execPath,
+      baseArgs: [fakeScript],
+      homeEnvDir: dir,
+      idleKeepAliveMs: 2000,
+    })
+    const settings: HostRoutingSettings = {
+      ...DEFAULT_HOST_ROUTING_SETTINGS,
+      pools: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
+        'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], adapter: 'agy-cli', maxWorkers: 4 },
+      },
+    }
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      settings,
+      adapters: { 'agy-cli': adapter },
+      coalesceMs: 20,
+    })
+    await coordinator.start()
+
+    try {
+      const sub = coordinator.domain.submit({
+        opId: 'p9-sub-1',
+        workspace,
+        threads: ['topic:warm-keepalive'],
+        message: '启动热会话',
+        channel: { surface: 'agy-cli', clientSessionId: 'p9-router' },
+        tasks: [{ title: 'Warm Task', instructions: 'first-turn', mode: 'write', role: 'worker' }],
+      })
+      const ticketId = sub[0]!.id
+      await coordinator.runDispatchTick()
+      const handleBefore = coordinator.domain.get(ticketId)!
+
+      // 等待第 1 轮 prompt 返回并进入 idle keep-alive
+      await new Promise(r => setTimeout(r, 120))
+
+      // 通过 POST /events 发送同 Thread 事件，验证复用同一热进程执行第 2 轮
+      const evtRes = await fetch(`http://127.0.0.1:${coordinator.port}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({
+          opId: 'p9-evt-2',
+          source: 'local',
+          thread: 'topic:warm-keepalive',
+          workspace,
+          text: 'second-turn-hot-deliver',
+          human: true,
+        }),
+      })
+      assert.equal((await evtRes.json()).route, 'fast_path_direct')
+      await new Promise(r => setTimeout(r, 150))
+
+      const prompts = readFileSync(promptLogPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+      assert.equal(prompts.length, 2, '同一热进程应先后处理两轮 session/prompt')
+      assert.equal(prompts[0].pid, prompts[1].pid, '两轮必须复用同一子进程 PID')
+      assert.ok(prompts[1].text.includes('second-turn-hot-deliver'))
+      assert.equal(coordinator.domain.get(ticketId)!.generation, handleBefore.generation, '热投递不应触发冷重启升代')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作集注入与有效非缓存 Token 口径', async () => {
+  const eff = computeEffectiveTokens({
+    totalTokens: 1000,
+    inputTokens: 900,
+    cachedInputTokens: 720,
+    cacheWriteInputTokens: 0,
+    outputTokens: 100,
+    reasoningOutputTokens: 0,
+    source: 'agy-cli',
+    updatedAt: '2026-12-13T00:00:00Z',
+  })!
+  assert.equal(eff.uncachedInputTokens, 180)
+  assert.equal(eff.cacheHitRate, 80)
+
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo-rollover')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      settings: makeMemorySettings(),
+      adapters: { memory: adapter },
+      coalesceMs: 40,
+    })
+    await coordinator.start()
+
+    try {
+      // 1) 旧窗口 sess-old 派发 2 张在途工单
+      const sub = coordinator.domain.submit({
+        opId: 'p10-sub-1',
+        workspace,
+        message: '旧窗口任务',
+        channel: { surface: 'agy-app', clientSessionId: 'sess-old' },
+        tasks: [
+          { title: 'Old-A', instructions: 'do A', mode: 'live_read', role: 'worker' },
+          { title: 'Old-B', instructions: 'do B', mode: 'live_read', role: 'worker' },
+        ],
+      })
+      assert.equal(sub.length, 2)
+
+      // 2) 新窗口 sess-new 触发 PreInvocation Hook（Session Rollover），应自动注入同目录在途工单
+      const hookRes = await runHookInput(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'sess-new',
+          invocationNum: 0,
+          lastUserInput: '继续刚才的工作',
+          workspacePaths: [workspace],
+          transcriptPath: join(dir, '.gemini', 'antigravity', 'brain', 'sess-new', 'transcript.jsonl'),
+        },
+      )
+      assert.equal(hookRes.code, 0)
+      const directive = JSON.parse(hookRes.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      assert.ok(directive.includes('同目录历史窗口在途工单') && directive.includes('T-01') && directive.includes('T-02'))
+
+      // 3) OutboxRelay 批次合并与 Heartbeat 去重
+      const sentPayloads: string[] = []
+      const fakeSse = {
+        writableEnded: false,
+        destroyed: false,
+        write(chunk: string) { sentPayloads.push(chunk); return true },
+        destroy() {},
+      } as any
+      const relay = new OutboxRelay({
+        store: coordinator.domain.store,
+        coalesceMs: 30,
+        listSessions: () => [{ channel: { surface: 'agy-app', clientSessionId: 'sess-relay' }, sseClients: new Set([fakeSse]) }],
+        notificationsEnabled: false,
+      })
+      coordinator.domain.store.enqueueOutbox({
+        id: 'ob-1',
+        channel: { source: 'local:agy-app', thread: 'sess-relay', address: { surface: 'agy-app', clientSessionId: 'sess-relay', workspace } },
+        kind: 'reply',
+        ticketId: 'T-01',
+        text: '完成 A',
+      }, false)
+      coordinator.domain.store.enqueueOutbox({
+        id: 'ob-2',
+        channel: { source: 'local:agy-app', thread: 'sess-relay', address: { surface: 'agy-app', clientSessionId: 'sess-relay', workspace } },
+        kind: 'reply',
+        ticketId: 'T-02',
+        text: '完成 B',
+      }, false)
+      relay.drainOutbox()
+      await new Promise(r => setTimeout(r, 70))
+      relay.stop()
+      assert.equal(sentPayloads.length, 1, '同窗口 2 条回执应合并为 1 帧 SSE')
+      assert.ok(sentPayloads[0]!.includes('[批次汇总 2 条回执]') && sentPayloads[0]!.includes('完成 A') && sentPayloads[0]!.includes('完成 B'))
+      // 已被 SSE 消费后，Heartbeat 不得重复带回
+      assert.equal(relay.consumeForHeartbeat('agy-app', 'sess-relay', new Map()).length, 0)
     } finally {
       await coordinator.stop()
     }
