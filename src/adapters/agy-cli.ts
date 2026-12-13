@@ -27,6 +27,14 @@ export const DEFAULT_AGY_CLI_ARGS = [
   'antigravity-cli',
 ] as const
 
+export interface AgyCliAsyncError {
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly isRateLimit429: boolean
+  readonly message: string
+}
+
 export interface AgyCliAdapterOptions {
   readonly paths: SuperAgentPaths
   readonly agyBin?: string
@@ -38,6 +46,7 @@ export interface AgyCliAdapterOptions {
   readonly idleKeepAliveMs?: number
   readonly isTicketVerifying?: (assignmentId: string) => boolean
   readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
+  readonly onAsyncError?: (info: AgyCliAsyncError) => void
 }
 
 interface PendingRpc {
@@ -59,8 +68,11 @@ interface ManagedAgyCliSession {
   nextRpcId: number
   stderrTail: string
   protocolUsageReported: boolean
+  quotaWarning: string | null
   idleTimer?: ReturnType<typeof setTimeout>
 }
+
+const AGY_QUOTA_WARNING_PATTERN = /(?:⚠\s*.*(?:quota reached|rate[- ]?limit|resource_exhausted|too many requests|429)|(?:individual|third-party)\s+quota\s+reached\.)/i
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
@@ -258,18 +270,20 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private readonly transcriptBrainDir: string
   private verifyingCheck?: (assignmentId: string) => boolean
   private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
+  private onAsyncError?: (info: AgyCliAsyncError) => void
 
   constructor(private readonly options: AgyCliAdapterOptions) {
     this.agyBin = options.agyBin ?? 'agy'
     this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_AGY_CLI_ARGS]
     validateRelativeDirFlags(this.baseArgs)
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
-    this.stopGraceMs = options.stopGraceMs ?? 2_000
+    this.stopGraceMs = options.stopGraceMs ?? 4_000
     this.idleKeepAliveMs = options.idleKeepAliveMs ?? 90_000
     const effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
     this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(effectiveHome, '.gemini', 'antigravity-cli', 'brain')
     this.verifyingCheck = options.isTicketVerifying
     this.onTokenUsage = options.onTokenUsage
+    this.onAsyncError = options.onAsyncError
   }
 
   hasExplicitVerifyingCheck(): boolean {
@@ -286,6 +300,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   setTokenUsageCallback(cb: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void): void {
     this.onTokenUsage = cb
+  }
+
+  hasExplicitAsyncErrorCallback(): boolean {
+    return this.onAsyncError !== undefined
+  }
+
+  setAsyncErrorCallback(cb: (info: AgyCliAsyncError) => void): void {
+    this.onAsyncError = cb
   }
 
   private writeJsonRpc(session: ManagedAgyCliSession, payload: Record<string, unknown>): void {
@@ -424,6 +446,15 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (hasMethod && !hasId) {
       if (msg.method === 'session/update') {
         this.reportUsagePayload(session, msg.params)
+        const params = asRecord(msg.params)
+        const update = asRecord(params.update)
+        if (update.sessionUpdate === 'agent_message_chunk') {
+          const content = asRecord(update.content)
+          const text = typeof content.text === 'string' ? content.text : ''
+          if (text && AGY_QUOTA_WARNING_PATTERN.test(text)) {
+            session.quotaWarning = text.trim()
+          }
+        }
       }
       return
     }
@@ -542,6 +573,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private startAsyncPrompt(session: ManagedAgyCliSession, text: string): void {
     this.clearIdleTimer(session)
     session.promptInFlight = true
+    session.quotaWarning = null
     const turnToken = ++session.turnSeq
     void this.sendRequest(session, 'session/prompt', {
       sessionId: session.sessionId,
@@ -551,12 +583,36 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         this.reportUsagePayload(session, result)
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
+        if (session.quotaWarning && this.verifyingCheck?.(session.ctx.assignmentId) !== true) {
+          this.onAsyncError?.({
+            ticketId: session.ctx.ticketId,
+            assignmentId: session.ctx.assignmentId,
+            generation: session.ctx.generation,
+            isRateLimit429: true,
+            message: session.quotaWarning,
+          })
+          return
+        }
         this.armIdleTimer(session)
       }
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (session.turnSeq === turnToken) {
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
+        const msg = error instanceof Error ? error.message : String(error)
+        const errObj = error as { status?: unknown; code?: unknown } | undefined
+        const is429 = errObj?.status === 429
+          || isRateLimitSignal(errObj?.code, msg)
+          || isRateLimitSignal(undefined, session.stderrTail)
+        if (is429 && this.verifyingCheck?.(session.ctx.assignmentId) !== true) {
+          this.onAsyncError?.({
+            ticketId: session.ctx.ticketId,
+            assignmentId: session.ctx.assignmentId,
+            generation: session.ctx.generation,
+            isRateLimit429: true,
+            message: msg,
+          })
+        }
       }
     })
   }
@@ -605,6 +661,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       nextRpcId: 0,
       stderrTail: '',
       protocolUsageReported: false,
+      quotaWarning: null,
     }
 
     const rejectPendingOnExit = (reason: string) => {
@@ -765,13 +822,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
     const session = this.sessions.get(handle.assignmentId)
-    if (session && !session.exited && this.verifyingCheck?.(handle.assignmentId) === true) {
-      this.clearIdleTimer(session)
-      try { session.child.stdin?.end() } catch {}
-      if (session.child.pid && session.child.pid > 0) {
-        try { process.kill(session.child.pid, 'SIGTERM') } catch {}
+    if (session && this.verifyingCheck?.(handle.assignmentId) === true) {
+      if (!session.exited) {
+        this.clearIdleTimer(session)
+        try { session.child.stdin?.end() } catch {}
+        if (session.child.pid && session.child.pid > 0) {
+          try { process.kill(session.child.pid, 'SIGTERM') } catch {}
+        }
       }
-      await Promise.race([session.exitPromise, sleep(this.stopGraceMs)])
+      const waitMs = session.exited ? Math.min(this.stopGraceMs, 1_000) : this.stopGraceMs
+      const deadline = Date.now() + waitMs
+      while (Date.now() < deadline) {
+        const pgidDone = !handle.pgid || handle.pgid <= 1 || !isPgidAlive(handle.pgid)
+        if (session.exited && pgidDone) break
+        await sleep(25)
+      }
     }
 
     return this.inspectGroup(handle, true)

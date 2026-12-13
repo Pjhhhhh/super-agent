@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { AgyAppAdapter } from './adapters/agy-app.ts'
-import { AgyCliAdapter } from './adapters/agy-cli.ts'
+import { AgyCliAdapter, type AgyCliAsyncError } from './adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest, type CodexApprovalBridgeDecision } from './adapters/codex-app-server.ts'
 import { WorkspaceManager, createWorkspaceLandingGate } from './workspace-manager.ts'
@@ -857,6 +857,11 @@ export class CoordinatorServer {
     if ((adapter instanceof AgyCliAdapter || adapter instanceof CodexAppServerAdapter) && !adapter.hasExplicitVerifyingCheck()) {
       adapter.setVerifyingCheck(check)
     }
+    if (adapter instanceof AgyCliAdapter && !adapter.hasExplicitAsyncErrorCallback()) {
+      adapter.setAsyncErrorCallback(info => {
+        void this.handleAdapterAsyncError(adapter, info)
+      })
+    }
     if (
       (adapter instanceof AgyCliAdapter || adapter instanceof AgyAppAdapter || adapter instanceof CodexAppServerAdapter)
       && !adapter.hasExplicitTokenUsageCallback()
@@ -866,6 +871,44 @@ export class CoordinatorServer {
         if (updated) this.notifyChange('worker.usage', updated)
       })
     }
+  }
+
+  private async handleAdapterAsyncError(adapter: HostWorkerAdapter, info: AgyCliAsyncError): Promise<void> {
+    if (!info.isRateLimit429 || this.stopped) return
+    const row = this.domain.store.getTicketIndex(info.ticketId)
+    const handle = this.domain.store.getWorkerHandle(info.assignmentId)
+    if (
+      !row
+      || row.status !== 'running'
+      || row.activeAssignmentId !== info.assignmentId
+      || row.activeGeneration !== info.generation
+      || !handle
+      || handle.generation !== info.generation
+    ) {
+      return
+    }
+    this.domain.markPoolRateLimited(row.poolKey)
+    const workerHandle = {
+      adapter: handle.adapter,
+      assignmentId: handle.assignmentId,
+      generation: handle.generation,
+      hostSessionId: handle.hostSessionId,
+      hostTurnId: handle.hostTurnId,
+      pgid: handle.pgid,
+    }
+    await adapter.requestStop(workerHandle, 'rate_limited_429').catch(() => {})
+    const q = await adapter.confirmQuiescence(workerHandle)
+    if (q.quiescent) {
+      this.domain.confirmInterrupted(info.ticketId, info.assignmentId, info.generation, `宿主限流退避: ${info.message}`)
+    } else {
+      this.domain.needsReconcile(
+        info.ticketId,
+        `宿主限流后未能确认静默: ${q.reason ?? info.message}`,
+        info.assignmentId,
+        info.generation,
+      )
+    }
+    this.notifyChange('ticket.controlled', { ticket: this.domain.get(info.ticketId) })
   }
 
   registerAdapter(kind: AdapterKind, adapter: HostWorkerAdapter): void {
