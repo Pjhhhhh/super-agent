@@ -23,7 +23,7 @@ _Avoid_: 会话流、聊天窗口
 _Avoid_: 回调地址、输出端
 
 **Policy**:
-控制谁可发起工作、命中哪些评估规则以及启用何种接受模式的版本化规则集，修改策略版本不撤销既有 **Mandate**。在本地三端入口（`source:local`：`agy-app`、`agy-cli`、`codex-cli`）下，`Policy` 同时承载版本化的自动路由门控（`Auto-Route Gate`，含默认路由策略与按接入端 `inherit | auto-route | passthrough` 覆盖），仅决定前台宿主新发话是否默认进入只读 **Router** 发起 **Eval**（与暂停待处理评估的 `Policy.paused` 严格区分），切换门控不撤销既有 **Mandate**，也不阻塞显式 `sa_submit`。
+控制谁可发起工作、命中哪些评估规则以及启用何种接受模式的版本化规则集，修改策略版本不撤销既有 **Mandate**。在本地三端入口（`source:local`：`agy-app`、`agy-cli`、`codex-cli`）下，`Policy` 同时承载版本化的自动路由门控（`Auto-Route Gate`，含默认路由策略与按接入端 `inherit | auto-route | passthrough` 覆盖），仅决定前台宿主新发话是否默认进入只读 **Router** 发起 **Eval**（与暂停待处理评估的 `Policy.paused` 严格区分），切换门控不撤销既有 **Mandate**，也不阻塞显式 `sa_submit`。`/direct` 单回合免检仅签发临时回合租约，不改变 `Policy` 版本。
 _Avoid_: 全局开关、权限表
 
 **Eval**:
@@ -65,7 +65,7 @@ _Avoid_: 进度回执、结果包
 _Avoid_: 人工干预项、弹窗审批
 
 **Outbox**:
-按 **Channel** 排队并防抖合并或即时投递外部输出（`acknowledgement` / `reply` / `notice`）的待发账本。
+按 **Channel** 排队并防抖合并或即时投递外部输出（`acknowledgement` / `reply` / `notice`）的待发账本，由 `OutboxRelay` 统一负责 SSE 推流、同批合并、Heartbeat 顺风车去重与桌面提示。
 _Avoid_: 消息回执、回调队列
 
 ### 角色与工作区隔离

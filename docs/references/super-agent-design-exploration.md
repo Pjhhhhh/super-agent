@@ -26,8 +26,8 @@
   - **2.1 Router 层**：常驻全局协调节点与序点（Sequence Point），承接人类交互与跨任务汇总；**不直接执行具体任务**（可不配备改写/执行工具），无需介入单任务内部拆解，使用较轻量的模型即可兼顾速度与效果；外部事件拥堵时天然通过 Prefill 并行形成批处理（Batching）。
   - **2.2 Worker 层**：彼此上下文隔离、挂载完整执行工具并配置最强模型；不直接对人类输出，而是向 `Router` 汇报，由 `Router` 统一对人回复并同步全局记忆；内部可再派生 Subagent 或 Agent Team，对 `Router` 透明。
 - **本项目对照**：
-  - 前台 `agy app` / `agy cli` / `codex cli` 会话在 `Auto-Route Gate`（`auto-route` 态）下作为只读 `Router`，由 [auto-route-hook.mjs](../../bin/auto-route-hook.mjs) 与 [hooks-config.ts](../../src/hooks-config.ts) 阻断主会话直接写文件或变更型命令，并禁止主会话预先通读待改源码。
-  - 后台 `Worker` 按三端一一对口分池调度（`AgyAppAdapter`、`AgyCliAdapter`、`CodexAppServerAdapter`），各池独立配额（默认 8，本机可配 10/10/10）。
+  - 前台 `agy app` / `agy cli` / `codex cli` 会话在 `Auto-Route Gate`（`auto-route` 态）下作为只读 `Router`，由 [auto-route-hook.mjs](../../bin/auto-route-hook.mjs) 与 [hooks-config.ts](../../src/hooks-config.ts) 阻断主会话直接写文件、变更型命令与 `schedule` 轮询，并支持 `/direct <任务>` 签发单回合免检租约。
+  - 后台 `Worker` 按三端一一对口分池调度（`AgyAppAdapter`、`AgyCliAdapter` 90s Warm Keep-Alive、`CodexAppServerAdapter`），各池独立配额（默认 8，本机可配 10/10/10）。
   - `RoleModel` 支持按角色分层：轻量协调/巡检角色（`router`、`watchdog`）可配低推理档位，执行与复核角色（`worker`、`reviewer`）保留高阶模型与深度推理档位。
 
 ---
@@ -39,8 +39,8 @@
 - **3.3 上下文组织（`Inline & Spill` 与链式召回）**：把有限上下文窗口当作 Cache 管理——近期高频关联信息（ID、前后相邻消息/摘要）直接 **Inline** 进上下文省去往返，超长或低频内容 **Spill** 到窗口外仅留引用，沿 `Trigger → Thread → Worker → Report` 引用图逐跳**链式召回（Chain of Recall）**。
 - **3.4 提前行动（Speculative Execution）**：基于环境信号在后台静默复现与尝试修复，确认有价值才交付、否则保持安静，用后台算力换取人类注意力。
 - **本项目对照**：
-  - 沿用 `vendor/deepseek/core/` 的 `Intake`（`Trigger`/`Thread`）、`Evals`（确定性 `Gate` + 语义 `Assessment` → `Decision` / `Mandate`）与 `Subscription` 扇出模型，并通过 `POST /events`、`sa_submit.threads`、`sa_subscribe`、`super-agent event` 与 Hook `/t <ticketId>` 落地 **Fast Path 订阅直通**（同 `Thread` 事件直接推入或唤醒对应 `Worker`，0 `Router` Token）与 **Slow Path 落盘通知**。
-  - [http-mcp.ts](../../src/http-mcp.ts) 与 [domain.ts](../../src/domain.ts) 通过 `TicketSummaryView`、`compactTicketForRouter` 与 `compactOutboxForRouter` 在控制面与回调面（含 `sa_status`、`sa_worker_progress`、`sa_worker_report`）仅内联紧凑摘要（省略长 `instructions` 原文，防止触发宿主大体积落盘导致二次读取），完整需求、报告与证据通过 `Domain.read(ref, { offset, limit })`（`sa_read`）链式分页展开。
+  - 沿用 `vendor/deepseek/core/` 的 `Intake`、`Evals` 与 `Subscription` 扇出模型，并通过 [source-poller.ts](../../src/source-poller.ts)（`POST /sources/poll`、`super-agent poll-sources`）、`POST /events`、`sa_submit.threads`、`sa_subscribe`、`super-agent event` 与 Hook `/t <ticketId>` 落地 **Fast Path 订阅直通**（0 `Router` Token）与 **Slow Path 落盘通知**。
+  - [http-mcp.ts](../../src/http-mcp.ts) 与 [domain.ts](../../src/domain.ts) 在控制面与回调面均使用 `TicketSummaryView` / `compactTicketForRouter` 紧凑摘要（省略长 `instructions` 原文），完整内容通过 `Domain.read(ref, { offset, limit })`（`sa_read`）分页展开；超过 `archiveRetentionDays`（默认 14 天）的终态工单默认折叠，支持 `includeArchived` 直读。
   - 原文 3.4 的“远端静默投机执行”在本项目中当前列为未启用可选扩展方向。
 
 ---
@@ -50,8 +50,8 @@
 - **4.1 全双工异步交互**：经典 ReAct Loop 调用同步工具会阻塞新输入；将耗时操作改为异步 `start()` / `stop()`，调用后立即返回“已启动”，后台完成后再以事件消息投递回会话，前台随时可继续接收用户新指令。
 - **4.2 多信道带宽匹配**：IM 等即时信道侧重低打扰短结论（文中实证约束单次回复不超过 100 词）；GitHub/邮件/文档等异步信道侧重高信息密度的结构化交付（背景、改动说明与验证结果）。
 - **本项目对照**：
-  - 默认遵循全双工异步：`sa_submit` 立即返回工单号与摘要，不阻塞主会话（仅用户显式要求同步等待时才调用 `sa_wait`）；后台完工/告警写入 `sa_outbox`（常规 2 秒防抖合并，`Attention`/终态告警即时投递），经 SSE 或 `/router/heartbeat`（用户下次发话 `status="active"` 时顺风车 `flush`）回投给原 `Router` 会话汇总。
-  - 交互面按信道分层：聊天窗口输出简明汇总，MCP App 面板与 `super-agent rex` 展示实时队列与状态流，GitHub（`gh`）与 Gitea（`tea`）按仓库规范创建结构化 PR。
+  - 默认遵循全双工异步：`sa_submit` 立即返回工单号与摘要，`PostToolUse` 强制主会话停轮交还（AGY 端挂起 `super-agent await-outbox` 订阅 `events.sock`，Codex 端直接结束本轮）；[outbox-relay.ts](../../src/outbox-relay.ts) 统一负责 SSE 推流、2 秒防抖合并、`/router/heartbeat` 顺风车回投（与 SSE 严格去重）及 macOS 桌面提示，新窗口自动触发 `Session Rollover` 注入同目录在途工单。
+  - 交互面按信道分层：聊天窗口输出简明汇总，MCP App 面板与 `super-agent rex` 展示实时队列与有效非缓存 Token（`computeEffectiveTokens`），GitHub（`gh`）与 Gitea（`tea`）按仓库规范创建结构化 PR。
 
 ---
 
@@ -84,7 +84,7 @@
 - **8.1 扩展双层架构与长程记忆**：当前“单 Router + 订阅直通 + Worker 间不直连”已覆盖本机日常规模；跨月长程记忆与水平切分属后续演进议题。
 - **8.2 脱离 Session 后的人机协作**：如何在后台自主推进与人类中途接管之间取得平衡。本项目提供 MCP App 看板、`super-agent rex` 只读分屏、`Attention` 阻塞审批以及 `agy --conversation <id>` / `codex resume <threadId>` 接管命令。
 - **8.3 上下文边界与 A2A**：组织级多实例共享/隔离与 Agent 间通信不在本机单用户范畴内。
-- **8.4 安全与凭据隔离**：降低不可信输入下的提示词注入与凭据泄露风险。本项目在 `CodexAppServerAdapter` 中通过 Seatbelt 阻断读取 `auth.token`，并将 `Worker` 短期令牌限制为 `0600` 文件（`--token-file`）传递且严禁进入进程参数。
+- **8.4 安全与凭据隔离**：降低不可信输入下的提示词注入与凭据泄露风险。本项目在 `CodexAppServerAdapter` 中通过 Seatbelt 阻断读取 `auth.token` 与写入 `direct-turns` 等守护状态目录，并将 `Worker` 短期令牌限制为 `0600` 文件（`--token-file`）传递且严禁进入进程参数。
 
 ---
 
@@ -92,13 +92,13 @@
 
 | 原文模块 | 原文核心思想 | 本项目实现路径 | 当前状态 |
 |---|---|---|---|
-| **2.1 Router 层** | 只读全局协调与拆单，不亲自动手干活，可用轻量模型 | `Auto-Route Gate` 写守卫 + `auto-route-hook.mjs` + `roles.router` 降档 | 已落地 |
-| **2.2 Worker 层** | 上下文隔离、完整工具、高阶模型、不直连人类 | `AgyAppAdapter` / `AgyCliAdapter` / `CodexAppServerAdapter` 三池隔离 | 已落地 |
-| **3.1~3.2 过滤与直通** | Fast Path 程序规则 + Slow Path 语义 + `Thread` 订阅直通 | `Gate + Assessment` 评估、`Subscription` 扇出、`sa_follow` 复用 | 已落地 |
-| **3.3 `Inline & Spill`** | 上下文当 Cache 管理：高频短摘要内联、长内容按引用链式召回 | `TicketSummaryView` / `compactTicketForRouter` 紧凑载荷 + `sa_read` 分页展开 | 已落地 |
+| **2.1 Router 层** | 只读全局协调与拆单，不亲自动手干活，可用轻量模型 | `Auto-Route Gate` + `auto-route-hook.mjs` + `/direct` 单回合免检 + `roles.router` | 已落地 |
+| **2.2 Worker 层** | 上下文隔离、完整工具、高阶模型、不直连人类 | `AgyAppAdapter` / `AgyCliAdapter`（90s 热保活） / `CodexAppServerAdapter` 三池隔离 | 已落地 |
+| **3.1~3.2 过滤与直通** | Fast Path 程序规则 + Slow Path 语义 + `Thread` 订阅直通 | `SourcePoller` + `POST /events` + `sa_subscribe` + `/t` 订阅直通与扇出 | 已落地 |
+| **3.3 `Inline & Spill`** | 上下文当 Cache 管理：高频短摘要内联、长内容按引用链式召回 | `TicketSummaryView` 紧凑载荷 + `sa_read` 分页展开 + 14 天热点折叠 | 已落地 |
 | **3.4 提前行动** | 后台静默投机复现与修复，确认有效才交付 | 远端仓库自动投机修复暂不启用 | 可选扩展 |
-| **4.1 全双工异步** | 异步 `start()`/`stop()` 立即返回，后台完成再事件回投 | 默认 `sa_submit` 异步返回 + `/router/heartbeat` 顺风车回投 `Outbox` | 已落地 |
-| **4.2 多信道适配** | 按信道信息密度区分输出（IM 简短 vs PR 结构化） | 对话内简明汇总 + MCP App/`rex` 态势 + `gh`/`tea` 结构化 PR | 已落地 |
+| **4.1 全双工异步** | 异步 `start()`/`stop()` 立即返回，后台完成再事件回投 | `PostToolUse` 停轮 + `await-outbox` 唤醒 + `OutboxRelay` + `Session Rollover` | 已落地 |
+| **4.2 多信道适配** | 按信道信息密度区分输出（IM 简短 vs PR 结构化） | 对话内简明汇总 + MCP App/`rex`（含有效非缓存 Token） + `gh`/`tea` PR | 已落地 |
 | **5. 存算与环境分离** | 云端无状态 Loop + 数据库 + 端侧轻量 daemon | 本机 `launchd` 常驻单进程 `Coordinator` + SQLite WAL（不做云端托管） | 刻意不做（本机替代） |
 | **6. Watchdog** | 外部控制回路，兼顾存活探测与任务进展修复 | 异步 `kern.waketime` + 并发 `probeQuiescenceOnce` + `agy-app` 60s 宽限 + 熔断诊断 | 已落地 |
-| **8.4 凭据隔离** | 模型不直接接触敏感凭据即可调用受控能力 | Codex Seatbelt 阻断 `auth.token` + Worker 短期令牌走 `0600` `--token-file` | 已落地 |
+| **8.4 凭据隔离** | 模型不直接接触敏感凭据即可调用受控能力 | Codex Seatbelt 阻断 `auth.token` 与 `direct-turns` + `--token-file` | 已落地 |

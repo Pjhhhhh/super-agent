@@ -999,17 +999,16 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return true
     }
 
-    // 先检查一次现状，防“先完工后订阅”竞态
-    const preStatus = await callRouterMcpTool(conn, 'sa_status', {
+    const statusBeforeSubscribe = await callRouterMcpTool(conn, 'sa_status', {
       ...(surface ? { surface } : {}),
       all: true,
     }) as { tickets?: any[]; attentions?: any[] }
-    const preAtt = (preStatus.attentions ?? []).find(a => matchesScope(a))
+    const preAtt = (statusBeforeSubscribe.attentions ?? []).find(a => matchesScope(a))
     if (preAtt) {
       process.stdout.write(`${formatAttentionLine(preAtt)}\n`)
       return
     }
-    const preTickets = (preStatus.tickets ?? []).filter(t => matchesScope(t))
+    const preTickets = (statusBeforeSubscribe.tickets ?? []).filter(t => matchesScope(t))
     if (preTickets.length > 0 && preTickets.every(t => terminalStatuses.has(String(t.status)))) {
       for (const t of preTickets) {
         process.stdout.write(`${formatTicketLine(t)}\n`)

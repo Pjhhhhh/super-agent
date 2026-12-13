@@ -29,12 +29,13 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
 
 ```text
 1. 采集入队 (Source / Trigger / Thread)
-   用户从 agy app / agy cli / codex cli 经 /mcp（或 CLI）发指令
-   -> Coordinator 内置 source:local 转为不可变 Trigger 并追加到对应 Thread
+   本机三端（agy app / agy cli / codex cli）或外部源（SourcePoller / POST /events）投递 Trigger
+   -> 命中已订阅 Thread 时走 Fast Path 直通在跑或唤醒对应 Worker（0 Router Token）
+   -> 未订阅事件走 Slow Path 进入 Coordinator 评估或 Router Outbox
 2. 研判拆单 (Router / Eval / Decision / Mandate / Ticket)
    交互主会话或后台 Assessor 完成 Gate + Assessment 研判
    -> 产出 accept Decision、不可变 Mandate 与带编号 Ticket（T-01..T-nn）
-   -> Router 默认全双工异步立即返回，不阻塞主会话
+   -> Router 默认全双工异步立即返回，不阻塞主会话（/direct 支持单回合免检直通）
 3. 两阶段分池派单 (Coordinator / Executor / Assignment / Worker)
    SQLite 事务落账并写 sa_engine_effect
    -> 事务外按 poolKey 调用对口 HostWorkerAdapter 拉起 Worker
@@ -42,9 +43,9 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
 4. 挂起交互与非阻塞巡检 (Attention / Watchdog)
    Worker 需人类答复或审批时通过 /mcp/worker 创建 sa_attention 并走即时通道回投
    Watchdog 结合异步 kern.waketime 防误判，以有界并发 probeQuiescenceOnce 巡检并按代次对账
-5. 有序静默门禁与回投交付 (Quiescence / 验收门禁 / Outbox / Channel)
+5. 有序静默门禁与回投交付 (Quiescence / 验收门禁 / OutboxRelay / Channel)
    ready Report 依次过 [1] 版本代次核验 -> [2] confirmQuiescence 静默确权 -> [3] 交付验收门禁
-   -> 原子释放锁与槽位，Outbox 经 /router/heartbeat 或 SSE 原路回投，Channel 提交 PR
+   -> 原子释放锁与槽位，OutboxRelay 经 /router/heartbeat 或 SSE 去重回投，Channel 提交 PR
 ```
 
 ---
@@ -71,7 +72,10 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
   - **`git worktree` 分配与回收**：当建单显式传入 `isolateWorktree: true`，或同一 `repoCommonDir` 同时存在 2 张及以上运行态 `write` 工单时，`Channel` 自动在 `$SUPER_AGENT_HOME/worktrees/<repoHash8>/<ticketId>-g<generation>` 检出语义分支。工单交付或 `cancel` 且工作树干净后自动回收；若携带未提交现场进入 `needs_reconcile`，保留现场供人工核对。
 
 ### 3.2 `Router`（只读主会话与后台 `Assessor` 双通路）
-- **交互主通路（前台只读 `Main Session`、目录自动继承与 `/direct` 单回合直通）**：`agy app`、`agy cli` 与 `codex cli` 默认开启 `Auto-Route Gate`（`auto-route`，支持 `/sa off` 或 `super-agent off` 切回 `passthrough`，守护离线自动 Fail-Open）。开启后，双宿主 Hook 识别并豁免后台 `Worker` 身份，禁止主会话预先通读待改源码或使用 `schedule` 轮询；需要临时直接执行简单改动时，可在提示首行使用 `/direct <任务>` 签发 `$SUPER_AGENT_HOME/direct-turns/<sha256>.json`（`0600`、5 分钟 TTL）单回合租约，放行当前回合 `PreToolUse` 并在 `Stop` 或下轮非 `/direct` 用户发话时自动撤销；`sa_submit` 自动按 `x-super-agent-workspace` -> `sa_router_session.workspaceDir` -> `session.defaultWorkspace` 继承宿主当前执行目录并返回 `workspace` 与 `notice`；`PostToolUse` 钩子在 `sa_submit` 成功后强制主会话立即停轮交还控制权（AGY 端执行一次后台 `super-agent await-outbox` 只读订阅 `events.sock` 实现零 Token 响应式唤醒，Codex 端直接结束本轮等待 `/router/heartbeat` 在下次 `status="active"` 发话时顺风车 flush 最近 `pending Outbox` 摘要），并在 macOS 上触发非阻塞桌面通知；仅当用户显式要求同步等待时才调用 `sa_wait`（默认 `45s`、上限 `120s`）。会话级分账扣除历史基线，分别统计 `Router` 自耗与 `Worker` 池消耗。
+- **门控与 `/direct` 单回合免检**：`agy app`、`agy cli` 与 `codex cli` 默认开启 `Auto-Route Gate`（`auto-route`，支持 `/sa off` 或 `super-agent off` 切回 `passthrough`，守护离线自动 Fail-Open）。开启后，双宿主 Hook 识别并豁免后台 `Worker`，阻断主会话写操作与 `schedule` 轮询；需要临时直接改写时，在提示首行使用 `/direct <任务>` 签发 `$SUPER_AGENT_HOME/direct-turns/<sha256>.json`（`0600`、5 分钟 TTL）免检租约，在 `Stop` 或下轮非 `/direct` 用户发话时自动撤销。
+- **目录继承与 `Session Rollover`**：`sa_submit` 按 `x-super-agent-workspace` → `sa_router_session.workspaceDir` → `session.defaultWorkspace` 自动继承当前执行目录；新开同目录主窗口时，`/router/heartbeat` 自动注入同目录历史窗口的在途工单。
+- **派单停轮、响应式唤醒与异步回投**：`PostToolUse` 在 `sa_submit` 成功后强制主会话立即停轮交还控制权（AGY 端触发一次后台 `super-agent await-outbox` 只读订阅 `events.sock` 响应式唤醒，Codex 端直接结束本轮），并由 `OutboxRelay` 在 macOS 触发桌面提示；仅在显式要求同步等待时调用 `sa_wait`（默认 `45s`、上限 `120s`）。
+- **两分账与有效非缓存 Token**：会话级分账扣除历史基线，分别统计 `Router` 自耗与 `Worker` 池消耗，并通过 `computeEffectiveTokens` 单独核算净增有效非缓存 Token。
 - **非交互旁路（`Engine.Assessor`）**：后台 `event` 触发且无活跃前台主会话承接时，`Coordinator` 通过 `Engine` 的 `Assessor.request` 接口，使用 `settings.defaultSurface` 对应池的 `roles.router` 模型拉起一次性只读评估会话并调用 `decide`。
 - **紧凑 `Inline & Spill` 与按需召回**：`Domain.read(ref, { offset, limit })`（`sa_read`）支持按 `Event → Thread → Ticket → Assignment → Report → Evidence` 链式分页展开。控制面工具（`sa_submit`、`sa_follow`、`sa_wait`、`sa_control`、`sa_resolve_attention`、`sa_status`）与 Worker 回调工具（`sa_worker_progress`、`sa_worker_report`）均使用 `TicketSummaryView` / `compactTicketForRouter` 省略长 `instructions` 原文，防止触发宿主大体积落盘导致二次读取。
 
@@ -118,10 +122,10 @@ export interface HostWorkerAdapter {
 }
 ```
 
-- **`AgyAppAdapter`（对口 `agy app`）**：通过 `$ANTIGRAVITY_LS_ADDRESS` 调用 `product.v1.ConversationService` 创建带 `super-agent` 标签的后台对话并自动归档；`Worker` 通过 `super-agent worker-progress / worker-attention / worker-report --token-file ...` 回调。提供瞬时 `probeQuiescenceOnce` 与带超时轮询 `confirmQuiescence`，并结合 `agy-transcript` O(1) 增量游标采集用量及未完成后台任务静默防护。
-- **`AgyCliAdapter`（对口 `agy cli`）**：以独立进程组（`detached: true`）拉起 `agy acp`，在 `session/request_permission` 拦截越权写操作；提供非阻塞 `probeQuiescenceOnce` 检查 PGID 存活，支持 `agy --conversation <id>` 终端接管。
+- **`AgyAppAdapter`（对口 `agy app`）**：通过 `$ANTIGRAVITY_LS_ADDRESS` 调用 `product.v1.ConversationService` 创建带 `super-agent` 标签的后台对话并自动归档；`Worker` 通过 `super-agent worker-progress / worker-attention / worker-report --token-file ...` 回调。提供瞬时 `probeQuiescenceOnce` 与带超时轮询 `confirmQuiescence`，并结合 `agy-transcript` O(1) 增量游标采集用量及结构化 JSONL 后台任务静默防护（过滤源码字面量误报）。
+- **`AgyCliAdapter`（对口 `agy cli`）**：以独立进程组（`detached: true`）拉起 `agy acp`，支持 90 秒 Warm Keep-Alive 复用同进程热投递后续轮次，并在 `session/request_permission` 拦截越权写操作；自动绑定 `onTokenUsage` 采集 transcript 用量，提供非阻塞 `probeQuiescenceOnce` 检查 PGID 存活，支持 `agy --conversation <id>` 终端接管。
 - **无目录会话（`sa:no-workspace`）边界**：仅对 `agy-app` 与 `agy-cli` 开放，恒锁定 `live_read` 与 `local_only`，免写 `sa_lease` 真并发执行，双向禁止与物理目录工单跨作用域依赖。
-- **`CodexAppServerAdapter`（对口 `codex cli`）**：托管私有 `codex app-server`（短路径 `codex.sock`），禁用外部可写 MCP 并通过 `mcpServerStatus/list` 断言；装配 per-assignment Seatbelt 沙箱并注入 `SA_ASSIGNMENT_ID`；采用异步 `/bin/ps` 扫描（100ms 共享快照，杀进程时主动失效）与 `codex-transcript` 15s TTL 负缓存，支持 `codex resume <threadId>` 接管。
+- **`CodexAppServerAdapter`（对口 `codex cli`）**：托管私有 `codex app-server`（短路径 `codex.sock`），禁用外部可写 MCP 并通过 `mcpServerStatus/list` 断言；装配 per-assignment Seatbelt 沙箱（阻断读取 `auth.token` 与写入 `direct-turns` 等守护状态目录）并注入 `SA_ASSIGNMENT_ID`；采用异步 `/bin/ps` 扫描（100ms 共享快照，杀进程时主动失效）与 `codex-transcript` 15s TTL 负缓存，支持 `codex resume <threadId>` 接管。
 - **`InMemoryExecutorAdapter`**：用于内存 SQLite 回归测试验证两阶段派单、分池隔离与崩溃恢复不变量。
 
 ### 3.5 `Watchdog`（休眠鲁棒、非阻塞并发巡检与熔断恢复）
@@ -133,7 +137,7 @@ export interface HostWorkerAdapter {
 
 ## 4. 角色模型配置体系（`RoleModel`）
 
-配置文件 `~/.config/super-agent/settings.json`（`0600`）支持按接入端与角色独立配置模型与推理档位，仓库公开代码默认将所有 `model` 设为 `null`（继承宿主默认模型）：
+配置文件 `~/.config/super-agent/settings.json`（`0600`）支持按接入端与角色独立配置模型与推理档位，同时配置 `archiveRetentionDays`（默认 `14` 天热点视图归档折叠）与可选外部源轮询 `sources`（`GitHub` / `Gitea` 仓库列表与轮询间隔）；仓库公开代码默认将所有 `model` 设为 `null`（继承宿主默认模型）：
 
 ```ts
 export interface RoleModel {
@@ -151,6 +155,21 @@ export interface SurfacePoolConfig {
     reviewer?: RoleModel;          // 可选跨池只读复核模型
     watchdog: RoleModel;           // 异常只读诊断模型
   };
+}
+
+export interface HostRoutingSettings {
+  schemaVersion: number;
+  listenPort?: number;
+  defaultSurface: PoolKey;
+  routing: "same-surface";
+  guardrails: { maxExclusiveExec: number };
+  archiveRetentionDays?: number;   // 默认 14（0 表示不折叠）
+  sources?: {
+    enabled: boolean;
+    intervalMs?: number;
+    targets: Array<{ kind: "github" | "gitea"; repo: string; baseUrl?: string; enabled?: boolean }>;
+  };
+  pools: Record<PoolKey, SurfacePoolConfig>;
 }
 ```
 

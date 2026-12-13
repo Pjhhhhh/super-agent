@@ -11,6 +11,7 @@ import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
 import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import { readCodexRolloutUsage, resolveCodexRolloutPath } from '../src/adapters/codex-transcript.ts'
+import { buildCodexHostGuardProfile } from '../src/adapters/seatbelt.ts'
 import { computeEffectiveTokens, DEFAULT_AUTO_ROUTE_POLICY, DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
@@ -232,7 +233,6 @@ test('P3. agy-transcript 增量累加与重复 step_index 覆盖结果精确一�
     assert.equal(u1.outputTokens, 50)
     assert.equal(u1.totalTokens, 500)
 
-    // 覆盖 step_index=1：input 200->300, cache_read 100->120, output 30->40
     appendFileSync(file, JSON.stringify({
       step_index: 1,
       input_tokens: 300,
@@ -264,7 +264,6 @@ test('P4. codex-transcript 缺失会话负缓存生效，避免重复目录扫�
     const first = resolveCodexRolloutPath({ codexHomeDir: codexHome, threadId })
     assert.equal(first, null)
 
-    // 紧接着创建对应 rollout 文件；在 15s 负缓存 TTL 内应命中负缓存返回 null（证明跳过了 readdirSync 扫描）
     const created = join(sessionsDir, `rollout-2026-12-11-${threadId}.jsonl`)
     writeFileSync(created, JSON.stringify({
       type: 'event_msg',
@@ -312,7 +311,6 @@ test('P5. 默认 auto-route、目录自动继承、schedule 拦截、PostToolUse
     await coordinator.start()
 
     try {
-      // 1) initialize 携带 x-super-agent-workspace，sa_submit 省略 workspace 与 workspace='.' 均自动继承
       const initRes = await fetch(`http://127.0.0.1:${coordinator.port}/mcp`, {
         method: 'POST',
         headers: {
@@ -353,7 +351,6 @@ test('P5. 默认 auto-route、目录自动继承、schedule 拦截、PostToolUse
       assert.ok(String(sc.notice).includes(realWorkspace))
       const ticketId = sc.tickets[0].id as string
 
-      // 2) PreToolUse 拦截 AGY schedule，放行 super-agent await-outbox
       const denySchedule = await runHookInput(
         ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
         {
@@ -378,7 +375,6 @@ test('P5. 默认 auto-route、目录自动继承、schedule 拦截、PostToolUse
       assert.equal(allowAwait.code, 0)
       assert.equal(JSON.parse(allowAwait.stdout).decision, 'allow')
 
-      // 3) PostToolUse on sa_submit：AGY 注入 await-outbox 唤醒+停轮指令，Codex 注入立即结束本轮指令
       const postAgy = await runHookInput(
         ['--host', 'agy', '--event', 'PostToolUse', '--home', homeDir],
         {
@@ -406,7 +402,6 @@ test('P5. 默认 auto-route、目录自动继承、schedule 拦截、PostToolUse
       const postCodexCtx = JSON.parse(postCodex.stdout).hookSpecificOutput?.additionalContext ?? ''
       assert.ok(postCodexCtx.includes('[Super Agent 已派单]') && postCodexCtx.includes('直接结束本轮归还主会话'))
 
-      // 4) await-outbox 订阅 events.sock 并在工单完成时秒级唤醒退出
       const awaitProc = execFile(
         CLI_BIN,
         ['await-outbox', '--session', 'conv-p5-1', '--surface', 'agy-app', '--home', homeDir, '--timeout', '10'],
@@ -510,7 +505,6 @@ test('P6. 外部注入无显式 onTokenUsage 的 AgyCliAdapter 自动绑定回�
       const ticketId = submitted[0]!.id
       await coordinator.runDispatchTick()
 
-      // 等待 fake-agy 写完 transcript 并退出
       const deadline = Date.now() + 3000
       while (Date.now() < deadline) {
         const cur = coordinator.domain.get(ticketId)
@@ -569,14 +563,12 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
         return (await res.json()) as { result: { structuredContent: any } }
       }
 
-      // 注册活跃 Router 会话以接收 Slow Path 通知
       await fetch(`http://127.0.0.1:${coordinator.port}/router/heartbeat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
         body: JSON.stringify({ surface: 'codex-cli', clientSessionId: 'p7-router', workspace, status: 'active' }),
       })
 
-      // 1) sa_submit 绑定 github:demo/repo#42
       const subRes = await callRouter(2, 'sa_submit', {
         opId: 'p7-sub-1',
         surface: 'codex-cli',
@@ -589,7 +581,6 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
       const runningTicket = coordinator.domain.get(ticketId)!
       assert.ok(runningTicket.assignmentId)
 
-      // 2) POST /events 发送同 Thread 事件 -> Fast Path 直通在跑 Worker，绕过 Router
       const fastEvtRes = await fetch(`http://127.0.0.1:${coordinator.port}/events`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
@@ -608,7 +599,6 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
       const delivered = adapter.inspectSession(runningTicket.assignmentId!)?.deliveredInputs ?? []
       assert.ok(delivered.some(d => d.text.includes('CI 报错：请顺便修掉 lint')), 'Fast Path 必须直通给在跑 Worker')
 
-      // 3) CLI super-agent event 发送同 Thread 事件同样 Fast Path 直通
       const { stdout: cliEvtOut } = await execFile(
         CLI_BIN,
         ['event', '--home', homeDir, '--source', 'github', '--thread', 'github:demo/repo#42', '--workspace', workspace, '--text', 'CLI 直通补充'],
@@ -617,7 +607,6 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
       assert.equal(JSON.parse(cliEvtOut).route, 'fast_path_direct')
       assert.ok((adapter.inspectSession(runningTicket.assignmentId!)?.deliveredInputs ?? []).some(d => d.text.includes('CLI 直通补充')))
 
-      // 4) sa_subscribe 动态绑定新 Thread（contextOnly），随后退订
       const dynSub = await callRouter(3, 'sa_subscribe', {
         opId: 'p7-dyn-sub',
         action: 'subscribe',
@@ -635,7 +624,6 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
       })
       assert.equal(dynUnsub.result.structuredContent.unsubscribed, true)
 
-      // 5) 未订阅 Thread 事件 -> Slow Path 进 Router Outbox
       const slowEvtRes = await fetch(`http://127.0.0.1:${coordinator.port}/events`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
@@ -654,7 +642,6 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
       const outbox = coordinator.domain.store.listRecentOutbox(20)
       assert.ok(outbox.some(item => item.text.includes('[新事件待评估]') && item.text.includes('github:demo/repo#999')))
 
-      // 6) Hook /t T-01 补充说明实进程直通测试
       const hookFast = await runHookInput(
         ['--host', 'codex', '--event', 'UserPromptSubmit', '--home', homeDir],
         {
@@ -680,7 +667,6 @@ test('P8. AgyAppAdapter.hasPendingBackgroundTask 结构化过滤源码正则字�
     const logsDir = join(brainDir, convId, '.system_generated', 'logs')
     mkdirSync(logsDir, { recursive: true })
 
-    // 1) PLANNER_RESPONSE / MODEL 行中包含 src/adapters/agy-app.ts 的正则字面量源码，必须被安全跳过
     const transcriptPath = join(logsDir, 'transcript.jsonl')
     writeFileSync(transcriptPath, [
       JSON.stringify({
@@ -712,7 +698,6 @@ test('P8. AgyAppAdapter.hasPendingBackgroundTask 结构化过滤源码正则字�
     })
     assert.equal(q1.quiescent, true)
 
-    // 2) 真实系统行出现合法 taskId 时必须准确拦截
     appendFileSync(transcriptPath, JSON.stringify({
       step_index: 3,
       source: 'SYSTEM',
@@ -728,7 +713,6 @@ test('P8. AgyAppAdapter.hasPendingBackgroundTask 结构化过滤源码正则字�
     })
     assert.equal(q2.quiescent, false)
 
-    // 3) 同一 taskId 完成后恢复静默
     appendFileSync(transcriptPath, JSON.stringify({
       step_index: 4,
       source: 'SYSTEM',
@@ -805,10 +789,8 @@ test('P9. AgyCliAdapter Warm Keep-Alive 复用同一进程热投递第 2 轮并�
       await coordinator.runDispatchTick()
       const handleBefore = coordinator.domain.get(ticketId)!
 
-      // 等待第 1 轮 prompt 返回并进入 idle keep-alive
       await new Promise(r => setTimeout(r, 120))
 
-      // 通过 POST /events 发送同 Thread 事件，验证复用同一热进程执行第 2 轮
       const evtRes = await fetch(`http://127.0.0.1:${coordinator.port}/events`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
@@ -866,7 +848,6 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
     await coordinator.start()
 
     try {
-      // 1) 旧窗口 sess-old 派发 2 张在途工单
       const sub = coordinator.domain.submit({
         opId: 'p10-sub-1',
         workspace,
@@ -879,7 +860,6 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
       })
       assert.equal(sub.length, 2)
 
-      // 2) 新窗口 sess-new 触发 PreInvocation Hook（Session Rollover），应自动注入同目录在途工单
       const hookRes = await runHookInput(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
@@ -894,7 +874,6 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
       const directive = JSON.parse(hookRes.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
       assert.ok(directive.includes('同目录历史窗口在途工单') && directive.includes('T-01') && directive.includes('T-02'))
 
-      // 3) OutboxRelay 批次合并与 Heartbeat 去重
       const sentPayloads: string[] = []
       const fakeSse = {
         writableEnded: false,
@@ -927,7 +906,6 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
       relay.stop()
       assert.equal(sentPayloads.length, 1, '同窗口 2 条回执应合并为 1 帧 SSE')
       assert.ok(sentPayloads[0]!.includes('[批次汇总 2 条回执]') && sentPayloads[0]!.includes('完成 A') && sentPayloads[0]!.includes('完成 B'))
-      // 已被 SSE 消费后，Heartbeat 不得重复带回
       assert.equal(relay.consumeForHeartbeat('agy-app', 'sess-relay', new Map()).length, 0)
     } finally {
       await coordinator.stop()
@@ -951,7 +929,6 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
       await coordinator.start()
 
       try {
-        // 1) AGY /direct 授权本回合直通
         const agyDirect = await runHookInput(
           ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
           {
@@ -965,7 +942,6 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
         const agyContext = JSON.parse(agyDirect.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
         assert.ok(agyContext.includes('[Super Agent Direct Turn]'))
 
-        // 2) PreToolUse 写文件与变更型 Shell 均放行
         const writeAllowed = await runHookInput(
           ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
           {
@@ -988,7 +964,6 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
         assert.equal(shellAllowed.code, 0)
         assert.equal(JSON.parse(shellAllowed.stdout).decision, 'allow')
 
-        // 3) Stop 后自动撤销租约，下一轮 PreToolUse 恢复拦截
         const stopRes = await runHookInput(
           ['--host', 'agy', '--event', 'Stop', '--home', homeDir],
           { conversationId: 'sess-direct-agy', workspacePaths: [workspace] },
@@ -1005,7 +980,6 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
         )
         assert.equal(JSON.parse(writeDeniedAfterStop.stdout).decision, 'deny')
 
-        // 4) Codex /direct 后未触发 Stop，直接发下一轮普通提示也自动撤销租约
         const codexDirect = await runHookInput(
           ['--host', 'codex', '--event', 'UserPromptSubmit', '--home', homeDir],
           { session_id: 'sess-direct-codex', cwd: workspace, prompt: '/direct 跑一次构建' },
@@ -1028,6 +1002,9 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
           { session_id: 'sess-direct-codex', cwd: workspace, tool_name: 'Bash', tool_input: { command: 'npm run build' } },
         )
         assert.equal(JSON.parse(codexShellDenied.stdout).decision, 'block')
+
+        const guard = buildCodexHostGuardProfile({ superAgentHome: homeDir })
+        assert.ok(guard.profileText.includes(`(deny file-write* (subpath "${realpathSync(homeDir)}/direct-turns"))`))
       } finally {
         await coordinator.stop()
       }
@@ -1069,13 +1046,11 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
         domain.control({ opId: 'p12-c1', id: tickets[0]!.id, action: 'cancel' })
         domain.control({ opId: 'p12-c2', id: tickets[1]!.id, action: 'cancel' })
 
-        // 推进 13 天：尚未超过 14 天，全部 3 张可见
         nowMs += 13 * 86_400_000
         assert.equal(domain.list({ workspace }).length, 3)
         assert.equal(domain.listSummaries({ workspace }).length, 3)
         assert.equal(domain.countArchived({ workspace }), 0)
 
-        // 再推进 2 天（共 15 天 > 14 天）：2 张终态折叠，活跃工单 T-03 仍可见
         nowMs += 2 * 86_400_000
         const activeList = domain.list({ workspace })
         assert.equal(activeList.length, 1)
@@ -1083,7 +1058,6 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
         assert.equal(domain.listSummaries({ workspace }).length, 1)
         assert.equal(domain.countArchived({ workspace }), 2)
 
-        // includeArchived: true 与 get() / read() 仍可读全部历史工单
         assert.equal(domain.list({ workspace, includeArchived: true }).length, 3)
         assert.equal(domain.get(tickets[0]!.id)?.status, 'cancelled')
         assert.ok(domain.read(`ticket:${tickets[0]!.id}`))
@@ -1136,7 +1110,6 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
       await coordinator.start()
 
       try {
-        // 1) 创建工单并订阅 GitHub Thread
         const [ticket] = coordinator.domain.submit({
           opId: 'p13-sub',
           workspace,
@@ -1156,14 +1129,12 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
           Authorization: `Bearer ${coordinator.authToken}`,
         }
 
-        // 2) 首次轮询：仅建基线游标，不触发历史洪峰
         const firstRes = await fetch(pollEndpoint, { method: 'POST', headers, body: '{}' })
         assert.equal(firstRes.status, 200)
         const firstBody = await firstRes.json() as { totalIngested: number; targets: Array<{ kind: string; seededBaseline: boolean }> }
         assert.equal(firstBody.totalIngested, 0)
         assert.ok(firstBody.targets.every(t => t.seededBaseline))
 
-        // 3) 新增 GitHub（已订阅 -> Fast Path）与 Gitea（未订阅 -> Slow Path）评论
         githubComments = [
           ...githubComments,
           {
@@ -1198,12 +1169,10 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
         assert.equal(ghReport.fastPath, 1)
         assert.equal(gtReport.slowPath, 1)
 
-        // 4) 再次轮询同批数据应 100% 去重
         const thirdRes = await fetch(pollEndpoint, { method: 'POST', headers, body: '{}' })
         const thirdBody = await thirdRes.json() as { totalIngested: number }
         assert.equal(thirdBody.totalIngested, 0)
 
-        // 5) 独立验证 CLI `poll-sources --once` 离线可执行且返回结构化 JSON
         const offlineHome = join(dir, 'offline-home')
         mkdirSync(offlineHome, { recursive: true })
         const offlineSettingsPath = join(dir, 'offline-settings.json')
