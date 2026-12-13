@@ -68,8 +68,11 @@ interface ManagedAgyCliSession {
   nextRpcId: number
   stderrTail: string
   protocolUsageReported: boolean
+  quotaWarning: string | null
   idleTimer?: ReturnType<typeof setTimeout>
 }
+
+const AGY_QUOTA_WARNING_PATTERN = /(?:⚠\s*.*(?:quota reached|rate[- ]?limit|resource_exhausted|too many requests|429)|(?:individual|third-party)\s+quota\s+reached\.)/i
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
@@ -443,6 +446,15 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (hasMethod && !hasId) {
       if (msg.method === 'session/update') {
         this.reportUsagePayload(session, msg.params)
+        const params = asRecord(msg.params)
+        const update = asRecord(params.update)
+        if (update.sessionUpdate === 'agent_message_chunk') {
+          const content = asRecord(update.content)
+          const text = typeof content.text === 'string' ? content.text : ''
+          if (text && AGY_QUOTA_WARNING_PATTERN.test(text)) {
+            session.quotaWarning = text.trim()
+          }
+        }
       }
       return
     }
@@ -561,6 +573,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private startAsyncPrompt(session: ManagedAgyCliSession, text: string): void {
     this.clearIdleTimer(session)
     session.promptInFlight = true
+    session.quotaWarning = null
     const turnToken = ++session.turnSeq
     void this.sendRequest(session, 'session/prompt', {
       sessionId: session.sessionId,
@@ -570,6 +583,16 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         this.reportUsagePayload(session, result)
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
+        if (session.quotaWarning && this.verifyingCheck?.(session.ctx.assignmentId) !== true) {
+          this.onAsyncError?.({
+            ticketId: session.ctx.ticketId,
+            assignmentId: session.ctx.assignmentId,
+            generation: session.ctx.generation,
+            isRateLimit429: true,
+            message: session.quotaWarning,
+          })
+          return
+        }
         this.armIdleTimer(session)
       }
     }).catch((error: unknown) => {
@@ -638,6 +661,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       nextRpcId: 0,
       stderrTail: '',
       protocolUsageReported: false,
+      quotaWarning: null,
     }
 
     const rejectPendingOnExit = (reason: string) => {

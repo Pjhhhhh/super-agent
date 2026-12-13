@@ -208,3 +208,72 @@ rl.on('line', line => {
   const obs = await new IndependentWatchdog(paths).inspectOnce(after.id)
   assert.equal(obs.tickets[0]?.signal, 'rate_limited')
 })
+
+test('实机修复 3b：agy-cli 通过 session/update agent_message_chunk 下发配额告警并 end_turn 时同样触发 429 止损', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-fix-429-chunk-')))
+  const ws = join(root, 'repo')
+  const fakeHome = join(root, 'fake-home')
+  mkdirSync(ws)
+  mkdirSync(fakeHome)
+  const paths = resolvePaths({ homeDir: join(root, 'home') })
+  const mockAgy = join(root, 'mock-agy-chunk.mjs')
+  writeFileSync(mockAgy, `#!/usr/bin/env node
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n')
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-chunk-429' } }) + '\\n')
+  } else if (msg.method === 'session/prompt') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-chunk-429',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '\\n⚠ Third-party quota reached. Please switch to Gemini models.\\n' },
+        },
+      },
+    }) + '\\n')
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n')
+  }
+})
+`, 'utf8')
+  chmodSync(mockAgy, 0o755)
+
+  const agyAdapter = new AgyCliAdapter({
+    paths,
+    agyBin: mockAgy,
+    baseArgs: ['acp', '--stdio'],
+    homeEnvDir: fakeHome,
+    stopGraceMs: 500,
+  })
+  const c = new CoordinatorServer({
+    paths, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS,
+    adapters: { 'agy-cli': agyAdapter }, watchdogIntervalMs: null,
+  })
+  await c.start()
+  t.after(async () => { agyAdapter.close(); await c.stop() })
+
+  const [tk] = c.domain.submit({
+    opId: 'agy-chunk-429',
+    workspace: ws,
+    channel: { surface: 'agy-cli', clientSessionId: 's-chunk-429' },
+    message: 'test chunk 429',
+    tasks: [{ title: 't', instructions: 'read', mode: 'live_read', role: 'reviewer', targetPool: 'agy-cli' }],
+  })
+  await c.runDispatchTick()
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline && c.domain.get(tk!.id)?.status === 'running') {
+    await new Promise(r => setTimeout(r, 40))
+  }
+  const after = c.domain.get(tk!.id)!
+  assert.equal(after.status, 'queued')
+  assert.match(after.waitReason ?? '', /Third-party quota reached/)
+  assert.equal(c.domain.isPoolRateLimited('agy-cli'), true)
+  assert.equal(c.domain.store.listLeases().length, 0)
+})
