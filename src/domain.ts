@@ -37,6 +37,7 @@ import {
   type AutoRoutePolicy,
   type ChannelContext,
   type ControlAction,
+  type GitDeliveryMode,
   type HostRoutingSettings,
   type HostWorkerAdapter,
   type LandingGateCheck,
@@ -58,6 +59,16 @@ import {
   type WorkerInput,
 } from './contracts.ts'
 import { Store, type TicketIndexRow, type WorkerHandleRow } from './store.ts'
+import {
+  assertCanSpawnChild,
+  getParentTicketId,
+  getTicketMeta,
+  linkChildTicket,
+  listActiveChildren,
+  listChildTicketIds,
+  normalizePriority,
+  saveTicketMeta,
+} from './subtasks.ts'
 
 interface Trial {
   readonly reviewId: string
@@ -555,6 +566,10 @@ export class Domain {
       turnId: handle?.hostTurnId ?? null,
       summary: row.summary,
       waitReason: blocked ?? (workspaceWriter ? `等待 ${workspaceWriter} 释放工作区租约` : row.waitReason),
+      queueReason: row.status === 'queued' ? this.explainQueueReason(row) : null,
+      priority: getTicketMeta(this.store, row.id).priority,
+      parentTicketId: getParentTicketId(this.store, row.id),
+      childTicketIds: listChildTicketIds(this.store, row.id),
       dependencies: row.dependencies,
       checkpointAt: row.checkpointAt,
       stopTarget: row.stopTarget,
@@ -1133,6 +1148,13 @@ export class Domain {
         createdAt: at,
         updatedAt: at,
       })
+      if (entry.task.priority !== undefined || entry.task.budgetTokens !== undefined || entry.task.complexity !== undefined) {
+        saveTicketMeta(this.store, id, {
+          ...(entry.task.priority !== undefined ? { priority: entry.task.priority } : {}),
+          ...(entry.task.budgetTokens !== undefined ? { budgetTokens: entry.task.budgetTokens } : {}),
+          ...(entry.task.complexity !== undefined ? { complexity: entry.task.complexity } : {}),
+        })
+      }
       this.appendRequirement(id, { version: 1, triggerId: trigger.id, mode: entry.accessMode })
     }
     return ids
@@ -1201,7 +1223,16 @@ export class Domain {
     let exclusiveExecFree = this.settings.guardrails.maxExclusiveExec - this.countExclusiveExec(allRows)
 
     const queued = allRows.filter(row => row.status === 'queued')
-    const runnableUnblocked = queued.filter(row => !this.blockedReason(row))
+    const runnableUnblocked = queued
+      .filter(row => !this.blockedReason(row))
+      .sort((a, b) => {
+        const ageA = Math.max(0, (nowMs - Date.parse(a.createdAt)) / 60_000)
+        const ageB = Math.max(0, (nowMs - Date.parse(b.createdAt)) / 60_000)
+        const scoreA = getTicketMeta(this.store, a.id).priority + ageA
+        const scoreB = getTicketMeta(this.store, b.id).priority + ageB
+        if (scoreB !== scoreA) return scoreB - scoreA
+        return a.seq - b.seq
+      })
     const pendingExclusiveQueue = runnableUnblocked.filter(row => row.accessMode !== 'live_read')
 
     const reservedWorkspaces = new Map<string, Set<AccessMode>>()
@@ -1229,6 +1260,114 @@ export class Domain {
 
   runnable(): TicketView[] {
     return this.selectRunnable().map(row => this.view(row))
+  }
+
+  explainQueueReason(row: TicketIndexRow): string | null {
+    if (row.status !== 'queued') return null
+    const blocked = this.blockedReason(row)
+    if (blocked) return blocked
+    const nowMs = this.clockMs()
+    const backoffUntil = this.poolBackoffUntil.get(row.poolKey) ?? 0
+    if (nowMs < backoffUntil) {
+      return `执行池 ${row.poolKey} 限流退避中（429），等待至 ${new Date(backoffUntil).toISOString()}`
+    }
+    const allRows = this.store.listTicketIndices()
+    const poolLimit = this.settings.pools[row.poolKey].maxWorkers
+    if (this.countPoolSlots(row.poolKey, allRows) >= poolLimit) {
+      return `执行池 ${row.poolKey} 并发已满 (${poolLimit}/${poolLimit})`
+    }
+    if (row.accessMode === 'exclusive_exec' && this.countExclusiveExec(allRows) >= this.settings.guardrails.maxExclusiveExec) {
+      return `全机 exclusive_exec 护栏已满 (${this.settings.guardrails.maxExclusiveExec})`
+    }
+    const currentLeases = this.store.listLeases()
+    const runnableUnblocked = allRows.filter(r => r.status === 'queued' && !this.blockedReason(r))
+    const pendingExclusiveQueue = runnableUnblocked.filter(r => r.accessMode !== 'live_read')
+    if (!this.canAcquireLease(row, currentLeases, pendingExclusiveQueue, new Map())) {
+      return '等待目录或父子目录写入租约释放'
+    }
+    return '就绪待派发'
+  }
+
+  spawnChildTicket(input: {
+    opId: string
+    parentTicketId: string
+    title: string
+    instructions: string
+    mode?: AccessMode | 'read'
+    role?: AgentRole | 'analysis'
+    workspace?: string
+    gitDeliveryMode?: GitDeliveryMode
+    isolateWorktree?: boolean
+    priority?: number
+    budgetTokens?: number
+    complexity?: 'simple' | 'standard' | 'complex'
+    threads?: readonly string[]
+  }): TicketView {
+    requiredText(input.opId, '操作编号')
+    requiredText(input.parentTicketId, '父工单编号')
+    requiredText(input.title, '子工单标题')
+    requiredText(input.instructions, '子工单要求')
+    const parentRow = this.requireTicket(input.parentTicketId)
+    const accessMode = parseAccessMode(input.mode ?? parentRow.accessMode)
+    const role = parseAgentRole(input.role ?? (accessMode === 'live_read' ? 'reviewer' : 'worker'))
+    const gitDeliveryMode = input.gitDeliveryMode === undefined
+      ? parentRow.gitDeliveryMode
+      : parseGitDeliveryMode(input.gitDeliveryMode)
+    const workspace = input.workspace ? this.normalizeWorkspace(input.workspace) : parentRow.workspaceDir
+    const parentMeta = getTicketMeta(this.store, parentRow.id)
+    const priority = input.priority !== undefined ? normalizePriority(input.priority) : parentMeta.priority
+    const budgetTokens = input.budgetTokens !== undefined ? Math.trunc(input.budgetTokens) : parentMeta.budgetTokens
+    const childId = this.operation(input.opId, `spawn-child:${parentRow.id}`, () => {
+      const freshParent = this.requireTicket(parentRow.id)
+      assertCanSpawnChild(freshParent, { workspace, accessMode, gitDeliveryMode, budgetTokens }, parentMeta)
+      const eventId = key('subtask-event', freshParent.id, input.opId)
+      this.saveEventRecord({
+        id: eventId,
+        workspace,
+        source: 'user',
+        summary: bounded(input.instructions),
+        text: input.instructions,
+        at: this.now(),
+      }, [])
+      const [id] = this.createTickets({
+        surface: freshParent.surface,
+        clientSessionId: freshParent.clientSessionId,
+        workspaceDir: workspace,
+        repoCommonDir: freshParent.repoCommonDir,
+        channelRef: buildChannelRef({ surface: freshParent.surface, clientSessionId: freshParent.clientSessionId }, workspace),
+        eventId,
+        precheck: false,
+        tasks: [{
+          title: input.title,
+          instructions: input.instructions,
+          mode: accessMode,
+          role,
+          targetPool: freshParent.poolKey,
+          gitDeliveryMode,
+          isolateWorktree: input.isolateWorktree ?? freshParent.isolateWorktree,
+          priority,
+          ...(budgetTokens !== null && budgetTokens !== undefined ? { budgetTokens } : {}),
+          ...(input.complexity ? { complexity: input.complexity } : {}),
+          ...(input.threads ? { threads: input.threads } : {}),
+        }],
+      })
+      linkChildTicket(this.store, freshParent.id, id!)
+      return id!
+    }, { parentId: parentRow.id, title: input.title, instructions: input.instructions, accessMode, workspace, gitDeliveryMode })
+    return this.view(this.requireTicket(childId))
+  }
+
+  getSubtaskTree(parentId: string) {
+    const parent = this.view(this.requireTicket(parentId))
+    const children = listChildTicketIds(this.store, parent.id)
+      .map(id => this.store.getTicketIndex(id))
+      .filter((row): row is TicketIndexRow => row !== undefined)
+      .map(row => this.view(row))
+    const activeCount = children.filter(c => !TERMINAL_STATUSES.has(c.status)).length
+    const failed = children.filter(c => c.status === 'failed').map(c => ({ id: c.id, reason: c.waitReason ?? c.summary ?? '失败' }))
+    const reports = children.flatMap(c => c.refs.report ? [{ id: c.id, reportRef: c.refs.report, summary: c.summary }] : [])
+    const tokenUsage = aggregateTokenUsage([parent.tokenUsage, ...children.map(c => c.tokenUsage)])
+    return { parent, children, activeCount, failed, reports, tokenUsage }
   }
 
   private resolveRoleModel(poolKey: PoolKey, role: AgentRole): RoleModel {
@@ -2129,6 +2268,9 @@ export class Domain {
       const activeHandle = this.activeHandle(row)
       if (row.status === 'needs_reconcile') {
         if (action === 'resume') throw new Error('执行状态待核对，无法直接恢复')
+        for (const child of listActiveChildren(this.store, row.id)) {
+          this.control({ opId: key('cascade', opId, child.id, action), id: child.id, action })
+        }
         this.store.updateTicketIndex({...row, stopTarget:action === 'cancel' || row.stopTarget === 'cancelled'
           ? 'cancelled' : 'paused', updatedAt:this.now()})
         return ticketId
@@ -2162,6 +2304,9 @@ export class Domain {
         const target = action === 'cancel' ? 'cancelled' : 'paused'
         if (row.stopTarget === 'cancelled') return ticketId
         this.withdrawAttention(row)
+        for (const child of listActiveChildren(this.store, row.id)) {
+          this.control({ opId: key('cascade', opId, child.id, action), id: child.id, action })
+        }
         if (row.status === 'launching' && row.launchAttemptId && !activeHandle) {
           if (this.store.getDoc('launch_requested', row.launchAttemptId)) {
             this.store.updateTicketIndex({...row, stopTarget: target, updatedAt:this.now(),
@@ -2658,6 +2803,16 @@ export class Domain {
 
     if (!this.dependenciesCurrent(stillVerifying.id)) {
       return this.needsReconcile(stillVerifying.id, '上游报告已失效，需重新验收', handle.assignmentId, handle.generation)
+    }
+    const activeChildren = listActiveChildren(this.store, stillVerifying.id)
+    if (activeChildren.length > 0) {
+      const ids = activeChildren.map(c => `${c.id}(${c.status})`).join('、')
+      return this.needsReconcile(
+        stillVerifying.id,
+        `存在未结束的子工单，阻止父工单完成: ${ids}`,
+        handle.assignmentId,
+        handle.generation,
+      )
     }
     const evidence = evidenceList(report.evidence)
     const trial = this.trialFor(stillVerifying.id)

@@ -153,6 +153,9 @@ export interface TaskInput {
   readonly isolateWorktree?: boolean
   readonly gitDeliveryMode?: GitDeliveryMode
   readonly threads?: readonly string[]
+  readonly priority?: number
+  readonly budgetTokens?: number
+  readonly complexity?: 'simple' | 'standard' | 'complex'
 }
 
 export interface LaunchContext {
@@ -344,6 +347,10 @@ export interface TicketSummaryView {
   readonly turnId: string | null
   readonly summary: string | null
   readonly waitReason: string | null
+  readonly queueReason?: string | null
+  readonly priority?: number
+  readonly parentTicketId?: string | null
+  readonly childTicketIds?: readonly string[]
   readonly dependencies: readonly string[]
   readonly checkpointAt: string | null
   readonly stopTarget: 'paused' | 'cancelled' | 'queued' | null

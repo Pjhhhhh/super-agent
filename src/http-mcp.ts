@@ -268,6 +268,29 @@ const ROUTER_TOOLS = [
     },
   },
   {
+    name: 'sa_spawn_subtask',
+    description: '在父工单作用域内派生权限单调收敛的子工单（Subagent / Agent Team）',
+    inputSchema: {
+      type: 'object',
+      required: ['parentTicketId', 'title', 'instructions'],
+      properties: {
+        opId: { type: 'string' },
+        parentTicketId: { type: 'string' },
+        title: { type: 'string' },
+        instructions: { type: 'string' },
+        mode: { type: 'string', enum: ['live_read', 'exclusive_exec', 'write'] },
+        role: { type: 'string', enum: ['worker', 'reviewer'] },
+        workspace: { type: 'string' },
+        gitDeliveryMode: { type: 'string', enum: ['local_only', 'push_pr', 'auto_merge_authorized'] },
+        isolateWorktree: { type: 'boolean' },
+        priority: { type: 'integer' },
+        budgetTokens: { type: 'integer', minimum: 1 },
+        complexity: { type: 'string', enum: ['simple', 'standard', 'complex'] },
+        foregroundRevision: { type: 'integer', minimum: 0 },
+      },
+    },
+  },
+  {
     name: 'sa_control',
     description: '暂停、取消或恢复指定工单',
     _meta: { ui: { visibility: ['model', 'app'] } },
@@ -2464,11 +2487,11 @@ export class CoordinatorServer {
         args.workspace !== null && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
       throw new Error('工作目录 不能为空')
     }
-    if (['sa_control', 'sa_follow', 'sa_subscribe', 'sa_resolve_attention'].includes(name)) {
+    if (['sa_control', 'sa_follow', 'sa_subscribe', 'sa_resolve_attention', 'sa_spawn_subtask'].includes(name)) {
       const channel = this.resolveSessionChannel(session, args)
       const rawId = name === 'sa_resolve_attention'
         ? this.domain.store.getAttention(String(args.attentionId ?? ''))?.ticketId
-        : String((name === 'sa_subscribe' ? args.ticketId : args.id) ?? '').trim()
+        : String((name === 'sa_subscribe' ? args.ticketId : name === 'sa_spawn_subtask' ? args.parentTicketId : args.id) ?? '').trim()
       const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
       if (session.workspaceBound && session.defaultWorkspace && (!id || !this.domain.canReadReference(id, session.defaultWorkspace, channel))) {
         throw new Error('目标不属于当前工作区')
@@ -2724,6 +2747,31 @@ export class CoordinatorServer {
       return {
         content: [{ type: 'text', text: JSON.stringify(page) }],
         structuredContent: page,
+      }
+    }
+
+    if (name === 'sa_spawn_subtask') {
+      const child = this.domain.spawnChildTicket({
+        opId: typeof args.opId === 'string' && args.opId.trim() ? args.opId.trim() : randomUUID(),
+        parentTicketId: String(args.parentTicketId ?? '').trim().toUpperCase(),
+        title: String(args.title ?? ''),
+        instructions: String(args.instructions ?? ''),
+        ...(args.mode !== undefined ? { mode: parseAccessMode(args.mode) } : {}),
+        ...(args.role !== undefined ? { role: parseAgentRole(args.role) } : {}),
+        ...(typeof args.workspace === 'string' && args.workspace.trim() ? { workspace: args.workspace.trim() } : {}),
+        ...(args.gitDeliveryMode !== undefined ? { gitDeliveryMode: parseGitDeliveryMode(args.gitDeliveryMode) } : {}),
+        ...(typeof args.isolateWorktree === 'boolean' ? { isolateWorktree: args.isolateWorktree } : {}),
+        ...(typeof args.priority === 'number' ? { priority: args.priority } : {}),
+        ...(typeof args.budgetTokens === 'number' ? { budgetTokens: args.budgetTokens } : {}),
+        ...(args.complexity === 'simple' || args.complexity === 'standard' || args.complexity === 'complex'
+          ? { complexity: args.complexity } : {}),
+      })
+      void this.scheduleDispatch()
+      this.notifyChange('ticket.submitted', { tickets: [child] })
+      const payload = compactTicketForRouter(child)
+      return {
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+        structuredContent: payload,
       }
     }
 
