@@ -237,3 +237,67 @@ test('重启恢复不能把失联的启动请求当作已退出', async t=>{
   assert.equal(d.runnable().length,0)
   assert.equal(d.store.listLeases()[0]!.dirty,true)
 })
+
+test('P0-1 无句柄 needs_reconcile 写单默认拒放，人工确认无残留执行后可解锁取消', async t => {
+  const { d, one, submit } = scenario(t)
+  submit()
+  const launch = d.beginLaunch('T-01')!
+  d.store.saveDoc('launch_requested', launch.ctx.launchAttemptId, true)
+  await d.reconcileStartup({})
+  assert.equal(one().status, 'needs_reconcile')
+  assert.equal(d.store.listLeases().length, 1)
+  await assert.rejects(d.reconcile({ opId: 'cancel-unconfirmed', id: 'T-01', action: 'cancel' }), /缺少外部句柄/)
+  assert.equal(one().status, 'needs_reconcile')
+  assert.equal(d.store.listLeases().length, 1)
+  const cancelled = await d.reconcile({
+    opId: 'cancel-confirmed',
+    id: 'T-01',
+    action: 'cancel',
+    confirmNoActiveExecution: true,
+  })
+  assert.equal(cancelled.status, 'cancelled')
+  assert.equal(d.store.listLeases().length, 0)
+  assert.equal(d.store.getTicketIndex('T-01')?.launchAttemptId, null)
+})
+
+test('P2-1 queued 阶段追加要求后首轮启动的只读 Codex 工单可正常补收', async t => {
+  const { d, a, one, submit, workspace } = scenario(t)
+  const start = a.startAssignment.bind(a)
+  a.startAssignment = async (...args) => ({ ...await start(...args), adapter: 'codex-app-server' })
+  submit([task('read', 'live_read')])
+  d.follow({ opId: 'pre-launch-follow', id: 'T-01', text: 'extra detail before launch' })
+  assert.equal(one().requirementsVersion, 2)
+  await d.dispatchTick({ 'codex-app-server': a })
+  const running = one()
+  assert.equal(running.status, 'running')
+  const core = d.store.tickets.get(running.coreId)!
+  assert.ok(core.inputs.every(i => i.kind !== 'trigger' || Boolean(i.readAt)))
+  const recovered = d.recoverCodexAnswer('T-01', {
+    ...report(running),
+    threadId: running.threadId!,
+    turnId: running.turnId!,
+  })
+  assert.equal(recovered.status, 'completed')
+})
+
+test('P2-2 后台评估单启动失败后释放 eval 并转交前台认领', async t => {
+  const { d, a, workspace } = scenario(t)
+  d.ingestEvent({
+    opId: 'precheck-fail',
+    workspace,
+    thread: 'github:acme/app#77',
+    source: 'github',
+    text: 'needs review',
+    precheck: true,
+  })
+  const origStart = a.startAssignment.bind(a)
+  a.startAssignment = async () => { throw new Error('spawn failed') }
+  await d.dispatchTick({ memory: a })
+  a.startAssignment = origStart
+  assert.equal(d.get('T-01')?.status, 'failed')
+  assert.equal(d.store.listOutbox('pending').length, 0)
+  d.claimEvents(workspace, { surface: 'agy-app', clientSessionId: 'front' })
+  const notices = d.store.listOutbox('pending')
+  assert.equal(notices.length, 1)
+  assert.match(notices[0]!.text, /needs review/)
+})

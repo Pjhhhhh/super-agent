@@ -174,3 +174,44 @@ test('C/09 HTTP 客户端显式确认 SSE 前必须留存回执，跨目录确�
       paths.emptyWorkspaceDir, paths.socketDir, root]) rmdirSync(dir)
   }
 })
+
+test('P1-5 多 SSE 流优先投递最新重连流，非显式确认向存活流广播并确认一次', () => isolated((relay, store, sessions) => {
+  enqueue(store, 'latest', '/A')
+  const oldCalls: string[] = []
+  const newCalls: string[] = []
+  const oldClient = Object.assign(new EventEmitter(), {
+    write(data: string, done: (err?: Error) => void) { oldCalls.push(data); done(); return true },
+    destroy() {},
+  }) as unknown as ServerResponse
+  const newClient = Object.assign(new EventEmitter(), {
+    write(data: string, done: (err?: Error) => void) { newCalls.push(data); done(); return true },
+    destroy() {},
+  }) as unknown as ServerResponse
+  sessions.push({ channel, defaultWorkspace: '/A', requireOutboxAck: true, sseClients: new Set([oldClient, newClient]) })
+  relay.drainOutbox()
+  assert.equal(oldCalls.length, 0)
+  assert.equal(newCalls.length, 1)
+  assert.equal(store.outbox.status('latest'), 'pending')
+
+  enqueue(store, 'broadcast', '/B')
+  const bOld: string[] = []
+  const bNew: string[] = []
+  const sB = {
+    channel,
+    defaultWorkspace: '/B',
+    sseClients: new Set([
+      Object.assign(new EventEmitter(), {
+        write(data: string, done: (err?: Error) => void) { bOld.push(data); done(); return true },
+        destroy() {},
+      }) as unknown as ServerResponse,
+      Object.assign(new EventEmitter(), {
+        write(data: string, done: (err?: Error) => void) { bNew.push(data); done(); return true },
+        destroy() {},
+      }) as unknown as ServerResponse,
+    ]),
+  }
+  relay.flushPendingForSession(sB)
+  assert.equal(bOld.length, 1)
+  assert.equal(bNew.length, 1)
+  assert.equal(store.outbox.status('broadcast'), 'sent')
+}))

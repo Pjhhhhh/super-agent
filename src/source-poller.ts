@@ -142,10 +142,24 @@ export class SourcePoller {
     const sinceQuery = sinceIso ? `&since=${encodeURIComponent(sinceIso)}` : ''
     if (target.kind === 'github') {
       const apiPath = `repos/${target.repo}/issues/comments?sort=created&direction=desc&per_page=100${sinceQuery}`
-      const { stdout } = await execFileAsync('gh', ['api', '--hostname', 'github.com', '--paginate', '--slurp', apiPath], { timeout: 60_000, maxBuffer: 16777216 })
-      const pages: unknown = JSON.parse(stdout)
-      if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error('GitHub 评论格式错误')
-      const items = pages.flat()
+      const ghArgs = sinceIso
+        ? ['api', '--hostname', 'github.com', '--paginate', '--slurp', apiPath]
+        : ['api', '--hostname', 'github.com', apiPath]
+      const { stdout } = await execFileAsync(
+        'gh',
+        ghArgs,
+        sinceIso ? { timeout: 60_000, maxBuffer: 16777216 } : { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 },
+      )
+      const rawJson: unknown = JSON.parse(stdout)
+      const items = sinceIso
+        ? (() => {
+            if (!Array.isArray(rawJson) || !rawJson.every(Array.isArray)) throw new Error('GitHub 评论格式错误')
+            return rawJson.flat()
+          })()
+        : (() => {
+            if (!Array.isArray(rawJson)) throw new Error('GitHub 评论格式错误')
+            return rawJson
+          })()
       const out: SourcePollComment[] = []
       for (const raw of items) {
         if (!raw || typeof raw !== 'object') continue
@@ -174,9 +188,12 @@ export class SourcePoller {
     }
     const baseUrl = stripTrailingSlash(baseUrlRaw)
     const token = resolveGiteaToken(baseUrl, this.teaConfigPath)
+    const giteaSinceQuery = sinceIso
+      ? sinceQuery
+      : `&since=${encodeURIComponent(new Date(Date.parse(this.clock()) - 60_000).toISOString())}`
     const items: unknown[] = []
     for (let page = 1; ; page++) {
-      const url = `${baseUrl}/api/v1/repos/${target.repo}/issues/comments?limit=30&page=${page}${sinceQuery}`
+      const url = `${baseUrl}/api/v1/repos/${target.repo}/issues/comments?limit=30&page=${page}${giteaSinceQuery}`
       const res = await fetch(url, {
         headers: { Accept: 'application/json', ...(token ? { Authorization: `token ${token}` } : {}) },
         signal: AbortSignal.timeout(15_000), redirect: 'error',
@@ -185,6 +202,7 @@ export class SourcePoller {
       const batch: unknown = await res.json()
       if (!Array.isArray(batch)) throw new Error('Gitea 评论格式错误')
       items.push(...batch)
+      if (!sinceIso) break
       if (batch.length < 30 && !res.headers.get('link')?.includes('rel="next"')) break
       if (page >= 1000) throw new Error('分页过多，保留原游标')
     }

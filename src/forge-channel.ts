@@ -592,7 +592,7 @@ export class ForgeChannel {
       ], workspaceDir)
       if (!response.ok) throw new Error('无法确认 GitHub PR，请核对远端结果')
       const data = JSON.parse(response.stdout)
-      if (data.number === prNumber && data.url === expectedUrl && data.isCrossRepository === false
+      if (data.number === prNumber && String(data.url ?? '').toLowerCase() === expectedUrl.toLowerCase() && data.isCrossRepository === false
           && data.headRefName === input.branchName && data.headRefOid === input.expectedCommit
           && data.baseRefName === input.baseBranch && data.state === (merged ? 'MERGED' : 'OPEN')) return
     } else {
@@ -604,8 +604,9 @@ export class ForgeChannel {
       if (!response.ok) throw new Error('无法确认 Gitea PR，请核对远端结果')
       const data = await response.json() as {number?:number,html_url?:string,merged?:boolean,state?:string,
         head?:{ref?:string,sha?:string,repo?:{full_name?:string}},base?:{ref?:string}}
-      if (data.number === prNumber && data.html_url === expectedUrl && data.head?.repo?.full_name === repo
-          && data.head.ref === input.branchName && data.head.sha === input.expectedCommit
+      if (data.number === prNumber && String(data.html_url ?? '').toLowerCase() === expectedUrl.toLowerCase()
+          && String(data.head?.repo?.full_name ?? '').toLowerCase() === repo.toLowerCase()
+          && data.head?.ref === input.branchName && data.head.sha === input.expectedCommit
           && data.base?.ref === input.baseBranch && data.merged === merged && (merged || data.state === 'open')) return
     }
     throw new Error('PR 的仓库、分支、提交或合并状态不匹配，请核对远端结果')

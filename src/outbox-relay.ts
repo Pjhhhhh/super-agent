@@ -52,13 +52,17 @@ export function formatCoalescedOutboxText(
 export class OutboxRelay {
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly debounceIds = new Map<string, Set<string>>()
+  private readonly ackTimeoutMs: number
 
   constructor(private readonly options: {
     readonly store: Store
     readonly coalesceMs: number
     readonly listSessions: () => Iterable<RelaySessionLike>
     readonly notificationsEnabled: boolean
-  }) {}
+    readonly ackTimeoutMs?: number
+  }) {
+    this.ackTimeoutMs = options.ackTimeoutMs ?? 30_000
+  }
 
   private readonly attempts = new Map<string, {
     scope: OutboxScope
@@ -75,7 +79,7 @@ export class OutboxRelay {
   private reserve(scope: OutboxScope, messages: readonly OutboxRecord[]): string {
     const ackId = randomUUID()
     const ids = messages.map(m => m.id)
-    const timeout = setTimeout(() => this.release(ackId), 5000)
+    const timeout = setTimeout(() => this.release(ackId), this.ackTimeoutMs)
     timeout.unref()
     this.attempts.set(ackId, { scope, ids, timeout })
     for (const id of ids) this.inFlight.add(id)
@@ -129,35 +133,83 @@ export class OutboxRelay {
       text: formatCoalescedOutboxText(messages),
       items: messages.map(m => ({ id: m.id, kind: m.kind, ticketId: m.ticketId ?? null, text: m.text })),
     }
-    for (const session of sessions) {
-      for (const client of session.sseClients) {
+    const targets: Array<{ session: RelaySessionLike; client: ServerResponse }> = []
+    for (const session of [...sessions].reverse()) {
+      for (const client of [...session.sseClients].reverse()) {
         if (client.writableEnded || client.destroyed) {
           session.sseClients.delete(client)
           continue
         }
-        const ackId = this.reserve(scope, messages)
-        const release = () => {
-          session.sseClients.delete(client)
-          this.release(ackId)
-        }
-        const attempt = this.attempts.get(ackId)!
-        attempt.detach = () => client.off?.('close', release)
-        const payload = JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'notifications/message',
-          params: { level: 'info', data: session.requireOutboxAck ? { ...data, ackId } : data },
+        targets.push({ session, client })
+      }
+    }
+    if (!targets.length) return
+
+    const requiresExplicitAck = targets.some(t => t.session.requireOutboxAck)
+    if (requiresExplicitAck) {
+      const target = targets[0]!
+      const { session, client } = target
+      const ackId = this.reserve(scope, messages)
+      const release = () => {
+        session.sseClients.delete(client)
+        this.release(ackId)
+      }
+      const attempt = this.attempts.get(ackId)!
+      attempt.detach = () => client.off?.('close', release)
+      const payload = JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/message',
+        params: { level: 'info', data: session.requireOutboxAck ? { ...data, ackId } : data },
+      })
+      try {
+        client.once?.('close', release)
+        client.write(`event: message\ndata: ${payload}\n\n`, err => {
+          if (err || client.destroyed) release()
+          else if (!session.requireOutboxAck) this.confirm(ackId)
         })
-        try {
-          client.once?.('close', release)
-          client.write(`event: message\ndata: ${payload}\n\n`, err => {
-            if (err || client.destroyed) release()
-            else if (!session.requireOutboxAck) this.confirm(ackId)
-          })
-          return
-        } catch {
-          release()
-          client.destroy()
-        }
+      } catch {
+        release()
+        client.destroy()
+      }
+      return
+    }
+
+    const ackId = this.reserve(scope, messages)
+    let confirmed = false
+    const cleanups: Array<() => void> = []
+    const attempt = this.attempts.get(ackId)!
+    attempt.detach = () => {
+      for (const fn of cleanups) fn()
+    }
+    let remaining = targets.length
+    const onClientFail = (session: RelaySessionLike, client: ServerResponse) => {
+      session.sseClients.delete(client)
+      remaining--
+      if (!confirmed && remaining <= 0) this.release(ackId)
+    }
+    const payload = JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'notifications/message',
+      params: { level: 'info', data },
+    })
+    for (const { session, client } of targets) {
+      const onClose = () => onClientFail(session, client)
+      cleanups.push(() => client.off?.('close', onClose))
+      try {
+        client.once?.('close', onClose)
+        client.write(`event: message\ndata: ${payload}\n\n`, err => {
+          if (err || client.destroyed) {
+            onClientFail(session, client)
+            return
+          }
+          if (!confirmed) {
+            confirmed = true
+            this.confirm(ackId)
+          }
+        })
+      } catch {
+        onClientFail(session, client)
+        client.destroy()
       }
     }
   }

@@ -411,3 +411,176 @@ test('Codex 漏报探测未返回时，真实回调可独立验收且不被迟�
   assert.equal(c.domain.get(t.id)?.summary, 'original')
   assert.equal(calls, 1)
 }, true))
+
+test('P0-1 MCP sa_control(cancel) 对未静默 needs_reconcile 记录取消意图并下发停止，退出后可收尾', () => isolated(async (c, a, work) => {
+  const post = (method: string, params: unknown, sid?: string) => fetch('http://127.0.0.1:' + c.port + '/mcp', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + c.authToken, 'Content-Type': 'application/json', ...(sid ? { 'Mcp-Session-Id': sid } : {}) },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+  const sid = (await post('initialize', {})).headers.get('mcp-session-id')!
+  const channel = { surface: 'agy-app' as const, clientSessionId: 'cancel-reconcile' }
+  const [ticket] = c.domain.submit({ opId: 't-nr', workspace: work, channel, message: 'write', tasks: [task('w', { mode: 'write' })] })
+  await c.runDispatchTick()
+  const running = c.domain.get(ticket!.id)!
+  let stopCalls = 0
+  a.requestStop = async () => { stopCalls++ }
+  c.domain.needsReconcile(running.id, 'stuck', running.assignmentId!, running.generation)
+  const first = await (await post('tools/call', { name: 'sa_control', arguments: { ...channel, id: running.id, action: 'cancel' } }, sid)).json() as { error?: unknown }
+  assert.equal(first.error, undefined)
+  assert.equal(c.domain.store.getTicketIndex(running.id)?.stopTarget, 'cancelled')
+  assert.equal(c.domain.get(running.id)?.status, 'needs_reconcile')
+  for (let i = 0; i < 50 && stopCalls === 0; i++) await sleep(10)
+  assert.equal(stopCalls, 1)
+  a.markExited(running.assignmentId!)
+  await post('tools/call', { name: 'sa_control', arguments: { ...channel, id: running.id, action: 'cancel' } }, sid)
+  assert.equal(c.domain.get(running.id)?.status, 'cancelled')
+  assert.equal(c.domain.store.listLeases().length, 0)
+}))
+
+test('P0-2 单池启动挂起时不阻塞其他池派单、在跑工单追加投递及有界 stop()', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-bulkhead-')))
+  const work = join(root, 'repo')
+  mkdirSync(work)
+  const appAdapter = new InMemoryExecutorAdapter()
+  const codexAdapter = new InMemoryExecutorAdapter()
+  const held = Promise.withResolvers<void>()
+  const appStarted = Promise.withResolvers<void>()
+  const origAppStart = appAdapter.startAssignment.bind(appAdapter)
+  appAdapter.startAssignment = async (...args) => {
+    appStarted.resolve()
+    await held.promise
+    return origAppStart(...args)
+  }
+  const c = new CoordinatorServer({
+    paths: resolvePaths({ homeDir: join(root, 'state') }),
+    settings: DEFAULT_HOST_ROUTING_SETTINGS,
+    port: 0,
+    adapters: { 'agy-app': appAdapter, 'codex-app-server': codexAdapter, memory: codexAdapter },
+    watchdogIntervalMs: null,
+  })
+  try {
+    await c.start()
+    const post = (method: string, params: unknown, headers: Record<string, string> = {}) => fetch('http://127.0.0.1:' + c.port + '/mcp', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + c.authToken, 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    })
+    const sid = (await post('initialize', {}, { 'x-super-agent-multiplexed': '1' })).headers.get('mcp-session-id')!
+    const [runningCodex] = c.domain.submit({
+      opId: 'codex-1', workspace: work, channel: { surface: 'codex-cli', clientSessionId: 'c1' },
+      message: 'first', tasks: [task('c1')],
+    })
+    await c.runDispatchTick()
+    assert.equal(c.domain.get(runningCodex!.id)?.status, 'running')
+
+    const rApp = await (await post('tools/call', {
+      name: 'sa_submit',
+      arguments: { opId: 'app-hang', surface: 'agy-app', clientSessionId: 'a1', workspace: work, message: 'hang', tasks: [task('hang')] },
+    }, { 'Mcp-Session-Id': sid })).json() as { error?: unknown }
+    assert.equal(rApp.error, undefined)
+    await appStarted.promise
+
+    const rCodex = await (await post('tools/call', {
+      name: 'sa_submit',
+      arguments: { opId: 'codex-2', surface: 'codex-cli', clientSessionId: 'c2', workspace: work, message: 'fast', tasks: [task('fast')] },
+    }, { 'Mcp-Session-Id': sid })).json() as { error?: unknown }
+    assert.equal(rCodex.error, undefined)
+    const rFollow = await (await post('tools/call', {
+      name: 'sa_follow',
+      arguments: { opId: 'codex-follow', surface: 'codex-cli', clientSessionId: 'c1', id: runningCodex!.id, text: 'follow-up' },
+    }, { 'Mcp-Session-Id': sid })).json() as { error?: unknown }
+    assert.equal(rFollow.error, undefined)
+    for (let i = 0; i < 80; i++) {
+      if (c.domain.get('T-03')?.status === 'running' && codexAdapter.deliverCount >= 1) break
+      await sleep(15)
+    }
+    assert.equal(c.domain.get('T-03')?.status, 'running', 'codex 池不应被挂起的 agy-app 启动阻塞')
+    assert.ok(codexAdapter.deliverCount >= 1, '追加投递不应被挂起的 agy-app 启动阻塞')
+    assert.equal(c.domain.get('T-02')?.status, 'launching')
+
+    const stopStart = Date.now()
+    await c.stop()
+    assert.ok(Date.now() - stopStart < 4_500, 'stop() 应有界退出')
+  } finally {
+    held.resolve()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('P1-3 原目录已有活跃写单时，isolateWorktree 写单可在同一轮 tick 并发拉起', () => isolated(async (c, a, work) => {
+  const git = (...args: string[]) => execFileSync('git', ['-C', work, ...args], { stdio: 'pipe' })
+  git('init', '-b', 'main')
+  git('-c', 'user.email=test@example.invalid', '-c', 'user.name=Test', 'commit', '--allow-empty', '-m', 'base')
+  c.domain.submit({ opId: 'base', workspace: work, message: 'base', tasks: [task('base', { mode: 'write', gitDeliveryMode: 'local_only' })] })
+  await c.runDispatchTick()
+  assert.equal(c.domain.get('T-01')?.status, 'running')
+  c.domain.submit({
+    opId: 'iso-batch',
+    workspace: work,
+    message: 'iso',
+    tasks: [
+      task('iso-1', { mode: 'write', isolateWorktree: true, gitDeliveryMode: 'local_only' }),
+      task('iso-2', { mode: 'write', isolateWorktree: true, gitDeliveryMode: 'local_only' }),
+    ],
+  })
+  await c.runDispatchTick()
+  assert.equal(c.domain.get('T-02')?.status, 'running')
+  assert.equal(c.domain.get('T-03')?.status, 'running')
+  assert.equal(new Set(c.domain.store.listLeases().map(l => l.workspaceDir)).size, 3)
+  assert.equal(a.spawnCount, 3)
+}))
+
+test('P1-5 工作区绑定会话拒绝跨目录 sa_submit，未绑定会话可访问全局面板', () => isolated(async (c, _a, work) => {
+  const other = join(work, 'other')
+  mkdirSync(other)
+  const post = (method: string, params: unknown, headers: Record<string, string> = {}) => fetch('http://127.0.0.1:' + c.port + '/mcp', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + c.authToken, 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+  const boundSid = (await post('initialize', {}, {
+    'x-super-agent-workspace': work,
+    'x-super-agent-surface': 'agy-app',
+    'x-super-agent-client-session': 'bound-win',
+  })).headers.get('mcp-session-id')!
+  const cross = await (await post('tools/call', {
+    name: 'sa_submit',
+    arguments: { opId: 'cross', workspace: other, message: 'cross', tasks: [task('x')] },
+  }, { 'Mcp-Session-Id': boundSid })).json() as { error?: { message: string } }
+  assert.match(cross.error?.message ?? '', /绑定目录/)
+
+  const globalSid = (await post('initialize', {}, {
+    'x-super-agent-surface': 'agy-app',
+    'x-super-agent-client-session': 'global-win',
+  })).headers.get('mcp-session-id')!
+  await post('tools/call', {
+    name: 'sa_submit',
+    arguments: { opId: 'g1', workspace: work, message: 'w1', tasks: [task('w1')] },
+  }, { 'Mcp-Session-Id': globalSid })
+  await post('tools/call', {
+    name: 'sa_submit',
+    arguments: { opId: 'g2', workspace: other, message: 'w2', tasks: [task('w2')] },
+  }, { 'Mcp-Session-Id': globalSid })
+  const panel = await (await post('tools/call', {
+    name: 'sa_open_panel',
+    arguments: { all: true },
+  }, { 'Mcp-Session-Id': globalSid })).json() as { result?: { structuredContent: { tickets: unknown[] } } }
+  assert.equal(panel.result?.structuredContent.tickets.length, 2)
+}))
+
+test('P1-6 默认 landingGate 以合并证据校验远端交付，不因 Worker 省略 evidence 误拒', () => isolated(async (c, a, work) => {
+  const git = (...args: string[]) => execFileSync('git', ['-C', work, ...args], { stdio: 'pipe' })
+  git('init', '-b', 'main')
+  git('-c', 'user.email=test@example.invalid', '-c', 'user.name=Test', 'commit', '--allow-empty', '-m', 'base')
+  c.domain.submit({ opId: 'pr-no-ev', workspace: work, message: 'pr', tasks: [task('pr', { mode: 'write', gitDeliveryMode: 'push_pr' })] })
+  await c.runDispatchTick()
+  const t = c.domain.get('T-01')!
+  a.markExited(t.assignmentId!)
+  const view = await c.domain.complete(t.id, {
+    assignmentId: t.assignmentId!, generation: t.generation, requirementsVersion: 1,
+    accepted: true, summary: 'done without explicit evidence',
+  }, a)
+  assert.notEqual(view.status, 'completed')
+  assert.doesNotMatch(view.waitReason ?? '', /写入授权和验收证据/)
+}))

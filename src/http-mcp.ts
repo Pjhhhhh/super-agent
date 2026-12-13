@@ -75,6 +75,7 @@ interface RouterSession {
   readonly id: string
   readonly multiplexed: boolean
   readonly requireOutboxAck?: boolean
+  readonly workspaceBound: boolean
   channel?: ChannelContext
   defaultWorkspace?: string
   pendingClientSessionId?: string
@@ -270,6 +271,10 @@ const ROUTER_TOOLS = [
         opId: { type: 'string' },
         id: { type: 'string' },
         action: { type: 'string', enum: ['pause', 'cancel', 'resume'] },
+        confirmNoActiveExecution: {
+          type: 'boolean',
+          description: '仅在人工核实无残留宿主执行后用于解除无句柄 needs_reconcile 占用',
+        },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
       },
@@ -605,8 +610,9 @@ export class CoordinatorServer {
   private readonly sourcePoller: SourcePoller
   private sourcePollerTimer: ReturnType<typeof setInterval> | null = null
   private sourcePollerInFlight: Promise<SourcePollerReport> | null = null
-  private activeDispatch: Promise<DispatchSummary> | null = null
-  private queuedDispatch: Promise<DispatchSummary> | null = null
+  private readonly poolActiveDispatch = new Map<HostWorkerAdapter | PoolKey, Promise<DispatchSummary>>()
+  private readonly poolQueuedDispatch = new Map<HostWorkerAdapter | PoolKey, Promise<DispatchSummary>>()
+  private readonly deliveryDispatches = new Set<Promise<DispatchSummary>>()
   private readonly pendingVerifications = new Map<string, Promise<TicketView | undefined>>()
   private readonly controlDispatches = new Set<Promise<DispatchSummary>>()
   private stopped = false
@@ -664,7 +670,8 @@ export class CoordinatorServer {
           verification: settings.verification, originalWorkspaceDir: this.domain.store.getTicketIndex(ctx.ticketId)?.workspaceDir })
         const checked = await verify(ctx)
         if (!checked.passed || !remote) return checked
-        if (ctx.accessMode !== 'write' || !ctx.evidence.length) return {passed:false,summary:'远端交付需要写入授权和验收证据'}
+        const combinedEvidence = [...ctx.evidence, ...(checked.evidence ?? [])]
+        if (ctx.accessMode !== 'write' || !combinedEvidence.length) return {passed:false,summary:'远端交付需要写入授权和验收证据'}
         if (!checked.verifiedCommit) return {passed:false,summary:'缺少验收提交'}
         const current = () => {
           const row = this.domain.store.getTicketIndex(ctx.ticketId)
@@ -675,14 +682,25 @@ export class CoordinatorServer {
         }
         const ticket = current()
         const deliveryKey = ctx.assignmentId + ':' + ctx.generation
-        if (this.domain.store.getDoc('forge_requested', deliveryKey)) throw new Error('交付已请求，请核对远端结果')
-        this.domain.store.saveDoc('forge_requested', deliveryKey, {commit:checked.verifiedCommit, ticketId:ticket.id})
-        const result = await forge.deliver({ workspaceDir: ctx.workspaceDir, title: ticket.title,
-          gitDeliveryMode: ctx.gitDeliveryMode, body: ctx.summary, expectedCommit: checked.verifiedCommit, beforeMutation: current })
-        this.domain.store.saveDoc('forge_result', deliveryKey, result)
-        if (!result.pushed || !result.prCreated || !result.prNumber ||
-            (ctx.gitDeliveryMode === 'auto_merge_authorized' && !result.merged)) throw new Error('远端交付结果不完整，请核对')
-        return {passed:true, summary:result.summary, evidence:[...(checked.evidence ?? []), result]}
+        if (this.domain.store.getDoc('forge_requested', deliveryKey)) {
+          return { passed: false, summary: '交付已请求，请核对远端结果' }
+        }
+        try {
+          const result = await forge.deliver({ workspaceDir: ctx.workspaceDir, title: ticket.title,
+            gitDeliveryMode: ctx.gitDeliveryMode, body: ctx.summary, expectedCommit: checked.verifiedCommit,
+            beforeMutation: () => {
+              current()
+              this.domain.store.saveDoc('forge_requested', deliveryKey, {commit:checked.verifiedCommit, ticketId:ticket.id})
+            } })
+          this.domain.store.saveDoc('forge_result', deliveryKey, result)
+          if (!result.pushed || !result.prCreated || !result.prNumber ||
+              (ctx.gitDeliveryMode === 'auto_merge_authorized' && !result.merged)) {
+            return { passed: false, summary: '远端交付结果不完整，请核对' }
+          }
+          return {passed:true, summary:result.summary, evidence:[...(checked.evidence ?? []), result]}
+        } catch (error) {
+          return { passed: false, summary: error instanceof Error ? error.message : String(error) }
+        }
       },
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
@@ -1056,12 +1074,17 @@ export class CoordinatorServer {
       this.sourcePollerTimer = null
     }
     await this.waitForPendingVerifications()
-    await Promise.allSettled([...this.controlDispatches])
-    if (this.activeDispatch) {
-      try { await this.activeDispatch } catch {}
-    }
-    if (this.queuedDispatch) {
-      try { await this.queuedDispatch } catch {}
+    const drainTasks = [
+      ...this.controlDispatches,
+      ...this.deliveryDispatches,
+      ...this.poolActiveDispatch.values(),
+      ...this.poolQueuedDispatch.values(),
+    ]
+    if (drainTasks.length) {
+      await Promise.race([
+        Promise.allSettled(drainTasks),
+        new Promise<void>(resolve => setTimeout(resolve, 2_000).unref()),
+      ])
     }
     if (this.watchdogInFlight) {
       try { await this.watchdogInFlight } catch {}
@@ -1128,57 +1151,151 @@ export class CoordinatorServer {
     this.onTicketChanged?.({ type, data })
   }
 
-  private async executeSingleDispatchTick(): Promise<DispatchSummary> {
-    const summary = await this.domain.dispatchTick(this.adapters)
+  private dispatchLaneKey(poolKey: PoolKey): HostWorkerAdapter | PoolKey {
+    const adapterKind = this.domain.getSettings().pools[poolKey].adapter
+    return this.adapters[adapterKind] ?? this.adapters.memory ?? poolKey
+  }
+
+  private async executePoolDispatch(poolKey?: PoolKey): Promise<DispatchSummary> {
+    const summary = await this.domain.dispatchLaunches(this.adapters, poolKey)
     if (!this.stopped) {
-      if (summary.stopped.some(id => this.domain.get(id)?.status === 'queued')
-        || (summary.launched.length && this.domain.runnable().length)) void this.scheduleDispatch()
+      if (summary.launched.length && this.domain.runnable().some(ticket => !poolKey || ticket.poolKey === poolKey)) {
+        if (poolKey) void this.schedulePoolDispatch(poolKey)
+      }
+      if (this.domain.store.listTicketIndices().some(t => t.status === 'pause_requested' || t.status === 'cancel_requested')) {
+        void this.scheduleControls()
+      }
       this.drainOutbox()
-      if (summary.launched.length || summary.delivered.length || summary.stopped.length || summary.errors.length) {
+      if (summary.launched.length || summary.errors.length) {
         this.notifyChange('dispatch.tick', summary)
       }
     }
     return summary
   }
 
+  private runPoolDispatch(poolKey: PoolKey): Promise<DispatchSummary> {
+    const laneKey = this.dispatchLaneKey(poolKey)
+    const active = this.poolActiveDispatch.get(laneKey)
+    const sharedLane = typeof laneKey !== 'string'
+      && POOL_KEYS.filter(p => this.dispatchLaneKey(p) === laneKey).length > 1
+    const scopedPool = sharedLane ? undefined : poolKey
+    if (!active) {
+      const next = this.executePoolDispatch(scopedPool).finally(() => {
+        if (this.poolActiveDispatch.get(laneKey) === next) this.poolActiveDispatch.delete(laneKey)
+      })
+      this.poolActiveDispatch.set(laneKey, next)
+      return next
+    }
+    const queued = this.poolQueuedDispatch.get(laneKey)
+    if (queued) return queued
+    const nextQueued = active
+      .catch(() => {})
+      .then(() => {
+        if (this.poolQueuedDispatch.get(laneKey) === nextQueued) this.poolQueuedDispatch.delete(laneKey)
+        return this.runPoolDispatch(poolKey)
+      })
+    this.poolQueuedDispatch.set(laneKey, nextQueued)
+    return nextQueued
+  }
+
+  private schedulePoolDispatch(poolKey: PoolKey): Promise<DispatchSummary | { scheduled: true }> {
+    const dispatched = this.runPoolDispatch(poolKey).catch(error => {
+      if (!this.stopped) this.notifyChange('dispatch.tick', { errors: [String(error)] })
+      return { scheduled: true as const }
+    })
+    return Promise.race([dispatched, new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true })))])
+  }
+
+  private async scheduleDeliveries() {
+    const dispatched = this.domain.dispatchDeliveries(this.adapters).then(summary => {
+      if (!this.stopped) {
+        this.drainOutbox()
+        if (summary.delivered.length || summary.stopped.length || summary.errors.length) {
+          this.notifyChange('dispatch.tick', summary)
+        }
+        if (this.domain.store.listTicketIndices().some(t => t.status === 'pause_requested' || t.status === 'cancel_requested')) {
+          void this.scheduleControls()
+        }
+        if (summary.stopped.some(id => this.domain.get(id)?.status === 'queued')) {
+          void this.scheduleDispatch()
+        }
+      }
+      return summary
+    }).finally(() => this.deliveryDispatches.delete(dispatched))
+    this.deliveryDispatches.add(dispatched)
+    return Promise.race([dispatched, new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true })))])
+  }
+
   private async scheduleControls() {
     const dispatched = this.domain.dispatchStops(this.adapters).then(summary => {
       if (!this.stopped) {
-        if (summary.stopped.length || summary.errors.length) this.notifyChange('dispatch.tick',summary)
-        void this.scheduleDispatch()
+        if (summary.stopped.length || summary.errors.length) this.notifyChange('dispatch.tick', summary)
+        if (summary.stopped.some(id => this.domain.get(id)?.status === 'queued')) {
+          void this.scheduleDispatch()
+        }
       }
       return summary
-    }).finally(()=>this.controlDispatches.delete(dispatched))
+    }).finally(() => this.controlDispatches.delete(dispatched))
     this.controlDispatches.add(dispatched)
-    return Promise.race([dispatched, new Promise<{scheduled:true}>(done=>setImmediate(()=>done({scheduled:true})))])
+    return Promise.race([dispatched, new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true })))])
   }
 
   private async scheduleDispatch() {
-    const dispatched = this.runDispatchTick().catch(error => {
-      if (!this.stopped) this.notifyChange('dispatch.tick', {errors: [String(error)]})
-      return { scheduled: true }
-    })
-    // Synchronous adapters may already have produced handles. Never wait on host I/O.
-    return Promise.race([dispatched, new Promise<{scheduled: true}>(done => setImmediate(() => done({scheduled:true})))])
+    this.domain.evaluateDue()
+    const runs: Array<Promise<unknown>> = []
+    const queuedPools = new Set(
+      this.domain.store.listTicketIndices({ status: 'queued' }).map(row => row.poolKey),
+    )
+    for (const pool of POOL_KEYS) {
+      if (queuedPools.has(pool)) {
+        runs.push(this.runPoolDispatch(pool).catch(error => {
+          if (!this.stopped) this.notifyChange('dispatch.tick', { errors: [String(error)] })
+          return { launched: [], delivered: [], stopped: [], errors: [] }
+        }))
+      }
+    }
+    if (this.domain.store.listEffects('delivery').length) {
+      runs.push(this.scheduleDeliveries())
+    }
+    if (this.domain.store.listTicketIndices().some(t =>
+      t.status === 'pause_requested' || t.status === 'cancel_requested' || (t.status === 'needs_reconcile' && t.stopTarget === 'cancelled'))) {
+      runs.push(this.scheduleControls())
+    }
+    if (!runs.length) return { scheduled: true as const }
+    return Promise.race([
+      Promise.allSettled(runs).then(() => ({ scheduled: true as const })),
+      new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true }))),
+    ])
   }
 
-
   async runDispatchTick(): Promise<DispatchSummary> {
-    if (!this.activeDispatch) {
-      this.activeDispatch = this.executeSingleDispatchTick().finally(() => {
-        this.activeDispatch = null
-      })
-      return this.activeDispatch
+    this.domain.evaluateDue()
+    const seenLanes = new Set<HostWorkerAdapter | PoolKey>()
+    const launchRuns: Array<Promise<DispatchSummary>> = []
+    for (const pool of POOL_KEYS) {
+      const laneKey = this.dispatchLaneKey(pool)
+      if (seenLanes.has(laneKey)) continue
+      seenLanes.add(laneKey)
+      launchRuns.push(this.runPoolDispatch(pool))
     }
-    if (!this.queuedDispatch) {
-      this.queuedDispatch = this.activeDispatch
-        .catch(() => {})
-        .then(() => {
-          this.queuedDispatch = null
-          return this.runDispatchTick()
-        })
+    const [poolResults, deliveries] = await Promise.all([
+      Promise.all(launchRuns),
+      this.domain.dispatchDeliveries(this.adapters),
+    ])
+    const controls = await this.domain.dispatchStops(this.adapters)
+    const summary: DispatchSummary = {
+      launched: poolResults.flatMap(r => r.launched),
+      delivered: deliveries.delivered,
+      stopped: [...deliveries.stopped, ...controls.stopped],
+      errors: [...poolResults.flatMap(r => r.errors), ...deliveries.errors, ...controls.errors],
     }
-    return this.queuedDispatch
+    if (!this.stopped) {
+      this.drainOutbox()
+      if (summary.delivered.length || summary.stopped.length || summary.errors.length) {
+        this.notifyChange('dispatch.tick', summary)
+      }
+    }
+    return summary
   }
 
   private verifyResult(id: string, assignmentId: string, generation: number,
@@ -1489,6 +1606,7 @@ export class CoordinatorServer {
         id: sessionId,
         multiplexed,
         requireOutboxAck: req.headers['x-super-agent-outbox-ack'] === '1',
+        workspaceBound: Boolean(headerWorkspace),
         channel: boundChannel,
         ...(headerWorkspace ? { defaultWorkspace: this.domain.normalizeWorkspaceScope(headerWorkspace) } : {}),
         pendingClientSessionId,
@@ -2251,7 +2369,7 @@ export class CoordinatorServer {
         args.workspace !== null && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
       throw new Error('工作目录 不能为空')
     }
-    if (session.defaultWorkspace && ['sa_control','sa_follow','sa_subscribe','sa_resolve_attention'].includes(name)) {
+    if (session.workspaceBound && session.defaultWorkspace && ['sa_control','sa_follow','sa_subscribe','sa_resolve_attention'].includes(name)) {
       const ref = name === 'sa_resolve_attention' ? 'attention:' + String(args.attentionId ?? '')
         : String(args.ticketId ?? args.id ?? '')
       if (!ref || !this.domain.canReadReference(ref,session.defaultWorkspace,session.channel)) {
@@ -2296,7 +2414,7 @@ export class CoordinatorServer {
         ? args.clientSessionId.trim()
         : channel?.clientSessionId
 
-      const workspace = session.defaultWorkspace
+      const workspace = session.workspaceBound ? session.defaultWorkspace : undefined
       const initial = this.evaluateWaitTargets({ ticketIds, surface, clientSessionId, workspace })
       if (initial.wake) {
         const payload = {
@@ -2366,6 +2484,12 @@ export class CoordinatorServer {
           resolvedWorkspace = routerRow.workspaceDir
         } else if (session.defaultWorkspace && !isNoWorkspace(session.defaultWorkspace)) {
           resolvedWorkspace = session.defaultWorkspace
+        }
+      }
+      if (session.workspaceBound && session.defaultWorkspace) {
+        const normalizedTarget = this.domain.normalizeWorkspaceScope(resolvedWorkspace ?? 'sa:no-workspace')
+        if (normalizedTarget !== session.defaultWorkspace) {
+          throw new Error('目标工作区与当前会话绑定目录不一致')
         }
       }
       const tasks = parseTaskInputs(args.tasks)
@@ -2466,7 +2590,7 @@ export class CoordinatorServer {
     if (name === 'sa_status') {
       this.refreshTranscriptUsagesThrottled()
       const channel = this.resolveSessionChannel(session, args)
-      const scoped = session.defaultWorkspace
+      const scoped = session.workspaceBound && session.defaultWorkspace
         ? {...args, workspace:session.defaultWorkspace, all:false} : args
       const structured = this.buildPanelStructuredContent(scoped, channel)
       const compactTextPayload = {
@@ -2481,7 +2605,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_read') {
-      if (session.defaultWorkspace &&
+      if (session.workspaceBound && session.defaultWorkspace &&
           !this.domain.canReadReference(String(args.ref ?? ''),session.defaultWorkspace,session.channel)) {
         throw new Error('找不到当前工作区内的引用')
       }
@@ -2505,9 +2629,42 @@ export class CoordinatorServer {
       const action: ControlAction = actionRaw
       const opId = typeof args.opId === 'string' && args.opId ? args.opId : randomUUID()
       const ticketId = String(args.id ?? '')
-      const controlled = this.domain.get(ticketId)?.status === 'needs_reconcile' && action !== 'pause'
-        ? await this.domain.reconcile({ opId, id: ticketId, action: action === 'resume' ? 'retry' : 'cancel', adapters: this.adapters })
-        : this.domain.control({ opId, id: ticketId, action })
+      const confirmNoActiveExecution = args.confirmNoActiveExecution === true
+      let controlled: TicketView
+      if (this.domain.get(ticketId)?.status === 'needs_reconcile') {
+        if (action === 'pause') {
+          controlled = this.domain.control({ opId, id: ticketId, action: 'pause' })
+        } else if (action === 'resume') {
+          controlled = await this.domain.reconcile({
+            opId,
+            id: ticketId,
+            action: 'retry',
+            adapters: this.adapters,
+            confirmNoActiveExecution,
+          })
+        } else {
+          this.domain.control({ opId: `${opId}:cancel-intent`, id: ticketId, action: 'cancel' })
+          try {
+            controlled = await this.domain.reconcile({
+              opId,
+              id: ticketId,
+              action: 'cancel',
+              adapters: this.adapters,
+              confirmNoActiveExecution,
+            })
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            if (msg.includes('仍未静默')) {
+              await this.scheduleControls()
+              controlled = this.domain.get(ticketId)!
+            } else {
+              throw error
+            }
+          }
+        }
+      } else {
+        controlled = this.domain.control({ opId, id: ticketId, action })
+      }
       const dispatch = action === 'resume' ? await this.scheduleDispatch() : await this.scheduleControls()
       const ticket = this.domain.get(controlled.id) ?? controlled
       this.notifyChange('ticket.controlled', { ticket, dispatch })
@@ -2548,7 +2705,7 @@ export class CoordinatorServer {
     if (name === 'sa_open_panel') {
       this.refreshTranscriptUsagesThrottled()
       const channel = this.resolveSessionChannel(session, args)
-      const scoped = session.defaultWorkspace
+      const scoped = session.workspaceBound && session.defaultWorkspace
         ? {...args, workspace:session.defaultWorkspace, all:false} : args
       const structured = this.buildPanelStructuredContent(scoped, channel)
       return {

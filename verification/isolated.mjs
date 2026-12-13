@@ -1,6 +1,6 @@
 /** Run the suite with disposable settings, Git discovery and package scope. */
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -13,6 +13,13 @@ const root = mkdtempSync(join(temp, 'sa-'))
 const home = join(root, 'home')
 mkdirSync(home, { mode: 0o700 })
 writeFileSync(join(root, 'package.json'), '{"private":true,"type":"commonjs"}\n', {flag:'wx'})
+const uidPrefix = `sa-${typeof process.getuid === 'function' ? process.getuid() : 0}-`
+const tmpSockRoot = '/tmp'
+const existingTmpSockDirs = new Set(
+  (() => {
+    try { return readdirSync(tmpSockRoot).filter(name => name.startsWith(uidPrefix)) } catch { return [] }
+  })(),
+)
 const env = {
   PATH: process.env.PATH,
   HOME: home,
@@ -45,6 +52,17 @@ try {
   }
 } finally {
   try {
+    const leakedRoot = join(root, 'leaked-tmp-socks')
+    const afterTmpSockDirs = (() => {
+      try { return readdirSync(tmpSockRoot).filter(name => name.startsWith(uidPrefix) && !existingTmpSockDirs.has(name)) }
+      catch { return [] }
+    })()
+    if (afterTmpSockDirs.length) {
+      mkdirSync(leakedRoot, { recursive: true, mode: 0o700 })
+      for (const name of afterTmpSockDirs) {
+        try { renameSync(join(tmpSockRoot, name), join(leakedRoot, name)) } catch {}
+      }
+    }
     if (dirname(realpathSync(root)) !== temp || realpathSync(root) !== root) throw new Error('临时目录已变化')
     renameSync(root, join(homedir(), '.Trash', 'super-agent-' + root.slice(temp.length + 1)))
   } catch {

@@ -252,3 +252,103 @@ test('Gitea 分页接收乱序评论，失败不推进游标，重放不重复',
     domain.close()
   }
 })
+
+test('P1-4 首次建基线时 Gitea 仅请求首页且 GitHub 不带 --paginate', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-baseline-')))
+  const domain = new Domain({ dbPath: ':memory:' })
+  const requests: string[] = []
+  const server = createServer((req, res) => {
+    requests.push(req.url ?? '')
+    res.setHeader('Link', '</comments?page=2>; rel="next"')
+    const batch = Array.from({ length: 30 }, (_, i) => ({
+      issue_url: 'http://localhost/api/v1/repos/org/name/issues/1',
+      user: { login: 'author' },
+      id: i + 1,
+      body: 'hist-' + i,
+      created_at: '2026-12-01T00:00:00Z',
+    }))
+    res.end(JSON.stringify(batch))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const origPath = process.env.PATH
+  try {
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    const giteaPoller = new SourcePoller({
+      domain,
+      clock: () => '2026-12-01T00:05:00Z',
+      teaConfigPath: join(root, 'missing'),
+      settings: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        sources: {
+          enabled: true,
+          targets: [{ kind: 'gitea', workspace: root, repo: 'org/name', allowedAuthors: ['author'], baseUrl: 'http://127.0.0.1:' + address.port }],
+        },
+      },
+    })
+    assert.ok((await giteaPoller.pollOnce()).targets[0]!.seededBaseline)
+    assert.equal(requests.length, 1)
+    assert.match(requests[0]!, /page=1/)
+    assert.match(requests[0]!, /since=/)
+
+    const ghLog = join(root, 'gh-args.log')
+    const binDir = join(root, 'bin')
+    mkdirSync(binDir)
+    writeFileSync(join(binDir, 'gh'), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${ghLog}"\necho '[]'\n`, { mode: 0o700 })
+    process.env.PATH = `${binDir}:${origPath ?? ''}`
+    const ghPoller = new SourcePoller({
+      domain,
+      clock: () => '2026-12-01T00:05:00Z',
+      settings: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        sources: {
+          enabled: true,
+          targets: [{ kind: 'github', workspace: root, repo: 'acme/app', allowedAuthors: ['author'] }],
+        },
+      },
+    })
+    assert.ok((await ghPoller.pollOnce()).targets[0]!.seededBaseline)
+    const argsText = execFileSync('/bin/cat', [ghLog], { encoding: 'utf8' })
+    assert.doesNotMatch(argsText, /--paginate/)
+  } finally {
+    process.env.PATH = origPath
+    server.close()
+    domain.close()
+  }
+})
+
+test('P1-6 confirmPr 忽略仓库 owner/repo 大小写差异，仍拒绝不同提交', async () => {
+  const { root, repo, git } = setupRepository()
+  const bare = join(root, 'origin.git')
+  git('init', '--bare', bare)
+  const origin = 'https://site.invalid:4444'
+  git('remote', 'add', 'origin', origin + '/Org/Name.git')
+  git('remote', 'set-url', '--push', 'origin', bare)
+  git('checkout', '-b', 'test/case')
+  const expectedCommit = git('rev-parse', 'HEAD')
+  const pr = {
+    number: 9,
+    html_url: origin + '/org/name/pulls/9',
+    base: { ref: 'main' },
+    head: { ref: 'test/case', sha: expectedCommit, repo: { full_name: 'org/name' } },
+    state: 'open',
+    merged: false,
+  }
+  const forge = new ForgeChannel({
+    teaBin: join(root, 'missing'),
+    env: { GITEA_TOKEN: 'fixture' },
+    fetchImpl: async (_url, init) => Response.json(pr, { status: init?.method === 'POST' ? 201 : 200 }),
+  })
+  const delivered = await forge.deliver({
+    workspaceDir: repo,
+    gitDeliveryMode: 'push_pr',
+    title: 'case check',
+    body: 'body',
+    expectedCommit,
+  })
+  assert.equal(delivered.prNumber, 9)
+  pr.head.sha = 'different'
+  await assert.rejects(forge.deliver({
+    workspaceDir: repo, gitDeliveryMode: 'push_pr', title: 'bad', body: 'body', expectedCommit,
+  }), /不匹配/)
+})

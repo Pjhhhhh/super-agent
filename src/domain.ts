@@ -1044,6 +1044,15 @@ export class Domain {
     ).length
   }
 
+  private effectiveLeaseWorkspace(row: TicketIndexRow): string {
+    if (this.workspaces && row.accessMode === 'write' && !isNoWorkspace(row.workspaceDir)) {
+      const existing = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
+      if (existing) return existing.worktreePath
+      if (row.isolateWorktree) return `sa:worktree-pending:${row.id}`
+    }
+    return row.workspaceDir
+  }
+
   private canAcquireLease(
     candidate: TicketIndexRow,
     currentLeases: readonly LeaseRecord[],
@@ -1051,8 +1060,8 @@ export class Domain {
     reservedWorkspaces: ReadonlyMap<string, Set<AccessMode>>,
   ): boolean {
     if (isNoWorkspace(candidate.workspaceDir)) return true
+    const base = this.effectiveLeaseWorkspace(candidate)
     const overlaps = (dir: string) => {
-      const base = candidate.workspaceDir
       return base === dir || base.startsWith(dir === '/' ? '/' : dir + '/') || dir.startsWith(base === '/' ? '/' : base + '/')
     }
     const previous = currentLeases.find(lease => lease.ticketId === candidate.id)
@@ -1067,7 +1076,7 @@ export class Domain {
     if (candidate.accessMode === 'live_read') {
       if (hasWriteOrExclusive) return false
       const olderWriterWaiting = pendingExclusiveQueue.some(
-        other => overlaps(other.workspaceDir) && other.seq < candidate.seq,
+        other => overlaps(this.effectiveLeaseWorkspace(other)) && other.seq < candidate.seq,
       )
       return !olderWriterWaiting
     }
@@ -1105,9 +1114,10 @@ export class Domain {
       poolFree[candidate.poolKey]--
       if (candidate.accessMode === 'exclusive_exec') exclusiveExecFree--
       if (!isNoWorkspace(candidate.workspaceDir)) {
-        const modes = reservedWorkspaces.get(candidate.workspaceDir) ?? new Set<AccessMode>()
+        const leaseKey = this.effectiveLeaseWorkspace(candidate)
+        const modes = reservedWorkspaces.get(leaseKey) ?? new Set<AccessMode>()
         modes.add(candidate.accessMode)
-        reservedWorkspaces.set(candidate.workspaceDir, modes)
+        reservedWorkspaces.set(leaseKey, modes)
       }
     }
     return selected
@@ -1151,7 +1161,7 @@ export class Domain {
       const at = this.now()
       if (!isNoWorkspace(row.workspaceDir)) {
         this.store.acquireLease({
-          workspaceDir: row.workspaceDir,
+          workspaceDir: this.effectiveLeaseWorkspace(row),
           ticketId: row.id,
           repoCommonDir: row.repoCommonDir,
           assignmentId: assignment.id,
@@ -1298,7 +1308,9 @@ export class Domain {
       const included = this.store.getDoc<string[]>('launch_inputs', launchAttemptId) ?? []
       if (included.length && !row.stopTarget) {
         const ids = this.pendingInputs(row.id).filter(input => included.includes(input.id)).map(input => input.id)
-        if (ids.length) this.markInputsDelivered(row.id, assignmentId, generation, ids, handle.hostTurnId ?? undefined)
+        if (ids.length && this.markInputsDelivered(row.id, assignmentId, generation, ids, handle.hostTurnId ?? undefined)) {
+          this.engine.inputsRead(row.coreId, ids)
+        }
       }
       if (handle.hostTurnId) {
         this.saveTurnRecord(assignmentId, handle.hostTurnId, savedHandle.requirementsVersion)
@@ -1344,7 +1356,10 @@ export class Domain {
       this.store.releaseLease(row.id, assignmentId)
       this.onGenerationEnded?.(assignmentId, generation)
       if (row.stopTarget) {
-        if (row.stopTarget === 'cancelled') this.engine.stopTicket(row.coreId, '用户取消')
+        if (row.stopTarget === 'cancelled') {
+          this.finishAssessment(row, '')
+          this.engine.stopTicket(row.coreId, '用户取消')
+        }
         this.store.updateTicketIndex({...row, status:row.stopTarget, stopTarget:null, launchAttemptId:null,
           activeAssignmentId:null, waitReason:null, updatedAt:this.now()})
         return this.view(this.requireTicket(row.id))
@@ -1369,6 +1384,7 @@ export class Domain {
         if (runningAssignment(core)?.id === assignmentId) {
           this.engine.report(core.id, { state: 'failed', summary: reason })
         }
+        this.finishAssessment(row, '')
         this.store.updateTicketIndex({
           ...row,
           status: 'failed',
@@ -2057,6 +2073,7 @@ export class Domain {
           return ticketId
         }
         if (target === 'cancelled') {
+          this.finishAssessment(row, '')
           this.engine.stopTicket(row.coreId, '用户取消')
           this.store.releaseLease(row.id)
         }
@@ -2094,6 +2111,7 @@ export class Domain {
       }
       if (target === 'cancelled') {
         this.store.saveWorkerHandle({ ...handle, status: 'stopped', endedAt: this.now() })
+        this.finishAssessment(row, '')
         this.engine.stopTicket(row.coreId, '用户取消')
       } else {
         this.endCoreAssignmentAndRetry(
@@ -2684,6 +2702,7 @@ export class Domain {
       if (row.stopTarget || row.status === 'needs_reconcile') return this.view(row)
       if (row.accessMode !== 'live_read') return this.needsReconcile(row.id,reason,assignmentId,generation)
       this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', reason)
+      this.finishAssessment(row, '')
       this.store.releaseLease(row.id, assignmentId)
       this.onGenerationEnded?.(assignmentId, generation)
       const core = this.coreTicket(row)
@@ -2742,18 +2761,22 @@ export class Domain {
     id,
     action,
     adapters = {},
+    confirmNoActiveExecution = false,
   }: {
     opId: string
     id: string
     action: 'retry' | 'cancel'
     adapters?: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>
+    confirmNoActiveExecution?: boolean
   }): Promise<TicketView> {
     const initial = this.requireTicket(id)
     if (initial.status !== 'needs_reconcile') throw new Error(`工单 ${initial.id} 当前状态为 ${initial.status}，无需核对`)
     const handle = this.store.getWorkerHandle(initial.activeAssignmentId)
     if (action === 'retry' && initial.stopTarget === 'cancelled') throw new Error('已撤回执行授权')
-    if (!handle) throw new Error('缺少外部句柄，无法确认原执行已退出')
-    if (action === 'retry' && this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) {
+    if (!handle && confirmNoActiveExecution !== true) {
+      throw new Error('缺少外部句柄，无法确认原执行已退出（请核实无残留宿主执行后传入 confirmNoActiveExecution: true）')
+    }
+    if (action === 'retry' && handle && this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) {
       throw new Error('已发出远端交付请求，需先核对远端结果，禁止直接重试')
     }
     if (handle && !adapters[handle.adapter]) throw new Error('缺少执行端，无法确认静默')
@@ -2778,16 +2801,24 @@ export class Domain {
         || row.activeGeneration !== initial.activeGeneration || row.stopTarget !== initial.stopTarget
         || row.requirementsVersion !== initial.requirementsVersion) throw new Error('核对期间工单已变更')
       const currentHandle = this.store.getWorkerHandle(row.activeAssignmentId)
+      if (!currentHandle && confirmNoActiveExecution !== true) {
+        throw new Error('缺少外部句柄，无法确认原执行已退出')
+      }
       if (action === 'cancel') {
         if (currentHandle) {
           this.store.saveWorkerHandle({ ...currentHandle, status: 'stopped', endedAt: this.now() })
           this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
+        } else if (row.activeAssignmentId) {
+          this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
         }
-        this.engine.stopTicket(row.coreId, '人工核对后取消')
+        this.finishAssessment(row, '')
+        this.engine.stopTicket(row.coreId, currentHandle ? '人工核对后取消' : '人工核实无残留执行后取消')
         this.store.releaseLease(row.id)
         this.store.updateTicketIndex({
           ...row,
           status: 'cancelled',
+          activeAssignmentId: currentHandle ? row.activeAssignmentId : null,
+          launchAttemptId: null,
           stopTarget: null,
           waitReason: null,
           updatedAt: this.now(),
@@ -2798,12 +2829,17 @@ export class Domain {
         this.endCoreAssignmentAndRetry(row.coreId, currentHandle, 'interrupted', '人工核对后重试')
         this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
       } else {
-        this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核对后重试')
+        if (row.activeAssignmentId) {
+          this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
+        }
+        this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核实无残留执行后重试')
       }
       this.store.releaseLease(row.id)
       this.store.updateTicketIndex({
         ...row,
         status: 'queued',
+        activeAssignmentId: currentHandle ? row.activeAssignmentId : null,
+        launchAttemptId: null,
         stopTarget: null,
         waitReason: null,
         updatedAt: this.now(),
@@ -2837,14 +2873,21 @@ export class Domain {
       : ctx.instructions}
   }
 
-  async dispatchTick(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
+  evaluateDue(): void {
+    this.engine.evaluateDue()
+  }
+
+  private readonly delivering = new Map<string, Promise<void>>()
+
+  async dispatchLaunches(
+    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
+    poolFilter?: PoolKey,
+  ): Promise<DispatchSummary> {
     this.engine.evaluateDue()
     const launched: string[] = []
-    const delivered: string[] = []
-    const stopped: string[] = []
     const errors: { ticketId: string; message: string }[] = []
 
-    const candidates = this.selectRunnable()
+    const candidates = this.selectRunnable().filter(candidate => !poolFilter || candidate.poolKey === poolFilter)
     // A 429 stops new launches in its own pool while other hosts continue.
     const executorFor = (pool: PoolKey) => adapters[this.settings.pools[pool].adapter] ?? adapters.memory
     const executors = new Set(candidates.map(candidate => executorFor(candidate.poolKey)))
@@ -2902,75 +2945,104 @@ export class Domain {
       }
     }))
 
-    for (const effect of this.store.listEffects('delivery')) {
+    return { launched, delivered: [], stopped: [], errors }
+  }
+
+  async dispatchDeliveries(
+    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
+  ): Promise<DispatchSummary> {
+    const delivered: string[] = []
+    const stopped: string[] = []
+    const errors: { ticketId: string; message: string }[] = []
+
+    const effects = this.store.listEffects('delivery')
+    await Promise.all(effects.map(async effect => {
       const row = this.store.getTicketIndex(effect.ticketId)
-      if (!row || row.status !== 'running' || row.activeAssignmentId !== effect.id) continue
+      if (!row || row.status !== 'running' || row.activeAssignmentId !== effect.id) return
       const handle = this.store.getWorkerHandle(effect.id)
       const adapter = handle ? adapters[handle.adapter] : undefined
-      if (!handle || !adapter) continue
-      const batch = this.pendingInputs(row.id)
-      if (!batch.length) {
-        this.store.atomic(() => this.store.delivered(handle.assignmentId))
-        continue
-      }
-      const ack = await adapter.deliverInput({
-        adapter: handle.adapter,
-        assignmentId: handle.assignmentId,
-        generation: handle.generation,
-        hostSessionId: handle.hostSessionId,
-        hostTurnId: handle.hostTurnId,
-        pgid: handle.pgid,
-      }, batch).catch(error => {
-        const current = this.requireTicket(row.id)
-        if (current.status === 'running' && current.activeAssignmentId === handle.assignmentId) {
-          this.needsReconcile(row.id,'无法确认追加输入是否送达 ' + String(error),handle.assignmentId,handle.generation)
-        }
-        return null
-      })
-      if (!ack) continue
-      const after = this.requireTicket(row.id)
-      if (after.status !== 'running' || after.activeAssignmentId !== handle.assignmentId ||
-          after.activeGeneration !== handle.generation) continue
-      if (ack.attemptId !== batch[0]!.attemptId) {
-        this.needsReconcile(row.id, '追加输入的回执编号不匹配', handle.assignmentId, handle.generation)
-        continue
-      }
-      if (ack.accepted) {
-        const updated = this.markInputsDelivered(
-          row.id,
-          handle.assignmentId,
-          handle.generation,
-          batch.map(item => item.id),
-          ack.hostTurnId,
-        )
-        if (updated) delivered.push(row.id)
-      } else if (handle.adapter === 'agy-cli') {
-        const q = await (adapter.probeQuiescenceOnce?.(handle) ?? adapter.confirmQuiescence(handle))
-        const current = this.requireTicket(row.id)
-        if (current.activeAssignmentId !== handle.assignmentId || current.status !== 'running') continue
-        if (q.unknown) {
-          this.needsReconcile(row.id, q.reason ?? '追加时原执行状态未知', handle.assignmentId, handle.generation)
-        } else if (q.quiescent) {
-          this.confirmInterrupted(row.id,handle.assignmentId,handle.generation,'原执行已退出，携带未确认输入重新调度')
-          stopped.push(row.id)
-        }
-      } else if (handle.adapter === 'agy-app') {
-        const fresh = this.requireTicket(row.id)
-        if (fresh.activeAssignmentId !== handle.assignmentId || fresh.status !== 'running') continue
-        const reason = '桌面宿主未接收追加要求，等待原执行静默后按新要求重排'
-        this.store.updateTicketIndex({...fresh, status:'pause_requested', stopTarget:'queued', waitReason:reason, updatedAt:this.now()})
-      } else {
-        const fresh = this.requireTicket(row.id)
-        if (fresh.status === 'running' && fresh.activeAssignmentId === handle.assignmentId) {
-          this.store.updateTicketIndex({...fresh, waitReason:'追加输入等待执行端确认'})
-        }
-      }
-    }
+      if (!handle || !adapter) return
+      const previous = this.delivering.get(handle.assignmentId)
+      if (previous) return previous
 
+      const run = (async () => {
+        const batch = this.pendingInputs(row.id)
+        if (!batch.length) {
+          this.store.atomic(() => this.store.delivered(handle.assignmentId))
+          return
+        }
+        const ack = await adapter.deliverInput({
+          adapter: handle.adapter,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          hostSessionId: handle.hostSessionId,
+          hostTurnId: handle.hostTurnId,
+          pgid: handle.pgid,
+        }, batch).catch(error => {
+          const current = this.requireTicket(row.id)
+          if (current.status === 'running' && current.activeAssignmentId === handle.assignmentId) {
+            this.needsReconcile(row.id, '无法确认追加输入是否送达 ' + String(error), handle.assignmentId, handle.generation)
+            errors.push({ ticketId: row.id, message: String(error) })
+          }
+          return null
+        })
+        if (!ack) return
+        const after = this.requireTicket(row.id)
+        if (after.status !== 'running' || after.activeAssignmentId !== handle.assignmentId ||
+            after.activeGeneration !== handle.generation) return
+        if (ack.attemptId !== batch[0]!.attemptId) {
+          this.needsReconcile(row.id, '追加输入的回执编号不匹配', handle.assignmentId, handle.generation)
+          return
+        }
+        if (ack.accepted) {
+          const updated = this.markInputsDelivered(
+            row.id,
+            handle.assignmentId,
+            handle.generation,
+            batch.map(item => item.id),
+            ack.hostTurnId,
+          )
+          if (updated) delivered.push(row.id)
+        } else if (handle.adapter === 'agy-cli') {
+          const q = await (adapter.probeQuiescenceOnce?.(handle) ?? adapter.confirmQuiescence(handle))
+          const current = this.requireTicket(row.id)
+          if (current.activeAssignmentId !== handle.assignmentId || current.status !== 'running') return
+          if (q.unknown) {
+            this.needsReconcile(row.id, q.reason ?? '追加时原执行状态未知', handle.assignmentId, handle.generation)
+          } else if (q.quiescent) {
+            this.confirmInterrupted(row.id, handle.assignmentId, handle.generation, '原执行已退出，携带未确认输入重新调度')
+            stopped.push(row.id)
+          }
+        } else if (handle.adapter === 'agy-app') {
+          const fresh = this.requireTicket(row.id)
+          if (fresh.activeAssignmentId !== handle.assignmentId || fresh.status !== 'running') return
+          const reason = '桌面宿主未接收追加要求，等待原执行静默后按新要求重排'
+          this.store.updateTicketIndex({ ...fresh, status: 'pause_requested', stopTarget: 'queued', waitReason: reason, updatedAt: this.now() })
+        } else {
+          const fresh = this.requireTicket(row.id)
+          if (fresh.status === 'running' && fresh.activeAssignmentId === handle.assignmentId) {
+            this.store.updateTicketIndex({ ...fresh, waitReason: '追加输入等待执行端确认' })
+          }
+        }
+      })().finally(() => this.delivering.delete(handle.assignmentId))
+
+      this.delivering.set(handle.assignmentId, run)
+      return run
+    }))
+
+    return { launched: [], delivered, stopped, errors }
+  }
+
+  async dispatchTick(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
+    const launches = await this.dispatchLaunches(adapters)
+    const deliveries = await this.dispatchDeliveries(adapters)
     const controls = await this.dispatchStops(adapters)
-    stopped.push(...controls.stopped)
-    errors.push(...controls.errors)
-    return { launched, delivered, stopped, errors }
+    return {
+      launched: launches.launched,
+      delivered: deliveries.delivered,
+      stopped: [...deliveries.stopped, ...controls.stopped],
+      errors: [...launches.errors, ...deliveries.errors, ...controls.errors],
+    }
   }
 
   private readonly stopping = new Map<string, Promise<void>>()
@@ -2978,7 +3050,10 @@ export class Domain {
   async dispatchStops(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
     const stopped: string[] = []
     const errors: { ticketId:string; message:string }[] = []
-    const requests = this.store.listTicketIndices().filter(row => STOP_REQUESTED_STATUSES.has(row.status))
+    const requests = this.store.listTicketIndices().filter(
+      row => STOP_REQUESTED_STATUSES.has(row.status)
+        || (row.status === 'needs_reconcile' && row.stopTarget === 'cancelled'),
+    )
     await Promise.all(requests.map(async row => {
       const handle = this.activeHandle(row)
       if (!handle || handle.generation !== row.activeGeneration) return
@@ -2989,9 +3064,10 @@ export class Domain {
         const adapter = adapters[handle.adapter]
         if (!adapter) throw new Error('停止时无法连接执行端')
         if (!this.store.getDoc('stop_requested', id)) {
-          await adapter.requestStop(handle, row.waitReason ?? row.status)
+          await adapter.requestStop(handle, row.waitReason ?? (row.stopTarget === 'cancelled' ? 'cancel' : row.status))
           this.store.saveDoc('stop_requested', id, true)
         }
+        if (row.status === 'needs_reconcile') return
         const q = handle.adapter === 'agy-app' && adapter.probeQuiescenceOnce
           ? await adapter.probeQuiescenceOnce(handle) : await adapter.confirmQuiescence(handle)
         if (q.unknown) throw new Error(q.reason ?? '停止结果未知')
@@ -3005,8 +3081,11 @@ export class Domain {
       }
       const pending = stop().catch(error => {
         const message = '停止确认未静默 ' + String(error)
-        if (STOP_REQUESTED_STATUSES.has(this.requireTicket(row.id).status)) {
+        const latest = this.requireTicket(row.id)
+        if (STOP_REQUESTED_STATUSES.has(latest.status)) {
           this.needsReconcile(row.id, message, id, handle.generation)
+          errors.push({ticketId:row.id, message})
+        } else if (latest.status === 'needs_reconcile') {
           errors.push({ticketId:row.id, message})
         }
       }).finally(()=>this.stopping.delete(id))
