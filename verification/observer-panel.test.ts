@@ -177,6 +177,8 @@ test('1. events.sock：0o600 短路径、连接即 snapshot、单调 seq 增量�
       const snapshot = await reader.waitFor(frame => frame.type === 'snapshot', 'snapshot')
       assert.equal(snapshot.seq, 0)
       assert.deepEqual(Object.keys((snapshot as { data: object }).data).sort(), [
+        'archiveRetentionDays',
+        'archivedCount',
         'attentions',
         'filter',
         'leases',

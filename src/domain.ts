@@ -675,19 +675,52 @@ export class Domain {
     })
   }
 
-  private queryTicketRows(filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean }): TicketIndexRow[] {
+  isArchivedRow(row: TicketIndexRow, nowMs = this.clockMs()): boolean {
+    const days = this.settings.archiveRetentionDays ?? 14
+    if (days <= 0 || !TERMINAL_STATUSES.has(row.status)) return false
+    const updatedMs = Date.parse(row.updatedAt)
+    if (!Number.isFinite(updatedMs)) return false
+    return (nowMs - updatedMs) > days * 86_400_000
+  }
+
+  getArchiveRetentionDays(): number {
+    return this.settings.archiveRetentionDays ?? 14
+  }
+
+  countArchived(filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean }): number {
+    const allFilter = typeof filter === 'string'
+      ? { workspace: filter, includeArchived: true }
+      : { ...filter, includeArchived: true }
+    const rows = this.queryTicketRows(allFilter)
+    const nowMs = this.clockMs()
+    let count = 0
+    for (const row of rows) {
+      if (this.isArchivedRow(row, nowMs)) count += 1
+    }
+    return count
+  }
+
+  private queryTicketRows(
+    filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean; includeArchived?: boolean },
+  ): TicketIndexRow[] {
+    let rows: TicketIndexRow[]
     if (typeof filter === 'string') {
       const workspaceDir = this.normalizeWorkspace(filter)
-      return this.store.listTicketIndices({ workspaceDir })
+      rows = this.store.listTicketIndices({ workspaceDir })
+    } else if (filter?.all) {
+      rows = this.store.listTicketIndices()
+    } else {
+      const workspaceDir = filter?.workspace !== undefined ? this.normalizeWorkspace(filter.workspace) : undefined
+      rows = this.store.listTicketIndices({
+        ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+        ...(filter?.surface !== undefined ? { surface: filter.surface } : {}),
+      })
     }
-    if (filter?.all) {
-      return this.store.listTicketIndices()
+    if (typeof filter === 'object' && filter?.includeArchived) {
+      return rows
     }
-    const workspaceDir = filter?.workspace !== undefined ? this.normalizeWorkspace(filter.workspace) : undefined
-    return this.store.listTicketIndices({
-      ...(workspaceDir !== undefined ? { workspaceDir } : {}),
-      ...(filter?.surface !== undefined ? { surface: filter.surface } : {}),
-    })
+    const nowMs = this.clockMs()
+    return rows.filter(row => !this.isArchivedRow(row, nowMs))
   }
 
   normalizeWorkspaceScope(workspace: string): string {
@@ -699,11 +732,13 @@ export class Domain {
     return row ? this.view(row) : undefined
   }
 
-  list(filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean }): TicketView[] {
+  list(filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean; includeArchived?: boolean }): TicketView[] {
     return this.projectRows(this.queryTicketRows(filter), true)
   }
 
-  listSummaries(filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean }): TicketSummaryView[] {
+  listSummaries(
+    filter?: string | { workspace?: string; surface?: PoolKey; all?: boolean; includeArchived?: boolean },
+  ): TicketSummaryView[] {
     return this.projectRows(this.queryTicketRows(filter), false)
   }
 

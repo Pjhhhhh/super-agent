@@ -12,10 +12,12 @@ import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import { readCodexRolloutUsage, resolveCodexRolloutPath } from '../src/adapters/codex-transcript.ts'
 import { computeEffectiveTokens, DEFAULT_AUTO_ROUTE_POLICY, DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
+import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { OutboxRelay } from '../src/outbox-relay.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { SourcePoller, type SourcePollComment } from '../src/source-poller.ts'
 
 const execFile = promisify(execFileCb)
 const CLI_BIN = resolve(process.cwd(), 'bin/super-agent.mjs')
@@ -932,3 +934,295 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
     }
   })
 })
+
+test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下轮普通发话自动撤销', async () => {
+    await withTempDir(async dir => {
+      const homeDir = join(dir, 'home')
+      const workspace = join(dir, 'repo-direct')
+      mkdirSync(homeDir, { recursive: true })
+      mkdirSync(workspace, { recursive: true })
+      const paths = resolvePaths({ homeDir })
+      const coordinator = new CoordinatorServer({
+        paths,
+        port: 0,
+        settings: makeMemorySettings(),
+        adapters: { memory: new InMemoryExecutorAdapter() },
+      })
+      await coordinator.start()
+
+      try {
+        // 1) AGY /direct 授权本回合直通
+        const agyDirect = await runHookInput(
+          ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+          {
+            conversationId: 'sess-direct-agy',
+            invocationNum: 0,
+            lastUserInput: '/direct 直接修改 README.md',
+            workspacePaths: [workspace],
+          },
+        )
+        assert.equal(agyDirect.code, 0)
+        const agyContext = JSON.parse(agyDirect.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+        assert.ok(agyContext.includes('[Super Agent Direct Turn]'))
+
+        // 2) PreToolUse 写文件与变更型 Shell 均放行
+        const writeAllowed = await runHookInput(
+          ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            conversationId: 'sess-direct-agy',
+            workspacePaths: [workspace],
+            toolCall: { name: 'write_file', args: { Path: join(workspace, 'README.md'), Content: 'ok' } },
+          },
+        )
+        assert.equal(writeAllowed.code, 0)
+        assert.equal(JSON.parse(writeAllowed.stdout).decision, 'allow')
+
+        const shellAllowed = await runHookInput(
+          ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            conversationId: 'sess-direct-agy',
+            workspacePaths: [workspace],
+            toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } },
+          },
+        )
+        assert.equal(shellAllowed.code, 0)
+        assert.equal(JSON.parse(shellAllowed.stdout).decision, 'allow')
+
+        // 3) Stop 后自动撤销租约，下一轮 PreToolUse 恢复拦截
+        const stopRes = await runHookInput(
+          ['--host', 'agy', '--event', 'Stop', '--home', homeDir],
+          { conversationId: 'sess-direct-agy', workspacePaths: [workspace] },
+        )
+        assert.equal(stopRes.code, 0)
+
+        const writeDeniedAfterStop = await runHookInput(
+          ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            conversationId: 'sess-direct-agy',
+            workspacePaths: [workspace],
+            toolCall: { name: 'write_file', args: { Path: join(workspace, 'README.md'), Content: 'blocked' } },
+          },
+        )
+        assert.equal(JSON.parse(writeDeniedAfterStop.stdout).decision, 'deny')
+
+        // 4) Codex /direct 后未触发 Stop，直接发下一轮普通提示也自动撤销租约
+        const codexDirect = await runHookInput(
+          ['--host', 'codex', '--event', 'UserPromptSubmit', '--home', homeDir],
+          { session_id: 'sess-direct-codex', cwd: workspace, prompt: '/direct 跑一次构建' },
+        )
+        assert.equal(codexDirect.code, 0)
+        assert.ok(JSON.parse(codexDirect.stdout).hookSpecificOutput?.additionalContext?.includes('[Super Agent Direct Turn]'))
+
+        const codexShellAllowed = await runHookInput(
+          ['--host', 'codex', '--event', 'PreToolUse', '--home', homeDir],
+          { session_id: 'sess-direct-codex', cwd: workspace, tool_name: 'Bash', tool_input: { command: 'npm run build' } },
+        )
+        assert.equal(JSON.parse(codexShellAllowed.stdout).decision, undefined)
+
+        await runHookInput(
+          ['--host', 'codex', '--event', 'UserPromptSubmit', '--home', homeDir],
+          { session_id: 'sess-direct-codex', cwd: workspace, prompt: '继续重构模块' },
+        )
+        const codexShellDenied = await runHookInput(
+          ['--host', 'codex', '--event', 'PreToolUse', '--home', homeDir],
+          { session_id: 'sess-direct-codex', cwd: workspace, tool_name: 'Bash', tool_input: { command: 'npm run build' } },
+        )
+        assert.equal(JSON.parse(codexShellDenied.stdout).decision, 'block')
+      } finally {
+        await coordinator.stop()
+      }
+    })
+  })
+
+  test('P12: 14 天热点视图归档折叠隐藏超期终态工单，保留活跃工单与直读能力', async () => {
+    await withTempDir(async dir => {
+      const homeDir = join(dir, 'home')
+      const workspace = join(dir, 'repo-retention')
+      mkdirSync(homeDir, { recursive: true })
+      mkdirSync(workspace, { recursive: true })
+      const paths = resolvePaths({ homeDir })
+      let nowMs = Date.parse('2026-12-01T00:00:00.000Z')
+      const settings: HostRoutingSettings = {
+        ...makeMemorySettings(),
+        archiveRetentionDays: 14,
+      }
+      const domain = new Domain({
+        dbPath: paths.dbPath,
+        settings,
+        clockMs: () => nowMs,
+        clock: () => new Date(nowMs).toISOString(),
+      })
+
+      try {
+        const tickets = domain.submit({
+          opId: 'p12-sub',
+          workspace,
+          message: '归档边界测试',
+          channel: { surface: 'agy-app', clientSessionId: 'sess-p12' },
+          tasks: [
+            { title: 'Done-1', instructions: 'a', mode: 'live_read', role: 'worker' },
+            { title: 'Done-2', instructions: 'b', mode: 'live_read', role: 'worker' },
+            { title: 'Active-3', instructions: 'c', mode: 'live_read', role: 'worker' },
+          ],
+        })
+        assert.equal(tickets.length, 3)
+        domain.control({ opId: 'p12-c1', id: tickets[0]!.id, action: 'cancel' })
+        domain.control({ opId: 'p12-c2', id: tickets[1]!.id, action: 'cancel' })
+
+        // 推进 13 天：尚未超过 14 天，全部 3 张可见
+        nowMs += 13 * 86_400_000
+        assert.equal(domain.list({ workspace }).length, 3)
+        assert.equal(domain.listSummaries({ workspace }).length, 3)
+        assert.equal(domain.countArchived({ workspace }), 0)
+
+        // 再推进 2 天（共 15 天 > 14 天）：2 张终态折叠，活跃工单 T-03 仍可见
+        nowMs += 2 * 86_400_000
+        const activeList = domain.list({ workspace })
+        assert.equal(activeList.length, 1)
+        assert.equal(activeList[0]!.id, tickets[2]!.id)
+        assert.equal(domain.listSummaries({ workspace }).length, 1)
+        assert.equal(domain.countArchived({ workspace }), 2)
+
+        // includeArchived: true 与 get() / read() 仍可读全部历史工单
+        assert.equal(domain.list({ workspace, includeArchived: true }).length, 3)
+        assert.equal(domain.get(tickets[0]!.id)?.status, 'cancelled')
+        assert.ok(domain.read(`ticket:${tickets[0]!.id}`))
+      } finally {
+        domain.close()
+      }
+    })
+  })
+
+  test('P13: SourcePoller 支持首次基线建档、GitHub/Gitea Fast/Slow Path、去重与 CLI poll-sources --once', async () => {
+    await withTempDir(async dir => {
+      const homeDir = join(dir, 'home')
+      const workspace = join(dir, 'repo-poller')
+      mkdirSync(homeDir, { recursive: true })
+      mkdirSync(workspace, { recursive: true })
+      const paths = resolvePaths({ homeDir })
+      const settingsPath = join(dir, 'settings.json')
+      const settings: HostRoutingSettings = {
+        ...makeMemorySettings(),
+        sources: {
+          enabled: true,
+          intervalMs: 60_000,
+          targets: [
+            { kind: 'github', repo: 'acme/app' },
+            { kind: 'gitea', repo: 'team/core', baseUrl: 'http://127.0.0.1:3000' },
+          ],
+        },
+      }
+      writeFileSync(settingsPath, JSON.stringify(settings, null, 2))
+
+      let githubComments: SourcePollComment[] = [
+        {
+          id: 'gh-100',
+          issueNumber: 42,
+          thread: 'github:acme/app#42',
+          body: 'historical comment',
+          author: 'alice',
+          createdAt: '2026-12-10T00:00:00.000Z',
+        },
+      ]
+      let giteaComments: SourcePollComment[] = []
+
+      const coordinator = new CoordinatorServer({
+        paths,
+        port: 0,
+        settings,
+        adapters: { memory: new InMemoryExecutorAdapter() },
+        sourcePollFetcher: async target => (target.kind === 'github' ? githubComments : giteaComments),
+      })
+      await coordinator.start()
+
+      try {
+        // 1) 创建工单并订阅 GitHub Thread
+        const [ticket] = coordinator.domain.submit({
+          opId: 'p13-sub',
+          workspace,
+          message: 'PR 跟进工单',
+          channel: { surface: 'agy-app', clientSessionId: 'sess-p13' },
+          tasks: [{ title: 'PR-42', instructions: 'handle PR 42', mode: 'live_read', role: 'worker' }],
+        })
+        coordinator.domain.subscribeThread({
+          opId: 'p13-bind',
+          ticketId: ticket!.id,
+          thread: 'github:acme/app#42',
+        })
+
+        const pollEndpoint = `http://127.0.0.1:${coordinator.port}/sources/poll`
+        const headers = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coordinator.authToken}`,
+        }
+
+        // 2) 首次轮询：仅建基线游标，不触发历史洪峰
+        const firstRes = await fetch(pollEndpoint, { method: 'POST', headers, body: '{}' })
+        assert.equal(firstRes.status, 200)
+        const firstBody = await firstRes.json() as { totalIngested: number; targets: Array<{ kind: string; seededBaseline: boolean }> }
+        assert.equal(firstBody.totalIngested, 0)
+        assert.ok(firstBody.targets.every(t => t.seededBaseline))
+
+        // 3) 新增 GitHub（已订阅 -> Fast Path）与 Gitea（未订阅 -> Slow Path）评论
+        githubComments = [
+          ...githubComments,
+          {
+            id: 'gh-101',
+            issueNumber: 42,
+            thread: 'github:acme/app#42',
+            body: '请补一个单测',
+            author: 'reviewer',
+            createdAt: '2026-12-10T00:05:00.000Z',
+          },
+        ]
+        giteaComments = [
+          {
+            id: 'gt-201',
+            issueNumber: 7,
+            thread: 'gitea:team/core#7',
+            body: '新 Issue 需要分派',
+            author: 'bob',
+            createdAt: '2026-12-10T00:06:00.000Z',
+          },
+        ]
+
+        const secondRes = await fetch(pollEndpoint, { method: 'POST', headers, body: '{}' })
+        assert.equal(secondRes.status, 200)
+        const secondBody = await secondRes.json() as {
+          totalIngested: number
+          targets: Array<{ kind: string; ingested: number; fastPath: number; slowPath: number }>
+        }
+        assert.equal(secondBody.totalIngested, 2)
+        const ghReport = secondBody.targets.find(t => t.kind === 'github')!
+        const gtReport = secondBody.targets.find(t => t.kind === 'gitea')!
+        assert.equal(ghReport.fastPath, 1)
+        assert.equal(gtReport.slowPath, 1)
+
+        // 4) 再次轮询同批数据应 100% 去重
+        const thirdRes = await fetch(pollEndpoint, { method: 'POST', headers, body: '{}' })
+        const thirdBody = await thirdRes.json() as { totalIngested: number }
+        assert.equal(thirdBody.totalIngested, 0)
+
+        // 5) 独立验证 CLI `poll-sources --once` 离线可执行且返回结构化 JSON
+        const offlineHome = join(dir, 'offline-home')
+        mkdirSync(offlineHome, { recursive: true })
+        const offlineSettingsPath = join(dir, 'offline-settings.json')
+        writeFileSync(offlineSettingsPath, JSON.stringify({ ...makeMemorySettings(), sources: { enabled: false, targets: [] } }))
+        const { stdout } = await execFile(process.execPath, [
+          CLI_BIN,
+          'poll-sources',
+          '--once',
+          '--home',
+          offlineHome,
+          '--settings',
+          offlineSettingsPath,
+        ], { timeout: 10_000 })
+        const cliReport = JSON.parse(stdout) as { offline: boolean; totalIngested: number; targets: unknown[] }
+        assert.equal(cliReport.offline, true)
+        assert.equal(cliReport.totalIngested, 0)
+        assert.equal(cliReport.targets.length, 0)
+      } finally {
+        await coordinator.stop()
+      }
+    })
+  })

@@ -46,6 +46,7 @@ import { Domain, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
 import { OutboxRelay } from './outbox-relay.ts'
 import { renderPanelHtml } from './panel.ts'
+import { SourcePoller, type SourcePollFetcher, type SourcePollerReport } from './source-poller.ts'
 import {
   ensurePaths,
   isLoopbackLsAddress,
@@ -115,6 +116,7 @@ export interface CoordinatorServerOptions {
   readonly monotonicMs?: () => number
   readonly watchdogIntervalMs?: number | null
   readonly watchdogOptions?: CoordinatorWatchdogOptions
+  readonly sourcePollFetcher?: SourcePollFetcher
 }
 
 const RECENT_OUTBOX_LIMIT = 20
@@ -234,6 +236,7 @@ const ROUTER_TOOLS = [
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
         all: { type: 'boolean' },
+        includeArchived: { type: 'boolean' },
       },
     },
   },
@@ -594,6 +597,9 @@ export class CoordinatorServer {
   private readonly watchdogIntervalMs: number | null
   private watchdogTimer: ReturnType<typeof setInterval> | null = null
   private watchdogInFlight: Promise<WatchdogReport> | null = null
+  private readonly sourcePoller: SourcePoller
+  private sourcePollerTimer: ReturnType<typeof setInterval> | null = null
+  private sourcePollerInFlight: Promise<SourcePollerReport> | null = null
   private activeDispatch: Promise<DispatchSummary> | null = null
   private queuedDispatch: Promise<DispatchSummary> | null = null
   private readonly pendingVerifications = new Set<Promise<void>>()
@@ -666,6 +672,12 @@ export class CoordinatorServer {
       coalesceMs: this.coalesceMs,
       listSessions: () => this.sessions.values(),
       notificationsEnabled: this.requestedPort !== 0,
+    })
+    this.sourcePoller = new SourcePoller({
+      domain: this.domain,
+      settings,
+      ...(options.sourcePollFetcher ? { fetcher: options.sourcePollFetcher } : {}),
+      ...(options.clock ? { clock: options.clock } : {}),
     })
   }
 
@@ -907,6 +919,14 @@ export class CoordinatorServer {
         }, this.watchdogIntervalMs)
         this.watchdogTimer.unref?.()
       }
+      const sourcesCfg = this.domain.getSettings().sources
+      if (sourcesCfg?.enabled && sourcesCfg.targets.some(t => t.enabled !== false)) {
+        const pollMs = Math.max(5_000, sourcesCfg.intervalMs ?? 60_000)
+        this.sourcePollerTimer = setInterval(() => {
+          void this.runSourcePollOnce().catch(() => {})
+        }, pollMs)
+        this.sourcePollerTimer.unref?.()
+      }
       return this.boundPort
     } catch (error) {
       await this.eventStream.stop()
@@ -934,6 +954,10 @@ export class CoordinatorServer {
       clearInterval(this.watchdogTimer)
       this.watchdogTimer = null
     }
+    if (this.sourcePollerTimer) {
+      clearInterval(this.sourcePollerTimer)
+      this.sourcePollerTimer = null
+    }
     await this.waitForPendingVerifications()
     if (this.activeDispatch) {
       try { await this.activeDispatch } catch {}
@@ -943,6 +967,9 @@ export class CoordinatorServer {
     }
     if (this.watchdogInFlight) {
       try { await this.watchdogInFlight } catch {}
+    }
+    if (this.sourcePollerInFlight) {
+      try { await this.sourcePollerInFlight } catch {}
     }
     this.outboxRelay.stop()
     for (const adapter of Object.values(this.adapters)) {
@@ -1099,6 +1126,24 @@ export class CoordinatorServer {
     }
     if (urlPath === '/events') {
       await this.handleEventsEndpoint(req, res)
+      return
+    }
+    if (urlPath === '/sources/poll') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: 'Sources poll 端点仅接受 POST' })
+        return
+      }
+      if (!this.verifyRouterAuth(req, res)) return
+      if (this.stopped) {
+        sendJson(res, 503, { error: 'Coordinator 正在停机' })
+        return
+      }
+      try {
+        const report = await this.runSourcePollOnce()
+        sendJson(res, 200, report)
+      } catch (error) {
+        sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
+      }
       return
     }
     if (urlPath === '/watchdog/once') {
@@ -1578,8 +1623,24 @@ export class CoordinatorServer {
     }
   }
 
+  async runSourcePollOnce(): Promise<SourcePollerReport> {
+    if (this.sourcePollerInFlight) return this.sourcePollerInFlight
+    this.sourcePollerInFlight = (async () => {
+      const report = await this.sourcePoller.pollOnce()
+      if (report.totalIngested > 0) {
+        const dispatch = await this.runDispatchTick()
+        this.notifyChange('sources.polled', { report, dispatch })
+      }
+      return report
+    })().finally(() => {
+      this.sourcePollerInFlight = null
+    })
+    return this.sourcePollerInFlight
+  }
+
   private buildPanelStructuredContent(args: Record<string, unknown>, sessionChannel?: ChannelContext) {
     const all = args.all === true
+    const includeArchived = args.includeArchived === true
     const surface: PoolKey | undefined = isPoolKey(args.surface) ? args.surface : sessionChannel?.surface
     let workspace: string | undefined
     if (args.workspace !== undefined && args.workspace !== null) {
@@ -1588,7 +1649,7 @@ export class CoordinatorServer {
       }
       workspace = args.workspace.trim()
     }
-    const allTickets = this.domain.listSummaries({ all: true })
+    const allTickets = this.domain.listSummaries({ all: true, includeArchived })
     const normalizedWorkspace = workspace !== undefined ? this.domain.normalizeWorkspaceScope(workspace) : undefined
     const tickets = all
       ? allTickets
@@ -1597,6 +1658,10 @@ export class CoordinatorServer {
           if (surface !== undefined && ticket.surface !== surface) return false
           return true
         })
+    const archivedCount = this.domain.countArchived(all ? { all: true } : {
+      ...(workspace !== undefined ? { workspace } : {}),
+      ...(surface !== undefined ? { surface } : {}),
+    })
     const ticketById = new Map(allTickets.map(ticket => [ticket.id, ticket]))
     const seenAttentionTicketIds = new Set<string>()
     const attentions: Array<Record<string, unknown>> = []
@@ -1610,7 +1675,9 @@ export class CoordinatorServer {
     const pools = this.buildPools(allTickets)
     const routerData = this.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace: normalizedWorkspace })
     return {
-      filter: all ? { all: true } : { surface: surface ?? null, workspace: workspace ?? null },
+      filter: all ? { all: true } : { surface: surface ?? null, workspace: workspace ?? null, ...(includeArchived ? { includeArchived: true } : {}) },
+      archiveRetentionDays: this.domain.getArchiveRetentionDays(),
+      archivedCount,
       policy: this.domain.getAutoRoutePolicy(),
       pools,
       routerSessions: routerData.filteredRouterSessions,

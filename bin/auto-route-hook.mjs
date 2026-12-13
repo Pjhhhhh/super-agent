@@ -14,11 +14,49 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+
+const DIRECT_TURN_TTL_MS = 5 * 60 * 1000
+
+function directTurnPath(homeDir, sessionId) {
+  if (!sessionId) return null
+  return join(homeDir, 'direct-turns', `${sha256Hex(sessionId)}.json`)
+}
+
+function grantDirectTurn(homeDir, sessionId) {
+  const file = directTurnPath(homeDir, sessionId)
+  if (!file) return
+  const now = Date.now()
+  safeWriteAtomic(file, {
+    sessionId,
+    grantedAt: now,
+    expiresAt: now + DIRECT_TURN_TTL_MS,
+  })
+}
+
+function hasActiveDirectTurn(homeDir, sessionId) {
+  const file = directTurnPath(homeDir, sessionId)
+  if (!file || !existsSync(file)) return false
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'))
+    if (typeof raw?.expiresAt === 'number' && raw.expiresAt > Date.now()) {
+      return true
+    }
+  } catch {}
+  try { unlinkSync(file) } catch {}
+  return false
+}
+
+function revokeDirectTurn(homeDir, sessionId) {
+  const file = directTurnPath(homeDir, sessionId)
+  if (!file) return
+  try { unlinkSync(file) } catch {}
+}
 
 const VALID_SURFACES = new Set(['agy-app', 'agy-cli', 'codex-cli'])
 const NO_WORKSPACE = 'sa:no-workspace'
@@ -531,6 +569,19 @@ async function runHook() {
 
   const isPromptTurn = (host === 'agy' && event === 'PreInvocation' && Number(input.invocationNum ?? 0) === 0)
     || (host === 'codex' && event === 'UserPromptSubmit')
+  const directMatch = isPromptTurn ? promptText.match(/^\/direct(?:\s+([\s\S]*))?$/i) : null
+  if (directMatch) {
+    if (sessionId) {
+      grantDirectTurn(homeDir, sessionId)
+    }
+    return formatHostOutput(host, event, {
+      context: '[Super Agent Direct Turn] 本回合已通过 /direct 授权直通执行（免除 Auto-Route Gate 只读拦截，不派发 Worker，仅本回合有效）。请直接完成用户请求，不要调用 sa_submit。',
+    })
+  }
+  if (isPromptTurn && sessionId) {
+    revokeDirectTurn(homeDir, sessionId)
+  }
+
   const fastFollowMatch = isPromptTurn ? promptText.match(/^\/(?:sa-follow|t)\s+(T-\d+)\s+([\s\S]+)$/i) : null
   if (fastFollowMatch) {
     const ticketId = fastFollowMatch[1].toUpperCase()
@@ -564,6 +615,10 @@ async function runHook() {
   }
 
   if (event === 'PreToolUse') {
+    if (hasActiveDirectTurn(homeDir, sessionId)) {
+      return formatHostOutput(host, event, {})
+    }
+
     const toolCall = input.toolCall && typeof input.toolCall === 'object' ? input.toolCall : null
     const toolName = String(toolCall?.name ?? input.tool_name ?? input.toolName ?? '').trim()
     const toolArgs = (toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args
@@ -649,6 +704,7 @@ async function runHook() {
 
   if (event === 'Stop') {
     if (sessionId) {
+      revokeDirectTurn(homeDir, sessionId)
       await postCoordinator(daemon, '/router/heartbeat', {
         surface,
         clientSessionId: sessionId,
