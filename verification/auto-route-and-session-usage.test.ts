@@ -108,7 +108,9 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
     await coordinator.start()
 
     try {
-      // 1) 默认 auto-route：注入只读路由指令；切到 passthrough 后零注入放行
+      // 默认不接管，仅在本次临时 HOME 开启路由
+      assert.equal(coordinator.domain.getAutoRoutePolicy().defaultMode, 'passthrough')
+      await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
       const defaultPrompt = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
@@ -300,6 +302,7 @@ test('3. 多路复用桥接并发飞行：sa_wait 挂起期间不阻塞同桥接
     delete cleanEnv.CODEX_THREAD_ID
     delete cleanEnv.CODEX_SANDBOX
     const bridge = spawn(process.execPath, [BRIDGE_BIN, '--home', homeDir], {
+      cwd: workspace,
       env: cleanEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -551,7 +554,7 @@ test('5. Coordinator 重启后桥接自动重连并下发 list_changed 通知，
 
       const getBefore = await sendRpc(2, 'tools/call', { name: 'sa_policy', arguments: { action: 'get' } })
       assert.equal(getBefore.error, undefined)
-      assert.equal(getBefore.result.structuredContent.policy.defaultMode, 'auto-route')
+      assert.equal(getBefore.result.structuredContent.policy.defaultMode, 'passthrough')
 
       // 模拟 Coordinator 升级重启，旧 Mcp-Session-Id 失效并返回 404
       await coordinator.stop()

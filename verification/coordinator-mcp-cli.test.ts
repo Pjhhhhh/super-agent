@@ -1,7 +1,7 @@
 /** @author Pjh Ticket 02 E2E 验证：环回 Streamable HTTP /mcp 与 /mcp/worker 分权、防串台、SSE 合并与 CLI 真实入口。 */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -84,6 +84,7 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
   await withTempDir(async dir => {
     const homeDir = join(dir, 'home')
     const repo = join(dir, 'repo')
+    mkdirSync(repo)
     const paths = resolvePaths({ homeDir })
     const adapter = new InMemoryExecutorAdapter()
     const coordinator = new CoordinatorServer({
@@ -249,6 +250,7 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       const ticketA = submitAJson.result.structuredContent.tickets[0]!
       assert.equal(ticketA.poolKey, 'agy-app')
 
+      await coordinator.runDispatchTick()
       const sessionInfo = adapter.inspectSession(ticketA.assignmentId)!
       assert.ok(existsSync(sessionInfo.ctx.workerTokenPath))
       assert.equal(statSync(sessionInfo.ctx.workerTokenPath).mode & 0o777, 0o600)
@@ -311,22 +313,15 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
         }),
       })
 
-      assert.equal(existsSync(sessionInfo.ctx.workerTokenPath), false)
-      const staleTokenRes = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerToken}` },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 13, method: 'tools/list' }),
-      })
-      assert.equal(staleTokenRes.status, 401)
-
-      const ticketAG2 = coordinator.domain.get('T-01')!
-      const g2Session = adapter.inspectSession(ticketAG2.assignmentId!)!
-      const g2Token = readFileSync(g2Session.ctx.workerTokenPath, 'utf8').trim()
-      adapter.markExited(ticketAG2.assignmentId!)
+      assert.equal(existsSync(sessionInfo.ctx.workerTokenPath), true)
+      const continued = coordinator.domain.get('T-01')!
+      assert.equal(continued.assignmentId, ticketA.assignmentId)
+      assert.ok(adapter.inspectSession(continued.assignmentId!)?.deliveredInputs.some(x => x.kind === 'attention_reply'))
+      adapter.markExited(continued.assignmentId!)
 
       const doneRes = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${g2Token}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerToken}` },
         body: JSON.stringify({
           jsonrpc: '2.0',
           id: 14,
@@ -376,11 +371,11 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
 
       const revokedRes = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${g2Token}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${workerToken}` },
         body: JSON.stringify({ jsonrpc: '2.0', id: 15, method: 'tools/list' }),
       })
       assert.equal(revokedRes.status, 401)
-      assert.equal(existsSync(g2Session.ctx.workerTokenPath), false)
+      assert.equal(existsSync(sessionInfo.ctx.workerTokenPath), false)
 
       coordinator.domain.submit({
         opId: 'token-cleanup-fail',
@@ -416,15 +411,15 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
         assignmentId: waitTicket.assignmentId!,
         generation: waitTicket.generation,
         kind: 'question',
-        prompt: '等待中将被 follow 替代',
+        prompt: '等待原问题答复',
       })
-      coordinator.domain.follow({ opId: 'follow-on-waiting', id: 'T-05', text: '直接补充新要求继续' })
+      assert.throws(()=>coordinator.domain.follow({ opId: 'follow-on-waiting', id: 'T-05', text: '直接补充新要求继续' }), /Attention/)
       assert.equal(existsSync(failTokenPath), false)
       assert.equal(existsSync(intTokenPath), false)
       assert.equal(existsSync(recTokenPath), false)
-      assert.equal(existsSync(waitTokenPath), false)
-      assert.equal(coordinator.domain.get('T-05')?.status, 'queued')
-      assert.equal(coordinator.domain.store.getAttention(waitAtt.id)?.status, 'withdrawn')
+      assert.equal(existsSync(waitTokenPath), true)
+      assert.equal(coordinator.domain.get('T-05')?.status, 'waiting')
+      assert.equal(coordinator.domain.store.getAttention(waitAtt.id)?.status, 'pending')
 
       coordinator.domain.store.enqueueOutbox({
         id: 'offline-pending-reconnect',
@@ -440,6 +435,7 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       const lateInit = await fetch(`http://127.0.0.1:${port}/mcp`, {
         method: 'POST',
         headers: {
+          'x-super-agent-workspace': repo,
           'Content-Type': 'application/json',
           Authorization: `Bearer ${coordinator.authToken}`,
         },

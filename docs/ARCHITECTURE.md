@@ -9,14 +9,14 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
 ## 1. 设计目标与刻意不做项
 
 ### 1.1 目标
-1. **双通路 `Source` 与只读 `Router`**：统一接入 `agy app`（含 MCP App 侧栏面板）、`agy cli` 与 `codex cli`。`Auto-Route Gate` 开启（`auto-route`）时，前台主会话挂载为只读 `Router` 经 `/mcp` 拆单并立即返回，切回 `passthrough` 即退回原生直通；无人值守事件触发时由 `Coordinator` 经 `Engine.Assessor` 按 `roles.router` 拉起一次性只读评估会话。
+1. **交互与外部事件**　三端默认直通。显式开启 `auto-route` 时，前台作为只读 `Router` 通过 `/mcp` 拆单。没有活跃前台时，只有明确允许预查的事件可发起只读评估。
 2. **三端一一对口 `Worker` 与独立并发池**：在同一 `Executor` 端口下提供 `AgyAppAdapter`（`agy app`）、`AgyCliAdapter`（`agy cli`）与 `CodexAppServerAdapter`（`codex cli`）三个实现。各端维护独立并发池（开源默认每池 `8`，多核本机可配 `10 / 10 / 10`），互不饿死，并支持按 `router` / `worker` / `reviewer` / `watchdog` 角色配置 `RoleModel`。
 3. **跨托管多仓库隔离与 PR 交付**：同一工作区语义覆盖纯本地目录、GitHub（`gh`）与自建 Gitea（`tea` CLI，未登录时读取 `~/.config/tea/config.yml` 或 `GITEA_TOKEN` 回退 REST 接口）。SQLite `sa_lease` 维护权威 `live_read` / `exclusive_exec` / `write` 三态 `AccessMode` 租约，向 `<git-common-dir>/sa-lease.json` 输出只读诊断镜像，并支持可选 `git worktree` 隔离并发。
 4. **独立进程保活与无劫持观察**：`Coordinator` 由 macOS 用户级 `launchd` 常驻保活（内置确定性巡检并辅以 `launchd` 轻量只读 `Watchdog` 探活）。`super-agent rex` 驱动外部多终端复用器 `rex` 作为只读观察窗展示工单态势与 `Worker` 输出流，替代易与输入法冲突的薄 PTY 包装器与 `tmux`。
 
 ### 1.2 刻意不做项
 - 不依赖 `@deepseek-ai/dsh`、`Cordis` 或 `tmux`。
-- 不引入集中式云端状态库或跨账号共享远端锁。
+- 这一阶段使用本机账本与本机执行端。云端托管和跨机器协作后置。
 - 不默认开启远端仓库 Auto-Merge，不绕过目标仓库权限与审批检查。
 
 ---
@@ -30,12 +30,12 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
 ```text
 1. 采集入队 (Source / Trigger / Thread)
    本机三端（agy app / agy cli / codex cli）或外部源（SourcePoller / POST /events）投递 Trigger
-   -> 命中已订阅 Thread 时走 Fast Path 直通在跑或唤醒对应 Worker（0 Router Token）
+   -> 命中订阅时按工单状态和权限走 Fast Path，外部评论不能恢复已暂停的写单
    -> 未订阅事件走 Slow Path 进入 Coordinator 评估或 Router Outbox
 2. 研判拆单 (Router / Eval / Decision / Mandate / Ticket)
    交互主会话或后台 Assessor 完成 Gate + Assessment 研判
    -> 产出 accept Decision、不可变 Mandate 与带编号 Ticket（T-01..T-nn）
-   -> Router 默认全双工异步立即返回，不阻塞主会话（/direct 支持单回合免检直通）
+   -> 前台先拿到受理编号和状态，启动在后台进行
 3. 两阶段分池派单 (Coordinator / Executor / Assignment / Worker)
    SQLite 事务落账并写 sa_engine_effect
    -> 事务外按 poolKey 调用对口 HostWorkerAdapter 拉起 Worker
@@ -45,7 +45,7 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
    Watchdog 结合异步 kern.waketime 防误判，以有界并发 probeQuiescenceOnce 巡检并按代次对账
 5. 有序静默门禁与回投交付 (Quiescence / 验收门禁 / OutboxRelay / Channel)
    ready Report 依次过 [1] 版本代次核验 -> [2] confirmQuiescence 静默确权 -> [3] 交付验收门禁
-   -> 原子释放锁与槽位，OutboxRelay 经 /router/heartbeat 或 SSE 去重回投，Channel 提交 PR
+   -> 授权远端交付时先核对目标提交与 PR，完成后释放锁与槽位。回执按 Channel 投递
 ```
 
 ---
@@ -65,18 +65,18 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
 - **`source:local` 内置入口**：`source:local` 驻留在 `Coordinator` 进程内部，将 HTTP MCP 与本地 CLI 请求标准化为 `Trigger`（将 `'local'` / `'local-event'` 映射为 `"local:<surface>"` 与 `"local-event:<workspace>"`）。
 - **`Outbox` 回投、2 秒合并与撤回安全**：`sa_outbox` 实现 `ReplyStatus = 'pending' | 'sent' | 'dropped'` 三态：
   - **即时阻断通道**：`Attention` 提问/审批请求及 `failed` / `needs_reconcile` 告警绕过合并延迟立即投递。
-  - **2 秒引用合并窗口**：常规进展汇报按 `ChannelRef` 在内存中做 2 秒防抖合并，缓冲区仅存消息 ID 列表。刷出时进入 `Store.atomic()` 回查 `sa_outbox`，仅拼接仍为 `'pending'` 的条目并原子标记为 `'sent'`（已被 `outbox.withdraw(id)` 标为 `'dropped'` 的旧条目自动跳过）。客户端离线时消息保留 `'pending'` 态，待下次发话 `/router/heartbeat` 顺路 flush 或重连 SSE 后送达。
+  - **合并与确认**　常规进展按 `ChannelRef` 合并 2 秒，发出前排除已撤回条目。中继按入口、会话和实际目录保留投递批次。Hook 写出后通过心跳发送 `ackOutbox`。SSE 客户端可在初始化时设置 `x-super-agent-outbox-ack: 1`，再通过心跳返回 `ackId`。断开或超时未确认会释放批次（普通客户端 5 秒，`inbox` 120 秒），消息仍为 `pending`。未选择显式确认的客户端在传输写出后记为 `sent`。该状态无法证明用户已读。
 - **`Channel`、单真源租约与 `git worktree` 生命周期**：
   - Git 分支与 PR 交付封装 `gh`（GitHub）与 `tea` CLI（Gitea 未登录时读取 `~/.config/tea/config.yml` 或 `GITEA_TOKEN` 回退 REST 接口）。
   - **权威 `AccessMode` 租约与只读镜像**：SQLite `sa_lease` 表是全机目录 `AccessMode` 租约的唯一权威真源。工作区按 `(repoCommonDir, worktreePath)` 识别，`repoCommonDir` 通过 `git rev-parse --git-common-dir` 解析。提交后异步向 `<repoCommonDir>/sa-lease.json`（非 Git 目录向 `$SUPER_AGENT_HOME/leases/<sha256>.json`）写入只读诊断镜像。
-  - **`git worktree` 分配与回收**：当建单显式传入 `isolateWorktree: true`，或同一 `repoCommonDir` 同时存在 2 张及以上运行态 `write` 工单时，`Channel` 自动在 `$SUPER_AGENT_HOME/worktrees/<repoHash8>/<ticketId>-g<generation>` 检出语义分支。工单交付或 `cancel` 且工作树干净后自动回收；若携带未提交现场进入 `needs_reconcile`，保留现场供人工核对。
+  - **独立工作树**　显式请求隔离或同仓写入需要并发时，`Coordinator` 在后台准备 `git worktree`，将实际路径写入执行上下文和租约。交付回执包含工作树与分支。释放租约后仍保留现场，不能据工单终态推断工作树已回收。
 
 ### 3.2 `Router`（只读主会话与后台 `Assessor` 双通路）
-- **门控与 `/direct` 单回合免检**：`agy app`、`agy cli` 与 `codex cli` 默认开启 `Auto-Route Gate`（`auto-route`，支持 `/sa off` 或 `super-agent off` 切回 `passthrough`，守护离线自动 Fail-Open）。开启后，双宿主 Hook 识别并豁免后台 `Worker`，阻断主会话写操作与 `schedule` 轮询；需要临时直接改写时，在提示首行使用 `/direct <任务>` 签发 `$SUPER_AGENT_HOME/direct-turns/<sha256>.json`（`0600`、5 分钟 TTL）免检租约，在 `Stop` 或下轮非 `/direct` 用户发话时自动撤销。
-- **目录继承与 `Session Rollover`**：`sa_submit` 按 `x-super-agent-workspace` → `sa_router_session.workspaceDir` → `session.defaultWorkspace` 自动继承当前执行目录；新开同目录主窗口时，`/router/heartbeat` 自动注入同目录历史窗口的在途工单。
-- **派单停轮、响应式唤醒与异步回投**：`PostToolUse` 在 `sa_submit` 成功后强制主会话立即停轮交还控制权（AGY 端触发一次后台 `super-agent await-outbox` 只读订阅 `events.sock` 响应式唤醒，Codex 端直接结束本轮），并由 `OutboxRelay` 在 macOS 触发桌面提示；仅在显式要求同步等待时调用 `sa_wait`（默认 `45s`、上限 `120s`）。
+- **路由与 `/direct`**　三端缺省策略为 `passthrough`，已有显式策略继续生效。启用自动路由后，Hook 识别后台 Worker，限制主会话直接写入及轮询。`/direct <任务>` 可申请单轮直通，租约有效期 5 分钟，在 Stop 或下一轮非 `/direct` 输入时撤销。
+- **目录与会话**　前台传递当前工作目录。新窗口可看到同目录、同入口的在途工单和未投结果引用。查询这些引用不消费原窗口的 Outbox，也不代表执行权已迁移。
+- **异步受理**　`sa_submit` 返回工单编号和状态。`PostToolUse` 提示主会话向用户报告受理并结束本轮。AGY 提示执行一次 `super-agent await-outbox` 监听整批工单，Codex 可在下一次心跳取回结果。仅在明确要求同步等待时使用 `sa_wait`。三端空闲时主动起轮仍待实测。
 - **两分账与有效非缓存 Token**：会话级分账扣除历史基线，分别统计 `Router` 自耗与 `Worker` 池消耗，并通过 `computeEffectiveTokens` 单独核算净增有效非缓存 Token。
-- **非交互旁路（`Engine.Assessor`）**：后台 `event` 触发且无活跃前台主会话承接时，`Coordinator` 通过 `Engine` 的 `Assessor.request` 接口，使用 `settings.defaultSurface` 对应池的 `roles.router` 模型拉起一次性只读评估会话并调用 `decide`。
+- **无人值守预查**　`Coordinator` 按 Thread 聚合同一范围的候选事件。来源明确允许预查、目录有效且没有活跃前台时，才允许只读评估。可忽略噪声、生成只读复核单或转人工，不能据此授权写入或外发。
 - **紧凑 `Inline & Spill` 与按需召回**：`Domain.read(ref, { offset, limit })`（`sa_read`）支持按 `Event → Thread → Ticket → Assignment → Report → Evidence` 链式分页展开。控制面工具（`sa_submit`、`sa_follow`、`sa_wait`、`sa_control`、`sa_resolve_attention`、`sa_status`）与 Worker 回调工具（`sa_worker_progress`、`sa_worker_report`）均使用 `TicketSummaryView` / `compactTicketForRouter` 省略长 `instructions` 原文，防止触发宿主大体积落盘导致二次读取。
 
 ### 3.3 `Coordinator`（单守护进程、`SAVEPOINT` 收敛与 HTTP MCP 安全契约）
@@ -97,9 +97,9 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
   - **单进程服务与多路复用桥接**：由 `launchd` 保活单个 `Coordinator` 进程，在 `http://127.0.0.1:<port>` 提供 Streamable HTTP MCP；URL 直连宿主直接接入，stdio 宿主通过多路复用 `bin/router-mcp-bridge.mjs`（按 `mtimeMs` 缓存 `daemon.json` 与 `auth.token`，401 或网络错误时主动失效重试）转发并支持 `notifications/cancelled` 并发取消。
   - **双端点分权与 HTTP 安全校验**：
     - `/mcp`：暴露只读 `Router` 工具（含 `sa_subscribe` 与 `sa_submit.threads`）与面板资源 `ui://super-agent/panel.html`，强制校验 `Authorization: Bearer <auth.token>`、`Host === 127.0.0.1:<port>` 与本地 `Origin` 白名单。
-    - `/events`：接收外部或 Hook（如 `/t <ticketId>`）投递的 `Trigger` 事件；命中已订阅 `Thread` 时走 **Fast Path** 直接推入或唤醒对应 `Worker`（0 `Router` Token），未订阅事件走 **Slow Path** 写入在线 `Router` 的 `Outbox` 待评估。
-    - `/sources/poll`：由 `SourcePoller`（[source-poller.ts](../src/source-poller.ts)）按 `settings.json` 中的 `sources` 增量轮询 GitHub（`gh api`）与 Gitea（`fetch` + `tea` / `GITEA_TOKEN`）评论，首次轮询仅写入 SQLite `source_cursor` 基线游标防历史洪峰，去重后统一投递 `Domain.ingestEvent` 触发 Fast/Slow Path。
-    - `/router/heartbeat`：供双宿主本地 Hook 同步 `Router` 会话状态与增量 Token 用量，并内联返还当前会话与同目录历史窗口（Session Rollover）的活跃工单、挂起 `Attention` 与由 `OutboxRelay`（[outbox-relay.ts](../src/outbox-relay.ts)）统一去重/同批合并的顺风车 `Outbox`。
+    - `/events` 接收外部或本地事件。订阅命中时按工单状态和来源处理，评论不能代替人工审批。未命中时通知对应 Router，符合条件的事件可进入只读预查。
+    - `/sources/poll` 由 [SourcePoller](../src/source-poller.ts) 轮询 GitHub 与 Gitea 评论。需要 `sources.enabled`、绝对目录 `workspace` 和 `allowedAuthors`。`precheck` 单独控制预查。游标按平台、实例、仓库与实际目录保存。无范围的旧游标不复用，首次只建立基线。跨实例同名仓库按返回的 `threadPrefix` 订阅。
+    - `/router/heartbeat` 同步会话和用量，提供活跃工单、挂起 Attention 和未投结果引用。领取及 `ackOutbox` 确认必须匹配原 Channel 的入口、会话和实际目录。
     - `/mcp/worker`：仅暴露 `sa_worker_progress`、`sa_worker_attention`、`sa_worker_report`，硬绑定 `(ticketId, assignmentId, generation)` 短期令牌（通过 `0600` 凭证文件传递），`generation` 终止即吊销。
   - **会话绑定与同 UID 边界**：`ChannelRef` 绑定 `{ source: "local:<surface>", thread: "<clientSessionId>", address: { surface, clientSessionId, workspace } }`，守护重启返回 HTTP `404` 触发重握防串台。边界声明：`CodexAppServerAdapter` 通过 Seatbelt 阻断读取 `auth.token`；共享同 UID 的 `AgyAppAdapter` 与未沙箱化本地构建脚本处于同一用户安全域内。
   - **AGY 桌面与 CLI 数据目录隔离**：桌面 `agy app` 使用 `~/.gemini/antigravity`；`agy cli` `Worker` 固定传入 `--gemini-dir .gemini --app-data-dir antigravity-cli` 并保底非空 `HOME`，稳定解析至 `~/.gemini/antigravity-cli`。
@@ -131,13 +131,13 @@ export interface HostWorkerAdapter {
 ### 3.5 `Watchdog`（休眠鲁棒、非阻塞并发巡检与熔断恢复）
 - **运行形态与零开销豁免**：随 `Coordinator` 定时调度运行，并辅以 `launchd` 探活入口 `super-agent watchdog --once`；等待 `Attention` 与同宿主 `429` 退避工单豁免超时，零模型消耗。
 - **异步唤醒感知与非阻塞并发巡检**：通过异步 `readMacOsWakeTimeMsAsync`（`sysctl kern.waketime`）与持久化单调偏移识别休眠唤醒，叠加默认 `120s` 宽限期；探测阶段优先调用 `adapter.probeQuiescenceOnce` 并以有界并发（上限 `6`）执行，避免 `confirmQuiescence` 轮询阻塞整个巡检周期，探测完成后按序串行提交 CAS 对账。
-- **CAS 对账与诊断熔断**：越过硬超时（默认 `30m`）或确认孤儿后，以 `(ticketId, assignmentId, generation)` CAS 置为 `needs_reconcile`（`agy-app` 享有 `60s` 静默宽限期）；若开启 AI 诊断，经全机并发 `1`、单工单冷却 `15m`、同指纹最多 `2` 次三阈值熔断器限流后才按 `roles.watchdog` 拉起只读排查。
+- **诊断配额**　超时或孤儿探测按原代次核对，避免修改后续执行。`diagnoseStalls` 默认关闭。开启时仅派只读诊断，计入仍在执行的诊断单，不递归触发。全机并发 1，单工单冷却 15 分钟，同一指纹最多 2 次。独立 CLI `watchdog --observe` 只读查询 `/healthz` 和 SQLite。它能报告响应超时、等待、限流、慢进展和重复进展。离线观察者不能处置工单。
 
 ---
 
 ## 4. 角色模型配置体系（`RoleModel`）
 
-配置文件 `~/.config/super-agent/settings.json`（`0600`）支持按接入端与角色独立配置模型与推理档位，同时配置 `archiveRetentionDays`（默认 `14` 天热点视图归档折叠）与可选外部源轮询 `sources`（`GitHub` / `Gitea` 仓库列表与轮询间隔）；仓库公开代码默认将所有 `model` 设为 `null`（继承宿主默认模型）：
+配置文件 `~/.config/super-agent/settings.json` 支持按接入端与角色配置模型、推理档位、归档时间、轮询来源和验收命令。模型默认继承宿主。`verification` 以绝对目录为键，每条命令是可执行文件和参数构成的数组，执行目录跟随实际工作树。下面列出与本机路由和验收有关的字段。
 
 ```ts
 export interface RoleModel {
@@ -164,10 +164,23 @@ export interface HostRoutingSettings {
   routing: "same-surface";
   guardrails: { maxExclusiveExec: number };
   archiveRetentionDays?: number;   // 默认 14（0 表示不折叠）
+  diagnoseStalls?: boolean;
+  verification?: Record<string, string[][]>;
   sources?: {
     enabled: boolean;
     intervalMs?: number;
-    targets: Array<{ kind: "github" | "gitea"; repo: string; baseUrl?: string; enabled?: boolean }>;
+    local?: Array<{
+      kind: 'issue' | 'ci' | 'chat' | 'email' | 'calendar'
+      instance: string
+      account: string
+      workspace: string
+      allowedAuthors: string[]
+      precheck?: boolean
+    }>
+    targets: Array<{
+      kind: "github" | "gitea"; repo: string; baseUrl?: string; enabled?: boolean;
+      workspace?: string; allowedAuthors?: string[]; precheck?: boolean;
+    }>;
   };
   pools: Record<PoolKey, SurfacePoolConfig>;
 }
@@ -178,21 +191,32 @@ export interface HostRoutingSettings {
 
 ---
 
+### 前台、来源与跨实例的权限边界
+
+- **前台与执行位置**　`/router/foreground` 校验入口、实际工作区、工单和前台版本。接管在一个事务中更新当前会话、版本、转交历史和待投消息，撤销旧批次确认。Worker、Assignment、已投消息与原始授权保持原位。同目录可查看与控制分开。当前依赖本机受信的 Router 身份，未提供跨账号认证。
+- **主动回报**　`inbox` 在忙时延后普通结果，Attention 等紧急消息可优先处理。受控 Codex 模式在起轮前核对实际目录、线程和空闲状态。读取同一线程的历史，以 Outbox 编号识别已有回复。新回报按只读权限启动，看到对应完成轮和公开回答后才确认。忙碌、连接更换或不明结果保留待投。终端输出和原生回复均无法证明用户已读。
+- **本机来源**　`sources.enabled` 与 `sources.local` 指定允许的范围，`targets` 可为空数组。调用 `super-agent event --input <文件或->`，每次传一条 JSON。字段为 `source`、`instance`、`account`、`workspace`、`actorId`、`eventId`、`thread`、`text`。日程还需带时区的 `startsAt`、`endsAt` 和递增的 `sequence`，撤销用 `cancelled: true`。仅 CI 允许已配置的机器账号。以返回的 `thread` 订阅。重放时可指定 `draftFor` 从关联的只读完成报告生成本地草稿。
+- **决定与历史**　`sa_memory` 在绑定入口、会话与实际目录内使用。`record` 需要 `topic`、`opId`、`sourceRef` 和 `text`，可传 `expiresAt`。`correct` 与 `revoke` 另核对 `expectedRevision`。`recall` 返回有效决定，`history` 保留历史版本。召回内容不能替代新的用户授权。
+- **本机双实例**　双方须属于同一系统用户，分别指定私有实例目录 `--home`。源端 `exchange offer <接收实例绝对目录> T-01 <操作号>`，接收端 `exchange accept <源实例绝对目录> <授权号>`，再用 `exchange read <源实例绝对目录> <授权号>` 读取指定引用。源端 `exchange revoke <授权号>` 后禁止再次读取。双方 `exchange audit` 可查审计。无需共享底层会话和凭据。
+
 ## 5. 并发不变量、三态工作区锁与有序完工门禁
 
 ```text
-Worker 提交 ready Report ─▶ 转入 verifying 中间态
-  ├─ [1] 身份版本代次 CAS 核验 (assignmentId, generation, requirementsVersion [+ turnId])
-  │      └─ 不匹配 ──▶ 标记 stale 并丢弃过期回执（无锁释放副作用）
-  ├─ [2] Executor.confirmQuiescence 确权进程组退出与写句柄清零（先静默后验收，杜绝 TOCTOU）
-  │      └─ 未静默/超时 ──▶ 转 needs_reconcile，保留现场与 write 锁待核对
-  └─ [3] Coordinator 串行执行验收门禁（项目验证脚本 / 工作树检查 / 可选 Reviewer）
-         ├─ 失败 ──▶ 标记 rejected（在重试额度内升代 generation+1 退回修复，否则转 failed / needs_reconcile）
-         └─ 全部通过 ──▶ 原子置 completed、释放 AccessMode 租约与池运行槽、推进下游依赖 Ticket
+Worker 提交 ready Report
+  ├─ [1] 核对 Assignment、代次、线程、轮次、版本、未投输入与未决 Attention
+  │      ├─ 不匹配时留存过期证据，保留占用
+  │      └─ 匹配时保存候选报告并转入 verifying
+  ├─ [2] Executor.confirmQuiescence 核实原执行状态
+  │      ├─ 已知原生执行轮仍在进行时保留候选，待巡检续验
+  │      └─ 缺适配器、证据冲突或无法确认退出时进入 needs_reconcile
+  └─ [3] 按执行代次验收，前后复核依赖快照
+         ├─ 项目验收失败时记录 rejected，按剩余额度重排或转 failed
+         ├─ 远端交付前核对授权与实际验收提交，结果不明时保留请求供核对
+         └─ 通过后原子置 completed，释放租约与运行槽，推进下游依赖
 ```
 
-- **防 Hold-and-Wait 死锁与三态租约**：同目录级别 `write` 隐式包含独占执行权，仅在进入第 `[3]` 步验收门禁时占用 `guardrails.maxExclusiveExec` 令牌，配合按 `seq` + 老化加权防饥饿调度根除死锁。未隔离 `worktree` 时 `write` / `exclusive_exec` 与并发 `live_read` 互斥；挂起等待 `Attention` 的脏 `write` 工单保留锁与工作树隔离安全。
-- **四步停止确权**：`pause` / `cancel` 后，事务内先撤销授权（CAS 拒收后续输入）→ 发中断信号 → 清理进程并等待 `confirmQuiescence` 静默 → 静默后释放锁与运行槽，否则转入 `needs_reconcile` 保护现场。
+- **执行与租约**　等待人工答复时，只要原执行仍活跃，就保留运行槽和租约。Codex 原生审批通过 `attentionBridge` 答复原请求，断线时撤回。AGY App 无法追加时等原执行静默，AGY CLI 在原进程已确认退出后可将答复带入下一代。
+- **停止与核对**　`pause` 和 `cancel` 先登记意图，再独立向原执行端请求停止。启动中取消也要等到取得句柄并确认退出。仍可能写入时保留租约，`needs_reconcile` 不能通过普通暂停、恢复或降级绕过。
 
 ---
 

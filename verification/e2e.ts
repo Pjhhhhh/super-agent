@@ -4,6 +4,26 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import './reliability.test.ts'
+import './decision-memory.test.ts'
+import './independent-watchdog.test.ts'
+import './local-source.test.ts'
+import './trial.test.ts'
+import './local-exchange.test.ts'
+import './local-benchmark.test.ts'
+import './foreground.test.ts'
+import './assignment-policy.test.ts'
+import './outbox-scope.test.ts'
+import './delivery-policy.test.ts'
+import './subtasks-and-scheduling.test.ts'
+import './crash-matrix.test.ts'
+import './tri-surface-matrix.test.ts'
+import './workbench-and-preauth.test.ts'
+import './memory-and-watchdog-deep.test.ts'
+import './a2a-delegation.test.ts'
+import './privacy-and-joint-acceptance.test.ts'
+import './real-entrypoint-acceptance.test.ts'
+import './review-hardening.test.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings, type LandingGateCheck } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
@@ -207,7 +227,7 @@ test('3. 两阶段派单崩溃恢复：spawn 后/确认前崩溃不双写，spaw
   })
 })
 
-test('4. AccessMode 兼容矩阵、写者防饥饿、Attention 释槽保锁与 Outbox 撤回安全合并', async () => {
+test('4. AccessMode 兼容矩阵、写者防饥饿、Attention 活跃期间保槽保锁与 Outbox 撤回安全合并', async () => {
   await withTempWorkspace(async dir => {
     const dbPath = join(dir, 'state.sqlite')
     const repoMain = join(dir, 'repo-main')
@@ -257,7 +277,7 @@ test('4. AccessMode 兼容矩阵、写者防饥饿、Attention 释槽保锁与 O
       })
       const t1Waiting = domain.get('T-01')!
       assert.equal(t1Waiting.status, 'waiting')
-      assert.equal(t1Waiting.holdsSlot, false, 'Attention 挂起后应释放池运行槽')
+      assert.equal(t1Waiting.holdsSlot, true, '未确认退出前仍然占用运行槽')
       assert.equal(domain.store.listLeases(repoMain).length, 1, '有未提交脏改写时必须保留 write 租约防污染')
 
       const att1Outbox = domain.store.listOutbox('pending').find(item => item.text.includes('确认是否迁移旧配置？'))
@@ -281,6 +301,7 @@ test('4. AccessMode 兼容矩阵、写者防饥饿、Attention 释槽保锁与 O
       const coalesced = domain.store.flushOutbox({
         source: 'local:codex-cli',
         thread: 'win-alpha',
+        workspace: repoMain,
         ids: [att1Outbox.id, att2Outbox.id],
       })
       assert.equal(coalesced.length, 1, '合并刷出只应发送仍为 pending 的新消息，跳过已 withdraw 的旧消息')
@@ -288,7 +309,7 @@ test('4. AccessMode 兼容矩阵、写者防饥饿、Attention 释槽保锁与 O
       assert.equal(domain.store.outbox.status(att2Outbox.id), 'sent')
 
       domain.resolveAttention({ opId: 'resolve-att-2', attentionId: att2.id, allow: true, reply: '允许执行' })
-      assert.equal(domain.get('T-01')?.status, 'queued')
+      assert.equal(domain.get('T-01')?.status, 'running')
 
       assert.equal(
         domain.store.listAttentions('T-01').find(item => item.id === att1.id)?.status,
@@ -296,13 +317,13 @@ test('4. AccessMode 兼容矩阵、写者防饥饿、Attention 释槽保锁与 O
       )
 
       const firstTick2 = await domain.dispatchTick({ memory: adapter })
-      assert.ok(firstTick2.launched.includes('T-01'))
-      const t1g2 = domain.get('T-01')!
-      assert.equal(t1g2.generation, 2)
-      const sessionG2 = adapter.inspectSession(t1g2.assignmentId!)
-      assert.ok(sessionG2?.deliveredInputs.some(input => input.kind === 'attention_reply' && input.text.includes('允许执行')))
+      assert.ok(firstTick2.delivered.includes('T-01'))
+      const continued = domain.get('T-01')!
+      assert.equal(continued.generation, 1)
+      const session = adapter.inspectSession(continued.assignmentId!)
+      assert.ok(session?.deliveredInputs.some(input => input.kind === 'attention_reply' && input.text.includes('允许执行')))
 
-      const flushedBeta = domain.store.flushOutbox({ source: 'local:codex-cli', thread: 'win-beta' })
+      const flushedBeta = domain.store.flushOutbox({ source: 'local:codex-cli', thread: 'win-beta', workspace: repoWorktree2 })
       assert.equal(flushedBeta.length, 0)
     } finally {
       domain.close()
@@ -438,9 +459,9 @@ test('5. 有序完工门禁 ([1] CAS -> [2] confirmQuiescence -> [3] LandingGate
       }, adapters)
       assert.equal(t3Done.status, 'completed')
 
-      const appOutbox = domain.store.flushOutbox({ source: 'local:agy-app', thread: 'app-win-9' })
+      const appOutbox = domain.store.flushOutbox({ source: 'local:agy-app', thread: 'app-win-9', workspace: join(dir, 'repo-gate-2') })
       assert.ok(appOutbox.some(item => item.kind === 'reply' && item.text.includes('T-03 二代修复后通过')))
-      const cliOutbox = domain.store.flushOutbox({ source: 'local:agy-cli', thread: 'cli-win-1' })
+      const cliOutbox = domain.store.flushOutbox({ source: 'local:agy-cli', thread: 'cli-win-1', workspace: repo })
       assert.ok(!cliOutbox.some(item => item.text.includes('T-03')), '绝不可跨 ChannelRef 串台投递')
     } finally {
       domain.close()

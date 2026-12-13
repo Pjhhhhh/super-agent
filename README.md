@@ -10,11 +10,11 @@
 
 ## 核心能力
 
-- **默认 `Auto-Route Gate`、`/direct` 与全双工异步唤醒**：`agy cli`、`agy app` 与 `codex cli` 默认开启 `auto-route`（`/sa off` 或 `super-agent off` 可切回原生直通，守护离线自动 Fail-Open）；`/direct <任务>` 支持单回合直通免检。`sa_submit` 自动继承当前执行目录；`PostToolUse` 派单后强制停轮交还主会话，AGY 端经 `super-agent await-outbox` 订阅 `events.sock` 响应式唤醒，Codex 端经 `OutboxRelay` 在 `/router/heartbeat` 顺风车回投摘要，新开同目录窗口自动触发 `Session Rollover` 注入在途工单。
-- **事件驱动、Fast/Slow Path 与外部源轮询**：`sa_submit(..., threads=[...])` 与 `sa_subscribe` 支持为工单绑定外部或话题 `Thread`（如 `github:owner/repo#42`、`topic:auth`）。通过 `POST /events`、`super-agent event` 或 `/t <ticketId> <要求>` 投递同 `Thread` 事件时，Fast Path 直接推入或唤醒对应 `Worker`（0 Router Token）；未订阅事件进 Slow Path。`SourcePoller`（`POST /sources/poll`、`super-agent poll-sources [--once]`）按 `settings.json` 中的 `sources` 增量轮询 GitHub / Gitea 评论并自动建基线游标。
+- **前台派单与回执**　`agy cli`、`agy app` 与 `codex cli` 默认直通（`passthrough`）。显式启用自动路由后，`sa_submit` 返回受理编号与状态，启动在后台进行。Hook 提示主会话交还控制。AGY 可通过 `await-outbox` 监听，Codex 可在下次发话时取回结果。`inbox` 支持主动回投与受控 Codex 前台。
+- **事件与订阅**　`sa_submit.threads` 和 `sa_subscribe` 绑定 Thread。订阅命中后按工单状态处理，不自动恢复已暂停的写入。外部评论轮询需要显式启用，限制目录和作者。无人值守预查只读，默认关闭。
 - **紧凑 `Inline & Spill` 与 14 天热点归档折叠**：控制面与 Worker 回调工具均返回省略 `instructions` 原文的 `TicketSummaryView` 紧凑载荷，全文与证据按需走 `sa_read` 分页展开。超过 `archiveRetentionDays`（默认 14 天）的终态工单自动从默认列表折叠，活跃工单恒可见，`status --include-archived` 与 `sa_read` 仍可直接读取。
 - **单守护进程分池、非阻塞 `Watchdog` 与会话分账**：macOS `launchd` 保活唯一 `Coordinator` 进程；`agy-app`、`agy-cli`（90s Warm Keep-Alive）与 `codex-cli` 维护独立并发池（默认 8，可配 10/10/10）；`Watchdog` 通过并发 `probeQuiescenceOnce` 与异步 `kern.waketime` 巡检；看板与 `status` 按 `computeEffectiveTokens` 分账统计有效非缓存 Token。
-- **双托管交付与隔离边界**：支持 `live_read` / `exclusive_exec` / `write` 三态租约与可选 `git worktree` 隔离；Codex Seatbelt 阻断读取 `auth.token` 与写入 `direct-turns` 等守护状态目录；支持 `gh` / `tea` PR 交付与 `super-agent rex` 只读分屏观察。
+- **工作区与交付**　支持 `live_read`、`exclusive_exec`、`write` 与独立 `git worktree`。交付默认 `local_only`。只有明确授权的写单可在验收通过后经 `gh` 或 `tea` 交付。远端结果不明时保留现场供核对。
 
 ---
 
@@ -69,9 +69,24 @@ super-agent/
 - **本机宿主**：`codex`（支持 `app-server`）与 / 或 `agy`（支持 `acp`）
 - **托管 CLI**：`gh`（GitHub）与 / 或 `tea`（Gitea）
 - **可选观察终端**：`rex`
-- **校验命令**：`npm run typecheck && npm run verify`
+- **隔离校验**　在独立 worktree 运行 `npm run verify:isolated`，依次执行 `npm run typecheck` 与 `npm run verify`。测试范围和来源配置兼容性见[本机可靠性验收记录](docs/LOCAL-ACCEPTANCE.md)。
 
 ---
+
+## 本机前台与恢复
+
+`super-agent status --all` 可查工单、接入端、当前会话与 `foregroundRevision`。下列命令用于独立测试实例，`$SA_HOME`、`$WS`、`$SESSION` 分别指实例目录、项目实际目录和目标前台的会话编号。
+
+```sh
+super-agent inbox --home "$SA_HOME" --workspace "$WS" --surface codex-cli --session "$SESSION"
+super-agent watchdog --observe --once --home "$SA_HOME" --ticket T-01
+```
+
+1. **收取回执**　`inbox` 监听本机 SSE，空闲时向终端输出，`--once` 收取一批后退出。只有已经持有专用只读 Codex 前台的调用方，才可用 `--codex-socket` 指向当前用户的前台 Unix socket，并把 `--session` 设为该线程编号。它会请求原生回报轮，可能调用前台配置的模型。默认不连接任何宿主 socket，也不接管独立 TUI。离线测试仅使用模拟模型。
+2. **换窗与控制**　在同目录、同入口的目标窗口输入 `/sa takeover T-01 0`，最后一项须等于工单当前前台版本。或使用 `super-agent takeover T-01 --revision 0` 并带上上例中的实例、入口、目录和会话参数。转交后控制、追问、审批与订阅需使用新会话和新版本。启用路由时，明确的 `暂停 T-01`、`取消 T-01` 可经 Hook 直达。已接管的工单追加版本，如 `暂停 T-01 v1`。审批必须明确 `--allow` 或 `--deny`，普通问题用 `--reply`。
+3. **只读巡检**　`watchdog --observe` 独立读取健康响应与账本，可用 `--ticket` 定位一单。不加 `--once` 时持续观察。普通 `watchdog --once` 在线时由 Coordinator 对账，离线时只读，不改运行状态。
+4. **明确授权的试修**　对有可信验收命令、干净 Git 基线及有效只读预查报告的项目，`super-agent trial T-01 --report "$REPORT" --text "$SCOPE" --allow --revision 0` 加上实例、目录、入口和会话参数，申请独立工作树中的本地试修。验收检查实际改动和命令结果。未授权时不启动，试修不推送。
+5. **长期决定与协作**　已绑定的前台可按用户要求用 `sa_memory` 记录、更正、撤回、查询决定和历史。来源必须可见。本机实例之间用 `exchange` 双向确认后交换报告引用。参数与边界见[架构说明](docs/ARCHITECTURE.md)。
 
 ## 文档导航
 

@@ -176,6 +176,7 @@ export interface WatchdogOptions {
   readonly isProcessGroupAlive?: (pgid: number) => boolean
   readonly hardTimeoutMs?: number
   readonly wakeGraceMs?: number
+  readonly policyResolver?: () => { readonly hardTimeoutMs: number; readonly wakeGraceMs: number }
   readonly sleepJumpThresholdMs?: number
   readonly maxConcurrentDiagnostics?: number
   readonly ticketCooldownMs?: number
@@ -291,8 +292,9 @@ export class Watchdog {
   private readonly monotonicMs: () => number
   private readonly wakeTimeProvider: () => number | null | Promise<number | null>
   private readonly isProcessGroupAlive: (pgid: number) => boolean
-  private readonly hardTimeoutMs: number
-  private readonly wakeGraceMs: number
+  private readonly explicitHardTimeoutMs?: number
+  private readonly explicitWakeGraceMs?: number
+  private readonly policyResolver?: () => { readonly hardTimeoutMs: number; readonly wakeGraceMs: number }
   private readonly sleepJumpThresholdMs: number
   private readonly maxConcurrentDiagnostics: number
   private readonly ticketCooldownMs: number
@@ -309,14 +311,23 @@ export class Watchdog {
     this.monotonicMs = options.monotonicMs ?? (() => Math.floor(uptime() * 1000))
     this.wakeTimeProvider = options.wakeTimeProvider ?? readMacOsWakeTimeMsAsync
     this.isProcessGroupAlive = options.isProcessGroupAlive ?? isProcessGroupAliveDefault
-    this.hardTimeoutMs = options.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS
-    this.wakeGraceMs = options.wakeGraceMs ?? DEFAULT_WAKE_GRACE_MS
+    this.explicitHardTimeoutMs = options.hardTimeoutMs
+    this.explicitWakeGraceMs = options.wakeGraceMs
+    this.policyResolver = options.policyResolver
     this.sleepJumpThresholdMs = options.sleepJumpThresholdMs ?? DEFAULT_SLEEP_JUMP_THRESHOLD_MS
     this.maxConcurrentDiagnostics = options.maxConcurrentDiagnostics ?? DEFAULT_MAX_CONCURRENT_DIAGNOSTICS
     this.ticketCooldownMs = options.ticketCooldownMs ?? DEFAULT_TICKET_COOLDOWN_MS
     this.maxPerFingerprint = options.maxPerFingerprint ?? DEFAULT_MAX_PER_FINGERPRINT
     this.agyAppOrphanGraceMs = options.agyAppOrphanGraceMs ?? DEFAULT_AGY_APP_ORPHAN_GRACE_MS
     this.diagnose = options.diagnose
+  }
+
+  private get hardTimeoutMs(): number {
+    return this.explicitHardTimeoutMs ?? this.policyResolver?.().hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS
+  }
+
+  private get wakeGraceMs(): number {
+    return this.explicitWakeGraceMs ?? this.policyResolver?.().wakeGraceMs ?? DEFAULT_WAKE_GRACE_MS
   }
 
   getHeartbeatState(): WatchdogHeartbeatState | undefined {
@@ -329,7 +340,9 @@ export class Watchdog {
   }
 
   getActiveDiagnosticCount(): number {
-    return this.activeDiagnostics
+    const pending = this.domain.store.listTicketIndices().filter(row =>
+      row.role === 'watchdog' && !['completed','cancelled','failed','paused'].includes(row.status))
+    return Math.max(this.activeDiagnostics, pending.length)
   }
 
   private applyHeartbeat(
@@ -422,7 +435,7 @@ export class Watchdog {
     fingerprint: string,
     wallMs: number,
   ): CircuitBreakerBlockReason | null {
-    if (this.activeDiagnostics >= this.maxConcurrentDiagnostics) {
+    if (this.getActiveDiagnosticCount() >= this.maxConcurrentDiagnostics) {
       return 'global_concurrency_limit'
     }
     return this.domain.store.atomic(() => {
@@ -639,8 +652,11 @@ export class Watchdog {
       if (!detected) continue
       const { row, handle } = candidates[idx]!
 
+      const current = this.domain.store.getTicketIndex(row.id)
+      const changed = current?.status !== row.status || current.updatedAt !== row.updatedAt
+        || current.activeAssignmentId !== handle.assignmentId || current.activeGeneration !== handle.generation
       const fingerprint = buildErrorFingerprint(detected.anomaly, detected.reason)
-      const cas = this.requestReconcile({
+      const cas = changed ? { applied: false, ticket: this.domain.get(row.id) } : this.requestReconcile({
         ticketId: row.id,
         assignmentId: handle.assignmentId,
         generation: handle.generation,
@@ -657,7 +673,7 @@ export class Watchdog {
         statusAfter: cas.ticket?.status ?? null,
       })
 
-      if (cas.applied) {
+      if (cas.applied && row.role !== 'watchdog') {
         pendingDiagnoses.push({
           ticketId: row.id,
           assignmentId: handle.assignmentId,

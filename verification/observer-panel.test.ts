@@ -12,7 +12,7 @@ import { EventStreamServer, type StreamFrame } from '../src/event-stream.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { renderPanelHtml } from '../src/panel.ts'
-import { resolvePaths } from '../src/paths.ts'
+import { ensurePaths, resolvePaths } from '../src/paths.ts'
 import {
   buildTakeoverCommand,
   formatStatusBoard,
@@ -234,7 +234,9 @@ test('1. events.sock：0o600 短路径、连接即 snapshot、单调 seq 增量�
 
 test('2. EventStreamServer：占用中拒绝重复绑定，慢连接被清理且不拖累其他订阅者', async () => {
   await withTempDir(async dir => {
-    const socketPath = join(dir, 'e.sock')
+    const paths = resolvePaths({ homeDir: dir })
+    ensurePaths(paths)
+    const socketPath = paths.eventsSockPath
     const stream = new EventStreamServer({ socketPath, snapshotProvider: () => ({ ok: true }), maxBufferedBytes: 600 * 1024 })
     await stream.start()
     try {
@@ -465,6 +467,7 @@ test('5. 面板 SEP-1865 握手、(surface, workspace) 过滤、--all、无目�
 
       const noWs = await submitTicket(sseClient, { surface: 'agy-app', clientSessionId: 'tab-panel', title: '无目录调研', workspace: NO_WORKSPACE })
       const withWs = await submitTicket(sseClient, { surface: 'agy-app', clientSessionId: 'tab-panel', title: '有目录写入', workspace: repo, mode: 'write' })
+      await coordinator.runDispatchTick()
       const cliTicket = await submitTicket(await openMcpClient(coordinator), { surface: 'agy-cli', clientSessionId: 'cli-1', title: 'CLI 无目录单', workspace: NO_WORKSPACE })
       assert.equal(noWs.workspace, NO_WORKSPACE)
 

@@ -2,7 +2,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import {
   DEFAULT_AUTO_ROUTE_POLICY,
   isNoWorkspace,
@@ -34,6 +34,16 @@ export interface AgyAppEndpointInfo {
   readonly csrfToken: string
   readonly projects?: Readonly<Record<string, string>>
   readonly updatedAt: string
+}
+
+export function canonicalPath(dir: string): string {
+  const abs = resolve(dir)
+  try { return realpathSync(abs) } catch { return abs }
+}
+
+export function isPathInsideOrSame(childDir: string, parentDir: string): boolean {
+  const rel = relative(canonicalPath(parentDir), canonicalPath(childDir))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
 export function resolveSuperAgentHome(override?: string): string {

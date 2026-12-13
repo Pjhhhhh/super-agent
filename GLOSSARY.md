@@ -41,7 +41,7 @@ _Avoid_: 执行令牌、权限票据
 ### 工单、订阅与调度
 
 **Ticket**:
-持有一份 **Mandate** 与关联 **Channel** 的可调度工作单元，拥有独立编号、依赖关系与全周期证据。
+持有一份 **Mandate** 与关联 **Channel** 的可调度工作单元，拥有独立编号、依赖关系与全周期证据。支持父子工单层级（中文统一称“子工单”，权限单调收敛并随父暂停/取消级联；外部 MCP/CLI 兼容名 `sa_spawn_subtask` / `spawn-subtask`）。
 _Avoid_: 任务、子任务、Job
 
 **Subscription**:

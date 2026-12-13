@@ -560,31 +560,24 @@ test('11. CoordinatorServer 定时确定性 Watchdog 巡检、停机清理与真
       seedDomain.close()
     }
 
-    const hostWakeTimeMs = readMacOsWakeTimeMs()
-    const hostLikelyInWakeGrace = hostWakeTimeMs !== null && (Date.now() - hostWakeTimeMs) < 120_000
+
     const { stdout: offlineOut } = await execFile(cliBin, [
       'watchdog',
       '--once',
       '--home',
       offlineHome,
     ], { encoding: 'utf8' })
-    const offlineJson = JSON.parse(offlineOut) as WatchdogReport & { mode: string }
-    assert.equal(offlineJson.mode, 'offline')
-    assert.equal(offlineJson.inspectedCount, 1)
-    if (hostLikelyInWakeGrace) {
-      assert.equal(offlineJson.inWakeGrace, true)
-      assert.equal(offlineJson.reconciled.length, 0)
-    } else {
-      assert.equal(offlineJson.inWakeGrace, false)
-      assert.equal(offlineJson.reconciled.length, 1)
-      assert.equal(offlineJson.reconciled[0]?.ticketId, 'T-01')
-      assert.equal(offlineJson.reconciled[0]?.applied, true)
-      const checkDomain = new Domain({ dbPath: offlinePaths.dbPath })
-      try {
-        assert.equal(checkDomain.get('T-01')?.status, 'needs_reconcile')
-      } finally {
-        checkDomain.close()
-      }
+    const offlineJson = JSON.parse(offlineOut)
+    assert.equal(offlineJson.mode, 'observe')
+    assert.equal(offlineJson.ledger, 'available')
+    assert.equal(offlineJson.tickets.length, 1)
+    assert.equal(offlineJson.tickets[0].ticketId, 'T-01')
+    assert.equal(offlineJson.tickets[0].signal, offlineJson.inWakeGrace ? 'wake_grace' : 'stalled')
+    const checkDomain = new Domain({ dbPath: offlinePaths.dbPath })
+    try {
+      assert.equal(checkDomain.get('T-01')?.status, 'running', '离线观察者不能代替 Coordinator 改账')
+    } finally {
+      checkDomain.close()
     }
   })
 

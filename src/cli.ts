@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { connect } from 'node:net'
-import { resolve } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   NO_WORKSPACE_SCOPE,
@@ -35,7 +35,27 @@ import {
 import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { SourcePoller } from './source-poller.ts'
-import { Watchdog } from './watchdog.ts'
+import { socketDisplay } from './codex-inbox.ts'
+import { listenInbox } from './inbox.ts'
+import { runLocalExchange } from './local-exchange.ts'
+import {
+  IndependentWatchdog,
+  applyWatchdogPolicyAdjustment,
+  listWatchdogPolicyHistory,
+  rollbackWatchdogPolicy,
+} from './independent-watchdog.ts'
+import {
+  acceptA2A,
+  answerA2AAttention,
+  cancelA2A,
+  completeA2A,
+  delegateA2A,
+  raiseA2AAttention,
+  readA2AAudit,
+  reportA2AProgress,
+  revokeA2A,
+} from './a2a-delegation.ts'
+import { grantTrialPreauth, listTrialPreauths, revokeTrialPreauth } from './trial-preauth.ts'
 
 interface DaemonConnection {
   readonly port: number
@@ -59,6 +79,10 @@ const BOOLEAN_FLAGS = new Set([
   '--rejected',
   '--dirty',
   '--once',
+  '--once-approval',
+  '--observe',
+  '--policy-apply',
+  '--policy-history',
   '--dry-run',
   '--uninstall',
   '--reset',
@@ -94,11 +118,33 @@ const VALUE_FLAGS = new Set([
   '--prompt',
   '--options',
   '--evidence',
+  '--requirements-version',
   '--ticket',
   '--timeout',
   '--source',
+  '--revision',
+  '--report',
+  '--codex-socket',
+  '--input',
   '--thread',
   '--actor',
+  '--parent',
+  '--priority',
+  '--budget',
+  '--complexity',
+  '--preauth',
+  '--reason',
+  '--hard-timeout',
+  '--rollback',
+  '--explain',
+  '--to-home',
+  '--scope',
+  '--expires',
+  '--max-trials',
+  '--sources',
+  '--id',
+  '--answer',
+  '--progress',
 ])
 
 function parseCliArgs(args: readonly string[]): ParsedCliArgs {
@@ -264,7 +310,7 @@ async function callRouterMcpTool(
 
 async function callDaemonWatchdogOnce(conn: DaemonConnection): Promise<unknown> {
   const res = await fetch(`http://127.0.0.1:${conn.port}/watchdog/once`, {
-    method: 'POST',
+    signal: AbortSignal.timeout(15_000), redirect: 'error', method: 'POST',
     headers: { Authorization: `Bearer ${conn.authToken}` },
   })
   if (!res.ok) {
@@ -281,22 +327,14 @@ async function callDaemonWatchdogOnce(conn: DaemonConnection): Promise<unknown> 
   return res.json()
 }
 
-async function runWatchdogOnce(homeOverride?: string, settingsOverride?: string): Promise<unknown> {
+async function runWatchdogOnce(homeOverride?: string): Promise<unknown> {
   const conn = loadDaemonConnection(homeOverride)
   if (conn) {
     return callDaemonWatchdogOnce(conn)
   }
-  const paths = resolvePaths({ homeDir: homeOverride })
-  const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
-  const domain = new Domain({ dbPath: paths.dbPath, settings })
-  try {
-    const watchdog = new Watchdog({ domain })
-    const report = await watchdog.inspectOnce()
-    return { mode: 'offline', ...report }
-  } finally {
-    domain.close()
-  }
+  return new IndependentWatchdog(resolvePaths({ homeDir: homeOverride })).inspectOnce()
 }
+
 
 function decorateTickets(result: unknown): unknown {
   if (typeof result !== 'object' || result === null || !Array.isArray((result as { tickets?: unknown }).tickets)) {
@@ -408,12 +446,18 @@ function usage(): string {
     '用法: super-agent <command> [options]',
     '',
     '命令:',
+    '  exchange offer|accept|read|revoke|audit ... --home D  本机双实例报告引用授权',
+    '  inbox --surface S --session S --workspace D [--once] [--codex-socket P]  空闲时接收后台回执，写出后确认',
+    '  takeover T-01 --surface S --session S --workspace D --revision N  仅转交前台与未确认回执',
+    '  trial T-01 --surface S --session S --workspace D --revision N --report R --text 要求 --allow  本地独立工作树试修',
+    '  event --input <JSON文件或->  提交一条本机来源记录',
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
     '  install-hooks [--uninstall] [--dry-run] [--agy-hooks P] [--codex-hooks P]  安装或卸载三端自动路由 Hook',
     '  on [--surface S] [--reset]      开启默认或指定端自动路由（新发话进入只读 Router；Coordinator 常驻不变）',
     '  off [--surface S] [--reset]     切回默认或指定端原生直通（离线可用；在途工单不受影响）',
     '  policy [status]                 查看当前 Auto-Route Policy 与三端解析生效态',
+    '  watchdog --observe [--once] [--ticket T-01] [--home D]  独立只读检查响应与账本进展',
     '  watchdog [--once] [--home D] [--settings P]  执行休眠鲁棒 Watchdog 巡检与对账',
     '  watch [--once] [--workspace D | --no-workspace] [--surface S] [--home D]  订阅 events.sock 只读渲染看板',
     '  rex [--dry-run] [--home D]      拉起只读 Rex 分屏观察器（rex new / rex split --focus=false）',
@@ -432,7 +476,7 @@ function usage(): string {
     '  await-outbox [--session S] [--surface S] [--ticket T1,T2] [--timeout Sec]  阻塞等待指定会话/工单的终态或 Attention 唤醒',
     '  worker-progress --token-file F [--url U] --checkpoint T [--evidence JSON]',
     '  worker-attention --token-file F [--url U] [--kind question|approval] --prompt T [--options a,b] [--dirty]',
-    '  worker-report --token-file F [--url U] [--accepted|--rejected] --summary T [--evidence JSON]',
+    '  worker-report --token-file F [--url U] [--accepted|--rejected] [--requirements-version N] --summary T [--evidence JSON]',
   ].join('\n')
 }
 
@@ -445,11 +489,104 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   const parsed = parseCliArgs(rest)
   const homeOverride = parsed.flags.get('--home')
+  if (command === 'exchange') {
+    process.stdout.write(JSON.stringify(runLocalExchange(homeOverride, parsed.positionals)) + '\n')
+    return
+  }
+  if (command === 'preauth') {
+    const sub = parsed.positionals[0]
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const domain = new Domain({ dbPath: paths.dbPath })
+    try {
+      if (sub === 'list') {
+        process.stdout.write(JSON.stringify(listTrialPreauths(domain.store), null, 2) + '\n')
+        return
+      }
+      if (sub === 'grant') {
+        const workspace = parsed.flags.get('--workspace') ?? ''
+        const allowedSources = (parsed.flags.get('--sources') ?? '').split(',').map(s => s.trim()).filter(Boolean)
+        const maxTrials = parseIntFlag(parsed.flags.get('--max-trials') ?? '1', '--max-trials', { min: 1, max: 50 })
+        const expiresAt = parsed.flags.get('--expires') ?? ''
+        const rule = grantTrialPreauth(domain.store, {
+          ...(parsed.flags.get('--id') ? { id: parsed.flags.get('--id')! } : {}),
+          workspace,
+          allowedSources,
+          maxTrials,
+          expiresAt,
+          ...(parsed.flags.get('--reason') ? { note: parsed.flags.get('--reason')! } : {}),
+        })
+        process.stdout.write(JSON.stringify(rule, null, 2) + '\n')
+        return
+      }
+      if (sub === 'revoke') {
+        const id = parsed.positionals[1] ?? parsed.flags.get('--id') ?? ''
+        if (!id) throw new Error('preauth revoke 需要规则编号')
+        process.stdout.write(JSON.stringify(revokeTrialPreauth(domain.store, id), null, 2) + '\n')
+        return
+      }
+      throw new Error('preauth 仅支持 grant | list | revoke')
+    } finally {
+      domain.close()
+    }
+  }
+  if (command === 'a2a') {
+    const sub = parsed.positionals[0]
+    const home = resolvePaths({ homeDir: homeOverride }).homeDir
+    const peer = parsed.flags.get('--to-home') ?? parsed.positionals[1] ?? ''
+    if (sub === 'audit') {
+      process.stdout.write(JSON.stringify(readA2AAudit(home), null, 2) + '\n')
+      return
+    }
+    if (sub === 'delegate') {
+      const rec = delegateA2A({
+        fromHome: home,
+        toHome: peer,
+        opId: parsed.flags.get('--id') ?? randomUUID(),
+        scope: parsed.flags.get('--scope') ?? '',
+        maxMode: parsed.flags.get('--mode') === 'isolated_local_trial' ? 'isolated_local_trial' : 'live_read',
+        ...(parsed.flags.get('--budget') ? { budgetTokens: parseIntFlag(parsed.flags.get('--budget')!, '--budget', { min: 1 }) } : {}),
+        expiresAt: parsed.flags.get('--expires') ?? '',
+      })
+      process.stdout.write(JSON.stringify(rec, null, 2) + '\n')
+      return
+    }
+    const id = parsed.flags.get('--id') ?? parsed.positionals[2] ?? ''
+    if (!id || !peer) throw new Error(`a2a ${sub} 需要 --to-home 和 --id`)
+    if (sub === 'accept') {
+      process.stdout.write(JSON.stringify(acceptA2A(home, peer, id), null, 2) + '\n')
+      return
+    }
+    if (sub === 'progress') {
+      process.stdout.write(JSON.stringify(reportA2AProgress(home, peer, id, parsed.flags.get('--progress') ?? parsed.flags.get('--text') ?? ''), null, 2) + '\n')
+      return
+    }
+    if (sub === 'attention') {
+      process.stdout.write(JSON.stringify(raiseA2AAttention(home, peer, id, parsed.flags.get('--prompt') ?? ''), null, 2) + '\n')
+      return
+    }
+    if (sub === 'answer') {
+      process.stdout.write(JSON.stringify(answerA2AAttention(home, peer, id, parsed.flags.get('--answer') ?? ''), null, 2) + '\n')
+      return
+    }
+    if (sub === 'complete') {
+      process.stdout.write(JSON.stringify(completeA2A(home, peer, id, parsed.flags.get('--summary') ?? '', parsed.flags.get('--report') ?? ''), null, 2) + '\n')
+      return
+    }
+    if (sub === 'cancel') {
+      process.stdout.write(JSON.stringify(cancelA2A(home, peer, id), null, 2) + '\n')
+      return
+    }
+    if (sub === 'revoke') {
+      process.stdout.write(JSON.stringify(revokeA2A(home, peer, id), null, 2) + '\n')
+      return
+    }
+    throw new Error('a2a 仅支持 delegate | accept | progress | attention | answer | complete | cancel | revoke | audit')
+  }
   const settingsOverride = parsed.flags.get('--settings')
 
   const envLsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
   const envCsrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
-  if (envLsAddress && envCsrfToken && isLoopbackLsAddress(envLsAddress)) {
+  if (command !== 'watchdog' && envLsAddress && envCsrfToken && isLoopbackLsAddress(envLsAddress)) {
     try {
       const envProjectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim()
       saveAgyAppEndpointInfo(resolvePaths({ homeDir: homeOverride }).agyAppEndpointPath, {
@@ -515,6 +652,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const summary = parsed.flags.get('--summary') ?? parsed.flags.get('--text') ?? ''
     if (!summary.trim()) throw new Error('worker-report 需要提供 --summary <text>')
+    const version = parsed.flags.get('--requirements-version')
     const result = await callWorkerMcpTool({
       tokenFile,
       url,
@@ -523,6 +661,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       toolArgs: {
         summary: summary.trim(),
         accepted: !hasRejected,
+        ...(version !== undefined ? {requirementsVersion:parseIntFlag(version, '--requirements-version', {min:1})} : {}),
         ...(evidence !== undefined ? { evidence } : {}),
       },
     })
@@ -550,9 +689,44 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'watchdog') {
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const explainId = parsed.flags.get('--explain')
+    if (explainId) {
+      const result = await new IndependentWatchdog(paths).explainTicket(explainId)
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+      return
+    }
+    if (parsed.booleans.has('--policy-history')) {
+      process.stdout.write(`${JSON.stringify(listWatchdogPolicyHistory(paths), null, 2)}\n`)
+      return
+    }
+    const rollbackVer = parsed.flags.get('--rollback')
+    if (rollbackVer !== undefined) {
+      const target = parseIntFlag(rollbackVer, '--rollback', { min: 1 })
+      process.stdout.write(`${JSON.stringify(rollbackWatchdogPolicy(paths, target), null, 2)}\n`)
+      return
+    }
+    if (parsed.booleans.has('--policy-apply')) {
+      const reason = parsed.flags.get('--reason')?.trim() ?? ''
+      if (!reason) throw new Error('watchdog --policy-apply 需要 --reason')
+      const hardTimeoutRaw = parsed.flags.get('--hard-timeout')
+      const hardTimeoutMs = hardTimeoutRaw !== undefined
+        ? parseIntFlag(hardTimeoutRaw, '--hard-timeout', { min: 1000 })
+        : undefined
+      const entry = applyWatchdogPolicyAdjustment(paths, {
+        opId: randomUUID(),
+        author: 'user',
+        reason,
+        ...(hardTimeoutMs !== undefined ? { hardTimeoutMs } : {}),
+      })
+      process.stdout.write(`${JSON.stringify(entry, null, 2)}\n`)
+      return
+    }
+    const observer = parsed.booleans.has('--observe') ? new IndependentWatchdog(paths) : null
+    const inspect = () => observer ? observer.inspectOnce(parsed.flags.get('--ticket')) : runWatchdogOnce(homeOverride)
     const once = parsed.booleans.has('--once')
     if (once) {
-      const report = await runWatchdogOnce(homeOverride, settingsOverride)
+      const report = await inspect()
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
       return
     }
@@ -561,7 +735,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       if (running) return
       running = true
       try {
-        const report = await runWatchdogOnce(homeOverride, settingsOverride)
+        const report = await inspect()
         process.stdout.write(`${JSON.stringify(report)}\n`)
       } finally {
         running = false
@@ -815,8 +989,87 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     return
   }
 
+  if (command === 'inbox') {
+    const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
+    const clientSessionId = parsed.flags.get('--session')?.trim()
+    if (!clientSessionId) throw new Error('inbox 需要 --session')
+    const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
+    const abort = new AbortController()
+    const socket = parsed.flags.get('--codex-socket')
+    if (socket && surface !== 'codex-cli') throw new Error('--codex-socket 仅适用于受控 Codex 前台')
+    if (socket) {
+      const workerSock = resolvePaths({ homeDir: homeOverride }).codexSockPath
+      const canonicalWorkerSock = existsSync(workerSock)
+        ? realpathSync(workerSock)
+        : existsSync(dirname(workerSock))
+          ? resolve(realpathSync(dirname(workerSock)), basename(workerSock))
+          : workerSock
+      if (realpathSync(socket) === canonicalWorkerSock) {
+        throw new Error('不能把 Worker 执行端当作前台')
+      }
+    }
+    const stop = () => abort.abort()
+    process.once('SIGINT', stop)
+    process.once('SIGTERM', stop)
+    try {
+      await listenInbox({
+        surface, clientSessionId, workspace, once: parsed.booleans.has('--once'), signal: abort.signal,
+        connect: () => loadDaemonConnection(homeOverride),
+        display: socket ? socketDisplay(socket, clientSessionId, workspace, abort.signal) : items => new Promise((resolve, reject) => {
+          const lines = items.map(item => {
+            const text = item.text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim()
+            return '[' + (item.ticketId ?? item.kind) + '] ' + text.slice(0, 260)
+          })
+          process.stdout.write(lines.join('\n') + '\n', error => error ? reject(error) : resolve())
+        }),
+      })
+    } finally {
+      process.off('SIGINT', stop)
+      process.off('SIGTERM', stop)
+    }
+    return
+  }
+
   const conn = loadDaemonConnection(homeOverride)
   if (!conn) throw new Error('Coordinator 守护进程未运行，请先执行 super-agent daemon')
+
+  if (command === 'takeover' || command === 'trial') {
+    const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
+    const clientSessionId = parsed.flags.get('--session')?.trim()
+    const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
+    const id = parsed.positionals[0]
+    if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
+    const foregroundRevision = parseIntFlag(parsed.flags.get('--revision') ?? '', '--revision', { min: 0 })
+    const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
+    const preauthId = parsed.flags.get('--preauth')?.trim()
+    const reportRef = parsed.flags.get('--report')
+    const instructions = parsed.flags.get('--text')
+    if (command === 'trial' && ((!authorized && !preauthId) || !instructions?.trim() || !reportRef)) {
+      throw new Error('试修需要明确指定 --allow 或 --preauth，并附带 --report 与 --text')
+    }
+    const result = await fetch(`http://127.0.0.1:${conn.port}/router/foreground`, {
+      method: 'POST', redirect: 'error',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conn.authToken },
+      body: JSON.stringify({ id, surface, workspace, clientSessionId, foregroundRevision,
+        action: command, authorized, ...(preauthId ? { preauthId } : {}), reportRef, instructions, opId: randomUUID() }),
+    })
+    const data = await result.json() as { error?: string }
+    if (!result.ok) throw new Error(data.error ?? '前台操作失败')
+    process.stdout.write(JSON.stringify(data) + '\n')
+    return
+  }
+
+  const foreground = () => {
+    const session = parsed.flags.get('--session')
+    const revision = parsed.flags.get('--revision')
+    if (session === undefined && revision === undefined) return {}
+    if (!session?.trim()) throw new Error('需要提供 --session')
+    return {
+      surface: parsePoolKey(parsed.flags.get('--surface'), 'surface'),
+      clientSessionId: session.trim(),
+      foregroundRevision: parseIntFlag(revision ?? '0', '--revision', { min: 0 }),
+    }
+  }
 
   if (command === 'submit') {
     const noWorkspace = parsed.booleans.has('--no-workspace')
@@ -868,6 +1121,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const mode = modeRaw !== undefined ? parseAccessMode(modeRaw) : undefined
     if (!id || !text) throw new Error('follow 需要提供 <ticketId> 和 --text')
     const result = await callRouterMcpTool(conn, 'sa_follow', {
+      ...foreground(),
       opId: randomUUID(),
       id,
       text,
@@ -884,7 +1138,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const workspace = parsed.flags.get('--workspace')?.trim()
     const actorId = parsed.flags.get('--actor')?.trim()
     const human = !parsed.booleans.has('--bot')
-    if (!source || !thread || !text.trim()) {
+    const input = parsed.flags.get('--input')
+    const record = input ? JSON.parse(readFileSync(input === '-' ? 0 : input, 'utf8')) : undefined
+    if (input && (!record || typeof record !== 'object' || Array.isArray(record))) throw new Error('事件需要 JSON 对象')
+    if (!input && (!source || !thread || !text.trim())) {
       throw new Error('event 需要提供 --source <src> --thread <source:id> --text <msg>')
     }
     const res = await fetch(`http://127.0.0.1:${conn.port}/events`, {
@@ -893,8 +1150,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         'Content-Type': 'application/json',
         Authorization: `Bearer ${conn.authToken}`,
       },
-      body: JSON.stringify({
+      redirect: 'error',
+      body: JSON.stringify(record ?? {
         opId: randomUUID(),
+        ...foreground(),
         source,
         thread,
         text,
@@ -918,6 +1177,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (!ticketId || !thread) throw new Error('subscribe 需要提供 <ticketId> 和 --thread <source:id>')
     const result = await callRouterMcpTool(conn, 'sa_subscribe', {
       opId: randomUUID(),
+      ...foreground(),
       action: 'subscribe',
       ticketId,
       thread,
@@ -933,6 +1193,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (!thread) throw new Error('unsubscribe 需要提供 --thread <source:id>')
     const result = await callRouterMcpTool(conn, 'sa_subscribe', {
       opId: randomUUID(),
+      ...foreground(),
       action: 'unsubscribe',
       thread,
       ...(ticketId ? { ticketId } : {}),
@@ -941,10 +1202,40 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     return
   }
 
+  if (command === 'spawn-subtask') {
+    const parentTicketId = parsed.positionals[0] ?? parsed.flags.get('--parent') ?? ''
+    const title = parsed.flags.get('--title') ?? ''
+    const instructions = parsed.flags.get('--text') ?? ''
+    if (!parentTicketId || !title || !instructions) {
+      throw new Error('spawn-subtask 需要 <parentTicketId>、--title 与 --text')
+    }
+    const priorityRaw = parsed.flags.get('--priority')
+    const budgetRaw = parsed.flags.get('--budget')
+    const complexity = parsed.flags.get('--complexity')
+    const modeRaw = parsed.flags.get('--mode')
+    const roleRaw = parsed.flags.get('--role')
+    const workspace = parsed.flags.get('--workspace')
+    const result = await callRouterMcpTool(conn, 'sa_spawn_subtask', {
+      ...foreground(),
+      opId: randomUUID(),
+      parentTicketId,
+      title,
+      instructions,
+      ...(modeRaw ? { mode: parseAccessMode(modeRaw) } : {}),
+      ...(roleRaw ? { role: parseAgentRole(roleRaw) } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(priorityRaw !== undefined ? { priority: parseIntFlag(priorityRaw, '--priority', { min: -10, max: 100 }) } : {}),
+      ...(budgetRaw !== undefined ? { budgetTokens: parseIntFlag(budgetRaw, '--budget', { min: 1 }) } : {}),
+      ...(complexity ? { complexity } : {}),
+    })
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return
+  }
+
   if (command === 'pause' || command === 'cancel' || command === 'resume') {
     const id = parsed.positionals[0]
     if (!id) throw new Error(`${command} 需要提供 <ticketId>`)
-    const result = await callRouterMcpTool(conn, 'sa_control', { opId: randomUUID(), id, action: command })
+    const result = await callRouterMcpTool(conn, 'sa_control', { ...foreground(), opId: randomUUID(), id, action: command })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
   }
@@ -952,12 +1243,16 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'approve') {
     const attentionId = parsed.positionals[0]
     if (!attentionId) throw new Error('approve 需要提供 <attentionId>')
-    const allow = !parsed.booleans.has('--deny')
+    const allow = parsed.booleans.has('--allow')
+    const deny = parsed.booleans.has('--deny')
+    if (allow && deny) throw new Error('--allow 与 --deny 不能同时使用')
     const reply = parsed.flags.get('--reply')
     const result = await callRouterMcpTool(conn, 'sa_resolve_attention', {
+      ...foreground(),
       opId: randomUUID(),
       attentionId,
-      allow,
+      ...(allow || deny ? { allow } : {}),
+      ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
       ...(reply !== undefined ? { reply } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
@@ -991,28 +1286,32 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return `[Super Agent Wakeup] ${ticketId} (attention:${id}): ${prompt}`
     }
     const matchesScope = (item: any): boolean => {
-      if (ticketSet && ticketSet.size > 0) {
-        return ticketSet.has(String(item?.id ?? item?.ticketId ?? '').toUpperCase())
-      }
-      if (sessionId && String(item?.clientSessionId ?? '') !== sessionId) return false
-      if (surface && String(item?.surface ?? '') !== surface) return false
-      return true
+      if (sessionId && item?.clientSessionId !== sessionId) return false
+      if (surface && item?.surface !== surface) return false
+      return !ticketSet?.size || ticketSet.has(String(item?.id ?? '').toUpperCase())
     }
-
-    const statusBeforeSubscribe = await callRouterMcpTool(conn, 'sa_status', {
-      ...(surface ? { surface } : {}),
-      all: true,
+    const watched = new Set<string>(ticketSet ?? [])
+    const relevantAttention = (a: any, ids: Set<string>) =>
+      ids.has(a?.ticketId) && (!a.ticket || matchesScope(a.ticket))
+    const observe = (items: any[], attentions: any[]): string | undefined => {
+      const scope = items.filter(matchesScope)
+      const active = scope.filter(t => !terminalStatuses.has(t.status))
+      for (const ticket of active) watched.add(ticket.id)
+      if (!watched.size) for (const ticket of scope) watched.add(ticket.id)
+      const attention = attentions.find(a => relevantAttention(a, watched))
+      if (attention) return formatAttentionLine(attention)
+      const batch = scope.filter(t => watched.has(t.id))
+      if (batch.length && batch.length === watched.size && batch.every(t => terminalStatuses.has(t.status))) {
+        return batch.map(formatTicketLine).join('\n')
+      }
+      return undefined
+    }
+    const before = await callRouterMcpTool(conn, 'sa_status', {
+      ...(surface ? { surface } : {}), all: true,
     }) as { tickets?: any[]; attentions?: any[] }
-    const preAtt = (statusBeforeSubscribe.attentions ?? []).find(a => matchesScope(a))
-    if (preAtt) {
-      process.stdout.write(`${formatAttentionLine(preAtt)}\n`)
-      return
-    }
-    const preTickets = (statusBeforeSubscribe.tickets ?? []).filter(t => matchesScope(t))
-    if (preTickets.length > 0 && preTickets.every(t => terminalStatuses.has(String(t.status)))) {
-      for (const t of preTickets) {
-        process.stdout.write(`${formatTicketLine(t)}\n`)
-      }
+    const ready = observe(before.tickets ?? [], before.attentions ?? [])
+    if (ready) {
+      process.stdout.write(ready + '\n')
       return
     }
 
@@ -1044,44 +1343,17 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           if (!rawLine) continue
           let frame: any
           try { frame = JSON.parse(rawLine) } catch { continue }
-          if (frame.type === 'snapshot') {
-            const snapAtt = (frame.data?.attentions ?? []).find((a: any) => matchesScope(a))
-            if (snapAtt) {
-              finish(formatAttentionLine(snapAtt))
-              return
-            }
-            const snapTickets = (frame.data?.tickets ?? []).filter((t: any) => matchesScope(t))
-            if (snapTickets.length > 0 && snapTickets.every((t: any) => terminalStatuses.has(String(t.status)))) {
-              finish(snapTickets.map(formatTicketLine).join('\n'))
-              return
-            }
-            continue
-          }
           if (frame.type === 'worker.attention') {
             const att = frame.data
-            const t = att?.ticket
-            if (
-              (ticketSet && ticketSet.has(String(att?.ticketId ?? '').toUpperCase()))
-              || (!ticketSet && t && matchesScope(t))
-            ) {
+            if (att && relevantAttention(att, watched)) {
               finish(formatAttentionLine(att))
               return
             }
-            continue
           }
-          if (frame.type === 'worker.report' || frame.type === 'ticket.controlled') {
-            const t = frame.data?.ticket ?? frame.data
-            if (t && matchesScope(t) && terminalStatuses.has(String(t.status))) {
-              finish(formatTicketLine(t))
-              return
-            }
-            continue
-          }
-          if (frame.type === 'watchdog.tick' || frame.type === 'dispatch.tick') {
-            const ts = Array.isArray(frame.data?.tickets) ? frame.data.tickets.filter(matchesScope) : []
-            const done = ts.filter((t: any) => terminalStatuses.has(String(t.status)))
-            if (done.length > 0) {
-              finish(done.map(formatTicketLine).join('\n'))
+          if (Array.isArray(frame.data?.tickets)) {
+            const result = observe(frame.data.tickets, frame.data.attentions ?? [])
+            if (result) {
+              finish(result)
               return
             }
           }

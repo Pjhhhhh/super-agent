@@ -51,6 +51,7 @@ export interface RoleModel {
   readonly provider?: string
   readonly model: string | null
   readonly reasoningEffort?: ReasoningEffort
+  readonly fallbacks?: readonly RoleModel[]
 }
 
 export interface SurfacePoolConfig {
@@ -67,11 +68,26 @@ export interface SurfacePoolConfig {
 export interface SourceTargetConfig {
   readonly kind: 'github' | 'gitea'
   readonly repo: string
+  readonly workspace?: string
+  readonly allowedAuthors?: readonly string[]
+  readonly precheck?: boolean
   readonly baseUrl?: string
   readonly enabled?: boolean
 }
 
+export const LOCAL_SOURCE_KINDS = ['issue', 'ci', 'chat', 'email', 'calendar'] as const
+
+export interface LocalSourceConfig {
+  readonly kind: typeof LOCAL_SOURCE_KINDS[number]
+  readonly instance: string
+  readonly account: string
+  readonly workspace: string
+  readonly allowedAuthors: readonly string[]
+  readonly precheck?: boolean
+}
+
 export interface SourcePollerConfig {
+  readonly local?: readonly LocalSourceConfig[]
   readonly enabled: boolean
   readonly intervalMs?: number
   readonly targets: readonly SourceTargetConfig[]
@@ -89,6 +105,8 @@ export interface HostRoutingSettings {
   readonly gitea?: {
     readonly baseUrl?: string
   }
+  readonly diagnoseStalls?: boolean
+  readonly verification?: Readonly<Record<string, readonly (readonly string[])[]>>
   readonly sources?: SourcePollerConfig
   readonly pools: Record<PoolKey, SurfacePoolConfig>
 }
@@ -136,9 +154,13 @@ export interface TaskInput {
   readonly isolateWorktree?: boolean
   readonly gitDeliveryMode?: GitDeliveryMode
   readonly threads?: readonly string[]
+  readonly priority?: number
+  readonly budgetTokens?: number
+  readonly complexity?: 'simple' | 'standard' | 'complex'
 }
 
 export interface LaunchContext {
+  readonly requirementsVersion?: number
   readonly ticketId: string
   readonly assignmentId: string
   readonly generation: number
@@ -177,6 +199,7 @@ export interface DeliveryAck {
 }
 
 export interface QuiescenceState {
+  readonly unknown?: boolean
   readonly quiescent: boolean
   readonly reason?: string
   readonly remainingPids?: readonly number[]
@@ -192,6 +215,7 @@ export interface HostWorkerAdapter {
 }
 
 export interface LandingGateContext {
+  readonly requirementsVersion?: number
   readonly ticketId: string
   readonly assignmentId: string
   readonly generation: number
@@ -204,6 +228,7 @@ export interface LandingGateContext {
 }
 
 export interface LandingGateResult {
+  readonly verifiedCommit?: string
   readonly passed: boolean
   readonly summary?: string
   readonly evidence?: readonly unknown[]
@@ -224,7 +249,7 @@ export interface AutoRoutePolicy {
 
 export const DEFAULT_AUTO_ROUTE_POLICY: AutoRoutePolicy = {
   version: 1,
-  defaultMode: 'auto-route',
+  defaultMode: 'passthrough',
   surfaces: {
     'agy-app': 'inherit',
     'agy-cli': 'inherit',
@@ -323,6 +348,10 @@ export interface TicketSummaryView {
   readonly turnId: string | null
   readonly summary: string | null
   readonly waitReason: string | null
+  readonly queueReason?: string | null
+  readonly priority?: number
+  readonly parentTicketId?: string | null
+  readonly childTicketIds?: readonly string[]
   readonly dependencies: readonly string[]
   readonly checkpointAt: string | null
   readonly stopTarget: 'paused' | 'cancelled' | 'queued' | null
@@ -391,7 +420,7 @@ export function parseAgentRole(value: unknown): AgentRole {
 }
 
 export function parseGitDeliveryMode(value: unknown): GitDeliveryMode {
-  if (value === undefined) return 'push_pr'
+  if (value === undefined) return 'local_only'
   if (value === 'local_only' || value === 'push_pr' || value === 'auto_merge_authorized') return value
   throw new Error('Git 交付策略无效')
 }

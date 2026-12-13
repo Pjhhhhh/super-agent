@@ -87,6 +87,7 @@ export function buildAgyAppWorkerPrompt(ctx: LaunchContext): string {
     `ticketId: ${ctx.ticketId}`,
     `assignmentId: ${ctx.assignmentId}`,
     `generation: ${ctx.generation}`,
+    `requirementsVersion: ${ctx.requirementsVersion ?? 1}`,
     `role: ${ctx.role}`,
     '',
     '[执行纪律]',
@@ -95,7 +96,7 @@ export function buildAgyAppWorkerPrompt(ctx: LaunchContext): string {
     `- 推荐直接使用内置 CLI 一键上报（自动读取凭证文件，不泄露令牌）：`,
     `  - 进展检查点：super-agent worker-progress --token-file "${ctx.workerTokenPath}" --url "${ctx.workerMcpUrl}" --checkpoint "<进展摘要>"`,
     `  - 挂起提问/审批：super-agent worker-attention --token-file "${ctx.workerTokenPath}" --url "${ctx.workerMcpUrl}" --kind question --prompt "<问题>"`,
-    `  - 完工/失败交单（退出前必须执行，否则会被 Watchdog 判为孤儿）：super-agent worker-report --token-file "${ctx.workerTokenPath}" --url "${ctx.workerMcpUrl}" --accepted --summary "<交付结论>"`,
+    `  - 完工/失败交单（退出前必须执行，否则会被 Watchdog 判为孤儿）：super-agent worker-report --token-file "${ctx.workerTokenPath}" --url "${ctx.workerMcpUrl}" --requirements-version ${ctx.requirementsVersion ?? 1} --accepted --summary "<交付结论>"`,
     '',
     '[工作区边界]',
     workspaceSection,
@@ -249,6 +250,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     const url = `${baseUrl}/product.v1.ConversationService/${method}`
     const response = await this.fetchImpl(url, {
       method: 'POST',
+      ...(method === 'GetConversation' ? {signal: AbortSignal.timeout(5_000)} : {}),
       headers: {
         'Content-Type': 'application/json',
         'Connect-Protocol-Version': '1',
@@ -358,18 +360,30 @@ export class AgyAppAdapter implements HostWorkerAdapter {
   }
 
   async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
-    const result = await this.callConversationService('GetConversation', {
-      conversationId: handle.hostSessionId,
-    })
+    let result: ConnectCallResult
+    try {
+      result = await this.callConversationService('GetConversation', {
+        conversationId: handle.hostSessionId,
+      })
+    } catch {
+      return {quiescent:false, unknown:true, reason:'无法查询 Antigravity 桌面对话状态'}
+    }
     this.syncTranscriptUsage(handle)
     if (result.notFound) {
-      return { quiescent: true }
+      return { quiescent: false, unknown:true, reason: 'Antigravity 桌面对话查询返回 404，无法确认是否已停止' }
     }
     const directState = asRecord(result.body.state)
     const nestedConversation = asRecord(result.body.conversation)
+    const conversationId = pickNonEmptyString(nestedConversation.id, result.body.id)
+    if (conversationId && conversationId !== handle.hostSessionId) {
+      return {quiescent:false, unknown:true, reason:'Antigravity 桌面对话编号不匹配'}
+    }
     const nestedState = asRecord(nestedConversation.state)
     const runState = pickNonEmptyString(directState.runState, nestedState.runState)
 
+    if (!runState || runState === 'RUN_STATE_UNSPECIFIED') {
+      return {quiescent:false, unknown:true, reason:'缺少 Antigravity 桌面对话的运行状态'}
+    }
     if (runState === 'RUN_STATE_IDLE') {
       const pendingTaskId = this.hasPendingBackgroundTask(handle.hostSessionId)
       if (pendingTaskId !== null) {
@@ -388,7 +402,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
 
   async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
     let latest = await this.probeQuiescenceOnce(handle)
-    if (latest.quiescent || this.quiescenceTimeoutMs <= 0) {
+    if (latest.quiescent || latest.unknown || this.quiescenceTimeoutMs <= 0) {
       return latest
     }
     const deadline = Date.now() + this.quiescenceTimeoutMs
@@ -397,7 +411,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
       if (remaining <= 0) break
       await sleep(Math.min(this.quiescencePollMs, remaining))
       latest = await this.probeQuiescenceOnce(handle)
-      if (latest.quiescent) return latest
+      if (latest.quiescent || latest.unknown) return latest
     }
     return latest
   }

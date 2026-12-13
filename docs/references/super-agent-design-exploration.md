@@ -26,7 +26,7 @@
   - **2.1 Router 层**：常驻全局协调节点与序点（Sequence Point），承接人类交互与跨任务汇总；**不直接执行具体任务**（可不配备改写/执行工具），无需介入单任务内部拆解，使用较轻量的模型即可兼顾速度与效果；外部事件拥堵时天然通过 Prefill 并行形成批处理（Batching）。
   - **2.2 Worker 层**：彼此上下文隔离、挂载完整执行工具并配置最强模型；不直接对人类输出，而是向 `Router` 汇报，由 `Router` 统一对人回复并同步全局记忆；内部可再派生 Subagent 或 Agent Team，对 `Router` 透明。
 - **本项目对照**：
-  - 前台 `agy app` / `agy cli` / `codex cli` 会话在 `Auto-Route Gate`（`auto-route` 态）下作为只读 `Router`，由 [auto-route-hook.mjs](../../bin/auto-route-hook.mjs) 与 [hooks-config.ts](../../src/hooks-config.ts) 阻断主会话直接写文件、变更型命令与 `schedule` 轮询，并支持 `/direct <任务>` 签发单回合免检租约。
+  - 三个前台入口默认直通。显式启用 `auto-route` 后，[auto-route-hook.mjs](../../bin/auto-route-hook.mjs) 与 [hooks-config.ts](../../src/hooks-config.ts) 让前台承担只读 `Router` 角色，并支持 `/direct <任务>` 单轮直通。
   - 后台 `Worker` 按三端一一对口分池调度（`AgyAppAdapter`、`AgyCliAdapter` 90s Warm Keep-Alive、`CodexAppServerAdapter`），各池独立配额（默认 8，本机可配 10/10/10）。
   - `RoleModel` 支持按角色分层：轻量协调/巡检角色（`router`、`watchdog`）可配低推理档位，执行与复核角色（`worker`、`reviewer`）保留高阶模型与深度推理档位。
 
@@ -41,7 +41,7 @@
 - **本项目对照**：
   - 沿用 `vendor/deepseek/core/` 的 `Intake`、`Evals` 与 `Subscription` 扇出模型，并通过 [source-poller.ts](../../src/source-poller.ts)（`POST /sources/poll`、`super-agent poll-sources`）、`POST /events`、`sa_submit.threads`、`sa_subscribe`、`super-agent event` 与 Hook `/t <ticketId>` 落地 **Fast Path 订阅直通**（0 `Router` Token）与 **Slow Path 落盘通知**。
   - [http-mcp.ts](../../src/http-mcp.ts) 与 [domain.ts](../../src/domain.ts) 在控制面与回调面均使用 `TicketSummaryView` / `compactTicketForRouter` 紧凑摘要（省略长 `instructions` 原文），完整内容通过 `Domain.read(ref, { offset, limit })`（`sa_read`）分页展开；超过 `archiveRetentionDays`（默认 14 天）的终态工单默认折叠，支持 `includeArchived` 直读。
-  - 原文 3.4 的“远端静默投机执行”在本项目中当前列为未启用可选扩展方向。
+  - 受信来源显式开启 `precheck` 后，可在没有活跃前台时触发只读预查。隔离试修、交付和合并分别需要授权。
 
 ---
 
@@ -50,7 +50,7 @@
 - **4.1 全双工异步交互**：经典 ReAct Loop 调用同步工具会阻塞新输入；将耗时操作改为异步 `start()` / `stop()`，调用后立即返回“已启动”，后台完成后再以事件消息投递回会话，前台随时可继续接收用户新指令。
 - **4.2 多信道带宽匹配**：IM 等即时信道侧重低打扰短结论（文中实证约束单次回复不超过 100 词）；GitHub/邮件/文档等异步信道侧重高信息密度的结构化交付（背景、改动说明与验证结果）。
 - **本项目对照**：
-  - 默认遵循全双工异步：`sa_submit` 立即返回工单号与摘要，`PostToolUse` 强制主会话停轮交还（AGY 端挂起 `super-agent await-outbox` 订阅 `events.sock`，Codex 端直接结束本轮）；[outbox-relay.ts](../../src/outbox-relay.ts) 统一负责 SSE 推流、2 秒防抖合并、`/router/heartbeat` 顺风车回投（与 SSE 严格去重）及 macOS 桌面提示，新窗口自动触发 `Session Rollover` 注入同目录在途工单。
+  - `sa_submit` 返回受理编号与状态。`PostToolUse` 提醒主会话结束本轮。AGY 可用 `await-outbox` 监听，Codex 可经心跳取回结果。[OutboxRelay](../../src/outbox-relay.ts) 按入口、会话和实际目录回投。Hook 和选择显式确认的 SSE 客户端支持断线补领，三端主动起轮与接管仍待实测。
   - 交互面按信道分层：聊天窗口输出简明汇总，MCP App 面板与 `super-agent rex` 展示实时队列与有效非缓存 Token（`computeEffectiveTokens`），GitHub（`gh`）与 Gitea（`tea`）按仓库规范创建结构化 PR。
 
 ---
@@ -58,7 +58,7 @@
 ## 5. 计算、状态与环境的分离（5.1 ~ 5.2）
 
 - **原文设计**：分两层解耦——1) 无状态云端 Agent Loop 计算容器与持久化数据库分离（突破单机休眠离线限制）；2) 云端计算与重状态本地执行环境分离，在端侧部署无状态轻量 daemon 暴露真实环境上下文（支持 BYOM，避免同步本地未提交改动与私有凭据）。
-- **本项目取舍**：本项目聚焦 macOS 本机多终端工作流，采用由 `launchd` 保活的本机单进程 `Coordinator` + `node:sqlite` WAL 持久化账本，**刻意不引入**云端计算托管与跨账号远端锁。
+- **本机阶段**　`launchd` 保活单进程 `Coordinator`，`node:sqlite` WAL 保存账本，执行端提供状态与静默证据。云端计算托管、跨机器账号及本机关机期间的远端值守后置。
 
 ---
 
@@ -81,24 +81,26 @@
 
 ## 8. 开放问题与本项目边界对照（8.1 ~ 8.4）
 
-- **8.1 扩展双层架构与长程记忆**：当前“单 Router + 订阅直通 + Worker 间不直连”已覆盖本机日常规模；跨月长程记忆与水平切分属后续演进议题。
+- **8.1 扩展双层架构与长程记忆**　保留单 Router 为实验基线，后续按召回准确率、吞吐和成本评估跨月记忆、水平切分与模型分工。
 - **8.2 脱离 Session 后的人机协作**：如何在后台自主推进与人类中途接管之间取得平衡。本项目提供 MCP App 看板、`super-agent rex` 只读分屏、`Attention` 阻塞审批以及 `agy --conversation <id>` / `codex resume <threadId>` 接管命令。
-- **8.3 上下文边界与 A2A**：组织级多实例共享/隔离与 Agent 间通信不在本机单用户范畴内。
+- **8.3 上下文边界与 A2A**　本机两个私有实例已验证指定报告引用的双向确认、撤权和审计。跨账号隔离与任务协作待验。跨机器联调后置。
 - **8.4 安全与凭据隔离**：降低不可信输入下的提示词注入与凭据泄露风险。本项目在 `CodexAppServerAdapter` 中通过 Seatbelt 阻断读取 `auth.token` 与写入 `direct-turns` 等守护状态目录，并将 `Worker` 短期令牌限制为 `0600` 文件（`--token-file`）传递且严禁进入进程参数。
 
 ---
 
 ## 9. 总对照速查表
 
+表中区分实现路径与实际验证范围。隔离测试及完整的 17 项验收目标见[本机可靠性验收记录](../LOCAL-ACCEPTANCE.md)。
+
 | 原文模块 | 原文核心思想 | 本项目实现路径 | 当前状态 |
 |---|---|---|---|
-| **2.1 Router 层** | 只读全局协调与拆单，不亲自动手干活，可用轻量模型 | `Auto-Route Gate` + `auto-route-hook.mjs` + `/direct` 单回合免检 + `roles.router` | 已落地 |
-| **2.2 Worker 层** | 上下文隔离、完整工具、高阶模型、不直连人类 | `AgyAppAdapter` / `AgyCliAdapter`（90s 热保活） / `CodexAppServerAdapter` 三池隔离 | 已落地 |
-| **3.1~3.2 过滤与直通** | Fast Path 程序规则 + Slow Path 语义 + `Thread` 订阅直通 | `SourcePoller` + `POST /events` + `sa_subscribe` + `/t` 订阅直通与扇出 | 已落地 |
-| **3.3 `Inline & Spill`** | 上下文当 Cache 管理：高频短摘要内联、长内容按引用链式召回 | `TicketSummaryView` 紧凑载荷 + `sa_read` 分页展开 + 14 天热点折叠 | 已落地 |
-| **3.4 提前行动** | 后台静默投机复现与修复，确认有效才交付 | 远端仓库自动投机修复暂不启用 | 可选扩展 |
-| **4.1 全双工异步** | 异步 `start()`/`stop()` 立即返回，后台完成再事件回投 | `PostToolUse` 停轮 + `await-outbox` 唤醒 + `OutboxRelay` + `Session Rollover` | 已落地 |
-| **4.2 多信道适配** | 按信道信息密度区分输出（IM 简短 vs PR 结构化） | 对话内简明汇总 + MCP App/`rex`（含有效非缓存 Token） + `gh`/`tea` PR | 已落地 |
-| **5. 存算与环境分离** | 云端无状态 Loop + 数据库 + 端侧轻量 daemon | 本机 `launchd` 常驻单进程 `Coordinator` + SQLite WAL（不做云端托管） | 刻意不做（本机替代） |
-| **6. Watchdog** | 外部控制回路，兼顾存活探测与任务进展修复 | 异步 `kern.waketime` + 并发 `probeQuiescenceOnce` + `agy-app` 60s 宽限 + 熔断诊断 | 已落地 |
-| **8.4 凭据隔离** | 模型不直接接触敏感凭据即可调用受控能力 | Codex Seatbelt 阻断 `auth.token` 与 `direct-turns` + `--token-file` | 已落地 |
+| **2.1 Router 层** | 只读全局协调与拆单，不亲自动手干活，可用轻量模型 | `Auto-Route Gate` + `auto-route-hook.mjs` + `/direct` 单回合免检 + `roles.router` | 默认直通，Hook 已隔离验证 |
+| **2.2 Worker 层** | 上下文隔离、完整工具、高阶模型、不直连人类 | `AgyAppAdapter` / `AgyCliAdapter`（90s 热保活） / `CodexAppServerAdapter` 三池隔离 | 协议与替身已验证，真实三端待验 |
+| **3.1~3.2 过滤与直通** | Fast Path 程序规则 + Slow Path 语义 + `Thread` 订阅直通 | `SourcePoller` + `POST /events` + `sa_subscribe` + `/t` 订阅直通与扇出 | 已测评论轮询及五类本机来源，外部平台身份待验 |
+| **3.3 `Inline & Spill`** | 上下文当 Cache 管理：高频短摘要内联、长内容按引用链式召回 | `TicketSummaryView` 紧凑载荷 + `sa_read` 分页展开 + 14 天热点折叠 | 已测跨月更正、过期和历史召回，长期质量待验 |
+| **3.4 提前行动** | 静默复现与试修，确认有效才交付 | 明确开启的只读预查与人工转交 | 已测人工授权的独立工作树试修 |
+| **4.1 全双工异步** | 受理和停止不阻塞前台，后台完成后回投 | 异步派单、独立停止、监听、心跳和 SSE 确认 | 已测受控 Codex 起轮和本地接管，AGY 原生起轮待验 |
+| **4.2 多信道适配** | 按信道选择回复内容 | 摘要、面板、`rex`、`gh` 与 `tea` | 本地仓库和模拟托管已测，真实交付待验 |
+| **5. 存算与环境分离** | 无状态 Loop、数据库与端侧执行分离 | 本机单个 Coordinator、SQLite WAL 和执行句柄 | 本机恢复持续验证，云端后置 |
+| **6. Watchdog** | 独立观察存活与进度，发现异常并纠偏 | 并发探测、代次核对和受限只读诊断 | 已测独立进程失联观察，语义偏离判断待补 |
+| **8.4 凭据隔离** | 模型通过受控能力执行任务 | Codex Seatbelt 与 Worker 短期令牌文件 | 跨宿主、跨账号隔离待实测 |

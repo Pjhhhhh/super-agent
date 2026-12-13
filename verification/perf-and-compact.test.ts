@@ -291,8 +291,8 @@ async function runHookInput(args: string[], input: Record<string, unknown>): Pro
   })
 }
 
-test('P5. 默认 auto-route、目录自动继承、schedule 拦截、PostToolUse 派单停轮与 await-outbox 响应式唤醒', async () => {
-  assert.equal(DEFAULT_AUTO_ROUTE_POLICY.defaultMode, 'auto-route')
+test('P5. 显式开启 auto-route、目录自动继承、schedule 拦截、PostToolUse 派单停轮与 await-outbox 响应式唤醒', async () => {
+  assert.equal(DEFAULT_AUTO_ROUTE_POLICY.defaultMode, 'passthrough')
 
   await withTempDir(async dir => {
     const homeDir = join(dir, 'home')
@@ -351,6 +351,7 @@ test('P5. 默认 auto-route、目录自动继承、schedule 拦截、PostToolUse
       assert.ok(String(sc.notice).includes(realWorkspace))
       const ticketId = sc.tickets[0].id as string
 
+      await execFile(CLI_BIN, ['on', '--home', homeDir])
       const denySchedule = await runHookInput(
         ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
         {
@@ -578,6 +579,7 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
         tasks: [{ title: 'PR #42', instructions: 'fix PR', mode: 'write', role: 'worker' }],
       })
       const ticketId = subRes.result.structuredContent.tickets[0].id as string
+      await coordinator.runDispatchTick()
       const runningTicket = coordinator.domain.get(ticketId)!
       assert.ok(runningTicket.assignmentId)
 
@@ -860,6 +862,7 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
       })
       assert.equal(sub.length, 2)
 
+      await execFile(CLI_BIN, ['on', '--home', homeDir])
       const hookRes = await runHookInput(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
@@ -878,13 +881,13 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
       const fakeSse = {
         writableEnded: false,
         destroyed: false,
-        write(chunk: string) { sentPayloads.push(chunk); return true },
+        write(chunk: string, done: () => void) { sentPayloads.push(chunk); done(); return true },
         destroy() {},
       } as any
       const relay = new OutboxRelay({
         store: coordinator.domain.store,
         coalesceMs: 30,
-        listSessions: () => [{ channel: { surface: 'agy-app', clientSessionId: 'sess-relay' }, sseClients: new Set([fakeSse]) }],
+        listSessions: () => [{ defaultWorkspace: workspace, channel: { surface: 'agy-app', clientSessionId: 'sess-relay' }, sseClients: new Set([fakeSse]) }],
         notificationsEnabled: false,
       })
       coordinator.domain.store.enqueueOutbox({
@@ -906,7 +909,7 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
       relay.stop()
       assert.equal(sentPayloads.length, 1, '同窗口 2 条回执应合并为 1 帧 SSE')
       assert.ok(sentPayloads[0]!.includes('[批次汇总 2 条回执]') && sentPayloads[0]!.includes('完成 A') && sentPayloads[0]!.includes('完成 B'))
-      assert.equal(relay.consumeForHeartbeat('agy-app', 'sess-relay', new Map()).length, 0)
+      assert.equal(relay.consumeForHeartbeat('agy-app', 'sess-relay', new Map(), workspace, 'explicit').length, 0)
     } finally {
       await coordinator.stop()
     }
@@ -929,6 +932,7 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
       await coordinator.start()
 
       try {
+        await execFile(CLI_BIN, ['on', '--home', homeDir])
         const agyDirect = await runHookInput(
           ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
           {
@@ -1081,8 +1085,8 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
           enabled: true,
           intervalMs: 60_000,
           targets: [
-            { kind: 'github', repo: 'acme/app' },
-            { kind: 'gitea', repo: 'team/core', baseUrl: 'http://127.0.0.1:3000' },
+            { kind: 'github', repo: 'acme/app', workspace, allowedAuthors:['reviewer'] },
+            { kind: 'gitea', repo: 'team/core', workspace, allowedAuthors:['bob'], baseUrl: 'http://127.0.0.1:3000' },
           ],
         },
       }
