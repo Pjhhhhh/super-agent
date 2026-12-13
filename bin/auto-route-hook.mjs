@@ -593,6 +593,27 @@ async function runHook() {
     revokeDirectTurn(homeDir, sessionId)
   }
 
+  const explainMatch = isPromptTurn && /^(为什么卡住|查看原因)\s*(T-\d+)$/i.exec(promptText)
+  if (sessionId && explainMatch && resolveEffectiveMode(loadPolicy(homeDir), surface) === 'auto-route') {
+    const daemon = readLiveDaemon(homeDir)
+    const id = explainMatch[2].toUpperCase()
+    let info = null
+    if (daemon) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${daemon.port}/watchdog/explain?ticket=${encodeURIComponent(id)}`, {
+          method: 'GET',
+          signal: AbortSignal.timeout(1500),
+          headers: { Authorization: `Bearer ${daemon.authToken}` },
+        })
+        if (res.ok) info = await res.json()
+      } catch {}
+    }
+    const receipt = info && info.found
+      ? `状态 ${info.status}，信号 ${info.signal}，原因：${info.reason}，建议：${info.recommendation}（证据 ${(info.evidenceRefs ?? []).join(', ')}）。`
+      : '未能读取诊断结果，请用 super-agent watchdog --explain ' + id + ' 复查。'
+    return formatHostOutput(host, event, { context: '[Super Agent 诊断] ' + id + ' ' + receipt + ' 只转述回执，不重复操作。' })
+  }
+
   const takeover = isPromptTurn && /^\/sa\s+takeover\s+(T-\d+)\s+(\d+)$/i.exec(promptText)
   const directControl = isPromptTurn && /^(暂停|取消|停止|恢复)\s*(T-\d+)(?:\s+v(\d+))?$/i.exec(promptText)
   if (sessionId && (takeover || (directControl && resolveEffectiveMode(loadPolicy(homeDir), surface) === 'auto-route'))) {

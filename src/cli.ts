@@ -38,7 +38,23 @@ import { SourcePoller } from './source-poller.ts'
 import { socketDisplay } from './codex-inbox.ts'
 import { listenInbox } from './inbox.ts'
 import { runLocalExchange } from './local-exchange.ts'
-import { IndependentWatchdog } from './independent-watchdog.ts'
+import {
+  IndependentWatchdog,
+  applyWatchdogPolicyAdjustment,
+  listWatchdogPolicyHistory,
+  rollbackWatchdogPolicy,
+} from './independent-watchdog.ts'
+import {
+  acceptA2A,
+  answerA2AAttention,
+  completeA2A,
+  delegateA2A,
+  raiseA2AAttention,
+  readA2AAudit,
+  reportA2AProgress,
+  revokeA2A,
+} from './a2a-delegation.ts'
+import { grantTrialPreauth, listTrialPreauths, revokeTrialPreauth } from './trial-preauth.ts'
 
 interface DaemonConnection {
   readonly port: number
@@ -62,7 +78,10 @@ const BOOLEAN_FLAGS = new Set([
   '--rejected',
   '--dirty',
   '--once',
+  '--once-approval',
   '--observe',
+  '--policy-apply',
+  '--policy-history',
   '--dry-run',
   '--uninstall',
   '--reset',
@@ -108,6 +127,23 @@ const VALUE_FLAGS = new Set([
   '--input',
   '--thread',
   '--actor',
+  '--parent',
+  '--priority',
+  '--budget',
+  '--complexity',
+  '--preauth',
+  '--reason',
+  '--hard-timeout',
+  '--rollback',
+  '--explain',
+  '--to-home',
+  '--scope',
+  '--expires',
+  '--max-trials',
+  '--sources',
+  '--id',
+  '--answer',
+  '--progress',
 ])
 
 function parseCliArgs(args: readonly string[]): ParsedCliArgs {
@@ -456,6 +492,91 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     process.stdout.write(JSON.stringify(runLocalExchange(homeOverride, parsed.positionals)) + '\n')
     return
   }
+  if (command === 'preauth') {
+    const sub = parsed.positionals[0]
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const domain = new Domain({ dbPath: paths.dbPath })
+    try {
+      if (sub === 'list') {
+        process.stdout.write(JSON.stringify(listTrialPreauths(domain.store), null, 2) + '\n')
+        return
+      }
+      if (sub === 'grant') {
+        const workspace = parsed.flags.get('--workspace') ?? ''
+        const allowedSources = (parsed.flags.get('--sources') ?? '').split(',').map(s => s.trim()).filter(Boolean)
+        const maxTrials = parseIntFlag(parsed.flags.get('--max-trials') ?? '1', '--max-trials', { min: 1, max: 50 })
+        const expiresAt = parsed.flags.get('--expires') ?? ''
+        const rule = grantTrialPreauth(domain.store, {
+          ...(parsed.flags.get('--id') ? { id: parsed.flags.get('--id')! } : {}),
+          workspace,
+          allowedSources,
+          maxTrials,
+          expiresAt,
+          ...(parsed.flags.get('--reason') ? { note: parsed.flags.get('--reason')! } : {}),
+        })
+        process.stdout.write(JSON.stringify(rule, null, 2) + '\n')
+        return
+      }
+      if (sub === 'revoke') {
+        const id = parsed.positionals[1] ?? parsed.flags.get('--id') ?? ''
+        if (!id) throw new Error('preauth revoke 需要规则编号')
+        process.stdout.write(JSON.stringify(revokeTrialPreauth(domain.store, id), null, 2) + '\n')
+        return
+      }
+      throw new Error('preauth 仅支持 grant | list | revoke')
+    } finally {
+      domain.close()
+    }
+  }
+  if (command === 'a2a') {
+    const sub = parsed.positionals[0]
+    const home = resolvePaths({ homeDir: homeOverride }).homeDir
+    const peer = parsed.flags.get('--to-home') ?? parsed.positionals[1] ?? ''
+    if (sub === 'audit') {
+      process.stdout.write(JSON.stringify(readA2AAudit(home), null, 2) + '\n')
+      return
+    }
+    if (sub === 'delegate') {
+      const rec = delegateA2A({
+        fromHome: home,
+        toHome: peer,
+        opId: parsed.flags.get('--id') ?? randomUUID(),
+        scope: parsed.flags.get('--scope') ?? '',
+        maxMode: parsed.flags.get('--mode') === 'isolated_local_trial' ? 'isolated_local_trial' : 'live_read',
+        ...(parsed.flags.get('--budget') ? { budgetTokens: parseIntFlag(parsed.flags.get('--budget')!, '--budget', { min: 1 }) } : {}),
+        expiresAt: parsed.flags.get('--expires') ?? '',
+      })
+      process.stdout.write(JSON.stringify(rec, null, 2) + '\n')
+      return
+    }
+    const id = parsed.flags.get('--id') ?? parsed.positionals[2] ?? ''
+    if (!id || !peer) throw new Error(`a2a ${sub} 需要 --to-home 和 --id`)
+    if (sub === 'accept') {
+      process.stdout.write(JSON.stringify(acceptA2A(home, peer, id), null, 2) + '\n')
+      return
+    }
+    if (sub === 'progress') {
+      process.stdout.write(JSON.stringify(reportA2AProgress(home, peer, id, parsed.flags.get('--progress') ?? parsed.flags.get('--text') ?? ''), null, 2) + '\n')
+      return
+    }
+    if (sub === 'attention') {
+      process.stdout.write(JSON.stringify(raiseA2AAttention(home, peer, id, parsed.flags.get('--prompt') ?? ''), null, 2) + '\n')
+      return
+    }
+    if (sub === 'answer') {
+      process.stdout.write(JSON.stringify(answerA2AAttention(home, peer, id, parsed.flags.get('--answer') ?? ''), null, 2) + '\n')
+      return
+    }
+    if (sub === 'complete') {
+      process.stdout.write(JSON.stringify(completeA2A(home, peer, id, parsed.flags.get('--summary') ?? '', parsed.flags.get('--report') ?? ''), null, 2) + '\n')
+      return
+    }
+    if (sub === 'revoke') {
+      process.stdout.write(JSON.stringify(revokeA2A(home, peer, id), null, 2) + '\n')
+      return
+    }
+    throw new Error('a2a 仅支持 delegate | accept | progress | attention | answer | complete | revoke | audit')
+  }
   const settingsOverride = parsed.flags.get('--settings')
 
   const envLsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
@@ -563,7 +684,40 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'watchdog') {
-    const observer = parsed.booleans.has('--observe') ? new IndependentWatchdog(resolvePaths({ homeDir: homeOverride })) : null
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const explainId = parsed.flags.get('--explain')
+    if (explainId) {
+      const result = await new IndependentWatchdog(paths).explainTicket(explainId)
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+      return
+    }
+    if (parsed.booleans.has('--policy-history')) {
+      process.stdout.write(`${JSON.stringify(listWatchdogPolicyHistory(paths), null, 2)}\n`)
+      return
+    }
+    const rollbackVer = parsed.flags.get('--rollback')
+    if (rollbackVer !== undefined) {
+      const target = parseIntFlag(rollbackVer, '--rollback', { min: 1 })
+      process.stdout.write(`${JSON.stringify(rollbackWatchdogPolicy(paths, target), null, 2)}\n`)
+      return
+    }
+    if (parsed.booleans.has('--policy-apply')) {
+      const reason = parsed.flags.get('--reason')?.trim() ?? ''
+      if (!reason) throw new Error('watchdog --policy-apply 需要 --reason')
+      const hardTimeoutRaw = parsed.flags.get('--hard-timeout')
+      const hardTimeoutMs = hardTimeoutRaw !== undefined
+        ? parseIntFlag(hardTimeoutRaw, '--hard-timeout', { min: 1000 })
+        : undefined
+      const entry = applyWatchdogPolicyAdjustment(paths, {
+        opId: randomUUID(),
+        author: 'user',
+        reason,
+        ...(hardTimeoutMs !== undefined ? { hardTimeoutMs } : {}),
+      })
+      process.stdout.write(`${JSON.stringify(entry, null, 2)}\n`)
+      return
+    }
+    const observer = parsed.booleans.has('--observe') ? new IndependentWatchdog(paths) : null
     const inspect = () => observer ? observer.inspectOnce(parsed.flags.get('--ticket')) : runWatchdogOnce(homeOverride)
     const once = parsed.booleans.has('--once')
     if (once) {
@@ -882,16 +1036,17 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
     const foregroundRevision = parseIntFlag(parsed.flags.get('--revision') ?? '', '--revision', { min: 0 })
     const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
+    const preauthId = parsed.flags.get('--preauth')?.trim()
     const reportRef = parsed.flags.get('--report')
     const instructions = parsed.flags.get('--text')
-    if (command === 'trial' && (!authorized || !instructions?.trim() || !reportRef)) {
-      throw new Error('试修需要明确指定 --allow、--report 与 --text')
+    if (command === 'trial' && ((!authorized && !preauthId) || !instructions?.trim() || !reportRef)) {
+      throw new Error('试修需要明确指定 --allow 或 --preauth，并附带 --report 与 --text')
     }
     const result = await fetch(`http://127.0.0.1:${conn.port}/router/foreground`, {
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conn.authToken },
       body: JSON.stringify({ id, surface, workspace, clientSessionId, foregroundRevision,
-        action: command, authorized, reportRef, instructions, opId: randomUUID() }),
+        action: command, authorized, ...(preauthId ? { preauthId } : {}), reportRef, instructions, opId: randomUUID() }),
     })
     const data = await result.json() as { error?: string }
     if (!result.ok) throw new Error(data.error ?? '前台操作失败')
@@ -1042,6 +1197,36 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     return
   }
 
+  if (command === 'spawn-subtask') {
+    const parentTicketId = parsed.positionals[0] ?? parsed.flags.get('--parent') ?? ''
+    const title = parsed.flags.get('--title') ?? ''
+    const instructions = parsed.flags.get('--text') ?? ''
+    if (!parentTicketId || !title || !instructions) {
+      throw new Error('spawn-subtask 需要 <parentTicketId>、--title 与 --text')
+    }
+    const priorityRaw = parsed.flags.get('--priority')
+    const budgetRaw = parsed.flags.get('--budget')
+    const complexity = parsed.flags.get('--complexity')
+    const modeRaw = parsed.flags.get('--mode')
+    const roleRaw = parsed.flags.get('--role')
+    const workspace = parsed.flags.get('--workspace')
+    const result = await callRouterMcpTool(conn, 'sa_spawn_subtask', {
+      ...foreground(),
+      opId: randomUUID(),
+      parentTicketId,
+      title,
+      instructions,
+      ...(modeRaw ? { mode: parseAccessMode(modeRaw) } : {}),
+      ...(roleRaw ? { role: parseAgentRole(roleRaw) } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(priorityRaw !== undefined ? { priority: parseIntFlag(priorityRaw, '--priority', { min: -10, max: 100 }) } : {}),
+      ...(budgetRaw !== undefined ? { budgetTokens: parseIntFlag(budgetRaw, '--budget', { min: 1 }) } : {}),
+      ...(complexity ? { complexity } : {}),
+    })
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return
+  }
+
   if (command === 'pause' || command === 'cancel' || command === 'resume') {
     const id = parsed.positionals[0]
     if (!id) throw new Error(`${command} 需要提供 <ticketId>`)
@@ -1062,6 +1247,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       opId: randomUUID(),
       attentionId,
       ...(allow || deny ? { allow } : {}),
+      ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
       ...(reply !== undefined ? { reply } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)

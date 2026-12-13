@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path'
 import { key } from '../vendor/deepseek/core/index.ts'
 import { LOCAL_SOURCE_KINDS, type LocalSourceConfig } from './contracts.ts'
 import type { Domain } from './domain.ts'
+import { scanAndRedactSecrets } from './privacy-guard.ts'
 
 type EventInput = Record<string, unknown>
 type Result = Omit<ReturnType<Domain['ingestEvent']>, 'route'> & {
@@ -91,9 +92,10 @@ function draft(domain: Domain, receipt: Receipt, ticketId: string, kind: LocalSo
         && domain.store.getDoc<string>('assessment_review', eventId) !== t.id)) {
     throw new Error('草稿需要与事件关联的已完成只读报告')
   }
-  const body = kind === 'chat'
+  const rawBody = kind === 'chat'
     ? t.summary.replace(/\s+/g, ' ').slice(0, 100)
     : ['背景　' + t.title, '核对结果　' + t.summary, '依据　' + receipt.eventRef + ' · ' + t.refs.report].join('\n')
+  const body = scanAndRedactSecrets(rawBody).redacted
   return { delivery: 'local_only' as const, body, reportRef: t.refs.report }
 }
 

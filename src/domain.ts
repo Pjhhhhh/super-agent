@@ -71,6 +71,7 @@ import {
 } from './subtasks.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
+import { selectRoleModel } from './model-router.ts'
 
 interface Trial {
   readonly reviewId: string
@@ -894,11 +895,12 @@ export class Domain {
     reportRef: string
     instructions: string
     authorized: boolean
+    preauthId?: string
     foregroundRevision?: number
     workspace: string
     channel: ChannelContext
   }): Promise<TicketView> {
-    if (input.authorized !== true) throw new Error('试修需要用户明确授权')
+    if (input.authorized !== true && !input.preauthId?.trim()) throw new Error('试修需要用户明确授权或有效预授权规则')
     requiredText(input.instructions, '试修范围')
     requiredText(input.channel?.clientSessionId, '前台会话')
     const workspace = this.normalizeWorkspace(input.workspace)
@@ -938,6 +940,12 @@ export class Domain {
           throw new Error('该预查报告已授权其他试修')
         }
         return previous
+      }
+      if (input.authorized !== true && input.preauthId?.trim()) {
+        const reviewEvent = this.getEventRecord(review.eventId)
+        const trigger = reviewEvent?.triggerId ? this.store.triggers.get(reviewEvent.triggerId) : undefined
+        const source = trigger?.source ?? reviewEvent?.source ?? 'event'
+        consumeTrialPreauth(this.store, { id: input.preauthId.trim(), workspace, source }, this.now())
       }
       const eventId = key('trial', trial.reportRef)
       this.saveEventRecord({ id: eventId, source: 'user', workspace, at: this.now(),
@@ -1372,12 +1380,27 @@ export class Domain {
     return { parent, children, activeCount, failed, reports, tokenUsage }
   }
 
-  private resolveRoleModel(poolKey: PoolKey, role: AgentRole): RoleModel {
+  private resolveRoleModel(poolKey: PoolKey, role: AgentRole, row?: TicketIndexRow): RoleModel {
     const roles = this.settings.pools[poolKey].roles
-    if (role === 'router') return roles.router
-    if (role === 'reviewer') return roles.reviewer ?? roles.worker
-    if (role === 'watchdog') return roles.watchdog
-    return roles.worker
+    const baseModel = role === 'router' ? roles.router
+      : role === 'reviewer' ? (roles.reviewer ?? roles.worker)
+      : role === 'watchdog' ? roles.watchdog
+      : roles.worker
+    if (!row) return baseModel
+    const meta = getTicketMeta(this.store, row.id)
+    const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
+    const decision = selectRoleModel({
+      role,
+      complexity: meta.complexity ?? 'standard',
+      baseModel,
+      failedAttempts: row.gateRetries,
+      spentTokens: tokenUsage?.totalTokens ?? null,
+      budgetTokens: meta.budgetTokens ?? null,
+    })
+    if (!decision.allowed) {
+      throw new Error(decision.reason)
+    }
+    return decision.selected
   }
 
   private buildLaunchInstructions(row: TicketIndexRow, dependencyReports: Record<string, string>): string {
@@ -1452,7 +1475,7 @@ export class Domain {
         ticketId: row.id,
         poolKey: row.poolKey,
         ctx,
-        roleModel: this.resolveRoleModel(row.poolKey, row.role),
+        roleModel: this.resolveRoleModel(row.poolKey, row.role, row),
       }
     })
   }

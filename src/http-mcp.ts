@@ -65,6 +65,8 @@ import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { ingestLocalSource } from './local-source.ts'
 import { decisionMemoryTool, callDecisionMemory } from './decision-memory.ts'
 import { outboxWorkspace } from './store.ts'
+import { getDeliveryAudit } from './delivery-audit.ts'
+import { IndependentWatchdog } from './independent-watchdog.ts'
 import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.ts'
 
 interface JsonRpcRequest {
@@ -323,9 +325,21 @@ const ROUTER_TOOLS = [
         foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
         attentionId: { type: 'string' },
         allow: { type: 'boolean' },
+        scope: { type: 'string', enum: ['once'] },
         reply: { type: 'string' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'sa_diagnose',
+    description: '只读调用独立 Watchdog 解释指定工单卡住原因与纠偏建议',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string' },
       },
     },
   },
@@ -566,6 +580,10 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     holdsSlot: ticket.holdsSlot,
     dependencies: ticket.dependencies,
     waitReason: ticket.waitReason,
+    ...(ticket.queueReason !== undefined ? { queueReason: ticket.queueReason } : {}),
+    ...(ticket.priority !== undefined ? { priority: ticket.priority } : {}),
+    ...(ticket.parentTicketId !== undefined ? { parentTicketId: ticket.parentTicketId } : {}),
+    ...(ticket.childTicketIds !== undefined ? { childTicketIds: ticket.childTicketIds } : {}),
     summary: ticket.summary ? truncateText(ticket.summary, 300) : null,
     tokenUsage: ticket.tokenUsage,
     updatedAt: ticket.updatedAt,
@@ -613,6 +631,10 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
       ...(obj.isolateWorktree !== undefined ? { isolateWorktree: obj.isolateWorktree } : {}),
       ...(gitDeliveryMode !== undefined ? { gitDeliveryMode } : {}),
       ...(threads !== undefined ? { threads } : {}),
+      ...(typeof obj.priority === 'number' && Number.isFinite(obj.priority) ? { priority: obj.priority } : {}),
+      ...(typeof obj.budgetTokens === 'number' && Number.isFinite(obj.budgetTokens) ? { budgetTokens: obj.budgetTokens } : {}),
+      ...(obj.complexity === 'simple' || obj.complexity === 'standard' || obj.complexity === 'complex'
+        ? { complexity: obj.complexity } : {}),
     }
   })
 }
@@ -1501,6 +1523,34 @@ export class CoordinatorServer {
       }
       return
     }
+    if (urlPath === '/watchdog/explain' && req.method === 'GET') {
+      if (!this.verifyRouterAuth(req, res)) return
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const ticketId = reqUrl.searchParams.get('ticket')?.trim() ?? ''
+      if (!ticketId) {
+        sendJson(res, 400, { error: '缺少 ticket 参数' })
+        return
+      }
+      const explanation = await new IndependentWatchdog(this.paths).explainTicket(ticketId)
+      sendJson(res, 200, explanation)
+      return
+    }
+    if (urlPath === '/router/delivery-audit' && req.method === 'GET') {
+      if (!this.verifyRouterAuth(req, res)) return
+      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const outboxId = reqUrl.searchParams.get('outboxId')?.trim() ?? ''
+      if (!outboxId) {
+        sendJson(res, 400, { error: '缺少 outboxId 参数' })
+        return
+      }
+      const audit = getDeliveryAudit(this.domain.store, outboxId)
+      if (!audit) {
+        sendJson(res, 404, { error: '未找到投递审计记录' })
+        return
+      }
+      sendJson(res, 200, audit)
+      return
+    }
     if (urlPath === '/healthz' && req.method === 'GET') {
       sendJson(res, 200, { ok: true, port: this.boundPort, pid: process.pid })
       return
@@ -2204,6 +2254,7 @@ export class CoordinatorServer {
           id, opId: String(body.opId ?? ''), channel: { surface, clientSessionId }, workspace,
           reportRef: String(body.reportRef ?? ''), instructions: String(body.instructions ?? ''),
           foregroundRevision: Number(body.foregroundRevision ?? 0), authorized: body.authorized === true,
+          ...(typeof body.preauthId === 'string' && body.preauthId.trim() ? { preauthId: body.preauthId.trim() } : {}),
         })
         await this.scheduleDispatch()
         return sendJson(res, 200, compactTicketForRouter(started))
@@ -2838,6 +2889,16 @@ export class CoordinatorServer {
       }
     }
 
+    if (name === 'sa_diagnose') {
+      const id = String(args.id ?? '').trim().toUpperCase()
+      if (!/^T-\d+$/.test(id)) throw new Error('sa_diagnose 需要有效的工单编号')
+      const explanation = await new IndependentWatchdog(this.paths).explainTicket(id)
+      return {
+        content: [{ type: 'text', text: JSON.stringify(explanation) }],
+        structuredContent: explanation,
+      }
+    }
+
     if (name === 'sa_resolve_attention') {
       this.resolveSessionChannel(session, args)
       const attentionId = String(args.attentionId ?? '')
@@ -2852,6 +2913,7 @@ export class CoordinatorServer {
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         attentionId,
         ...(typeof args.allow === 'boolean' ? { allow: args.allow } : {}),
+        ...(args.scope === 'once' ? { scope: 'once' as const } : {}),
         ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
       })
       respond?.({allow:args.allow === true, ...(typeof args.reply === 'string' ? {reply:args.reply} : {})})

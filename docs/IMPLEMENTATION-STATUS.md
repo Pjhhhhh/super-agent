@@ -40,11 +40,23 @@
 
 ## 3. 历史故障基线复验
 
-- **A/01–A/04、B/05–B/08、C/09–C/10、D/11、E/12**：全部保留并在 `npm run verify:isolated`（**181/181**）中持续通过。
+- **A/01–A/04、B/05–B/08、C/09–C/10、D/11、E/12**：全部保留并在 `npm run verify:isolated`（**184/184**）中持续通过。
 - **T-10 / T-11**：仅在隔离副本与模拟宿主中复验通过，未操作正式工单 T-10 / T-11。
 
-## 4. 最终验证记录
+## 4. 真实入口验收与接线修复
 
-- **隔离回归**：`cd .scratch/sa-full && npm run verify:isolated`（`tsc --noEmit` 退出 0，`tests 181 / pass 181 / fail 0 / cancelled 0 / skipped 0`）。
-- **离线真实二进制协议**：`SA_NATIVE_CODEX_BIN=/Users/pjh/.local/bin/codex SA_NATIVE_AGY_BIN=/Users/pjh/.local/bin/agy node --import tsx --test verification/native-codex.test.ts verification/native-agy.test.ts`（2/2 通过）。
-- **本地基准**：`npm run benchmark:local`（退出 0，各组 `unfinished: 0, undelivered: 0, repeated: 0, misrouted: 0, overDeadline: 0`）。
+- 新增端到端验收：`verification/real-entrypoint-acceptance.test.ts`（已接入 `verification/e2e.ts`），经真实 CLI、HTTP、MCP、Hook 子进程验证：
+  - `src/cli.ts`：`spawn-subtask`、`preauth grant|list|revoke`、`trial --preauth`、`watchdog --explain|--policy-apply|--policy-history|--rollback`、`a2a delegate|accept|progress|attention|answer|complete|revoke|audit`、`approve --once-approval`。
+  - `src/http-mcp.ts`：新增 `sa_diagnose`、`GET /watchdog/explain`、`GET /router/delivery-audit`；`compactTicketForRouter()` 透传 `queueReason` / `priority` / `parentTicketId` / `childTicketIds`；`sa_resolve_attention` 支持 `scope: 'once'`；`/router/foreground` `trial` 转发 `preauthId`；`parseTaskInputs()` 转发 `priority` / `budgetTokens` / `complexity`。
+  - `bin/auto-route-hook.mjs`：新增 `为什么卡住 T-xx` / `查看原因 T-xx` 调用 `GET /watchdog/explain`，并验证 `pause_requested` 阶段拒绝提前 `恢复`、静默落定 `paused` 后允许 `恢复`。
+  - `src/domain.ts`：`startTrial()` 接线 `preauthId` 预授权消费；`resolveRoleModel()` 接线 `selectRoleModel()` 与 Token 预算超限阻断 `beginLaunch()`。
+  - `src/inbox.ts`：向 Coordinator 上报 `deliveryStages`（`nativeCompletedAt` / `foregroundVisibleAt`，`userReadAt` 诚实保持 `null`）。
+  - `src/decision-memory.ts` / `src/local-source.ts`：长期记忆保存前 `assertNoSecrets()` 强拦截，本地草稿 `draft()` 经 `scanAndRedactSecrets()` 自动脱敏。
+- 已移除 `.scratch/sa-full/node_modules` 临时符号链接，依赖向上解析正常。
+
+## 5. 最终验证记录
+
+- **隔离回归**：`cd .scratch/sa-full && npm run verify:isolated`（`tsc --noEmit` 退出 0，`tests 184 / pass 184 / fail 0 / cancelled 0 / skipped 0`，耗时 `41230ms`）。
+- **离线真实二进制协议**：`SA_NATIVE_CODEX_BIN=/Users/pjh/.local/bin/codex SA_NATIVE_AGY_BIN=/Users/pjh/.local/bin/agy node --import tsx --test verification/native-codex.test.ts verification/native-agy.test.ts`（2/2 通过：`Antigravity ACP Server 1.5.29`、真实 `codex app-server`）。
+- **本地基准**：`npm run benchmark:local`（退出 0，四组各 5 轮均 `unfinished: 0, undelivered: 0, repeated: 0, misrouted: 0, overDeadline: 0`）。
+- **临时目录与边界核对**：`/tmp/sa-501-*` `TMP_BEFORE=915` → `TMP_AFTER=915`（零新增泄漏）；`vendor/deepseek/core/` 与 `4f44854` 零差异；正式 Mac `auto-route-policy.json` 保持版本 7、`defaultMode: "passthrough"`。

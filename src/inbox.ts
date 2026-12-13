@@ -77,9 +77,19 @@ async function subscribe(
         await options.display(items)
         for (const item of items) displayed.add(item.id)
       }
+      const completedAt = new Date().toISOString()
       const receipt = await fetch(base + '/router/heartbeat', {
         method: 'POST', headers, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]),
-        body: JSON.stringify({ surface, clientSessionId, workspace, ackOutbox: [delivery.ackId] }),
+        body: JSON.stringify({
+          surface,
+          clientSessionId,
+          workspace,
+          ackOutbox: [delivery.ackId],
+          deliveryStages: {
+            nativeCompletedAt: completedAt,
+            foregroundVisibleAt: completedAt,
+          },
+        }),
       })
       const ack = await receipt.json() as { acknowledged?: number }
       if (!receipt.ok || !ack.acknowledged) throw new Error('前台确认已失效，请按消息编号核对')

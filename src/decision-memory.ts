@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path'
 import { key } from '../vendor/deepseek/core/index.ts'
 import type { ChannelContext } from './contracts.ts'
 import type { Domain } from './domain.ts'
+import { assertNoSecrets } from './privacy-guard.ts'
 
 export const decisionMemoryTool = {
   name: 'sa_memory',
@@ -200,6 +201,8 @@ export function callDecisionMemory(
     const resolvedText = (action === 'revoke' || action === 'forget')
       ? null
       : text ?? current?.text ?? null
+    if (topic) assertNoSecrets(topic, '长期决定主题')
+    if (resolvedText) assertNoSecrets(resolvedText, '长期决定内容')
     const expiresAt = (action === 'revoke' || action === 'forget') ? null : until ?? current?.expiresAt ?? null
     if (expiresAt && expiresAt <= now) throw new Error('有效期已过，请明确新的有效期')
     const revision = (current?.revision ?? 0) + 1
