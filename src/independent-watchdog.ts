@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { TicketStatus } from './contracts.ts'
 import type { SuperAgentPaths } from './paths.ts'
@@ -157,6 +158,93 @@ function readSnapshot(path: string, ticketId: string | undefined, now: number, w
   }
 }
 
+export interface WatchdogPolicyEntry {
+  readonly version: number
+  readonly opId: string
+  readonly author: string
+  readonly reason: string
+  readonly hardTimeoutMs: number
+  readonly wakeGraceMs: number
+  readonly at: string
+  readonly rolledBackFrom?: number
+}
+
+function watchdogPolicyHistoryPath(paths: SuperAgentPaths): string {
+  return paths.homeDir + '/watchdog-policy-history.json'
+}
+
+export function listWatchdogPolicyHistory(paths: SuperAgentPaths): WatchdogPolicyEntry[] {
+  const file = watchdogPolicyHistoryPath(paths)
+  if (!existsSync(file)) return []
+  return JSON.parse(readFileSync(file, 'utf8')) as WatchdogPolicyEntry[]
+}
+
+export function applyWatchdogPolicyAdjustment(
+  paths: SuperAgentPaths,
+  input: {
+    readonly opId: string
+    readonly author: string
+    readonly reason: string
+    readonly hardTimeoutMs?: number
+    readonly wakeGraceMs?: number
+    readonly rolledBackFrom?: number
+  },
+): WatchdogPolicyEntry {
+  const history = listWatchdogPolicyHistory(paths)
+  const existing = history.find(e => e.opId === input.opId)
+  if (existing) return existing
+  const prev = history.at(-1)
+  const entry: WatchdogPolicyEntry = {
+    version: (prev?.version ?? 0) + 1,
+    opId: input.opId,
+    author: input.author,
+    reason: input.reason,
+    hardTimeoutMs: input.hardTimeoutMs ?? prev?.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS,
+    wakeGraceMs: input.wakeGraceMs ?? prev?.wakeGraceMs ?? DEFAULT_WAKE_GRACE_MS,
+    at: new Date().toISOString(),
+    ...(input.rolledBackFrom !== undefined ? { rolledBackFrom: input.rolledBackFrom } : {}),
+  }
+  const file = watchdogPolicyHistoryPath(paths)
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  writeFileSync(file, JSON.stringify([...history, entry], null, 2) + '\n', { mode: 0o600 })
+  chmodSync(file, 0o600)
+  return entry
+}
+
+export function rollbackWatchdogPolicy(paths: SuperAgentPaths, targetVersion: number): WatchdogPolicyEntry {
+  const history = listWatchdogPolicyHistory(paths)
+  const target = history.find(e => e.version === targetVersion)
+  if (!target) throw new Error(`找不到 Watchdog 策略版本 v${targetVersion}`)
+  return applyWatchdogPolicyAdjustment(paths, {
+    opId: `rollback-${targetVersion}-${Date.now()}`,
+    author: 'user',
+    reason: `回滚至版本 v${targetVersion}`,
+    hardTimeoutMs: target.hardTimeoutMs,
+    wakeGraceMs: target.wakeGraceMs,
+    rolledBackFrom: history.at(-1)?.version,
+  })
+}
+
+function inspectInfrastructure(db: DatabaseSync, paths: SuperAgentPaths, now: number) {
+  const activeIds = new Set(
+    (db.prepare("SELECT id FROM sa_ticket_index WHERE status NOT IN ('completed', 'cancelled', 'failed')").all() as Array<{ id: string }>)
+      .map(r => r.id),
+  )
+  const orphanedLeases = (db.prepare('SELECT ticket_id AS ticketId, workspace_dir AS workspaceDir, dirty FROM sa_lease').all() as Array<{ ticketId: string; workspaceDir: string; dirty: number }>)
+    .filter(l => !activeIds.has(l.ticketId))
+    .map(l => ({ ticketId: l.ticketId, workspaceDir: l.workspaceDir, dirty: l.dirty === 1 }))
+  const staleCutoff = new Date(now - DEFAULT_HARD_TIMEOUT_MS).toISOString()
+  const staleOutbox = (db.prepare("SELECT id, ticket_id AS ticketId, created_at AS createdAt FROM sa_outbox WHERE status='pending' AND created_at < ?").all(staleCutoff) as Array<{ id: string; ticketId: string | null; createdAt: string }>)
+  let orphanedWorktrees: string[] = []
+  if (existsSync(paths.worktreeDir)) {
+    orphanedWorktrees = readdirSync(paths.worktreeDir).filter(name => {
+      if (name.startsWith('.')) return false
+      return ![...activeIds].some(id => name.includes(id))
+    })
+  }
+  return { orphanedWorktrees, orphanedLeases, staleOutbox }
+}
+
 export class IndependentWatchdog {
   constructor(private readonly paths: SuperAgentPaths, private readonly options: ObservationOptions = {}) {}
 
@@ -168,12 +256,53 @@ export class IndependentWatchdog {
     const now = (this.options.now ?? Date.now)()
     const report = { mode: 'observe', checkedAt: new Date(now).toISOString(), coordinator }
     try {
-      return { ...report, ...readSnapshot(this.paths.dbPath, ticketId, now, wakeTime) }
+      const snapshot = readSnapshot(this.paths.dbPath, ticketId, now, wakeTime)
+      const db = new DatabaseSync(this.paths.dbPath, { readOnly: true, timeout: 250 })
+      try {
+        const infrastructure = inspectInfrastructure(db, this.paths, now)
+        return { ...report, ...snapshot, infrastructure }
+      } finally {
+        db.close()
+      }
     } catch (error) {
       // Even a locked or unavailable ledger must not hide Coordinator failure.
       const code = (error as { errcode?: number }).errcode
       return { ...report, ledger: 'unavailable', sqliteCode: code ?? null, tickets: [],
         reason: '无法读取账本，工单状态未知' }
+    }
+  }
+
+  async explainTicket(ticketId: string) {
+    const normalizedId = ticketId.trim().toUpperCase()
+    const snapshot = await this.inspectOnce(normalizedId)
+    const entry = snapshot.tickets[0]
+    if (!entry) {
+      return {
+        ticketId: normalizedId,
+        found: false,
+        status: 'unknown',
+        reason: '账本中未找到该工单或账本不可读',
+        recommendation: 'request_reconcile',
+        evidenceRefs: [] as string[],
+      }
+    }
+    const evidenceRefs: string[] = [`ticket:${entry.ticketId}`]
+    if (entry.assignmentId) evidenceRefs.push(`assignment:${entry.assignmentId}`)
+    const recommendation =
+      entry.signal === 'repeated' ? 'switch_model' :
+      entry.signal === 'requirements_changed' ? 'replan' :
+      entry.signal === 'stalled' || entry.signal === 'needs_reconcile' ? 'request_reconcile' :
+      entry.signal === 'waiting' ? 'notify_user' : 'continue_observe'
+    return {
+      ticketId: entry.ticketId,
+      found: true,
+      status: entry.status,
+      signal: entry.signal,
+      reason: entry.reason,
+      ageMs: entry.ageMs,
+      coordinatorState: snapshot.coordinator.state,
+      recommendation,
+      evidenceRefs,
     }
   }
 }
