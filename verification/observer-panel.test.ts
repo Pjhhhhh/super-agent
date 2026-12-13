@@ -465,6 +465,7 @@ test('5. 面板 SEP-1865 握手、(surface, workspace) 过滤、--all、无目�
 
       const noWs = await submitTicket(sseClient, { surface: 'agy-app', clientSessionId: 'tab-panel', title: '无目录调研', workspace: NO_WORKSPACE })
       const withWs = await submitTicket(sseClient, { surface: 'agy-app', clientSessionId: 'tab-panel', title: '有目录写入', workspace: repo, mode: 'write' })
+      await coordinator.runDispatchTick()
       const cliTicket = await submitTicket(await openMcpClient(coordinator), { surface: 'agy-cli', clientSessionId: 'cli-1', title: 'CLI 无目录单', workspace: NO_WORKSPACE })
       assert.equal(noWs.workspace, NO_WORKSPACE)
 

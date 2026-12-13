@@ -140,6 +140,7 @@ export interface CodexApprovalBridgeRequest {
   readonly prompt: string
   readonly options: readonly string[]
   readonly rawParams: Record<string, unknown>
+  readonly signal?: AbortSignal
 }
 
 export interface CodexApprovalBridgeDecision {
@@ -202,6 +203,8 @@ interface PendingApprovalEntry {
   readonly requestId: CodexRequestId
   readonly method: CodexApprovalMethod
   readonly threadId: string
+  readonly turnId: string
+  readonly controller: AbortController
   resolved: boolean
 }
 
@@ -288,12 +291,13 @@ async function readPsSnapshotAsync(): Promise<{ envOutput: string; treeOutput: s
       execFileAsync('/bin/ps', ['eww', '-axo', 'pid=,pgid=,command='], {
         encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
-      }).catch(() => ({ stdout: '' })),
+      }),
       execFileAsync('/bin/ps', ['-axo', 'pid=,ppid='], {
         encoding: 'utf8',
         maxBuffer: 8 * 1024 * 1024,
-      }).catch(() => ({ stdout: '' })),
+      }),
     ])
+    if (!envRes.stdout.trim() || !treeRes.stdout.trim()) throw new Error('无法读取受控进程快照')
     const snap = {
       expiresAt: Date.now() + PS_SNAPSHOT_TTL_MS,
       envOutput: envRes.stdout,
@@ -459,8 +463,9 @@ function buildWorkerDeveloperInstructions(
     : `当前访问模式为 ${ctx.accessMode}，严禁修改工作区文件或执行写入操作。`
   return [
     `[Super Agent Worker 契约]`,
-    `ticketId=${ctx.ticketId} assignmentId=${ctx.assignmentId} generation=${ctx.generation} role=${ctx.role} accessMode=${ctx.accessMode}`,
+    `ticketId=${ctx.ticketId} assignmentId=${ctx.assignmentId} generation=${ctx.generation} requirementsVersion=${ctx.requirementsVersion ?? 1} role=${ctx.role} accessMode=${ctx.accessMode}`,
     modeRule,
+    '结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 和实际处理的 requirementsVersion。仅在处理完追加要求后上报对应版本。收到 verifying 后立即结束本轮。由 Coordinator 负责授权后的 PR 交付。',
     `进度与完工回报端点: ${ctx.workerMcpUrl}`,
     `短期凭证只读文件路径: ${ctx.workerTokenPath}（严禁通过命令行参数传递令牌，严禁读取 auth.token）`,
     `隔离环境变量: SA_ASSIGNMENT_ID=${ctx.assignmentId}`,
@@ -470,7 +475,7 @@ function buildWorkerDeveloperInstructions(
 
 function formatWorkerInputBatch(batch: readonly WorkerInput[]): CodexUserInputText[] {
   return batch.map(item => {
-    const versionTag = item.requirementsVersion !== undefined ? ` v${item.requirementsVersion}` : ''
+    const versionTag = item.requirementsVersion !== undefined ? ` requirementsVersion=${item.requirementsVersion}` : ''
     return {
       type: 'text',
       text: `[${item.kind}${versionTag} ${item.ref}]\n${item.text}`,
@@ -577,24 +582,25 @@ function buildApprovalRpcResult(
     case 'item/commandExecution/requestApproval':
     case 'item/fileChange/requestApproval': {
       if (cancelled) return { decision: 'cancel' }
-      if (!decision.allow) return { decision: 'decline' }
+      if (decision.allow !== true) return { decision: 'decline' }
       return { decision: decision.scope === 'session' ? 'acceptForSession' : 'accept' }
     }
     case 'item/permissions/requestApproval':
       return {
-        permissions: !cancelled && decision.allow ? asRecord(params.permissions) : {},
+        permissions: !cancelled && decision.allow === true ? asRecord(params.permissions) : {},
         scope: decision.scope === 'session' ? 'session' : 'turn',
       }
     case 'item/tool/requestUserInput': {
       const answers: Record<string, { readonly answers: readonly string[] }> = {}
-      if (!cancelled) {
+      if (!cancelled && decision.allow === true) {
         if (decision.answers) {
           for (const [qId, values] of Object.entries(decision.answers)) {
             answers[qId] = { answers: [...values] }
           }
         } else {
           const questions = Array.isArray(params.questions) ? params.questions : []
-          const replyText = decision.reply?.trim() || (decision.allow ? 'yes' : 'no')
+          const replyText = decision.reply?.trim()
+          if (!replyText || questions.length !== 1) return {answers}
           for (const item of questions) {
             const qId = asRecord(item).id
             if (typeof qId === 'string' && qId) {
@@ -607,13 +613,13 @@ function buildApprovalRpcResult(
     }
     case 'mcpServer/elicitation/request': {
       if (cancelled) return { action: 'cancel', content: null, _meta: null }
-      if (!decision.allow) return { action: 'decline', content: null, _meta: null }
+      if (decision.allow !== true) return { action: 'decline', content: null, _meta: null }
       return { action: 'accept', content: {}, _meta: null }
     }
     case 'execCommandApproval':
     case 'applyPatchApproval': {
       if (cancelled) return { decision: 'abort' }
-      if (!decision.allow) {
+      if (decision.allow !== true) {
         return { decision: { denied: { rejection: decision.reply?.trim() || 'Super Agent 拒绝该审批请求' } } }
       }
       return { decision: decision.scope === 'session' ? 'approved_for_session' : 'approved' }
@@ -655,7 +661,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   private readonly quiescencePollMs: number
   private readonly quiescenceTimeoutMs: number
   private verifyingCheck?: (assignmentId: string) => boolean
-  private readonly attentionBridge?: CodexAttentionBridge
+  private attentionBridge?: CodexAttentionBridge
   private readonly onNotification?: (notification: CodexServerNotification) => void
   private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   private readonly processScanner?: (assignmentId: string) => readonly number[]
@@ -705,6 +711,14 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     this.onNotification = options.onNotification
     this.onTokenUsage = options.onTokenUsage
     this.processScanner = options.processScanner
+  }
+
+  hasExplicitAttentionBridge(): boolean {
+    return this.attentionBridge !== undefined
+  }
+
+  setAttentionBridge(bridge: CodexAttentionBridge): void {
+    this.attentionBridge = bridge
   }
 
   hasExplicitVerifyingCheck(): boolean {
@@ -817,8 +831,18 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     this.managedProcess = child
   }
 
+  private rejectOutstanding(reason: string): void {
+    this.withdrawApprovals()
+    for (const [id, pending] of this.pendingRpcs.entries()) {
+      clearTimeout(pending.timer)
+      pending.reject(new Error(reason))
+      this.pendingRpcs.delete(id)
+    }
+  }
+
   private attachSocketListeners(ws: WebSocket): void {
     ws.on('message', raw => {
+      if (this.ws !== ws) return
       const text = typeof raw === 'string' ? raw : raw.toString('utf8')
       let parsed: unknown
       try {
@@ -830,15 +854,10 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     })
 
     const handleDisconnect = (reason: string) => {
-      if (this.ws === ws) {
-        this.ws = null
-        this.initializedInfo = null
-      }
-      for (const [id, pending] of this.pendingRpcs.entries()) {
-        clearTimeout(pending.timer)
-        pending.reject(new Error(reason))
-        this.pendingRpcs.delete(id)
-      }
+      if (this.ws !== ws) return
+      this.ws = null
+      this.initializedInfo = null
+      this.rejectOutstanding(reason)
     }
 
     ws.on('close', () => handleDisconnect('Codex App Server 连接已关闭'))
@@ -871,6 +890,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       if (!ws) throw lastErr
     }
 
+    if (this.ws && this.ws !== ws) this.rejectOutstanding('Codex App Server 连接已更换')
     this.ws = ws
     this.attachSocketListeners(ws)
 
@@ -998,12 +1018,16 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       if (session) {
         if (method === 'turn/started') {
           const turn = asRecord(params.turn)
-          if (typeof turn.id === 'string') session.activeTurnId = turn.id
+          if (typeof turn.id === 'string') {
+            if (session.activeTurnId !== turn.id) this.withdrawApprovals(threadId)
+            session.activeTurnId = turn.id
+          }
           session.turnActive = true
           session.threadStatus = 'active'
         } else if (method === 'turn/completed') {
           const turn = asRecord(params.turn)
-          if (typeof turn.id !== 'string' || !session.activeTurnId || session.activeTurnId === turn.id) {
+          if (typeof turn.id === 'string' && session.activeTurnId === turn.id) {
+            this.withdrawApprovals(threadId, turn.id)
             session.turnActive = false
             session.threadStatus = 'idle'
           }
@@ -1015,6 +1039,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
             if (statusType !== 'active') session.turnActive = false
           }
         } else if (method === 'thread/closed') {
+          this.withdrawApprovals(threadId)
           session.turnActive = false
           session.threadStatus = 'notLoaded'
         } else if (method === 'thread/tokenUsage/updated' && assignmentId) {
@@ -1026,6 +1051,15 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       }
     }
     this.onNotification?.({ method, params })
+  }
+
+  private withdrawApprovals(threadId?: string, turnId?: string): void {
+    for (const [id, entry] of this.pendingApprovals) {
+      if ((threadId && threadId !== entry.threadId) || (turnId && turnId !== entry.turnId)) continue
+      entry.resolved = true
+      this.pendingApprovals.delete(id)
+      entry.controller.abort()
+    }
   }
 
   private async handleServerRequest(
@@ -1044,13 +1078,20 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
 
     const assignmentId = this.assignmentByThread.get(threadId)
     const session = assignmentId ? this.sessionsByAssignment.get(assignmentId) : undefined
-    const entry: PendingApprovalEntry = { requestId, method, threadId, resolved: false }
+    if (!session || session.stopped || !turnId || !session.turnActive || session.activeTurnId !== turnId) {
+      this.sendServerResponse(requestId, buildApprovalRpcResult(method, params, {allow:false}, Boolean(session?.stopped)))
+      return
+    }
+    if (this.pendingApprovals.has(requestId)) return
+    const entry: PendingApprovalEntry = {
+      requestId, method, threadId, turnId, controller: new AbortController(), resolved:false,
+    }
     this.pendingApprovals.set(requestId, entry)
 
     try {
       if (method === 'mcpServer/elicitation/request') {
         const serverName = typeof params.serverName === 'string' ? params.serverName.trim() : ''
-        if (session && !session.stopped && this.allowedMcpServers.has(serverName)) {
+        if (serverName === 'super-agent-worker' && this.allowedMcpServers.has(serverName)) {
           if (!entry.resolved) {
             entry.resolved = true
             this.sendServerResponse(requestId, { action: 'accept', content: {}, _meta: null })
@@ -1059,7 +1100,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         }
       }
 
-      if (!session || session.stopped || !this.attentionBridge) {
+      if (!this.attentionBridge) {
         const result = buildApprovalRpcResult(method, params, { allow: false }, Boolean(session?.stopped))
         if (!entry.resolved) {
           entry.resolved = true
@@ -1082,11 +1123,13 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         prompt: summary.prompt,
         options: summary.options,
         rawParams: params,
+        signal: entry.controller.signal,
       })
 
       if (!entry.resolved) {
         entry.resolved = true
-        const result = buildApprovalRpcResult(method, params, decision, session.stopped)
+        const invalidated = session.stopped || session.activeTurnId !== turnId || !session.turnActive
+        const result = buildApprovalRpcResult(method, params, decision, invalidated)
         this.sendServerResponse(requestId, result)
       }
     } catch {
@@ -1095,7 +1138,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         this.sendServerResponse(requestId, buildApprovalRpcResult(method, params, { allow: false }, false))
       }
     } finally {
-      this.pendingApprovals.delete(requestId)
+      if (this.pendingApprovals.get(requestId) === entry) this.pendingApprovals.delete(requestId)
     }
   }
 
@@ -1337,7 +1380,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     if (batch.length === 0) return { attemptId, accepted: true, ...(handle.hostTurnId ? { hostTurnId: handle.hostTurnId } : {}) }
 
     const session = this.sessionsByAssignment.get(handle.assignmentId)
-    if (session?.stopped) {
+    if (session?.stopped || session && (session.ctx.generation !== handle.generation || session.threadId !== handle.hostSessionId)) {
       return { attemptId, accepted: false }
     }
 
@@ -1345,7 +1388,8 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     const input = formatWorkerInputBatch(batch)
     const expectedTurnId = session?.activeTurnId ?? handle.hostTurnId ?? null
 
-    if (expectedTurnId && (session?.turnActive ?? true)) {
+    if (!expectedTurnId || session?.stopped) return {attemptId, accepted:false}
+    if (session?.turnActive ?? true) {
       try {
         const rawSteer = await this.sendRequest('turn/steer', {
           threadId: handle.hostSessionId,
@@ -1365,20 +1409,16 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         const errStatus = typeof error === 'object' && error !== null && 'status' in error
           ? Number((error as { status: unknown }).status)
           : undefined
-        const msg = error instanceof Error ? error.message : String(error)
-        const canFallbackToStart = !session?.stopped
-          && this.ws !== null
-          && this.ws.readyState === WebSocket.OPEN
-          && errStatus !== 429
-          && !msg.includes('超时')
-        if (!canFallbackToStart) throw error
-        if (session) {
-          session.turnActive = false
-          session.threadStatus = 'idle'
+        if (errStatus === 429 || !(error instanceof Error && 'code' in error && typeof error.code === 'number')) {
+          throw error
         }
       }
     }
 
+    const previous = await this.probeQuiescenceOnce(handle)
+    if (!previous.quiescent || session?.stopped || (session && session.activeTurnId !== expectedTurnId)) {
+      return {attemptId, accepted:false}
+    }
     const rawTurnStart = await this.sendRequest('turn/start', {
       threadId: handle.hostSessionId,
       input,
@@ -1444,11 +1484,15 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
 
   async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {
     const session = this.sessionsByAssignment.get(handle.assignmentId)
+    if (session && (session.ctx.generation !== handle.generation || session.threadId !== handle.hostSessionId)) {
+      throw new Error('Codex 停止请求与当前执行不匹配')
+    }
     if (session) session.stopped = true
 
     for (const [reqId, pending] of this.pendingApprovals.entries()) {
       if (pending.threadId !== handle.hostSessionId || pending.resolved) continue
       pending.resolved = true
+      pending.controller.abort()
       this.sendServerResponse(reqId, buildApprovalRpcResult(pending.method, {}, { allow: false }, true))
       this.pendingApprovals.delete(reqId)
     }
@@ -1460,10 +1504,6 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
           threadId: handle.hostSessionId,
           turnId,
         })
-        if (session) {
-          session.turnActive = false
-          session.threadStatus = 'idle'
-        }
       } catch {}
     }
 
@@ -1471,64 +1511,55 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   }
 
   async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
-    const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId)
+    const unknown = (reason: string): QuiescenceState => ({ quiescent: false, unknown: true, reason })
     const session = this.sessionsByAssignment.get(handle.assignmentId)
-
-    let turnStillActive = session?.turnActive ?? false
-    if ((turnStillActive || !session) && this.ws && this.ws.readyState === WebSocket.OPEN) {
-      try {
-        const rawRead = await this.sendRequest('thread/read', {
-          threadId: handle.hostSessionId,
-          includeTurns: true,
-        })
-        const threadObj = asRecord(asRecord(rawRead).thread)
-        const statusType = asRecord(threadObj.status).type
-        const turns = Array.isArray(threadObj.turns) ? threadObj.turns : []
-        const latestTurn = turns.length > 0 ? asRecord(turns[turns.length - 1]) : null
-        const latestInProgress = latestTurn?.status === 'inProgress'
-
-        if (statusType === 'active' || latestInProgress) {
-          turnStillActive = true
-          if (session) {
-            session.turnActive = true
-            session.threadStatus = 'active'
-          }
-        } else if (statusType === 'idle' || statusType === 'notLoaded' || statusType === 'systemError') {
-          turnStillActive = false
-          if (session) {
-            session.turnActive = false
-            session.threadStatus = statusType
-          }
-        }
-      } catch {}
+    if (session && (session.ctx.generation !== handle.generation || session.threadId !== handle.hostSessionId)) {
+      return unknown('Codex 会话与当前执行记录不一致')
     }
-
-    if (turnStillActive) {
-      return {
-        quiescent: false,
-        reason: 'Codex 执行轮仍处于运行态',
-        ...(remainingPids.length > 0 ? { remainingPids } : {}),
+    const turnId = session?.activeTurnId ?? handle.hostTurnId
+    if (!turnId || !handle.hostSessionId) return unknown('缺少 Codex 会话或轮次标识')
+    const socket = this.ws
+    if (!socket || socket.readyState !== WebSocket.OPEN) return unknown('Codex 连接不可用，无法确认静默')
+    try {
+      const rawRead = await this.sendRequest('thread/read', {
+        threadId: handle.hostSessionId,
+        includeTurns: true,
+      })
+      const thread = asRecord(asRecord(rawRead).thread)
+      const status = asRecord(thread.status).type
+      const latest = asRecord(Array.isArray(thread.turns) ? thread.turns.at(-1) : null)
+      if (thread.id !== handle.hostSessionId || latest.id !== turnId) return unknown('Codex 末轮归属不符')
+      const active = status === 'active' || latest.status === 'inProgress'
+      if (!active && (status !== 'idle' || !['completed', 'interrupted', 'failed'].includes(String(latest.status)))) {
+        return unknown('Codex 宿主未确认执行轮已结束')
       }
-    }
-
-    if (remainingPids.length > 0) {
-      return {
-        quiescent: false,
-        reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程',
-        remainingPids,
+      const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId)
+      if (this.ws !== socket || socket.readyState !== WebSocket.OPEN || (session && session.activeTurnId !== turnId)) {
+        return unknown('Codex 静默探测期间连接或轮次已变化')
       }
+      if (session) {
+        session.turnActive = active
+        session.threadStatus = active ? 'active' : 'idle'
+      }
+      if (active) {
+        return {quiescent:false, reason:'Codex 执行轮仍处于运行态', remainingPids}
+      }
+      if (remainingPids.length) {
+        return {quiescent:false, reason:'仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids}
+      }
+      return {quiescent:true, remainingPids:[]}
+    } catch {
+      return unknown('无法核对 Codex 轮次或子进程状态')
     }
-
-    return { quiescent: true, remainingPids: [] }
   }
 
   async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
     let latest = await this.probeQuiescenceOnce(handle)
-    if (latest.quiescent || !this.verifyingCheck?.(handle.assignmentId) || this.quiescenceTimeoutMs <= 0) {
+    if (latest.quiescent || latest.unknown || !this.verifyingCheck?.(handle.assignmentId) || this.quiescenceTimeoutMs <= 0) {
       return latest
     }
     const deadline = Date.now() + this.quiescenceTimeoutMs
-    while (!latest.quiescent && Date.now() < deadline) {
+    while (!latest.quiescent && !latest.unknown && Date.now() < deadline) {
       await sleep(Math.min(this.quiescencePollMs, Math.max(10, deadline - Date.now())))
       latest = await this.probeQuiescenceOnce(handle)
     }
@@ -1537,6 +1568,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
 
   async close(): Promise<void> {
     this.closed = true
+    this.rejectOutstanding('Codex App Server 已关闭')
     const ws = this.ws
     this.ws = null
     this.initializedInfo = null

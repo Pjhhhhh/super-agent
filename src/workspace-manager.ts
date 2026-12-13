@@ -4,10 +4,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { Worker } from 'node:worker_threads'
 import {
   NO_WORKSPACE_SCOPE,
   isNoWorkspace,
   type AccessMode,
+  type HostRoutingSettings,
   type LandingGateCheck,
   type LandingGateContext,
   type LandingGateResult,
@@ -73,6 +75,15 @@ export interface AllocateWorktreeOptions {
   readonly baseRef?: string
 }
 
+export interface PrepareWriteRequest {
+  workspaceDir: string
+  ticketId: string
+  generation: number
+  isolate: boolean
+  existing?: AllocatedWorktree
+  otherWrites: {workspaceDir:string, repoCommonDir:string}[]
+}
+
 export interface AllocatedWorktree {
   readonly repoCommonDir: string
   readonly worktreePath: string
@@ -116,6 +127,8 @@ export interface WorkspaceLandingGateOptions {
   readonly workspaceManager?: WorkspaceManager
   readonly requireCleanWorktree?: boolean
   readonly verifyCommands?: readonly (readonly string[])[]
+  readonly verification?: HostRoutingSettings['verification']
+  readonly originalWorkspaceDir?: string | undefined
   readonly commandTimeoutMs?: number
   readonly runCommand?: (command: readonly string[], cwd: string, timeoutMs: number) => Promise<CommandRunResult>
 }
@@ -236,6 +249,20 @@ export class WorkspaceManager {
     this.gitBin = options.gitBin ?? 'git'
     this.now = options.clock ?? (() => new Date().toISOString())
     this.gitTimeoutMs = options.gitTimeoutMs ?? 30_000
+  }
+
+  prepareWrite(request: PrepareWriteRequest): Promise<{
+    workspaceDir:string, repoCommonDir:string, tree?:AllocatedWorktree
+  }> {
+    return new Promise((resolve, reject) => {
+      const options = {paths:this.paths, gitBin:this.gitBin, gitTimeoutMs:this.gitTimeoutMs}
+      const worker = new Worker(new URL('./prepare-worktree.ts', import.meta.url), {
+        workerData:{request, options}, execArgv:[],
+      })
+      worker.once('error', reject)
+      worker.once('message', resolve)
+      worker.once('exit', code => reject(new Error('工作树准备未返回结果，退出码 ' + code)))
+    })
   }
 
   private execGit(args: readonly string[], cwd?: string): string {
@@ -586,6 +613,11 @@ export class WorkspaceManager {
     }
   }
 
+  currentCommit(workspaceDir: string): string | undefined {
+    const result = this.tryExecGit(['-C', workspaceDir, 'rev-parse', '--verify', 'HEAD^{commit}'])
+    return result.ok ? result.stdout.trim() : undefined
+  }
+
   inspectWorktreeStatus(workspaceDir: string): { readonly dirty: boolean; readonly files: readonly string[]; readonly conflicts: readonly string[] } {
     if (isNoWorkspace(workspaceDir)) {
       return { dirty: false, files: [], conflicts: [] }
@@ -621,6 +653,32 @@ async function defaultRunCommand(
   }
 }
 
+function verificationCommands(
+  options: WorkspaceLandingGateOptions, original: WorkspaceInspection, actual: WorkspaceInspection,
+): readonly (readonly string[])[] {
+  const commands = [...options.verifyCommands ?? []]
+  const projectRoot = original.topLevelDir ?? original.workspaceDir
+  const suffix = relative(projectRoot, original.workspaceDir)
+  const roots = new Set([projectRoot, actual.topLevelDir ?? actual.workspaceDir])
+  if (original.isGitRepo && basename(original.repoCommonDir) === '.git') roots.add(dirname(original.repoCommonDir))
+  const keys = new Set([original.repoCommonDir])
+  for (const root of roots) {
+    keys.add(root)
+    let path = root
+    for (const segment of suffix.split('/').filter(Boolean)) {
+      path = join(path, segment)
+      keys.add(path)
+    }
+  }
+  for (const [dir, group] of Object.entries(options.verification ?? {})) {
+    if (keys.has(normalizeExistingOrResolved(dir))) {
+      if (!group.length) throw new Error('项目验收命令为空')
+      commands.push(...group)
+    }
+  }
+  return commands
+}
+
 export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions = {}): LandingGateCheck {
   const manager = options.workspaceManager ?? new WorkspaceManager()
   const runCommand = options.runCommand ?? defaultRunCommand
@@ -639,6 +697,15 @@ export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions 
     }
 
     const inspection = manager.inspectWorkspace(ctx.workspaceDir)
+    const original = options.originalWorkspaceDir ? manager.inspectWorkspace(options.originalWorkspaceDir) : inspection
+    if (original.repoCommonDir !== inspection.repoCommonDir
+      || relative(original.topLevelDir ?? original.workspaceDir, original.workspaceDir)
+        !== relative(inspection.topLevelDir ?? inspection.workspaceDir, inspection.workspaceDir)) {
+      return { passed: false, summary: '验收目录与派单目录的仓库或相对路径不一致' }
+    }
+    const requireClean = options.requireCleanWorktree ?? (ctx.accessMode === 'write')
+    const commit = inspection.isGitRepo ? manager.currentCommit(inspection.workspaceDir) : undefined
+    if (ctx.gitDeliveryMode !== 'local_only' && !commit) return { passed: false, summary: '缺少可核验的 Git 提交' }
     const evidence: unknown[] = []
 
     if (inspection.isGitRepo) {
@@ -663,7 +730,6 @@ export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions 
         }
       }
 
-      const requireClean = options.requireCleanWorktree ?? (ctx.accessMode === 'write')
       if (requireClean && status.dirty) {
         return {
           passed: false,
@@ -673,6 +739,9 @@ export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions 
       }
       evidence.push({
         kind: 'workspace_inspection',
+        originalWorkspaceDir: original.workspaceDir,
+        projectRoot: original.topLevelDir,
+        commit,
         repoCommonDir: inspection.repoCommonDir,
         workspaceDir: inspection.workspaceDir,
         isLinkedWorktree: inspection.isLinkedWorktree ?? false,
@@ -680,10 +749,12 @@ export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions 
       })
     }
 
-    for (const command of options.verifyCommands ?? []) {
+    const commands = verificationCommands(options, original, inspection)
+    for (const command of commands) {
       const result = await runCommand(command, inspection.workspaceDir, timeoutMs)
       evidence.push({
         kind: 'verify_command',
+        cwd: inspection.workspaceDir,
         command: [...command],
         exitCode: result.exitCode,
         stdout: result.stdout.slice(0, 2000),
@@ -698,8 +769,15 @@ export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions 
       }
     }
 
+    if (inspection.isGitRepo && commands.length) {
+      const latest = manager.inspectWorktreeStatus(inspection.workspaceDir)
+      if ((requireClean && latest.dirty) || latest.conflicts.length || manager.currentCommit(inspection.workspaceDir) !== commit) {
+        return { passed: false, summary: '验收期间 Git 提交或工作树状态已变化', evidence }
+      }
+    }
     return {
       passed: true,
+      ...(commit ? { verifiedCommit: commit } : {}),
       summary: '工作区一致性与验收检查通过',
       evidence,
     }

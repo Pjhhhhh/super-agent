@@ -110,7 +110,7 @@ function isPgidAlive(pgid: number): boolean {
     process.kill(-pgid, 0)
     return true
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
   }
 }
 
@@ -165,9 +165,11 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
     `ticketId: ${ctx.ticketId}`,
     `assignmentId: ${ctx.assignmentId}`,
     `generation: ${ctx.generation}`,
+    `requirementsVersion: ${ctx.requirementsVersion ?? 1}`,
     `role: ${ctx.role}`,
     '',
     '[执行纪律]',
+    '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
     '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
     `- 请通过已挂载的 super-agent-worker MCP 工具（sa_worker_progress、sa_worker_attention、sa_worker_report）向 ${ctx.workerMcpUrl} 上报进展与完工结论。`,
     '',
@@ -700,7 +702,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (!stdin || stdin.destroyed || stdin.writableEnded) {
       return { attemptId, accepted: false }
     }
-    const mergedText = batch.map(item => `[${item.kind}] ${item.text}`).join('\n\n')
+    const mergedText = batch.map(item => {
+      const version = item.requirementsVersion === undefined ? '' : ' requirementsVersion=' + item.requirementsVersion
+      return `[${item.kind}${version} ${item.ref}] ${item.text}`
+    }).join('\n\n')
     const nextTurnNum = session.turnSeq + 1
     this.startAsyncPrompt(session, mergedText)
     return {
@@ -719,7 +724,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
 
     const pgid = handle.pgid
-    if (pgid && pgid > 0) {
+    if (pgid && pgid > 1 && Number.isSafeInteger(pgid)) {
       try { process.kill(-pgid, 'SIGTERM') } catch {}
       const deadline = Date.now() + this.stopGraceMs
       while (Date.now() < deadline && isPgidAlive(pgid)) {
@@ -736,23 +741,26 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
   }
 
-  async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
+  private async inspectGroup(handle: WorkerHandle, waitForUsage: boolean): Promise<QuiescenceState> {
     const pgid = handle.pgid
-    if (!pgid || pgid <= 0) {
+    const session = this.sessions.get(handle.assignmentId)
+    if (!pgid || pgid <= 1 || !Number.isSafeInteger(pgid) || (session && (session.pgid !== pgid
+        || session.ctx.generation !== handle.generation || session.sessionId !== handle.hostSessionId))) {
+      return {quiescent:false, unknown:true, reason:'缺少有效的 AGY 执行进程组或会话归属不符'}
+    }
+    if (isPgidAlive(pgid)) {
+      return {quiescent:false, reason:'进程组仍存在未退出的子进程', remainingPids:listPgidPids(pgid)}
+    }
+    if (!this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId) && waitForUsage) {
+      await sleep(150)
       this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
-      return { quiescent: true }
     }
-    if (!isPgidAlive(pgid)) {
-      this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
-      this.sessions.delete(handle.assignmentId)
-      return { quiescent: true }
-    }
-    const remainingPids = listPgidPids(pgid)
-    return {
-      quiescent: false,
-      reason: '进程组仍存在未退出的子进程',
-      remainingPids,
-    }
+    if (this.sessions.get(handle.assignmentId) === session) this.sessions.delete(handle.assignmentId)
+    return {quiescent:true}
+  }
+
+  async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
+    return this.inspectGroup(handle, false)
   }
 
   async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
@@ -766,27 +774,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       await Promise.race([session.exitPromise, sleep(this.stopGraceMs)])
     }
 
-    const pgid = handle.pgid
-    if (!pgid || pgid <= 0) {
-      if (!this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)) {
-        await sleep(150)
-        this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
-      }
-      return { quiescent: true }
-    }
-    if (!isPgidAlive(pgid)) {
-      if (!this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)) {
-        await sleep(150)
-        this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
-      }
-      this.sessions.delete(handle.assignmentId)
-      return { quiescent: true }
-    }
-    const remainingPids = listPgidPids(pgid)
-    return {
-      quiescent: false,
-      reason: '进程组仍存在未退出的子进程',
-      remainingPids,
-    }
+    return this.inspectGroup(handle, true)
   }
 }

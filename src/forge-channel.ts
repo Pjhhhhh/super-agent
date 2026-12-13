@@ -80,6 +80,8 @@ export interface DeliverInput {
   readonly branchName?: string
   readonly baseBranch?: string
   readonly remoteName?: string
+  readonly expectedCommit?: string
+  readonly beforeMutation?: () => void
 }
 
 export interface DeliverResult {
@@ -93,6 +95,7 @@ export interface DeliverResult {
   readonly baseBranch?: string
   readonly prNumber?: number
   readonly prUrl?: string
+  readonly verifiedCommit?: string
   readonly autoMergeBlocked?: boolean
   readonly autoMergeBlockedReason?: string
   readonly summary: string
@@ -262,7 +265,7 @@ function parseRemoteUrl(rawUrl: string): ParsedRemote | null {
       host,
       owner,
       repo,
-      baseUrl: `${protocol}//${host}${portSuffix}`,
+      baseUrl: `${protocol}//${host}${portSuffix}${segments.length > 2 ? '/' + segments.slice(0, -2).join('/') : ''}`,
     }
   } catch {
     return null
@@ -434,7 +437,9 @@ export class ForgeChannel {
       const matchingLoginUrl = matchingTeaLogin?.url && hostnameFromUrl(matchingTeaLogin.url) === parsed.host
         ? matchingTeaLogin.url
         : undefined
-      const baseUrl = stripTrailingSlash(matchingConfiguredBase ?? matchingLoginUrl ?? parsed.baseUrl)
+      const baseUrl = /^https?:\/\//i.test(remoteUrl)
+        ? parsed.baseUrl
+        : stripTrailingSlash(matchingConfiguredBase ?? matchingLoginUrl ?? parsed.baseUrl)
       return {
         kind: 'gitea',
         host: parsed.host,
@@ -499,7 +504,7 @@ export class ForgeChannel {
     readonly token: string
   } {
     const logins = this.readTeaLogins()
-    const login = this.findTeaLoginForHost(target.host, logins)
+    const login = logins.find(item => item.url && stripTrailingSlash(item.url) === target.baseUrl)
     const envToken = this.env.GITEA_TOKEN?.trim()
     const token = envToken || login?.token?.trim()
     if (!token) {
@@ -507,15 +512,7 @@ export class ForgeChannel {
         `Gitea REST 回退缺少认证令牌：请配置 GITEA_TOKEN 或在 ${this.teaConfigPath} 中配置匹配主机 ${target.host} 的有效 token`,
       )
     }
-    const configuredBase = this.settings.gitea?.baseUrl?.trim()
-    const matchingConfiguredBase = configuredBase && hostnameFromUrl(configuredBase) === target.host
-      ? configuredBase
-      : undefined
-    const matchingLoginUrl = login?.url && hostnameFromUrl(login.url) === target.host
-      ? login.url
-      : undefined
-    const baseUrl = stripTrailingSlash(matchingConfiguredBase || matchingLoginUrl || target.baseUrl)
-    return { baseUrl, token }
+    return { baseUrl: target.baseUrl, token }
   }
 
   private async createGiteaPrViaRest(
@@ -525,7 +522,7 @@ export class ForgeChannel {
     const { baseUrl, token } = this.resolveGiteaRestCredentials(target)
     const endpoint = `${baseUrl}/api/v1/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/pulls`
     const response = await this.fetchImpl(endpoint, {
-      method: 'POST',
+      method: 'POST', redirect:'error', signal:AbortSignal.timeout(this.commandTimeoutMs),
       headers: {
         Authorization: `token ${token}`,
         'Content-Type': 'application/json',
@@ -560,7 +557,7 @@ export class ForgeChannel {
     const { baseUrl, token } = this.resolveGiteaRestCredentials(target)
     const endpoint = `${baseUrl}/api/v1/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/pulls/${prNumber}/merge`
     const response = await this.fetchImpl(endpoint, {
-      method: 'POST',
+      method: 'POST', redirect:'error', signal:AbortSignal.timeout(this.commandTimeoutMs),
       headers: {
         Authorization: `token ${token}`,
         'Content-Type': 'application/json',
@@ -577,23 +574,56 @@ export class ForgeChannel {
     }
   }
 
+  private async confirmPr(
+    target: Extract<ForgeTarget, { kind: 'github' | 'gitea' }>,
+    workspaceDir: string,
+    input: DeliverInput & {branchName:string, baseBranch:string},
+    prNumber: number | undefined,
+    merged: boolean,
+  ): Promise<void> {
+    if (!prNumber || !Number.isSafeInteger(prNumber) || prNumber < 1) throw new Error('缺少有效 PR 编号，交付待核对')
+    if (!input.expectedCommit) return
+    const repo = target.owner + '/' + target.repo
+    const expectedUrl = target.baseUrl + '/' + repo + (target.kind === 'github' ? '/pull/' : '/pulls/') + prNumber
+    if (target.kind === 'github') {
+      const response = await this.runExec(this.ghBin, [
+        'pr', 'view', String(prNumber), '--repo', target.host + '/' + repo,
+        '--json', 'number,url,baseRefName,headRefName,headRefOid,isCrossRepository,state',
+      ], workspaceDir)
+      if (!response.ok) throw new Error('无法确认 GitHub PR，请核对远端结果')
+      const data = JSON.parse(response.stdout)
+      if (data.number === prNumber && data.url === expectedUrl && data.isCrossRepository === false
+          && data.headRefName === input.branchName && data.headRefOid === input.expectedCommit
+          && data.baseRefName === input.baseBranch && data.state === (merged ? 'MERGED' : 'OPEN')) return
+    } else {
+      const {baseUrl,token} = this.resolveGiteaRestCredentials(target)
+      const response = await this.fetchImpl(baseUrl + '/api/v1/repos/' + repo + '/pulls/' + prNumber, {
+        headers:{ Authorization: 'token ' + token, Accept: 'application/json' },
+        redirect:'error', signal:AbortSignal.timeout(this.commandTimeoutMs),
+      })
+      if (!response.ok) throw new Error('无法确认 Gitea PR，请核对远端结果')
+      const data = await response.json() as {number?:number,html_url?:string,merged?:boolean,state?:string,
+        head?:{ref?:string,sha?:string,repo?:{full_name?:string}},base?:{ref?:string}}
+      if (data.number === prNumber && data.html_url === expectedUrl && data.head?.repo?.full_name === repo
+          && data.head.ref === input.branchName && data.head.sha === input.expectedCommit
+          && data.base?.ref === input.baseBranch && data.merged === merged && (merged || data.state === 'open')) return
+    }
+    throw new Error('PR 的仓库、分支、提交或合并状态不匹配，请核对远端结果')
+  }
+
   private async deliverGitHub(
     target: Extract<ForgeTarget, { kind: 'github' }>,
     workspaceDir: string,
     repoCommonDir: string,
-    input: {
-      readonly gitDeliveryMode: GitDeliveryMode
-      readonly title: string
-      readonly body: string
-      readonly branchName: string
-      readonly baseBranch: string
-    },
+    input: DeliverInput & {branchName:string, baseBranch:string},
   ): Promise<DeliverResult> {
+    input.beforeMutation?.()
     const createRes = await this.runExec(
       this.ghBin,
       [
         'pr',
         'create',
+        '--repo', target.host + '/' + target.owner + '/' + target.repo,
         '--base',
         input.baseBranch,
         '--head',
@@ -613,6 +643,7 @@ export class ForgeChannel {
     const prNumber = parsed.prNumber
     const prUrl = parsed.prUrl
 
+    await this.confirmPr(target, workspaceDir, input, prNumber, false)
     if (input.gitDeliveryMode !== 'auto_merge_authorized') {
       return {
         status: 'pr_created',
@@ -649,15 +680,18 @@ export class ForgeChannel {
     }
 
     const mergeRef = prNumber !== undefined ? String(prNumber) : (prUrl ?? input.branchName)
+    input.beforeMutation?.()
     const mergeRes = await this.runExec(
       this.ghBin,
-      ['pr', 'merge', mergeRef, '--squash', '--delete-branch'],
+      ['pr', 'merge', mergeRef, '--squash', '--delete-branch',
+        ...(input.expectedCommit ? ['--repo', target.host + '/' + target.owner + '/' + target.repo, '--match-head-commit', input.expectedCommit] : [])],
       workspaceDir,
     )
     if (!mergeRes.ok) {
       throw new Error(`gh 合并 PR 失败 (${target.owner}/${target.repo} ${mergeRef}): ${mergeRes.stderr.trim() || mergeRes.stdout.trim()}`)
     }
 
+    await this.confirmPr(target, workspaceDir, input, prNumber, true)
     return {
       status: 'merged',
       platform: 'github',
@@ -677,15 +711,12 @@ export class ForgeChannel {
     target: Extract<ForgeTarget, { kind: 'gitea' }>,
     workspaceDir: string,
     repoCommonDir: string,
-    input: {
-      readonly gitDeliveryMode: GitDeliveryMode
-      readonly title: string
-      readonly body: string
-      readonly branchName: string
-      readonly baseBranch: string
-    },
+    input: DeliverInput & {branchName:string, baseBranch:string},
   ): Promise<DeliverResult> {
     const repoSlug = `${target.owner}/${target.repo}`
+    const login = this.readTeaLogins().find(item => item.url && stripTrailingSlash(item.url) === target.baseUrl)
+    const selectLogin = login?.name ? ['--login', login.name] : ['--remote', input.remoteName ?? 'origin']
+    input.beforeMutation?.()
     const teaCreateRes = await this.runExec(
       this.teaBin,
       [
@@ -693,6 +724,7 @@ export class ForgeChannel {
         'create',
         '--repo',
         repoSlug,
+        ...selectLogin,
         '--head',
         input.branchName,
         '--base',
@@ -714,6 +746,10 @@ export class ForgeChannel {
       prNumber = parsed.prNumber
       prUrl = parsed.prUrl
     } else {
+      if (teaCreateRes.code !== 'ENOENT' && !/no logins configured|not logged in/i.test(teaCreateRes.stderr)) {
+        throw new Error('tea 创建 PR 结果不明，请先核对远端')
+      }
+      input.beforeMutation?.()
       via = 'gitea-rest'
       try {
         const restCreated = await this.createGiteaPrViaRest(target, input)
@@ -726,6 +762,7 @@ export class ForgeChannel {
       }
     }
 
+    await this.confirmPr(target, workspaceDir, input, prNumber, false)
     if (input.gitDeliveryMode !== 'auto_merge_authorized') {
       return {
         status: 'pr_created',
@@ -765,20 +802,19 @@ export class ForgeChannel {
       throw new Error('Gitea PR 创建输出缺少 PR 编号，无法执行自动合并')
     }
 
+    input.beforeMutation?.()
     if (via === 'tea') {
       const teaMergeRes = await this.runExec(
         this.teaBin,
-        ['pulls', 'merge', String(prNumber), '--repo', repoSlug, '--style', 'squash'],
+        ['pulls', 'merge', String(prNumber), '--repo', repoSlug, ...selectLogin, '--style', 'squash'],
         workspaceDir,
       )
-      if (!teaMergeRes.ok) {
-        await this.mergeGiteaPrViaRest(target, prNumber)
-        via = 'gitea-rest'
-      }
+      if (!teaMergeRes.ok) throw new Error('tea 合并结果不明，请先核对远端')
     } else {
       await this.mergeGiteaPrViaRest(target, prNumber)
     }
 
+    await this.confirmPr(target, workspaceDir, input, prNumber, true)
     return {
       status: 'merged',
       platform: 'gitea',
@@ -841,42 +877,30 @@ export class ForgeChannel {
       throw new Error(`未识别的远端托管平台 ${target.host} (${target.remoteUrl})，请配置 gitea.baseUrl 或使用 local_only`)
     }
 
-    const branchName = input.branchName?.trim() || await this.resolveCurrentBranch(inspection.workspaceDir)
+    const branchName = await this.resolveCurrentBranch(inspection.workspaceDir)
+    if (input.branchName && input.branchName.trim() !== branchName) throw new Error('指定分支与实际工作树分支不匹配')
     const baseBranch = await this.resolveBaseBranch(inspection.workspaceDir, remoteName, input.baseBranch)
     if (branchName === baseBranch || branchName === 'main' || branchName === 'master') {
       throw new Error(`禁止直接向主干分支 ${branchName} 推送或创建 PR，请使用语义功能分支`)
     }
 
+    const commit = this.workspaceManager.currentCommit(inspection.workspaceDir)
+    if (!commit || (input.expectedCommit && input.expectedCommit !== commit)) throw new Error('当前提交与验收提交不匹配')
+    if (this.workspaceManager.inspectWorktreeStatus(inspection.workspaceDir).dirty) throw new Error('交付前工作树已变化')
+    input.beforeMutation?.()
     const pushRes = await this.runExec(
       this.gitBin,
-      ['push', '-u', remoteName, branchName],
+      ['push', remoteName, commit + ':refs/heads/' + branchName],
       inspection.workspaceDir,
     )
     if (!pushRes.ok) {
       throw new Error(`推送分支 ${branchName} 至 ${remoteName} 失败: ${pushRes.stderr.trim() || pushRes.stdout.trim()}`)
     }
 
-    switch (target.kind) {
-      case 'github':
-        return this.deliverGitHub(target, inspection.workspaceDir, inspection.repoCommonDir, {
-          gitDeliveryMode: input.gitDeliveryMode,
-          title: input.title,
-          body: input.body,
-          branchName,
-          baseBranch,
-        })
-      case 'gitea':
-        return this.deliverGitea(target, inspection.workspaceDir, inspection.repoCommonDir, {
-          gitDeliveryMode: input.gitDeliveryMode,
-          title: input.title,
-          body: input.body,
-          branchName,
-          baseBranch,
-        })
-      default: {
-        const _exhaustive: never = target
-        return _exhaustive
-      }
-    }
+    const request = { ...input, branchName, baseBranch }
+    const result = target.kind === 'github'
+      ? await this.deliverGitHub(target, inspection.workspaceDir, inspection.repoCommonDir, request)
+      : await this.deliverGitea(target, inspection.workspaceDir, inspection.repoCommonDir, request)
+    return input.expectedCommit ? {...result, verifiedCommit:commit} : result
   }
 }

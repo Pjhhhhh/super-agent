@@ -329,7 +329,9 @@ export class Watchdog {
   }
 
   getActiveDiagnosticCount(): number {
-    return this.activeDiagnostics
+    const pending = this.domain.store.listTicketIndices().filter(row =>
+      row.role === 'watchdog' && !['completed','cancelled','failed','paused'].includes(row.status))
+    return Math.max(this.activeDiagnostics, pending.length)
   }
 
   private applyHeartbeat(
@@ -422,7 +424,7 @@ export class Watchdog {
     fingerprint: string,
     wallMs: number,
   ): CircuitBreakerBlockReason | null {
-    if (this.activeDiagnostics >= this.maxConcurrentDiagnostics) {
+    if (this.getActiveDiagnosticCount() >= this.maxConcurrentDiagnostics) {
       return 'global_concurrency_limit'
     }
     return this.domain.store.atomic(() => {
@@ -639,8 +641,11 @@ export class Watchdog {
       if (!detected) continue
       const { row, handle } = candidates[idx]!
 
+      const current = this.domain.store.getTicketIndex(row.id)
+      const changed = current?.status !== row.status || current.updatedAt !== row.updatedAt
+        || current.activeAssignmentId !== handle.assignmentId || current.activeGeneration !== handle.generation
       const fingerprint = buildErrorFingerprint(detected.anomaly, detected.reason)
-      const cas = this.requestReconcile({
+      const cas = changed ? { applied: false, ticket: this.domain.get(row.id) } : this.requestReconcile({
         ticketId: row.id,
         assignmentId: handle.assignmentId,
         generation: handle.generation,
@@ -657,7 +662,7 @@ export class Watchdog {
         statusAfter: cas.ticket?.status ?? null,
       })
 
-      if (cas.applied) {
+      if (cas.applied && row.role !== 'watchdog') {
         pendingDiagnoses.push({
           ticketId: row.id,
           assignmentId: handle.assignmentId,

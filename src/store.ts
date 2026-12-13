@@ -1,6 +1,6 @@
 /** @author Pjh */
-import { chmodSync, closeSync, mkdirSync, openSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { chmodSync, closeSync, mkdirSync, openSync, realpathSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite'
 import type {
   Assignment, ChannelRef, Decision, DomainEvent, Executor, OutboundMessage, Repositories,
@@ -227,6 +227,18 @@ function toOutboxRecord(row: SqlRow): OutboxRecord {
     createdAt: textCol(row, 'created_at'),
     updatedAt: textCol(row, 'updated_at'),
   }
+}
+
+export interface OutboxScope {
+  readonly source: string
+  readonly thread: string
+  readonly workspace: string
+  readonly ids?: readonly string[]
+}
+
+export function outboxWorkspace(workspace: string): string {
+  if (isNoWorkspace(workspace)) return workspace
+  try { return realpathSync(workspace) } catch { return resolve(workspace) }
 }
 
 export class Store implements Repositories {
@@ -484,6 +496,11 @@ export class Store implements Repositories {
       return
     }
     const at = this.now()
+    const channel = message.channel
+    const workspace = channel.address.workspace
+    const target = channel.source.startsWith('local:') && workspace
+      ? { ...channel, address: { ...channel.address, workspace: outboxWorkspace(workspace) } }
+      : channel
     this.db.prepare(`
       INSERT INTO sa_outbox (
         id, channel_source, channel_thread, channel_json, kind, ticket_id, text, immediate, status, created_at, updated_at
@@ -492,7 +509,7 @@ export class Store implements Repositories {
       message.id,
       message.channel.source,
       message.channel.thread,
-      JSON.stringify(message.channel),
+      JSON.stringify(target),
       message.kind,
       message.ticketId ?? null,
       message.text,
@@ -502,29 +519,26 @@ export class Store implements Repositories {
     )
   }
 
-  markOutboxSent(ids: readonly string[]): void {
-    if (!ids.length) return
-    const at = this.now()
-    const update = this.db.prepare("UPDATE sa_outbox SET status='sent', updated_at=? WHERE id=? AND status='pending'")
-    for (const id of ids) update.run(at, id)
+  pendingOutbox({ source, thread, workspace, ids }: OutboxScope): OutboxRecord[] {
+    if (!workspace) return []
+    const rows = this.db.prepare(`
+      SELECT * FROM sa_outbox
+      WHERE channel_source=? AND channel_thread=? AND status='pending'
+        AND json_extract(channel_json, '$.address.workspace')=?
+      ORDER BY rowid
+    `).all(source, thread, outboxWorkspace(workspace))
+    const selected = ids ? new Set(ids) : null
+    return rows.map(toOutboxRecord).filter(item => !selected || selected.has(item.id))
   }
 
-  flushOutbox({
-    source, thread, ids,
-  }: { source?: string; thread?: string; ids?: readonly string[] } = {}): OutboxRecord[] {
+  flushOutbox(scope: OutboxScope): OutboxRecord[] {
     return this.atomic(() => {
-      let rows: SqlRow[]
-      if (source !== undefined && thread !== undefined) {
-        rows = this.db.prepare(
-          "SELECT * FROM sa_outbox WHERE channel_source=? AND channel_thread=? AND status='pending' ORDER BY rowid",
-        ).all(source, thread)
-      } else {
-        rows = this.db.prepare("SELECT * FROM sa_outbox WHERE status='pending' ORDER BY rowid").all()
-      }
-      const idFilter = ids ? new Set(ids) : null
-      const pending = rows.map(toOutboxRecord).filter(item => !idFilter || idFilter.has(item.id))
-      this.markOutboxSent(pending.map(item => item.id))
-      return pending.map(item => ({ ...item, status: 'sent' }))
+      const pending = this.pendingOutbox(scope)
+      if (!pending.length) return []
+      const at = this.now()
+      const update = this.db.prepare("UPDATE sa_outbox SET status='sent', updated_at=? WHERE id=? AND status='pending'")
+      for (const item of pending) update.run(at, item.id)
+      return pending.map(item => ({ ...item, status: 'sent', updatedAt: at }))
     })
   }
 

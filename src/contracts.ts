@@ -67,6 +67,9 @@ export interface SurfacePoolConfig {
 export interface SourceTargetConfig {
   readonly kind: 'github' | 'gitea'
   readonly repo: string
+  readonly workspace?: string
+  readonly allowedAuthors?: readonly string[]
+  readonly precheck?: boolean
   readonly baseUrl?: string
   readonly enabled?: boolean
 }
@@ -89,6 +92,8 @@ export interface HostRoutingSettings {
   readonly gitea?: {
     readonly baseUrl?: string
   }
+  readonly diagnoseStalls?: boolean
+  readonly verification?: Readonly<Record<string, readonly (readonly string[])[]>>
   readonly sources?: SourcePollerConfig
   readonly pools: Record<PoolKey, SurfacePoolConfig>
 }
@@ -139,6 +144,7 @@ export interface TaskInput {
 }
 
 export interface LaunchContext {
+  readonly requirementsVersion?: number
   readonly ticketId: string
   readonly assignmentId: string
   readonly generation: number
@@ -177,6 +183,7 @@ export interface DeliveryAck {
 }
 
 export interface QuiescenceState {
+  readonly unknown?: boolean
   readonly quiescent: boolean
   readonly reason?: string
   readonly remainingPids?: readonly number[]
@@ -192,6 +199,7 @@ export interface HostWorkerAdapter {
 }
 
 export interface LandingGateContext {
+  readonly requirementsVersion?: number
   readonly ticketId: string
   readonly assignmentId: string
   readonly generation: number
@@ -204,6 +212,7 @@ export interface LandingGateContext {
 }
 
 export interface LandingGateResult {
+  readonly verifiedCommit?: string
   readonly passed: boolean
   readonly summary?: string
   readonly evidence?: readonly unknown[]
@@ -224,7 +233,7 @@ export interface AutoRoutePolicy {
 
 export const DEFAULT_AUTO_ROUTE_POLICY: AutoRoutePolicy = {
   version: 1,
-  defaultMode: 'auto-route',
+  defaultMode: 'passthrough',
   surfaces: {
     'agy-app': 'inherit',
     'agy-cli': 'inherit',
@@ -391,7 +400,7 @@ export function parseAgentRole(value: unknown): AgentRole {
 }
 
 export function parseGitDeliveryMode(value: unknown): GitDeliveryMode {
-  if (value === undefined) return 'push_pr'
+  if (value === undefined) return 'local_only'
   if (value === 'local_only' || value === 'push_pr' || value === 'auto_merge_authorized') return value
   throw new Error('Git 交付策略无效')
 }

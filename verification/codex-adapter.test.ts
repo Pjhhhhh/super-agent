@@ -39,6 +39,7 @@ interface MockCodexServer {
   expireActiveTurnSilently(threadId: string): void
   sendServerRequest(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>>
   sendNotification(method: string, params: Record<string, unknown>): void
+  disconnect(): void
   close(): Promise<void>
 }
 
@@ -46,6 +47,8 @@ async function startMockCodexUnixServer(options: {
   readonly configuredMcpServers?: readonly string[]
   readonly initialMcpStatuses?: readonly CodexMcpServerStatus[]
   readonly respectDisableOverrides?: boolean
+  readonly interruptOnlyAcknowledged?: boolean
+  readonly rejectSteer?: boolean
 } = {}): Promise<MockCodexServer> {
   const dir = mkdtempSync(join('/tmp', 'sa-cm-'))
   const socketPath = join(dir, 'codex.sock')
@@ -191,6 +194,10 @@ async function startMockCodexUnixServer(options: {
       }
 
       if (method === 'turn/steer') {
+        if (options.rejectSteer) {
+          ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'busy' } }))
+          return
+        }
         const threadId = String(params.threadId ?? '')
         const expectedTurnId = String(params.expectedTurnId ?? '')
         const state = threadStates.get(threadId)
@@ -203,6 +210,10 @@ async function startMockCodexUnixServer(options: {
       }
 
       if (method === 'turn/interrupt') {
+        if (options.interruptOnlyAcknowledged) {
+          reply({})
+          return
+        }
         const threadId = String(params.threadId ?? '')
         const turnId = String(params.turnId ?? '')
         const state = threadStates.get(threadId)
@@ -287,6 +298,7 @@ async function startMockCodexUnixServer(options: {
         }
       }
     },
+    disconnect() { activeClient?.terminate() },
     async close() {
       await new Promise<void>(resolve => {
         for (const client of wss.clients) client.terminate()
@@ -553,6 +565,7 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
   const launchCtx: LaunchContext = {
     ticketId: 'T-01',
     assignmentId: `asgn-codex-${process.pid}`,
+    requirementsVersion: 1,
     generation: 1,
     launchAttemptId: 'attempt-1',
     role: 'worker',
@@ -583,6 +596,7 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
 
     const threadStart = mockServer.calls.find(c => c.method === 'thread/start')
     assert.ok(threadStart, '必须发送 thread/start')
+    assert.match(String(threadStart.params.developerInstructions), /requirementsVersion=1/)
     assert.equal(threadStart.params.model, 'test-model-alias')
     assert.equal(threadStart.params.modelProvider, 'custom-provider')
     assert.equal(threadStart.params.sandbox, 'workspace-write')
@@ -631,6 +645,7 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
     const steerCall = mockServer.calls.find(c => c.method === 'turn/steer')
     assert.ok(steerCall, '活跃轮次投递输入必须调用 turn/steer')
     assert.equal(steerCall.params.expectedTurnId, 'turn_1_test')
+    assert.match(JSON.stringify(steerCall.params.input), /requirementsVersion=2/)
 
     mockServer.expireActiveTurnSilently(handle.hostSessionId)
     const fallbackAck = await adapter.deliverInput(handle, [{
@@ -647,6 +662,11 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
     const turnStarts = mockServer.calls.filter(c => c.method === 'turn/start')
     assert.equal(turnStarts.length, 2, '回退路径应发起第二次 turn/start')
 
+    const late = await mockServer.sendServerRequest('item/commandExecution/requestApproval', {
+      threadId:handle.hostSessionId, turnId:handle.hostTurnId, command:'npm test',
+    })
+    assert.deepEqual(late, {decision:'decline'})
+    assert.equal(bridgedRequests.length, 0)
     const allowResp = await mockServer.sendServerRequest('item/commandExecution/requestApproval', {
       kind: 'command',
       threadId: handle.hostSessionId,
@@ -788,6 +808,7 @@ test('5. 与 Domain 集成：codex-cli 池派单、原生审批桥接落盘 sa_a
         dirtyWorktree: false,
       })
       assert.equal(attention.status, 'pending')
+      domain.resolveAttention({opId:'native-approval',attentionId:attention.id,native:true,allow:true})
       return { allow: true }
     },
   })
@@ -822,9 +843,11 @@ test('5. 与 Domain 集成：codex-cli 池派单、原生审批桥接落盘 sa_a
     })
     assert.deepEqual(approvalResp, { decision: 'accept' })
 
-    const persistedAttention = domain.store.getPendingAttentionForTicket(ticket.id)
+    const persistedAttention = domain.store.listAttentions(ticket.id)[0]
     assert.ok(persistedAttention, '原生审批请求应桥接并持久化到 sa_attention 表')
     assert.equal(persistedAttention.kind, 'approval')
+    assert.equal(persistedAttention.status, 'resolved')
+    assert.equal(domain.get(ticket.id)?.generation,running.generation)
     assert.match(persistedAttention.prompt, /git status/)
 
     mockServer.sendNotification('turn/completed', {
@@ -902,7 +925,7 @@ test('7. Codex Token 用量通知持久化、worker-mcp-bridge stdio 转发及�
     autoSpawn: false,
     discoverConfigMcpServers: false,
     quiescencePollMs: 25,
-    quiescenceTimeoutMs: 3000,
+    quiescenceTimeoutMs: 70,
     onTokenUsage: (assignmentId, generation, usage) => onUsage(assignmentId, generation, usage),
   })
   const coordinator = new CoordinatorServer({
@@ -1013,10 +1036,13 @@ test('7. Codex Token 用量通知持久化、worker-mcp-bridge stdio 转发及�
     assert.equal(reportReply.error, undefined)
     assert.equal(reportReply.result?.structuredContent?.status, 'verifying')
 
+    await new Promise(resolve => setTimeout(resolve, 260))
     mockServer.sendNotification('turn/completed', {
       threadId: running.threadId,
       turn: { id: running.turnId, status: 'completed' },
     })
+    await coordinator.waitForPendingVerifications()
+    await coordinator.runWatchdogTick()
     await coordinator.waitForPendingVerifications()
     const completed = coordinator.domain.get(ticket!.id)!
     assert.equal(completed.status, 'completed')
@@ -1024,6 +1050,35 @@ test('7. Codex Token 用量通知持久化、worker-mcp-bridge stdio 转发及�
 
     bridge.stdin.end()
     await new Promise(resolveExit => bridge.once('exit', resolveExit))
+
+    const [next] = coordinator.domain.submit({opId:'no-report',workspace:workspaceDir,
+      channel:{surface:'codex-cli',clientSessionId:'cli-tok'},message:'missing callback',
+      tasks:[{title:'read',instructions:'review',mode:'live_read',role:'worker',gitDeliveryMode:'local_only'}]})
+    await coordinator.runDispatchTick()
+    const missing=coordinator.domain.get(next!.id)!
+    const fixtureHome = join(dir,'rollouts')
+    mkdirSync(join(fixtureHome,'sessions'),{recursive:true})
+    writeFileSync(join(fixtureHome,'sessions','rollout-mock-'+missing.threadId+'.jsonl'),[
+      JSON.stringify({type:'session_meta',payload:{id:missing.threadId}}),
+      JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:missing.turnId,last_agent_message:'recovered'}}),
+    ].join('\n'))
+    const savedHome=process.env.CODEX_HOME
+    try {
+      process.env.CODEX_HOME=fixtureHome
+      await coordinator.runWatchdogTick()
+      assert.equal(coordinator.domain.get(missing.id)?.status,'running','活跃执行不能提前放行')
+      mockServer.sendNotification('turn/completed',{threadId:missing.threadId,turn:{id:missing.turnId,status:'completed'}})
+      await coordinator.runWatchdogTick()
+      await coordinator.runWatchdogTick()
+      await coordinator.waitForPendingVerifications()
+      assert.equal(coordinator.domain.get(missing.id)?.status,'completed')
+      assert.equal(coordinator.domain.get(missing.id)?.summary,'recovered')
+      assert.equal(coordinator.domain.store.listOutbox().filter(m=>m.text==='recovered').length,1)
+      assert.equal(coordinator.domain.store.listLeases().length,0)
+    } finally {
+      if (savedHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME=savedHome
+    }
   } finally {
     await codexAdapter.close()
     await coordinator.stop()
@@ -1140,6 +1195,198 @@ test('9. 支持 mcpServer/elicitation/request 协议并自动放行受权 super-
   } finally {
     await adapter.close()
     await mockServer.close()
+    fix.cleanup()
+  }
+})
+
+test('Codex 缺少连接或丢失线程时不能确认静默', async () => {
+  const fix = makeTempFixture()
+  const mock = await startMockCodexUnixServer()
+  const adapter = new CodexAppServerAdapter({
+    codexSocketPath:mock.socketPath, superAgentHome:fix.homeDir, autoSpawn:false, processScanner:()=>[],
+  })
+  const handle = {adapter:'codex-app-server' as const, assignmentId:'a', generation:1, hostSessionId:'missing', hostTurnId:'t'}
+  try {
+    const lost = await adapter.probeQuiescenceOnce(handle)
+    assert.equal(lost.quiescent, false)
+    assert.equal(lost.unknown, true)
+    await adapter.ensureConnected()
+    const missing=await adapter.confirmQuiescence(handle)
+    assert.equal(missing.quiescent,false)
+    assert.equal(missing.unknown,true)
+  } finally {
+    await adapter.close()
+    await mock.close()
+    fix.cleanup()
+  }
+})
+
+test('Codex 拒绝追加且旧轮仍在执行时不另启一轮，中断请求的确认不等于静默', async () => {
+  const fix = makeTempFixture()
+  const mock = await startMockCodexUnixServer({interruptOnlyAcknowledged:true, rejectSteer:true})
+  const ready = Promise.withResolvers<CodexApprovalBridgeRequest>()
+  const selection = Promise.withResolvers<{allow:boolean}>()
+  const adapter = new CodexAppServerAdapter({
+    codexSocketPath:mock.socketPath, superAgentHome:fix.homeDir, autoSpawn:false,
+    processScanner:()=>[], discoverConfigMcpServers:false,
+    attentionBridge: request => {
+      ready.resolve(request)
+      return selection.promise
+    },
+  })
+  try {
+    const handle = await adapter.startAssignment({
+      ticketId:'T-15', assignmentId:'turn-test', generation:1, launchAttemptId:'t',
+      role:'worker',accessMode:'live_read',workspaceDir:fix.workspaceDir,repoCommonDir:fix.repoCommonDir,
+      workerMcpUrl:'http://127.0.0.1:43123/mcp/worker',workerTokenPath:fix.workerTokenPath,instructions:'inspect',
+    },{model:null})
+    const ack = await adapter.deliverInput(handle, [{
+      id:'i', attemptId:'a', kind:'follow', text:'new', ref:'event:1', requirementsVersion:2,
+    }])
+    assert.equal(ack.accepted,false)
+    assert.equal(mock.calls.filter(call => call.method === 'turn/start').length,1)
+    const response = mock.sendServerRequest('item/commandExecution/requestApproval', {
+      threadId:handle.hostSessionId,turnId:handle.hostTurnId,command:'git status',
+    })
+    const request = await ready.promise
+    assert.equal(request.signal?.aborted,false)
+    await adapter.requestStop(handle,'cancel')
+    assert.equal(request.signal?.aborted,true)
+    selection.resolve({allow:true})
+    assert.deepEqual(await response,{decision:'cancel'})
+    assert.equal((await adapter.probeQuiescenceOnce(handle)).quiescent,false)
+    mock.expireActiveTurnSilently(handle.hostSessionId)
+    assert.equal((await adapter.confirmQuiescence(handle)).quiescent,true)
+  } finally {
+    selection.resolve({allow:false})
+    await adapter.close()
+    await mock.close()
+    fix.cleanup()
+  }
+})
+
+test('Codex 断线撤回尚未回答的原生请求，迟答不再生效', {timeout:3000}, async () => {
+  const fix = makeTempFixture()
+  const mock = await startMockCodexUnixServer()
+  const ready = Promise.withResolvers<AbortSignal>()
+  const answer = Promise.withResolvers<{ allow: boolean }>()
+  const adapter = new CodexAppServerAdapter({
+    codexSocketPath: mock.socketPath,
+    superAgentHome: fix.homeDir,
+    autoSpawn: false,
+    processScanner: () => [],
+    discoverConfigMcpServers: false,
+    attentionBridge: request => {
+      if (request.signal) ready.resolve(request.signal)
+      return answer.promise
+    },
+  })
+  try {
+    const handle = await adapter.startAssignment({
+      ticketId: 'T-16', assignmentId: 'disconnect-test', generation: 1, launchAttemptId: 't',
+      role: 'worker', accessMode: 'live_read', workspaceDir: fix.workspaceDir, repoCommonDir: fix.repoCommonDir,
+      workerMcpUrl: 'http://127.0.0.1:43123/mcp/worker', workerTokenPath: fix.workerTokenPath, instructions: 'inspect',
+    }, { model: null })
+    let answered = false
+    void mock.sendServerRequest('item/commandExecution/requestApproval', {
+      threadId: handle.hostSessionId, turnId: handle.hostTurnId, command: 'git status',
+    }).then(() => { answered = true })
+    const signal = await ready.promise
+    assert.equal(signal.aborted, false)
+    const aborted = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+    mock.disconnect()
+    await aborted
+    assert.equal((await adapter.probeQuiescenceOnce(handle)).unknown, true)
+    await adapter.ensureConnected()
+    answer.resolve({ allow: true })
+    assert.equal((await adapter.probeQuiescenceOnce(handle)).quiescent, false)
+    assert.equal(answered, false)
+  } finally {
+    answer.resolve({ allow: false })
+    await adapter.close()
+    await mock.close()
+    fix.cleanup()
+  }
+})
+
+test('Coordinator 经原生 Codex 请求和 sa_resolve_attention 转答批准与拒绝，断线后旧请求过期', {timeout: 6000}, async () => {
+  const fix = makeTempFixture()
+  const mock = await startMockCodexUnixServer()
+  const adapter = new CodexAppServerAdapter({
+    codexSocketPath: mock.socketPath,
+    superAgentHome: fix.homeDir,
+    autoSpawn: false,
+    processScanner: () => [],
+    discoverConfigMcpServers: false,
+  })
+  const paths = resolvePaths({ homeDir: fix.homeDir })
+  const coordinator = new CoordinatorServer({
+    paths, adapters: { 'codex-app-server': adapter }, port: 0, watchdogIntervalMs: null,
+    settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, defaultSurface: 'codex-cli' },
+  })
+  const channel = { surface: 'codex-cli' as const, clientSessionId: 'native-approval' }
+  try {
+    const port = await coordinator.start()
+    const {domain} = coordinator
+    const [ticket] = domain.submit({
+      opId: 'native-submit', workspace: fix.workspaceDir, message: 'request approval', channel,
+      tasks: [{title: 'native', instructions: 'read', mode: 'live_read', role: 'worker'}],
+    })
+    await coordinator.runDispatchTick()
+    const first = domain.get(ticket!.id)!
+    assert.equal(first.status, 'running')
+    assert.equal(adapter.hasExplicitAttentionBridge(), true)
+    const post = (method: string, params: Record<string, unknown>, sid?: string) => fetch(
+      'http://127.0.0.1:' + port + '/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + coordinator.authToken,
+          ...(sid ? {'Mcp-Session-Id': sid} : {}) },
+        body: JSON.stringify({jsonrpc: '2.0', id: 1, method, params}),
+      },
+    )
+    const session = (await post('initialize', {})).headers.get('mcp-session-id')!
+    const resolveAttention = async (attentionId: string, allow: boolean) => {
+      const response = await post('tools/call', {
+        name: 'sa_resolve_attention',
+        arguments: { ...channel, workspace: fix.workspaceDir, attentionId, allow, opId: 'decision-' + attentionId },
+      }, session)
+      return await response.json() as {error?: {message:string}}
+    }
+    const request = () => mock.sendServerRequest('item/commandExecution/requestApproval', {
+      threadId: first.threadId, turnId: first.turnId, itemId: 'cmd', command: 'git status',
+    })
+    const pending = async () => {
+      for (let i=0; i<100; i++) {
+        const attention=domain.store.getPendingAttentionForTicket(first.id)
+        if (attention) return attention
+        await new Promise(done=>setTimeout(done,10))
+      }
+      assert.fail('未收到原生请求对应的 Attention')
+    }
+    for (const allow of [true, false]) {
+      const response = request()
+      const attention = await pending()
+      assert.equal(attention.assignmentId,first.assignmentId)
+      assert.equal(domain.get(first.id)?.status,'waiting')
+      assert.equal((await resolveAttention(attention.id,allow)).error, undefined)
+      assert.deepEqual(await response,{decision: allow ? 'accept' : 'decline'})
+      assert.equal(domain.get(first.id)?.generation,first.generation)
+      assert.equal(domain.get(first.id)?.status,'running')
+      assert.equal(domain.pendingInputs(first.id).length,0)
+    }
+    void request()
+    const stale = await pending()
+    mock.disconnect()
+    for (let i=0; i<100 && domain.store.getAttention(stale.id)?.status === 'pending'; i++) {
+      await new Promise(done=>setTimeout(done,10))
+    }
+    assert.equal(domain.store.getAttention(stale.id)?.status,'expired')
+    assert.ok((await resolveAttention(stale.id,true)).error)
+    assert.equal(mock.calls.filter(x=>x.method==='turn/start').length,1)
+  } finally {
+    await coordinator.stop()
+    await adapter.close()
+    await mock.close()
     fix.cleanup()
   }
 })

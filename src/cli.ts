@@ -94,6 +94,7 @@ const VALUE_FLAGS = new Set([
   '--prompt',
   '--options',
   '--evidence',
+  '--requirements-version',
   '--ticket',
   '--timeout',
   '--source',
@@ -432,7 +433,7 @@ function usage(): string {
     '  await-outbox [--session S] [--surface S] [--ticket T1,T2] [--timeout Sec]  阻塞等待指定会话/工单的终态或 Attention 唤醒',
     '  worker-progress --token-file F [--url U] --checkpoint T [--evidence JSON]',
     '  worker-attention --token-file F [--url U] [--kind question|approval] --prompt T [--options a,b] [--dirty]',
-    '  worker-report --token-file F [--url U] [--accepted|--rejected] --summary T [--evidence JSON]',
+    '  worker-report --token-file F [--url U] [--accepted|--rejected] [--requirements-version N] --summary T [--evidence JSON]',
   ].join('\n')
 }
 
@@ -515,6 +516,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const summary = parsed.flags.get('--summary') ?? parsed.flags.get('--text') ?? ''
     if (!summary.trim()) throw new Error('worker-report 需要提供 --summary <text>')
+    const version = parsed.flags.get('--requirements-version')
     const result = await callWorkerMcpTool({
       tokenFile,
       url,
@@ -523,6 +525,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       toolArgs: {
         summary: summary.trim(),
         accepted: !hasRejected,
+        ...(version !== undefined ? {requirementsVersion:parseIntFlag(version, '--requirements-version', {min:1})} : {}),
         ...(evidence !== undefined ? { evidence } : {}),
       },
     })
@@ -991,28 +994,32 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return `[Super Agent Wakeup] ${ticketId} (attention:${id}): ${prompt}`
     }
     const matchesScope = (item: any): boolean => {
-      if (ticketSet && ticketSet.size > 0) {
-        return ticketSet.has(String(item?.id ?? item?.ticketId ?? '').toUpperCase())
-      }
-      if (sessionId && String(item?.clientSessionId ?? '') !== sessionId) return false
-      if (surface && String(item?.surface ?? '') !== surface) return false
-      return true
+      if (sessionId && item?.clientSessionId !== sessionId) return false
+      if (surface && item?.surface !== surface) return false
+      return !ticketSet?.size || ticketSet.has(String(item?.id ?? '').toUpperCase())
     }
-
-    const statusBeforeSubscribe = await callRouterMcpTool(conn, 'sa_status', {
-      ...(surface ? { surface } : {}),
-      all: true,
+    const watched = new Set<string>(ticketSet ?? [])
+    const relevantAttention = (a: any, ids: Set<string>) =>
+      ids.has(a?.ticketId) && (!a.ticket || matchesScope(a.ticket))
+    const observe = (items: any[], attentions: any[]): string | undefined => {
+      const scope = items.filter(matchesScope)
+      const active = scope.filter(t => !terminalStatuses.has(t.status))
+      for (const ticket of active) watched.add(ticket.id)
+      if (!watched.size) for (const ticket of scope) watched.add(ticket.id)
+      const attention = attentions.find(a => relevantAttention(a, watched))
+      if (attention) return formatAttentionLine(attention)
+      const batch = scope.filter(t => watched.has(t.id))
+      if (batch.length && batch.length === watched.size && batch.every(t => terminalStatuses.has(t.status))) {
+        return batch.map(formatTicketLine).join('\n')
+      }
+      return undefined
+    }
+    const before = await callRouterMcpTool(conn, 'sa_status', {
+      ...(surface ? { surface } : {}), all: true,
     }) as { tickets?: any[]; attentions?: any[] }
-    const preAtt = (statusBeforeSubscribe.attentions ?? []).find(a => matchesScope(a))
-    if (preAtt) {
-      process.stdout.write(`${formatAttentionLine(preAtt)}\n`)
-      return
-    }
-    const preTickets = (statusBeforeSubscribe.tickets ?? []).filter(t => matchesScope(t))
-    if (preTickets.length > 0 && preTickets.every(t => terminalStatuses.has(String(t.status)))) {
-      for (const t of preTickets) {
-        process.stdout.write(`${formatTicketLine(t)}\n`)
-      }
+    const ready = observe(before.tickets ?? [], before.attentions ?? [])
+    if (ready) {
+      process.stdout.write(ready + '\n')
       return
     }
 
@@ -1044,44 +1051,17 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           if (!rawLine) continue
           let frame: any
           try { frame = JSON.parse(rawLine) } catch { continue }
-          if (frame.type === 'snapshot') {
-            const snapAtt = (frame.data?.attentions ?? []).find((a: any) => matchesScope(a))
-            if (snapAtt) {
-              finish(formatAttentionLine(snapAtt))
-              return
-            }
-            const snapTickets = (frame.data?.tickets ?? []).filter((t: any) => matchesScope(t))
-            if (snapTickets.length > 0 && snapTickets.every((t: any) => terminalStatuses.has(String(t.status)))) {
-              finish(snapTickets.map(formatTicketLine).join('\n'))
-              return
-            }
-            continue
-          }
           if (frame.type === 'worker.attention') {
             const att = frame.data
-            const t = att?.ticket
-            if (
-              (ticketSet && ticketSet.has(String(att?.ticketId ?? '').toUpperCase()))
-              || (!ticketSet && t && matchesScope(t))
-            ) {
+            if (att && relevantAttention(att, watched)) {
               finish(formatAttentionLine(att))
               return
             }
-            continue
           }
-          if (frame.type === 'worker.report' || frame.type === 'ticket.controlled') {
-            const t = frame.data?.ticket ?? frame.data
-            if (t && matchesScope(t) && terminalStatuses.has(String(t.status))) {
-              finish(formatTicketLine(t))
-              return
-            }
-            continue
-          }
-          if (frame.type === 'watchdog.tick' || frame.type === 'dispatch.tick') {
-            const ts = Array.isArray(frame.data?.tickets) ? frame.data.tickets.filter(matchesScope) : []
-            const done = ts.filter((t: any) => terminalStatuses.has(String(t.status)))
-            if (done.length > 0) {
-              finish(done.map(formatTicketLine).join('\n'))
+          if (Array.isArray(frame.data?.tickets)) {
+            const result = observe(frame.data.tickets, frame.data.attentions ?? [])
+            if (result) {
+              finish(result)
               return
             }
           }

@@ -101,7 +101,7 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
   const rawSources = asRecord(parsed.sources)
   const sources = rawSources
     ? {
-        enabled: Boolean(rawSources.enabled),
+        enabled: rawSources.enabled === true,
         ...(typeof rawSources.intervalMs === 'number'
           && Number.isSafeInteger(rawSources.intervalMs)
           && rawSources.intervalMs > 0
@@ -116,11 +116,14 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
                 const repo = typeof rec.repo === 'string' ? rec.repo.trim() : ''
                 if (!kind || !repo) return null
                 const baseUrl = typeof rec.baseUrl === 'string' && rec.baseUrl.trim() ? rec.baseUrl.trim() : undefined
-                const enabled = typeof rec.enabled === 'boolean' ? rec.enabled : undefined
+                const enabled = rec.enabled === undefined ? undefined : rec.enabled === true
                 return {
                   kind,
                   repo,
                   ...(baseUrl ? { baseUrl } : {}),
+                  ...(typeof rec.workspace === 'string' && rec.workspace.startsWith('/') ? {workspace:rec.workspace} : {}),
+                  ...(Array.isArray(rec.allowedAuthors) ? { allowedAuthors: rec.allowedAuthors.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())).map(x => x.trim()) } : {}),
+                  precheck: rec.precheck === true,
                   ...(enabled !== undefined ? { enabled } : {}),
                 }
               })
@@ -128,6 +131,16 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
           : [],
       }
     : undefined
+
+  const verification: Record<string, string[][]> = {}
+  if (parsed.verification !== undefined && !asRecord(parsed.verification)) throw new Error('verification 需要目录到命令的映射')
+  for (const [dir, commands] of Object.entries(asRecord(parsed.verification) ?? {})) {
+    if (!dir.startsWith('/') || !Array.isArray(commands) || !commands.length || !commands.every(cmd =>
+      Array.isArray(cmd) && cmd.length && cmd.every(s => typeof s === 'string' && s.trim()))) {
+      throw new Error('verification 需要绝对目录和命令参数数组')
+    }
+    verification[dir] = commands
+  }
 
   const rawPools = asRecord(parsed.pools)
   const pools: Record<PoolKey, SurfacePoolConfig> = {
@@ -144,6 +157,8 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
     guardrails: { maxExclusiveExec },
     archiveRetentionDays,
     ...(giteaBaseUrl !== undefined ? { gitea: { baseUrl: giteaBaseUrl } } : {}),
+    verification,
+    diagnoseStalls: parsed.diagnoseStalls === true,
     ...(sources !== undefined ? { sources } : {}),
     pools,
   }

@@ -10,11 +10,11 @@
 
 ## 核心能力
 
-- **默认 `Auto-Route Gate`、`/direct` 与全双工异步唤醒**：`agy cli`、`agy app` 与 `codex cli` 默认开启 `auto-route`（`/sa off` 或 `super-agent off` 可切回原生直通，守护离线自动 Fail-Open）；`/direct <任务>` 支持单回合直通免检。`sa_submit` 自动继承当前执行目录；`PostToolUse` 派单后强制停轮交还主会话，AGY 端经 `super-agent await-outbox` 订阅 `events.sock` 响应式唤醒，Codex 端经 `OutboxRelay` 在 `/router/heartbeat` 顺风车回投摘要，新开同目录窗口自动触发 `Session Rollover` 注入在途工单。
-- **事件驱动、Fast/Slow Path 与外部源轮询**：`sa_submit(..., threads=[...])` 与 `sa_subscribe` 支持为工单绑定外部或话题 `Thread`（如 `github:owner/repo#42`、`topic:auth`）。通过 `POST /events`、`super-agent event` 或 `/t <ticketId> <要求>` 投递同 `Thread` 事件时，Fast Path 直接推入或唤醒对应 `Worker`（0 Router Token）；未订阅事件进 Slow Path。`SourcePoller`（`POST /sources/poll`、`super-agent poll-sources [--once]`）按 `settings.json` 中的 `sources` 增量轮询 GitHub / Gitea 评论并自动建基线游标。
+- **前台派单与回执**　`agy cli`、`agy app` 与 `codex cli` 默认直通（`passthrough`）。显式启用自动路由后，`sa_submit` 返回受理编号与状态，启动在后台进行。Hook 提示主会话交还控制。AGY 可通过 `await-outbox` 监听，Codex 可在下次发话时取回结果。三端空闲时主动起轮仍待验证。
+- **事件与订阅**　`sa_submit.threads` 和 `sa_subscribe` 绑定 Thread。订阅命中后按工单状态处理，不自动恢复已暂停的写入。外部评论轮询需要显式启用，限制目录和作者。无人值守预查只读，默认关闭。
 - **紧凑 `Inline & Spill` 与 14 天热点归档折叠**：控制面与 Worker 回调工具均返回省略 `instructions` 原文的 `TicketSummaryView` 紧凑载荷，全文与证据按需走 `sa_read` 分页展开。超过 `archiveRetentionDays`（默认 14 天）的终态工单自动从默认列表折叠，活跃工单恒可见，`status --include-archived` 与 `sa_read` 仍可直接读取。
 - **单守护进程分池、非阻塞 `Watchdog` 与会话分账**：macOS `launchd` 保活唯一 `Coordinator` 进程；`agy-app`、`agy-cli`（90s Warm Keep-Alive）与 `codex-cli` 维护独立并发池（默认 8，可配 10/10/10）；`Watchdog` 通过并发 `probeQuiescenceOnce` 与异步 `kern.waketime` 巡检；看板与 `status` 按 `computeEffectiveTokens` 分账统计有效非缓存 Token。
-- **双托管交付与隔离边界**：支持 `live_read` / `exclusive_exec` / `write` 三态租约与可选 `git worktree` 隔离；Codex Seatbelt 阻断读取 `auth.token` 与写入 `direct-turns` 等守护状态目录；支持 `gh` / `tea` PR 交付与 `super-agent rex` 只读分屏观察。
+- **工作区与交付**　支持 `live_read`、`exclusive_exec`、`write` 与独立 `git worktree`。交付默认 `local_only`。只有明确授权的写单可在验收通过后经 `gh` 或 `tea` 交付。远端结果不明时保留现场供核对。
 
 ---
 
@@ -69,7 +69,7 @@ super-agent/
 - **本机宿主**：`codex`（支持 `app-server`）与 / 或 `agy`（支持 `acp`）
 - **托管 CLI**：`gh`（GitHub）与 / 或 `tea`（Gitea）
 - **可选观察终端**：`rex`
-- **校验命令**：`npm run typecheck && npm run verify`
+- **隔离校验**　在独立 worktree 运行 `npm run verify:isolated`，依次执行 `npm run typecheck` 与 `npm run verify`。测试范围和来源配置兼容性见[本机可靠性验收记录](docs/LOCAL-ACCEPTANCE.md)。
 
 ---
 

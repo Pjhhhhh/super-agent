@@ -2,17 +2,23 @@
 import { execFile } from 'node:child_process'
 import type { ServerResponse } from 'node:http'
 import type { ChannelContext, OutboxRecord, PoolKey } from './contracts.ts'
-import type { Store } from './store.ts'
+import { outboxWorkspace, type OutboxScope, type Store } from './store.ts'
+import { randomUUID } from 'node:crypto'
 
 export interface RelaySessionLike {
   readonly channel?: ChannelContext
+  readonly defaultWorkspace?: string
+  readonly requireOutboxAck?: boolean
   readonly sseClients: Set<ServerResponse>
 }
 
 export interface HeartbeatOutboxItem {
   readonly id: string
+  readonly ackId: string
+  readonly ids?: readonly string[]
   readonly kind: OutboxRecord['kind']
   readonly ticketId: string | null
+  readonly ticketIds?: readonly string[]
   readonly text: string
 }
 
@@ -54,59 +60,121 @@ export class OutboxRelay {
     readonly notificationsEnabled: boolean
   }) {}
 
-  findOnlineSessions(source: string, thread: string): RelaySessionLike[] {
+  private readonly attempts = new Map<string, {
+    scope: OutboxScope
+    detach?: () => void
+    ids: readonly string[]
+    timeout: ReturnType<typeof setTimeout>
+  }>()
+  private readonly inFlight = new Set<string>()
+
+  private pending(scope: OutboxScope): OutboxRecord[] {
+    return this.options.store.pendingOutbox(scope).filter(item => !this.inFlight.has(item.id))
+  }
+
+  private reserve(scope: OutboxScope, messages: readonly OutboxRecord[]): string {
+    const ackId = randomUUID()
+    const ids = messages.map(m => m.id)
+    const timeout = setTimeout(() => this.release(ackId), 5000)
+    timeout.unref()
+    this.attempts.set(ackId, { scope, ids, timeout })
+    for (const id of ids) this.inFlight.add(id)
+    return ackId
+  }
+
+  private release(ackId: string): void {
+    const attempt = this.attempts.get(ackId)
+    if (!attempt) return
+    clearTimeout(attempt.timeout)
+    attempt.detach?.()
+    for (const id of attempt.ids) this.inFlight.delete(id)
+    this.attempts.delete(ackId)
+  }
+
+  private confirm(ackId: string): number {
+    const attempt = this.attempts.get(ackId)
+    if (!attempt) return 0
+    try {
+      return this.options.store.flushOutbox({ ...attempt.scope, ids: attempt.ids }).length
+    } finally {
+      this.release(ackId)
+    }
+  }
+
+  acknowledge(surface: PoolKey, clientSessionId: string, workspace: string, ackIds: readonly string[]): number {
+    let count = 0
+    for (const id of ackIds) {
+      const scope = this.attempts.get(id)?.scope
+      if (scope?.source === 'local:' + surface && scope.thread === clientSessionId
+          && scope.workspace === outboxWorkspace(workspace)) count += this.confirm(id)
+    }
+    return count
+  }
+
+  private findOnlineSessions(scope: OutboxScope): RelaySessionLike[] {
     const result: RelaySessionLike[] = []
     for (const session of this.options.listSessions()) {
-      if (!session.sseClients.size || !session.channel) continue
-      if (`local:${session.channel.surface}` === source && session.channel.clientSessionId === thread) {
-        result.push(session)
-      }
+      if (!session.sseClients.size || !session.channel || !session.defaultWorkspace) continue
+      if ('local:' + session.channel.surface === scope.source && session.channel.clientSessionId === scope.thread
+          && outboxWorkspace(session.defaultWorkspace) === scope.workspace) result.push(session)
     }
     return result
   }
 
-  private emitSseMessages(sessions: readonly RelaySessionLike[], messages: readonly OutboxRecord[]): void {
-    if (!sessions.length || !messages.length) return
-    const text = formatCoalescedOutboxText(messages)
-    const payload = JSON.stringify({
-      jsonrpc: '2.0',
-      method: 'notifications/message',
-      params: {
-        level: 'info',
-        data: {
-          text,
-          items: messages.map(m => ({ id: m.id, kind: m.kind, ticketId: m.ticketId ?? null, text: m.text })),
-        },
-      },
-    })
-    const frame = `event: message\ndata: ${payload}\n\n`
+  private emitSseMessages(sessions: readonly RelaySessionLike[], scope: OutboxScope): void {
+    if (!sessions.length) return
+    const messages = this.pending(scope)
+    if (!messages.length) return
+    const data = {
+      text: formatCoalescedOutboxText(messages),
+      items: messages.map(m => ({ id: m.id, kind: m.kind, ticketId: m.ticketId ?? null, text: m.text })),
+    }
     for (const session of sessions) {
-      for (const client of [...session.sseClients]) {
+      for (const client of session.sseClients) {
         if (client.writableEnded || client.destroyed) {
           session.sseClients.delete(client)
           continue
         }
-        try {
-          client.write(frame)
-        } catch {
+        const ackId = this.reserve(scope, messages)
+        const release = () => {
           session.sseClients.delete(client)
-          try { client.destroy() } catch {}
+          this.release(ackId)
+        }
+        const attempt = this.attempts.get(ackId)!
+        attempt.detach = () => client.off?.('close', release)
+        const payload = JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'notifications/message',
+          params: { level: 'info', data: session.requireOutboxAck ? { ...data, ackId } : data },
+        })
+        try {
+          client.once?.('close', release)
+          client.write(`event: message\ndata: ${payload}\n\n`, err => {
+            if (err || client.destroyed) release()
+            else if (!session.requireOutboxAck) this.confirm(ackId)
+          })
+          return
+        } catch {
+          release()
+          client.destroy()
         }
       }
     }
   }
 
   flushPendingForSession(session: RelaySessionLike): void {
-    if (!session.channel || !session.sseClients.size) return
-    const source = `local:${session.channel.surface}`
-    const thread = session.channel.clientSessionId
-    this.clearChannelDebounce(source, thread)
-    const sent = this.options.store.flushOutbox({ source, thread })
-    this.emitSseMessages([session], sent)
+    if (!session.channel || !session.sseClients.size || !session.defaultWorkspace) return
+    const scope = {
+      source: 'local:' + session.channel.surface,
+      thread: session.channel.clientSessionId,
+      workspace: outboxWorkspace(session.defaultWorkspace),
+    }
+    this.clearChannelDebounce(scope)
+    this.emitSseMessages([session], scope)
   }
 
-  private clearChannelDebounce(source: string, thread: string): void {
-    const channelKey = `${source}\0${thread}`
+  private clearChannelDebounce({ source, thread, workspace }: OutboxScope): void {
+    const channelKey = JSON.stringify([source, thread, workspace])
     const timer = this.debounceTimers.get(channelKey)
     if (timer) {
       clearTimeout(timer)
@@ -119,58 +187,64 @@ export class OutboxRelay {
     surface: PoolKey,
     clientSessionId: string,
     idByCoreId: ReadonlyMap<string, string>,
+    workspace: string,
+    delivery: 'explicit' | ServerResponse = 'explicit',
   ): HeartbeatOutboxItem[] {
-    const source = `local:${surface}`
-    this.clearChannelDebounce(source, clientSessionId)
-    const flushed = this.options.store.flushOutbox({
-      source,
-      thread: clientSessionId,
-    })
-    if (!flushed.length) return []
-    if (flushed.length <= MAX_INLINE_HEARTBEAT_ITEMS) {
-      return flushed.map(item => ({
+    if (!workspace) return []
+    const scope = { source: 'local:' + surface, thread: clientSessionId, workspace: outboxWorkspace(workspace) }
+    this.clearChannelDebounce(scope)
+    const items = this.pending(scope)
+    if (!items.length) return []
+    const ackId = this.reserve(scope, items)
+    if (delivery !== 'explicit') {
+      delivery.once('finish', () => this.confirm(ackId))
+      delivery.once('close', () => this.release(ackId))
+    }
+    if (items.length <= MAX_INLINE_HEARTBEAT_ITEMS) {
+      return items.map(item => ({
         id: item.id,
+        ackId,
         kind: item.kind,
         ticketId: item.ticketId ? (idByCoreId.get(item.ticketId) ?? item.ticketId) : null,
         text: truncateText(item.text, 260),
       }))
     }
-    const recent = flushed.slice(-MAX_INLINE_HEARTBEAT_ITEMS)
+    const ticketIds = [...new Set(items.flatMap(m =>
+      m.ticketId ? [idByCoreId.get(m.ticketId) ?? m.ticketId] : []))]
     return [{
-      id: recent[recent.length - 1]!.id,
+      id: items.at(-1)!.id,
+      ackId,
+      ids: items.map(m => m.id),
+      ticketIds,
       kind: 'reply',
       ticketId: null,
-      text: truncateText(formatCoalescedOutboxText(flushed, idByCoreId), 420),
+      text: truncateText(formatCoalescedOutboxText(items, idByCoreId), 420),
     }]
   }
 
   drainOutbox(): void {
     const pending = this.options.store.listOutbox('pending')
     for (const item of pending) {
-      const source = item.channel.source
-      const thread = item.channel.thread
-      const sessions = this.findOnlineSessions(source, thread)
+      if (this.inFlight.has(item.id)) continue
+      const { source, thread, address: { workspace } } = item.channel
+      if (!workspace) continue
+      const scope = { source, thread, workspace }
+      const sessions = this.findOnlineSessions(scope)
       if (!sessions.length) continue
 
       if (item.immediate) {
-        const flushed = this.options.store.flushOutbox({ source, thread, ids: [item.id] })
-        this.emitSseMessages(sessions, flushed)
+        this.emitSseMessages(sessions, { ...scope, ids: [item.id] })
         continue
       }
-
-      const channelKey = `${source}\0${thread}`
+      const channelKey = JSON.stringify([source, thread, workspace])
       const bucket = this.debounceIds.get(channelKey) ?? new Set<string>()
       bucket.add(item.id)
       this.debounceIds.set(channelKey, bucket)
       if (!this.debounceTimers.has(channelKey)) {
         const timer = setTimeout(() => {
           this.debounceTimers.delete(channelKey)
-          const bufferedIds = [...(this.debounceIds.get(channelKey) ?? [])]
           this.debounceIds.delete(channelKey)
-          const liveSessions = this.findOnlineSessions(source, thread)
-          if (!liveSessions.length || !bufferedIds.length) return
-          const flushed = this.options.store.flushOutbox({ source, thread, ids: bufferedIds })
-          this.emitSseMessages(liveSessions, flushed)
+          this.emitSseMessages(this.findOnlineSessions(scope), { ...scope, ids: [...bucket] })
         }, this.options.coalesceMs)
         this.debounceTimers.set(channelKey, timer)
       }
@@ -199,6 +273,7 @@ export class OutboxRelay {
 
   stop(): void {
     for (const timer of this.debounceTimers.values()) clearTimeout(timer)
+    for (const ackId of this.attempts.keys()) this.release(ackId)
     this.debounceTimers.clear()
     this.debounceIds.clear()
   }

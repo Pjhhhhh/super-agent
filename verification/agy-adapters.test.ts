@@ -23,6 +23,7 @@ import {
   AgyCliAdapter,
   DEFAULT_AGY_CLI_ARGS,
   buildAgyCliResumeCommand,
+  buildAgyCliWorkerPrompt,
 } from '../src/adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import {
@@ -815,7 +816,8 @@ test('T05-4. AgyAppAdapter 环回 Mock Connect 服务、防 SSRF、隔离 worktr
           hostTurnId: null,
           pgid: null,
         })
-        assert.equal(missingQuiescence.quiescent, true)
+        assert.equal(missingQuiescence.quiescent, false)
+        assert.match(missingQuiescence.reason ?? '', /404/)
       } finally {
         await coordinator.stop()
       }
@@ -1432,8 +1434,9 @@ test('T05-8. AgyAppAdapter transcript.jsonl 未完成后台任务静默防护与
 })
 
 test('T05-9. buildAgyAppWorkerPrompt 包含一键 CLI 汇报模板与强制收尾要求', () => {
-  const prompt = buildAgyAppWorkerPrompt({
+  const context: LaunchContext = {
     ticketId: 'T-99',
+    requirementsVersion: 8,
     assignmentId: 'asgn-99',
     generation: 1,
     launchAttemptId: 'launch-99',
@@ -1444,8 +1447,59 @@ test('T05-9. buildAgyAppWorkerPrompt 包含一键 CLI 汇报模板与强制收�
     instructions: '完成修复',
     workerMcpUrl: 'http://127.0.0.1:43123/mcp/worker',
     workerTokenPath: '/tmp/tokens/T-99.token',
-  })
+  }
+  const prompt = buildAgyAppWorkerPrompt(context)
+  assert.match(prompt, /--requirements-version 8/)
+  assert.match(buildAgyCliWorkerPrompt(context), /requirementsVersion[:=] 8/)
   assert.ok(prompt.includes('super-agent worker-progress --token-file "/tmp/tokens/T-99.token"'))
   assert.ok(prompt.includes('super-agent worker-report --token-file "/tmp/tokens/T-99.token"'))
   assert.ok(prompt.includes('退出前必须执行') && prompt.includes('孤儿'))
 })
+
+test('AGY 缺进程组、错误会话或会话不可达时保留待核对状态', async () => {
+  await withTempDir(async dir => {
+    const cli = new AgyCliAdapter({paths: resolvePaths({homeDir: dir})})
+    const handle: WorkerHandle = {adapter:'agy-cli', assignmentId:'unknown', generation:1, hostSessionId:'s', pgid:null}
+    for (const pgid of [null, 0, -1, Number.NaN, 2.5]) {
+      for (const q of [await cli.probeQuiescenceOnce({...handle,pgid}), await cli.confirmQuiescence({...handle,pgid})]) {
+        assert.equal(q.quiescent, false)
+        assert.equal(q.unknown, true)
+      }
+    }
+    const app = new AgyAppAdapter({
+      endpoint:{address:'127.0.0.1:41234',csrfToken:'fixture'},
+      fetchImpl:async () => new Response(JSON.stringify({id:'not-s',state:{runState:'RUN_STATE_IDLE'}})),
+    })
+    assert.equal((await app.probeQuiescenceOnce({...handle,adapter:'agy-app'})).unknown,true)
+    const offline = new AgyAppAdapter({
+      endpoint:{address:'127.0.0.1:41234',csrfToken:'fixture'},
+      fetchImpl:async () => {throw new Error('disconnected')},
+    })
+    assert.equal((await offline.confirmQuiescence({...handle,adapter:'agy-app'})).unknown,true)
+  })
+})
+
+test('worker-report 在环回端点保留上报版本，拒绝零版本', () => withTempDir(async dir => {
+  const received: number[] = []
+  const server = createServer(async (req,res) => {
+    let body = ''
+    for await (const data of req) body += data
+    received.push(JSON.parse(body).params.arguments.requirementsVersion)
+    res.end(JSON.stringify({result:{structuredContent:{status:'verifying'}}}))
+  })
+  await new Promise<void>(done => server.listen(0,'127.0.0.1',done))
+  try {
+    const address=server.address()
+    assert.ok(address && typeof address !== 'string')
+    const tokenFile=join(dir,'fixture.token')
+    writeFileSync(tokenFile,'fixture',{mode:0o600})
+    const call=(version:string)=>execFile(process.execPath,[resolve('bin/super-agent.mjs'),'worker-report',
+      '--token-file',tokenFile,'--url','http://127.0.0.1:'+address.port+'/mcp/worker','--accepted',
+      '--requirements-version',version,'--summary','done'])
+    await call('8')
+    await assert.rejects(call('0'),/--requirements-version/)
+    assert.deepEqual(received,[8])
+  } finally {
+    server.close()
+  }
+}))

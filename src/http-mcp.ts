@@ -1,13 +1,16 @@
 /** @author Pjh 单例 Coordinator 环回 Streamable HTTP MCP 服务端、双端点鉴权、2 秒防抖合并与守护进程生命周期。 */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, realpathSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { AgyAppAdapter } from './adapters/agy-app.ts'
 import { AgyCliAdapter } from './adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
-import { CodexAppServerAdapter } from './adapters/codex-app-server.ts'
+import { CodexAppServerAdapter, type CodexApprovalBridgeRequest, type CodexApprovalBridgeDecision } from './adapters/codex-app-server.ts'
+import { WorkspaceManager, createWorkspaceLandingGate } from './workspace-manager.ts'
+import { ForgeChannel } from './forge-channel.ts'
+import { collectCodexResult } from './codex-result.ts'
 import { readCodexRolloutUsage } from './adapters/codex-transcript.ts'
 import {
   aggregateTokenUsage,
@@ -71,6 +74,7 @@ interface JsonRpcRequest {
 interface RouterSession {
   readonly id: string
   readonly multiplexed: boolean
+  readonly requireOutboxAck?: boolean
   channel?: ChannelContext
   defaultWorkspace?: string
   pendingClientSessionId?: string
@@ -80,6 +84,7 @@ interface RouterSession {
 type WaitWakeReason = 'settled' | 'attention' | 'blocked' | 'timeout' | 'empty' | 'cancelled' | 'daemon_stopping'
 
 interface WaitRegistration {
+  readonly workspace?: string | undefined
   readonly ticketIds: readonly string[] | null
   readonly surface?: PoolKey
   readonly clientSessionId?: string
@@ -602,7 +607,8 @@ export class CoordinatorServer {
   private sourcePollerInFlight: Promise<SourcePollerReport> | null = null
   private activeDispatch: Promise<DispatchSummary> | null = null
   private queuedDispatch: Promise<DispatchSummary> | null = null
-  private readonly pendingVerifications = new Set<Promise<void>>()
+  private readonly pendingVerifications = new Map<string, Promise<TicketView | undefined>>()
+  private readonly controlDispatches = new Set<Promise<DispatchSummary>>()
   private stopped = false
   private server: Server | null = null
   private boundPort = 0
@@ -645,9 +651,39 @@ export class CoordinatorServer {
     this.watchdogIntervalMs = options.watchdogIntervalMs === undefined ? 30_000 : options.watchdogIntervalMs
 
     const initialPort = options.port ?? settings.listenPort ?? 0
+    const workspaces = new WorkspaceManager({paths:this.paths})
+    const forge = new ForgeChannel({settings, workspaceManager:workspaces})
     this.domain = new Domain({
       dbPath: this.paths.dbPath,
       settings,
+      workspaces,
+      landingGate: async ctx => {
+        if (ctx.accessMode === 'live_read') return {passed:true}
+        const remote = ctx.gitDeliveryMode !== 'local_only'
+        const verify = createWorkspaceLandingGate({ workspaceManager: workspaces, requireCleanWorktree: remote,
+          verification: settings.verification, originalWorkspaceDir: this.domain.store.getTicketIndex(ctx.ticketId)?.workspaceDir })
+        const checked = await verify(ctx)
+        if (!checked.passed || !remote) return checked
+        if (ctx.accessMode !== 'write' || !ctx.evidence.length) return {passed:false,summary:'远端交付需要写入授权和验收证据'}
+        if (!checked.verifiedCommit) return {passed:false,summary:'缺少验收提交'}
+        const current = () => {
+          const row = this.domain.store.getTicketIndex(ctx.ticketId)
+          if (!row || row.status !== 'verifying' || row.activeAssignmentId !== ctx.assignmentId || row.stopTarget
+              || row.activeGeneration !== ctx.generation || row.requirementsVersion !== ctx.requirementsVersion
+              || !this.domain.dependenciesCurrent(ctx.ticketId)) throw new Error('验收已过期，跳过远端交付')
+          return row
+        }
+        const ticket = current()
+        const deliveryKey = ctx.assignmentId + ':' + ctx.generation
+        if (this.domain.store.getDoc('forge_requested', deliveryKey)) throw new Error('交付已请求，请核对远端结果')
+        this.domain.store.saveDoc('forge_requested', deliveryKey, {commit:checked.verifiedCommit, ticketId:ticket.id})
+        const result = await forge.deliver({ workspaceDir: ctx.workspaceDir, title: ticket.title,
+          gitDeliveryMode: ctx.gitDeliveryMode, body: ctx.summary, expectedCommit: checked.verifiedCommit, beforeMutation: current })
+        this.domain.store.saveDoc('forge_result', deliveryKey, result)
+        if (!result.pushed || !result.prCreated || !result.prNumber ||
+            (ctx.gitDeliveryMode === 'auto_merge_authorized' && !result.merged)) throw new Error('远端交付结果不完整，请核对')
+        return {passed:true, summary:result.summary, evidence:[...(checked.evidence ?? []), result]}
+      },
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       workerMcpUrl: `http://127.0.0.1:${initialPort}/mcp/worker`,
@@ -665,6 +701,21 @@ export class CoordinatorServer {
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       ...(options.monotonicMs ? { monotonicMs: options.monotonicMs } : {}),
+      ...(settings.diagnoseStalls ? {
+        diagnose: (ctx: import('./watchdog.ts').WatchdogDiagnosisContext) => {
+          const original = this.domain.get(ctx.ticketId)
+          if (!original || original.role === 'watchdog') return {summary:'诊断工单不再触发诊断'}
+          const [review] = this.domain.submit({
+            opId: 'diagnose:' + ctx.assignmentId + ':' + ctx.generation, workspace:ctx.workspaceDir,
+            channel:{surface:ctx.poolKey,clientSessionId:original.clientSessionId},message:'异常进展核查',
+            tasks:[{role:'watchdog',mode:'live_read',gitDeliveryMode:'local_only',title:'核查 ' + ctx.ticketId,
+              instructions:'只读诊断停滞原因、已有成果及安全恢复建议，不得修改或重跑。\n' +
+                JSON.stringify({goal:original.title,last:original.summary,reason:ctx.reason})}],
+          })
+          void this.scheduleDispatch()
+          return {summary:'已提交只读诊断 ' + review?.id}
+        },
+      } : {}),
       ...options.watchdogOptions,
     })
     this.outboxRelay = new OutboxRelay({
@@ -681,11 +732,49 @@ export class CoordinatorServer {
     })
   }
 
+  get eventSubscriberCount(): number { return this.eventStream.clientCount }
   get port(): number { return this.boundPort }
   get mcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp` }
   get workerMcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp/worker` }
 
+  private readonly nativeRequests = new Map<string, (decision: CodexApprovalBridgeDecision) => void>()
+
+  private requestCodexAttention(request: CodexApprovalBridgeRequest): Promise<CodexApprovalBridgeDecision> {
+    const {ticketId, assignmentId, generation, threadId, turnId, kind, prompt, options, signal} = request
+    const handle = this.domain.store.getWorkerHandle(assignmentId)
+    if (this.stopped || signal?.aborted || !handle || handle.ticketId !== ticketId ||
+        handle.hostSessionId !== threadId || handle.generation !== generation ||
+        (handle.hostTurnId && turnId && handle.hostTurnId !== turnId) ||
+        this.domain.store.getPendingAttentionForTicket(ticketId)) return Promise.resolve({allow:false})
+    const record = this.domain.store.atomic(() => {
+      const item = this.domain.raiseAttention({id:ticketId, assignmentId, generation, kind, prompt, options})
+      this.domain.store.saveDoc('native_request', item.id, {threadId, turnId, requestId:request.requestId})
+      return item
+    })
+    const response = new Promise<CodexApprovalBridgeDecision>(resolve => {
+      const expire = () => {
+        if (!this.nativeRequests.has(record.id)) return
+        this.nativeRequests.delete(record.id)
+        this.domain.expireAttention(record.id)
+        resolve({allow:false})
+        if (!this.stopped) this.notifyChange('attention.resolved', {ticket:this.domain.get(ticketId)})
+      }
+      signal?.addEventListener('abort', expire, {once:true})
+      this.nativeRequests.set(record.id, decision => {
+        signal?.removeEventListener('abort', expire)
+        this.nativeRequests.delete(record.id)
+        resolve(decision)
+      })
+    })
+    this.drainOutbox()
+    this.notifyChange('worker.attention', {...record, ticket:this.domain.get(ticketId)})
+    return response
+  }
+
   private bindAgyCliVerifyingCheck(adapter: HostWorkerAdapter): void {
+    if (adapter instanceof CodexAppServerAdapter && !adapter.hasExplicitAttentionBridge()) {
+      adapter.setAttentionBridge(request => this.requestCodexAttention(request))
+    }
     const check = (assignmentId: string) => {
       const h = this.domain.store.getWorkerHandle(assignmentId)
       const t = h ? this.domain.store.getTicketIndex(h.ticketId) : undefined
@@ -712,7 +801,7 @@ export class CoordinatorServer {
 
   async waitForPendingVerifications(): Promise<void> {
     while (this.pendingVerifications.size > 0) {
-      await Promise.allSettled([...this.pendingVerifications])
+      await Promise.allSettled(this.pendingVerifications.values())
     }
   }
 
@@ -911,6 +1000,10 @@ export class CoordinatorServer {
       await this.eventStream.start()
       this.stopped = false
       await this.domain.reconcileStartup(this.adapters)
+      if (this.domain.store.listTicketIndices({status:'queued'}).length) this.scheduleDispatch()
+      for (const item of this.domain.store.listPendingAttentions()) {
+        if (this.domain.store.getDoc('native_request',item.id)) this.domain.expireAttention(item.id)
+      }
       this.restoreActiveWorkerTokens()
       this.syncWorkerSessionsMirror()
       if (this.watchdogIntervalMs !== null && this.watchdogIntervalMs > 0) {
@@ -949,6 +1042,10 @@ export class CoordinatorServer {
 
   async stop(): Promise<void> {
     this.stopped = true
+    for (const [id, finish] of this.nativeRequests) {
+      finish({allow:false})
+      this.domain.expireAttention(id)
+    }
     this.wakeAllWaiters('daemon_stopping')
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer)
@@ -959,6 +1056,7 @@ export class CoordinatorServer {
       this.sourcePollerTimer = null
     }
     await this.waitForPendingVerifications()
+    await Promise.allSettled([...this.controlDispatches])
     if (this.activeDispatch) {
       try { await this.activeDispatch } catch {}
     }
@@ -1009,7 +1107,8 @@ export class CoordinatorServer {
       if (this.eventStream.clientCount > 0) {
         const base = typeof data === 'object' && data !== null && !Array.isArray(data) ? data : { value: data }
         const allTickets = this.domain.listSummaries({ all: true })
-        const resync = type === 'dispatch.tick' ? { tickets: allTickets } : {}
+        const resync = ['dispatch.tick', 'worker.report', 'ticket.controlled', 'ticket.submitted', 'watchdog.tick'].includes(type)
+          ? {tickets: allTickets} : {}
         const routerData = this.buildRouterSessionsSnapshot(allTickets)
         this.eventStream.publish(type as StreamEventType, {
           ...base,
@@ -1032,6 +1131,8 @@ export class CoordinatorServer {
   private async executeSingleDispatchTick(): Promise<DispatchSummary> {
     const summary = await this.domain.dispatchTick(this.adapters)
     if (!this.stopped) {
+      if (summary.stopped.some(id => this.domain.get(id)?.status === 'queued')
+        || (summary.launched.length && this.domain.runnable().length)) void this.scheduleDispatch()
       this.drainOutbox()
       if (summary.launched.length || summary.delivered.length || summary.stopped.length || summary.errors.length) {
         this.notifyChange('dispatch.tick', summary)
@@ -1039,6 +1140,28 @@ export class CoordinatorServer {
     }
     return summary
   }
+
+  private async scheduleControls() {
+    const dispatched = this.domain.dispatchStops(this.adapters).then(summary => {
+      if (!this.stopped) {
+        if (summary.stopped.length || summary.errors.length) this.notifyChange('dispatch.tick',summary)
+        void this.scheduleDispatch()
+      }
+      return summary
+    }).finally(()=>this.controlDispatches.delete(dispatched))
+    this.controlDispatches.add(dispatched)
+    return Promise.race([dispatched, new Promise<{scheduled:true}>(done=>setImmediate(()=>done({scheduled:true})))])
+  }
+
+  private async scheduleDispatch() {
+    const dispatched = this.runDispatchTick().catch(error => {
+      if (!this.stopped) this.notifyChange('dispatch.tick', {errors: [String(error)]})
+      return { scheduled: true }
+    })
+    // Synchronous adapters may already have produced handles. Never wait on host I/O.
+    return Promise.race([dispatched, new Promise<{scheduled: true}>(done => setImmediate(() => done({scheduled:true})))])
+  }
+
 
   async runDispatchTick(): Promise<DispatchSummary> {
     if (!this.activeDispatch) {
@@ -1058,9 +1181,73 @@ export class CoordinatorServer {
     return this.queuedDispatch
   }
 
+  private verifyResult(id: string, assignmentId: string, generation: number,
+    status: 'running' | 'verifying', work: () => Promise<TicketView | undefined>): Promise<TicketView | undefined> {
+    // A native report must not wait for an earlier missing-callback probe.
+    const key = status + ':' + this.assignmentKey(assignmentId, generation)
+    const active = this.pendingVerifications.get(key)
+    if (active) return active
+    const pending = Promise.resolve().then(work).catch(error => {
+      const current = this.domain.get(id)
+      if (current?.assignmentId !== assignmentId || current.generation !== generation ||
+          current.status !== status) return undefined
+      return this.domain.needsReconcile(id, '执行轮验收异常 ' + String(error), assignmentId, generation)
+    }).then(view => {
+      if (!this.stopped && view) {
+        this.drainOutbox()
+        this.notifyChange('worker.report', view)
+        if (view.status === 'completed' || view.status === 'failed' || view.status === 'needs_reconcile') {
+          this.outboxRelay.notifyDesktop(
+            view.status === 'completed' ? 'Super Agent 工单已完成' : 'Super Agent 工单需关注',
+            view.id + ' · ' + view.status,
+            truncateText(view.summary ?? view.waitReason ?? view.title, 120),
+          )
+        }
+        if (view.status !== 'verifying') void this.scheduleDispatch()
+      }
+      return view
+    }).finally(()=>this.pendingVerifications.delete(key))
+    this.pendingVerifications.set(key,pending)
+    return pending
+  }
+
+  private async checkPendingResults(): Promise<void> {
+    const checks: Promise<unknown>[] = []
+    for (const row of this.domain.store.listTicketIndices()) {
+      if (row.status !== 'running' && row.status !== 'verifying') continue
+      const handle = this.domain.store.getWorkerHandle(row.activeAssignmentId)
+      if (!handle || this.stopped || handle.generation !== row.activeGeneration) continue
+      const {assignmentId,generation} = handle
+      if (this.pendingVerifications.has(row.status + ':' + this.assignmentKey(assignmentId, generation))) continue
+      if (row.status === 'running' && handle.adapter !== 'codex-app-server') continue
+      const adapter = this.adapters[handle.adapter]
+      checks.push(this.verifyResult(row.id, assignmentId, generation, row.status, async () => {
+        const report = row.status === 'running' ? collectCodexResult(this.domain,row.id) : null
+        if (!report && row.status === 'running') return
+        if (!adapter) throw new Error('执行端缺失')
+        if (adapter.probeQuiescenceOnce) {
+          const observed = await adapter.probeQuiescenceOnce(handle)
+          if (observed.unknown) throw new Error(observed.reason ?? '执行状态未知')
+          if (!observed.quiescent) return
+        } else if (report) return
+        const current = this.domain.store.getTicketIndex(row.id)
+        if (current?.status !== row.status || current.activeAssignmentId !== assignmentId ||
+            current.activeGeneration !== generation || current.requirementsVersion !== row.requirementsVersion) return
+        if (report) return this.domain.recoverCodexAnswer(row.id, report)
+        return this.domain.resumeVerification(row.id,this.adapters)
+      }))
+    }
+    if (checks.length) await Promise.race([
+      Promise.allSettled(checks), new Promise<void>(resolve=>setTimeout(resolve,50).unref()),
+    ])
+  }
+
   async runWatchdogTick(): Promise<WatchdogReport> {
     if (this.watchdogInFlight) return this.watchdogInFlight
     const run = (async () => {
+      if (this.domain.store.listEffects('delivery').length || this.domain.store.listTicketIndices().some(t =>
+        ['queued','cancel_requested','pause_requested'].includes(t.status))) void this.scheduleDispatch()
+      await this.checkPendingResults()
       const report = await this.watchdog.inspectOnce()
       if (!this.stopped) {
         this.drainOutbox()
@@ -1301,8 +1488,9 @@ export class CoordinatorServer {
       this.sessions.set(sessionId, {
         id: sessionId,
         multiplexed,
+        requireOutboxAck: req.headers['x-super-agent-outbox-ack'] === '1',
         channel: boundChannel,
-        ...(headerWorkspace ? { defaultWorkspace: headerWorkspace } : {}),
+        ...(headerWorkspace ? { defaultWorkspace: this.domain.normalizeWorkspaceScope(headerWorkspace) } : {}),
         pendingClientSessionId,
         sseClients: new Set(),
       })
@@ -1662,7 +1850,7 @@ export class CoordinatorServer {
       ...(workspace !== undefined ? { workspace } : {}),
       ...(surface !== undefined ? { surface } : {}),
     })
-    const ticketById = new Map(allTickets.map(ticket => [ticket.id, ticket]))
+    const ticketById = new Map(tickets.map(ticket => [ticket.id, ticket]))
     const seenAttentionTicketIds = new Set<string>()
     const attentions: Array<Record<string, unknown>> = []
     for (const pending of this.domain.store.listPendingAttentions()) {
@@ -1686,12 +1874,16 @@ export class CoordinatorServer {
       totalTokenUsage: routerData.totalTokenUsage,
       tickets,
       attentions,
-      leases: this.domain.store.listLeases(),
-      workspaces: [...new Set([
+      leases: this.domain.store.listLeases().filter(l => ticketById.has(l.ticketId)),
+      workspaces: normalizedWorkspace && !all ? [normalizedWorkspace] : [...new Set([
         ...allTickets.map(ticket => ticket.workspace),
         ...routerData.allRouterSessions.map(session => session.workspace),
       ])],
-      outbox: this.recentOutbox(allTickets),
+      outbox: this.recentOutbox(allTickets).filter(item => all || (item.ticketId
+        ? ticketById.has(item.ticketId)
+        : (!surface || item.channel.source === 'local:'+surface) &&
+          (!sessionChannel || item.channel.thread === sessionChannel.clientSessionId) &&
+          (!normalizedWorkspace || item.channel.address.workspace === normalizedWorkspace))),
     }
   }
 
@@ -1718,7 +1910,7 @@ export class CoordinatorServer {
   }
 
   private evaluateWaitTargets(
-    reg: Pick<WaitRegistration, 'ticketIds' | 'surface' | 'clientSessionId'>,
+    reg: Pick<WaitRegistration, 'ticketIds' | 'surface' | 'clientSessionId' | 'workspace'>,
   ): {
     readonly wake: boolean
     readonly wokenBy: WaitWakeReason
@@ -1731,17 +1923,14 @@ export class CoordinatorServer {
     const allTickets = this.domain.listSummaries({ all: true })
     const terminalOrPaused = new Set<TicketStatus>(['completed', 'failed', 'cancelled', 'paused', 'needs_reconcile'])
     const blockedUpstream = new Set<TicketStatus>(['failed', 'cancelled', 'paused', 'needs_reconcile'])
-    let targets: TicketSummaryView[]
-    if (reg.ticketIds && reg.ticketIds.length > 0) {
-      const idSet = new Set(reg.ticketIds.map(id => id.toUpperCase()))
-      targets = allTickets.filter(t => idSet.has(t.id))
-    } else {
-      targets = allTickets.filter(t => {
-        if (reg.surface !== undefined && t.surface !== reg.surface) return false
-        if (reg.clientSessionId !== undefined && t.clientSessionId !== reg.clientSessionId) return false
-        return !terminalOrPaused.has(t.status)
-      })
-    }
+    const idSet = reg.ticketIds?.length ? new Set(reg.ticketIds.map(id => id.toUpperCase())) : null
+    const targets = allTickets.filter(t => {
+      if (reg.surface && t.surface !== reg.surface) return false
+      if (reg.clientSessionId && t.clientSessionId !== reg.clientSessionId) return false
+      if (reg.workspace && t.workspace !== reg.workspace) return false
+      return idSet ? idSet.has(t.id) : !terminalOrPaused.has(t.status)
+    })
+
 
     const ticketById = new Map(allTickets.map(t => [t.id, t]))
     const pendingByTicketId = new Map<string, ReturnType<typeof this.domain.store.listPendingAttentions>[number]>()
@@ -1754,7 +1943,10 @@ export class CoordinatorServer {
     })
     const remainingActiveIds = targets.filter(t => !terminalOrPaused.has(t.status)).map(t => t.id)
     const outbox = this.recentOutbox(allTickets).filter(
-      item => !item.ticketId || targets.some(t => t.id === item.ticketId),
+      item => item.ticketId ? targets.some(t => t.id === item.ticketId) :
+        !!reg.surface && !!reg.clientSessionId && !!reg.workspace &&
+        item.channel.source === 'local:'+reg.surface && item.channel.thread === reg.clientSessionId &&
+        item.channel.address.workspace === reg.workspace,
     )
 
     const basePayload = {
@@ -1866,7 +2058,14 @@ export class CoordinatorServer {
     const rawWorkspace = typeof obj.workspace === 'string' && obj.workspace.trim()
       ? obj.workspace.trim()
       : 'sa:no-workspace'
-    const workspace = isNoWorkspace(rawWorkspace) ? 'sa:no-workspace' : rawWorkspace
+    const workspace = isNoWorkspace(rawWorkspace) ? 'sa:no-workspace'
+      : existsSync(rawWorkspace) ? realpathSync(rawWorkspace) : rawWorkspace
+    if (Array.isArray(obj.ackOutbox)) {
+      const ids = obj.ackOutbox.filter((v): v is string => typeof v === 'string')
+      const acknowledged = this.outboxRelay.acknowledge(surface, clientSessionId, workspace, ids)
+      sendJson(res, 200, {acknowledged})
+      return
+    }
     const status: 'active' | 'idle' = obj.status === 'active' ? 'active' : 'idle'
     const transcriptPath = typeof obj.transcriptPath === 'string' && obj.transcriptPath.trim()
       ? obj.transcriptPath.trim()
@@ -1913,7 +2112,7 @@ export class CoordinatorServer {
     const policy = this.domain.getAutoRoutePolicy()
     const resolvedPolicy = resolveSurfaceAutoRoute(policy, surface)
     const allSurfaceTickets = this.domain.listSummaries({ surface })
-    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId)
+    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId && t.workspace === workspace)
     const activeTickets = sessionTickets
       .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
       .slice(-6)
@@ -1936,15 +2135,32 @@ export class CoordinatorServer {
       const pending = this.domain.store.getPendingAttentionForTicket(t.id)
       return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
     })
+    if (status === 'active') this.domain.claimEvents(workspace, {surface,clientSessionId})
     const deliveredOutbox = status === 'active'
       ? (() => {
           const idByCoreId = new Map(this.domain.listSummaries({ all: true }).map(t => [t.coreId, t.id]))
-          return this.outboxRelay.consumeForHeartbeat(surface, clientSessionId, idByCoreId)
+          return this.outboxRelay.consumeForHeartbeat(surface, clientSessionId, idByCoreId, workspace, obj.requireOutboxAck === true ? 'explicit' : res)
         })()
       : []
 
+    const related = new Map(allSurfaceTickets.filter(t => t.workspace === workspace && t.clientSessionId !== clientSessionId)
+      .map(t => [t.coreId, t]))
+    const unread = new Map<string, string>()
+    if (!isNoWorkspace(workspace)) {
+      for (const item of this.domain.store.listOutbox('pending')) {
+        const t = item.ticketId ? related.get(item.ticketId) : undefined
+        if (!t || item.kind !== 'reply' || item.channel.thread !== t.clientSessionId || item.channel.source !== 'local:' + surface) continue
+        unread.set(t.coreId, item.text)
+      }
+    }
+    const workspaceResults = [...unread].map(([key, body], index) => {
+      const t = related.get(key)!
+      const ref = {ticketId: t.id, status: t.status, ref: t.ref}
+      return index < unread.size - 6 ? ref : {...ref, title: truncateText(t.title, 60), text: truncateText(body, 120)}
+    })
     sendJson(res, 200, {
       isWorker: false,
+      workspaceResults,
       policy,
       effectiveMode: resolvedPolicy.effective,
       activeTickets,
@@ -1983,7 +2199,7 @@ export class CoordinatorServer {
           : {}),
       })
       if (result.route === 'fast_path_direct') {
-        await this.runDispatchTick()
+        await this.scheduleDispatch()
       } else if (result.route === 'slow_path_router') {
         this.drainOutbox()
       }
@@ -2031,6 +2247,18 @@ export class CoordinatorServer {
     const name = typeof params.name === 'string' ? params.name : ''
     const args = asObj(params.arguments)
 
+    if ((name === 'sa_status' || name === 'sa_open_panel') && args.workspace !== undefined &&
+        args.workspace !== null && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
+      throw new Error('工作目录 不能为空')
+    }
+    if (session.defaultWorkspace && ['sa_control','sa_follow','sa_subscribe','sa_resolve_attention'].includes(name)) {
+      const ref = name === 'sa_resolve_attention' ? 'attention:' + String(args.attentionId ?? '')
+        : String(args.ticketId ?? args.id ?? '')
+      if (!ref || !this.domain.canReadReference(ref,session.defaultWorkspace,session.channel)) {
+        throw new Error('目标不属于当前工作区')
+      }
+    }
+
     if (name === 'sa_policy') {
       const action = typeof args.action === 'string' ? args.action : 'get'
       if (action === 'set') {
@@ -2068,7 +2296,8 @@ export class CoordinatorServer {
         ? args.clientSessionId.trim()
         : channel?.clientSessionId
 
-      const initial = this.evaluateWaitTargets({ ticketIds, surface, clientSessionId })
+      const workspace = session.defaultWorkspace
+      const initial = this.evaluateWaitTargets({ ticketIds, surface, clientSessionId, workspace })
       if (initial.wake) {
         const payload = {
           wokenBy: initial.wokenBy,
@@ -2101,6 +2330,7 @@ export class CoordinatorServer {
 
       return await new Promise<Record<string, unknown>>(resolve => {
         const reg: WaitRegistration = {
+          workspace,
           ticketIds,
           surface,
           clientSessionId,
@@ -2155,21 +2385,22 @@ export class CoordinatorServer {
         tasks,
         channel: candidateChannel,
       })
-      if (!session.multiplexed && !session.channel) {
-        session.channel = candidateChannel
+      if (!session.multiplexed) {
+        session.channel ??= candidateChannel
+        session.defaultWorkspace ??= submitted[0]!.workspace
         this.outboxRelay.flushPendingForSession(session)
       }
-      const dispatch = await this.runDispatchTick()
-      const tickets = submitted.map(item => this.domain.get(item.id) ?? item)
+      const dispatch = await this.scheduleDispatch()
+      const tickets = submitted.map(t => this.domain.get(t.id) ?? t)
       this.notifyChange('ticket.submitted', { tickets, dispatch })
       const compactTickets = tickets.map(compactTicketForRouter)
       const effectiveWorkspace = compactTickets[0]?.workspace ?? resolvedWorkspace ?? 'sa:no-workspace'
       const ticketSummary = compactTickets.map(t => `${t.id}(${t.title})`).join('、')
-      const notice = `已派单 ${ticketSummary} 在 ${effectiveWorkspace} 后台执行；主会话已释放，完工将自动唤醒/回投。`
+      const notice = `已受理 ${ticketSummary}，执行目录 ${effectiveWorkspace}。已入队，可以继续发话。`
       this.outboxRelay.notifyDesktop(
         'Super Agent 已派单',
         `${compactTickets.map(t => t.id).join(',')} · ${basename(effectiveWorkspace) || effectiveWorkspace}`,
-        `${compactTickets[0]?.title ?? '后台任务'}（已在执行目录启动，主会话已释放）`,
+        `${compactTickets[0]?.title ?? '后台任务'}（已入队，可继续发话）`,
       )
       return {
         content: [{ type: 'text', text: JSON.stringify({ workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch }) }],
@@ -2186,7 +2417,7 @@ export class CoordinatorServer {
         text: String(args.text ?? ''),
         ...(mode !== undefined ? { mode } : {}),
       })
-      const dispatch = await this.runDispatchTick()
+      const dispatch = await this.scheduleDispatch()
       const ticket = this.domain.get(followed.id) ?? followed
       this.notifyChange('ticket.followed', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)
@@ -2235,7 +2466,9 @@ export class CoordinatorServer {
     if (name === 'sa_status') {
       this.refreshTranscriptUsagesThrottled()
       const channel = this.resolveSessionChannel(session, args)
-      const structured = this.buildPanelStructuredContent(args, channel)
+      const scoped = session.defaultWorkspace
+        ? {...args, workspace:session.defaultWorkspace, all:false} : args
+      const structured = this.buildPanelStructuredContent(scoped, channel)
       const compactTextPayload = {
         ...structured,
         tickets: structured.tickets.map(compactTicketForRouter),
@@ -2248,6 +2481,10 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_read') {
+      if (session.defaultWorkspace &&
+          !this.domain.canReadReference(String(args.ref ?? ''),session.defaultWorkspace,session.channel)) {
+        throw new Error('找不到当前工作区内的引用')
+      }
       const page = this.domain.read(String(args.ref ?? ''), {
         offset: typeof args.offset === 'number' ? args.offset : 0,
         limit: typeof args.limit === 'number' ? args.limit : 20,
@@ -2266,12 +2503,12 @@ export class CoordinatorServer {
         throw new Error(`无效的控制动作: ${actionRaw}`)
       }
       const action: ControlAction = actionRaw
-      const controlled = this.domain.control({
-        opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
-        id: String(args.id ?? ''),
-        action,
-      })
-      const dispatch = await this.runDispatchTick()
+      const opId = typeof args.opId === 'string' && args.opId ? args.opId : randomUUID()
+      const ticketId = String(args.id ?? '')
+      const controlled = this.domain.get(ticketId)?.status === 'needs_reconcile' && action !== 'pause'
+        ? await this.domain.reconcile({ opId, id: ticketId, action: action === 'resume' ? 'retry' : 'cancel', adapters: this.adapters })
+        : this.domain.control({ opId, id: ticketId, action })
+      const dispatch = action === 'resume' ? await this.scheduleDispatch() : await this.scheduleControls()
       const ticket = this.domain.get(controlled.id) ?? controlled
       this.notifyChange('ticket.controlled', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)
@@ -2283,13 +2520,22 @@ export class CoordinatorServer {
 
     if (name === 'sa_resolve_attention') {
       this.resolveSessionChannel(session, args)
+      const attentionId = String(args.attentionId ?? '')
+      const respond = this.nativeRequests.get(attentionId)
+      if (!respond && this.domain.store.getDoc('native_request',attentionId)
+          && this.domain.store.getAttention(attentionId)?.status === 'pending') {
+        this.domain.expireAttention(attentionId)
+        throw new Error('原生审批请求已失效')
+      }
       const resolved = this.domain.resolveAttention({
+        native: !!respond,
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
-        attentionId: String(args.attentionId ?? ''),
+        attentionId,
         ...(typeof args.allow === 'boolean' ? { allow: args.allow } : {}),
         ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
       })
-      const dispatch = await this.runDispatchTick()
+      respond?.({allow:args.allow === true, ...(typeof args.reply === 'string' ? {reply:args.reply} : {})})
+      const dispatch = await this.scheduleDispatch()
       const ticket = this.domain.get(resolved.id) ?? resolved
       this.notifyChange('attention.resolved', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)
@@ -2302,7 +2548,9 @@ export class CoordinatorServer {
     if (name === 'sa_open_panel') {
       this.refreshTranscriptUsagesThrottled()
       const channel = this.resolveSessionChannel(session, args)
-      const structured = this.buildPanelStructuredContent(args, channel)
+      const scoped = session.defaultWorkspace
+        ? {...args, workspace:session.defaultWorkspace, all:false} : args
+      const structured = this.buildPanelStructuredContent(scoped, channel)
       return {
         content: [{ type: 'text', text: `Super Agent 当前工单数: ${structured.tickets.length}` }],
         structuredContent: structured,
@@ -2393,6 +2641,8 @@ export class CoordinatorServer {
         const options = Array.isArray(args.options)
           ? args.options.filter((opt): opt is string => typeof opt === 'string')
           : undefined
+        const pending = this.domain.store.getPendingAttentionForTicket(tokenRecord.ticketId)
+        if (pending && this.nativeRequests.has(pending.id)) throw new Error('原生审批尚未结束')
         const record = this.domain.raiseAttention({
           id: tokenRecord.ticketId,
           assignmentId: tokenRecord.assignmentId,
@@ -2414,105 +2664,38 @@ export class CoordinatorServer {
       }
 
       if (toolName === 'sa_worker_report') {
+        if (typeof args.accepted !== 'boolean') throw new Error('sa_worker_report 需要 accepted 布尔值，请补充后重试')
         const parsedUsage = parseTokenUsage(args.tokenUsage, 'worker-report')
         if (parsedUsage) {
           const updatedUsage = this.domain.recordTokenUsage(tokenRecord.assignmentId, tokenRecord.generation, parsedUsage)
           if (updatedUsage) this.notifyChange('worker.usage', updatedUsage)
         }
         const ticket = this.domain.get(tokenRecord.ticketId)
+        if ((ticket?.requirementsVersion !== 1 || args.requirementsVersion !== undefined)
+            && !Number.isSafeInteger(args.requirementsVersion)) {
+          throw new Error('请明确回报已处理的 requirementsVersion，不得推定最新版')
+        }
         const reportInput: ReportInput = {
           assignmentId: tokenRecord.assignmentId,
           generation: tokenRecord.generation,
-          requirementsVersion: typeof args.requirementsVersion === 'number'
-            ? args.requirementsVersion
-            : (ticket?.requirementsVersion ?? 1),
+          requirementsVersion: typeof args.requirementsVersion === 'number' ? args.requirementsVersion : 1,
+          ...(typeof args.threadId === 'string' ? { threadId: args.threadId } : {}),
           ...(typeof args.turnId === 'string' ? { turnId: args.turnId } : {}),
           summary: String(args.summary ?? ''),
           accepted: args.accepted === true,
           ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
         }
-        const activeHandle = this.domain.store.getWorkerHandle(tokenRecord.assignmentId)
-        const activeAdapter = activeHandle ? this.adapters[activeHandle.adapter] : undefined
-        const canProbeAsync = activeHandle !== undefined && (
-          activeAdapter instanceof AgyAppAdapter || activeAdapter instanceof CodexAppServerAdapter
-        )
-        if (reportInput.accepted && activeHandle && canProbeAsync) {
-          const quickProbe = await activeAdapter.probeQuiescenceOnce({
-            adapter: activeHandle.adapter,
-            assignmentId: activeHandle.assignmentId,
-            generation: activeHandle.generation,
-            hostSessionId: activeHandle.hostSessionId,
-            hostTurnId: activeHandle.hostTurnId,
-            pgid: activeHandle.pgid,
-          })
-          if (!quickProbe.quiescent) {
-            const prepared = this.domain.prepareVerification(tokenRecord.ticketId, reportInput)
-            if (!prepared.proceed) {
-              await this.runDispatchTick()
-              this.notifyChange('worker.report', prepared.view)
-              const compactPrepared = compactTicketForRouter(prepared.view)
-              sendJson(res, 200, rpcOk(id, {
-                content: [{ type: 'text', text: JSON.stringify(compactPrepared) }],
-                structuredContent: compactPrepared,
-              }))
-              return
-            }
-            const verifyingPayload = { id: tokenRecord.ticketId, status: 'verifying' as const }
-            sendJson(res, 200, rpcOk(id, {
-              content: [{ type: 'text', text: JSON.stringify(verifyingPayload) }],
-              structuredContent: verifyingPayload,
-            }))
-            let tracked!: Promise<void>
-            tracked = (async () => {
-              try {
-                const view = await this.domain.finishVerification(prepared, reportInput, this.adapters)
-                if (!this.stopped) {
-                  await this.runDispatchTick()
-                  this.drainOutbox()
-                  this.notifyChange('worker.report', view)
-                  if (view.status === 'completed' || view.status === 'failed' || view.status === 'needs_reconcile') {
-                    this.outboxRelay.notifyDesktop(
-                      view.status === 'completed' ? 'Super Agent 工单已完成' : 'Super Agent 工单需关注',
-                      `${view.id} · ${view.status}`,
-                      truncateText(view.summary ?? view.waitReason ?? view.title, 120),
-                    )
-                  }
-                }
-              } catch (error) {
-                const msg = error instanceof Error ? error.message : String(error)
-                const view = this.domain.needsReconcile(
-                  tokenRecord.ticketId,
-                  `静默确权异常: ${msg}`,
-                  tokenRecord.assignmentId,
-                  tokenRecord.generation,
-                )
-                if (!this.stopped) {
-                  this.drainOutbox()
-                  this.notifyChange('worker.report', view)
-                  this.outboxRelay.notifyDesktop(
-                    'Super Agent 工单需关注',
-                    `${view.id} · needs_reconcile`,
-                    truncateText(msg, 120),
-                  )
-                }
-              } finally {
-                this.pendingVerifications.delete(tracked)
-              }
-            })()
-            this.pendingVerifications.add(tracked)
+        const prepared = this.domain.prepareVerification(tokenRecord.ticketId, reportInput)
+        let view = prepared.view
+        if (prepared.proceed && prepared.handle) {
+          const verifying = this.verifyResult(tokenRecord.ticketId, tokenRecord.assignmentId, tokenRecord.generation, 'verifying',
+            () => this.domain.finishVerification(prepared, reportInput, this.adapters))
+          if (prepared.handle.adapter === 'agy-app' || prepared.handle.adapter === 'codex-app-server') {
+            const payload = {id:tokenRecord.ticketId,status:'verifying'}
+            sendJson(res,200,rpcOk(id,{content:[{type:'text',text:JSON.stringify(payload)}],structuredContent:payload}))
             return
           }
-        }
-
-        const view = await this.domain.verifyAndComplete(tokenRecord.ticketId, reportInput, this.adapters)
-        await this.runDispatchTick()
-        this.notifyChange('worker.report', view)
-        if (view.status === 'completed' || view.status === 'failed' || view.status === 'needs_reconcile') {
-          this.outboxRelay.notifyDesktop(
-            view.status === 'completed' ? 'Super Agent 工单已完成' : 'Super Agent 工单需关注',
-            `${view.id} · ${view.status}`,
-            truncateText(view.summary ?? view.waitReason ?? view.title, 120),
-          )
+          view = await verifying ?? view
         }
         const compactView = compactTicketForRouter(view)
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(compactView) }], structuredContent: compactView }))
