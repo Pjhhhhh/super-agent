@@ -161,10 +161,9 @@ export class AgyAppAdapter implements HostWorkerAdapter {
       }
       const tail = buffer.subarray(0, bytesRead).toString('utf8')
       const lines = tail.split('\n')
-      // 若从文件中间截断，丢弃首行残片以免 JSON 解析失败或错位
-      const startIndex = start > 0 ? 1 : 0
+      const firstCompleteLineIndex = start > 0 ? 1 : 0
       const pending = new Set<string>()
-      for (let i = startIndex; i < lines.length; i++) {
+      for (let i = firstCompleteLineIndex; i < lines.length; i++) {
         const line = lines[i]!.trim()
         if (!line) continue
         let row: Record<string, unknown>

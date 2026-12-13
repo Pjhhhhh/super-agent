@@ -145,7 +145,7 @@ export function buildCodexHostGuardProfile(options: CodexHostGuardOptions): Code
   }
 
   const protectedWriteDirs = uniquePaths([
-    ...['worker-claims', 'worker-tokens', 'leases', 'logs', 'seatbelt'].flatMap(dirName =>
+    ...['worker-claims', 'worker-tokens', 'direct-turns', 'leases', 'logs', 'seatbelt'].flatMap(dirName =>
       pathVariants(join(options.superAgentHome, dirName), dirName),
     ),
     ...(options.seatbeltProfileDir?.trim()

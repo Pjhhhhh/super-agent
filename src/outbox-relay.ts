@@ -20,10 +20,8 @@ function truncateText(text: string, maxLen: number): string {
   return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text
 }
 
-/**
- * 格式化批次/单条 Outbox 回投文本。
- * 当同一渠道短时收敛多条非紧急回执时，合并为紧凑批次摘要以减少主会话打扰。
- */
+const MAX_INLINE_HEARTBEAT_ITEMS = 6
+
 export function formatCoalescedOutboxText(
   messages: readonly OutboxRecord[],
   idByCoreId?: ReadonlyMap<string, string>,
@@ -117,10 +115,6 @@ export class OutboxRelay {
     this.debounceIds.delete(channelKey)
   }
 
-  /**
-   * 供 `/router/heartbeat` 在 `status="active"` 时顺风车消费待回投 Outbox，
-   * 并清理同渠道未触发的 SSE 防抖定时器，避免同一回执重复提醒。
-   */
   consumeForHeartbeat(
     surface: PoolKey,
     clientSessionId: string,
@@ -133,7 +127,7 @@ export class OutboxRelay {
       thread: clientSessionId,
     })
     if (!flushed.length) return []
-    if (flushed.length <= 6) {
+    if (flushed.length <= MAX_INLINE_HEARTBEAT_ITEMS) {
       return flushed.map(item => ({
         id: item.id,
         kind: item.kind,
@@ -141,8 +135,7 @@ export class OutboxRelay {
         text: truncateText(item.text, 260),
       }))
     }
-    // 超过 6 条时按批次合并为紧凑摘要，保证首轮不溢出
-    const recent = flushed.slice(-6)
+    const recent = flushed.slice(-MAX_INLINE_HEARTBEAT_ITEMS)
     return [{
       id: recent[recent.length - 1]!.id,
       kind: 'reply',
