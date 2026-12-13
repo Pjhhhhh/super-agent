@@ -47,7 +47,8 @@ super-agent/
 │   ├── event-stream.ts      # events.sock 只读 JSONL 事件流与 0 订阅短路
 │   ├── forge-channel.ts     # GitHub (gh) / Gitea (tea + REST) PR 交付通道
 │   ├── http-mcp.ts          # Coordinator HTTP MCP、/router/heartbeat 与紧凑载荷
-│   ├── panel.ts             # Swarm 风格 MCP App 交互看板
+│   ├── outbox-relay.ts      # 统一 Outbox 中继：SSE、同批合并、Heartbeat 去重与桌面通知
+│   ├── panel.ts             # Swarm 风格 MCP App 交互看板（含有效非缓存 Token 统计）
 │   ├── store.ts             # node:sqlite WAL 事务仓储、Outbox 与保存点
 │   ├── watchdog.ts          # 异步 kern.waketime、并发 probeQuiescenceOnce 与熔断
 │   └── workspace-manager.ts # git worktree 隔离与 sa-lease.json 只读镜像

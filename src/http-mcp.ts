@@ -1,5 +1,4 @@
 /** @author Pjh 单例 Coordinator 环回 Streamable HTTP MCP 服务端、双端点鉴权、2 秒防抖合并与守护进程生命周期。 */
-import { execFile } from 'node:child_process'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -45,6 +44,7 @@ import {
 } from './contracts.ts'
 import { Domain, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
+import { OutboxRelay } from './outbox-relay.ts'
 import { renderPanelHtml } from './panel.ts'
 import {
   ensurePaths,
@@ -587,8 +587,7 @@ export class CoordinatorServer {
   private readonly sessions = new Map<string, RouterSession>()
   private readonly workerTokens = new Map<string, WorkerTokenRecord>()
   private readonly assignmentTokenIndex = new Map<string, string>()
-  private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private readonly debounceIds = new Map<string, Set<string>>()
+  private readonly outboxRelay: OutboxRelay
   private readonly waitQueue = new Set<WaitRegistration>()
   private readonly transcriptPollAt = new Map<string, number>()
   private readonly requestedPort?: number
@@ -661,6 +660,12 @@ export class CoordinatorServer {
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       ...(options.monotonicMs ? { monotonicMs: options.monotonicMs } : {}),
       ...options.watchdogOptions,
+    })
+    this.outboxRelay = new OutboxRelay({
+      store: this.domain.store,
+      coalesceMs: this.coalesceMs,
+      listSessions: () => this.sessions.values(),
+      notificationsEnabled: this.requestedPort !== 0,
     })
   }
 
@@ -939,9 +944,10 @@ export class CoordinatorServer {
     if (this.watchdogInFlight) {
       try { await this.watchdogInFlight } catch {}
     }
-    for (const timer of this.debounceTimers.values()) clearTimeout(timer)
-    this.debounceTimers.clear()
-    this.debounceIds.clear()
+    this.outboxRelay.stop()
+    for (const adapter of Object.values(this.adapters)) {
+      if (adapter instanceof AgyCliAdapter) adapter.close()
+    }
     for (const session of this.sessions.values()) {
       for (const sse of session.sseClients) {
         try { sse.end() } catch {}
@@ -1162,7 +1168,7 @@ export class CoordinatorServer {
         return
       }
       session.sseClients.add(res)
-      this.flushPendingForSession(session)
+      this.outboxRelay.flushPendingForSession(session)
       return
     }
 
@@ -1384,7 +1390,7 @@ export class CoordinatorServer {
       surface: requestedSurface,
       clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.id,
     }
-    this.flushPendingForSession(session)
+    this.outboxRelay.flushPendingForSession(session)
     return session.channel
   }
 
@@ -1839,7 +1845,8 @@ export class CoordinatorServer {
 
     const policy = this.domain.getAutoRoutePolicy()
     const resolvedPolicy = resolveSurfaceAutoRoute(policy, surface)
-    const sessionTickets = this.domain.list({ surface }).filter(t => t.clientSessionId === clientSessionId)
+    const allSurfaceTickets = this.domain.listSummaries({ surface })
+    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId)
     const activeTickets = sessionTickets
       .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
       .slice(-6)
@@ -1848,20 +1855,24 @@ export class CoordinatorServer {
       const pending = this.domain.store.getPendingAttentionForTicket(t.id)
       return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
     })
+    const rolloverTickets = !isNoWorkspace(workspace)
+      ? allSurfaceTickets.filter(t =>
+          t.workspace === workspace
+          && t.clientSessionId !== clientSessionId
+          && !['completed', 'cancelled', 'failed'].includes(t.status),
+        )
+      : []
+    const workspaceActiveTickets = rolloverTickets
+      .slice(-6)
+      .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode }))
+    const workspacePendingAttentions = rolloverTickets.flatMap(t => {
+      const pending = this.domain.store.getPendingAttentionForTicket(t.id)
+      return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
+    })
     const deliveredOutbox = status === 'active'
       ? (() => {
-          const flushed = this.domain.store.flushOutbox({
-            source: `local:${surface}`,
-            thread: clientSessionId,
-          })
-          if (!flushed.length) return []
-          const idByCoreId = new Map(this.domain.list({ all: true }).map(t => [t.coreId, t.id]))
-          return flushed.slice(-6).map(item => ({
-            id: item.id,
-            kind: item.kind,
-            ticketId: item.ticketId ? (idByCoreId.get(item.ticketId) ?? item.ticketId) : null,
-            text: truncateText(item.text, 260),
-          }))
+          const idByCoreId = new Map(this.domain.listSummaries({ all: true }).map(t => [t.coreId, t.id]))
+          return this.outboxRelay.consumeForHeartbeat(surface, clientSessionId, idByCoreId)
         })()
       : []
 
@@ -1871,6 +1882,8 @@ export class CoordinatorServer {
       effectiveMode: resolvedPolicy.effective,
       activeTickets,
       pendingAttentions,
+      workspaceActiveTickets,
+      workspacePendingAttentions,
       deliveredOutbox,
     })
   }
@@ -2077,7 +2090,7 @@ export class CoordinatorServer {
       })
       if (!session.multiplexed && !session.channel) {
         session.channel = candidateChannel
-        this.flushPendingForSession(session)
+        this.outboxRelay.flushPendingForSession(session)
       }
       const dispatch = await this.runDispatchTick()
       const tickets = submitted.map(item => this.domain.get(item.id) ?? item)
@@ -2086,7 +2099,7 @@ export class CoordinatorServer {
       const effectiveWorkspace = compactTickets[0]?.workspace ?? resolvedWorkspace ?? 'sa:no-workspace'
       const ticketSummary = compactTickets.map(t => `${t.id}(${t.title})`).join('、')
       const notice = `已派单 ${ticketSummary} 在 ${effectiveWorkspace} 后台执行；主会话已释放，完工将自动唤醒/回投。`
-      this.sendDesktopNotification(
+      this.outboxRelay.notifyDesktop(
         'Super Agent 已派单',
         `${compactTickets.map(t => t.id).join(',')} · ${basename(effectiveWorkspace) || effectiveWorkspace}`,
         `${compactTickets[0]?.title ?? '后台任务'}（已在执行目录启动，主会话已释放）`,
@@ -2324,7 +2337,7 @@ export class CoordinatorServer {
         })
         this.drainOutbox()
         this.notifyChange('worker.attention', { ...record, ticket: this.domain.get(record.ticketId) })
-        this.sendDesktopNotification(
+        this.outboxRelay.notifyDesktop(
           'Super Agent 需要你确认',
           `${record.ticketId} · ${record.kind}`,
           truncateText(record.prompt, 120),
@@ -2391,7 +2404,7 @@ export class CoordinatorServer {
                   this.drainOutbox()
                   this.notifyChange('worker.report', view)
                   if (view.status === 'completed' || view.status === 'failed' || view.status === 'needs_reconcile') {
-                    this.sendDesktopNotification(
+                    this.outboxRelay.notifyDesktop(
                       view.status === 'completed' ? 'Super Agent 工单已完成' : 'Super Agent 工单需关注',
                       `${view.id} · ${view.status}`,
                       truncateText(view.summary ?? view.waitReason ?? view.title, 120),
@@ -2409,7 +2422,7 @@ export class CoordinatorServer {
                 if (!this.stopped) {
                   this.drainOutbox()
                   this.notifyChange('worker.report', view)
-                  this.sendDesktopNotification(
+                  this.outboxRelay.notifyDesktop(
                     'Super Agent 工单需关注',
                     `${view.id} · needs_reconcile`,
                     truncateText(msg, 120),
@@ -2428,7 +2441,7 @@ export class CoordinatorServer {
         await this.runDispatchTick()
         this.notifyChange('worker.report', view)
         if (view.status === 'completed' || view.status === 'failed' || view.status === 'needs_reconcile') {
-          this.sendDesktopNotification(
+          this.outboxRelay.notifyDesktop(
             view.status === 'completed' ? 'Super Agent 工单已完成' : 'Super Agent 工单需关注',
             `${view.id} · ${view.status}`,
             truncateText(view.summary ?? view.waitReason ?? view.title, 120),
@@ -2445,106 +2458,7 @@ export class CoordinatorServer {
     }
   }
 
-  private sendDesktopNotification(title: string, subtitle: string, message: string): void {
-    if (process.platform !== 'darwin') return
-    if (process.env.SA_DISABLE_NOTIFICATIONS === '1') return
-    if (this.requestedPort === 0) return
-    try {
-      execFile(
-        'osascript',
-        [
-          '-e',
-          'on run argv\ndisplay notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)\nend run',
-          title,
-          subtitle,
-          message,
-        ],
-        { timeout: 2000 },
-        () => {},
-      )
-    } catch {}
-  }
-
-  private findOnlineSessions(source: string, thread: string): RouterSession[] {
-    const result: RouterSession[] = []
-    for (const session of this.sessions.values()) {
-      if (!session.sseClients.size || !session.channel) continue
-      if (`local:${session.channel.surface}` === source && session.channel.clientSessionId === thread) {
-        result.push(session)
-      }
-    }
-    return result
-  }
-
-  private emitSseMessages(sessions: readonly RouterSession[], messages: readonly OutboxRecord[]): void {
-    if (!sessions.length || !messages.length) return
-    const text = messages.map(m => (m.ticketId ? `[${m.ticketId}] ${m.text}` : m.text)).join('\n')
-    const payload = JSON.stringify({
-      jsonrpc: '2.0',
-      method: 'notifications/message',
-      params: {
-        level: 'info',
-        data: {
-          text,
-          items: messages.map(m => ({ id: m.id, kind: m.kind, ticketId: m.ticketId ?? null, text: m.text })),
-        },
-      },
-    })
-    const frame = `event: message\ndata: ${payload}\n\n`
-    for (const session of sessions) {
-      for (const client of [...session.sseClients]) {
-        if (client.writableEnded || client.destroyed) {
-          session.sseClients.delete(client)
-          continue
-        }
-        try {
-          client.write(frame)
-        } catch {
-          session.sseClients.delete(client)
-          try { client.destroy() } catch {}
-        }
-      }
-    }
-  }
-
-  private flushPendingForSession(session: RouterSession): void {
-    if (!session.channel || !session.sseClients.size) return
-    const source = `local:${session.channel.surface}`
-    const thread = session.channel.clientSessionId
-    const sent = this.domain.store.flushOutbox({ source, thread })
-    this.emitSseMessages([session], sent)
-  }
-
   drainOutbox(): void {
-    const pending = this.domain.store.listOutbox('pending')
-    for (const item of pending) {
-      const source = item.channel.source
-      const thread = item.channel.thread
-      const sessions = this.findOnlineSessions(source, thread)
-      if (!sessions.length) continue
-
-      if (item.immediate) {
-        const flushed = this.domain.store.flushOutbox({ source, thread, ids: [item.id] })
-        this.emitSseMessages(sessions, flushed)
-        continue
-      }
-
-      const channelKey = `${source}\0${thread}`
-      const bucket = this.debounceIds.get(channelKey) ?? new Set<string>()
-      bucket.add(item.id)
-      this.debounceIds.set(channelKey, bucket)
-      if (!this.debounceTimers.has(channelKey)) {
-        const timer = setTimeout(() => {
-          this.debounceTimers.delete(channelKey)
-          const bufferedIds = [...(this.debounceIds.get(channelKey) ?? [])]
-          this.debounceIds.delete(channelKey)
-          const liveSessions = this.findOnlineSessions(source, thread)
-          if (!liveSessions.length || !bufferedIds.length) return
-          const flushed = this.domain.store.flushOutbox({ source, thread, ids: bufferedIds })
-          this.emitSseMessages(liveSessions, flushed)
-        }, this.coalesceMs)
-        this.debounceTimers.set(channelKey, timer)
-      }
-    }
+    this.outboxRelay.drainOutbox()
   }
 }

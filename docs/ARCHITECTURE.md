@@ -94,7 +94,7 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
   - **双端点分权与 HTTP 安全校验**：
     - `/mcp`：暴露只读 `Router` 工具（含 `sa_subscribe` 与 `sa_submit.threads`）与面板资源 `ui://super-agent/panel.html`，强制校验 `Authorization: Bearer <auth.token>`、`Host === 127.0.0.1:<port>` 与本地 `Origin` 白名单。
     - `/events`：接收外部或 Hook（如 `/t <ticketId>`）投递的 `Trigger` 事件；命中已订阅 `Thread` 时走 **Fast Path** 直接推入或唤醒对应 `Worker`（0 `Router` Token），未订阅事件走 **Slow Path** 写入在线 `Router` 的 `Outbox` 待评估。
-    - `/router/heartbeat`：供双宿主本地 Hook 同步 `Router` 会话状态与增量 Token 用量，并内联返还活跃工单、挂起 `Attention` 与顺风车 `Outbox`。
+    - `/router/heartbeat`：供双宿主本地 Hook 同步 `Router` 会话状态与增量 Token 用量，并内联返还当前会话与同目录历史窗口（Session Rollover）的活跃工单、挂起 `Attention` 与由 `OutboxRelay`（[outbox-relay.ts](../src/outbox-relay.ts)）统一去重/同批合并的顺风车 `Outbox`。
     - `/mcp/worker`：仅暴露 `sa_worker_progress`、`sa_worker_attention`、`sa_worker_report`，硬绑定 `(ticketId, assignmentId, generation)` 短期令牌（通过 `0600` 凭证文件传递），`generation` 终止即吊销。
   - **会话绑定与同 UID 边界**：`ChannelRef` 绑定 `{ source: "local:<surface>", thread: "<clientSessionId>", address: { surface, clientSessionId, workspace } }`，守护重启返回 HTTP `404` 触发重握防串台。边界声明：`CodexAppServerAdapter` 通过 Seatbelt 阻断读取 `auth.token`；共享同 UID 的 `AgyAppAdapter` 与未沙箱化本地构建脚本处于同一用户安全域内。
   - **AGY 桌面与 CLI 数据目录隔离**：桌面 `agy app` 使用 `~/.gemini/antigravity`；`agy cli` `Worker` 固定传入 `--gemini-dir .gemini --app-data-dir antigravity-cli` 并保底非空 `HOME`，稳定解析至 `~/.gemini/antigravity-cli`。

@@ -47,7 +47,7 @@ interface ConnectCallResult {
 const MISSING_ENDPOINT_ERROR =
   '无法连接 Antigravity 桌面端 ConversationService：未找到有效的 ANTIGRAVITY_LS_ADDRESS 与 ANTIGRAVITY_CSRF_TOKEN（请在 Antigravity 桌面端终端执行一次 super-agent status 同步端点凭证）'
 const BACKGROUND_TASK_TAIL_BYTES = 128 * 1024
-const BACKGROUND_TASK_START_PATTERN = /Tool is running as a background task with task id: ([^\s\\"]+)/
+const BACKGROUND_TASK_START_PATTERN = /Tool is running as a background task with task id:\s*([a-zA-Z0-9][a-zA-Z0-9_-]{3,63})/g
 
 function pickNonEmptyString(...candidates: readonly unknown[]): string | undefined {
   for (const candidate of candidates) {
@@ -160,16 +160,40 @@ export class AgyAppAdapter implements HostWorkerAdapter {
         closeSync(fd)
       }
       const tail = buffer.subarray(0, bytesRead).toString('utf8')
-      const re = new RegExp(BACKGROUND_TASK_START_PATTERN.source, 'g')
-      let match: RegExpExecArray | null
-      while ((match = re.exec(tail)) !== null) {
-        const taskId = match[1]!
-        const afterPos = match.index + match[0].length
-        const finishedPlain = `Task id "${taskId}" finished with result:`
-        const finishedEscaped = `Task id \\"${taskId}\\" finished with result:`
-        if (tail.indexOf(finishedPlain, afterPos) === -1 && tail.indexOf(finishedEscaped, afterPos) === -1) {
-          return taskId
+      const lines = tail.split('\n')
+      // 若从文件中间截断，丢弃首行残片以免 JSON 解析失败或错位
+      const startIndex = start > 0 ? 1 : 0
+      const pending = new Set<string>()
+      for (let i = startIndex; i < lines.length; i++) {
+        const line = lines[i]!.trim()
+        if (!line) continue
+        let row: Record<string, unknown>
+        try {
+          row = asRecord(JSON.parse(line))
+        } catch {
+          continue
         }
+        const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
+        const rowSource = typeof row.source === 'string' ? row.source.toUpperCase() : ''
+        if (rowType === 'PLANNER_RESPONSE' || rowSource === 'MODEL') continue
+        const content = typeof row.content === 'string' ? row.content : ''
+        if (!content) continue
+        const re = new RegExp(BACKGROUND_TASK_START_PATTERN.source, 'g')
+        let match: RegExpExecArray | null
+        while ((match = re.exec(content)) !== null) {
+          pending.add(match[1]!)
+        }
+        for (const taskId of [...pending]) {
+          if (
+            content.includes(`Task id "${taskId}" finished with result:`)
+            || content.includes(`Task id \\"${taskId}\\" finished with result:`)
+          ) {
+            pending.delete(taskId)
+          }
+        }
+      }
+      for (const taskId of pending) {
+        return taskId
       }
       return null
     } catch {
