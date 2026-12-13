@@ -9,6 +9,7 @@ export interface RelaySessionLike {
   readonly channel?: ChannelContext
   readonly defaultWorkspace?: string
   readonly requireOutboxAck?: boolean
+  readonly whenIdle?: boolean
   readonly sseClients: Set<ServerResponse>
 }
 
@@ -76,10 +77,10 @@ export class OutboxRelay {
     return this.options.store.pendingOutbox(scope).filter(item => !this.inFlight.has(item.id))
   }
 
-  private reserve(scope: OutboxScope, messages: readonly OutboxRecord[]): string {
+  private reserve(scope: OutboxScope, messages: readonly OutboxRecord[], timeoutMs = this.ackTimeoutMs): string {
     const ackId = randomUUID()
     const ids = messages.map(m => m.id)
-    const timeout = setTimeout(() => this.release(ackId), this.ackTimeoutMs)
+    const timeout = setTimeout(() => this.release(ackId), timeoutMs)
     timeout.unref()
     this.attempts.set(ackId, { scope, ids, timeout })
     for (const id of ids) this.inFlight.add(id)
@@ -93,6 +94,14 @@ export class OutboxRelay {
     attempt.detach?.()
     for (const id of attempt.ids) this.inFlight.delete(id)
     this.attempts.delete(ackId)
+  }
+
+  releaseTransferred(ids: readonly string[]): void {
+    if (!ids.length) return
+    const transferred = new Set(ids)
+    for (const [ackId, attempt] of this.attempts) {
+      if (attempt.ids.some(id => transferred.has(id))) this.release(ackId)
+    }
   }
 
   private confirm(ackId: string): number {
@@ -127,29 +136,43 @@ export class OutboxRelay {
 
   private emitSseMessages(sessions: readonly RelaySessionLike[], scope: OutboxScope): void {
     if (!sessions.length) return
-    const messages = this.pending(scope)
-    if (!messages.length) return
-    const data = {
-      text: formatCoalescedOutboxText(messages),
-      items: messages.map(m => ({ id: m.id, kind: m.kind, ticketId: m.ticketId ?? null, text: m.text })),
+    const pending = this.pending(scope)
+    if (!pending.length) return
+    const resolveMessages = (session: RelaySessionLike): OutboxRecord[] => {
+      const router = session.whenIdle && session.channel
+        ? this.options.store.getRouterSession(session.channel.surface, session.channel.clientSessionId) : undefined
+      const busy = router !== undefined && outboxWorkspace(router.workspaceDir) === scope.workspace && router.status === 'active'
+      return busy ? pending.filter(item => item.immediate) : pending
     }
-    const targets: Array<{ session: RelaySessionLike; client: ServerResponse }> = []
+    const buildData = (session: RelaySessionLike, messages: readonly OutboxRecord[]) => ({
+      text: formatCoalescedOutboxText(messages),
+      items: messages.map(m => ({
+        id: m.id, kind: m.kind,
+        ticketId: session.whenIdle && m.ticketId ? this.options.store.getTicketIndex(m.ticketId)?.id ?? m.ticketId : m.ticketId ?? null,
+        text: m.text,
+      })),
+    })
+    const targets: Array<{ session: RelaySessionLike; client: ServerResponse; messages: OutboxRecord[] }> = []
     for (const session of [...sessions].reverse()) {
+      const messages = resolveMessages(session)
+      if (!messages.length) continue
       for (const client of [...session.sseClients].reverse()) {
         if (client.writableEnded || client.destroyed) {
           session.sseClients.delete(client)
           continue
         }
-        targets.push({ session, client })
+        targets.push({ session, client, messages })
       }
     }
     if (!targets.length) return
 
-    const requiresExplicitAck = targets.some(t => t.session.requireOutboxAck)
-    if (requiresExplicitAck) {
-      const target = targets[0]!
-      const { session, client } = target
-      const ackId = this.reserve(scope, messages)
+    const explicitTarget = targets.find(t => t.session.requireOutboxAck)
+    if (explicitTarget) {
+      const { session, client, messages } = explicitTarget
+      const available = messages.filter(item => !this.inFlight.has(item.id))
+      if (!available.length) return
+      const data = buildData(session, available)
+      const ackId = this.reserve(scope, available, session.whenIdle ? Math.max(120_000, this.ackTimeoutMs) : this.ackTimeoutMs)
       const release = () => {
         session.sseClients.delete(client)
         this.release(ackId)
@@ -159,13 +182,12 @@ export class OutboxRelay {
       const payload = JSON.stringify({
         jsonrpc: '2.0',
         method: 'notifications/message',
-        params: { level: 'info', data: session.requireOutboxAck ? { ...data, ackId } : data },
+        params: { level: 'info', data: { ...data, ackId } },
       })
       try {
         client.once?.('close', release)
         client.write(`event: message\ndata: ${payload}\n\n`, err => {
           if (err || client.destroyed) release()
-          else if (!session.requireOutboxAck) this.confirm(ackId)
         })
       } catch {
         release()
@@ -174,7 +196,7 @@ export class OutboxRelay {
       return
     }
 
-    const ackId = this.reserve(scope, messages)
+    const ackId = this.reserve(scope, pending, this.ackTimeoutMs)
     let confirmed = false
     const cleanups: Array<() => void> = []
     const attempt = this.attempts.get(ackId)!
@@ -187,12 +209,12 @@ export class OutboxRelay {
       remaining--
       if (!confirmed && remaining <= 0) this.release(ackId)
     }
-    const payload = JSON.stringify({
-      jsonrpc: '2.0',
-      method: 'notifications/message',
-      params: { level: 'info', data },
-    })
-    for (const { session, client } of targets) {
+    for (const { session, client, messages } of targets) {
+      const payload = JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/message',
+        params: { level: 'info', data: buildData(session, messages) },
+      })
       const onClose = () => onClientFail(session, client)
       cleanups.push(() => client.off?.('close', onClose))
       try {

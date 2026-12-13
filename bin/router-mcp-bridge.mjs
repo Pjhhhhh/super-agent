@@ -108,9 +108,10 @@ function buildInitHeaders(authToken) {
   }
   try {
     const cwd = realpathSync(process.cwd())
-    if (cwd) headers['x-super-agent-workspace'] = cwd
+    if (/^[\x20-\x7e]+$/.test(cwd)) headers['x-super-agent-workspace'] = cwd
+    else headers['x-super-agent-workspace-encoded'] = encodeURIComponent(cwd)
   } catch {
-    if (process.cwd()) headers['x-super-agent-workspace'] = process.cwd()
+    throw new Error('无法确认 MCP 工作目录')
   }
   const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
   const lsCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()

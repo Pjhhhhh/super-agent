@@ -74,7 +74,19 @@ export interface SourceTargetConfig {
   readonly enabled?: boolean
 }
 
+export const LOCAL_SOURCE_KINDS = ['issue', 'ci', 'chat', 'email', 'calendar'] as const
+
+export interface LocalSourceConfig {
+  readonly kind: typeof LOCAL_SOURCE_KINDS[number]
+  readonly instance: string
+  readonly account: string
+  readonly workspace: string
+  readonly allowedAuthors: readonly string[]
+  readonly precheck?: boolean
+}
+
 export interface SourcePollerConfig {
+  readonly local?: readonly LocalSourceConfig[]
   readonly enabled: boolean
   readonly intervalMs?: number
   readonly targets: readonly SourceTargetConfig[]

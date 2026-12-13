@@ -4,6 +4,8 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
   DEFAULT_HOST_ROUTING_SETTINGS,
+  LOCAL_SOURCE_KINDS,
+  type LocalSourceConfig,
   POOL_KEYS,
   parsePoolKey,
   type HostRoutingSettings,
@@ -23,6 +25,23 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined
+}
+
+function parseLocalSources(value: unknown): LocalSourceConfig[] {
+  if (!Array.isArray(value)) throw new Error('sources.local 需要来源列表')
+  return value.map((item, i) => {
+    const row = asRecord(item)
+    const kind = LOCAL_SOURCE_KINDS.find(k => k === row?.kind)
+    const valid = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '' && v.trim() === v
+    if (!row || !kind || !valid(row.instance) || !valid(row.account)
+        || !valid(row.workspace) || !row.workspace.startsWith('/')
+        || !Array.isArray(row.allowedAuthors) || !row.allowedAuthors.length || !row.allowedAuthors.every(valid)
+        || (row.precheck !== undefined && typeof row.precheck !== 'boolean')) {
+      throw new Error(`sources.local[${i}] 需要来源类型、实例、账号、绝对目录与允许作者，precheck 可选布尔值`)
+    }
+    return { kind, instance: row.instance, account: row.account, workspace: row.workspace,
+      allowedAuthors: row.allowedAuthors, precheck: row.precheck === true }
+  })
 }
 
 function parseReasoningEffort(value: unknown): ReasoningEffort | undefined {
@@ -102,6 +121,7 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
   const sources = rawSources
     ? {
         enabled: rawSources.enabled === true,
+        ...(rawSources.local === undefined ? {} : { local: parseLocalSources(rawSources.local) }),
         ...(typeof rawSources.intervalMs === 'number'
           && Number.isSafeInteger(rawSources.intervalMs)
           && rawSources.intervalMs > 0

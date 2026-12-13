@@ -62,6 +62,9 @@ import {
   type SuperAgentPaths,
 } from './paths.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
+import { ingestLocalSource } from './local-source.ts'
+import { decisionMemoryTool, callDecisionMemory } from './decision-memory.ts'
+import { outboxWorkspace } from './store.ts'
 import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.ts'
 
 interface JsonRpcRequest {
@@ -76,6 +79,7 @@ interface RouterSession {
   readonly multiplexed: boolean
   readonly requireOutboxAck?: boolean
   readonly workspaceBound: boolean
+  readonly whenIdle?: boolean
   channel?: ChannelContext
   defaultWorkspace?: string
   pendingClientSessionId?: string
@@ -130,6 +134,7 @@ const DEFAULT_WAIT_TIMEOUT_MS = 45_000
 const MAX_WAIT_TIMEOUT_MS = 120_000
 
 const ROUTER_TOOLS = [
+  decisionMemoryTool,
   {
     name: 'sa_submit',
     description: '向 Coordinator 提交新工单并按来源入口分池拆单',
@@ -207,6 +212,7 @@ const ROUTER_TOOLS = [
       required: ['id', 'text'],
       properties: {
         opId: { type: 'string' },
+        foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
         id: { type: 'string' },
         text: { type: 'string' },
         mode: { type: 'string', enum: ['live_read', 'exclusive_exec', 'write', 'read'] },
@@ -223,6 +229,7 @@ const ROUTER_TOOLS = [
       required: ['action', 'thread'],
       properties: {
         opId: { type: 'string' },
+        foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
         action: { type: 'string', enum: ['subscribe', 'unsubscribe'] },
         ticketId: { type: 'string', description: 'subscribe 时必传；unsubscribe 时可选（省略则退订该 Thread 下全部工单）' },
         thread: { type: 'string', description: 'Thread 标识（source:id 格式）' },
@@ -269,6 +276,7 @@ const ROUTER_TOOLS = [
       required: ['id', 'action'],
       properties: {
         opId: { type: 'string' },
+        foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
         id: { type: 'string' },
         action: { type: 'string', enum: ['pause', 'cancel', 'resume'] },
         confirmNoActiveExecution: {
@@ -289,6 +297,7 @@ const ROUTER_TOOLS = [
       required: ['attentionId'],
       properties: {
         opId: { type: 'string' },
+        foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
         attentionId: { type: 'string' },
         allow: { type: 'boolean' },
         reply: { type: 'string' },
@@ -1420,6 +1429,7 @@ export class CoordinatorServer {
       await this.handleRouterEndpoint(req, res)
       return
     }
+    if (urlPath === '/router/foreground') return this.handleForeground(req, res)
     if (urlPath === '/router/heartbeat') {
       await this.handleRouterHeartbeat(req, res)
       return
@@ -1469,7 +1479,7 @@ export class CoordinatorServer {
       return
     }
     if (urlPath === '/healthz' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, port: this.boundPort })
+      sendJson(res, 200, { ok: true, port: this.boundPort, pid: process.pid })
       return
     }
     sendJson(res, 404, { error: 'Not found' })
@@ -1578,9 +1588,14 @@ export class CoordinatorServer {
       const headerSurface = req.headers['x-super-agent-surface']
       const headerClientId = req.headers['x-super-agent-client-session']
       const headerMultiplexed = req.headers['x-super-agent-multiplexed'] === '1'
-      const headerWorkspace = typeof req.headers['x-super-agent-workspace'] === 'string'
-        ? req.headers['x-super-agent-workspace'].trim()
-        : ''
+      const encoded = req.headers['x-super-agent-workspace-encoded']
+      let headerWorkspace = String(req.headers['x-super-agent-workspace'] ?? '').trim()
+      if (typeof encoded === 'string') {
+        try { headerWorkspace = decodeURIComponent(encoded) } catch {
+          sendJson(res, 400, rpcErr(rpcReq.id, -32602, '无效的工作区路径编码'))
+          return
+        }
+      }
       let boundChannel: ChannelContext | undefined
       let pendingClientSessionId: string | undefined
       let multiplexed = headerMultiplexed
@@ -1602,11 +1617,17 @@ export class CoordinatorServer {
         pendingClientSessionId = headerClientId.trim()
         multiplexed = false
       }
+      if (req.headers['x-super-agent-inbox'] === 'idle' &&
+          (!boundChannel || !headerWorkspace || multiplexed || this.domain.store.isKnownWorkerHostSessionId(boundChannel.clientSessionId))) {
+        sendJson(res, 400, rpcErr(rpcReq.id, -32602, '回投需要独立前台与真实目录'))
+        return
+      }
       this.sessions.set(sessionId, {
         id: sessionId,
         multiplexed,
         requireOutboxAck: req.headers['x-super-agent-outbox-ack'] === '1',
         workspaceBound: Boolean(headerWorkspace),
+        whenIdle: req.headers['x-super-agent-inbox'] === 'idle',
         channel: boundChannel,
         ...(headerWorkspace ? { defaultWorkspace: this.domain.normalizeWorkspaceScope(headerWorkspace) } : {}),
         pendingClientSessionId,
@@ -1969,6 +1990,7 @@ export class CoordinatorServer {
       ...(surface !== undefined ? { surface } : {}),
     })
     const ticketById = new Map(tickets.map(ticket => [ticket.id, ticket]))
+    const revisions = this.domain.store.foregroundRevisions()
     const seenAttentionTicketIds = new Set<string>()
     const attentions: Array<Record<string, unknown>> = []
     for (const pending of this.domain.store.listPendingAttentions()) {
@@ -1990,7 +2012,7 @@ export class CoordinatorServer {
       routerSelfTokenUsage: routerData.routerSelfTokenUsage,
       workerPoolTokenUsage: routerData.workerPoolTokenUsage,
       totalTokenUsage: routerData.totalTokenUsage,
-      tickets,
+      tickets: tickets.map(ticket => ({ ...ticket, foregroundRevision: revisions.get(ticket.id) ?? 0 })),
       attentions,
       leases: this.domain.store.listLeases().filter(l => ticketById.has(l.ticketId)),
       workspaces: normalizedWorkspace && !all ? [normalizedWorkspace] : [...new Set([
@@ -2131,6 +2153,59 @@ export class CoordinatorServer {
     }
   }
 
+  private async handleForeground(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.verifyRouterAuth(req, res)) return
+    if (req.method !== 'POST') return sendJson(res, 405, { error: '前台操作需要 POST' })
+    try {
+      const body = asObj(await readJsonBody(req))
+      const surface = parsePoolKey(body.surface, 'surface')
+      const clientSessionId = typeof body.clientSessionId === 'string' ? body.clientSessionId.trim() : ''
+      const id = String(body.id ?? '').toUpperCase()
+      if (!clientSessionId || !/^T-\d+$/.test(id) || typeof body.workspace !== 'string' || !body.workspace.trim() ||
+          this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) throw new Error('缺少有效前台、工单或目录')
+      const workspace = this.domain.normalizeWorkspaceScope(body.workspace)
+      const ticket = this.domain.store.getTicketIndex(id)
+      if (!ticket || ticket.workspaceDir !== workspace || surface !== ticket.surface) throw new Error('前台与工单范围不匹配')
+      if (body.action === 'takeover') {
+        const expected = body.foregroundRevision
+        if (typeof expected !== 'number' || !Number.isSafeInteger(expected)) throw new Error('请指定前台版本')
+        const change = this.domain.store.takeOverTicket(id, surface, workspace, clientSessionId, expected)
+        this.outboxRelay.releaseTransferred(change.moved)
+        this.drainOutbox()
+        this.notifyChange('ticket.controlled', { ticket: this.domain.get(id) })
+        return sendJson(res, 200, { id, foregroundRevision: change.revision, pending: change.moved.length })
+      }
+      this.checkForeground(id, { surface, clientSessionId }, body.foregroundRevision)
+      if (body.action === 'trial') {
+        const started = await this.domain.startTrial({
+          id, opId: String(body.opId ?? ''), channel: { surface, clientSessionId }, workspace,
+          reportRef: String(body.reportRef ?? ''), instructions: String(body.instructions ?? ''),
+          foregroundRevision: Number(body.foregroundRevision ?? 0), authorized: body.authorized === true,
+        })
+        await this.scheduleDispatch()
+        return sendJson(res, 200, compactTicketForRouter(started))
+      }
+      if (body.action !== 'pause' && body.action !== 'cancel') throw new Error('无效前台操作')
+      const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId : randomUUID()
+      const result = this.domain.control({ opId, id, action: body.action })
+      await this.scheduleControls()
+      this.notifyChange('ticket.controlled', { ticket: this.domain.get(id) })
+      sendJson(res, 200, { id, opId, status: this.domain.get(id)?.status ?? result.status })
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  private checkForeground(id: string, channel: ChannelContext | undefined, expected: unknown): void {
+    const row = this.domain.store.getTicketIndex(id)
+    if (!row) throw new Error('工单不存在')
+    const revision = this.domain.store.foregroundRevision(row.id)
+    if (channel && (channel.surface !== row.surface || channel.clientSessionId !== row.clientSessionId)) {
+      throw new Error('当前前台不持有该工单，请显式接管')
+    }
+    if ((revision > 0 || expected !== undefined) && (!channel || expected !== revision)) throw new Error('前台版本已变化，请核对当前持有者')
+  }
+
   private async handleRouterHeartbeat(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.method !== 'POST') {
       sendJson(res, 405, { error: 'Heartbeat 端点仅接受 POST' })
@@ -2234,7 +2309,7 @@ export class CoordinatorServer {
     const activeTickets = sessionTickets
       .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
       .slice(-6)
-      .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode }))
+      .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode, foregroundRevision: this.domain.store.foregroundRevision(t.id) }))
     const pendingAttentions = sessionTickets.flatMap(t => {
       const pending = this.domain.store.getPendingAttentionForTicket(t.id)
       return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
@@ -2248,12 +2323,22 @@ export class CoordinatorServer {
       : []
     const workspaceActiveTickets = rolloverTickets
       .slice(-6)
-      .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode }))
+      .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode, foregroundRevision: this.domain.store.foregroundRevision(t.id) }))
     const workspacePendingAttentions = rolloverTickets.flatMap(t => {
       const pending = this.domain.store.getPendingAttentionForTicket(t.id)
       return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
     })
     if (status === 'active') this.domain.claimEvents(workspace, {surface,clientSessionId})
+    if (status === 'idle') {
+      const normalizedWorkspace = outboxWorkspace(workspace)
+      for (const session of this.sessions.values()) {
+        if (session.whenIdle && session.channel?.surface === surface &&
+            session.channel.clientSessionId === clientSessionId &&
+            session.defaultWorkspace && outboxWorkspace(session.defaultWorkspace) === normalizedWorkspace) {
+          this.outboxRelay.flushPendingForSession(session)
+        }
+      }
+    }
     const deliveredOutbox = status === 'active'
       ? (() => {
           const idByCoreId = new Map(this.domain.listSummaries({ all: true }).map(t => [t.coreId, t.id]))
@@ -2273,7 +2358,7 @@ export class CoordinatorServer {
     }
     const workspaceResults = [...unread].map(([key, body], index) => {
       const t = related.get(key)!
-      const ref = {ticketId: t.id, status: t.status, ref: t.ref}
+      const ref = {ticketId: t.id, status: t.status, ref: t.ref, foregroundRevision: this.domain.store.foregroundRevision(t.id)}
       return index < unread.size - 6 ? ref : {...ref, title: truncateText(t.title, 60), text: truncateText(body, 120)}
     })
     sendJson(res, 200, {
@@ -2304,7 +2389,16 @@ export class CoordinatorServer {
     }
     const obj = asObj(body)
     try {
-      const result = this.domain.ingestEvent({
+      const direct = typeof obj.thread === 'string' && /^local:T-\d+$/i.test(obj.thread.trim())
+      if (direct) {
+        const ticketId = String(obj.thread).trim().slice(6).toUpperCase()
+        const ticket = this.domain.store.getTicketIndex(ticketId)
+        if (ticket && this.domain.store.foregroundRevision(ticket.id) > 0) {
+          const channel = { surface: parsePoolKey(obj.surface, 'surface'), clientSessionId: String(obj.clientSessionId ?? '') }
+          this.checkForeground(ticket.id, channel, obj.foregroundRevision)
+        }
+      }
+      const result = ingestLocalSource(this.domain, obj) ?? this.domain.ingestEvent({
         opId: typeof obj.opId === 'string' && obj.opId.trim() ? obj.opId.trim() : randomUUID(),
         source: String(obj.source ?? ''),
         thread: String(obj.thread ?? ''),
@@ -2321,7 +2415,8 @@ export class CoordinatorServer {
       } else if (result.route === 'slow_path_router') {
         this.drainOutbox()
       }
-      this.notifyChange('event.ingested', result)
+      const { eventRef, route, threadKey, fanoutTicketIds } = result
+      this.notifyChange('event.ingested', { eventRef, route, threadKey, fanoutTicketIds })
       sendJson(res, 200, result)
     } catch (error) {
       sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
@@ -2369,12 +2464,24 @@ export class CoordinatorServer {
         args.workspace !== null && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
       throw new Error('工作目录 不能为空')
     }
-    if (session.workspaceBound && session.defaultWorkspace && ['sa_control','sa_follow','sa_subscribe','sa_resolve_attention'].includes(name)) {
-      const ref = name === 'sa_resolve_attention' ? 'attention:' + String(args.attentionId ?? '')
-        : String(args.ticketId ?? args.id ?? '')
-      if (!ref || !this.domain.canReadReference(ref,session.defaultWorkspace,session.channel)) {
+    if (['sa_control', 'sa_follow', 'sa_subscribe', 'sa_resolve_attention'].includes(name)) {
+      const channel = this.resolveSessionChannel(session, args)
+      const rawId = name === 'sa_resolve_attention'
+        ? this.domain.store.getAttention(String(args.attentionId ?? ''))?.ticketId
+        : String((name === 'sa_subscribe' ? args.ticketId : args.id) ?? '').trim()
+      const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
+      if (session.workspaceBound && session.defaultWorkspace && (!id || !this.domain.canReadReference(id, session.defaultWorkspace, channel))) {
         throw new Error('目标不属于当前工作区')
       }
+      // A surface filter alone is not a binding to a real foreground window.
+      const holder = channel?.clientSessionId === session.id && !session.defaultWorkspace ? undefined : channel
+      if (id) this.checkForeground(id, holder, args.foregroundRevision)
+      else if (channel && name === 'sa_subscribe') throw new Error('前台退订必须指定工单')
+    }
+
+    if (name === decisionMemoryTool.name) {
+      if (session.multiplexed) throw new Error('长期决定需要独立绑定的前台会话')
+      return callDecisionMemory(this.domain, { workspace: session.defaultWorkspace, channel: session.channel }, args)
     }
 
     if (name === 'sa_policy') {

@@ -982,6 +982,9 @@ const PANEL_SCRIPT = String.raw`
 
   function mutate(name, args) {
     const payload = { opId: uuid() };
+    const attention = args.attentionId && (state.data.attentions || []).find(item => item.id === args.attentionId);
+    const ticket = (state.data.tickets || []).find(item => item.id === (args.id || (attention && attention.ticketId)));
+    if (ticket && ticket.foregroundRevision) payload.foregroundRevision = ticket.foregroundRevision;
     Object.keys(args).forEach(function (key) { payload[key] = args[key]; });
     return callTool(name, payload).then(function () {
       return refresh(false, true);
