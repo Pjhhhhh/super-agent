@@ -35,7 +35,10 @@ import {
 import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { SourcePoller } from './source-poller.ts'
-import { Watchdog } from './watchdog.ts'
+import { socketDisplay } from './codex-inbox.ts'
+import { listenInbox } from './inbox.ts'
+import { runLocalExchange } from './local-exchange.ts'
+import { IndependentWatchdog } from './independent-watchdog.ts'
 
 interface DaemonConnection {
   readonly port: number
@@ -59,6 +62,7 @@ const BOOLEAN_FLAGS = new Set([
   '--rejected',
   '--dirty',
   '--once',
+  '--observe',
   '--dry-run',
   '--uninstall',
   '--reset',
@@ -98,6 +102,10 @@ const VALUE_FLAGS = new Set([
   '--ticket',
   '--timeout',
   '--source',
+  '--revision',
+  '--report',
+  '--codex-socket',
+  '--input',
   '--thread',
   '--actor',
 ])
@@ -265,7 +273,7 @@ async function callRouterMcpTool(
 
 async function callDaemonWatchdogOnce(conn: DaemonConnection): Promise<unknown> {
   const res = await fetch(`http://127.0.0.1:${conn.port}/watchdog/once`, {
-    method: 'POST',
+    signal: AbortSignal.timeout(15_000), redirect: 'error', method: 'POST',
     headers: { Authorization: `Bearer ${conn.authToken}` },
   })
   if (!res.ok) {
@@ -282,22 +290,14 @@ async function callDaemonWatchdogOnce(conn: DaemonConnection): Promise<unknown> 
   return res.json()
 }
 
-async function runWatchdogOnce(homeOverride?: string, settingsOverride?: string): Promise<unknown> {
+async function runWatchdogOnce(homeOverride?: string): Promise<unknown> {
   const conn = loadDaemonConnection(homeOverride)
   if (conn) {
     return callDaemonWatchdogOnce(conn)
   }
-  const paths = resolvePaths({ homeDir: homeOverride })
-  const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
-  const domain = new Domain({ dbPath: paths.dbPath, settings })
-  try {
-    const watchdog = new Watchdog({ domain })
-    const report = await watchdog.inspectOnce()
-    return { mode: 'offline', ...report }
-  } finally {
-    domain.close()
-  }
+  return new IndependentWatchdog(resolvePaths({ homeDir: homeOverride })).inspectOnce()
 }
+
 
 function decorateTickets(result: unknown): unknown {
   if (typeof result !== 'object' || result === null || !Array.isArray((result as { tickets?: unknown }).tickets)) {
@@ -409,12 +409,18 @@ function usage(): string {
     '用法: super-agent <command> [options]',
     '',
     '命令:',
+    '  exchange offer|accept|read|revoke|audit ... --home D  本机双实例报告引用授权',
+    '  inbox --surface S --session S --workspace D [--once] [--codex-socket P]  空闲时接收后台回执，写出后确认',
+    '  takeover T-01 --surface S --session S --workspace D --revision N  仅转交前台与未确认回执',
+    '  trial T-01 --surface S --session S --workspace D --revision N --report R --text 要求 --allow  本地独立工作树试修',
+    '  event --input <JSON文件或->  提交一条本机来源记录',
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
     '  install-hooks [--uninstall] [--dry-run] [--agy-hooks P] [--codex-hooks P]  安装或卸载三端自动路由 Hook',
     '  on [--surface S] [--reset]      开启默认或指定端自动路由（新发话进入只读 Router；Coordinator 常驻不变）',
     '  off [--surface S] [--reset]     切回默认或指定端原生直通（离线可用；在途工单不受影响）',
     '  policy [status]                 查看当前 Auto-Route Policy 与三端解析生效态',
+    '  watchdog --observe [--once] [--ticket T-01] [--home D]  独立只读检查响应与账本进展',
     '  watchdog [--once] [--home D] [--settings P]  执行休眠鲁棒 Watchdog 巡检与对账',
     '  watch [--once] [--workspace D | --no-workspace] [--surface S] [--home D]  订阅 events.sock 只读渲染看板',
     '  rex [--dry-run] [--home D]      拉起只读 Rex 分屏观察器（rex new / rex split --focus=false）',
@@ -446,11 +452,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   const parsed = parseCliArgs(rest)
   const homeOverride = parsed.flags.get('--home')
+  if (command === 'exchange') {
+    process.stdout.write(JSON.stringify(runLocalExchange(homeOverride, parsed.positionals)) + '\n')
+    return
+  }
   const settingsOverride = parsed.flags.get('--settings')
 
   const envLsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
   const envCsrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
-  if (envLsAddress && envCsrfToken && isLoopbackLsAddress(envLsAddress)) {
+  if (command !== 'watchdog' && envLsAddress && envCsrfToken && isLoopbackLsAddress(envLsAddress)) {
     try {
       const envProjectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim()
       saveAgyAppEndpointInfo(resolvePaths({ homeDir: homeOverride }).agyAppEndpointPath, {
@@ -553,9 +563,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'watchdog') {
+    const observer = parsed.booleans.has('--observe') ? new IndependentWatchdog(resolvePaths({ homeDir: homeOverride })) : null
+    const inspect = () => observer ? observer.inspectOnce(parsed.flags.get('--ticket')) : runWatchdogOnce(homeOverride)
     const once = parsed.booleans.has('--once')
     if (once) {
-      const report = await runWatchdogOnce(homeOverride, settingsOverride)
+      const report = await inspect()
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
       return
     }
@@ -564,7 +576,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       if (running) return
       running = true
       try {
-        const report = await runWatchdogOnce(homeOverride, settingsOverride)
+        const report = await inspect()
         process.stdout.write(`${JSON.stringify(report)}\n`)
       } finally {
         running = false
@@ -818,8 +830,78 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     return
   }
 
+  if (command === 'inbox') {
+    const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
+    const clientSessionId = parsed.flags.get('--session')?.trim()
+    if (!clientSessionId) throw new Error('inbox 需要 --session')
+    const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
+    const abort = new AbortController()
+    const socket = parsed.flags.get('--codex-socket')
+    if (socket && surface !== 'codex-cli') throw new Error('--codex-socket 仅适用于受控 Codex 前台')
+    if (socket && realpathSync(socket) === resolvePaths({ homeDir: homeOverride }).codexSockPath) {
+      throw new Error('不能把 Worker 执行端当作前台')
+    }
+    const stop = () => abort.abort()
+    process.once('SIGINT', stop)
+    process.once('SIGTERM', stop)
+    try {
+      await listenInbox({
+        surface, clientSessionId, workspace, once: parsed.booleans.has('--once'), signal: abort.signal,
+        connect: () => loadDaemonConnection(homeOverride),
+        display: socket ? socketDisplay(socket, clientSessionId, workspace, abort.signal) : items => new Promise((resolve, reject) => {
+          const lines = items.map(item => {
+            const text = item.text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim()
+            return '[' + (item.ticketId ?? item.kind) + '] ' + text.slice(0, 260)
+          })
+          process.stdout.write(lines.join('\n') + '\n', error => error ? reject(error) : resolve())
+        }),
+      })
+    } finally {
+      process.off('SIGINT', stop)
+      process.off('SIGTERM', stop)
+    }
+    return
+  }
+
   const conn = loadDaemonConnection(homeOverride)
   if (!conn) throw new Error('Coordinator 守护进程未运行，请先执行 super-agent daemon')
+
+  if (command === 'takeover' || command === 'trial') {
+    const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
+    const clientSessionId = parsed.flags.get('--session')?.trim()
+    const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
+    const id = parsed.positionals[0]
+    if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
+    const foregroundRevision = parseIntFlag(parsed.flags.get('--revision') ?? '', '--revision', { min: 0 })
+    const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
+    const reportRef = parsed.flags.get('--report')
+    const instructions = parsed.flags.get('--text')
+    if (command === 'trial' && (!authorized || !instructions?.trim() || !reportRef)) {
+      throw new Error('试修需要明确指定 --allow、--report 与 --text')
+    }
+    const result = await fetch(`http://127.0.0.1:${conn.port}/router/foreground`, {
+      method: 'POST', redirect: 'error',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conn.authToken },
+      body: JSON.stringify({ id, surface, workspace, clientSessionId, foregroundRevision,
+        action: command, authorized, reportRef, instructions, opId: randomUUID() }),
+    })
+    const data = await result.json() as { error?: string }
+    if (!result.ok) throw new Error(data.error ?? '前台操作失败')
+    process.stdout.write(JSON.stringify(data) + '\n')
+    return
+  }
+
+  const foreground = () => {
+    const session = parsed.flags.get('--session')
+    const revision = parsed.flags.get('--revision')
+    if (session === undefined && revision === undefined) return {}
+    if (!session?.trim()) throw new Error('需要提供 --session')
+    return {
+      surface: parsePoolKey(parsed.flags.get('--surface'), 'surface'),
+      clientSessionId: session.trim(),
+      foregroundRevision: parseIntFlag(revision ?? '0', '--revision', { min: 0 }),
+    }
+  }
 
   if (command === 'submit') {
     const noWorkspace = parsed.booleans.has('--no-workspace')
@@ -871,6 +953,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const mode = modeRaw !== undefined ? parseAccessMode(modeRaw) : undefined
     if (!id || !text) throw new Error('follow 需要提供 <ticketId> 和 --text')
     const result = await callRouterMcpTool(conn, 'sa_follow', {
+      ...foreground(),
       opId: randomUUID(),
       id,
       text,
@@ -887,7 +970,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const workspace = parsed.flags.get('--workspace')?.trim()
     const actorId = parsed.flags.get('--actor')?.trim()
     const human = !parsed.booleans.has('--bot')
-    if (!source || !thread || !text.trim()) {
+    const input = parsed.flags.get('--input')
+    const record = input ? JSON.parse(readFileSync(input === '-' ? 0 : input, 'utf8')) : undefined
+    if (input && (!record || typeof record !== 'object' || Array.isArray(record))) throw new Error('事件需要 JSON 对象')
+    if (!input && (!source || !thread || !text.trim())) {
       throw new Error('event 需要提供 --source <src> --thread <source:id> --text <msg>')
     }
     const res = await fetch(`http://127.0.0.1:${conn.port}/events`, {
@@ -896,8 +982,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         'Content-Type': 'application/json',
         Authorization: `Bearer ${conn.authToken}`,
       },
-      body: JSON.stringify({
+      redirect: 'error',
+      body: JSON.stringify(record ?? {
         opId: randomUUID(),
+        ...foreground(),
         source,
         thread,
         text,
@@ -921,6 +1009,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (!ticketId || !thread) throw new Error('subscribe 需要提供 <ticketId> 和 --thread <source:id>')
     const result = await callRouterMcpTool(conn, 'sa_subscribe', {
       opId: randomUUID(),
+      ...foreground(),
       action: 'subscribe',
       ticketId,
       thread,
@@ -936,6 +1025,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (!thread) throw new Error('unsubscribe 需要提供 --thread <source:id>')
     const result = await callRouterMcpTool(conn, 'sa_subscribe', {
       opId: randomUUID(),
+      ...foreground(),
       action: 'unsubscribe',
       thread,
       ...(ticketId ? { ticketId } : {}),
@@ -947,7 +1037,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'pause' || command === 'cancel' || command === 'resume') {
     const id = parsed.positionals[0]
     if (!id) throw new Error(`${command} 需要提供 <ticketId>`)
-    const result = await callRouterMcpTool(conn, 'sa_control', { opId: randomUUID(), id, action: command })
+    const result = await callRouterMcpTool(conn, 'sa_control', { ...foreground(), opId: randomUUID(), id, action: command })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
   }
@@ -955,12 +1045,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'approve') {
     const attentionId = parsed.positionals[0]
     if (!attentionId) throw new Error('approve 需要提供 <attentionId>')
-    const allow = !parsed.booleans.has('--deny')
+    const allow = parsed.booleans.has('--allow')
+    const deny = parsed.booleans.has('--deny')
+    if (allow && deny) throw new Error('--allow 与 --deny 不能同时使用')
     const reply = parsed.flags.get('--reply')
     const result = await callRouterMcpTool(conn, 'sa_resolve_attention', {
+      ...foreground(),
       opId: randomUUID(),
       attentionId,
-      allow,
+      ...(allow || deny ? { allow } : {}),
       ...(reply !== undefined ? { reply } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)

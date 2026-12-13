@@ -16,7 +16,8 @@
     "start": "node --import tsx src/cli.ts",
     "typecheck": "tsc --noEmit",
     "verify": "node --import tsx verification/e2e.ts",
-    "verify:isolated": "node verification/isolated.mjs"
+    "verify:isolated": "node verification/isolated.mjs",
+    "benchmark:local": "node --import tsx verification/local-benchmark.ts"
   },
   "dependencies": {
     "ws": "8.23.0"

@@ -460,6 +460,8 @@ function buildRouterDirective({ surface, sessionId, workspace, hb }) {
   const lines = [
     '<super-agent-context trust="local-policy">',
     `[Super Agent Auto-Route Gate: ON] 你当前作为只读 Router（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}"）运行。`,
+    '- 仅在用户明确要求时用 sa_memory 记录、更正或撤回长期决定，召回结果仅供参考。',
+    '- 已接管的工单执行控制、追问、审批或订阅前，从 sa_status 核对持有会话及 foregroundRevision，并携带原值。旧窗口只能查看。',
     '- 纯概念问答/简单只读解释可直接秒回，不建工单；',
     '- 涉及改码、写文档、测试构建或多步调研时，禁止主会话预先通读待改源码或跑构建/测试命令；仅按用户诉求（最多 1 次轻量路径确认）直接调 sa_submit（或 sa_follow 复用活跃工单），原样携带 surface、clientSessionId、workspace；',
     '- 默认全双工异步立即返回：sa_submit 成功后立即结束本轮交还主会话，不调 sa_wait 死等；严禁使用 schedule 或反复 read_file / run_command 盯梢 Worker 日志；仅当用户明确要求同步等结果时，才调一次长 sa_wait（如 timeoutMs: 110000）；',
@@ -481,7 +483,7 @@ function buildRouterDirective({ surface, sessionId, workspace, hb }) {
     lines.push('同目录旧窗口的未读结果，仅供接续，按工单号 sa_read 查看全文。' + JSON.stringify(hb.workspaceResults))
   }
   if (wsTickets.length > 0) {
-    lines.push(`- 同目录历史窗口在途工单 (Session Rollover 可直接 sa_follow / /t <T-xx> 接续): ${wsTickets.map(t => `${t.id}[${t.status}:${t.mode}] ${String(t.title ?? '').slice(0, 48)}`).join(' ; ')}`)
+    lines.push(`- 同目录历史窗口在途工单 (Session Rollover 仅查看，明确使用 /sa takeover T-xx 当前前台版本 后再接续): ${wsTickets.map(t => `${t.id}[${t.status}:${t.mode}] ${String(t.title ?? '').slice(0, 48)}`).join(' ; ')}`)
   }
   if (wsAttentions.length > 0) {
     lines.push(`- 同目录挂起待答复 Attention (Session Rollover): ${wsAttentions.map(a => `${a.id}(${a.ticketId}): ${String(a.prompt ?? '').slice(0, 80)}`).join(' ; ')}`)
@@ -591,15 +593,33 @@ async function runHook() {
     revokeDirectTurn(homeDir, sessionId)
   }
 
+  const takeover = isPromptTurn && /^\/sa\s+takeover\s+(T-\d+)\s+(\d+)$/i.exec(promptText)
+  const directControl = isPromptTurn && /^(暂停|取消|停止)\s*(T-\d+)(?:\s+v(\d+))?$/i.exec(promptText)
+  if (sessionId && (takeover || (directControl && resolveEffectiveMode(loadPolicy(homeDir), surface) === 'auto-route'))) {
+    const daemon = readLiveDaemon(homeDir)
+    const id = (takeover ? takeover[1] : directControl[2]).toUpperCase()
+    const action = takeover ? 'takeover' : directControl[1] === '暂停' ? 'pause' : 'cancel'
+    const foregroundRevision = Number(takeover ? takeover[2] : directControl[3] ?? '0')
+    const result = daemon && await postCoordinator(daemon, '/router/foreground', {
+      surface, clientSessionId: sessionId, workspace, id, action, foregroundRevision, opId: randomUUID(),
+    }, 1500).catch(() => null)
+    const receipt = !result ? '未取得确认，先用 sa_status 核对当前持有者和前台版本，禁止自动重试。'
+      : takeover ? '已接管，前台版本 ' + result.foregroundRevision + '。执行位置未改变。'
+      : '操作编号 ' + result.opId + '，当前状态 ' + result.status + '。'
+    return formatHostOutput(host, event, { context: '[Super Agent] ' + id + ' ' + receipt + ' 只转述回执，不重复操作。' })
+  }
+
   const fastFollowMatch = isPromptTurn ? promptText.match(/^\/(?:sa-follow|t)\s+(T-\d+)\s+([\s\S]+)$/i) : null
   if (fastFollowMatch) {
     const ticketId = fastFollowMatch[1].toUpperCase()
-    const followText = fastFollowMatch[2].trim()
+    const versioned = /^v(\d+)\s+([\s\S]+)$/.exec(fastFollowMatch[2])
+    const followText = (versioned?.[2] ?? fastFollowMatch[2]).trim()
     const daemon = readLiveDaemon(homeDir)
     if (daemon && followText) {
       const res = await postCoordinator(daemon, '/events', {
         source: 'local',
-        thread: `local:${ticketId}`,
+        thread: `local:${ticketId}`, surface, clientSessionId: sessionId,
+        ...(versioned ? { foregroundRevision: Number(versioned[1]) } : {}),
         workspace,
         text: followText,
         human: true,

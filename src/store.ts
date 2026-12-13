@@ -487,6 +487,43 @@ export class Store implements Repositories {
     this.db.prepare("UPDATE sa_outbox SET immediate=1, updated_at=? WHERE id=? AND status='pending'").run(this.now(), id)
   }
 
+  foregroundRevisions(): Map<string, number> {
+    const rows = this.db.prepare("SELECT id, value FROM sa_aggregate WHERE kind='foreground_revision'").all()
+    return new Map(rows.map(row => [String(row.id), Number(row.value)]))
+  }
+
+  foregroundRevision(id: string): number {
+    return this.getDoc<number>('foreground_revision', id) ?? 0
+  }
+
+  // Only routing changes. The original Channel, Mandate, Assignment and delivered messages retain their provenance.
+  takeOverTicket(id: string, surface: PoolKey, workspace: string, session: string, expected: number) {
+    return this.atomic(() => {
+      const ticket = this.getTicketIndex(id)
+      if (!ticket || ticket.surface !== surface || isNoWorkspace(workspace) ||
+          ticket.workspaceDir !== outboxWorkspace(workspace) || !session.trim() ||
+          this.isKnownWorkerHostSessionId(session)) throw new Error('前台入口、会话或目录不匹配')
+      const revision = this.foregroundRevision(ticket.id)
+      if (expected !== revision) throw new Error('前台已变化，请重新核对接管版本')
+      if (ticket.clientSessionId === session) return { revision, moved: [] as string[] }
+      const pending = this.pendingOutbox({ source: 'local:' + surface, thread: ticket.clientSessionId, workspace })
+        .filter(item => item.ticketId === ticket.coreId || item.ticketId === ticket.id)
+      const next = revision + 1
+      this.db.prepare('UPDATE sa_ticket_index SET client_session_id=? WHERE id=?').run(session, ticket.id)
+      this.saveDoc('foreground_revision', ticket.id, next)
+      this.saveDoc('foreground_change', ticket.id + ':' + next, {
+        at: this.now(), from: ticket.clientSessionId, to: session, surface, workspace: ticket.workspaceDir,
+      })
+      const update = this.db.prepare(`UPDATE sa_outbox SET channel_thread=?, channel_json=?, updated_at=?
+        WHERE id=? AND status='pending'`)
+      for (const item of pending) {
+        const channel = { ...item.channel, thread: session, address: { ...item.channel.address, clientSessionId: session } }
+        update.run(session, JSON.stringify(channel), this.now(), item.id)
+      }
+      return { revision: next, moved: pending.map(item => item.id) }
+    })
+  }
+
   enqueueOutbox(message: OutboundMessage, immediate: boolean): void {
     const existing = this.db.prepare('SELECT immediate, status FROM sa_outbox WHERE id=?').get(message.id)
     if (existing) {
@@ -496,7 +533,12 @@ export class Store implements Repositories {
       return
     }
     const at = this.now()
-    const channel = message.channel
+    const original = message.channel
+    const ticket = message.ticketId && original.source.startsWith('local:') ? this.getTicketIndex(message.ticketId) : undefined
+    const channel = ticket && ticket.surface === original.address.surface &&
+        this.foregroundRevision(ticket.id) > 0 && original.address.workspace === ticket.workspaceDir
+      ? { ...original, thread: ticket.clientSessionId, address: { ...original.address, clientSessionId: ticket.clientSessionId } }
+      : original
     const workspace = channel.address.workspace
     const target = channel.source.startsWith('local:') && workspace
       ? { ...channel, address: { ...channel.address, workspace: outboxWorkspace(workspace) } }
@@ -507,8 +549,8 @@ export class Store implements Repositories {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
     `).run(
       message.id,
-      message.channel.source,
-      message.channel.thread,
+      channel.source,
+      channel.thread,
       JSON.stringify(target),
       message.kind,
       message.ticketId ?? null,

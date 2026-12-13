@@ -9,6 +9,7 @@ export interface RelaySessionLike {
   readonly channel?: ChannelContext
   readonly defaultWorkspace?: string
   readonly requireOutboxAck?: boolean
+  readonly whenIdle?: boolean
   readonly sseClients: Set<ServerResponse>
 }
 
@@ -72,10 +73,10 @@ export class OutboxRelay {
     return this.options.store.pendingOutbox(scope).filter(item => !this.inFlight.has(item.id))
   }
 
-  private reserve(scope: OutboxScope, messages: readonly OutboxRecord[]): string {
+  private reserve(scope: OutboxScope, messages: readonly OutboxRecord[], timeoutMs = 5000): string {
     const ackId = randomUUID()
     const ids = messages.map(m => m.id)
-    const timeout = setTimeout(() => this.release(ackId), 5000)
+    const timeout = setTimeout(() => this.release(ackId), timeoutMs)
     timeout.unref()
     this.attempts.set(ackId, { scope, ids, timeout })
     for (const id of ids) this.inFlight.add(id)
@@ -89,6 +90,14 @@ export class OutboxRelay {
     attempt.detach?.()
     for (const id of attempt.ids) this.inFlight.delete(id)
     this.attempts.delete(ackId)
+  }
+
+  releaseTransferred(ids: readonly string[]): void {
+    if (!ids.length) return
+    const transferred = new Set(ids)
+    for (const [ackId, attempt] of this.attempts) {
+      if (attempt.ids.some(id => transferred.has(id))) this.release(ackId)
+    }
   }
 
   private confirm(ackId: string): number {
@@ -123,19 +132,28 @@ export class OutboxRelay {
 
   private emitSseMessages(sessions: readonly RelaySessionLike[], scope: OutboxScope): void {
     if (!sessions.length) return
-    const messages = this.pending(scope)
-    if (!messages.length) return
-    const data = {
-      text: formatCoalescedOutboxText(messages),
-      items: messages.map(m => ({ id: m.id, kind: m.kind, ticketId: m.ticketId ?? null, text: m.text })),
-    }
+    const pending = this.pending(scope)
+    if (!pending.length) return
     for (const session of sessions) {
+      const router = session.whenIdle && session.channel
+        ? this.options.store.getRouterSession(session.channel.surface, session.channel.clientSessionId) : undefined
+      const busy = router?.workspaceDir === scope.workspace && router.status === 'active'
+      const messages = busy ? pending.filter(item => item.immediate) : pending
+      if (!messages.length) continue
+      const data = {
+        text: formatCoalescedOutboxText(messages),
+        items: messages.map(m => ({
+          id: m.id, kind: m.kind,
+          ticketId: session.whenIdle && m.ticketId ? this.options.store.getTicketIndex(m.ticketId)?.id ?? m.ticketId : m.ticketId ?? null,
+          text: m.text,
+        })),
+      }
       for (const client of session.sseClients) {
         if (client.writableEnded || client.destroyed) {
           session.sseClients.delete(client)
           continue
         }
-        const ackId = this.reserve(scope, messages)
+        const ackId = this.reserve(scope, messages, session.whenIdle ? 120_000 : 5000)
         const release = () => {
           session.sseClients.delete(client)
           this.release(ackId)

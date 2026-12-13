@@ -1,6 +1,6 @@
 # Assignment 与 Policy 联合修复规格
 
-**本机修复规格，已部分实现。** 本批在隔离分支修复了 12 个反例，未部署到正式 Mac。完整的接管代次、跨账号可见范围和远端失联核对仍待验证。[总方案](LOCAL-RELIABILITY-PLAN.md)说明范围和顺序，[验收记录](LOCAL-ACCEPTANCE.md)列出 A/01 到 E/12 的重放证据。领域名称沿用 [GLOSSARY.md](../GLOSSARY.md)，状态值沿用 [contracts.ts](../src/contracts.ts)。
+**本机修复规格，已部分实现。** 本批在隔离分支修复了 12 个反例，未部署到正式 Mac。本机同入口换窗已按工单前台版本核对。跨账号可见范围和远端失联仍待验证。[总方案](LOCAL-RELIABILITY-PLAN.md)说明范围和顺序，[验收记录](LOCAL-ACCEPTANCE.md)列出 A/01 到 E/12 的重放证据。领域名称沿用 [GLOSSARY.md](../GLOSSARY.md)，状态值沿用 [contracts.ts](../src/contracts.ts)。
 
 **上一轮仍可能写入时，任何入口都不能在同一范围启动新的写入执行。** 宿主确认完成、项目验收通过、前台收到结果分别取证。任一处证据缺失，界面显示缺少的事实和仍被占用的资源。
 
