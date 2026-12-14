@@ -1,4 +1,4 @@
-/** @author Pjh Super Agent 确定性主命令 CLI（统一使用 super-agent 主命令）。 */
+/** @author Pjh */
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { connect } from 'node:net'

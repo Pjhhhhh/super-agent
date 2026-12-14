@@ -1,4 +1,4 @@
-/** @author Pjh 只读 events.sock 观察器：终端看板渲染、`super-agent watch` 订阅循环与 Rex 分屏拉起。 */
+/** @author Pjh */
 import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { connect } from 'node:net'

@@ -1,4 +1,4 @@
-/** @author Pjh 对口 agy cli 的 ACP stdio 独立进程组适配器，负责数据目录隔离、只读权限拦截与 PGID 静默核验。 */
+/** @author Pjh */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'

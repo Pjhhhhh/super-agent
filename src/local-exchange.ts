@@ -14,7 +14,6 @@ interface Grant {
   revoked: boolean
 }
 
-// The operator selects both private ledgers locally. A path alone cannot identify a replaced instance.
 function instance(home: string | undefined) {
   if (!home || !isAbsolute(home)) throw new Error('本机交换必须显式指定双方的绝对实例目录')
   const dir = realpathSync(home)
@@ -87,7 +86,6 @@ function exchange(db: DatabaseSync, local: string, peer: string, args: readonly 
     throw new Error('缺少对当前实例有效的授权')
   }
   if (latest(db, 'peer', stored.ticket) !== stored.report) throw new Error('原报告已失效，需重新授权')
-  // Check both durable acknowledgements. Retrying accept can repair an interrupted two-ledger write.
   const receipt = JSON.stringify({ from: peer, to: local, ticket: stored.ticket, report: stored.report })
   for (const schema of ['main', 'peer'] as const) {
     const accepted = db.prepare(`SELECT value FROM ${schema}.sa_aggregate WHERE kind='exchange_accept' AND id=?`).get(ref)

@@ -1,4 +1,4 @@
-/** @author Pjh 外部源（GitHub / Gitea）评论增量轮询器：首次基线建档防历史洪峰，去重后投递 Domain Fast/Slow Path。 */
+/** @author Pjh */
 import { execFile } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'

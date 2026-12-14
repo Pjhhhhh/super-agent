@@ -1,4 +1,4 @@
-/** @author Pjh GitHub (gh) / Gitea (tea + REST 回退) / 纯本地多托管 PR 交付通道与 gitDeliveryMode 门禁。 */
+/** @author Pjh */
 import { execFile as execFileCb } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'

@@ -1,4 +1,4 @@
-/** @author Pjh 目标 05/08/11/12：VPS 工作台/SSH 映射与接管、事件撤回乱序、单次审批与预授权规则。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -90,7 +90,6 @@ test('目标 05/08/11：事件乱序/撤回、CI 摘要、once 单次审批与�
   const domain = new Domain({ dbPath: ':memory:', settings: loadHostRoutingSettings(settingsPath) })
   const adapter = new InMemoryExecutorAdapter()
   try {
-    // 乱序检测与 CI 摘要
     const e1 = ingestLocalSource(domain, {
       source: 'ci', instance: 'local.test', account: 'dev', workspace: repo,
       actorId: 'runner', eventId: 'ci-1', thread: 'run-1', text: 'new failure',
@@ -104,14 +103,12 @@ test('目标 05/08/11：事件乱序/撤回、CI 摘要、once 单次审批与�
     })!
     assert.equal((e2 as any).outOfOrder, true)
 
-    // 撤回
     const retracted = ingestLocalSource(domain, {
       source: 'ci', instance: 'local.test', account: 'dev', workspace: repo,
       actorId: 'runner', eventId: 'ci-1', thread: 'run-1', text: 'new failure', retracted: true,
     })!
     assert.equal(retracted.route, 'retracted')
 
-    // once 单次审批
     const [t] = domain.submit({
       opId: 'once-t', workspace: repo,
       channel: { surface: 'codex-cli', clientSessionId: 'c1' },
@@ -129,7 +126,6 @@ test('目标 05/08/11：事件乱序/撤回、CI 摘要、once 单次审批与�
     assert.throws(() => domain.resolveAttention({ opId: 'ans-2', attentionId: att.id, allow: true, scope: 'once' }), /无法重复处理/)
     assert.ok(domain.store.getDoc('approval_once', att.id))
 
-    // 预授权规则：授予、消费、超次拒绝、撤回拒绝、越界拒绝
     const now = '2026-12-13T10:00:00.000Z'
     const rule = grantTrialPreauth(domain.store, {
       id: 'rule-1', workspace: repo, allowedSources: ['ci'], maxTrials: 1,

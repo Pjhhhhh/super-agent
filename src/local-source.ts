@@ -68,7 +68,6 @@ function meetingInput(obj: EventInput): Pick<Meeting, 'sequence' | 'interval'> {
 function checkMeeting(domain: Domain, scope: string, meeting: Omit<Meeting, 'eventRef'>, replay?: Receipt) {
   const entries = domain.store.getDoc<Meeting[]>('calendar', scope) ?? []
   const prior = entries.find(m => m.thread === meeting.thread)
-  // A replay can ask for current conflicts but cannot resurrect a cancelled or superseded invitation.
   if (replay && prior?.eventRef !== replay.eventRef) return
   if (!replay && prior && prior.sequence >= meeting.sequence) throw new Error('日程版本已失效')
   const remaining = entries.filter(m => m.thread !== meeting.thread)
@@ -104,7 +103,6 @@ export function ingestLocalSource(domain: Domain, obj: EventInput): Result | und
   const source = field(obj, 'source')
   const kind = LOCAL_SOURCE_KINDS.find(k => k === source)
   if (!kind) {
-    // The generic /events path must not be able to address a scoped subscription.
     if (/^offline\s*:/.test(field(obj, 'thread')) || source === 'offline'
         || obj.instance !== undefined || obj.account !== undefined || obj.draftFor !== undefined) {
       throw new Error('请使用已配置的来源')

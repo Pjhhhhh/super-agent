@@ -1,4 +1,4 @@
-/** @author Pjh 解析 $SUPER_AGENT_HOME、本机凭证与短路径 SUN_LEN 安全 Unix Socket 目录。 */
+/** @author Pjh */
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'

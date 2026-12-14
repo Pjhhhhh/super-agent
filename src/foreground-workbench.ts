@@ -1,4 +1,4 @@
-/** @author Pjh VPS AGY 网页工作台与 SSH 接管的本机语义适配器（纯离线契约与校验，不调用远端服务）。 */
+/** @author Pjh */
 import { isAbsolute, relative, resolve } from 'node:path'
 import type { PoolKey } from './contracts.ts'
 import { canonicalPath } from './paths.ts'
@@ -30,7 +30,6 @@ export interface WorkbenchSystemTurn {
   readonly text: string
 }
 
-/** 校验工作台/SSH 的账号、执行位置与宿主机/容器目录映射，返回规范化宿主机目录。 */
 export function resolveMappedWorkspace(
   identity: WorkbenchIdentity,
   mappings: readonly ProjectMapping[],
@@ -63,7 +62,6 @@ export function resolveMappedWorkspace(
   return ws
 }
 
-/** 生成带稳定去重编号与非人工授权标记的 startTurn 载荷（严禁取得新任务授权）。 */
 export function buildWorkbenchSystemTurn(input: {
   readonly eventId: string
   readonly ticketId: string
@@ -86,7 +84,6 @@ export function buildWorkbenchSystemTurn(input: {
   }
 }
 
-/** 记录工作台/SSH 交错接管审计元数据（实际切换仍走 Store.takeOverTicket 唯一入口）。 */
 export function takeOverWorkbenchForeground(
   store: Store,
   mappings: readonly ProjectMapping[],

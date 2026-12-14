@@ -118,7 +118,6 @@ test('本机交换拒绝同名和替换后的实例、非私有账本、同号�
     chmodSync(dbPath, 0o644)
     assert.throws(() => runLocalExchange(left, ['accept', source, id]), /私有实例/)
     chmodSync(dbPath, 0o600)
-    // A crash can leave one WAL committed before the other.
     const partial = open(left)
     try {
       const saved = domain.store.getDoc<{ from: string, to: string, ticket: string, report: string }>('exchange_grant', id)!

@@ -1,4 +1,4 @@
-/** @author Pjh W1–W5 修复路线图五批综合验收回归测试。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -72,7 +72,6 @@ test('W1 第一批：不可变 Mandate、Thread 生命周期、Assessment 授权
   const { domain } = server
   const adapter = server['adapters'].memory as InMemoryExecutorAdapter
 
-  // 1.1 follow 扩权被拒保持原 Mandate 不变，escalateFollow 建新单保留原单与证据
   const [ro] = domain.submit({
     opId: 'w1-ro',
     workspace: workRo,
@@ -93,7 +92,6 @@ test('W1 第一批：不可变 Mandate、Thread 生命周期、Assessment 授权
   assert.equal(escalated.ticket.mode, 'write')
   assert.equal(domain.store.tickets.get(ro!.coreId)?.mandate.scope, 'live_read')
 
-  // 1.2 trackLifecycle: false 与 contextOnly: true 不阻止结单；跟踪 Thread 通过 POST /threads/lifecycle 结单
   const [tracked] = domain.submit({
     opId: 'w1-tracked',
     workspace: work,
@@ -125,7 +123,6 @@ test('W1 第一批：不可变 Mandate、Thread 生命周期、Assessment 授权
   assert.equal(lcRes.status, 200)
   assert.equal(domain.get(tracked!.id)?.status, 'completed')
 
-  // 1.3 父子 Join：子单全完后父单经 runDispatchTick 自动重入验收完成；子单失败阻止无跟踪 Thread 父单自动成功
   const [parentOk] = domain.submit({
     opId: 'w1-p-ok',
     workspace: work,
@@ -206,7 +203,6 @@ test('W2 第二批：空闲 CI precheck 单次 Watchdog 自动调度、撤回不
   t.after(() => server.stop())
   const { domain } = server
 
-  // 注册活跃前台会话以支持 precheckChannel
   domain.store.upsertRouterSession({
     surface: 'codex-cli',
     clientSessionId: 'ci-s',
@@ -220,7 +216,6 @@ test('W2 第二批：空闲 CI precheck 单次 Watchdog 自动调度、撤回不
     updatedAt: new Date().toISOString(),
   })
 
-  // 2.1 空闲导入 CI precheck 后 1 次 runWatchdogTick 内自动启动评估（非 explicit owner）
   const r1 = ingestLocalSource(domain, {
     source: 'ci', instance: 'ci.local', account: 'bot', workspace: work,
     actorId: 'ci-bot', eventId: 'ci-ev-1', thread: 'ci:pipe-1', text: 'build failed',
@@ -233,7 +228,6 @@ test('W2 第二批：空闲 CI precheck 单次 Watchdog 自动调度、撤回不
   assert.equal(evalTickets.length, 1)
   assert.equal(domain.store.tickets.get(evalTickets[0]!.coreId)?.mandate.strength, 'inferred')
 
-  // 2.2 撤回事件后不再建单
   const r2 = ingestLocalSource(domain, {
     source: 'ci', instance: 'ci.local', account: 'bot', workspace: work,
     actorId: 'ci-bot', eventId: 'ci-ev-2', thread: 'ci:pipe-2', text: 'flaky failed',
@@ -248,7 +242,6 @@ test('W2 第二批：空闲 CI precheck 单次 Watchdog 自动调度、撤回不
   const pipe2Eval = domain.list({ all: true }).filter(tk => tk.title.includes(r2!.threadKey))
   assert.equal(pipe2Eval.length, 0)
 
-  // 2.3 混批撤回（1 撤回 + 1 有效）：结束旧 Eval，只对剩余有效 Trigger 重评
   const rMix = ingestLocalSource(domain, {
     source: 'ci', instance: 'ci.local', account: 'bot', workspace: work,
     actorId: 'ci-bot', eventId: 'ci-mix-1', thread: 'ci:pipe-mix', text: 'job-1 failed',
@@ -282,7 +275,6 @@ test('W3 第三批：AGY CLI 跨 chunk 429、非 429 异步错误、模型拒绝
   mkdirSync(work, { recursive: true })
   mkdirSync(brainDir, { recursive: true })
 
-  // 3.1 构造一个 mock agy-cli 脚本，测试跨 chunk 429、set_model 拒绝、非 429 异步错误与敏感路径权限拦截
   const mockBin = join(dir, 'mock-agy.mjs')
   const permLog = join(dir, 'perm-log.json')
   writeFileSync(mockBin, `#!/usr/bin/env node
@@ -315,7 +307,7 @@ rl.on('line', async line => {
       setTimeout(() => {
         send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'reached. Resets in 39h52m37s.' } } } })
       }, 20)
-      return // 故意不结束 prompt，验证立即触发
+      return
     }
     if (text.includes('ASYNC_ERR')) {
       send({ jsonrpc: '2.0', method: 'session/error', params: { error: { code: 500, message: 'upstream crashed' } } })
@@ -350,7 +342,6 @@ rl.on('line', async line => {
   agyCli.setAsyncEventCallback(ev => events.push(ev))
   t.after(() => agyCli.close())
 
-  // 3.1a set_model 拒绝不静默 + 跨 chunk 429 立即上报并带 retryAfterMs
   writeFileSync(join(dir, 'tok1'), 'tok-1')
   const h1 = await agyCli.startAssignment({
     ticketId: 'T-31', assignmentId: 'a-31', generation: 1, launchAttemptId: 'la-31',
@@ -365,7 +356,6 @@ rl.on('line', async line => {
   assert.equal(ev429?.kind, 'rate_limit')
   assert.ok(ev429?.retryAfterMs >= (39 * 3600 + 52 * 60 + 37) * 1000)
 
-  // 3.1b 非 429 异步错误直达 Coordinator
   writeFileSync(join(dir, 'tok1'), 'tok-1')
   await agyCli.startAssignment({
     ticketId: 'T-32', assignmentId: 'a-32', generation: 1, launchAttemptId: 'la-32',
@@ -375,7 +365,6 @@ rl.on('line', async line => {
   for (let i = 0; i < 40 && !events.some(e => e.assignmentId === 'a-32'); i++) await new Promise(r => setTimeout(r, 25))
   assert.equal(events.find(e => e.assignmentId === 'a-32')?.kind, 'error')
 
-  // 3.1c 权限请求经 Attention 桥接且敏感路径 ~/.../auth.token fail-closed 拒绝
   await agyCli.startAssignment({
     ticketId: 'T-33', assignmentId: 'a-33', generation: 1, launchAttemptId: 'la-33',
     role: 'worker', accessMode: 'write', repoCommonDir: work, workspaceDir: work,
@@ -388,7 +377,6 @@ rl.on('line', async line => {
   assert.equal(perms.pSensitive.outcome.optionId, 'reject_once')
   assert.equal(perms.pExec.outcome.optionId, 'allow_once')
 
-  // 3.2 collectMissedResult 只读补收与写模式禁止
   const logDir = join(brainDir, 'sess-missed-1', '.system_generated', 'logs')
   mkdirSync(logDir, { recursive: true })
   writeFileSync(join(logDir, 'transcript.jsonl'), JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'recovered read-only answer' }) + '\n')
@@ -403,7 +391,6 @@ rl.on('line', async line => {
   )
   assert.equal(blockedWrite, null)
 
-  // 3.3 AGY App capabilities.canStopHard === false，写入追加被拒不自动换代而转 needs_reconcile
   const agyApp = new AgyAppAdapter({
     paths,
     endpoint: { address: 'http://127.0.0.1:59999', csrfToken: 'csrf' },
@@ -439,7 +426,6 @@ test('W4 第四批：DeliveryLedger 分级禁越级、幂等 ack、跨作用域�
   const { domain } = server
   const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${server['authToken']}` }
 
-  // 4.1 逐条 SAVEPOINT 审计隔离：第 2 条审计失败保留第 1 条已确认状态且第 2 条仍可重领重试
   domain.store.enqueueOutbox({
     id: 'out-1', channel: { source: 'local:codex-cli', thread: 's-iso', address: { workspace: wsA } },
     kind: 'reply', text: 'first',
@@ -467,7 +453,6 @@ test('W4 第四批：DeliveryLedger 分级禁越级、幂等 ack、跨作用域�
   assert.equal(getDeliveryAudit(domain.store, 'out-1')?.foregroundVisibleAt, null)
   assert.ok(getDeliveryAudit(domain.store, 'out-1')?.hostAcceptedAt)
 
-  // 重试第 2 条成功且幂等
   const retryRes = ackOutboxBatchWithIsolation(
     domain.store,
     { source: 'local:codex-cli', thread: 's-iso', workspace: wsA },
@@ -485,7 +470,6 @@ test('W4 第四批：DeliveryLedger 分级禁越级、幂等 ack、跨作用域�
   assert.equal(replayRes.idempotent, true)
   assert.equal(replayRes.acknowledged, 1)
 
-  // 4.2 HTTP /router/heartbeat 拒绝越级伪造与跨 workspace 确认
   domain.store.enqueueOutbox({
     id: 'out-http', channel: { source: 'local:codex-cli', thread: 's-http', address: { workspace: wsA } },
     kind: 'reply', text: 'http msg',
@@ -529,7 +513,6 @@ test('W5 第五批：长配额持久化冷却跨重启生效、同池健康模�
   const clock = makeClock()
   const primaryAdapter = new InMemoryExecutorAdapter()
 
-  // 5.1 Resets in 39h52m37s 后 15s / 60s / 重启均不重拉同模型
   const settingsPrimaryOnly = makeSettings({ agyCliWorker: { model: 'claude-heavy', provider: 'anthropic' } })
   const d1 = new Domain({ dbPath, settings: settingsPrimaryOnly, clock: clock.now, clockMs: clock.nowMs })
   const [tk1] = d1.submit({
@@ -555,13 +538,11 @@ test('W5 第五批：长配额持久化冷却跨重启生效、同池健康模�
   assert.equal(primaryAdapter.spawnCount, 1)
   d1.close()
 
-  // 模拟进程重启：新 Domain 打开同一 SQLite，仍不重拉 claude-heavy
   const d2 = new Domain({ dbPath, settings: settingsPrimaryOnly, clock: clock.now, clockMs: clock.nowMs })
   await d2.dispatchTick({ 'agy-cli': primaryAdapter })
   assert.equal(primaryAdapter.spawnCount, 1)
   assert.ok(d2.get(tk1!.id)?.retryAt)
 
-  // 5.2 同池健康备用模型可跑，每单最多降级 1 次并记录遥测
   const settingsWithFallback = makeSettings({
     agyCliWorker: {
       model: 'claude-heavy',
@@ -578,7 +559,6 @@ test('W5 第五批：长配额持久化冷却跨重启生效、同池健康模�
   assert.equal(degradedView.degraded, true)
   assert.ok(degradedView.degradeReason)
 
-  // 备用模型也限流后不再无限降级，但同池另一健康模型工单（如 router 角色使用另一模型）不受影响
   const limit2 = d2.recordRateLimit(degradedView.id, degradedView.assignmentId!, degradedView.generation, {
     model: 'claude-lite',
     message: 'Resets in 2h0m0s.',
@@ -588,7 +568,6 @@ test('W5 第五批：长配额持久化冷却跨重启生效、同池健康模�
   await d2.dispatchTick({ 'agy-cli': primaryAdapter })
   assert.equal(primaryAdapter.spawnCount, 2)
 
-  // 5.3 Watchdog 只豁免受冷却键影响的工单，不冻结同池其他健康工单
   const [tkHealthy] = d2.submit({
     opId: 'w5-healthy', workspace: work, channel: { surface: 'agy-cli', clientSessionId: 's5' },
     message: 'router task', tasks: [{ title: 'rt', instructions: 'rt', mode: 'live_read', role: 'router' }],
@@ -599,7 +578,6 @@ test('W5 第五批：长配额持久化冷却跨重启生效、同池健康模�
   assert.equal(d2.isRateLimited(d2.store.getTicketIndex(tkHealthy!.id)!), false)
   d2.close()
 
-  // 5.4 DaemonBuildInfo + status versionSkew
   const paths5 = resolvePaths({ homeDir: join(dir, 'home-build') })
   const server = new CoordinatorServer({
     paths: paths5,

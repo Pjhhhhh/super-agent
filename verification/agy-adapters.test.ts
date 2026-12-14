@@ -1,4 +1,4 @@
-/** @author Pjh Ticket 05 端到端与契约验证：AGY App / AGY CLI 适配器、sa:no-workspace 全链路与控制面加固。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb } from 'node:child_process'
 import {

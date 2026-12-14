@@ -11,8 +11,6 @@ interface ObservationOptions {
   timeoutMs?: number
 }
 
-// Never delegate a liveness check to /watchdog/once. That route needs a responsive
-// Coordinator, may mutate tickets, and cannot tell us when its own process stalls.
 async function probe(path: string, timeoutMs: number) {
   let info: { pid?: number, port?: number }
   try {
@@ -104,8 +102,6 @@ function explain(row: Observation, ageMs: number | null, repeated: boolean, inWa
   return { signal: 'recent', reason: '最近启动或记录过进展' }
 }
 
-// Compare only consecutive reports for the current Assignment and version. Keep
-// the underlying prompts, report bodies and evidence inside the SQLite query.
 const repeatedProgress = `
   SELECT count(*) = 3 AND count(DISTINCT r.value ->> '$.summary') = 1
     AND count(DISTINCT e.value) = 1 AS repeated
@@ -118,6 +114,13 @@ const repeatedProgress = `
     AND r.value ->> '$.requirementsVersion' = ?3 AND r.value ->> '$.state' = 'progress'`
 
 const WORKTREE_TICKET_PATTERN = /(?:^|[-_])(T-\d+)(?:$|[-_])/i
+
+function lastActivityTimestampMs(row: Pick<Observation, 'status' | 'startedAt' | 'checkpointAt' | 'updatedAt'>): number {
+  if (row.status === 'running' && row.startedAt) {
+    return Math.max(Date.parse(row.startedAt), row.checkpointAt ? Date.parse(row.checkpointAt) : 0)
+  }
+  return Date.parse(row.updatedAt)
+}
 
 function readSnapshot(
   paths: SuperAgentPaths,
@@ -149,11 +152,8 @@ function readSnapshot(
     `).all(...(normalizedId === undefined ? [] : [normalizedId])) as unknown as Observation[]
     const check = db.prepare(repeatedProgress)
     const tickets = rows.map(row => {
-      const { ticketId, assignmentId, generation, status, checkpointAt, startedAt, updatedAt } = row
-      // A heartbeat can update updated_at without a new checkpoint.
-      const last = status === 'running' && startedAt
-        ? Math.max(Date.parse(startedAt), checkpointAt ? Date.parse(checkpointAt) : 0)
-        : Date.parse(updatedAt)
+      const { ticketId, assignmentId, generation, status, checkpointAt, updatedAt } = row
+      const last = lastActivityTimestampMs(row)
       const ageMs = Number.isFinite(last) && last <= now ? now - last : null
       const repeated = status === 'running' && !!assignmentId && !!checkpointAt &&
         check.get({ '1': assignmentId, '2': generation, '3': row.version })?.repeated === 1
@@ -285,7 +285,6 @@ export class IndependentWatchdog {
     try {
       return { ...report, ...readSnapshot(this.paths, ticketId, now, wakeTime, policy) }
     } catch (error) {
-      // Even a locked or unavailable ledger must not hide Coordinator failure.
       const code = (error as { errcode?: number }).errcode
       return { ...report, ledger: 'unavailable', sqliteCode: code ?? null, tickets: [],
         reason: '无法读取账本，工单状态未知' }

@@ -1,4 +1,4 @@
-/** @author Pjh CodexAppServerAdapter 全协议流转、真实 SA_ASSIGNMENT_ID 进程回收与真实 /usr/bin/sandbox-exec 沙箱验证。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'

@@ -1,4 +1,4 @@
-/** @author Pjh Ticket 02 E2E 验证：环回 Streamable HTTP /mcp 与 /mcp/worker 分权、防串台、SSE 合并与 CLI 真实入口。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'

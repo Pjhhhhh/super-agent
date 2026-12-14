@@ -1,4 +1,4 @@
-/** @author Pjh 协议精简、O(1) 投影、Watchdog 瞬时探活与 Transcript 增量/负缓存回归测试。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb, spawn } from 'node:child_process'
 import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'

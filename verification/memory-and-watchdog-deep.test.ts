@@ -1,4 +1,4 @@
-/** @author Pjh 目标 13/15：长期记忆候选/晋升/分类/遗忘与独立 Watchdog 基础设施诊断、问因及策略回滚。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -25,7 +25,6 @@ test('目标 15：长期记忆候选提取不进默认召回，confirm 晋升后
       opId: 'sub-m', workspace, channel, message: 'seed',
       tasks: [{ title: 't', role: 'worker', mode: 'live_read', instructions: 'seed' }],
     })
-    // 1. propose 候选记忆：默认 recall 不返回，includeCandidates=true 才可见
     const prop = call({
       action: 'propose', topic: '构建约定', opId: 'p1', sourceRef: 'T-01',
       text: '优先跑隔离验证', category: 'lesson', confidence: 0.7,
@@ -36,7 +35,6 @@ test('目标 15：长期记忆候选提取不进默认召回，confirm 晋升后
     assert.equal(withCand.length, 1)
     assert.equal(withCand[0].state, 'candidate')
 
-    // 2. confirm 晋升为有效决定
     call({
       action: 'confirm', topic: '构建约定', opId: 'c1', sourceRef: 'T-01',
       expectedRevision: 1,
@@ -46,7 +44,6 @@ test('目标 15：长期记忆候选提取不进默认召回，confirm 晋升后
     assert.equal(active[0].state, 'active')
     assert.deepEqual((call({ action: 'recall', category: 'preference' }) as any).items, [])
 
-    // 3. forget 彻底遗忘
     call({
       action: 'forget', topic: '构建约定', opId: 'f1', sourceRef: 'T-01',
       expectedRevision: 2,
@@ -72,7 +69,6 @@ test('目标 13：独立 Watchdog 识别遗留租约/worktree/未确认交付、
       message: 'check',
       tasks: [{ title: 't1', instructions: 'run', mode: 'write', role: 'worker' }],
     })
-    // 人工注入一条遗留租约（工单已取消）
     domain.control({ opId: 'wd-cancel', id: t!.id, action: 'cancel' })
     domain.store.acquireLease({
       workspaceDir: root, ticketId: t!.id, repoCommonDir: root,
@@ -90,10 +86,8 @@ test('目标 13：独立 Watchdog 识别遗留租约/worktree/未确认交付、
     assert.equal(explanation.status, 'cancelled')
     assert.ok(explanation.recommendation)
     assert.ok(Array.isArray(explanation.evidenceRefs))
-    // 严守只读：Watchdog 不得自行释放租约或改工单状态
     assert.equal(domain.store.listLeases().length, 1)
 
-    // 策略版本化调整与回滚
     const v1 = applyWatchdogPolicyAdjustment(paths, {
       opId: 'wp-1', author: 'user', reason: '放宽阈值', hardTimeoutMs: 600_000,
     })

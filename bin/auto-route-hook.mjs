@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-/**
- * 零依赖原生 ESM 双宿主生命周期 Hook（<40ms 冷启动，严格 Fail-Open）。
- * @author Pjh
- */
+/** @author Pjh */
 import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,

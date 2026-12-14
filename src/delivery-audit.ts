@@ -1,4 +1,4 @@
-/** @author Pjh 投递全生命周期审计（生成 → 尝试 → 宿主接收 → 原生完成 → 前台可见 → 用户已读）。 */
+/** @author Pjh */
 import type { Store } from './store.ts'
 
 export interface DeliveryAttempt {

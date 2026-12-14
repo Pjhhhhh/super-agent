@@ -1,4 +1,4 @@
-/** @author Pjh Super Agent 核心类型契约与边界校验（零外部模型代号硬编码）。 */
+/** @author Pjh */
 import type { ChannelRef } from '../vendor/deepseek/core/index.ts'
 import type { ReplyStatus } from '../vendor/deepseek/core/ports.ts'
 

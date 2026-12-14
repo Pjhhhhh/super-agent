@@ -1,4 +1,4 @@
-/** @author Pjh 持久化执行准入控制：失败分类、长配额冷却、按 (adapter, account, model) 键隔离与受控单次降级。 */
+/** @author Pjh */
 import type { RoleModel } from './contracts.ts'
 import type { Store } from './store.ts'
 

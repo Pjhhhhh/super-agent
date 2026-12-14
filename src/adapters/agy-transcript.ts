@@ -1,4 +1,4 @@
-/** @author Pjh Antigravity 本地 transcript.jsonl 字节游标增量 Token 用量采集与口径归一化。 */
+/** @author Pjh */
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { TokenUsageSource, TokenUsageSummary } from '../contracts.ts'

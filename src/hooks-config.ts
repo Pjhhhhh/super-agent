@@ -1,4 +1,4 @@
-/** @author Pjh 双宿主（Antigravity & Codex）hooks.json 无损合并安装器与确定性自动路由守卫逻辑。 */
+/** @author Pjh */
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'

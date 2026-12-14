@@ -1,4 +1,4 @@
-/** @author Pjh 本机多实例 A2A 任务委派闭环（双向授权、权限封顶、进度/Attention/验收/取消/撤权与独立审计）。 */
+/** @author Pjh */
 import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, realpathSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'

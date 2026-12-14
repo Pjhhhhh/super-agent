@@ -1,4 +1,4 @@
-/** @author Pjh 目标 04：8 节点全生命周期崩溃注入与重启对账矩阵测试。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,7 +14,6 @@ function tempDbPath(prefix: string): string {
 }
 
 test('目标 04 崩溃矩阵：8 关键节点重启后均不盲目重跑且保留可解释状态', async () => {
-  // 1. 派单前崩溃：重启后仍在 queued，可安全正常启动一次
   {
     const dbPath = tempDbPath('sa-crash-1-')
     const d1 = new Domain({ dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
@@ -34,7 +33,6 @@ test('目标 04 崩溃矩阵：8 关键节点重启后均不盲目重跑且保�
     d2.close()
   }
 
-  // 2. 启动请求发出后丢失响应崩溃：重启后进入 needs_reconcile，保留租约不双写
   {
     const dbPath = tempDbPath('sa-crash-2-')
     const d1 = new Domain({ dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
@@ -56,7 +54,6 @@ test('目标 04 崩溃矩阵：8 关键节点重启后均不盲目重跑且保�
     d2.close()
   }
 
-  // 3. 宿主已接受但句柄未落库崩溃：等价于 launch_requested 已落盘且无 handle，须保持 needs_reconcile
   {
     const dbPath = tempDbPath('sa-crash-3-')
     const d1 = new Domain({ dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
@@ -76,7 +73,6 @@ test('目标 04 崩溃矩阵：8 关键节点重启后均不盲目重跑且保�
     d2.close()
   }
 
-  // 4. 执行中崩溃：重启后原句柄保留，不得重新启动第二代写者
   {
     const dbPath = tempDbPath('sa-crash-4-')
     const d1 = new Domain({ dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
@@ -101,7 +97,6 @@ test('目标 04 崩溃矩阵：8 关键节点重启后均不盲目重跑且保�
     d2.close()
   }
 
-  // 5. 等待审批中崩溃：重启后 Attention 仍为 pending，阻止直接完工
   {
     const dbPath = tempDbPath('sa-crash-5-')
     const d1 = new Domain({ dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
@@ -126,7 +121,6 @@ test('目标 04 崩溃矩阵：8 关键节点重启后均不盲目重跑且保�
     d2.close()
   }
 
-  // 6. 验收中崩溃：重启后候选报告仍在，resumeVerification 可继续完成且不重跑 Worker
   {
     const dbPath = tempDbPath('sa-crash-6-')
     const d1 = new Domain({ dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
@@ -156,7 +150,6 @@ test('目标 04 崩溃矩阵：8 关键节点重启后均不盲目重跑且保�
     d2.close()
   }
 
-  // 7. 交付中崩溃：forge_requested 已落盘后重启，再次交付须拒绝重复推送/建 PR
   {
     const dbPath = tempDbPath('sa-crash-7-')
     const d1 = new Domain({ dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
@@ -176,7 +169,6 @@ test('目标 04 崩溃矩阵：8 关键节点重启后均不盲目重跑且保�
     d2.close()
   }
 
-  // 8. 投递确认前崩溃：重启后 pending Outbox 完整保留，可重新领取确认而不重跑 Worker
   {
     const dbPath = tempDbPath('sa-crash-8-')
     const d1 = new Domain({ dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })

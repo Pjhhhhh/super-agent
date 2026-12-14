@@ -1,4 +1,4 @@
-/** @author Pjh 隔离试修显式预授权规则（限定目录、来源、操作范围、有效期、最大次数与即时撤回）。 */
+/** @author Pjh */
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { canonicalPath, isPathInsideOrSame } from './paths.ts'
@@ -83,7 +83,6 @@ export function revokeTrialPreauth(store: Store, id: string, nowIso = new Date()
   return updated
 }
 
-/** 原子核验并消费一次预授权额度。越界、错来源、过期、已撤回或超次数均硬拒。 */
 export function consumeTrialPreauth(
   store: Store,
   input: { readonly id: string; readonly workspace: string; readonly source: string },

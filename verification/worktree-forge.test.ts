@@ -1,4 +1,4 @@
-/** @author Pjh Ticket 06 验收测试：Git Worktree 隔离、单向只读租约镜像、GitHub/Gitea 双托管通道与 sa:no-workspace 短路门禁。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'

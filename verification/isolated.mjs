@@ -1,4 +1,3 @@
-/** Run the suite with disposable settings, Git discovery and package scope. */
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'

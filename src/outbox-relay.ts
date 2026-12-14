@@ -1,4 +1,4 @@
-/** @author Pjh 统一 Outbox 中继深模块：收口 SSE 推流、同批合并防抖、Heartbeat 顺风车去重与 macOS 桌面提示。 */
+/** @author Pjh */
 import { execFile } from 'node:child_process'
 import type { ServerResponse } from 'node:http'
 import type { ChannelContext, OutboxRecord, PoolKey } from './contracts.ts'

@@ -395,7 +395,6 @@ export class Store implements Repositories {
     }
   }
 
-  /** @author Pjh 以真实 SQLite 事务状态为基准进入 BEGIN IMMEDIATE 或 SAVEPOINT，防止异常回滚脱节。 */
   atomic<T>(work: () => T): T {
     const outer = !this.db.isTransaction
     const savepoint = `sa_atomic_${++this.savepointSeq}`
@@ -409,7 +408,6 @@ export class Store implements Repositories {
         try {
           this.db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`)
         } catch {
-          // Retain the original failure when rollback itself is interrupted by SQLITE_BUSY/IO errors.
         }
       }
       throw error
@@ -497,7 +495,6 @@ export class Store implements Repositories {
     return this.getDoc<number>('foreground_revision', id) ?? 0
   }
 
-  // Only routing changes. The original Channel, Mandate, Assignment and delivered messages retain their provenance.
   takeOverTicket(id: string, surface: PoolKey, workspace: string, session: string, expected: number) {
     return this.atomic(() => {
       const ticket = this.getTicketIndex(id)

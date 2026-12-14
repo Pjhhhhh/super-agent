@@ -1,4 +1,4 @@
-/** @author Pjh 真实入口端到端验收：CLI、HTTP、MCP、Hook 子进程与跨模块终态独立读回。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
@@ -45,7 +45,6 @@ test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取�
   await c.start()
   t.after(() => c.stop())
 
-  // 开启隔离环境 auto-route（不触碰正式策略）
   await exec(process.execPath, [cliBin, 'on', '--surface', 'codex-cli', '--home', paths.homeDir])
 
   const [parent] = c.domain.submit({
@@ -56,7 +55,6 @@ test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取�
   })
   await c.runDispatchTick()
 
-  // 真实 CLI 派生子工单
   const child = await runCli([
     'spawn-subtask', parent!.id, '--title', '子任务', '--text', 'read child',
     '--mode', 'live_read', '--role', 'reviewer', '--priority', '10', '--budget', '500',
@@ -65,13 +63,11 @@ test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取�
   assert.ok(child.id)
   assert.equal(child.parentTicketId, parent!.id)
 
-  // 真实 CLI 扩权派生必须失败
   await assert.rejects(runCli([
     'spawn-subtask', parent!.id, '--title', '扩权', '--text', 'bad', '--mode', 'write',
     '--home', paths.homeDir, '--surface', 'codex-cli', '--session', 'acc-s1', '--revision', '0',
   ]))
 
-  // 真实 HTTP /watchdog/explain + 真实 CLI watchdog --explain + 真实 Hook 为什么卡住
   const httpRes = await fetch(`http://127.0.0.1:${c.port}/watchdog/explain?ticket=${parent!.id}`, {
     headers: { Authorization: `Bearer ${c.authToken}` },
   })
@@ -85,7 +81,6 @@ test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取�
   const hookExp = await runHook(paths.homeDir, workspace, 'acc-s1', `为什么卡住 ${parent!.id}`)
   assert.match(hookExp ?? '', /诊断/)
 
-  // 策略调整与回滚 CLI
   const v1 = await runCli(['watchdog', '--policy-apply', '--reason', '基线', '--hard-timeout', '500000', '--home', paths.homeDir])
   const v2 = await runCli(['watchdog', '--policy-apply', '--reason', '误改', '--hard-timeout', '100000', '--home', paths.homeDir])
   assert.equal(v1.version, 1)
@@ -93,7 +88,6 @@ test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取�
   const rb = await runCli(['watchdog', '--rollback', '1', '--home', paths.homeDir])
   assert.equal(rb.hardTimeoutMs, 500000)
 
-  // 父暂停 → 级联暂停子 → 未静默时 Hook 拒绝提前恢复 → 静默落定 paused 后 Hook 恢复父
   c.domain.control({ opId: 'pause-p1', id: parent!.id, action: 'pause' })
   assert.ok(['pause_requested', 'paused'].includes(c.domain.get(child.id)!.status))
   const hookResumePremature = await runHook(paths.homeDir, workspace, 'acc-s1', `恢复 ${parent!.id}`)
@@ -191,7 +185,6 @@ test('真实入口验收 3：CLI a2a 双实例完整闭环 + inbox 投递阶段�
   await cB.start()
   t.after(async () => { await cA.stop(); await cB.stop() })
 
-  // 1. CLI a2a 全生命周期
   const dlg = await runCli([
     'a2a', 'delegate', '--home', homeA, '--to-home', homeB,
     '--id', 'acc-a2a-1', '--scope', '核对隔离测试报告', '--expires', '2027-06-01T00:00:00Z',
@@ -204,7 +197,6 @@ test('真实入口验收 3：CLI a2a 双实例完整闭环 + inbox 投递阶段�
   assert.equal((await runCli(['a2a', 'complete', '--home', homeB, '--to-home', homeA, '--id', dlg.id, '--summary', 'done', '--report', 'report:1'])).status, 'completed')
   assert.ok(((await runCli(['a2a', 'audit', '--home', homeA])) as any).length >= 6)
 
-  // 2. 隐私守卫真实联动：记忆强拦截 + 草稿自动脱敏
   const ev = ingestLocalSource(cA.domain, {
     source: 'email', instance: 'm.test', account: 'u', workspace: ws,
     actorId: 'u', eventId: 'mail-1', thread: 'th-1', text: 'check',
@@ -231,7 +223,6 @@ test('真实入口验收 3：CLI a2a 双实例完整闭环 + inbox 投递阶段�
   assert.ok(!replayed.draft!.body.includes('SA_CANARY_SECRET_draft1'))
   assert.match(replayed.draft!.body, /\[REDACTED_SECRET\]/)
 
-  // 3. inbox --once 上报投递阶段，HTTP /router/delivery-audit 独立读回（userReadAt 保持 null）
   const pendingId = cA.domain.store.listOutbox('pending')[0]!.id
   await exec(process.execPath, [
     cliBin, 'inbox', '--once', '--home', homeA, '--workspace', ws, '--surface', 'codex-cli', '--session', 'mail-s',
@@ -246,7 +237,6 @@ test('真实入口验收 3：CLI a2a 双实例完整闭环 + inbox 投递阶段�
   assert.equal(audit.foregroundVisibleAt, null)
   assert.equal(audit.userReadAt, null)
 
-  // 4. 预算超限真实阻断 beginLaunch
   const [budgeted] = cA.domain.submit({
     opId: 'budget-tk', workspace: ws,
     channel: { surface: 'codex-cli', clientSessionId: 'mail-s' },
