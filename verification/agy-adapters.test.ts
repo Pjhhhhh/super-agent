@@ -384,13 +384,14 @@ test('T05-2. 跨作用域依赖双向禁止与无目录批内依赖上游报告�
   })
 })
 
-test('T05-3. 免锁真并发、单飞 runDispatchTick、同池 429 止损与重启恢复 workerTokens', async () => {
+test('T05-3. 免锁真并发、单飞 runDispatchTick、429 按 Assignment 退避与重启恢复 workerTokens', async () => {
   await withTempDir(async dir => {
     const homeDir = join(dir, 'home')
     const paths = resolvePaths({ homeDir })
     let activeStartCalls = 0
     let maxConcurrentDispatchStarts = 0
     const startedTickets: string[] = []
+    const probedAssignments = new Set<string>()
     let failFirstCliWith429 = true
 
     class ControlledAdapter implements HostWorkerAdapter {
@@ -424,6 +425,10 @@ test('T05-3. 免锁真并发、单飞 runDispatchTick、同池 429 止损与重�
         return { attemptId: batch[0]?.attemptId ?? 'noop', accepted: false }
       }
       async requestStop() {}
+      async probeQuiescenceOnce(handle: WorkerHandle) {
+        probedAssignments.add(handle.assignmentId)
+        return this.confirmQuiescence(handle)
+      }
       async confirmQuiescence(handle: WorkerHandle) {
         const s = this.sessions.get(handle.assignmentId)
         return s?.quiescent === false ? { quiescent: false, reason: 'running' } : { quiescent: true }
@@ -445,6 +450,7 @@ test('T05-3. 免锁真并发、单飞 runDispatchTick、同池 429 止损与重�
       settings,
       adapters: { memory: controlled },
       watchdogIntervalMs: null,
+      watchdogOptions: { wakeTimeProvider: () => null },
     })
     await coordinator1.start()
 
@@ -474,7 +480,7 @@ test('T05-3. 免锁真并发、单飞 runDispatchTick、同池 429 止损与重�
       coordinator1.domain.submit({
         opId: 'rate-limit-cli',
         workspace: NO_WORKSPACE_SCOPE,
-        message: 'cli 池两单验证首单 429 后第二单同轮不撞限流',
+        message: 'cli 首单 429 后第二单同轮独立启动',
         channel: { surface: 'agy-cli', clientSessionId: 'win-cli' },
         tasks: [
           { title: 'C1', instructions: '1', mode: 'live_read', role: 'worker' },
@@ -493,9 +499,23 @@ test('T05-3. 免锁真并发、单飞 runDispatchTick、同池 429 止损与重�
       assert.equal(coordinator1.domain.get('T-01')?.status, 'running')
       assert.equal(coordinator1.domain.get('T-02')?.status, 'running')
       assert.equal(coordinator1.domain.get('T-03')?.status, 'running')
-      assert.equal(coordinator1.domain.get('T-04')?.status, 'queued', 'agy-cli 首单 429 应回退 queued')
-      assert.equal(coordinator1.domain.get('T-05')?.status, 'queued', 'agy-cli 同轮次剩余单应被实时复查跳过')
-      assert.equal(startedTickets.includes('T-05'), false, '同池 429 后 T-05 在退避期内严禁调用 startAssignment')
+      const limited = coordinator1.domain.get('T-04')!
+      const peer = coordinator1.domain.get('T-05')!
+      assert.equal(limited.status, 'queued')
+      assert.ok(limited.assignmentId)
+      assert.equal(limited.rateLimit?.kind, 'backoff')
+      assert.equal(limited.rateLimit?.assignmentId, limited.assignmentId)
+      assert.equal(limited.rateLimit?.generation, limited.generation)
+      assert.equal(controlled.sessions.has(limited.assignmentId), false, '启动失败后没有存活的 Worker')
+      assert.equal(peer.poolKey, limited.poolKey)
+      assert.equal(peer.status, 'running')
+      assert.ok(peer.assignmentId)
+      assert.equal(controlled.sessions.get(peer.assignmentId)?.quiescent, false)
+
+      const report = await coordinator1.runWatchdogTick()
+      assert.deepEqual(report.exemptedRateLimited, ['T-04'])
+      assert.ok(probedAssignments.has(peer.assignmentId), 'Watchdog 仍须巡检同池 T-05')
+      assert.deepEqual(startedTickets.filter(id => id === 'T-04' || id === 'T-05'), ['T-04', 'T-05'])
 
       const t1 = coordinator1.domain.get('T-01')!
       const t1TokenPath = coordinator1.domain.workerTokenPathFor(t1.id, t1.assignmentId!, t1.generation)
@@ -767,6 +787,8 @@ test('T05-4. AgyAppAdapter 环回 Mock Connect 服务、防 SSRF、隔离 worktr
           ref: 'event:e1',
         }])
         assert.equal(deliverAck.accepted, false)
+        assert.equal(deliverAck.unavailable, true)
+        assert.match(deliverAck.reason ?? '', /未证实/)
 
         await agyAppAdapter.requestStop(wtHandle, 'user pause')
         const stopUpdateReq = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).at(-1)!
@@ -1477,6 +1499,47 @@ test('AGY 缺进程组、错误会话或会话不可达时保留待核对状态'
     })
     assert.equal((await offline.confirmQuiescence({...handle,adapter:'agy-app'})).unknown,true)
   })
+})
+
+test('W3 agy-app：能力已证实时投递同一对话，响应不匹配则明确拒绝', async () => {
+  const calls: { path: string; body: Record<string, unknown> }[] = []
+  const adapter = new AgyAppAdapter({
+    endpoint: { address: '127.0.0.1:9', csrfToken: 'csrf' },
+    followMethod: 'SendUserMessage',
+    fetchImpl: async (input, init) => {
+      const url = String(input)
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      calls.push({ path: url, body })
+      if (url.endsWith('/SendUserMessage') && body.conversationId === 'conv-ok') {
+        return new Response(JSON.stringify({
+          conversationId: 'conv-ok', messageId: 'msg-2', accepted: true,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.endsWith('/SendUserMessage')) {
+        return new Response(JSON.stringify({ conversationId: 'conv-other', accepted: true }), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ code: 'not_found' }), { status: 404 })
+    },
+  })
+  const base: WorkerHandle = {
+    adapter: 'agy-app', assignmentId: 'asgn-follow', generation: 2,
+    hostSessionId: 'conv-ok', hostTurnId: null, pgid: null,
+  }
+  const batch = [{
+    id: 'in-w3', attemptId: 'att-w3', kind: 'follow' as const, text: '继续', ref: 'event:e2',
+    requirementsVersion: 2,
+  }]
+  const accepted = await adapter.deliverInput(base, batch)
+  assert.equal(accepted.accepted, true)
+  assert.equal(accepted.hostTurnId, 'msg-2')
+  assert.equal(calls.at(-1)?.body.conversationId, 'conv-ok')
+  assert.match(String(calls.at(-1)?.body.text), /requirementsVersion=2/)
+  const mismatched = await adapter.deliverInput({ ...base, hostSessionId: 'conv-wrong' }, batch)
+  assert.equal(mismatched.accepted, false)
+  assert.equal(mismatched.unavailable, true)
+  assert.match(mismatched.reason ?? '', /未确认/)
 })
 
 test('worker-report 在环回端点保留上报版本，拒绝零版本', () => withTempDir(async dir => {

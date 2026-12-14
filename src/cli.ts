@@ -29,8 +29,10 @@ import {
   isLoopbackLsAddress,
   loadAutoRoutePolicyFile,
   resolvePaths,
+  resolveRepoGitSha,
   saveAgyAppEndpointInfo,
   saveAutoRoutePolicyFile,
+  type DaemonBuildInfo,
 } from './paths.ts'
 import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
@@ -911,8 +913,28 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const conn = loadDaemonConnection(homeOverride)
     if (conn) {
-      const result = await callRouterMcpTool(conn, 'sa_status', filterArgs, surface)
-      process.stdout.write(`${JSON.stringify(decorateTickets(result), null, 2)}\n`)
+      const paths = resolvePaths({ homeDir: homeOverride })
+      let buildInfo: DaemonBuildInfo | null = null
+      try {
+        const daemonJson = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8')) as { buildInfo?: DaemonBuildInfo }
+        if (daemonJson.buildInfo) buildInfo = daemonJson.buildInfo
+      } catch {}
+      if (!buildInfo) {
+        try {
+          const hz = await fetch(`http://127.0.0.1:${conn.port}/healthz`, { signal: AbortSignal.timeout(1500) })
+          if (hz.ok) {
+            const body = await hz.json() as { buildInfo?: DaemonBuildInfo }
+            if (body.buildInfo) buildInfo = body.buildInfo
+          }
+        } catch {}
+      }
+      const localGitSha = resolveRepoGitSha()
+      const versionSkew = Boolean(buildInfo?.gitSha && localGitSha && buildInfo.gitSha !== localGitSha)
+      const result = await callRouterMcpTool(conn, 'sa_status', filterArgs, surface) as Record<string, unknown>
+      process.stdout.write(`${JSON.stringify(decorateTickets({
+        ...result,
+        ...(buildInfo ? { buildInfo, localGitSha, versionSkew } : {}),
+      }), null, 2)}\n`)
       return
     }
     const paths = resolvePaths({ homeDir: homeOverride })
@@ -1274,6 +1296,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const sessionId = parsed.flags.get('--session')?.trim()
     const surfaceRaw = parsed.flags.get('--surface')?.trim()
     const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
+    const noWorkspace = parsed.booleans.has('--no-workspace')
+    const explicitWorkspace = parsed.flags.get('--workspace')?.trim()
+    if (noWorkspace && explicitWorkspace) {
+      throw new Error('--no-workspace 与 --workspace 不能同时使用')
+    }
     const ticketRaw = parsed.flags.get('--ticket')?.trim()
     const ticketSet = ticketRaw
       ? new Set(ticketRaw.split(',').map(s => s.trim().toUpperCase()).filter(Boolean))
@@ -1296,9 +1323,19 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       const prompt = String(a?.prompt ?? '').replace(/\s+/g, ' ').slice(0, 160)
       return `[Super Agent Wakeup] ${ticketId} (attention:${id}): ${prompt}`
     }
+    const normalizeWs = (raw: string): string => {
+      const resolved = resolve(raw)
+      return existsSync(resolved) ? realpathSync(resolved) : resolved
+    }
+    const explicitScopeWorkspace = noWorkspace
+      ? NO_WORKSPACE_SCOPE
+      : explicitWorkspace
+        ? normalizeWs(explicitWorkspace)
+        : null
     const matchesScope = (item: any): boolean => {
       if (sessionId && item?.clientSessionId !== sessionId) return false
       if (surface && item?.surface !== surface) return false
+      if (explicitScopeWorkspace && item?.workspace !== explicitScopeWorkspace) return false
       return !ticketSet?.size || ticketSet.has(String(item?.id ?? '').toUpperCase())
     }
     const watched = new Set<string>(ticketSet ?? [])
@@ -1326,57 +1363,51 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return
     }
 
-    const paths = resolvePaths({ homeDir: homeOverride })
-    await new Promise<void>(resolveWait => {
-      let settled = false
-      let buffer = ''
-      const socket = connect(paths.eventsSockPath)
-      const finish = (line?: string) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        if (line) process.stdout.write(`${line}\n`)
-        try { socket.destroy() } catch {}
-        resolveWait()
-      }
-      const timer = setTimeout(() => {
-        finish('[Super Agent Wakeup] timeout')
-      }, timeoutSec * 1000)
+    const inferredWorkspace = explicitScopeWorkspace
+      ?? (before.tickets ?? []).find(matchesScope)?.workspace
+      ?? normalizeWs(process.cwd())
+    const effectiveSurface: PoolKey = surface ?? 'codex-cli'
+    const effectiveSessionId = sessionId || 'default'
 
-      socket.setEncoding('utf8')
-      socket.on('data', chunk => {
-        buffer += chunk
-        let nl = buffer.indexOf('\n')
-        while (nl !== -1) {
-          const rawLine = buffer.slice(0, nl).trim()
-          buffer = buffer.slice(nl + 1)
-          nl = buffer.indexOf('\n')
-          if (!rawLine) continue
-          let frame: any
-          try { frame = JSON.parse(rawLine) } catch { continue }
-          if (frame.type === 'worker.attention') {
-            const att = frame.data
-            if (att && relevantAttention(att, watched)) {
-              finish(formatAttentionLine(att))
-              return
+    const controller = new AbortController()
+    let outputLine: string | undefined
+    const timer = setTimeout(() => {
+      outputLine = '[Super Agent Wakeup] timeout'
+      controller.abort()
+    }, timeoutSec * 1000)
+
+    try {
+      await listenInbox({
+        surface: effectiveSurface,
+        clientSessionId: effectiveSessionId,
+        workspace: inferredWorkspace,
+        once: false,
+        signal: controller.signal,
+        connect: () => conn,
+        display: async items => {
+          const latest = await callRouterMcpTool(conn, 'sa_status', {
+            ...(surface ? { surface } : {}), all: true,
+          }) as { tickets?: any[]; attentions?: any[] }
+          const result = observe(latest.tickets ?? [], latest.attentions ?? [])
+          if (result) {
+            outputLine = result
+            controller.abort()
+          } else if (ticketSet?.size && items.some(i => i.ticketId && ticketSet.has(i.ticketId.toUpperCase()))) {
+            const matched = (latest.tickets ?? []).filter(t => ticketSet.has(String(t?.id ?? '').toUpperCase()))
+            if (matched.length) {
+              outputLine = matched.map(formatTicketLine).join('\n')
+              controller.abort()
             }
           }
-          if (Array.isArray(frame.data?.tickets)) {
-            const result = observe(frame.data.tickets, frame.data.attentions ?? [])
-            if (result) {
-              finish(result)
-              return
-            }
-          }
-        }
+          return { kind: 'stdout_sink', at: new Date().toISOString() }
+        },
       })
-      socket.on('error', () => {
-        finish('[Super Agent Wakeup] events.sock disconnected')
-      })
-      socket.on('end', () => {
-        finish('[Super Agent Wakeup] stream ended')
-      })
-    })
+    } finally {
+      clearTimeout(timer)
+    }
+    if (outputLine) {
+      process.stdout.write(`${outputLine}\n`)
+    }
     return
   }
 

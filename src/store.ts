@@ -588,13 +588,31 @@ export class Store implements Repositories {
     return rows.map(toOutboxRecord).filter(item => !selected || selected.has(item.id))
   }
 
-  flushOutbox(scope: OutboxScope): OutboxRecord[] {
+  flushOutbox(
+    scope: OutboxScope,
+    stages: {
+      readonly hostAcceptedAt?: string
+      readonly nativeCompletedAt?: string
+      readonly foregroundVisibleAt?: string
+    } = {},
+  ): OutboxRecord[] {
     return this.atomic(() => {
       const pending = this.pendingOutbox(scope)
       if (!pending.length) return []
       const at = this.now()
       const update = this.db.prepare("UPDATE sa_outbox SET status='sent', updated_at=? WHERE id=? AND status='pending'")
-      for (const item of pending) update.run(at, item.id)
+      for (const item of pending) {
+        update.run(at, item.id)
+        const audit = this.getDoc<Record<string, unknown>>('delivery_audit', item.id)
+        if (audit) {
+          this.saveDoc('delivery_audit', item.id, {
+            ...audit,
+            hostAcceptedAt: audit.hostAcceptedAt ?? stages.hostAcceptedAt ?? at,
+            nativeCompletedAt: audit.nativeCompletedAt ?? stages.nativeCompletedAt ?? null,
+            foregroundVisibleAt: audit.foregroundVisibleAt ?? stages.foregroundVisibleAt ?? null,
+          })
+        }
+      }
       return pending.map(item => ({ ...item, status: 'sent', updatedAt: at }))
     })
   }

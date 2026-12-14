@@ -1,5 +1,8 @@
 /** @author Pjh 四角色多模型路由、复杂度分级、预算守卫与失败降级选择（零付费模型代号硬编码）。 */
-import type { AgentRole, ReasoningEffort, RoleModel } from './contracts.ts'
+import {
+  isPoolKey, type AgentRole, type RateLimitContext, type RateLimitDecision,
+  type RateLimitEvidence, type ReasoningEffort, type RoleModel,
+} from './contracts.ts'
 
 export type TaskComplexity = 'simple' | 'standard' | 'complex'
 
@@ -9,16 +12,65 @@ export interface ModelRoutingRequest {
   readonly baseModel: RoleModel
   readonly fallbackModels?: readonly RoleModel[]
   readonly failedAttempts?: number
+  readonly failure?: {
+    readonly kind: 'rate_limit'
+    readonly context: RateLimitContext
+    readonly evidence: unknown
+  }
   readonly spentTokens?: number | null
   readonly budgetTokens?: number | null
 }
 
 export interface ModelRoutingDecision {
   readonly allowed: boolean
+  readonly rateLimit?: RateLimitDecision
   readonly selected: RoleModel
   readonly reasoningEffort: ReasoningEffort | undefined
   readonly degraded: boolean
   readonly reason: string
+}
+
+function parseEvidence(raw: unknown): RateLimitEvidence | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+    || !('poolKey' in raw) || !isPoolKey(raw.poolKey)
+    || !('model' in raw) || typeof raw.model !== 'string' || !raw.model.trim() || raw.model !== raw.model.trim()
+    || !('independentQuota' in raw) || typeof raw.independentQuota !== 'boolean'
+    || !('modelConfirmed' in raw) || typeof raw.modelConfirmed !== 'boolean'
+    || !('permittedMode' in raw) || (raw.permittedMode !== 'write' && raw.permittedMode !== 'live_read' && raw.permittedMode !== 'exclusive_exec')
+    || !('remainingTokens' in raw) || typeof raw.remainingTokens !== 'number' || !Number.isSafeInteger(raw.remainingTokens)
+    || !('requiredTokens' in raw) || typeof raw.requiredTokens !== 'number' || !Number.isSafeInteger(raw.requiredTokens)
+  ) return null
+  const provider = 'provider' in raw ? raw.provider : undefined
+  if (provider !== undefined && (typeof provider !== 'string' || !provider.trim())) return null
+  return {
+    poolKey: raw.poolKey, model: raw.model, provider, independentQuota: raw.independentQuota,
+    permittedMode: raw.permittedMode, modelConfirmed: raw.modelConfirmed,
+    remainingTokens: raw.remainingTokens, requiredTokens: raw.requiredTokens,
+  }
+}
+
+function decideRateLimit(req: ModelRoutingRequest, failure: NonNullable<ModelRoutingRequest['failure']>): RateLimitDecision {
+  const evidence = parseEvidence(failure.evidence)
+  const { poolKey, accessMode, source } = failure.context
+  const deny = (reason: string): RateLimitDecision => ({ kind: 'backoff', reason, evidence })
+  if (!evidence) return deny('缺少有效的降级证据')
+  if (evidence.poolKey !== poolKey) return deny('候选模型不在同一宿主池')
+  if (!evidence.independentQuota) return deny('未确认独立额度')
+  if (evidence.permittedMode !== accessMode) return deny('当前权限不匹配')
+  if (!evidence.modelConfirmed) return deny('候选模型配置未确认')
+  const { requiredTokens, remainingTokens } = evidence
+  const { budgetTokens, spentTokens } = req
+  if (requiredTokens <= 0 || remainingTokens < requiredTokens
+    || (budgetTokens != null && (!Number.isSafeInteger(budgetTokens) || budgetTokens < requiredTokens))
+    || (spentTokens != null && (!Number.isSafeInteger(spentTokens) || spentTokens < 0
+      || (budgetTokens != null && budgetTokens - spentTokens < requiredTokens)))) return deny('剩余预算不足或无效')
+  const candidates = (req.fallbackModels ?? req.baseModel.fallbacks ?? []).filter(candidate =>
+    candidate.model === evidence.model && candidate.provider === evidence.provider)
+  const [selected] = candidates
+  if (candidates.length !== 1 || !selected || !source.model?.trim() || source.model.trim() === selected.model) {
+    return deny('无法确认唯一的备用模型配置')
+  }
+  return { kind: 'fallback', evidence, selected, reason: '已确认同池独立额度、权限、预算及备用配置，选择 ' + selected.model }
 }
 
 const COMPLEXITY_EFFORT: Readonly<Record<TaskComplexity, ReasoningEffort>> = {
@@ -29,6 +81,12 @@ const COMPLEXITY_EFFORT: Readonly<Record<TaskComplexity, ReasoningEffort>> = {
 
 /** 根据角色、任务复杂度、已耗 Token 预算与失败次数选择实际模型配置；预算超限直接阻断。 */
 export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision {
+  if (req.failure?.kind === 'rate_limit') {
+    const rateLimit = decideRateLimit(req, req.failure)
+    const allowed = rateLimit.kind === 'fallback'
+    const selected = allowed ? rateLimit.selected : req.failure.context.source
+    return { allowed, selected, reasoningEffort: selected.reasoningEffort, degraded: allowed, reason: rateLimit.reason, rateLimit }
+  }
   if (
     req.budgetTokens !== undefined && req.budgetTokens !== null
     && req.spentTokens !== undefined && req.spentTokens !== null

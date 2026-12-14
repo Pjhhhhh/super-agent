@@ -147,6 +147,7 @@ export function ingestLocalSource(domain: Domain, obj: EventInput): Result | und
     if (obj.retracted === true) {
       if (!prior) throw new Error('找不到待撤回的原事件')
       domain.store.saveDoc('source_receipt', opId, { ...prior, retracted: true } satisfies Receipt)
+      domain.markEventRetracted(prior.eventRef.slice('event:'.length), opId)
       return { route: 'retracted', thread, eventRef: prior.eventRef, threadKey: prior.threadKey, fanoutTicketIds: [] }
     }
     if (prior && prior.fingerprint !== fingerprint) throw new Error('事件编号与已有内容冲突')

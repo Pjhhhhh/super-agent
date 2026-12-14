@@ -177,11 +177,48 @@ test('8. Watchdog 真实 sysctl kern.waketime 解析、睡眠跃迁与持久化 
   })
 })
 
+test('W2 启动 429 仅豁免原 Assignment，同池另一单仍启动并接受孤儿检查', async t => {
+  const clock = makeDualClock()
+  const domain = new Domain({ dbPath: ':memory:', clock: clock.now, clockMs: clock.wallMs })
+  t.after(() => domain.close())
+  const adapter = new InMemoryExecutorAdapter()
+  domain.submit({
+    opId: 'same-pool', message: '同池独立派发', workspace: tmpdir(),
+    tasks: ['limited', 'orphan'].map(title => ({
+      title, instructions: title, mode: 'live_read', role: 'worker',
+    })),
+  })
+  adapter.failNextStartWith429 = true
+  const tick = await domain.dispatchTick({ memory: adapter })
+  assert.deepEqual(tick.launched, ['T-02'])
+  assert.match(tick.errors[0]!.message, /429.*证据/)
+  const limited = domain.get('T-01')!
+  assert.equal(limited.status, 'queued')
+  assert.equal(limited.rateLimit?.kind, 'backoff')
+  assert.equal(limited.rateLimit?.assignmentId, limited.assignmentId)
+  const orphan = domain.get('T-02')!
+  adapter.markExited(orphan.assignmentId!)
+  const watchdog = new Watchdog({
+    domain, adapters: { memory: adapter }, clock: clock.now, clockMs: clock.wallMs,
+    monotonicMs: clock.monoMs, wakeTimeProvider: () => null, diagnose: () => ({ summary: '核对孤儿' }),
+  })
+  const checked = await watchdog.inspectOnce()
+  assert.deepEqual(checked.exemptedRateLimited, ['T-01'])
+  assert.deepEqual(checked.reconciled.map(entry => entry.ticketId), ['T-02'])
+  assert.equal(checked.diagnoses[0]?.status, 'executed')
+  assert.equal(domain.get('T-02')?.status, 'needs_reconcile')
+  assert.deepEqual((await domain.dispatchTick({ memory: adapter })).launched, [])
+  clock.advanceAwake(15_000)
+  assert.deepEqual((await domain.dispatchTick({ memory: adapter })).launched, ['T-01'])
+  assert.equal(domain.get('T-01')?.assignmentId, limited.assignmentId)
+  assert.deepEqual((await watchdog.inspectOnce()).exemptedRateLimited, [])
+})
+
 test('9. Watchdog Attention/429 零诊断豁免、孤儿检测与过期代次 (assignmentId, generation) CAS 拒收', async () => {
   await withTempDir(async dir => {
     const clock = makeDualClock()
     const dbPath = join(dir, 'state.sqlite')
-    const domain = new Domain({ dbPath, clock: clock.now, clockMs: clock.wallMs })
+    const domain = new Domain({ dbPath, clock: clock.now, clockMs: clock.wallMs, rateLimitBackoffMs: 180 * 60 * 1000 })
     const adapter = new InMemoryExecutorAdapter()
     let diagnoseCalls = 0
 
@@ -193,7 +230,7 @@ test('9. Watchdog Attention/429 零诊断豁免、孤儿检测与过期代次 (a
         channel: { surface: 'agy-cli', clientSessionId: 'cli-exempt' },
         tasks: [
           { title: 'Wait-Attention', instructions: '等待人工审批', mode: 'live_read', role: 'worker' },
-          { title: 'RateLimit-429', instructions: '同池 429 退避', mode: 'live_read', role: 'worker' },
+          { title: 'RateLimit-429', instructions: '单次 429 退避', mode: 'live_read', role: 'worker' },
         ],
       })
       domain.submit({
@@ -215,7 +252,8 @@ test('9. Watchdog Attention/429 零诊断豁免、孤儿检测与过期代次 (a
       })
       assert.equal(domain.get('T-01')?.status, 'waiting')
 
-      domain.markPoolRateLimited('agy-cli', 180 * 60 * 1000)
+      const limited = domain.get('T-02')!
+      domain.recordRateLimit(limited.id, limited.assignmentId!, limited.generation)
 
       const watchdog = new Watchdog({
         domain,
