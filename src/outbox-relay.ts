@@ -3,7 +3,12 @@ import { execFile } from 'node:child_process'
 import type { ServerResponse } from 'node:http'
 import type { ChannelContext, OutboxRecord, PoolKey } from './contracts.ts'
 import { outboxWorkspace, type OutboxScope, type Store } from './store.ts'
-import { recordDeliveryAttempt, recordDeliveryAttemptFailure, recordDeliveryConfirmed } from './delivery-audit.ts'
+import { recordDeliveryAttempt, recordDeliveryAttemptFailure } from './delivery-audit.ts'
+import {
+  ackOutboxBatchWithIsolation,
+  assertNoStageEscalation,
+  type DeliveryProof,
+} from './delivery-ledger.ts'
 import { randomUUID } from 'node:crypto'
 
 export interface RelaySessionLike {
@@ -71,6 +76,7 @@ export class OutboxRelay {
     detach?: () => void
     ids: readonly string[]
     timeout: ReturnType<typeof setTimeout>
+    transport: 'sse' | 'heartbeat' | 'inbox'
   }>()
   private readonly inFlight = new Set<string>()
 
@@ -92,7 +98,7 @@ export class OutboxRelay {
     }
     const timeout = setTimeout(() => this.release(ackId, 'ack_timeout'), timeoutMs)
     timeout.unref()
-    this.attempts.set(ackId, { scope, ids, timeout })
+    this.attempts.set(ackId, { scope, ids, timeout, transport })
     for (const id of ids) this.inFlight.add(id)
     return ackId
   }
@@ -122,26 +128,25 @@ export class OutboxRelay {
 
   private confirm(
     ackId: string,
-    stages?: {
-      readonly nativeCompletedAt?: string
-      readonly foregroundVisibleAt?: string
-      readonly userReadAt?: string
+    options?: {
+      readonly proof?: DeliveryProof
+      readonly rawStages?: Record<string, unknown>
     },
   ): number {
     const attempt = this.attempts.get(ackId)
     if (!attempt) return 0
     try {
-      const flushed = this.options.store.flushOutbox({ ...attempt.scope, ids: attempt.ids })
-      const acceptedAt = new Date().toISOString()
-      for (const item of flushed) {
-        recordDeliveryConfirmed(this.options.store, item.id, {
-          hostAcceptedAt: acceptedAt,
-          ...(stages?.nativeCompletedAt ? { nativeCompletedAt: stages.nativeCompletedAt } : {}),
-          ...(stages?.foregroundVisibleAt ? { foregroundVisibleAt: stages.foregroundVisibleAt } : {}),
-          ...(stages?.userReadAt ? { userReadAt: stages.userReadAt } : {}),
-        })
+      const proof: DeliveryProof = options?.proof ?? {
+        kind: attempt.transport === 'sse' ? 'sse_ack' : 'stdout_sink',
       }
-      return flushed.length
+      const res = ackOutboxBatchWithIsolation(
+        this.options.store,
+        { ...attempt.scope, ids: attempt.ids },
+        ackId,
+        proof,
+        options?.rawStages ? { rawStages: options.rawStages } : undefined,
+      )
+      return res.acknowledged
     } finally {
       this.release(ackId)
     }
@@ -152,17 +157,45 @@ export class OutboxRelay {
     clientSessionId: string,
     workspace: string,
     ackIds: readonly string[],
-    stages?: {
-      readonly nativeCompletedAt?: string
-      readonly foregroundVisibleAt?: string
-      readonly userReadAt?: string
-    },
+    proofOrLegacyStages?:
+      | { readonly proof?: DeliveryProof; readonly rawStages?: Record<string, unknown> }
+      | {
+          readonly nativeCompletedAt?: string
+          readonly foregroundVisibleAt?: string
+          readonly userReadAt?: string
+        },
   ): number {
+    const expectedSource = 'local:' + surface
+    const expectedWorkspace = outboxWorkspace(workspace)
+    let proof: DeliveryProof | undefined
+    let rawStages: Record<string, unknown> | undefined
+    if (proofOrLegacyStages && ('proof' in proofOrLegacyStages || 'rawStages' in proofOrLegacyStages)) {
+      proof = proofOrLegacyStages.proof
+      rawStages = proofOrLegacyStages.rawStages
+    } else if (proofOrLegacyStages) {
+      rawStages = proofOrLegacyStages as Record<string, unknown>
+    }
+    if (!proof && rawStages) {
+      assertNoStageEscalation({ kind: 'sse_ack' }, rawStages)
+    }
     let count = 0
     for (const id of ackIds) {
-      const scope = this.attempts.get(id)?.scope
-      if (scope?.source === 'local:' + surface && scope.thread === clientSessionId
-          && scope.workspace === outboxWorkspace(workspace)) count += this.confirm(id, stages)
+      const attempt = this.attempts.get(id)
+      if (!attempt) {
+        ackOutboxBatchWithIsolation(
+          this.options.store,
+          { source: expectedSource, thread: clientSessionId, workspace, ids: [] },
+          id,
+          proof ?? { kind: 'sse_ack' },
+          rawStages ? { rawStages } : undefined,
+        )
+        continue
+      }
+      const scope = attempt.scope
+      if (scope.source !== expectedSource || scope.thread !== clientSessionId || scope.workspace !== expectedWorkspace) {
+        continue
+      }
+      count += this.confirm(id, { ...(proof ? { proof } : {}), ...(rawStages ? { rawStages } : {}) })
     }
     return count
   }

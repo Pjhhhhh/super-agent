@@ -242,8 +242,8 @@ test('真实入口验收 3：CLI a2a 双实例完整闭环 + inbox 投递阶段�
   assert.equal(auditRes.status, 200)
   const audit = await auditRes.json() as Record<string, any>
   assert.ok(audit.hostAcceptedAt)
-  assert.ok(audit.nativeCompletedAt)
-  assert.ok(audit.foregroundVisibleAt)
+  assert.equal(audit.nativeCompletedAt, null)
+  assert.equal(audit.foregroundVisibleAt, null)
   assert.equal(audit.userReadAt, null)
 
   // 4. 预算超限真实阻断 beginLaunch

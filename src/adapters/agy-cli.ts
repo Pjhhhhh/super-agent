@@ -1,17 +1,23 @@
 /** @author Pjh 对口 agy cli 的 ACP stdio 独立进程组适配器，负责数据目录隔离、只读权限拦截与 PGID 静默核验。 */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
 import {
   isNoWorkspace,
   parseTokenUsage,
+  type AccessMode,
+  type AttentionKind,
   type DeliveryAck,
+  type ExecutorCapabilities,
+  type GitDeliveryMode,
   type HostWorkerAdapter,
   type LaunchContext,
+  type MissedResultCandidate,
   type QuiescenceState,
   type RoleModel,
   type TokenUsageSummary,
+  type WorkerAsyncEvent,
   type WorkerHandle,
   type WorkerInput,
 } from '../contracts.ts'
@@ -33,7 +39,26 @@ export interface AgyCliAsyncError {
   readonly generation: number
   readonly isRateLimit429: boolean
   readonly message: string
+  readonly kind?: WorkerAsyncEvent['kind']
 }
+
+export interface AgyCliAttentionBridgeRequest {
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly kind: AttentionKind
+  readonly prompt: string
+  readonly options?: readonly string[]
+}
+
+export interface AgyCliAttentionBridgeDecision {
+  readonly allow: boolean
+  readonly reply?: string
+}
+
+export type AgyCliAttentionBridge = (
+  request: AgyCliAttentionBridgeRequest,
+) => Promise<AgyCliAttentionBridgeDecision>
 
 export interface AgyCliAdapterOptions {
   readonly paths: SuperAgentPaths
@@ -45,8 +70,12 @@ export interface AgyCliAdapterOptions {
   readonly stopGraceMs?: number
   readonly idleKeepAliveMs?: number
   readonly isTicketVerifying?: (assignmentId: string) => boolean
+  readonly attentionBridge?: AgyCliAttentionBridge
   readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   readonly onAsyncError?: (info: AgyCliAsyncError) => void
+  readonly onAsyncEvent?: (event: WorkerAsyncEvent) => void
+  /** session/prompt 未设超时时使用。0 表示不限时。 */
+  readonly promptTimeoutMs?: number
 }
 
 interface PendingRpc {
@@ -67,12 +96,48 @@ interface ManagedAgyCliSession {
   readonly pendingRequests: Map<number, PendingRpc>
   nextRpcId: number
   stderrTail: string
+  chunkTail: string
   protocolUsageReported: boolean
   quotaWarning: string | null
+  quotaReported: boolean
+  requestedModel: string | null
+  confirmedModel: string | null
+  modelConfirmed: boolean
+  reasoningApplied: boolean
   idleTimer?: ReturnType<typeof setTimeout>
 }
 
 const AGY_QUOTA_WARNING_PATTERN = /(?:⚠\s*.*(?:quota reached|rate[- ]?limit|resource_exhausted|too many requests|429)|(?:individual|third-party)\s+quota\s+reached\.)/i
+
+export function parseRetryAfterFromText(text: string): number | null {
+  if (!text) return null
+  const resetsMatch = /resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(text)
+  if (resetsMatch) {
+    let totalMs = 0
+    const partRe = /(\d+)\s*([dhms])/gi
+    let m: RegExpExecArray | null
+    while ((m = partRe.exec(resetsMatch[1]!)) !== null) {
+      const value = Number(m[1])
+      const unit = m[2]!.toLowerCase()
+      if (unit === 'd') totalMs += value * 86_400_000
+      else if (unit === 'h') totalMs += value * 3_600_000
+      else if (unit === 'm') totalMs += value * 60_000
+      else if (unit === 's') totalMs += value * 1_000
+    }
+    if (totalMs > 0) return totalMs
+  }
+  const secMatch = /(?:retry[- ]?after|try\s+again\s+in)\s+(\d+)\s*(?:s|sec|seconds?)?/i.exec(text)
+  if (secMatch) {
+    const sec = Number(secMatch[1])
+    if (Number.isFinite(sec) && sec > 0) return sec * 1_000
+  }
+  const minMatch = /(?:retry[- ]?after|try\s+again\s+in)\s+(\d+)\s*(?:m|min|minutes?)/i.exec(text)
+  if (minMatch) {
+    const min = Number(minMatch[1])
+    if (Number.isFinite(min) && min > 0) return min * 60_000
+  }
+  return null
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
@@ -261,16 +326,29 @@ function isReadOnlyPermissionAllowed(params: Record<string, unknown>): boolean {
 
 export class AgyCliAdapter implements HostWorkerAdapter {
   readonly adapter = 'agy-cli' as const
+  readonly capabilities: ExecutorCapabilities = {
+    canSteerInFlight: false,
+    canDeliverWhenIdle: true,
+    canStopHard: true,
+    canResume: true,
+    canCollectMissedResult: true,
+    supportsAttentionBridge: true,
+    isolation: 'process_group',
+  }
   private readonly sessions = new Map<string, ManagedAgyCliSession>()
   private readonly agyBin: string
   private readonly baseArgs: readonly string[]
   private readonly handshakeTimeoutMs: number
   private readonly stopGraceMs: number
   private readonly idleKeepAliveMs: number
+  private readonly effectiveHome: string
   private readonly transcriptBrainDir: string
   private verifyingCheck?: (assignmentId: string) => boolean
+  private attentionBridge?: AgyCliAttentionBridge
   private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   private onAsyncError?: (info: AgyCliAsyncError) => void
+  private onAsyncEvent?: (event: WorkerAsyncEvent) => void
+  private readonly promptTimeoutMs: number
 
   constructor(private readonly options: AgyCliAdapterOptions) {
     this.agyBin = options.agyBin ?? 'agy'
@@ -279,11 +357,22 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
     this.stopGraceMs = options.stopGraceMs ?? 4_000
     this.idleKeepAliveMs = options.idleKeepAliveMs ?? 90_000
-    const effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
-    this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(effectiveHome, '.gemini', 'antigravity-cli', 'brain')
+    this.effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
+    this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(this.effectiveHome, '.gemini', 'antigravity-cli', 'brain')
     this.verifyingCheck = options.isTicketVerifying
+    this.attentionBridge = options.attentionBridge
     this.onTokenUsage = options.onTokenUsage
     this.onAsyncError = options.onAsyncError
+    this.onAsyncEvent = options.onAsyncEvent
+    this.promptTimeoutMs = options.promptTimeoutMs ?? 0
+  }
+
+  hasExplicitAttentionBridge(): boolean {
+    return this.attentionBridge !== undefined
+  }
+
+  setAttentionBridge(bridge: AgyCliAttentionBridge): void {
+    this.attentionBridge = bridge
   }
 
   hasExplicitVerifyingCheck(): boolean {
@@ -308,6 +397,40 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   setAsyncErrorCallback(cb: (info: AgyCliAsyncError) => void): void {
     this.onAsyncError = cb
+  }
+
+  setAsyncEventCallback(cb: (event: WorkerAsyncEvent) => void): void {
+    this.onAsyncEvent = cb
+  }
+
+  private publishAsync(
+    session: ManagedAgyCliSession,
+    kind: WorkerAsyncEvent['kind'],
+    message: string,
+    extra?: { readonly retryAfterMs?: number | null; readonly model?: string | null },
+  ): void {
+    if (this.verifyingCheck?.(session.ctx.assignmentId) === true) return
+    const event: WorkerAsyncEvent = {
+      ticketId: session.ctx.ticketId,
+      assignmentId: session.ctx.assignmentId,
+      generation: session.ctx.generation,
+      kind,
+      message,
+      ...(extra?.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}),
+      ...(extra?.model !== undefined ? { model: extra.model } : {}),
+    }
+    if (this.onAsyncEvent) {
+      this.onAsyncEvent(event)
+      return
+    }
+    this.onAsyncError?.({
+      ticketId: event.ticketId,
+      assignmentId: event.assignmentId,
+      generation: event.generation,
+      isRateLimit429: kind === 'rate_limit',
+      kind,
+      message,
+    })
   }
 
   private writeJsonRpc(session: ManagedAgyCliSession, payload: Record<string, unknown>): void {
@@ -351,6 +474,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   private touchesSensitiveStatePath(serializedParams: string, ownWorkerTokenPath: string): boolean {
     let sanitized = serializedParams
+      .replace(/\$\{HOME\}/g, this.effectiveHome)
+      .replace(/\$HOME\b/g, this.effectiveHome)
+      .replace(/(^|["'\s=:])~(?=\/)/g, `$1${this.effectiveHome}`)
     for (const ownVariant of expandPathVariants(ownWorkerTokenPath)) {
       sanitized = sanitized.split(ownVariant).join('')
     }
@@ -369,19 +495,72 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         if (sanitized.includes(variant)) return true
       }
     }
+    if (/(?:^|[\\/\s"'])(?:auth\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json)(?:$|[\\/\s"'])/i.test(sanitized)) {
+      return true
+    }
     return false
   }
 
-  private handlePermissionRequest(
+  private isPathInsideWorkspace(rawPath: string, workspaceDir: string): boolean {
+    if (!rawPath || isNoWorkspace(workspaceDir)) return false
+    const expanded = rawPath
+      .replace(/^\$\{HOME\}(?=\/|$)/, this.effectiveHome)
+      .replace(/^\$HOME(?=\/|$)/, this.effectiveHome)
+      .replace(/^~(?=\/|$)/, this.effectiveHome)
+    const resolvedTarget = resolvePath(workspaceDir, expanded)
+    const resolvedWs = resolvePath(workspaceDir)
+    let realTarget = resolvedTarget
+    let realWs = resolvedWs
+    try { realWs = realpathSync(resolvedWs) } catch {}
+    try { realTarget = realpathSync(resolvedTarget) } catch {
+      try { realTarget = join(realpathSync(dirname(resolvedTarget)), basename(resolvedTarget)) } catch {}
+    }
+    return realTarget === realWs || realTarget.startsWith(realWs + sep)
+  }
+
+  private async handlePermissionRequest(
     session: ManagedAgyCliSession,
     rpcId: string | number | null,
     params: Record<string, unknown>,
-  ): void {
+  ): Promise<void> {
     const serialized = JSON.stringify(params)
     const touchesSensitive = this.touchesSensitiveStatePath(serialized, session.ctx.workerTokenPath)
     const readOnlyMode = isNoWorkspace(session.ctx.workspaceDir) || session.ctx.accessMode === 'live_read'
-    const allow = !touchesSensitive && (readOnlyMode ? isReadOnlyPermissionAllowed(params) : true)
     const options = parsePermissionOptions(params.options)
+    let allow = false
+
+    if (!touchesSensitive) {
+      if (isReadOnlyPermissionAllowed(params)) {
+        allow = true
+      } else if (!readOnlyMode) {
+        const toolCall = asRecord(params.toolCall)
+        const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
+        const title = typeof toolCall.title === 'string' ? toolCall.title : ''
+        const name = firstNonEmptyString(toolCall.name, params.toolName)
+        const combinedLabel = `${name} ${title}`.trim()
+        const rawInput = asRecord(toolCall.rawInput ?? params.rawInput)
+        const rawPath = firstNonEmptyString(rawInput.path, rawInput.file, rawInput.targetPath, toolCall.path)
+        const isExecCommand = /(exec|shell|bash|command|terminal)/i.test(`${kind} ${combinedLabel}`)
+        if (!isExecCommand && (kind === 'edit' || kind === 'write') && rawPath && this.isPathInsideWorkspace(rawPath, session.ctx.workspaceDir)) {
+          allow = true
+        } else if (this.attentionBridge) {
+          try {
+            const decision = await this.attentionBridge({
+              ticketId: session.ctx.ticketId,
+              assignmentId: session.ctx.assignmentId,
+              generation: session.ctx.generation,
+              kind: 'approval',
+              prompt: `AGY CLI 请求操作权限 (${combinedLabel || kind || 'unknown'})${rawPath ? `: ${rawPath}` : ''}`,
+              options: options.map(o => o.optionId),
+            })
+            allow = decision.allow === true
+          } catch {
+            allow = false
+          }
+        }
+      }
+    }
+
     const result = selectPermissionOutcome(options, allow)
     try {
       this.writeJsonRpc(session, { jsonrpc: '2.0', id: rpcId, result })
@@ -451,9 +630,56 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         if (update.sessionUpdate === 'agent_message_chunk') {
           const content = asRecord(update.content)
           const text = typeof content.text === 'string' ? content.text : ''
-          if (text && AGY_QUOTA_WARNING_PATTERN.test(text)) {
-            session.quotaWarning = text.trim()
+          if (text) {
+            session.chunkTail = `${session.chunkTail}${text}`.slice(-2048)
+            if (AGY_QUOTA_WARNING_PATTERN.test(session.chunkTail)) {
+              session.quotaWarning = session.chunkTail.trim()
+              if (!session.quotaReported) {
+                session.quotaReported = true
+                this.publishAsync(session, 'rate_limit', session.quotaWarning, {
+                  retryAfterMs: parseRetryAfterFromText(session.chunkTail),
+                  model: session.confirmedModel ?? session.requestedModel,
+                })
+              }
+            }
           }
+        } else if (update.sessionUpdate === 'error') {
+          const errObj = asRecord(update.error ?? update)
+          const errMsg = firstNonEmptyString(errObj.message, update.message, JSON.stringify(update))
+          const is429 = isRateLimitSignal(errObj.code, errMsg)
+          if (is429) {
+            session.quotaWarning = errMsg
+            if (!session.quotaReported) {
+              session.quotaReported = true
+              this.publishAsync(session, 'rate_limit', errMsg, {
+                retryAfterMs: parseRetryAfterFromText(errMsg),
+                model: session.confirmedModel ?? session.requestedModel,
+              })
+            }
+          } else {
+            this.publishAsync(session, 'error', errMsg, {
+              model: session.confirmedModel ?? session.requestedModel,
+            })
+          }
+        }
+      } else if (msg.method === 'session/error' || msg.method === 'error') {
+        const params = asRecord(msg.params)
+        const errObj = asRecord(params.error ?? params)
+        const errMsg = firstNonEmptyString(errObj.message, params.message, JSON.stringify(params))
+        const is429 = isRateLimitSignal(errObj.code, errMsg)
+        if (is429) {
+          session.quotaWarning = errMsg
+          if (!session.quotaReported) {
+            session.quotaReported = true
+            this.publishAsync(session, 'rate_limit', errMsg, {
+              retryAfterMs: parseRetryAfterFromText(errMsg),
+              model: session.confirmedModel ?? session.requestedModel,
+            })
+          }
+        } else {
+          this.publishAsync(session, 'error', errMsg, {
+            model: session.confirmedModel ?? session.requestedModel,
+          })
         }
       }
       return
@@ -463,7 +689,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       const rpcId = (typeof msg.id === 'string' || typeof msg.id === 'number' || msg.id === null) ? msg.id : null
       const params = asRecord(msg.params)
       if (msg.method === 'session/request_permission') {
-        this.handlePermissionRequest(session, rpcId, params)
+        void this.handlePermissionRequest(session, rpcId, params)
       } else {
         try {
           this.writeJsonRpc(session, {
@@ -498,24 +724,53 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     session: ManagedAgyCliSession,
     sessionId: string,
     roleModel: RoleModel,
-  ): Promise<void> {
+  ): Promise<{
+    readonly requestedModel: string | null
+    readonly confirmedModel: string | null
+    readonly modelConfirmed: boolean
+    readonly reasoningApplied: boolean
+    readonly warning?: string
+  }> {
     const modelId = typeof roleModel.model === 'string' && roleModel.model.trim()
       ? roleModel.model.trim()
       : null
+    let confirmedModel: string | null = null
+    let modelConfirmed = false
+    let reasoningApplied = !roleModel.reasoningEffort
+    const warnings: string[] = []
+
     if (modelId) {
+      const checkResponseMatch = (raw: unknown): boolean => {
+        const res = asRecord(raw)
+        const returned = firstNonEmptyString(res.modelId, res.model)
+        return !returned || returned === modelId
+      }
       try {
-        await this.sendRequest(session, 'session/set_model', { sessionId, modelId }, this.handshakeTimeoutMs)
+        const raw = await this.sendRequest(session, 'session/set_model', { sessionId, modelId }, this.handshakeTimeoutMs)
+        if (checkResponseMatch(raw)) {
+          confirmedModel = modelId
+          modelConfirmed = true
+        } else {
+          warnings.push(`session/set_model 返回模型与请求 ${modelId} 不一致`)
+        }
       } catch (error) {
         if ((error as { status?: number }).status === 429) throw error
         try {
-          await this.sendRequest(
+          const raw = await this.sendRequest(
             session,
             'session/set_config_option',
             { sessionId, configId: 'model', value: modelId },
             this.handshakeTimeoutMs,
           )
+          if (checkResponseMatch(raw)) {
+            confirmedModel = modelId
+            modelConfirmed = true
+          } else {
+            warnings.push(`session/set_config_option(model) 返回模型与请求 ${modelId} 不一致`)
+          }
         } catch (fallbackError) {
           if ((fallbackError as { status?: number }).status === 429) throw fallbackError
+          warnings.push(`模型设置被拒绝: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`)
         }
       }
     }
@@ -528,9 +783,23 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           { sessionId, configId: 'thought_level', value: mapped },
           this.handshakeTimeoutMs,
         )
+        reasoningApplied = true
       } catch (error) {
         if ((error as { status?: number }).status === 429) throw error
+        reasoningApplied = false
+        warnings.push(`推理档位 ${mapped} 设置失败: ${error instanceof Error ? error.message : String(error)}`)
       }
+    }
+    session.requestedModel = modelId
+    session.confirmedModel = confirmedModel
+    session.modelConfirmed = modelConfirmed
+    session.reasoningApplied = reasoningApplied
+    return {
+      requestedModel: modelId,
+      confirmedModel,
+      modelConfirmed,
+      reasoningApplied,
+      ...(warnings.length ? { warning: warnings.join('; ') } : {}),
     }
   }
 
@@ -558,8 +827,12 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   }
 
   close(): void {
+    this.onAsyncError = undefined
+    this.onAsyncEvent = undefined
     for (const session of this.sessions.values()) {
       this.clearIdleTimer(session)
+      session.turnSeq++
+      session.promptInFlight = false
       if (!session.exited) {
         try { session.child.stdin?.end() } catch {}
         if (session.pgid && session.pgid > 0) {
@@ -573,47 +846,61 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private startAsyncPrompt(session: ManagedAgyCliSession, text: string): void {
     this.clearIdleTimer(session)
     session.promptInFlight = true
+    session.chunkTail = ''
     session.quotaWarning = null
+    session.quotaReported = false
     const turnToken = ++session.turnSeq
+    const timeoutMs = this.promptTimeoutMs > 0 ? this.promptTimeoutMs : undefined
     void this.sendRequest(session, 'session/prompt', {
       sessionId: session.sessionId,
       prompt: [{ type: 'text', text }],
-    }).then(result => {
+    }, timeoutMs).then(result => {
       if (session.turnSeq === turnToken) {
         this.reportUsagePayload(session, result)
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
-        if (session.quotaWarning && this.verifyingCheck?.(session.ctx.assignmentId) !== true) {
-          this.onAsyncError?.({
-            ticketId: session.ctx.ticketId,
-            assignmentId: session.ctx.assignmentId,
-            generation: session.ctx.generation,
-            isRateLimit429: true,
-            message: session.quotaWarning,
-          })
+        if (session.quotaWarning) {
+          if (!session.quotaReported) {
+            session.quotaReported = true
+            this.publishAsync(session, 'rate_limit', session.quotaWarning, {
+              retryAfterMs: parseRetryAfterFromText(session.quotaWarning),
+              model: session.confirmedModel ?? session.requestedModel,
+            })
+          }
           return
         }
         this.armIdleTimer(session)
       }
     }).catch((error: unknown) => {
-      if (session.turnSeq === turnToken) {
-        this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
-        session.promptInFlight = false
-        const msg = error instanceof Error ? error.message : String(error)
-        const errObj = error as { status?: unknown; code?: unknown } | undefined
-        const is429 = errObj?.status === 429
-          || isRateLimitSignal(errObj?.code, msg)
-          || isRateLimitSignal(undefined, session.stderrTail)
-        if (is429 && this.verifyingCheck?.(session.ctx.assignmentId) !== true) {
-          this.onAsyncError?.({
-            ticketId: session.ctx.ticketId,
-            assignmentId: session.ctx.assignmentId,
-            generation: session.ctx.generation,
-            isRateLimit429: true,
-            message: msg,
+      if (session.turnSeq !== turnToken) return
+      this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
+      session.promptInFlight = false
+      const msg = error instanceof Error ? error.message : String(error)
+      const status = typeof error === 'object' && error !== null && 'status' in error
+        ? (error as { status?: unknown }).status
+        : undefined
+      const code = typeof error === 'object' && error !== null && 'code' in error
+        ? (error as { code?: unknown }).code
+        : undefined
+      const combined = `${msg} ${session.stderrTail}`.trim()
+      const is429 = status === 429
+        || isRateLimitSignal(code, msg)
+        || isRateLimitSignal(undefined, session.stderrTail)
+      if (is429) {
+        if (!session.quotaReported) {
+          session.quotaReported = true
+          this.publishAsync(session, 'rate_limit', msg, {
+            retryAfterMs: parseRetryAfterFromText(combined),
+            model: session.confirmedModel ?? session.requestedModel,
           })
         }
+        return
       }
+      const timedOut = msg.includes('超时')
+      const exited = session.exited || msg.includes('提前退出') || msg.includes('标准输入已关闭')
+      this.publishAsync(session, timedOut ? 'timeout' : exited ? 'exit' : 'error', msg, {
+        model: session.confirmedModel ?? session.requestedModel,
+      })
     })
   }
 
@@ -660,8 +947,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       pendingRequests: new Map(),
       nextRpcId: 0,
       stderrTail: '',
+      chunkTail: '',
       protocolUsageReported: false,
       quotaWarning: null,
+      quotaReported: false,
+      requestedModel: typeof roleModel.model === 'string' && roleModel.model.trim() ? roleModel.model.trim() : null,
+      confirmedModel: null,
+      modelConfirmed: false,
+      reasoningApplied: !roleModel.reasoningEffort,
     }
 
     const rejectPendingOnExit = (reason: string) => {
@@ -688,7 +981,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       if (session.sessionId) {
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
       }
-      rejectPendingOnExit(`agy acp 子进程提前退出 (code=${String(code)}, signal=${String(signal)})`)
+      rejectPendingOnExit(`agy acp 子进程提前退出 (code=${String(code)}, signal=${String(signal)})${session.stderrTail ? ': ' + session.stderrTail : ''}`)
       resolveExit()
     })
 
@@ -727,7 +1020,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         throw new Error('agy acp session/new 未返回有效的 sessionId')
       }
       session.sessionId = sessionId
-      await this.tryApplyRoleModel(session, sessionId, roleModel)
+      const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel)
       this.sessions.set(ctx.assignmentId, session)
       this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
 
@@ -738,6 +1031,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         hostSessionId: sessionId,
         hostTurnId: `turn-${ctx.generation}-1`,
         pgid: session.pgid,
+        requestedModel: modelApply.requestedModel,
+        confirmedModel: modelApply.confirmedModel,
+        modelConfirmed: modelApply.modelConfirmed,
       }
     } catch (error) {
       this.sessions.delete(ctx.assignmentId)
@@ -752,12 +1048,20 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   async deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
     const attemptId = batch[0]?.attemptId ?? 'noop'
     const session = this.sessions.get(handle.assignmentId)
-    if (!session || session.exited || session.promptInFlight) {
-      return { attemptId, accepted: false }
+    if (!session || session.exited) {
+      return { attemptId, accepted: false, reason: 'AGY CLI 会话已退出或未连接' }
+    }
+    if (session.promptInFlight) {
+      return {
+        attemptId,
+        accepted: false,
+        unavailable: false,
+        reason: 'AGY CLI 当前有运行中的 prompt，不支持运行中追加',
+      }
     }
     const stdin = session.child.stdin
     if (!stdin || stdin.destroyed || stdin.writableEnded) {
-      return { attemptId, accepted: false }
+      return { attemptId, accepted: false, reason: 'AGY CLI 会话标准输入已关闭' }
     }
     const mergedText = batch.map(item => {
       const version = item.requirementsVersion === undefined ? '' : ' requirementsVersion=' + item.requirementsVersion
@@ -840,5 +1144,140 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
 
     return this.inspectGroup(handle, true)
+  }
+
+  collectMissedResult(
+    handle: WorkerHandle,
+    context: {
+      readonly ticketId: string
+      readonly accessMode: AccessMode
+      readonly gitDeliveryMode: GitDeliveryMode
+      readonly workspaceDir: string
+    },
+  ): MissedResultCandidate | null {
+    if (context.accessMode !== 'live_read' || context.gitDeliveryMode !== 'local_only') {
+      return null
+    }
+    const sid = handle.hostSessionId.trim()
+    if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
+      return null
+    }
+    const transcriptPath = join(this.transcriptBrainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
+    if (!existsSync(transcriptPath)) return null
+    let raw = ''
+    try {
+      raw = readFileSync(transcriptPath, 'utf8')
+    } catch {
+      return null
+    }
+    const lines = raw.split('\n')
+    let lastReply = ''
+    for (const line of lines) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      let row: Record<string, unknown>
+      try {
+        row = asRecord(JSON.parse(trimmed))
+      } catch {
+        continue
+      }
+      const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
+      const rowSource = typeof row.source === 'string' ? row.source.toUpperCase() : ''
+      if (rowType !== 'PLANNER_RESPONSE' && rowSource !== 'MODEL') continue
+      const text = firstNonEmptyString(row.content, row.text, asRecord(row.message).content)
+      if (text) lastReply = text
+    }
+    if (!lastReply) return null
+    const requirementsVersion = handle.requirementsVersion ?? 1
+    return {
+      assignmentId: handle.assignmentId,
+      generation: handle.generation,
+      requirementsVersion,
+      threadId: handle.hostSessionId,
+      turnId: handle.hostTurnId ?? null,
+      summary: lastReply,
+      accepted: true,
+      evidence: [{ source: 'agy.transcript.planner_response', threadId: handle.hostSessionId }],
+    }
+  }
+
+  async resumeSession(handle: WorkerHandle): Promise<{ readonly resumed: boolean; readonly reason?: string }> {
+    const existing = this.sessions.get(handle.assignmentId)
+    if (existing && !existing.exited && existing.sessionId === handle.hostSessionId) {
+      return { resumed: true }
+    }
+    const sid = handle.hostSessionId.trim()
+    if (!sid) {
+      return { resumed: false, reason: '缺少 hostSessionId，无法恢复 AGY CLI 会话' }
+    }
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    delete env.ANTIGRAVITY_LS_ADDRESS
+    delete env.ANTIGRAVITY_CSRF_TOKEN
+    delete env.ANTIGRAVITY_CONVERSATION_ID
+    delete env.ANTIGRAVITY_PROJECT_ID
+    env.HOME = this.effectiveHome
+    const child = spawn(this.agyBin, [...this.baseArgs], {
+      cwd: process.cwd(),
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    })
+    let resolveExit!: () => void
+    const exitPromise = new Promise<void>(resolve => { resolveExit = resolve })
+    const session: ManagedAgyCliSession = {
+      child,
+      pgid: child.pid ?? null,
+      ctx: {
+        ticketId: '',
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        launchAttemptId: '',
+        role: 'worker',
+        accessMode: 'live_read',
+        repoCommonDir: process.cwd(),
+        workspaceDir: process.cwd(),
+        instructions: '',
+        workerMcpUrl: '',
+        workerTokenPath: '',
+      },
+      sessionId: sid,
+      turnSeq: 0,
+      promptInFlight: false,
+      exited: false,
+      exitPromise,
+      pendingRequests: new Map(),
+      nextRpcId: 0,
+      stderrTail: '',
+      chunkTail: '',
+      protocolUsageReported: false,
+      quotaWarning: null,
+      quotaReported: false,
+      requestedModel: handle.requestedModel ?? null,
+      confirmedModel: handle.confirmedModel ?? null,
+      modelConfirmed: handle.modelConfirmed ?? false,
+      reasoningApplied: true,
+    }
+    const cleanup = () => {
+      try { child.stdin?.end() } catch {}
+      if (session.pgid && session.pgid > 0) {
+        try { process.kill(-session.pgid, 'SIGKILL') } catch {}
+      }
+    }
+    child.once('error', () => { session.exited = true; resolveExit() })
+    child.once('exit', () => { session.exited = true; resolveExit() })
+    this.attachProtocolReader(session)
+    try {
+      await this.sendRequest(session, 'initialize', { protocolVersion: 1, clientCapabilities: {} }, this.handshakeTimeoutMs)
+      try {
+        await this.sendRequest(session, 'session/resume', { sessionId: sid }, this.handshakeTimeoutMs)
+      } catch {
+        await this.sendRequest(session, 'session/load', { sessionId: sid }, this.handshakeTimeoutMs)
+      }
+      this.sessions.set(handle.assignmentId, session)
+      return { resumed: true }
+    } catch (error) {
+      cleanup()
+      return { resumed: false, reason: error instanceof Error ? error.message : String(error) }
+    }
   }
 }

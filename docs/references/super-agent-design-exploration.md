@@ -2,8 +2,8 @@
 
 - **源头文章**：《Super-agent 设计探索：迈向更自主的 Agent 系统》（*Exploring Super-agent Design*）
 - **作者与团队**：DeepSeek Harness 团队（Yujia Qiao 等）
-- **原文链接**：[mp.weixin.qq.com/s/zoS7GlReWPhfCjENGxXCdg](https://mp.weixin.qq.com/s/zoS7GlReWPhfCjENGxXCdg)
-- **配套开源原型**：[`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT License，本仓库 [`vendor/deepseek/core/`](../../vendor/deepseek/core/) 固定基线提交 `8c32a9dc5d72c033816c6a8110b37f40cf94fba4`）
+- **微信原文**：[本地原文（纯文本）](super-agent-design-original.txt) · [微信公众号图文版](https://mp.weixin.qq.com/s/zoS7GlReWPhfCjENGxXCdg)。文本保留图注和“图片”占位，查看图示请用图文版。
+- **配套开源原型**：[`deepseek-ai/dsh-superagent-prototype`](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT License）。本仓库 [`vendor/deepseek/core/`](../../vendor/deepseek/core/) 固定于 [`8c32a9dc`](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4)，对应的[设计文档](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/docs)、[源码](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src)和[测试](https://github.com/deepseek-ai/dsh-superagent-prototype/tree/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/tests)供实现时核对。
 - **版权说明**：本文件为工程对照笔记与架构映射摘要，原文版权归 DeepSeek Harness 团队所有。
 
 ---

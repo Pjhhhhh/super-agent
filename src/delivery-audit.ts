@@ -21,6 +21,8 @@ export interface DeliveryAuditRecord {
   readonly nativeCompletedAt: string | null
   readonly foregroundVisibleAt: string | null
   readonly userReadAt: string | null
+  readonly proofKind?: string | null
+  readonly hostTurnId?: string | null
 }
 
 const DOC_KIND = 'delivery_audit'
@@ -96,6 +98,8 @@ export function recordDeliveryConfirmed(
     readonly nativeCompletedAt?: string
     readonly foregroundVisibleAt?: string
     readonly userReadAt?: string
+    readonly proofKind?: string
+    readonly hostTurnId?: string
   },
 ): void {
   const existing = getDeliveryAudit(store, outboxId)
@@ -106,5 +110,7 @@ export function recordDeliveryConfirmed(
     nativeCompletedAt: existing.nativeCompletedAt ?? stages.nativeCompletedAt ?? null,
     foregroundVisibleAt: existing.foregroundVisibleAt ?? stages.foregroundVisibleAt ?? null,
     userReadAt: existing.userReadAt ?? stages.userReadAt ?? null,
+    ...(stages.proofKind !== undefined ? { proofKind: stages.proofKind } : {}),
+    ...(stages.hostTurnId !== undefined ? { hostTurnId: stages.hostTurnId } : {}),
   })
 }

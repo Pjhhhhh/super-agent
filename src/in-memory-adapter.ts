@@ -1,7 +1,7 @@
 /** @author Pjh */
 import { randomUUID } from 'node:crypto'
 import type {
-  DeliveryAck, HostWorkerAdapter, LaunchContext, QuiescenceState, RoleModel, WorkerHandle, WorkerInput,
+  DeliveryAck, ExecutorCapabilities, HostWorkerAdapter, LaunchContext, QuiescenceState, RoleModel, WorkerHandle, WorkerInput,
 } from './contracts.ts'
 
 export interface InMemorySession {
@@ -16,17 +16,30 @@ export interface InMemorySession {
 
 export interface InMemoryAdapterOptions {
   readonly onAfterStart?: (handle: WorkerHandle, ctx: LaunchContext) => Promise<void> | void
+  readonly capabilities?: Partial<ExecutorCapabilities>
 }
 
 export class InMemoryExecutorAdapter implements HostWorkerAdapter {
   readonly adapter = 'memory' as const
+  readonly capabilities: ExecutorCapabilities
   private readonly sessions = new Map<string, InMemorySession>()
   private nextHostTurnSeq = 0
   private _spawnCount = 0
   private _deliverCount = 0
   failNextStartWith429 = false
 
-  constructor(private readonly options: InMemoryAdapterOptions = {}) {}
+  constructor(private readonly options: InMemoryAdapterOptions = {}) {
+    this.capabilities = {
+      canSteerInFlight: true,
+      canDeliverWhenIdle: true,
+      canStopHard: true,
+      canResume: false,
+      canCollectMissedResult: false,
+      supportsAttentionBridge: false,
+      isolation: 'none',
+      ...options.capabilities,
+    }
+  }
 
   get spawnCount(): number { return this._spawnCount }
   get deliverCount(): number { return this._deliverCount }

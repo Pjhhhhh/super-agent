@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { ChannelContext } from './contracts.ts'
+import type { DeliveryProof } from './delivery-ledger.ts'
 
 interface Receipt {
   id: string
@@ -19,7 +20,7 @@ interface Options extends ChannelContext {
   once: boolean
   signal: AbortSignal
   connect: () => Connection | null
-  display: (items: Receipt[]) => Promise<void>
+  display: (items: Receipt[]) => Promise<DeliveryProof | void>
 }
 
 async function* deliveries(response: Response): AsyncGenerator<Delivery> {
@@ -73,11 +74,12 @@ async function subscribe(
     const response = await fetch(base + '/mcp', { headers: bound, signal, redirect: 'error' })
     for await (const delivery of deliveries(response)) {
       const items = delivery.items.filter(item => !displayed.has(item.id))
+      let proof: DeliveryProof | undefined
       if (items.length) {
-        await options.display(items)
+        proof = (await options.display(items)) ?? undefined
         for (const item of items) displayed.add(item.id)
       }
-      const completedAt = new Date().toISOString()
+      const deliveryProof: DeliveryProof = proof ?? { kind: 'stdout_sink', at: new Date().toISOString() }
       const receipt = await fetch(base + '/router/heartbeat', {
         method: 'POST', headers, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]),
         body: JSON.stringify({
@@ -85,10 +87,7 @@ async function subscribe(
           clientSessionId,
           workspace,
           ackOutbox: [delivery.ackId],
-          deliveryStages: {
-            nativeCompletedAt: completedAt,
-            foregroundVisibleAt: completedAt,
-          },
+          deliveryProof,
         }),
       })
       const ack = await receipt.json() as { acknowledged?: number }
@@ -144,7 +143,7 @@ export function codexInboxDisplay(host: CodexForeground, threadId: string, works
     if (thread.id !== threadId || thread.cwd !== workspace) throw new Error('前台线程或目录不匹配')
     return thread
   }
-  return async (items: Receipt[]) => {
+  return async (items: Receipt[]): Promise<DeliveryProof> => {
     const previous = await read()
     const markers = (turn: ForegroundTurn) => turn.items.flatMap(item =>
       item.type === 'userMessage' ? (item.content ?? []).flatMap(part =>
@@ -153,6 +152,7 @@ export function codexInboxDisplay(host: CodexForeground, threadId: string, works
       turn.items.some(i => i.type === 'agentMessage' && i.text?.trim())
     const marker = (ids: string[]) => '[Super Agent Outbox] ' + JSON.stringify(ids)
     const delivered = new Set<string>()
+    let verifiedTurnId: string | null = null
     for (const turn of previous.turns) {
       for (const line of markers(turn)) {
         if (!line.startsWith('[Super Agent Outbox] ')) continue
@@ -160,11 +160,18 @@ export function codexInboxDisplay(host: CodexForeground, threadId: string, works
         try { ids = JSON.parse(line.slice('[Super Agent Outbox] '.length)) } catch { continue }
         if (!Array.isArray(ids) || !ids.some(id => items.some(item => item.id === id))) continue
         if (!completed(turn)) throw new Error('原回报轮尚无有效结果，保留回执待核对')
+        verifiedTurnId = turn.id
         for (const id of ids) delivered.add(id)
       }
     }
     const unread = items.filter(item => !delivered.has(item.id))
-    if (!unread.length) return
+    if (!unread.length) {
+      return {
+        kind: 'native_turn_verified',
+        hostTurnId: verifiedTurnId ?? previous.turns.at(-1)?.id ?? 'verified-turn',
+        completedAt: new Date().toISOString(),
+      }
+    }
     if (previous.status?.type !== 'idle' || previous.turns.some(t => t.status === 'inProgress')) {
       throw new ForegroundBusyError()
     }
@@ -180,6 +187,11 @@ export function codexInboxDisplay(host: CodexForeground, threadId: string, works
     const actual = (await read()).turns.find(t => t.id === turn.id)
     if (!actual || !completed(actual) || !markers(actual).includes(label)) {
       throw new Error('未找到匹配回执的原生回复，保留回执待核对')
+    }
+    return {
+      kind: 'native_turn_verified',
+      hostTurnId: turn.id,
+      completedAt: new Date().toISOString(),
     }
   }
 }

@@ -1,8 +1,10 @@
 /** @author Pjh 解析 $SUPER_AGENT_HOME、本机凭证与短路径 SUN_LEN 安全 Unix Socket 目录。 */
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_AUTO_ROUTE_POLICY,
   isNoWorkspace,
@@ -290,4 +292,41 @@ export function saveWorkerSessionsFile(filePath: string, hostSessionIds: readonl
     sessionIds: unique,
     updatedAt: new Date().toISOString(),
   })
+}
+
+export interface DaemonBuildInfo {
+  readonly gitSha: string | null
+  readonly startedAt: string
+  readonly toolCount: number
+  readonly toolNamesDigest: string
+}
+
+export function resolveRepoGitSha(repoDir?: string): string | null {
+  const cwd = repoDir?.trim() || resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  try {
+    const out = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1500,
+    }).trim()
+    return out || null
+  } catch {
+    return null
+  }
+}
+
+export function computeDaemonBuildInfo(
+  toolNames: readonly string[],
+  startedAt: string,
+  repoDir?: string,
+): DaemonBuildInfo {
+  const sorted = [...toolNames].sort()
+  const toolNamesDigest = createHash('sha256').update(sorted.join('\n')).digest('hex').slice(0, 12)
+  return {
+    gitSha: resolveRepoGitSha(repoDir),
+    startedAt,
+    toolCount: sorted.length,
+    toolNamesDigest,
+  }
 }

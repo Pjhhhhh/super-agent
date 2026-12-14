@@ -11,14 +11,18 @@ import {
   type AccessMode,
   type AttentionKind,
   type DeliveryAck,
+  type ExecutorCapabilities,
+  type GitDeliveryMode,
   type HostWorkerAdapter,
   type LaunchContext,
+  type MissedResultCandidate,
   type QuiescenceState,
   type RoleModel,
   type TokenUsageSummary,
   type WorkerHandle,
   type WorkerInput,
 } from '../contracts.ts'
+import { readCodexFinal } from '../codex-result.ts'
 import { resolvePaths } from '../paths.ts'
 import {
   buildSeatbeltProfile,
@@ -645,6 +649,15 @@ function isApprovalMethod(method: string): method is CodexApprovalMethod {
  */
 export class CodexAppServerAdapter implements HostWorkerAdapter {
   readonly adapter = 'codex-app-server' as const
+  readonly capabilities: ExecutorCapabilities = {
+    canSteerInFlight: true,
+    canDeliverWhenIdle: true,
+    canStopHard: true,
+    canResume: true,
+    canCollectMissedResult: true,
+    supportsAttentionBridge: true,
+    isolation: 'seatbelt',
+  }
   readonly codexSocketPath: string
   readonly superAgentHome: string
   readonly authTokenPath: string
@@ -1601,6 +1614,33 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       if (existsSync(this.codexSocketPath)) {
         try { unlinkSync(this.codexSocketPath) } catch {}
       }
+    }
+  }
+
+  collectMissedResult(
+    handle: WorkerHandle,
+    context: {
+      readonly ticketId: string
+      readonly accessMode: AccessMode
+      readonly gitDeliveryMode: GitDeliveryMode
+      readonly workspaceDir: string
+    },
+  ): MissedResultCandidate | null {
+    if (context.accessMode !== 'live_read' || context.gitDeliveryMode !== 'local_only' || !handle.hostTurnId) {
+      return null
+    }
+    const summary = readCodexFinal(handle.hostSessionId, handle.hostTurnId, this.codexHome)
+    if (!summary) return null
+    const requirementsVersion = handle.requirementsVersion ?? 1
+    return {
+      assignmentId: handle.assignmentId,
+      generation: handle.generation,
+      requirementsVersion,
+      threadId: handle.hostSessionId,
+      turnId: handle.hostTurnId,
+      summary,
+      accepted: true,
+      evidence: [{ source: 'codex.task_complete', threadId: handle.hostSessionId, turnId: handle.hostTurnId }],
     }
   }
 }

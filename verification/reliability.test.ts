@@ -143,6 +143,7 @@ test('十单监听只返回一次，慢启动不阻塞派单，新窗口可找�
 test('桌面追加失败后等待原会话静默，再带新要求重排，不重复启动', () => isolated(async(c,a,work)=>{
   const start=a.startAssignment.bind(a)
   a.startAssignment=async(...args)=>({...await start(...args),adapter:'agy-app'})
+  Object.assign(a, { capabilities: { ...a.capabilities, canStopHard: false } })
   const adapters={'agy-app':a}
   const {domain}=c
   domain.submit({opId:'initial',workspace:work,message:'initial',channel:{surface:'agy-app',clientSessionId:'app'},tasks:[task('read')]})
@@ -150,7 +151,7 @@ test('桌面追加失败后等待原会话静默，再带新要求重排，不�
   const first=domain.get('T-01')!
   let requests=0
   a.requestStop=async()=>{requests++}
-  a.deliverInput=async(_h,b)=>({attemptId:b[0]!.attemptId,accepted:false})
+  a.deliverInput=async(_h,b)=>({attemptId:b[0]!.attemptId,accepted:false,unavailable:true,reason:'同会话追加未证实'})
   domain.follow({opId:'again',id:first.id,text:'new instructions'})
   await domain.dispatchTick(adapters)
   await domain.dispatchTick(adapters)

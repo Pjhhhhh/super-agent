@@ -54,6 +54,37 @@ export interface RoleModel {
   readonly fallbacks?: readonly RoleModel[]
 }
 
+export interface RateLimitContext {
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly poolKey: PoolKey
+  readonly accessMode: AccessMode
+  readonly source: RoleModel
+}
+
+export interface RateLimitEvidence {
+  readonly poolKey: PoolKey
+  readonly model: string
+  readonly provider?: string
+  readonly independentQuota: boolean
+  readonly permittedMode: AccessMode
+  readonly modelConfirmed: boolean
+  readonly remainingTokens: number
+  readonly requiredTokens: number
+}
+
+export type RateLimitDecision =
+  | { readonly kind: 'backoff'; readonly reason: string; readonly evidence: RateLimitEvidence | null }
+  | { readonly kind: 'fallback'; readonly reason: string; readonly evidence: RateLimitEvidence; readonly selected: RoleModel }
+
+export type AssignmentRateLimit = RateLimitContext & RateLimitDecision & {
+  readonly retryAtMs: number
+}
+
+// 仅由宿主提供当前 Assignment 的额度、授权及配置确认。返回值在路由入口校验。
+export type RateLimitEvidenceProvider = (context: RateLimitContext) => unknown
+
 export interface SurfacePoolConfig {
   readonly maxWorkers: number
   readonly adapter: Exclude<AdapterKind, 'memory'>
@@ -181,6 +212,10 @@ export interface WorkerHandle {
   readonly hostSessionId: string
   readonly hostTurnId?: string | null
   readonly pgid?: number | null
+  readonly requirementsVersion?: number
+  readonly requestedModel?: string | null
+  readonly confirmedModel?: string | null
+  readonly modelConfirmed?: boolean
 }
 
 export interface WorkerInput {
@@ -196,6 +231,9 @@ export interface DeliveryAck {
   readonly attemptId: string
   readonly accepted: boolean
   readonly hostTurnId?: string
+  /** 宿主明确声明无法向同一 Assignment 追加 Input。 */
+  readonly unavailable?: boolean
+  readonly reason?: string
 }
 
 export interface QuiescenceState {
@@ -205,13 +243,62 @@ export interface QuiescenceState {
   readonly remainingPids?: readonly number[]
 }
 
+export interface ExecutorCapabilities {
+  readonly canSteerInFlight: boolean
+  readonly canDeliverWhenIdle: boolean
+  readonly canStopHard: boolean
+  readonly canResume: boolean
+  readonly canCollectMissedResult: boolean
+  readonly supportsAttentionBridge: boolean
+  readonly isolation: 'seatbelt' | 'process_group' | 'app_policy' | 'none'
+}
+
+export interface MissedResultCandidate {
+  readonly assignmentId: string
+  readonly generation: number
+  readonly requirementsVersion: number
+  readonly threadId: string
+  readonly turnId?: string | null
+  readonly summary: string
+  readonly accepted: boolean
+  readonly evidence?: readonly unknown[]
+}
+
+/**
+ * HostWorkerAdapter 异步事件。状态所有权在 Domain：旧 ticket / assignment / generation 不得改变新代次。
+ * rate_limit 走退避；exit 表示进程已退出；timeout 与 error 表示结果不明或执行失败。
+ */
+export interface WorkerAsyncEvent {
+  readonly ticketId: string
+  readonly assignmentId: string
+  readonly generation: number
+  readonly kind: 'rate_limit' | 'error' | 'exit' | 'timeout'
+  readonly message: string
+  readonly retryAfterMs?: number | null
+  readonly model?: string | null
+  readonly account?: string | null
+}
+
 export interface HostWorkerAdapter {
   readonly adapter: AdapterKind
+  readonly capabilities?: ExecutorCapabilities
   startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle>
   deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck>
   requestStop(handle: WorkerHandle, reason: string): Promise<void>
   probeQuiescenceOnce?(handle: WorkerHandle): Promise<QuiescenceState>
   confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState>
+  collectMissedResult?(
+    handle: WorkerHandle,
+    context: {
+      readonly ticketId: string
+      readonly accessMode: AccessMode
+      readonly gitDeliveryMode: GitDeliveryMode
+      readonly workspaceDir: string
+    },
+  ): Promise<MissedResultCandidate | null> | MissedResultCandidate | null
+  resumeSession?(handle: WorkerHandle): Promise<{ readonly resumed: boolean; readonly reason?: string }>
+  /** 可选。Coordinator 绑定后，适配器把异步失败交回 Domain，而不是只清内部状态。 */
+  setAsyncEventCallback?(cb: (event: WorkerAsyncEvent) => void): void
 }
 
 export interface LandingGateContext {
@@ -348,7 +435,15 @@ export interface TicketSummaryView {
   readonly turnId: string | null
   readonly summary: string | null
   readonly waitReason: string | null
+  readonly rateLimit?: AssignmentRateLimit
   readonly queueReason?: string | null
+  readonly requestedModel?: string | null
+  readonly selectedModel?: string | null
+  readonly confirmedModel?: string | null
+  readonly modelConfirmed?: boolean
+  readonly degraded?: boolean
+  readonly degradeReason?: string | null
+  readonly retryAt?: string | null
   readonly priority?: number
   readonly parentTicketId?: string | null
   readonly childTicketIds?: readonly string[]
@@ -385,6 +480,14 @@ export interface AssignmentView {
   readonly mode: AccessMode
   readonly workspace: string
   readonly status: AssignmentStatus
+  readonly rateLimit?: AssignmentRateLimit
+  readonly requestedModel?: string | null
+  readonly selectedModel?: string | null
+  readonly confirmedModel?: string | null
+  readonly modelConfirmed?: boolean
+  readonly degraded?: boolean
+  readonly degradeReason?: string | null
+  readonly retryAt?: string | null
   readonly dependencyReports: Readonly<Record<string, string>>
   readonly tokenUsage: TokenUsageSummary | null
   readonly startedAt: string

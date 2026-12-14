@@ -73,18 +73,18 @@ for (const surface of ['codex-cli', 'agy-cli', 'agy-app'] as const) {
     const ackedAt = new Date().toISOString()
     const ack = await post('/router/heartbeat', {
       surface, clientSessionId: session, workspace, ackOutbox: [item.ackId],
-      deliveryStages: { nativeCompletedAt: ackedAt, foregroundVisibleAt: ackedAt },
+      deliveryProof: { kind: 'foreground_rendered', surface, renderedAt: ackedAt },
     })
     assert.ok(ack.acknowledged >= 1)
 
-    // 3. 核验 delivery_audit 与第 8 跳 delivery:<id> 链式召回（userReadAt 宿主未报时诚实保持 null）
+    // 3. 核验 delivery_audit 与第 8 跳 delivery:<id> 链式召回（未提供 native_turn_verified 与 user_read 时保持 null）
     assert.equal(domain.canReadReference(`delivery:${msgId}`, workspace, { surface, clientSessionId: session }), true)
     assert.equal(domain.canReadReference(`delivery:${msgId}`, join(root, 'other'), { surface, clientSessionId: session }), false)
     const page = domain.read(`delivery:${msgId}`)!
     const delivery = page.items[0] as Record<string, any>
     assert.equal(delivery.kind, 'delivery')
     assert.ok(delivery.hostAcceptedAt)
-    assert.equal(delivery.nativeCompletedAt, ackedAt)
+    assert.equal(delivery.nativeCompletedAt, null)
     assert.equal(delivery.foregroundVisibleAt, ackedAt)
     assert.equal(delivery.userReadAt, null)
     assert.ok(delivery.attempts.length >= 1)

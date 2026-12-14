@@ -154,7 +154,8 @@ test('Codex Hook 只将独立明确的停单指令交给 Coordinator，原路由
 test('独立 CLI 经前台专用 socket 只向匹配的空闲 Codex 线程投递，确认原生完成后才记 sent', async t => {
   const { domain, cli, submit, complete, workspace } = await setup(t, 'codex-cli')
   const server = createServer()
-  const socket = join(tmpdir(), 'fg-' + randomUUID().slice(0, 8))
+  const socketName = 'fg-' + randomUUID().slice(0, 8)
+  const socket = join(realpathSync(tmpdir()), socketName)
   const ws = new WebSocketServer({ server })
   t.after(() => { ws.close(); server.close() })
   const thread = { id: 'A', cwd: workspace, status: { type: 'active' }, turns: [] as any[] }
@@ -181,7 +182,8 @@ test('独立 CLI 经前台专用 socket 只向匹配的空闲 Codex 线程投递
   await new Promise<void>((resolve, reject) => server.once('error', reject).listen(socket, resolve))
   const ticket = await submit()
   await complete(ticket.id)
-  const display = () => cli('inbox', 'A', '--once', '--codex-socket', socket)
+  const display = (path = socket) => cli('inbox', 'A', '--once', '--codex-socket', path)
+  await assert.rejects(display(`${tmpdir()}/./${socketName}`), /绝对实际路径/)
   await assert.rejects(display(), /尚未空闲/)
   assert.equal(starts, 0)
   assert.ok(domain.store.listOutbox('pending').length > 0)

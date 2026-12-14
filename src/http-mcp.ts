@@ -11,6 +11,7 @@ import { CodexAppServerAdapter, type CodexApprovalBridgeRequest, type CodexAppro
 import { WorkspaceManager, createWorkspaceLandingGate } from './workspace-manager.ts'
 import { ForgeChannel } from './forge-channel.ts'
 import { collectCodexResult } from './codex-result.ts'
+import { parseDeliveryProof, type DeliveryProof } from './delivery-ledger.ts'
 import { readCodexRolloutUsage } from './adapters/codex-transcript.ts'
 import {
   aggregateTokenUsage,
@@ -37,12 +38,14 @@ import {
   type LaunchContext,
   type OutboxRecord,
   type PoolKey,
+  type RateLimitEvidenceProvider,
   type RouterSessionView,
   type TaskInput,
   type TicketStatus,
   type TicketSummaryView,
   type TicketView,
   type TokenUsageSummary,
+  type WorkerAsyncEvent,
   type WorkerHandle,
 } from './contracts.ts'
 import { Domain, type DispatchSummary, type ReportInput } from './domain.ts'
@@ -51,6 +54,7 @@ import { OutboxRelay } from './outbox-relay.ts'
 import { renderPanelHtml } from './panel.ts'
 import { SourcePoller, type SourcePollFetcher, type SourcePollerReport } from './source-poller.ts'
 import {
+  computeDaemonBuildInfo,
   ensurePaths,
   isLoopbackLsAddress,
   loadAutoRoutePolicyFile,
@@ -59,6 +63,7 @@ import {
   saveAgyAppEndpointInfo,
   saveAutoRoutePolicyFile,
   saveWorkerSessionsFile,
+  type DaemonBuildInfo,
   type SuperAgentPaths,
 } from './paths.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
@@ -129,6 +134,7 @@ export interface CoordinatorServerOptions {
   readonly monotonicMs?: () => number
   readonly watchdogIntervalMs?: number | null
   readonly watchdogOptions?: CoordinatorWatchdogOptions
+  readonly rateLimitEvidence?: RateLimitEvidenceProvider
   readonly sourcePollFetcher?: SourcePollFetcher
 }
 
@@ -219,6 +225,7 @@ const ROUTER_TOOLS = [
         id: { type: 'string' },
         text: { type: 'string' },
         mode: { type: 'string', enum: ['live_read', 'exclusive_exec', 'write', 'read'] },
+        reauthorize: { type: 'boolean', description: '超出原 Mandate 授权时为 true，保留原工单并重新 Eval 新建工单' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
       },
@@ -237,6 +244,7 @@ const ROUTER_TOOLS = [
         ticketId: { type: 'string', description: 'subscribe 时必传；unsubscribe 时可选（省略则退订该 Thread 下全部工单）' },
         thread: { type: 'string', description: 'Thread 标识（source:id 格式）' },
         contextOnly: { type: 'boolean', description: 'subscribe 时可选：仅作只读上下文订阅（默认 false）' },
+        trackLifecycle: { type: 'boolean', description: 'subscribe 时可选：是否绑定生命周期跟踪（默认 true；false 为普通订阅）' },
         reason: { type: 'string', description: 'unsubscribe 时可选退订原因' },
       },
     },
@@ -581,6 +589,7 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     holdsSlot: ticket.holdsSlot,
     dependencies: ticket.dependencies,
     waitReason: ticket.waitReason,
+    ...(ticket.rateLimit ? { rateLimit: ticket.rateLimit } : {}),
     ...(ticket.queueReason !== undefined ? { queueReason: ticket.queueReason } : {}),
     ...(ticket.priority !== undefined ? { priority: ticket.priority } : {}),
     ...(ticket.parentTicketId !== undefined ? { parentTicketId: ticket.parentTicketId } : {}),
@@ -674,10 +683,12 @@ export class CoordinatorServer {
   private server: Server | null = null
   private boundPort = 0
   private ownsDaemonInfo = false
+  private readonly buildInfo: DaemonBuildInfo
 
   constructor(options: CoordinatorServerOptions = {}) {
     this.paths = options.paths ?? resolvePaths()
     ensurePaths(this.paths)
+    this.buildInfo = computeDaemonBuildInfo(ROUTER_TOOLS.map(t => t.name), new Date().toISOString())
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath())
     if (options.adapters !== undefined) {
@@ -718,6 +729,7 @@ export class CoordinatorServer {
       dbPath: this.paths.dbPath,
       settings,
       workspaces,
+      rateLimitEvidence: options.rateLimitEvidence,
       landingGate: async ctx => {
         if (ctx.accessMode === 'live_read') return {passed:true}
         const remote = ctx.gitDeliveryMode !== 'local_only'
@@ -732,7 +744,8 @@ export class CoordinatorServer {
           const row = this.domain.store.getTicketIndex(ctx.ticketId)
           if (!row || row.status !== 'verifying' || row.activeAssignmentId !== ctx.assignmentId || row.stopTarget
               || row.activeGeneration !== ctx.generation || row.requirementsVersion !== ctx.requirementsVersion
-              || !this.domain.dependenciesCurrent(ctx.ticketId)) throw new Error('验收已过期，跳过远端交付')
+              || this.domain.isEventRetracted(row.eventId)
+              || !this.domain.dependenciesCurrent(ctx.ticketId)) throw new Error('验收已过期或原事件已撤回，跳过远端交付')
           return row
         }
         const ticket = current()
@@ -806,7 +819,11 @@ export class CoordinatorServer {
     })
   }
 
-  get eventSubscriberCount(): number { return this.eventStream.clientCount }
+  get eventSubscriberCount(): number {
+    let sse = 0
+    for (const s of this.sessions.values()) sse += s.sseClients.size
+    return this.eventStream.clientCount + sse
+  }
   get port(): number { return this.boundPort }
   get mcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp` }
   get workerMcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp/worker` }
@@ -849,6 +866,25 @@ export class CoordinatorServer {
     if (adapter instanceof CodexAppServerAdapter && !adapter.hasExplicitAttentionBridge()) {
       adapter.setAttentionBridge(request => this.requestCodexAttention(request))
     }
+    if (adapter instanceof AgyCliAdapter && !adapter.hasExplicitAttentionBridge()) {
+      adapter.setAttentionBridge(request => {
+        const handle = this.domain.store.getWorkerHandle(request.assignmentId)
+        return this.requestCodexAttention({
+          method: 'item/commandExecution/requestApproval',
+          requestId: `agy-${request.assignmentId}-${request.generation}-${Date.now()}`,
+          ticketId: request.ticketId,
+          assignmentId: request.assignmentId,
+          generation: request.generation,
+          threadId: handle?.hostSessionId ?? '',
+          turnId: handle?.hostTurnId ?? '',
+          itemId: '',
+          rawParams: {},
+          kind: request.kind,
+          prompt: request.prompt,
+          options: request.options ?? [],
+        })
+      })
+    }
     const check = (assignmentId: string) => {
       const h = this.domain.store.getWorkerHandle(assignmentId)
       const t = h ? this.domain.store.getTicketIndex(h.ticketId) : undefined
@@ -862,6 +898,13 @@ export class CoordinatorServer {
         void this.handleAdapterAsyncError(adapter, info)
       })
     }
+    if (typeof adapter.setAsyncEventCallback === 'function') {
+      adapter.setAsyncEventCallback(event => {
+        void this.handleWorkerAsyncEvent(adapter, event).catch(error => {
+          if (!this.stopped) this.notifyChange('ticket.controlled', { error: String(error) })
+        })
+      })
+    }
     if (
       (adapter instanceof AgyCliAdapter || adapter instanceof AgyAppAdapter || adapter instanceof CodexAppServerAdapter)
       && !adapter.hasExplicitTokenUsageCallback()
@@ -873,42 +916,93 @@ export class CoordinatorServer {
     }
   }
 
-  private async handleAdapterAsyncError(adapter: HostWorkerAdapter, info: AgyCliAsyncError): Promise<void> {
-    if (!info.isRateLimit429 || this.stopped) return
+  private matchesAsyncIdentity(
+    adapter: HostWorkerAdapter,
+    info: { ticketId: string; assignmentId: string; generation: number },
+  ): boolean {
     const row = this.domain.store.getTicketIndex(info.ticketId)
     const handle = this.domain.store.getWorkerHandle(info.assignmentId)
-    if (
-      !row
-      || row.status !== 'running'
-      || row.activeAssignmentId !== info.assignmentId
-      || row.activeGeneration !== info.generation
-      || !handle
-      || handle.generation !== info.generation
-    ) {
+    return !!row
+      && row.status === 'running'
+      && row.activeAssignmentId === info.assignmentId
+      && row.activeGeneration === info.generation
+      && !!handle
+      && handle.generation === info.generation
+      && handle.ticketId === info.ticketId
+      && handle.adapter === adapter.adapter
+  }
+
+  private async handleWorkerAsyncEvent(adapter: HostWorkerAdapter, event: WorkerAsyncEvent): Promise<void> {
+    if (this.stopped || !this.matchesAsyncIdentity(adapter, event)) return
+    if (event.kind === 'rate_limit') {
+      await this.finishObservedRateLimit(adapter, event)
       return
     }
-    this.domain.markPoolRateLimited(row.poolKey)
-    const workerHandle = {
-      adapter: handle.adapter,
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-      hostSessionId: handle.hostSessionId,
-      hostTurnId: handle.hostTurnId,
-      pgid: handle.pgid,
+    const handle = this.domain.store.getWorkerHandle(event.assignmentId)
+    if (!handle) return
+    if (event.kind !== 'exit') {
+      await adapter.requestStop(handle, 'worker_async_' + event.kind).catch(() => {})
     }
-    await adapter.requestStop(workerHandle, 'rate_limited_429').catch(() => {})
-    const q = await adapter.confirmQuiescence(workerHandle)
-    if (q.quiescent) {
-      this.domain.confirmInterrupted(info.ticketId, info.assignmentId, info.generation, `宿主限流退避: ${info.message}`)
-    } else {
-      this.domain.needsReconcile(
-        info.ticketId,
-        `宿主限流后未能确认静默: ${q.reason ?? info.message}`,
-        info.assignmentId,
-        info.generation,
-      )
-    }
+    const quiescence = await (adapter.probeQuiescenceOnce?.(handle) ?? adapter.confirmQuiescence(handle))
+      .catch(error => ({ quiescent: false, unknown: true, reason: String(error) }))
+    if (this.stopped) return
+    const observed = quiescence.quiescent
+      ? event
+      : {
+          ...event,
+          kind: 'timeout' as const,
+          message: event.message + '；无法确认整个执行进程组已静默：' + (quiescence.reason ?? '状态未知'),
+        }
+    const updated = this.domain.observeWorkerEvent(observed)
+    if (updated) this.notifyChange('ticket.controlled', { ticket: updated })
+  }
+
+  private async finishObservedRateLimit(
+    adapter: HostWorkerAdapter,
+    info: {
+      ticketId: string
+      assignmentId: string
+      generation: number
+      message: string
+      retryAfterMs?: number | null
+      model?: string | null
+      account?: string | null
+    },
+  ): Promise<void> {
+    if (!this.matchesAsyncIdentity(adapter, info)) return
+    const handle = this.domain.store.getWorkerHandle(info.assignmentId)
+    if (!handle) return
+    const limit = this.domain.recordRateLimit(info.ticketId, info.assignmentId, info.generation, {
+      retryAfterMs: info.retryAfterMs,
+      model: info.model,
+      account: info.account,
+      message: info.message,
+    })
+    if (!limit) return
+    await adapter.requestStop(handle, 'rate_limited_429').catch(() => {})
+    const q = await adapter.confirmQuiescence(handle).catch(error => ({
+      quiescent: false, unknown: true, reason: String(error),
+    }))
+    if (this.stopped) return
+    this.domain.finishRateLimit(limit, q, info.message)
     this.notifyChange('ticket.controlled', { ticket: this.domain.get(info.ticketId) })
+  }
+
+  private async handleAdapterAsyncError(adapter: HostWorkerAdapter, info: AgyCliAsyncError): Promise<void> {
+    if (this.stopped) return
+    if (info.isRateLimit429 === true) {
+      await this.finishObservedRateLimit(adapter, info)
+      return
+    }
+    if (!this.matchesAsyncIdentity(adapter, info)) return
+    const updated = this.domain.observeWorkerEvent({
+      ticketId: info.ticketId,
+      assignmentId: info.assignmentId,
+      generation: info.generation,
+      kind: 'error',
+      message: info.message,
+    })
+    if (updated) this.notifyChange('ticket.controlled', { ticket: updated })
   }
 
   registerAdapter(kind: AdapterKind, adapter: HostWorkerAdapter): void {
@@ -1040,8 +1134,9 @@ export class CoordinatorServer {
     writeFileSync(tmpPath, JSON.stringify({
       pid: process.pid,
       port,
-      startedAt: new Date().toISOString(),
+      startedAt: this.buildInfo.startedAt,
       socketDir: this.paths.socketDir,
+      buildInfo: this.buildInfo,
     }, null, 2), { mode: 0o600 })
     chmodSync(tmpPath, 0o600)
     renameSync(tmpPath, this.paths.daemonInfoPath)
@@ -1382,6 +1477,20 @@ export class CoordinatorServer {
       this.domain.dispatchDeliveries(this.adapters),
     ])
     const controls = await this.domain.dispatchStops(this.adapters)
+    for (const parentId of this.domain.listReadyWaitingParents()) {
+      const parentRow = this.domain.store.getTicketIndex(parentId)
+      const parentHandle = parentRow ? this.domain.store.getWorkerHandle(parentRow.activeAssignmentId) : undefined
+      if (!parentRow || parentRow.status !== 'verifying' || !parentHandle || parentHandle.generation !== parentRow.activeGeneration) {
+        continue
+      }
+      await this.verifyResult(
+        parentRow.id,
+        parentHandle.assignmentId,
+        parentHandle.generation,
+        'verifying',
+        () => this.domain.resumeVerification(parentRow.id, this.adapters),
+      )
+    }
     const summary: DispatchSummary = {
       launched: poolResults.flatMap(r => r.launched),
       delivered: deliveries.delivered,
@@ -1435,10 +1544,29 @@ export class CoordinatorServer {
       if (!handle || this.stopped || handle.generation !== row.activeGeneration) continue
       const {assignmentId,generation} = handle
       if (this.pendingVerifications.has(row.status + ':' + this.assignmentKey(assignmentId, generation))) continue
-      if (row.status === 'running' && handle.adapter !== 'codex-app-server') continue
       const adapter = this.adapters[handle.adapter]
+      if (row.status === 'running' && (!adapter?.capabilities?.canCollectMissedResult || !adapter.collectMissedResult)) continue
       checks.push(this.verifyResult(row.id, assignmentId, generation, row.status, async () => {
-        const report = row.status === 'running' ? collectCodexResult(this.domain,row.id) : null
+        const candidate = row.status === 'running' && adapter?.collectMissedResult
+          ? await adapter.collectMissedResult(handle, {
+              ticketId: row.id,
+              accessMode: row.accessMode,
+              gitDeliveryMode: row.gitDeliveryMode,
+              workspaceDir: row.workspaceDir,
+            })
+          : null
+        const report = candidate
+          ? {
+              assignmentId: candidate.assignmentId,
+              generation: candidate.generation,
+              requirementsVersion: candidate.requirementsVersion,
+              threadId: candidate.threadId,
+              turnId: candidate.turnId ?? null,
+              summary: candidate.summary,
+              accepted: candidate.accepted,
+              evidence: candidate.evidence,
+            }
+          : null
         if (!report && row.status === 'running') return
         if (!adapter) throw new Error('执行端缺失')
         if (adapter.probeQuiescenceOnce) {
@@ -1449,7 +1577,7 @@ export class CoordinatorServer {
         const current = this.domain.store.getTicketIndex(row.id)
         if (current?.status !== row.status || current.activeAssignmentId !== assignmentId ||
             current.activeGeneration !== generation || current.requirementsVersion !== row.requirementsVersion) return
-        if (report) return this.domain.recoverCodexAnswer(row.id, report)
+        if (report) return this.domain.recoverMissedAnswer(row.id, report)
         return this.domain.resumeVerification(row.id,this.adapters)
       }))
     }
@@ -1461,8 +1589,7 @@ export class CoordinatorServer {
   async runWatchdogTick(): Promise<WatchdogReport> {
     if (this.watchdogInFlight) return this.watchdogInFlight
     const run = (async () => {
-      if (this.domain.store.listEffects('delivery').length || this.domain.store.listTicketIndices().some(t =>
-        ['queued','cancel_requested','pause_requested'].includes(t.status))) void this.scheduleDispatch()
+      if (this.domain.hasPendingReconcileWork()) void this.scheduleDispatch()
       await this.checkPendingResults()
       const report = await this.watchdog.inspectOnce()
       if (!this.stopped) {
@@ -1530,6 +1657,10 @@ export class CoordinatorServer {
     }
     if (urlPath === '/events') {
       await this.handleEventsEndpoint(req, res)
+      return
+    }
+    if (urlPath === '/threads/lifecycle') {
+      await this.handleThreadLifecycleEndpoint(req, res)
       return
     }
     if (urlPath === '/sources/poll') {
@@ -1621,7 +1752,7 @@ export class CoordinatorServer {
       return
     }
     if (urlPath === '/healthz' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, port: this.boundPort, pid: process.pid })
+      sendJson(res, 200, { ok: true, port: this.boundPort, pid: process.pid, buildInfo: this.buildInfo })
       return
     }
     sendJson(res, 404, { error: 'Not found' })
@@ -2422,13 +2553,21 @@ export class CoordinatorServer {
       const ids = obj.ackOutbox.filter((v): v is string => typeof v === 'string')
       const rawStages = obj.deliveryStages && typeof obj.deliveryStages === 'object'
         ? obj.deliveryStages as Record<string, unknown> : undefined
-      const stages = rawStages ? {
-        ...(typeof rawStages.nativeCompletedAt === 'string' ? { nativeCompletedAt: rawStages.nativeCompletedAt } : {}),
-        ...(typeof rawStages.foregroundVisibleAt === 'string' ? { foregroundVisibleAt: rawStages.foregroundVisibleAt } : {}),
-        ...(typeof rawStages.userReadAt === 'string' ? { userReadAt: rawStages.userReadAt } : {}),
-      } : undefined
-      const acknowledged = this.outboxRelay.acknowledge(surface, clientSessionId, workspace, ids, stages)
-      sendJson(res, 200, {acknowledged})
+      let proof: DeliveryProof | undefined
+      try {
+        if (obj.deliveryProof !== undefined) {
+          proof = parseDeliveryProof(obj.deliveryProof)
+        }
+        const acknowledged = this.outboxRelay.acknowledge(surface, clientSessionId, workspace, ids, {
+          ...(proof ? { proof } : {}),
+          ...(rawStages ? { rawStages } : {}),
+        })
+        sendJson(res, 200, { acknowledged })
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        const statusCode = msg.includes('跨工作区') || msg.includes('跨会话') ? 403 : 400
+        sendJson(res, statusCode, { error: msg })
+      }
       return
     }
     const status: 'active' | 'idle' = obj.status === 'active' ? 'active' : 'idle'
@@ -2582,7 +2721,18 @@ export class CoordinatorServer {
           ? { metadata: obj.metadata as Record<string, unknown> }
           : {}),
       })
-      if (result.route === 'fast_path_direct') {
+      if (obj.threadLifecycle && typeof obj.threadLifecycle === 'object' && !Array.isArray(obj.threadLifecycle)) {
+        const lc = obj.threadLifecycle as Record<string, unknown>
+        if (lc.outcome === 'merged' || lc.outcome === 'closed') {
+          this.domain.threadClosed({
+            opId: typeof lc.opId === 'string' && lc.opId.trim() ? lc.opId.trim() : `${result.eventRef}:lifecycle`,
+            thread: result.threadKey,
+            outcome: lc.outcome,
+            at: typeof lc.at === 'string' && lc.at.trim() ? lc.at.trim() : new Date().toISOString(),
+          })
+        }
+      }
+      if (result.route === 'fast_path_direct' || this.domain.hasPendingReconcileWork()) {
         await this.scheduleDispatch()
       } else if (result.route === 'slow_path_router') {
         this.drainOutbox()
@@ -2590,6 +2740,48 @@ export class CoordinatorServer {
       const { eventRef, route, threadKey, fanoutTicketIds } = result
       this.notifyChange('event.ingested', { eventRef, route, threadKey, fanoutTicketIds })
       sendJson(res, 200, result)
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  private async handleThreadLifecycleEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.verifyRouterAuth(req, res)) return
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'Thread lifecycle 端点仅接受 POST' })
+      return
+    }
+    let body: unknown
+    try {
+      body = await readJsonBody(req)
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const obj = asObj(body)
+    const action = typeof obj.action === 'string' ? obj.action.trim() : ''
+    const thread = typeof obj.thread === 'string' ? obj.thread.trim() : ''
+    const opId = typeof obj.opId === 'string' && obj.opId.trim() ? obj.opId.trim() : randomUUID()
+    const at = typeof obj.at === 'string' && obj.at.trim() ? obj.at.trim() : new Date().toISOString()
+    if (!thread) {
+      sendJson(res, 400, { error: '缺少 thread 参数' })
+      return
+    }
+    try {
+      if (action === 'closed' || action === 'merged') {
+        this.domain.threadClosed({ opId, thread, outcome: action, at })
+        this.drainOutbox()
+        await this.scheduleDispatch()
+        this.notifyChange('thread.lifecycle', { thread, action, at })
+        sendJson(res, 200, { ok: true, thread, action, at })
+        return
+      }
+      if (action === 'reopened') {
+        this.notifyChange('thread.lifecycle', { thread, action, at })
+        sendJson(res, 200, { ok: true, thread, action, at })
+        return
+      }
+      sendJson(res, 400, { error: `不支持的生命周期动作: ${action}` })
     } catch (error) {
       sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
     }
@@ -2812,12 +3004,27 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_follow') {
-      this.resolveSessionChannel(session, args)
+      const channel = this.resolveSessionChannel(session, args)
       const mode = args.mode !== undefined ? parseAccessMode(args.mode) : undefined
+      const opId = typeof args.opId === 'string' && args.opId ? args.opId : randomUUID()
+      const id = String(args.id ?? '')
+      const text = String(args.text ?? '')
+      if (args.reauthorize === true) {
+        if (mode === undefined) throw new Error('reauthorize 需要明确指定目标 mode')
+        const escalated = this.domain.escalateFollow({ opId, id, text, mode, channel })
+        const dispatch = await this.scheduleDispatch()
+        const ticket = this.domain.get(escalated.ticket.id) ?? escalated.ticket
+        this.notifyChange('ticket.submitted', { tickets: [ticket], escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch })
+        const compactTicket = compactTicketForRouter(ticket)
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch }) }],
+          structuredContent: { ticket: compactTicket, escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch },
+        }
+      }
       const followed = this.domain.follow({
-        opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
-        id: String(args.id ?? ''),
-        text: String(args.text ?? ''),
+        opId,
+        id,
+        text,
         ...(mode !== undefined ? { mode } : {}),
       })
       const dispatch = await this.scheduleDispatch()
@@ -2858,6 +3065,7 @@ export class CoordinatorServer {
         ticketId,
         thread,
         contextOnly: args.contextOnly === true,
+        trackLifecycle: args.trackLifecycle !== false,
       })
       this.notifyChange('ticket.followed', result)
       return {

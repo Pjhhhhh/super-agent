@@ -413,7 +413,7 @@ export class Watchdog {
       if (
         !before
         || !ACTIVE_WATCHDOG_STATUSES.has(before.status)
-        || this.domain.isPoolRateLimited(before.poolKey)
+        || this.domain.isRateLimited(before)
       ) {
         return { applied: false, ticket: this.domain.get(target.ticketId) }
       }
@@ -474,7 +474,7 @@ export class Watchdog {
         exemptReason: 'waiting',
       }
     }
-    if (this.domain.isPoolRateLimited(request.poolKey)) {
+    if (currentRow && this.domain.isRateLimited(currentRow)) {
       return {
         status: 'skipped_exempt',
         ticketId: request.ticketId,
@@ -610,7 +610,7 @@ export class Watchdog {
         continue
       }
       if (
-        this.domain.isPoolRateLimited(row.poolKey)
+        this.domain.isRateLimited(row)
         && (row.status === 'queued' || ACTIVE_WATCHDOG_STATUSES.has(row.status))
       ) {
         exemptedRateLimited.push(row.id)

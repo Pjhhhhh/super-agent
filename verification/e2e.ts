@@ -25,6 +25,7 @@ import './privacy-and-joint-acceptance.test.ts'
 import './real-entrypoint-acceptance.test.ts'
 import './review-hardening.test.ts'
 import './live-defects-fix.test.ts'
+import './w1-w5-repair.test.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings, type LandingGateCheck } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
@@ -85,7 +86,7 @@ test('1. 单真源 SQLite 结构无 sa_local_* 影子表且 Store.atomic 保存�
   })
 })
 
-test('2. 三端 10/10/10 分池互不饿死、429 同池协同退避与跨池 Reviewer 调度', async () => {
+test('2. 三端分池互不饿死、429 按 Assignment 退避与跨池 Reviewer 调度', async () => {
   await withTempWorkspace(async dir => {
     const clock = makeClock()
     const repoA = join(dir, 'repo-a')
@@ -150,21 +151,36 @@ test('2. 三端 10/10/10 分池互不饿死、429 同池协同退避与跨池 Re
 
       const tick2 = await domain.dispatchTick(adapters)
       assert.deepEqual(tick2.launched, ['T-07'])
-      assert.equal(domain.get('T-06')?.status, 'queued', '触发 429 应回退 queued 并冷却同池')
+      assert.deepEqual(tick2.errors.map(error => error.ticketId), ['T-06'])
+      const limited = domain.get('T-06')!
+      assert.equal(limited.status, 'queued')
+      assert.ok(limited.assignmentId)
+      assert.equal(limited.rateLimit?.kind, 'backoff')
+      assert.match(limited.waitReason ?? '', /429/)
       assert.equal(domain.store.listLeases(repoB).filter(l => l.ticketId === 'T-06').length, 0)
 
       domain.submit({
         opId: 'sub-cli-after-429',
         workspace: repoB,
-        message: '退避期内同池新单继续排队',
+        message: 'T-06 退避期内同池新单可用剩余槽位',
         channel: { surface: 'agy-cli', clientSessionId: 'win-cli-1' },
-        tasks: [{ title: 'CLI-Wait', instructions: '退避等待', mode: 'live_read', role: 'worker' }],
+        tasks: [{ title: 'CLI-Peer', instructions: '同池独立运行', mode: 'live_read', role: 'worker' }],
       })
       const tick3 = await domain.dispatchTick(adapters)
-      assert.deepEqual(tick3.launched, [])
+      assert.deepEqual(tick3.launched, ['T-08'])
+      assert.equal(domain.get('T-08')?.poolKey, limited.poolKey)
+      assert.equal(domain.get('T-08')?.status, 'running')
+
+      // T-05 与 T-08 已占满两个槽位。释放一个，验证 T-06 在有空位时仍遵守退避。
+      domain.control({ opId: 'pause-cli-peer', id: 'T-08', action: 'pause' })
+      assert.deepEqual((await domain.dispatchTick(adapters)).stopped, ['T-08'])
+      assert.deepEqual((await domain.dispatchTick(adapters)).launched, [])
+      assert.equal(domain.get('T-06')?.status, 'queued')
       clock.advanceMs(20_000)
       const tick4 = await domain.dispatchTick(adapters)
       assert.deepEqual(tick4.launched, ['T-06'])
+      assert.equal(domain.get('T-06')?.assignmentId, limited.assignmentId)
+      assert.equal(domain.get('T-06')?.generation, limited.generation + 1)
     } finally {
       domain.close()
     }
@@ -464,6 +480,16 @@ test('5. 有序完工门禁 ([1] CAS -> [2] confirmQuiescence -> [3] LandingGate
       assert.ok(appOutbox.some(item => item.kind === 'reply' && item.text.includes('T-03 二代修复后通过')))
       const cliOutbox = domain.store.flushOutbox({ source: 'local:agy-cli', thread: 'cli-win-1', workspace: repo })
       assert.ok(!cliOutbox.some(item => item.text.includes('T-03')), '绝不可跨 ChannelRef 串台投递')
+
+      const staleAfterNext = domain.observeWorkerEvent({
+        ticketId: 'T-01',
+        assignmentId: t1g1.assignmentId!,
+        generation: 1,
+        kind: 'error',
+        message: '旧代次不得改写已完成工单',
+      })
+      assert.equal(staleAfterNext?.status, 'completed')
+      assert.equal(domain.get('T-03')?.status, 'completed')
     } finally {
       domain.close()
     }

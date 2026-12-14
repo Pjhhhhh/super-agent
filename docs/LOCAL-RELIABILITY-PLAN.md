@@ -12,7 +12,7 @@
 
 ## 依据与验证范围
 
-- [DeepSeek 原设计对照](references/super-agent-design-exploration.md)的第 2、3、4、6 章给出本机验收目标。第 5 章云端计算与本地执行分离后置。原文第 7 章用于设计性能实验，第 8 章保留为探索目标。原始资料位于主工作区的 `docs/research/super-agent-design-exploration-raw.md`。
+- 本机验收以 [DeepSeek 原设计稿](references/super-agent-design-original.txt)第 2、3、4、6 章为依据。第 5 章的云端计算与本地执行分离后置。第 7 章用于设计性能实验，第 8 章保留为探索目标。
 - Mac 侧依据 [架构说明](ARCHITECTURE.md)、[ADR 0002](adr/0002-protocol-control-plane-over-thin-pty.md)、[ADR 0004](adr/0004-auto-route-policy-gate-and-session-accounting.md) 以及主工作区的 `docs/research/local-codex/design.md`。早期设计提出的窗口接管、主动回报和忙时控制，按实际宿主协议逐项验收。
 - VPS AGY 侧依据主工作区的 `docs/research/vps-agy/design.md` 第 40–84 行、实施记录与 `evidence/`。工作台的 `startTurn`、独立控制请求和 SSH 断开后接回提供验收场景。VPS 记录中完成的是接口调查，网页和 SSH 的整条运行链路仍待验证。Mac 无法直接套用网页接口。
 - AGY 对话与处理记录中暴露的前台跟踪日志、等待首单、同目录换窗、追问和停止确认问题，用可重放的用例检验。守护端的回执、执行轮的公开终态和真实窗口的显示分别取证。排查材料中不存令牌、原始私有对话或登录信息。
