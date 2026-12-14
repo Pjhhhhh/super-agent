@@ -1,4 +1,3 @@
-/** Keep synchronous Git probes and checkout off the Coordinator HTTP thread. */
 import { realpathSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { parentPort, workerData } from 'node:worker_threads'

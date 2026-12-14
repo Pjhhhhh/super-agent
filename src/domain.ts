@@ -200,7 +200,6 @@ const SLOT_HOLDING_STATUSES = new Set<TicketStatus>([
   'pause_requested',
   'cancel_requested',
 ])
-// 等待 Thread 关闭时，执行已静默。等待 Attention 时仍保留当前 Assignment。
 const waitingForThreads = (row: TicketIndexRow) => row.status === 'waiting' && row.activeAssignmentId === null
 const holdsSlot = (row: TicketIndexRow) => SLOT_HOLDING_STATUSES.has(row.status) && !waitingForThreads(row)
 
@@ -363,7 +362,6 @@ export class Domain {
         emit: event => this.store.emit(event),
       }
       this.engine = new Engine(engineOptions)
-      // Engine.unsubscribe drops the entire thread. A person can also withdraw just one subscription.
       this.tickets = new Tickets(engineOptions, new Replies(engineOptions))
     } catch (error) {
       this.db.close()
@@ -384,7 +382,6 @@ export class Domain {
     }
   }
 
-  // 兼容显式整池停派。单次 429 只记录所属 Assignment，池级查询仅供展示。
   markPoolRateLimited(poolKey: PoolKey, backoffMs = this.rateLimitBackoffMs): void {
     this.manualPoolBackoff.set(poolKey, this.clockMs() + backoffMs)
   }
@@ -481,7 +478,6 @@ export class Domain {
       try {
         evidence = this.rateLimitEvidence?.(structuredClone(context))
       } catch {
-        // 宿主无法提供证明时仍要持久化退避。
         evidence = null
       }
     }
@@ -1303,8 +1299,6 @@ export class Domain {
       if (updatedThreads.length !== existingThreads.length) {
         this.store.saveDoc('event_threads', eventId, updatedThreads)
       }
-      // An automated review must decide the original eval. Its local instruction
-      // holds the scoped prompt, separate from the untrusted source triggers.
       if (assessment) this.store.triggers.save(trigger)
       else this.engine.receive(trigger)
       const decision = this.engine.decide(assessment?.triggerId ?? trigger.id, {
@@ -1316,7 +1310,6 @@ export class Domain {
         ...(!human ? { rules: ['local-precheck'] } : {}),
       })
       if (!decision.ticketId) throw new Error(`Engine 未创建工单 ${id}`)
-      // 本地指令只需直通订阅，不是要等关闭的工作 Thread。
       if (assessment) this.engine.attach(decision.ticketId, trigger.id)
       const at = this.now()
       this.store.insertTicketIndex({
@@ -1662,7 +1655,6 @@ export class Domain {
         }
         roleModel = decision.selected
       }
-      // 异步 429 在静默后仍保留原 Assignment，直到本次重派才请求内核换代。
       let core = this.coreTicket(row)
       if (limit && runningAssignment(core)?.id === limit.assignmentId) {
         this.ensurePendingAssignmentForResume(core, row.waitReason ?? '429 退避后重试')
@@ -1888,7 +1880,6 @@ export class Domain {
       if (poolKey !== row.poolKey) throw new Error('启动回执的执行池不匹配')
       const limit = isRateLimit429 === true
         ? this.recordRateLimit(ticketId, assignmentId, generation, { retryAfterMs, model, message: reason }) : undefined
-      // 429 本身不能证明写者未启动，也不能证明已返回的句柄静默。
       if (limit && this.activeHandle(row)) {
         return this.needsReconcile(ticketId, rateLimitReason(limit, '已收到执行句柄，静默未确认'), assignmentId, generation)
       }
@@ -2287,10 +2278,6 @@ export class Domain {
     return this.view(this.requireTicket(ticketId))
   }
 
-  /**
-   * 当补充要求超出原 Mandate.scope 授权时，保持原 Ticket 与原 Mandate 不可变，
-   * 重新记录用户 Trigger、走 Eval 并创建带新 Mandate 的新 Ticket。
-   */
   escalateFollow({
     opId,
     id,
@@ -2420,7 +2407,6 @@ export class Domain {
         && (core.undelivered.includes(input.id) || input.at > report.at))
       if (pendingWork || !this.engine.report(core.id, report).ended) return
     }
-    // 等待 Thread 期间，失败的子工单可能已恢复。抛错让关闭或退订与上游结单一起回滚。
     const activeChildren = listActiveChildren(this.store, row.id)
     if (activeChildren.length > 0) {
       const ids = activeChildren.map(c => `${c.id}(${c.status})`).join('、')
@@ -2450,7 +2436,6 @@ export class Domain {
             this.finishReadyTicket(row, core)
           }
         } else if (core.ended) {
-          // 上游在报告就绪前结束了工单，沿用现有停止与静默确认流程。
           this.control({ opId: key('threadClosed', opId, row.id), id: row.id, action: 'cancel' })
         }
       }
@@ -2547,7 +2532,6 @@ export class Domain {
       policyVersion: candidate.policyVersion,
       triggerIds: validTriggers.map(t => t.id),
     }
-    // 内部评估使用独立事件，原 Thread 的 Eval 留给 finishAssessment 裁决。
     const eventId = key('assessment', evalId)
     this.saveEventRecord({
       id: eventId, workspace: first.workspace, source: 'assessment',
@@ -2746,7 +2730,6 @@ export class Domain {
       }
 
       if (precheckChannel) {
-        // Engine.evaluateDue batches the pending triggers of this thread.
       } else if (targetRouter) {
         this.store.enqueueOutbox({
           id: key('slow-event', eventId),
@@ -2823,7 +2806,6 @@ export class Domain {
               waitReason:'正在启动，收到执行句柄后停止并确认静默'})
             return ticketId
           }
-          // No request has left the Coordinator. Invalidate the pending checkout.
           this.store.releaseLease(row.id)
           if (row.activeAssignmentId) this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
         }
@@ -2901,11 +2883,6 @@ export class Domain {
     })
   }
 
-  /**
-   * 同一条异步事件的唯一入口。只接受仍绑定该 ticket、assignment、generation 的回调。
-   * live_read 的可观察失败进入 failed；写或独占进入 needs_reconcile。进程已退出且非写入时回到 queued。
-   * 429 仍由 recordRateLimit / finishRateLimit 处理，这里不把它记成失败。
-   */
   observeWorkerEvent(event: WorkerAsyncEvent): TicketView | undefined {
     if (event.kind === 'rate_limit') return this.get(event.ticketId)
     return this.store.atomic(() => {
@@ -3773,7 +3750,6 @@ export class Domain {
   private async prepareExecution(ctx: LaunchContext, row: TicketIndexRow): Promise<LaunchContext> {
     const manager = this.workspaces
     if (manager && row.role === 'reviewer' && this.getEventRecord(row.eventId)?.source === 'event') {
-      // A read-only precheck is still useful without Git. In that case no trial can use this report.
       const base = await manager.trialBase(row.workspaceDir, this.settings.verification).catch(() => undefined)
       if (base) this.store.saveDoc('review_base', ctx.launchAttemptId, base)
     }
@@ -3857,7 +3833,6 @@ export class Domain {
     const errors: { ticketId: string; message: string }[] = []
 
     const candidates = this.selectRunnable().filter(candidate => !poolFilter || candidate.poolKey === poolFilter)
-    // 每次 beginLaunch 在事务内复查该 Ticket 的退避与并发槽。
     const executorFor = (pool: PoolKey) => adapters[this.settings.pools[pool].adapter] ?? adapters.memory
     const executors = new Set(candidates.map(candidate => executorFor(candidate.poolKey)))
     await Promise.all([...executors].map(async executor => {

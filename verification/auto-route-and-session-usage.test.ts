@@ -1,4 +1,4 @@
-/** @author Pjh 自动路由门控（Policy）、双宿主 Hook 安装与隔离执行、多路复用非阻塞 sa_wait 与会话级 Token 分账 E2E 测试。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb, spawn } from 'node:child_process'
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -108,7 +108,6 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
     await coordinator.start()
 
     try {
-      // 默认不接管，仅在本次临时 HOME 开启路由
       assert.equal(coordinator.domain.getAutoRoutePolicy().defaultMode, 'passthrough')
       await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
       const defaultPrompt = await runHookSubprocess(
@@ -138,12 +137,10 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
       assert.equal(passPrompt.code, 0)
       assert.deepEqual(JSON.parse(passPrompt.stdout), {})
 
-      // 2) CLI 在线切换开启 + 查询 Policy
       await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
       const { stdout: policyOut } = await execFile(CLI_BIN, ['policy', '--home', homeDir], { encoding: 'utf8' })
       assert.equal(JSON.parse(policyOut).policy.defaultMode, 'auto-route')
 
-      // 3) Antigravity anti-env-pollution: 父环境带 ANTIGRAVITY_LS_ADDRESS 但 transcriptPath 在 antigravity-cli，且 workspacePaths=[] -> agy-cli + sa:no-workspace
       const agyCliPrompt = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
@@ -161,14 +158,12 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
       assert.ok(injectedText.includes(`workspace="${NO_WORKSPACE}"`))
       assert.ok(injectedText.includes('clientSessionId="conv-cli-nows"'))
 
-      // invocationNum === 1 时不重复注入
       const inv1 = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         { conversationId: 'conv-cli-nows', invocationNum: 1, lastUserInput: '总结一下', workspacePaths: [] },
       )
       assert.deepEqual(JSON.parse(inv1.stdout), {})
 
-      // 4) PreToolUse 守卫：写工作区拦截（AGY deny / Codex block），放行 super-agent MCP / 只读 / 会话 artifact / 纯只读 Shell，拦拼接写
       const denyAgyWrite = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
         {
@@ -223,7 +218,6 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
       )
       assert.deepEqual(JSON.parse(allowReadShell.stdout), {})
 
-      // Artifact 白名单测试（含 agy-cli）
       const guardArt = evaluatePreToolGuard({
         toolName: 'write_to_file',
         toolArgs: { TargetFile: join(dir, 'home-fake', '.gemini', 'antigravity-cli', 'brain', 'sess-art', 'plan.md') },
@@ -234,7 +228,6 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
       })
       assert.equal(guardArt.allow, true)
 
-      // 5) Worker 四层豁免：首轮 [Super Agent Worker Assignment] 自登记 worker-claims，后续 PreToolUse 必须放行
       const workerPrompt = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
@@ -256,7 +249,6 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
       )
       assert.equal(JSON.parse(workerToolAfterClaim.stdout).decision, 'allow')
 
-      // 6) 对话内 /sa off 秒切
       const slashOff = await runHookSubprocess(
         ['--host', 'codex', '--event', 'UserPromptSubmit', '--home', homeDir],
         { session_id: 'thr-codex-1', cwd: workspace, prompt: '/sa off' },
@@ -267,7 +259,6 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
       await coordinator.stop()
     }
 
-    // 7) 守护离线态：即便磁盘仍为 auto-route，Hook 也必须 Fail-Open 放行，且 `super-agent off` 可离线切换
     await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
     const offlineWrite = await runHookSubprocess(
       ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
@@ -342,13 +333,11 @@ test('3. 多路复用桥接并发飞行：sa_wait 挂起期间不阻塞同桥接
       const ticket = submitRes.result.structuredContent.tickets[0]
       assert.equal(ticket.clientSessionId, 'real-tab-1')
 
-      // 挂起 sa_wait 10s，同时在同桥接并发发 sa_status 并模拟 Worker 完工，验证绝不死锁且立即唤醒
       const waitPromise = sendRpc(3, 'tools/call', {
         name: 'sa_wait',
         arguments: { ticketIds: [ticket.id], timeoutMs: 10_000, surface: 'agy-app', clientSessionId: 'real-tab-1' },
       })
 
-      // 传入另一个窗口 clientSessionId='real-tab-2' 验证多路复用动态切换不撞 assertChannelConsistent
       const statusWhileWaiting = await sendRpc(4, 'tools/call', {
         name: 'sa_status',
         arguments: { surface: 'agy-app', clientSessionId: 'real-tab-2', all: true },
@@ -385,7 +374,6 @@ test('3. 多路复用桥接并发飞行：sa_wait 挂起期间不阻塞同桥接
 
 test('4. 双宿主转录 Token 采集与会前基线扣除、Router/Worker 严格两分账无重计', async () => {
   await withTempDir(async dir => {
-    // 验证 Codex rollout 尾部逆向解析：取最后一条 total_token_usage（不累加多行、不二次叠加 cached_input_tokens）
     const rolloutPath = join(dir, 'rollout-codex-test.jsonl')
     writeFileSync(rolloutPath, [
       JSON.stringify({
@@ -406,7 +394,6 @@ test('4. 双宿主转录 Token 采集与会前基线扣除、Router/Worker 严�
     assert.equal(codexUsage.outputTokens, 300)
     assert.equal(codexUsage.totalTokens, 2800)
 
-    // 验证 AGY transcript 增量字节游标（包含半行并发保护）
     const agyTranscriptPath = join(dir, 'agy-transcript.jsonl')
     writeFileSync(agyTranscriptPath, `${JSON.stringify({ step_index: 1, input_tokens: 100, cache_read_tokens: 400, output_tokens: 50, created_at: '2026-12-11T08:00:00Z' })}\n{"step_index":2,"in`)
     const uPart1 = readAgyTranscriptUsage({ transcriptPath: agyTranscriptPath, source: 'agy-app' })!
@@ -420,7 +407,6 @@ test('4. 双宿主转录 Token 采集与会前基线扣除、Router/Worker 严�
     assert.equal(uPart2.inputTokens, 650)
     assert.equal(uPart2.totalTokens, 725)
 
-    // 验证基线扣除 + 两分账总和严格可加（Router 自身 + Worker 池 = totalTokenUsage）
     const homeDir = join(dir, 'home')
     const workspace = join(dir, 'repo-acct')
     mkdirSync(workspace, { recursive: true })
@@ -435,7 +421,6 @@ test('4. 双宿主转录 Token 采集与会前基线扣除、Router/Worker 严�
         payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 500, total_tokens: 10500 } } },
       })}\n`)
 
-      // 首次心跳视为中途切入：记录基线 10500 -> 自身净增 0
       const hb1 = await fetch(`http://127.0.0.1:${coordinator.port}/router/heartbeat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
@@ -443,7 +428,6 @@ test('4. 双宿主转录 Token 采集与会前基线扣除、Router/Worker 严�
       })
       assert.equal(hb1.status, 200)
 
-      // 之后该 Router 会话消耗 1200 新 Token
       writeFileSync(routerRollout, [
         JSON.stringify({
           timestamp: '2026-12-11T08:00:00Z',
@@ -556,12 +540,10 @@ test('5. Coordinator 重启后桥接自动重连并下发 list_changed 通知，
       assert.equal(getBefore.error, undefined)
       assert.equal(getBefore.result.structuredContent.policy.defaultMode, 'passthrough')
 
-      // 模拟 Coordinator 升级重启，旧 Mcp-Session-Id 失效并返回 404
       await coordinator.stop()
       coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() }, coalesceMs: 40 })
       await coordinator.start()
 
-      // 并发触发 404 重连，验证单飞仅发送一次 tools/resources list_changed 且 sa_policy 调用成功
       const [setRes, statusRes] = await Promise.all([
         sendRpc(3, 'tools/call', { name: 'sa_policy', arguments: { opId: 'pol-reconnect-1', action: 'set', defaultMode: 'passthrough' } }),
         sendRpc(4, 'tools/call', { name: 'sa_status', arguments: { all: true } }),
@@ -699,14 +681,12 @@ test('7. /router/heartbeat 仅在 active 发话时顺风车回投 pending Outbox
         }),
       })
 
-      // SessionStart (idle) 不应提前吃掉 pending Outbox
       await runHookSubprocess(
         ['--host', 'agy', '--event', 'SessionStart', '--home', homeDir],
         { conversationId: clientSessionId, workspacePaths: [workspace], transcriptPath },
       )
       assert.ok(coordinator.domain.store.listOutbox('pending').length >= 1, 'SessionStart 不得消费 pending Outbox')
 
-      // 用户下一次实际发话 (PreInvocation, invocationNum=0) 顺风车回投 Outbox
       const activeHook = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
@@ -723,7 +703,6 @@ test('7. /router/heartbeat 仅在 active 发话时顺风车回投 pending Outbox
       assert.ok(directive.includes(ticket.id), '应映射人类可读工单号')
       assert.equal(coordinator.domain.store.listOutbox('pending').length, 0, 'active 心跳应原子标为 sent')
 
-      // 再次发话不应重复投递
       const secondHook = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
@@ -837,7 +816,6 @@ test('9. super-agent worker-progress / worker-report CLI 真实入口与 SSRF �
       const ticket = ((await submitRes.json()) as { result: { structuredContent: { tickets: Array<{ id: string; assignmentId: string }> } } }).result.structuredContent.tickets[0]!
       const tokenPath = coordinator.domain.workerTokenPathFor(ticket.id, ticket.assignmentId, 1)
 
-      // 拒绝非环回 URL
       await assert.rejects(
         () => execFile(CLI_BIN, ['worker-report', '--token-file', tokenPath, '--url', 'https://example.com/mcp/worker', '--summary', 'bad'], { encoding: 'utf8' }),
         /仅允许本机环回地址/,

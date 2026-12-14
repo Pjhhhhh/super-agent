@@ -1,4 +1,3 @@
-/** Opt-in macOS protocol test. Only the installed Codex binary and a loopback fixture are used. */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'

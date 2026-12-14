@@ -1,4 +1,4 @@
-/** @author Pjh 父子工单持久化关系、权限单调收敛校验与调度元数据。 */
+/** @author Pjh */
 import { isNoWorkspace, type AccessMode, type GitDeliveryMode, type TicketStatus } from './contracts.ts'
 import { isPathInsideOrSame } from './paths.ts'
 import type { Store, TicketIndexRow } from './store.ts'

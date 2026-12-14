@@ -1,6 +1,6 @@
 # Assignment 与 Policy 联合修复规格
 
-**本机修复规格，已部分实现。** 本批在隔离分支修复了 12 个反例，未部署到正式 Mac。本机同入口换窗已按工单前台版本核对。跨账号可见范围和远端失联仍待验证。[总方案](LOCAL-RELIABILITY-PLAN.md)说明范围和顺序，[验收记录](LOCAL-ACCEPTANCE.md)列出 A/01 到 E/12 的重放证据。领域名称沿用 [GLOSSARY.md](../GLOSSARY.md)，状态值沿用 [contracts.ts](../src/contracts.ts)。
+**本机并发执行、授权与回投的权威规格。** 本文档定义跨端接管、执行生命周期、分级投递证据与持久冷却约束；领域名称沿用 [GLOSSARY.md](../GLOSSARY.md)，状态与能力契约沿用 [contracts.ts](../src/contracts.ts)。[本机方案](LOCAL-RELIABILITY-PLAN.md)说明范围与边界，[验收记录](LOCAL-ACCEPTANCE.md)列出 A/01 到 E/12 与全量回归证据。
 
 **上一轮仍可能写入时，任何入口都不能在同一范围启动新的写入执行。** 宿主确认完成、项目验收通过、前台收到结果分别取证。任一处证据缺失，界面显示缺少的事实和仍被占用的资源。
 
@@ -33,7 +33,7 @@
 - **输入与审批**。每次追加保存 Input、目标版本和投递尝试编号。每次人工答复绑定 Attention、原生请求编号、连接代次和过期条件。执行代次、要求版本、连接代次和前台接管代次分别判断。
 - **环境与产物**。保存逻辑项目目录、真实仓库、实际 worktree、基线提交、依赖报告及验收配置版本。回执只引用获准证据，不携带凭据。无目录会话使用 `sa:no-workspace`，只允许 `live_read` 与 `local_only`，不分配物理目录租约。
 
-以上是需要证明的事实，尚未决定新增字段或表。现有 `DeliveryAck.accepted` 只支持证明宿主是否接受投递。现有 `QuiescenceState` 使用布尔值，无法靠缺失的 adapter 或错误文案证明静默。
+以上约束已落地为 `contracts.ts` 的 `ExecutorCapabilities`、`DeliveryAck.unavailable`、`WorkerAsyncEvent`，以及 `DeliveryLedger`（6 级 `DeliveryProof` 与逐条 `SAVEPOINT` 审计）、`ExecutionAdmission`（按 `(adapter, account, model)` 键持久冷却与单次降级）、`escalateFollow` 与 `trackLifecycle` 契约。缺失自适应历史证据的行仍按未知处理，不得推断已静默或已送达。
 
 ## 2. 执行生命周期
 
@@ -165,4 +165,4 @@ T-10 对应先报告、稍后才静默。T-11 对应执行已结束、回调丢�
 
 复用现有 [Executor 契约](../src/contracts.ts)、[领域状态](../src/domain.ts)和 [Store](../src/store.ts)，不修改 `vendor/deepseek/core/`。新字段设计应兼容旧记录。先在账本副本验证升级与回退，缺少历史信息的行按未知处理，不推断已停止、已审批或已送达。
 
-第一批已覆盖 A/01–E/12 的隔离重放。经实际入口补测被拒路径和允许路径，检查进程、租约、输入、证据与投递数量。全部通过也只表示具备继续隔离验证的条件，正式启用另行处理。
+全量隔离回归已覆盖 A/01–E/12 反例、全生命周期崩溃矩阵及三端能力契约。经实际入口补测被拒路径和允许路径，检查进程、租约、输入、证据与投递数量；正式生产环境的自动路由启用仍需用户显式切换。

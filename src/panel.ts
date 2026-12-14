@@ -1,4 +1,4 @@
-/** @author Pjh ui://super-agent/panel.html 单文件 MCP App 看板（SEP-1865，零外链，默认 CSP default-src 'none'）。 */
+/** @author Pjh */
 
 const PANEL_STYLE = `
 :root {

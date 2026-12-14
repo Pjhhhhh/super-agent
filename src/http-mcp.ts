@@ -1,4 +1,4 @@
-/** @author Pjh 单例 Coordinator 环回 Streamable HTTP MCP 服务端、双端点鉴权、2 秒防抖合并与守护进程生命周期。 */
+/** @author Pjh */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { chmodSync, realpathSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -1506,10 +1506,13 @@ export class CoordinatorServer {
     return summary
   }
 
+  private verificationPhaseKey(phase: 'running' | 'verifying', assignmentId: string, generation: number): string {
+    return `${phase}:${this.assignmentKey(assignmentId, generation)}`
+  }
+
   private verifyResult(id: string, assignmentId: string, generation: number,
     status: 'running' | 'verifying', work: () => Promise<TicketView | undefined>): Promise<TicketView | undefined> {
-    // A native report must not wait for an earlier missing-callback probe.
-    const key = status + ':' + this.assignmentKey(assignmentId, generation)
+    const key = this.verificationPhaseKey(status, assignmentId, generation)
     const active = this.pendingVerifications.get(key)
     if (active) return active
     const pending = Promise.resolve().then(work).catch(error => {
@@ -1543,7 +1546,7 @@ export class CoordinatorServer {
       const handle = this.domain.store.getWorkerHandle(row.activeAssignmentId)
       if (!handle || this.stopped || handle.generation !== row.activeGeneration) continue
       const {assignmentId,generation} = handle
-      if (this.pendingVerifications.has(row.status + ':' + this.assignmentKey(assignmentId, generation))) continue
+      if (this.pendingVerifications.has(this.verificationPhaseKey(row.status, assignmentId, generation))) continue
       const adapter = this.adapters[handle.adapter]
       if (row.status === 'running' && (!adapter?.capabilities?.canCollectMissedResult || !adapter.collectMissedResult)) continue
       checks.push(this.verifyResult(row.id, assignmentId, generation, row.status, async () => {
@@ -2820,6 +2823,11 @@ export class CoordinatorServer {
     }
   }
 
+  private resolveBoundForegroundHolder(session: RouterSession, channel: ChannelContext | undefined): ChannelContext | undefined {
+    const isSurfaceOnlyFilter = channel?.clientSessionId === session.id && !session.defaultWorkspace
+    return isSurfaceOnlyFilter ? undefined : channel
+  }
+
   private async executeRouterTool(session: RouterSession, params: Record<string, unknown>, req?: IncomingMessage) {
     const name = typeof params.name === 'string' ? params.name : ''
     const args = asObj(params.arguments)
@@ -2837,8 +2845,7 @@ export class CoordinatorServer {
       if (session.workspaceBound && session.defaultWorkspace && (!id || !this.domain.canReadReference(id, session.defaultWorkspace, channel))) {
         throw new Error('目标不属于当前工作区')
       }
-      // A surface filter alone is not a binding to a real foreground window.
-      const holder = channel?.clientSessionId === session.id && !session.defaultWorkspace ? undefined : channel
+      const holder = this.resolveBoundForegroundHolder(session, channel)
       if (id) this.checkForeground(id, holder, args.foregroundRevision)
       else if (channel && name === 'sa_subscribe') throw new Error('前台退订必须指定工单')
     }

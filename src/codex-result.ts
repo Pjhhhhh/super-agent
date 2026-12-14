@@ -5,7 +5,6 @@ import { execFileSync } from 'node:child_process'
 import type { Domain, ReportInput } from './domain.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 
-// Only a matching terminal event can recover a lost read-only callback.
 export function readCodexFinal(threadId: string, turnId: string, home = process.env.CODEX_HOME || join(homedir(), '.codex')) {
   const path = resolveCodexRolloutPath({threadId, codexHomeDir: home})
   if (!path || !turnId) return null

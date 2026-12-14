@@ -1,4 +1,4 @@
-/** @author Pjh 按 AccessMode 生成 per-assignment macOS Seatbelt (SBPL) 策略并封装 /usr/bin/sandbox-exec 执行。 */
+/** @author Pjh */
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -66,9 +66,6 @@ function assertSafePathInput(rawPath: string, label: string): string {
   return trimmed
 }
 
-/**
- * 将路径解析为 macOS Seatbelt 内核匹配的规范实路径（对尚未创建的末级文件回溯最近已存在祖先目录）。
- */
 export function canonicalizeSandboxPath(targetPath: string, label = '路径'): string {
   const abs = resolve(assertSafePathInput(targetPath, label))
   if (existsSync(abs)) {
@@ -163,12 +160,6 @@ export function buildCodexHostGuardProfile(options: CodexHostGuardOptions): Code
   }
 }
 
-/**
- * 为单次 Assignment 生成最小权限 macOS Seatbelt SBPL 策略：
- * - 默认拒绝所有文件系统写入；
- * - 仅在 write 模式下放行 workspaceDir 与必要 repoCommonDir；
- * - 末尾显式阻断读取/写入 $SUPER_AGENT_HOME/auth.token 及其他敏感守护状态文件。
- */
 export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltProfile {
   const workspaceDir = canonicalizeSandboxPath(options.workspaceDir, 'workspaceDir')
   const repoCommonDir = options.repoCommonDir?.trim()

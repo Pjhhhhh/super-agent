@@ -1,4 +1,4 @@
-/** @author Pjh 读取并校验本机 ~/.config/super-agent/settings.json，缺省时回退开源继承默认配置。 */
+/** @author Pjh */
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'

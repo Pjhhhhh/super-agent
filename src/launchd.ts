@@ -1,4 +1,4 @@
-/** @author Pjh 生成并按需安装 macOS 用户级 launchd 常驻与定时探活 plist。 */
+/** @author Pjh */
 import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'

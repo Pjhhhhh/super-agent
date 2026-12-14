@@ -1,4 +1,4 @@
-/** @author Pjh 目标 14/15/17：多模型协同路由与预算降级、隐私防泄漏 canary 审计与长程联合验收。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'

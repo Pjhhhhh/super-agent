@@ -23,7 +23,7 @@ _Avoid_: 会话流、聊天窗口
 _Avoid_: 回调地址、输出端
 
 **Policy**:
-控制谁可发起工作、命中哪些评估规则以及启用何种接受模式的版本化规则集，修改策略版本不撤销既有 **Mandate**。在本地三端入口（`source:local`：`agy-app`、`agy-cli`、`codex-cli`）下，`Policy` 同时承载版本化的自动路由门控（`Auto-Route Gate`，含默认路由策略与按接入端 `inherit | auto-route | passthrough` 覆盖），仅决定前台宿主新发话是否默认进入只读 **Router** 发起 **Eval**（与暂停待处理评估的 `Policy.paused` 严格区分），切换门控不撤销既有 **Mandate**，也不阻塞显式 `sa_submit`。`/direct` 单回合免检仅签发临时回合租约，不改变 `Policy` 版本。
+控制谁可发起工作、命中哪些评估规则以及启用何种接受模式的版本化规则集，修改策略版本不撤销既有 **Mandate**。在本地三端入口（`source:local`：`agy-app`、`agy-cli`、`codex-cli`）下，`Policy` 同时承载版本化的自动路由门控（`Auto-Route Gate`，含默认 `passthrough` 与按接入端 `inherit | auto-route | passthrough` 覆盖），仅决定前台宿主新发话是否默认进入只读 **Router** 发起 **Eval**（与暂停待处理评估的 `Policy.paused` 严格区分），切换门控不撤销既有 **Mandate**，也不阻塞显式 `sa_submit`。`/direct` 单回合免检仅签发临时回合租约，不改变 `Policy` 版本。
 _Avoid_: 全局开关、权限表
 
 **Eval**:
@@ -41,7 +41,7 @@ _Avoid_: 执行令牌、权限票据
 ### 工单、订阅与调度
 
 **Ticket**:
-持有一份 **Mandate** 与关联 **Channel** 的可调度工作单元，拥有独立编号、依赖关系与全周期证据。支持父子工单层级（中文统一称“子工单”，权限单调收敛并随父暂停/取消级联；外部 MCP/CLI 兼容名 `sa_spawn_subtask` / `spawn-subtask`）。
+持有一份 **Mandate** 与关联 **Channel** 的可调度工作单元，拥有独立编号、依赖关系与全周期证据。支持父子工单层级（中文统一称“子工单”，权限单调收敛并随父暂停/取消级联，子工单全部完成后父工单自动重入验收；外部 MCP/CLI 兼容名 `sa_spawn_subtask` / `spawn-subtask`）。
 _Avoid_: 任务、子任务、Job
 
 **Subscription**:

@@ -113,7 +113,6 @@ export async function listenInbox(options: Options): Promise<void> {
       if (connection && await subscribe(connection, options, displayed, () => { backoff = 150 })) return
     } catch (error) {
       if (options.signal.aborted) return
-      // A busy foreground or dropped loopback connection should retry instead of exiting a resident inbox.
       const retryable = (error instanceof TypeError && error.cause)
         || (!options.once && error instanceof ForegroundBusyError)
       if (!retryable) throw error
@@ -134,7 +133,6 @@ export interface CodexForeground {
   waitForCompletion(threadId: string, turnId: string): Promise<void>
 }
 
-// The caller owns this initialized read-only Router connection. Never resume an arbitrary worker.
 export function codexInboxDisplay(host: CodexForeground, threadId: string, workspace: string) {
   const read = async () => {
     const { thread } = await host.request<{

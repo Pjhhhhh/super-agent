@@ -1,4 +1,4 @@
-/** @author Pjh 四角色多模型路由、复杂度分级、预算守卫与失败降级选择（零付费模型代号硬编码）。 */
+/** @author Pjh */
 import {
   isPoolKey, type AgentRole, type RateLimitContext, type RateLimitDecision,
   type RateLimitEvidence, type ReasoningEffort, type RoleModel,
@@ -79,7 +79,6 @@ const COMPLEXITY_EFFORT: Readonly<Record<TaskComplexity, ReasoningEffort>> = {
   complex: 'high',
 }
 
-/** 根据角色、任务复杂度、已耗 Token 预算与失败次数选择实际模型配置；预算超限直接阻断。 */
 export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision {
   if (req.failure?.kind === 'rate_limit') {
     const rateLimit = decideRateLimit(req, req.failure)

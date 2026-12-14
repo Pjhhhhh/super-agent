@@ -1,4 +1,3 @@
-/** Offline scheduling experiment. No real accounts, model API, git, network or desktop. */
 import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import { performance } from 'node:perf_hooks'
@@ -55,8 +54,6 @@ export async function replay(strategy: Strategy, waves = 5) {
   const startedAt = performance.now()
   try {
     for (let wave = 0; wave < waves; wave++) {
-      // Four simultaneous requests, two updates per request, one cancellation,
-      // and 47 chat/CI messages per burst. All strategies see the same order.
       arrival = performance.now()
       const jobs = toolMs.map((duration, i) => {
         const name = 'job-' + wave + '-' + i
@@ -118,7 +115,6 @@ export async function replay(strategy: Strategy, waves = 5) {
         assert.equal(domain.store.outbox.status(items[0]!.id), 'sent')
         ms.acknowledged.push(elapsed(arrival))
       }
-      // These are fixed scheduling choices, not predictions of prompt compliance.
       let foreground: Promise<void> | undefined
       const background: Promise<void>[] = []
       for (const job of jobs) {
@@ -156,8 +152,6 @@ export async function replay(strategy: Strategy, waves = 5) {
   } finally { relay.stop(); domain.close() }
 }
 
-// Feed one Thread in real elapsed time. New events while a candidate is being
-// evaluated remain pending until the next dispatch. One Decision can cover many Triggers.
 export async function batch(rate: number) {
   const { domain, memory, dispatch, finish } = fixture()
   const thread = 'github:benchmark/repo#1'
@@ -187,7 +181,6 @@ export async function batch(rate: number) {
       const id = tick.launched[0]!
       assert.equal(domain.get(id)?.role, 'router')
       const t = performance.now()
-      // Actually ingest arrivals during the running Eval, not after completion.
       while (n < rate && start + n * intervalMs < t + assessmentMs) {
         const delay = n * intervalMs - elapsed(start)
         if (delay > 0) await sleep(delay)

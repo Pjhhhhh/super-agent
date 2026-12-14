@@ -2,7 +2,7 @@
 
 ## 本机离线复验
 
-**三端保持直通。** 2026-12-13 UTC，`fix/sa-reliability` 基于 `f2caedd` 在隔离环境中复验。Node.js v24.14.0，SQLite 3.51.2。类型检查通过，常规回归 151/151，单独运行的原生协议测试 2/2。测试无真实账号、外发或付费操作。原设计按下列行为核验，完整标准保留在第 4 节。
+**三端保持直通（`passthrough`）。** 2026-12-14 UTC，`docs/sync-code-docs-and-diagram` 分支在隔离环境中完成全量复验。Node.js v24.14.0，SQLite 3.51.2。类型检查通过，`npm run verify:isolated` 221/221 通过（含 `live-defects-fix.test.ts`、`w1-w5-repair.test.ts` 与 `repo-invariants.test.ts`），单独运行的离线原生协议测试 2/2 通过（`Antigravity ACP Server 1.5.30` 与 `codex app-server`）。测试无真实账号、外发或付费操作。原设计按下列行为核验，完整标准保留在第 4 节。
 
 ### 原生回复与前台控制
 
@@ -77,44 +77,44 @@
 
 ## 2. 十二个已重放的反例
 
-每个场景使用独立的 `Domain`、SQLite `:memory:` 账本和 `InMemoryExecutorAdapter`。用可控的启动返回、进程静默、输入确认和断线时机复现。C 组直接驱动 `OutboxRelay`。写入与远端权限均为合成场景。下表保留修复前的观察和完整目标，当前回归结论见页首。
+每个场景使用独立的 `Domain`、SQLite `:memory:` 账本和 `InMemoryExecutorAdapter`。用可控的启动返回、进程静默、输入确认和断线时机复现。C 组直接驱动 `OutboxRelay`。写入与远端权限均为合成场景。下表保留反例触发条件、通过判据与对应实现符号。
 
 ### A 组　执行状态与授权
 
 | 编号 | 触发步骤 | 修复前观察 | 通过条件 | 主要位置 |
 |---|---|---|---|---|
-| A/01 | 让写入启动请求发出后丢失宿主回包。依次执行 `reconcile(retry)`、`pause`、`resume`，再恢复替身启动。 | `retry` 被拒绝。随后普通 `pause` 将工单置为 `paused`，`resume` 又能将其排队并启动第二代。原租约被第 2 代覆盖，`dirty=false`。 | 结果不明时所有普通恢复路径都被拒绝。只有 Coordinator 完成原代次对账后，才能取消或按原意图重排。原租约和脏状态不会被新代次覆盖。 | `src/domain.ts:1334-1339,2002-2070,2670-2740`，`src/http-mcp.ts:2367-2380`，`src/store.ts:869-875` |
-| A/02 | 正在运行的写入 Worker 发起 `question` Attention，标记工作树干净。保持执行端活跃，回答问题后立即调度。 | 等待时租约数已为 0。答复后原执行仍未静默，第 2 代已经运行。 | 写入 Worker 仍活跃时保留租约。答复只能投递给有效原请求。需要换代时必须先确认原执行静默。 | `src/domain.ts:2188-2259,2264-2340` |
-| A/03 | Worker 创建 `approval` Attention。未回答时标记模拟进程退出，再提交 `ready` 报告。 | 工单变为 `completed`，Attention 仍为 `pending`。 | 未决 Attention 阻止完成。审批必须明确结束、过期或撤回。迟到回答不得作用于新代次。 | `src/domain.ts:2264-2375,2439-2565` |
-| A/04 | 返回一个 `agy-app` 句柄，但调用领域验收时不提供对应 adapter。 | 替身仍活跃，`verifyAndComplete` 按默认 `quiescent=true` 完成并释放租约。 | 缺少 adapter、连接查询失败、404 或证据冲突都表示未知。只有肯定的 Quiescence 事实可以释放执行占用。 | `src/domain.ts:2440-2453,2708-2740` |
+| A/01 | 让写入启动请求发出后丢失宿主回包。依次执行 `reconcile(retry)`、`pause`、`resume`，再恢复替身启动。 | `retry` 被拒绝。随后普通 `pause` 将工单置为 `paused`，`resume` 又能将其排队并启动第二代。原租约被第 2 代覆盖，`dirty=false`。 | 结果不明时所有普通恢复路径都被拒绝。只有 Coordinator 完成原代次对账后，才能取消或按原意图重排。原租约和脏状态不会被新代次覆盖。 | `src/domain.ts`（`control`, `reconcileStartup`, `needsReconcile`）、`src/http-mcp.ts`（`sa_control`）、`src/store.ts`（`acquireLease`） |
+| A/02 | 正在运行的写入 Worker 发起 `question` Attention，标记工作树干净。保持执行端活跃，回答问题后立即调度。 | 等待时租约数已为 0。答复后原执行仍未静默，第 2 代已经运行。 | 写入 Worker 仍活跃时保留租约。答复只能投递给有效原请求。需要换代时必须先确认原执行静默。 | `src/domain.ts`（`raiseAttention`, `resolveAttention`） |
+| A/03 | Worker 创建 `approval` Attention。未回答时标记模拟进程退出，再提交 `ready` 报告。 | 工单变为 `completed`，Attention 仍为 `pending`。 | 未决 Attention 阻止完成。审批必须明确结束、过期或撤回。迟到回答不得作用于新代次。 | `src/domain.ts`（`resolveAttention`, `submitReport`, `verifyAndComplete`） |
+| A/04 | 返回一个 `agy-app` 句柄，但调用领域验收时不提供对应 adapter。 | 替身仍活跃，`verifyAndComplete` 按默认 `quiescent=true` 完成并释放租约。 | 缺少 adapter、连接查询失败、404 或证据冲突都表示未知。只有肯定的 Quiescence 事实可以释放执行占用。 | `src/domain.ts`（`verifyAndComplete`, `needsReconcile`） |
 
 ### B 组　输入、版本与来源
 
 | 编号 | 触发步骤 | 修复前观察 | 通过条件 | 主要位置 |
 |---|---|---|---|---|
-| B/05 | 已订阅的 `write`、`push_pr` 工单先暂停。随后按轮询路径的字段模拟允许作者的评论。 | `fast_path_direct` 把暂停工单改为 `queued`。调度后启动数为 2，仍保留 `push_pr`。评论进入新指令，未实际推送。 | 评论只证明来源和 Thread 归属。暂停状态不自动恢复，恢复需有明确意图，写入和外发只能使用有效授权。评论仍可查。 | `src/source-poller.ts:232-242`，`src/domain.ts:1122-1131,1942-1966` |
-| B/06 | 替身以同一轮编号接收第 2 版。领域入口先交第 1 版报告，再模拟 HTTP 缺省版本规则，重交同一旧摘要。 | 明确提交第 1 版仍为 `running`。按当前句柄版本代填第 2 版后可进入 `completed`。 | 报告必须证明实际处理的 Input 和版本。仅有当前句柄、同一 `turnId` 或缺省版本不能完成新要求。 | `src/adapters/codex-app-server.ts:1351-1364`，`src/http-mcp.ts:2526-2535`，`src/domain.ts:1592-1598,2357-2375`，`src/codex-result.ts:47-51` |
-| B/07 | 同目录、同会话复用 `opId`，第二次改变标题和要求。 | 第二次复用第一张工单，没有报意图冲突。 | 同号同意图幂等。规范化意图不一致时明确报冲突，原工单保持不变。 | `src/domain.ts:372-383,795-830` |
-| B/08 | Assignment、代次和摘要都正确，但报告带不同 `threadId`。 | 领域入口仍可完成。不据此推断外部调用者可以通过 HTTP 指定线程。 | 显式线程、会话或连接归属冲突时拒绝完成，并只保存为过期或待核对证据。 | `src/domain.ts:2357-2375,2604-2614` |
+| B/05 | 已订阅的 `write`、`push_pr` 工单先暂停。随后按轮询路径的字段模拟允许作者的评论。 | `fast_path_direct` 把暂停工单改为 `queued`。调度后启动数为 2，仍保留 `push_pr`。评论进入新指令，未实际推送。 | 评论只证明来源和 Thread 归属。暂停状态不自动恢复，恢复需有明确意图，写入和外发只能使用有效授权。评论仍可查。 | `src/source-poller.ts`（`pollOnce`）、`src/domain.ts`（`ingestTrigger`, `follow`） |
+| B/06 | 替身以同一轮编号接收第 2 版。领域入口先交第 1 版报告，再模拟 HTTP 缺省版本规则，重交同一旧摘要。 | 明确提交第 1 版仍为 `running`。按当前句柄版本代填第 2 版后可进入 `completed`。 | 报告必须证明实际处理的 Input 和版本。仅有当前句柄、同一 `turnId` 或缺省版本不能完成新要求。 | `src/adapters/codex-app-server.ts`（`collectMissedResult`）、`src/http-mcp.ts`（`sa_worker_report`）、`src/domain.ts`（`submitReport`）、`src/codex-result.ts` |
+| B/07 | 同目录、同会话复用 `opId`，第二次改变标题和要求。 | 第二次复用第一张工单，没有报意图冲突。 | 同号同意图幂等。规范化意图不一致时明确报冲突，原工单保持不变。 | `src/domain.ts`（`submit`, `assertSameIntent`） |
+| B/08 | Assignment、代次和摘要都正确，但报告带不同 `threadId`。 | 领域入口仍可完成。不据此推断外部调用者可以通过 HTTP 指定线程。 | 显式线程、会话或连接归属冲突时拒绝完成，并只保存为过期或待核对证据。 | `src/domain.ts`（`submitReport`, `verifyAndComplete`） |
 
 ### C 组　回执、接管与可见范围
 
 | 编号 | 触发步骤 | 修复前观察 | 通过条件 | 主要位置 |
 |---|---|---|---|---|
-| C/09 | SSE 客户端第一次写出时断开。随后同会话执行心跳。 | 第一次尝试后 Outbox 已为 `sent`，心跳取回 0 条。 | 发送尝试、接收确认和用户已读分别记录。写出失败或确认缺失时可以用同一投递编号重试。 | `src/store.ts:508-527`，`src/outbox-relay.ts:84-106,118-146` |
-| C/10 | 两个工作区使用相同入口和会话名，各有一条回执。直接调用中继的 `consumeForHeartbeat`。 | 一次领取 A、B 两条，未做真实跨账号访问。 | Channel 归属必须同时检查入口、会话和规范化实际工作区。旧窗口、同名窗口和无编号通知不能越权领取。 | `src/store.ts:512-527`，`src/http-mcp.ts:1966-2048` |
+| C/09 | SSE 客户端第一次写出时断开。随后同会话执行心跳。 | 第一次尝试后 Outbox 已为 `sent`，心跳取回 0 条。 | 发送尝试、接收确认和用户已读分别记录。写出失败或确认缺失时可以用同一投递编号重试。 | `src/store.ts`（`OutboxScope`）、`src/outbox-relay.ts`、`src/delivery-ledger.ts` |
+| C/10 | 两个工作区使用相同入口和会话名，各有一条回执。直接调用中继的 `consumeForHeartbeat`。 | 一次领取 A、B 两条，未做真实跨账号访问。 | Channel 归属必须同时检查入口、会话和规范化实际工作区。旧窗口、同名窗口和无编号通知不能越权领取。 | `src/store.ts`（`listOutboxForScope`）、`src/http-mcp.ts`（`/router/heartbeat`） |
 
 ### D 组　依赖和交付
 
 | 编号 | 触发步骤 | 修复前观察 | 通过条件 | 主要位置 |
 |---|---|---|---|---|
-| D/11 | B 带着 A 的 R1 启动。启动请求返回前追问 A，A 清空最新报告并准备 R2。 | B 的启动指令含 R1，但保存的依赖引用变成 `report:null`，B 仍能运行。 | Assignment 固定真实使用的 Report、基线提交、输入版本和工作区。上游重开不改写下游历史。交付前按失效规则重新核验。 | `src/domain.ts:489-496,1167-1216,1264-1279,1712-1719,2492-2504` |
+| D/11 | B 带着 A 的 R1 启动。启动请求返回前追问 A，A 清空最新报告并准备 R2。 | B 的启动指令含 R1，但保存的依赖引用变成 `report:null`，B 仍能运行。 | Assignment 固定真实使用的 Report、基线提交、输入版本和工作区。上游重开不改写下游历史。交付前按失效规则重新核验。 | `src/domain.ts`（`beginLaunch`, `saveWorkerHandle`, `verifyAndComplete`） |
 
 ### E 组　调度和控制传播
 
 | 编号 | 触发步骤 | 修复前观察 | 通过条件 | 主要位置 |
 |---|---|---|---|---|
-| E/12 | B 的启动长期阻塞。此时取消 A，再观察停止请求。 | A 先进入 `cancel_requested`，放行 B 前停止请求为 0 次，放行后为 1 次，A 最终 `cancelled`。 | 控制入口和慢启动隔离。A 的停止请求立即进入原 Executor。B 继续保持启动中，不阻塞 A 或其他池。 | `src/domain.ts:2808-2862,2903-2923`，`src/http-mcp.ts:1099-1114` |
+| E/12 | B 的启动长期阻塞。此时取消 A，再观察停止请求。 | A 先进入 `cancel_requested`，放行 B 前停止请求为 0 次，放行后为 1 次，A 最终 `cancelled`。 | 控制入口和慢启动隔离。A 的停止请求立即进入原 Executor。B 继续保持启动中，不阻塞 A 或其他池。 | `src/domain.ts`（`control`, `runControlTick`）、`src/http-mcp.ts`（`sa_control`） |
 
 复验先用原事件顺序证明修复生效，再做相反顺序和重复投递。至少补一条正常成功路径，防止通过拒绝全部操作掩盖问题。最后从真实 CLI、MCP 或宿主入口复验，逐项记录执行版本、入口、原始条件、实际回执、证据位置和结论。没有证据的项仍保留“待验”。
 
@@ -204,8 +204,6 @@ P0 表示未通过前不能扩大正式执行范围。P1 仍属于完整本机�
 本机确定性替身的实验结果见页首，真实模型的对照实验仍待验证。涉及付费或外部通信时先取得相应授权。
 
 ## 7. 复验与退出条件
-
-修复前基线首次运行通过 72/76 项。临时普通目录被外层 Git 仓库识别，测试用的 gh、tea 脚本继承了外层模块类型。隔开 Git 向上发现与 Node.js 包作用域后，同一份源码通过类型检查和 76/76 项测试。首次误建的两条测试工作树登记与同名临时分支已清理。
 
 在独立 worktree 运行 `npm run verify:isolated`。[隔离入口](../verification/isolated.mjs)在工作区 `.codex/tmp/` 创建独立目录，设置 `TMPDIR`、`TMP`、`TEMP`、`HOME`、`CODEX_HOME`、XDG 目录和 Git 配置。它限制 Git 向上查找，确认普通目录不属于外层仓库，显式声明 CommonJS 包范围，关闭桌面通知与 Git 交互提示，再依次执行 `npm run typecheck` 和 `npm run verify`。测试使用模拟宿主、真实环回 HTTP、Hook 与 CLI 子进程、本地 Git 和模拟托管接口。该入口不验证已登录模型、真实用户窗口或线上交付。
 

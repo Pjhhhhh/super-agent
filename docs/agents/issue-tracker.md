@@ -1,30 +1,15 @@
-# Issue tracker: Local Markdown
+# Issue Tracker: Local Markdown
 
-Issues and specs for this repo live as markdown files in `.scratch/`.
+本仓库的规格与工单文件存放在 `.scratch/`。
 
-## Conventions
+## 常规 Issue 约定
 
-- One feature per directory: `.scratch/<feature-slug>/`
-- The spec is `.scratch/<feature-slug>/spec.md`
-- Implementation issues are one file per ticket at `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01`, never a single combined tickets file
-- Triage state is recorded as a `Status:` line near the top of each issue file (see `triage-labels.md` for the role strings)
-- Comments and conversation history append to the bottom of the file under a `## Comments` heading
+- 每个特性目录为 `.scratch/<feature-slug>/`，规格文件为 `.scratch/<feature-slug>/spec.md`。
+- 拆分子工单按文件存放在 `.scratch/<feature-slug>/issues/<NN>-<slug>.md`（从 `01` 编号，不合并为单文件）。
+- 每个 Issue 顶部记录 `Status:`（标签见 [triage-labels.md](triage-labels.md)），讨论记录追加至文末 `## Comments`。
 
-## When a skill says "publish to the issue tracker"
+## Wayfinding 约定（`/wayfinder`）
 
-Create a new file under `.scratch/<feature-slug>/` (creating the directory if needed).
-
-## When a skill says "fetch the relevant ticket"
-
-Read the file at the referenced path. The user will normally pass the path or the issue number directly.
-
-## Wayfinding operations
-
-Used by `/wayfinder`. The **map** is a file with one **child** file per ticket.
-
-- **Map**: `.scratch/<effort>/map.md` (the Notes / Decisions-so-far / Fog body).
-- **Child ticket**: `.scratch/<effort>/issues/NN-<slug>.md`, numbered from `01`, with the question in the body. A `Type:` line records the ticket type (`research`/`prototype`/`grilling`/`task`); a `Status:` line records `claimed`/`resolved`.
-- **Blocking**: a `Blocked by: NN, NN` line near the top. A ticket is unblocked when every file it lists is `resolved`.
-- **Frontier**: scan `.scratch/<effort>/issues/` for files that are open, unblocked, and unclaimed; first by number wins.
-- **Claim**: set `Status: claimed` and save before any work.
-- **Resolve**: append the answer under an `## Answer` heading, set `Status: resolved`, then append a context pointer (gist + link) to the map's Decisions-so-far in `map.md`.
+- **Map**：`.scratch/<effort>/map.md`。
+- **Child ticket**：`.scratch/<effort>/issues/NN-<slug>.md`，顶部标注 `Type:`（`research`/`prototype`/`grilling`/`task`）、`Status:`（`claimed`/`resolved`）与可选 `Blocked by: NN, NN`。
+- **Claim / Resolve**：接单前先置 `Status: claimed`；完成后在 `## Answer` 写清结论，置 `Status: resolved`，并将摘要指针追加到 `map.md`。

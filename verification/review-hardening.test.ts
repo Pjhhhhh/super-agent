@@ -1,4 +1,4 @@
-/** @author Pjh 代码审查（725b2f9）修复回归测试：覆盖 P0/P1/P2 与半接线收口。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -110,7 +110,6 @@ test('审查修复 P0-2：/watchdog/explain 与 /router/delivery-audit 拒绝跨
   )
   assert.equal(allowExplain.status, 200)
 
-  // POST /router/foreground 带 workbenchIdentity 执行映射接管并返回非人工 systemTurn
   const mappedRes = await fetch(`http://127.0.0.1:${c.port}/router/foreground`, {
     method: 'POST',
     headers: { ...headers, 'Content-Type': 'application/json' },
@@ -130,7 +129,6 @@ test('审查修复 P0-2：/watchdog/explain 与 /router/delivery-audit 拒绝跨
   assert.equal(mapped.systemTurn.human, false)
   assert.equal(mapped.systemTurn.authorizesNewWork, false)
 
-  // MCP sa_diagnose 跨目录拒读
   const initRes = await fetch(`http://127.0.0.1:${c.port}/mcp`, {
     method: 'POST',
     headers: {
@@ -155,7 +153,6 @@ test('审查修复 P0-2：/watchdog/explain 与 /router/delivery-audit 拒绝跨
   const diagText = diagJson.error?.message ?? diagJson.result?.content?.[0]?.text ?? ''
   assert.match(diagText, /不属于当前工作区/)
 
-  // MCP sa_status 返回 subtaskTree
   const initA = await fetch(`http://127.0.0.1:${c.port}/mcp`, {
     method: 'POST',
     headers: {
@@ -196,26 +193,19 @@ test('审查修复 P1：A2A 角色防伪造/过期/取消、preauth 防覆盖、
 
   const future = '2027-06-01T00:00:00Z'
   const dlg = delegateA2A({ fromHome: homeA, toHome: homeB, opId: 'rv-a2a', scope: 'check', expiresAt: future })
-  // 发起方不能自 accept
   assert.throws(() => acceptA2A(homeA, homeB, dlg.id), /角色方向不匹配/)
-  // 接收方 accept → raise attention 后不能自 answer
   acceptA2A(homeB, homeA, dlg.id)
   reportA2AProgress(homeB, homeA, dlg.id, 'working')
   raiseA2AAttention(homeB, homeA, dlg.id, 'confirm?')
   assert.throws(() => answerA2AAttention(homeB, homeA, dlg.id, 'self-yes'), /角色方向不匹配/)
-  // 过期阻断
   assert.throws(() => answerA2AAttention(homeA, homeB, dlg.id, 'late', '2028-01-01T00:00:00Z'), /已过期/)
   answerA2AAttention(homeA, homeB, dlg.id, 'ok')
-  // 发起方不能自 complete
   assert.throws(() => completeA2A(homeA, homeB, dlg.id, 'fake', 'report:1'), /角色方向不匹配/)
-  // cancelA2A
   assert.equal(cancelA2A(homeA, homeB, dlg.id).status, 'cancelled')
 
-  // preauth 禁止同名覆盖重置额度
   grantTrialPreauth(cA.domain.store, { id: 'no-overwrite', workspace: ws, allowedSources: ['ci'], maxTrials: 1, expiresAt: future })
   assert.throws(() => grantTrialPreauth(cA.domain.store, { id: 'no-overwrite', workspace: ws, allowedSources: ['ci'], maxTrials: 5, expiresAt: future }), /已存在/)
 
-  // Watchdog 策略调整动态生效 + T-1 不再误掩盖 T-10 worktree
   const [t1] = cA.domain.submit({ opId: 'rv-t1', workspace: ws, channel: { surface: 'codex-cli', clientSessionId: 's1' }, message: 'm', tasks: [{ title: 't1', instructions: 'do', mode: 'live_read', role: 'reviewer' }] })
   assert.equal(t1!.id, 'T-01')
   mkdirSync(join(pathsA.worktreeDir, 'wt-T-01-active'), { recursive: true })
@@ -250,7 +240,6 @@ test('审查修复 P1/P2：Outbox 脱敏、local-source 撤回重放返回 retra
   await c.start()
   t.after(() => c.stop())
 
-  // Outbox 脱敏
   c.domain.store.enqueueOutbox({
     id: 'out-secret',
     channel: { source: 'local:codex-cli', thread: 's1', address: { surface: 'codex-cli', clientSessionId: 's1', workspace: ws } },
@@ -261,7 +250,6 @@ test('审查修复 P1/P2：Outbox 脱敏、local-source 撤回重放返回 retra
   assert.ok(!stored.text.includes('SA_CANARY_SECRET_outbox99'))
   assert.match(stored.text, /\[REDACTED_SECRET\]/)
 
-  // local-source 撤回后重放返回 retracted
   ingestLocalSource(c.domain, {
     source: 'email', instance: 'm.test', account: 'u', workspace: ws,
     actorId: 'u', eventId: 'ev-ret', thread: 'th-ret', text: 'hello',

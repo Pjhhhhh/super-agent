@@ -34,7 +34,6 @@ const MEMORY_CATEGORIES = new Set<MemoryCategory>(['fact', 'decision', 'preferen
 interface MemoryScope {
   workspace?: string
   channel?: ChannelContext
-  // Only a server-verified identity may allow a second session to recall the same decisions.
   principalId?: string
 }
 

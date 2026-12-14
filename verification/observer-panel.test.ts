@@ -1,4 +1,4 @@
-/** @author Pjh Ticket 07 E2E 验证：events.sock 事件流、MCP App 面板（含无目录会话）、watch/rex 只读观察器与 Attention/Outbox 回执链路。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'

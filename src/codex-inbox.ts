@@ -4,7 +4,6 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import WebSocket from 'ws'
 import { codexInboxDisplay, type CodexForeground } from './inbox.ts'
 
-// Only the user-selected local foreground socket is eligible. No spawn, resume, steering or reconnect to a different server.
 export function socketDisplay(socketPath: string, threadId: string, workspace: string, signal: AbortSignal) {
   if (!isAbsolute(socketPath) || realpathSync(socketPath) !== socketPath || socketPath.includes(':')) {
     throw new Error('请使用前台专用 Unix socket 的绝对实际路径')

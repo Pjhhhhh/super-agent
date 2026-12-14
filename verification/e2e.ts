@@ -26,6 +26,7 @@ import './real-entrypoint-acceptance.test.ts'
 import './review-hardening.test.ts'
 import './live-defects-fix.test.ts'
 import './w1-w5-repair.test.ts'
+import './repo-invariants.test.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings, type LandingGateCheck } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
@@ -171,7 +172,6 @@ test('2. 三端分池互不饿死、429 按 Assignment 退避与跨池 Reviewer 
       assert.equal(domain.get('T-08')?.poolKey, limited.poolKey)
       assert.equal(domain.get('T-08')?.status, 'running')
 
-      // T-05 与 T-08 已占满两个槽位。释放一个，验证 T-06 在有空位时仍遵守退避。
       domain.control({ opId: 'pause-cli-peer', id: 'T-08', action: 'pause' })
       assert.deepEqual((await domain.dispatchTick(adapters)).stopped, ['T-08'])
       assert.deepEqual((await domain.dispatchTick(adapters)).launched, [])

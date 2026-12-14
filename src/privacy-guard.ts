@@ -1,4 +1,4 @@
-/** @author Pjh 隐私与凭据防泄漏守卫：检测并脱敏日志、提示词、记忆、Outbox、草稿与 A2A 中的敏感令牌。 */
+/** @author Pjh */
 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,
@@ -14,7 +14,6 @@ export interface SecretScanResult {
   readonly redacted: string
 }
 
-/** 扫描并脱敏文本中的敏感凭据或合成 canary 标记。 */
 export function scanAndRedactSecrets(input: string, extraPatterns: readonly string[] = []): SecretScanResult {
   let redacted = input
   let matchCount = 0
@@ -37,7 +36,6 @@ export function scanAndRedactSecrets(input: string, extraPatterns: readonly stri
   return { hasSecret: matchCount > 0, matchCount, redacted }
 }
 
-/** 在写入长期记忆、A2A 或对外草稿前强拦截明显凭据/令牌。 */
 export function assertNoSecrets(input: string, label: string, extraPatterns: readonly string[] = []): void {
   const result = scanAndRedactSecrets(input, extraPatterns)
   if (result.hasSecret) {

@@ -1,4 +1,4 @@
-/** @author Pjh 短路径 events.sock 只读事件流：连接即下发 snapshot，其后广播单调 seq 的 JSONL 增量帧。 */
+/** @author Pjh */
 import { chmodSync, existsSync, unlinkSync } from 'node:fs'
 import { connect, createServer, type Server, type Socket } from 'node:net'
 
@@ -54,7 +54,6 @@ function probeSocketAlive(socketPath: string): Promise<boolean> {
   })
 }
 
-/** 仅服务端单向写出；客户端上行字节一律丢弃，保证观察者只读。 */
 export class EventStreamServer {
   readonly socketPath: string
   private readonly snapshotProvider: () => unknown

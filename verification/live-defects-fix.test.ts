@@ -1,4 +1,4 @@
-/** @author Pjh 实机三端联调暴露的 3 项缺陷回归测试：inbox --no-workspace、agy-cli 进程组退出宽限期、agy-cli 异步 429 止损。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'

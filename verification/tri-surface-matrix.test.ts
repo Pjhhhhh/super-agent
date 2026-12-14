@@ -1,4 +1,4 @@
-/** @author Pjh 目标 07/09/10：三端九组全双工矩阵、delivery_audit 全阶段审计与 8 跳链式召回。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -55,7 +55,6 @@ for (const surface of ['codex-cli', 'agy-cli', 'agy-app'] as const) {
       requirementsVersion: r1.requirementsVersion, accepted: true, summary: `ok-${surface}`,
     }, adapter)
 
-    // 1. 忙时普通结果留存，仅经心跳显式确认时才记录 hostAcceptedAt 与可选 stages
     const pending = domain.store.listOutbox('pending')
     assert.ok(pending.length >= 1)
     const msgId = pending[0]!.id
@@ -64,7 +63,6 @@ for (const surface of ['codex-cli', 'agy-cli', 'agy-app'] as const) {
     assert.equal(auditBefore.hostAcceptedAt, null)
     assert.equal(auditBefore.userReadAt, null)
 
-    // 2. 经 heartbeat 领取并确认
     const hb = await post('/router/heartbeat', {
       surface, clientSessionId: session, workspace, status: 'active', requireOutboxAck: true,
     })
@@ -77,7 +75,6 @@ for (const surface of ['codex-cli', 'agy-cli', 'agy-app'] as const) {
     })
     assert.ok(ack.acknowledged >= 1)
 
-    // 3. 核验 delivery_audit 与第 8 跳 delivery:<id> 链式召回（未提供 native_turn_verified 与 user_read 时保持 null）
     assert.equal(domain.canReadReference(`delivery:${msgId}`, workspace, { surface, clientSessionId: session }), true)
     assert.equal(domain.canReadReference(`delivery:${msgId}`, join(root, 'other'), { surface, clientSessionId: session }), false)
     const page = domain.read(`delivery:${msgId}`)!
@@ -89,7 +86,6 @@ for (const surface of ['codex-cli', 'agy-cli', 'agy-app'] as const) {
     assert.equal(delivery.userReadAt, null)
     assert.ok(delivery.attempts.length >= 1)
 
-    // 4. 忙时独立控制（暂停/恢复）
     const [t2] = domain.submit({
       opId: `busy-${surface}`,
       workspace,

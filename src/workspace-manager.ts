@@ -1,4 +1,4 @@
-/** @author Pjh Git Worktree 隔离、单向只读租约镜像与 sa:no-workspace 短路门禁。 */
+/** @author Pjh */
 import { execFile as execFileCb, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -628,7 +628,6 @@ export class WorkspaceManager {
     return result.stdout
   }
 
-  // A review of uncommitted files cannot authorize a checkout of HEAD.
   async trialBase(workspaceDir: string, verification: HostRoutingSettings['verification']): Promise<TrialBase> {
     const [identity, status] = await Promise.all([
       this.readGit(workspaceDir, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel', 'HEAD']),

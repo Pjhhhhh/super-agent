@@ -1,4 +1,4 @@
-/** @author Pjh 目标 01/02/03：10 单拆分、父子工单权限收敛与级联取消、优先级调度与排队原因可解释性。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -45,16 +45,13 @@ test('目标 01：单消息拆 10 单、执行中改第 3 单、停第 6 单、�
     assert.equal(domain.get('T-09')?.status, 'queued')
     assert.match(domain.get('T-09')?.queueReason ?? '', /并发已满/)
 
-    // 定向修改第 3 单
     const updated3 = domain.follow({ id: 'T-03', opId: 'upd-3', text: '仅输出根因摘要' })
     assert.equal(updated3.requirementsVersion, 2)
     assert.equal(domain.get('T-04')?.requirementsVersion, 1)
 
-    // 暂停第 6 单
     const paused6 = domain.control({ opId: 'pause-6', id: 'T-06', action: 'pause' })
     assert.ok(['pause_requested', 'paused'].includes(paused6.status))
 
-    // 定向查询第 8 单
     assert.equal(domain.get('T-08')?.title, '任务-8')
     assert.equal(domain.listSummaries({ all: true }).length, 10)
   } finally {
@@ -309,7 +306,6 @@ test('目标 02：父子工单权限收敛、级联取消、阻断新派生、�
     })
     assert.ok(parent)
 
-    // 扩权拒绝：mode / delivery / workspace / budget
     assert.throws(() => domain.spawnChildTicket({
       opId: 'bad-mode', parentTicketId: parent.id, title: 'bad', instructions: 'x', mode: 'write',
     }), /权限/)
@@ -323,7 +319,6 @@ test('目标 02：父子工单权限收敛、级联取消、阻断新派生、�
       opId: 'bad-budget', parentTicketId: parent.id, title: 'bad', instructions: 'x', budgetTokens: 99999,
     }), /预算/)
 
-    // 合法派生两个只读子工单
     const child1 = domain.spawnChildTicket({
       opId: 'child-1', parentTicketId: parent.id, title: '子1', instructions: 'read1', mode: 'live_read', budgetTokens: 1000,
     })
@@ -335,7 +330,6 @@ test('目标 02：父子工单权限收敛、级联取消、阻断新派生、�
 
     await domain.dispatchTick({ memory: adapter })
     const pRun = domain.get(parent.id)!
-    // 子工单仍在运行时，父工单即使上报也不得完成
     adapter.markExited(pRun.assignmentId!)
     const blockedParent = await domain.complete(parent.id, {
       assignmentId: pRun.assignmentId!, generation: pRun.generation,
@@ -344,7 +338,6 @@ test('目标 02：父子工单权限收敛、级联取消、阻断新派生、�
     assert.equal(blockedParent.status, 'verifying')
     assert.match(blockedParent.waitReason ?? '', /等待子工单全部结束/)
 
-    // 父取消应级联取消所有非终态子工单，并阻止继续派生新子工单
     domain.control({ opId: 'cancel-parent', id: parent.id, action: 'cancel' })
     assert.ok(['cancel_requested', 'cancelled'].includes(domain.get(child1.id)!.status))
     assert.ok(['cancel_requested', 'cancelled'].includes(domain.get(child2.id)!.status))

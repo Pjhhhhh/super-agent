@@ -1,4 +1,4 @@
-/** @author Pjh 统一 DeliveryLedger：分级投递证据校验、禁越级守卫、幂等 ack 与逐条 SAVEPOINT 审计隔离。 */
+/** @author Pjh */
 import { isPoolKey, type OutboxRecord, type PoolKey } from './contracts.ts'
 import {
   recordDeliveryAttemptFailure,

@@ -1,4 +1,4 @@
-/** @author Pjh Codex App Server 对口 Worker 池适配器：短路径 Unix Socket 托管、MCP 禁用断言、Seatbelt 沙箱与原生审批桥接。 */
+/** @author Pjh */
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -641,12 +641,6 @@ function isApprovalMethod(method: string): method is CodexApprovalMethod {
     || method === 'applyPatchApproval'
 }
 
-/**
- * 面向 codex-cli 池的对口执行适配器：
- * - 在严格 < 80 字节短路径 Unix Socket 上连接或托管私有 codex app-server；
- * - 握手开启 experimentalApi: true，禁用外部可写 MCP 并通过 mcpServerStatus/list 断言；
- * - 按 AccessMode 生成 per-assignment Seatbelt 策略并注入 SA_ASSIGNMENT_ID，支持原生审批桥接与静默清理。
- */
 export class CodexAppServerAdapter implements HostWorkerAdapter {
   readonly adapter = 'codex-app-server' as const
   readonly capabilities: ExecutorCapabilities = {

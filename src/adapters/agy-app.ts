@@ -1,4 +1,4 @@
-/** @author Pjh 对口 agy app 的本机 ConversationService 适配器，支持环回三层端点发现与无目录会话。 */
+/** @author Pjh */
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -173,7 +173,6 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     }
   }
 
-  /** 停止请求已写入宿主，不等于 Quiescence。 */
   stopRequestSent(assignmentId: string): boolean {
     return this.stopRequests.get(assignmentId)?.sent === true
   }

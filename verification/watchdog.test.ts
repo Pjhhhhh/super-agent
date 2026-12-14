@@ -1,4 +1,4 @@
-/** @author Pjh Ticket 03 E2E 验证：kern.waketime 解析、休眠 120s 宽限期、豁免、CAS 拒收、熔断器与真实 CLI。 */
+/** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'

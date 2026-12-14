@@ -1,4 +1,4 @@
-/** @author Pjh Codex 本地 rollout JSONL 尾部逆向只读 Token 采集（零私有 SQLite 耦合、严格缓存包含口径）。 */
+/** @author Pjh */
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'

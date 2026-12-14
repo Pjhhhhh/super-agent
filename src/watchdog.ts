@@ -1,4 +1,4 @@
-/** @author Pjh 休眠防误判 Watchdog：持久化心跳偏移、macOS kern.waketime 宽限期、CAS 对账与只读诊断熔断器。 */
+/** @author Pjh */
 import { execFile, execFileSync } from 'node:child_process'
 import { uptime } from 'node:os'
 import { promisify } from 'node:util'
