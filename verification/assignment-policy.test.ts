@@ -183,6 +183,7 @@ test('AGY CLI 已退出后不能热追加，携带答复重排且只消费一次
   const {d,a,one,workspace}=scenario(t)
   const start=a.startAssignment.bind(a)
   a.startAssignment=async(...args)=>({...await start(...args),adapter:'agy-cli'})
+  Object.assign(a, { capabilities: { ...a.capabilities, canSteerInFlight: false } })
   const adapters={'agy-cli':a}
   d.submit({opId:'ask',workspace,message:'ask',tasks:[task('write')],channel:{surface:'agy-cli',clientSessionId:'cli'}})
   await d.dispatchTick(adapters)
