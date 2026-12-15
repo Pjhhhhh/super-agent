@@ -1,7 +1,7 @@
 /** @author Pjh */
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { AllocatedWorktree, TrialBase, WorkspaceManager } from './workspace-manager.ts'
 import { resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -15,6 +15,8 @@ import {
   aggregateTokenUsage,
   DEFAULT_AUTO_ROUTE_POLICY,
   DEFAULT_HOST_ROUTING_SETTINGS,
+  EXECUTION_POOL_KEYS,
+  executionPoolSupportsNoWorkspace,
   isNoWorkspace,
   isSameTokenUsage,
   NO_WORKSPACE_SCOPE,
@@ -23,9 +25,12 @@ import {
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
   parseAutoRoutePolicy,
+  parseExecutionPoolKey,
   parseGitDeliveryMode,
   parsePoolKey,
   poolSupportsNoWorkspace,
+  resolveDefaultExecutionPool,
+  resolveEffectiveExecutionPool,
   type AccessMode,
   type AgentRole,
   type AssignmentRateLimit,
@@ -40,6 +45,7 @@ import {
   type AutoRoutePolicy,
   type ChannelContext,
   type ControlAction,
+  type ExecutionPoolKey,
   type GitDeliveryMode,
   type HostRoutingSettings,
   type HostWorkerAdapter,
@@ -52,6 +58,7 @@ import {
   type PoolKey,
   type QuiescenceState,
   type ReadPage,
+  type ReasoningEffort,
   type RoleModel,
   type TaskInput,
   type TicketStatus,
@@ -382,32 +389,78 @@ export class Domain {
     }
   }
 
+  private ticketAccount(row: TicketIndexRow): string {
+    const meta = getTicketMeta(this.store, row.id)
+    const pool = resolveEffectiveExecutionPool(row.poolKey)
+    return meta.account ?? this.settings.pools[pool].account ?? 'default'
+  }
+
+  hasInFlightLegacyAgyAppExecutions(): boolean {
+    const inFlightStatuses = new Set<TicketStatus>([
+      'launching', 'running', 'waiting', 'verifying', 'pause_requested', 'cancel_requested', 'needs_reconcile',
+    ])
+    for (const row of this.store.listTicketIndices()) {
+      if (!inFlightStatuses.has(row.status)) continue
+      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
+      if (handle?.adapter === 'agy-app' && !['completed', 'failed', 'stopped', 'interrupted'].includes(handle.status)) {
+        return true
+      }
+      if (row.poolKey === 'agy-app' && (handle?.adapter === 'agy-app' || row.launchAttemptId !== null)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private migrateLegacyAgyAppRow(row: TicketIndexRow): TicketIndexRow | null {
+    if (row.poolKey !== 'agy-app') return row
+    const core = this.coreTicket(row)
+    const mandateOk = this.policy.revalidate(core.mandate)
+    const workspaceOk = !isNoWorkspace(row.workspaceDir) || (row.accessMode === 'live_read' && executionPoolSupportsNoWorkspace('agy-cli'))
+    if (!mandateOk || !workspaceOk) {
+      const waitReason = !mandateOk
+        ? '历史 AGY App 工单 Mandate 未通过当前 Policy 复核，已保持暂停'
+        : '历史 AGY App 无目录工单权限不兼容 AGY CLI，已保持暂停'
+      const updated: TicketIndexRow = { ...row, status: 'paused', waitReason, updatedAt: this.now() }
+      this.store.updateTicketIndex(updated)
+      return null
+    }
+    const migrated: TicketIndexRow = { ...row, poolKey: 'agy-cli', updatedAt: this.now() }
+    this.store.updateTicketIndex(migrated)
+    return migrated
+  }
+
   markPoolRateLimited(poolKey: PoolKey, backoffMs = this.rateLimitBackoffMs): void {
-    this.manualPoolBackoff.set(poolKey, this.clockMs() + backoffMs)
+    this.manualPoolBackoff.set(resolveEffectiveExecutionPool(poolKey), this.clockMs() + backoffMs)
   }
 
   isPoolRateLimited(poolKey: PoolKey): boolean {
-    return this.clockMs() < (this.manualPoolBackoff.get(poolKey) ?? 0)
-      || this.store.listTicketIndices().some(row => row.poolKey === poolKey
+    const execPool = resolveEffectiveExecutionPool(poolKey)
+    return this.clockMs() < (this.manualPoolBackoff.get(execPool) ?? 0)
+      || this.store.listTicketIndices().some(row => resolveEffectiveExecutionPool(row.poolKey) === execPool
         && (row.status === 'queued' || row.status === 'running') && this.isRateLimited(row))
   }
 
   private rateLimit(row: TicketIndexRow): AssignmentRateLimit | undefined {
     if (!row.activeAssignmentId) return undefined
     const limit = this.store.getDoc<AssignmentRateLimit>('rate_limit', row.activeAssignmentId + ':' + row.activeGeneration)
-    return limit?.ticketId === row.id && limit.poolKey === row.poolKey ? limit : undefined
+    return limit?.ticketId === row.id && resolveEffectiveExecutionPool(limit.poolKey) === resolveEffectiveExecutionPool(row.poolKey) ? limit : undefined
   }
 
   isRateLimited(row: TicketIndexRow): boolean {
     const limit = this.rateLimit(row)
-    const adapter = this.settings.pools[row.poolKey].adapter
+    const execPool = resolveEffectiveExecutionPool(row.poolKey)
+    const adapter = this.settings.pools[execPool].adapter
+    const account = this.ticketAccount(row)
     const nowMs = this.clockMs()
+    const req = this.modelRequest(row)
     if (row.status === 'queued') {
       const admission = selectModelForDispatch(this.store, {
         ticketId: row.id,
         adapter,
-        account: 'default',
-        roleModel: this.modelRequest(row).baseModel,
+        account,
+        roleModel: req.baseModel,
+        locked: req.locked,
         nowMs,
         commit: false,
       })
@@ -425,9 +478,9 @@ export class Domain {
             `${row.activeAssignmentId}:${row.activeGeneration}`,
           )
         : undefined
-      const activeModel = modelMeta?.selectedModel ?? modelMeta?.requestedModel ?? this.modelRequest(row).baseModel.model
+      const activeModel = modelMeta?.selectedModel ?? modelMeta?.requestedModel ?? req.baseModel.model
       if (!activeModel) return false
-      const cooldown = getActiveCooldown(this.store, buildAdmissionKey(adapter, 'default', activeModel), nowMs)
+      const cooldown = getActiveCooldown(this.store, buildAdmissionKey(adapter, account, activeModel), nowMs)
       return cooldown !== null
     }
     return false
@@ -458,7 +511,7 @@ export class Domain {
     const sourceModel = options?.model !== undefined
       ? { ...(launchModel ?? {}), model: options.model }
       : (launchModel ?? { model: modelMeta?.selectedModel ?? modelMeta?.requestedModel ?? null })
-    return this.decideRateLimit(row, { ticketId, assignmentId, generation, poolKey: row.poolKey,
+    return this.decideRateLimit(row, { ticketId, assignmentId, generation, poolKey: resolveEffectiveExecutionPool(row.poolKey),
       accessMode: row.accessMode, source: sourceModel }, options)
   }
 
@@ -485,9 +538,10 @@ export class Domain {
       ...this.modelRequest(row), failure: { kind: 'rate_limit', context, evidence },
     })
     if (!decision.rateLimit) throw new Error('缺少 429 路由决定')
+    const execPool = resolveEffectiveExecutionPool(row.poolKey)
     const cooldown = recordAdmissionFailure(this.store, {
-      adapter: this.settings.pools[row.poolKey].adapter,
-      account: options?.account ?? 'default',
+      adapter: this.settings.pools[execPool].adapter,
+      account: options?.account ?? this.ticketAccount(row),
       model: context.source.model,
       failureClass: 'rate_limit',
       message: options?.message ?? decision.rateLimit.reason,
@@ -529,10 +583,23 @@ export class Domain {
     requiredText(path, '工作目录')
     const trimmed = path.trim()
     if (isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
-    try { return realpathSync(trimmed) }
+    const abs = resolve(trimmed)
+    try { return realpathSync(abs) }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      return resolve(trimmed)
+    }
+    const trailing: string[] = []
+    let cursor = abs
+    while (true) {
+      const parent = dirname(cursor)
+      if (parent === cursor) return abs
+      trailing.unshift(basename(cursor))
+      cursor = parent
+      try {
+        return join(realpathSync(cursor), ...trailing)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
     }
   }
 
@@ -687,8 +754,21 @@ export class Domain {
     const status: TicketStatus = blocked ? 'waiting' : row.status
     const assignmentView = handle ? this.toAssignmentView(handle) : null
     const ticketAdmission = !assignmentView && row.status === 'queued'
-      ? this.store.getDoc<{ requestedModel?: string | null; retryAt?: string | null }>('ticket_admission', row.id)
+      ? this.store.getDoc<{ requestedModel?: string | null; retryAt?: string | null; retryAtKnown?: boolean }>('ticket_admission', row.id)
       : undefined
+    const meta = getTicketMeta(this.store, row.id)
+    const rateLimit = this.rateLimit(row)
+    const rateLimitRetryKnown = rateLimit
+      ? (this.store.getDoc<{ retryAtKnown?: boolean }>('admission_cooldown', buildAdmissionKey(
+          this.settings.pools[resolveEffectiveExecutionPool(row.poolKey)].adapter,
+          this.ticketAccount(row),
+          rateLimit.source.model,
+        ))?.retryAtKnown ?? true)
+      : undefined
+    const resolvedRetryAtKnown = assignmentView?.retryAtKnown ?? ticketAdmission?.retryAtKnown ?? rateLimitRetryKnown
+    const resolvedRetryAt = resolvedRetryAtKnown === false
+      ? null
+      : (assignmentView?.retryAt ?? ticketAdmission?.retryAt ?? (rateLimit?.retryAtMs ? new Date(rateLimit.retryAtMs).toISOString() : undefined))
     const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
     let clientSessionId = row.clientSessionId
     if (clientSessionId === 'default') {
@@ -700,6 +780,7 @@ export class Domain {
       id: row.id,
       coreId: row.coreId,
       surface: row.surface,
+      originSurface: meta.originSurface ?? row.surface,
       poolKey: row.poolKey,
       clientSessionId,
       repoCommonDir: row.repoCommonDir,
@@ -714,20 +795,31 @@ export class Domain {
       holdsSlot: holdsSlot(row),
       requirementsVersion: row.requirementsVersion,
       executionRequirementsVersion: handle?.requirementsVersion ?? null,
-      rateLimit: this.rateLimit(row),
+      rateLimit,
+      ...(meta.specifiedModel !== undefined && meta.specifiedModel !== null ? { specifiedModel: meta.specifiedModel } : {}),
+      ...(meta.specifiedReasoningEffort !== undefined && meta.specifiedReasoningEffort !== null
+        ? { specifiedReasoningEffort: meta.specifiedReasoningEffort }
+        : {}),
+      ...(meta.modelLocked ? { modelLocked: true } : {}),
+      ...(meta.account ? { account: meta.account } : {}),
       ...(assignmentView?.requestedModel !== undefined
         ? { requestedModel: assignmentView.requestedModel }
         : ticketAdmission?.requestedModel !== undefined
           ? { requestedModel: ticketAdmission.requestedModel }
-          : {}),
+          : meta.specifiedModel ? { requestedModel: meta.specifiedModel } : {}),
       ...(assignmentView?.selectedModel !== undefined ? { selectedModel: assignmentView.selectedModel } : {}),
       ...(assignmentView?.confirmedModel !== undefined ? { confirmedModel: assignmentView.confirmedModel } : {}),
       ...(assignmentView?.modelConfirmed !== undefined ? { modelConfirmed: assignmentView.modelConfirmed } : {}),
+      ...(assignmentView?.modelMismatch !== undefined ? { modelMismatch: assignmentView.modelMismatch } : {}),
+      ...(assignmentView?.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: assignmentView.requestedReasoningEffort } : {}),
+      ...(assignmentView?.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: assignmentView.confirmedReasoningEffort } : {}),
+      ...(assignmentView?.reasoningConfirmed !== undefined ? { reasoningConfirmed: assignmentView.reasoningConfirmed } : {}),
+      ...(assignmentView?.reasoningMismatch !== undefined ? { reasoningMismatch: assignmentView.reasoningMismatch } : {}),
+      ...(assignmentView?.modelWarning !== undefined ? { modelWarning: assignmentView.modelWarning } : {}),
       ...(assignmentView?.degraded !== undefined ? { degraded: assignmentView.degraded } : {}),
       ...(assignmentView?.degradeReason !== undefined ? { degradeReason: assignmentView.degradeReason } : {}),
-      ...((assignmentView?.retryAt ?? ticketAdmission?.retryAt ?? (this.rateLimit(row)?.retryAtMs ? new Date(this.rateLimit(row)!.retryAtMs).toISOString() : undefined)) !== undefined
-        ? { retryAt: assignmentView?.retryAt ?? ticketAdmission?.retryAt ?? new Date(this.rateLimit(row)!.retryAtMs).toISOString() }
-        : {}),
+      ...(resolvedRetryAt !== undefined ? { retryAt: resolvedRetryAt } : {}),
+      ...(resolvedRetryAtKnown !== undefined ? { retryAtKnown: resolvedRetryAtKnown } : {}),
       assignmentId: row.activeAssignmentId,
       generation: row.activeGeneration,
       threadId: handle?.hostSessionId ?? null,
@@ -735,7 +827,7 @@ export class Domain {
       summary: row.summary,
       waitReason: blocked ?? (workspaceWriter ? `等待 ${workspaceWriter} 释放工作区租约` : row.waitReason),
       queueReason: row.status === 'queued' ? this.explainQueueReason(row) : null,
-      priority: getTicketMeta(this.store, row.id).priority,
+      priority: meta.priority,
       parentTicketId: getParentTicketId(this.store, row.id),
       childTicketIds: listChildTicketIds(this.store, row.id),
       dependencies: row.dependencies,
@@ -757,13 +849,24 @@ export class Domain {
 
   private toAssignmentView(handle: WorkerHandleRow): AssignmentView {
     const modelMeta = this.store.getDoc<{
+      specifiedModel?: string | null
+      specifiedReasoningEffort?: ReasoningEffort | null
+      modelLocked?: boolean
       requestedModel?: string | null
       selectedModel?: string | null
       confirmedModel?: string | null
       modelConfirmed?: boolean
+      modelMismatch?: boolean
+      requestedReasoningEffort?: ReasoningEffort | null
+      confirmedReasoningEffort?: ReasoningEffort | null
+      reasoningConfirmed?: boolean
+      reasoningMismatch?: boolean
+      modelWarning?: string | null
       degraded?: boolean
       degradeReason?: string | null
       retryAt?: string | null
+      retryAtKnown?: boolean
+      account?: string | null
     }>('assignment_model', `${handle.assignmentId}:${handle.generation}`)
     return {
       id: handle.assignmentId,
@@ -781,13 +884,24 @@ export class Domain {
       dependencyReports: handle.dependencyReports,
       rateLimit: this.store.getDoc<AssignmentRateLimit>('rate_limit', handle.assignmentId + ':' + handle.generation),
       ...(modelMeta ? {
+        ...(modelMeta.specifiedModel !== undefined ? { specifiedModel: modelMeta.specifiedModel } : {}),
+        ...(modelMeta.specifiedReasoningEffort !== undefined ? { specifiedReasoningEffort: modelMeta.specifiedReasoningEffort } : {}),
+        ...(modelMeta.modelLocked !== undefined ? { modelLocked: modelMeta.modelLocked } : {}),
         ...(modelMeta.requestedModel !== undefined ? { requestedModel: modelMeta.requestedModel } : {}),
         ...(modelMeta.selectedModel !== undefined ? { selectedModel: modelMeta.selectedModel } : {}),
         ...(modelMeta.confirmedModel !== undefined ? { confirmedModel: modelMeta.confirmedModel } : {}),
         ...(modelMeta.modelConfirmed !== undefined ? { modelConfirmed: modelMeta.modelConfirmed } : {}),
+        ...(modelMeta.modelMismatch !== undefined ? { modelMismatch: modelMeta.modelMismatch } : {}),
+        ...(modelMeta.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: modelMeta.requestedReasoningEffort } : {}),
+        ...(modelMeta.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: modelMeta.confirmedReasoningEffort } : {}),
+        ...(modelMeta.reasoningConfirmed !== undefined ? { reasoningConfirmed: modelMeta.reasoningConfirmed } : {}),
+        ...(modelMeta.reasoningMismatch !== undefined ? { reasoningMismatch: modelMeta.reasoningMismatch } : {}),
+        ...(modelMeta.modelWarning !== undefined ? { modelWarning: modelMeta.modelWarning } : {}),
         ...(modelMeta.degraded !== undefined ? { degraded: modelMeta.degraded } : {}),
         ...(modelMeta.degradeReason !== undefined ? { degradeReason: modelMeta.degradeReason } : {}),
         ...(modelMeta.retryAt !== undefined ? { retryAt: modelMeta.retryAt } : {}),
+        ...(modelMeta.retryAtKnown !== undefined ? { retryAtKnown: modelMeta.retryAtKnown } : {}),
+        ...(modelMeta.account !== undefined ? { account: modelMeta.account } : {}),
       } : {}),
       tokenUsage: handle.tokenUsage ?? null,
       startedAt: handle.startedAt,
@@ -861,10 +975,15 @@ export class Domain {
         const coreThread = coreTicket?.channels?.[0]?.thread?.trim()
         if (coreThread) clientSessionId = coreThread
       }
+      const meta = getTicketMeta(this.store, row.id)
+      const ticketAdmission = !assignmentView && row.status === 'queued'
+        ? this.store.getDoc<{ requestedModel?: string | null; retryAt?: string | null; retryAtKnown?: boolean }>('ticket_admission', row.id)
+        : undefined
       const base: TicketSummaryView = {
         id: row.id,
         coreId: row.coreId,
         surface: row.surface,
+        originSurface: meta.originSurface ?? row.surface,
         poolKey: row.poolKey,
         clientSessionId,
         repoCommonDir: row.repoCommonDir,
@@ -879,12 +998,37 @@ export class Domain {
         requirementsVersion: row.requirementsVersion,
         executionRequirementsVersion: handle?.requirementsVersion ?? null,
         rateLimit: this.rateLimit(row),
+        ...(meta.specifiedModel ? { specifiedModel: meta.specifiedModel } : {}),
+        ...(meta.specifiedReasoningEffort ? { specifiedReasoningEffort: meta.specifiedReasoningEffort } : {}),
+        ...(meta.modelLocked ? { modelLocked: true } : {}),
+        ...(meta.account ? { account: meta.account } : {}),
+        ...(assignmentView?.requestedModel !== undefined
+          ? { requestedModel: assignmentView.requestedModel }
+          : ticketAdmission?.requestedModel !== undefined
+            ? { requestedModel: ticketAdmission.requestedModel }
+            : meta.specifiedModel ? { requestedModel: meta.specifiedModel } : {}),
+        ...(assignmentView?.selectedModel !== undefined ? { selectedModel: assignmentView.selectedModel } : {}),
+        ...(assignmentView?.confirmedModel !== undefined ? { confirmedModel: assignmentView.confirmedModel } : {}),
+        ...(assignmentView?.modelConfirmed !== undefined ? { modelConfirmed: assignmentView.modelConfirmed } : {}),
+        ...(assignmentView?.modelMismatch !== undefined ? { modelMismatch: assignmentView.modelMismatch } : {}),
+        ...(assignmentView?.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: assignmentView.requestedReasoningEffort } : {}),
+        ...(assignmentView?.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: assignmentView.confirmedReasoningEffort } : {}),
+        ...(assignmentView?.reasoningConfirmed !== undefined ? { reasoningConfirmed: assignmentView.reasoningConfirmed } : {}),
+        ...(assignmentView?.reasoningMismatch !== undefined ? { reasoningMismatch: assignmentView.reasoningMismatch } : {}),
+        ...(assignmentView?.modelWarning !== undefined ? { modelWarning: assignmentView.modelWarning } : {}),
+        ...(assignmentView?.retryAt !== undefined
+          ? { retryAt: assignmentView.retryAt }
+          : ticketAdmission?.retryAt !== undefined ? { retryAt: ticketAdmission.retryAt } : {}),
+        ...(assignmentView?.retryAtKnown !== undefined
+          ? { retryAtKnown: assignmentView.retryAtKnown }
+          : ticketAdmission?.retryAtKnown !== undefined ? { retryAtKnown: ticketAdmission.retryAtKnown } : {}),
         assignmentId: row.activeAssignmentId,
         generation: row.activeGeneration,
         threadId: handle?.hostSessionId ?? null,
         turnId: handle?.hostTurnId ?? null,
         summary: row.summary,
         waitReason: blocked ?? (workspaceWriter ? `等待 ${workspaceWriter} 释放工作区租约` : row.waitReason),
+        queueReason: row.status === 'queued' ? this.explainQueueReason(row) : null,
         dependencies: row.dependencies,
         checkpointAt: row.checkpointAt,
         stopTarget: row.stopTarget,
@@ -987,8 +1131,11 @@ export class Domain {
     const workspaceDir = this.resolveSubmitWorkspace(input.workspace)
     let repoCommonDir: string
     if (isNoWorkspace(workspaceDir)) {
-      if (!poolSupportsNoWorkspace(surface)) {
-        throw new Error(`无目录会话仅支持 agy-app 与 agy-cli，当前接入端 ${surface} 不支持无目录工单`)
+      const defaultExecPool = resolveDefaultExecutionPool(surface)
+      const allExplicitSupported = input.tasks.length > 0 && input.tasks.every(t =>
+        t.targetPool !== undefined && executionPoolSupportsNoWorkspace(parseExecutionPoolKey(t.targetPool, 'targetPool')))
+      if (!executionPoolSupportsNoWorkspace(defaultExecPool) && !allExplicitSupported) {
+        throw new Error(`无目录会话仅支持 AGY CLI 只读执行，当前执行体系 ${defaultExecPool} 不支持无目录工单`)
       }
       if (
         input.repoCommonDir !== undefined
@@ -1008,7 +1155,7 @@ export class Domain {
       }
       repoCommonDir = this.normalizeWorkspace(input.repoCommonDir)
     } else {
-      repoCommonDir = workspaceDir
+      repoCommonDir = this.workspaces ? this.workspaces.inspectWorkspace(workspaceDir).repoCommonDir : workspaceDir
     }
     const clientSessionId = input.channel?.clientSessionId?.trim() || 'default'
     const channelRef = buildChannelRef({ surface, clientSessionId }, workspaceDir)
@@ -1152,12 +1299,19 @@ export class Domain {
     return this.view(this.requireTicket(trialId))
   }
 
-  private resolveTargetPool(surface: PoolKey, role: AgentRole, accessMode: AccessMode, targetPool?: PoolKey): PoolKey {
-    if (!targetPool) return surface
-    const requested = parsePoolKey(targetPool, 'targetPool')
-    if (requested === surface) return surface
-    if (role !== 'reviewer' || accessMode !== 'live_read') {
-      throw new Error('仅 live_read 模式的 reviewer 工单支持显式指定跨端 targetPool')
+  private resolveTargetPool(
+    surface: PoolKey,
+    role: AgentRole,
+    accessMode: AccessMode,
+    targetPool?: PoolKey,
+    allowExplicitCrossPool = false,
+  ): ExecutionPoolKey {
+    const defaultPool = resolveDefaultExecutionPool(surface)
+    if (!targetPool) return defaultPool
+    const requested = parseExecutionPoolKey(targetPool, 'targetPool')
+    if (requested === defaultPool) return requested
+    if (!allowExplicitCrossPool && (role !== 'reviewer' || accessMode !== 'live_read')) {
+      throw new Error('仅用户显式跨池或 live_read 模式的 reviewer 工单支持跨池调度')
     }
     return requested
   }
@@ -1201,12 +1355,12 @@ export class Domain {
       if ((precheck || role === 'reviewer' || role === 'router' || role === 'watchdog') && accessMode !== 'live_read') {
         throw new Error('只读角色仅允许创建 live_read 工单')
       }
-      const poolKey = this.resolveTargetPool(surface, role, accessMode, task.targetPool)
+      const poolKey = this.resolveTargetPool(surface, role, accessMode, task.targetPool, origin.kind === 'user')
       let gitDeliveryMode
       let isolateWorktree: boolean
       if (noWorkspace) {
-        if (!poolSupportsNoWorkspace(poolKey)) {
-          throw new Error(`执行池 ${poolKey} 不支持无目录会话（仅支持 agy-app | agy-cli）`)
+        if (!executionPoolSupportsNoWorkspace(poolKey)) {
+          throw new Error(`执行池 ${poolKey} 不支持无目录会话（仅支持 agy-cli）`)
         }
         if (accessMode !== 'live_read') {
           throw new Error('无目录工单仅支持 live_read 访问模式')
@@ -1343,20 +1497,30 @@ export class Domain {
         createdAt: at,
         updatedAt: at,
       })
-      if (entry.task.priority !== undefined || entry.task.budgetTokens !== undefined || entry.task.complexity !== undefined) {
-        saveTicketMeta(this.store, id, {
-          ...(entry.task.priority !== undefined ? { priority: entry.task.priority } : {}),
-          ...(entry.task.budgetTokens !== undefined ? { budgetTokens: entry.task.budgetTokens } : {}),
-          ...(entry.task.complexity !== undefined ? { complexity: entry.task.complexity } : {}),
-        })
-      }
+      const specifiedModel = entry.task.model?.trim() || null
+      const specifiedProvider = entry.task.provider?.trim() || null
+      const specifiedReasoningEffort = entry.task.reasoningEffort ?? null
+      const modelLocked = entry.task.modelLocked ?? Boolean(specifiedModel)
+      const account = entry.task.account?.trim() || this.settings.pools[entry.poolKey].account?.trim() || null
+      saveTicketMeta(this.store, id, {
+        originSurface: surface,
+        ...(entry.task.priority !== undefined ? { priority: entry.task.priority } : {}),
+        ...(entry.task.budgetTokens !== undefined ? { budgetTokens: entry.task.budgetTokens } : {}),
+        ...(entry.task.complexity !== undefined ? { complexity: entry.task.complexity } : {}),
+        ...(specifiedModel !== null ? { specifiedModel } : {}),
+        ...(specifiedProvider !== null ? { specifiedProvider } : {}),
+        ...(specifiedReasoningEffort !== null ? { specifiedReasoningEffort } : {}),
+        ...(modelLocked ? { modelLocked: true } : {}),
+        ...(account !== null ? { account } : {}),
+      })
       this.appendRequirement(id, { version: 1, triggerId: trigger.id, mode: entry.accessMode })
     }
     return ids
   }
 
   private countPoolSlots(poolKey: PoolKey, rows: readonly TicketIndexRow[]): number {
-    return rows.filter(row => row.poolKey === poolKey && holdsSlot(row)).length
+    const execPool = resolveEffectiveExecutionPool(poolKey)
+    return rows.filter(row => resolveEffectiveExecutionPool(row.poolKey) === execPool && holdsSlot(row)).length
   }
 
   private countExclusiveExec(rows: readonly TicketIndexRow[]): number {
@@ -1410,8 +1574,7 @@ export class Domain {
     const currentLeases = this.store.listLeases()
     const nowMs = this.clockMs()
 
-    const poolFree: Record<PoolKey, number> = {
-      'agy-app': this.settings.pools['agy-app'].maxWorkers - this.countPoolSlots('agy-app', allRows),
+    const poolFree: Record<ExecutionPoolKey, number> = {
       'agy-cli': this.settings.pools['agy-cli'].maxWorkers - this.countPoolSlots('agy-cli', allRows),
       'codex-cli': this.settings.pools['codex-cli'].maxWorkers - this.countPoolSlots('codex-cli', allRows),
     }
@@ -1419,14 +1582,17 @@ export class Domain {
 
     const queued = allRows.filter(row => row.status === 'queued')
     const unblocked = queued.filter(row => !this.blockedReason(row) && !this.isRateLimited(row)
-      && nowMs >= (this.manualPoolBackoff.get(row.poolKey) ?? 0))
-    const priorities = new Map<string, number>()
-    for (const row of unblocked) priorities.set(row.id, getTicketMeta(this.store, row.id).priority)
+      && nowMs >= (this.manualPoolBackoff.get(resolveEffectiveExecutionPool(row.poolKey)) ?? 0))
+    const metas = new Map(unblocked.map(row => [row.id, getTicketMeta(this.store, row.id)]))
     const runnableUnblocked = unblocked.sort((a, b) => {
+      const metaA = metas.get(a.id)
+      const metaB = metas.get(b.id)
+      const humanDiff = (metaB?.humanPriority ?? 0) - (metaA?.humanPriority ?? 0)
+      if (humanDiff !== 0) return humanDiff
       const ageA = Math.max(0, (nowMs - Date.parse(a.createdAt)) / 60_000)
       const ageB = Math.max(0, (nowMs - Date.parse(b.createdAt)) / 60_000)
-      const scoreA = (priorities.get(a.id) ?? 0) + ageA
-      const scoreB = (priorities.get(b.id) ?? 0) + ageB
+      const scoreA = (metaA?.priority ?? 0) + ageA
+      const scoreB = (metaB?.priority ?? 0) + ageB
       if (scoreB !== scoreA) return scoreB - scoreA
       return a.seq - b.seq
     })
@@ -1434,19 +1600,20 @@ export class Domain {
 
     const reservedWorkspaces = new Map<string, Set<AccessMode>>()
     const selected: TicketIndexRow[] = []
-    const hasAdmissibleWriter = (poolKey: PoolKey) => runnableUnblocked.some(other =>
-      other.poolKey === poolKey && other.accessMode !== 'live_read' && !selected.includes(other)
+    const hasAdmissibleWriter = (poolKey: ExecutionPoolKey) => runnableUnblocked.some(other =>
+      resolveEffectiveExecutionPool(other.poolKey) === poolKey && other.accessMode !== 'live_read' && !selected.includes(other)
         && this.canAcquireLease(other, currentLeases, pendingExclusiveQueue, reservedWorkspaces))
 
     for (const candidate of runnableUnblocked) {
-      if (poolFree[candidate.poolKey] <= 0) continue
-      if (candidate.accessMode === 'live_read' && poolFree[candidate.poolKey] <= 1
-        && hasAdmissibleWriter(candidate.poolKey)) continue
+      const execPool = resolveEffectiveExecutionPool(candidate.poolKey)
+      if (poolFree[execPool] <= 0) continue
+      if (candidate.accessMode === 'live_read' && poolFree[execPool] <= 1
+        && hasAdmissibleWriter(execPool)) continue
       if (candidate.accessMode === 'exclusive_exec' && exclusiveExecFree <= 0) continue
       if (!this.canAcquireLease(candidate, currentLeases, pendingExclusiveQueue, reservedWorkspaces)) continue
 
       selected.push(candidate)
-      poolFree[candidate.poolKey]--
+      poolFree[execPool]--
       if (candidate.accessMode === 'exclusive_exec') exclusiveExecFree--
       if (!isNoWorkspace(candidate.workspaceDir)) {
         const leaseKey = this.effectiveLeaseWorkspace(candidate)
@@ -1467,18 +1634,30 @@ export class Domain {
     const blocked = this.blockedReason(row)
     if (blocked) return blocked
     const nowMs = this.clockMs()
+    const execPool = resolveEffectiveExecutionPool(row.poolKey)
+    const req = this.modelRequest(row)
+    const admission = selectModelForDispatch(this.store, {
+      ticketId: row.id,
+      adapter: this.settings.pools[execPool].adapter,
+      account: this.ticketAccount(row),
+      roleModel: req.baseModel,
+      locked: req.locked,
+      nowMs,
+      commit: false,
+    })
+    if (!admission.admitted) return admission.reason
     const limit = this.rateLimit(row)
     if (limit?.kind === 'backoff' && nowMs < limit.retryAtMs) {
-      return `429 ${limit.reason}，等待至 ${new Date(limit.retryAtMs).toISOString()}`
+      return `429 ${limit.reason}`
     }
-    const backoffUntil = this.manualPoolBackoff.get(row.poolKey) ?? 0
+    const backoffUntil = this.manualPoolBackoff.get(execPool) ?? 0
     if (nowMs < backoffUntil) {
-      return `执行池 ${row.poolKey} 限流退避中（429），等待至 ${new Date(backoffUntil).toISOString()}`
+      return `执行池 ${execPool} 限流退避中（429），等待至 ${new Date(backoffUntil).toISOString()}`
     }
     const allRows = this.store.listTicketIndices()
-    const poolLimit = this.settings.pools[row.poolKey].maxWorkers
-    if (this.countPoolSlots(row.poolKey, allRows) >= poolLimit) {
-      return `执行池 ${row.poolKey} 并发已满 (${poolLimit}/${poolLimit})`
+    const poolLimit = this.settings.pools[execPool].maxWorkers
+    if (this.countPoolSlots(execPool, allRows) >= poolLimit) {
+      return `执行池 ${execPool} 并发已满 (${poolLimit}/${poolLimit})`
     }
     if (row.accessMode === 'exclusive_exec' && this.countExclusiveExec(allRows) >= this.settings.guardrails.maxExclusiveExec) {
       return `全机 exclusive_exec 护栏已满 (${this.settings.guardrails.maxExclusiveExec})`
@@ -1505,6 +1684,9 @@ export class Domain {
     priority?: number
     budgetTokens?: number
     complexity?: 'simple' | 'standard' | 'complex'
+    model?: string | null
+    reasoningEffort?: ReasoningEffort
+    modelLocked?: boolean
     threads?: readonly string[]
   }): TicketView {
     requiredText(input.opId, '操作编号')
@@ -1521,6 +1703,10 @@ export class Domain {
     const parentMeta = getTicketMeta(this.store, parentRow.id)
     const priority = input.priority !== undefined ? normalizePriority(input.priority) : parentMeta.priority
     const budgetTokens = input.budgetTokens !== undefined ? Math.trunc(input.budgetTokens) : parentMeta.budgetTokens
+    const inheritedModel = input.model !== undefined ? (input.model?.trim() || null) : (parentMeta.specifiedModel ?? null)
+    const inheritedEffort = input.reasoningEffort ?? parentMeta.specifiedReasoningEffort ?? undefined
+    const inheritedLocked = input.modelLocked ?? parentMeta.modelLocked ?? false
+    const inheritedAccount = parentMeta.account ?? undefined
     const childId = this.operation(input.opId, `spawn-child:${parentRow.id}`, () => {
       const freshParent = this.requireTicket(parentRow.id)
       this.assertNotAssessment(freshParent.id)
@@ -1550,12 +1736,17 @@ export class Domain {
           instructions: input.instructions,
           mode: accessMode,
           role,
-          targetPool: freshParent.poolKey,
+          targetPool: resolveEffectiveExecutionPool(freshParent.poolKey),
           gitDeliveryMode,
           isolateWorktree: input.isolateWorktree ?? freshParent.isolateWorktree,
           priority,
           ...(budgetTokens !== null && budgetTokens !== undefined ? { budgetTokens } : {}),
           ...(input.complexity ? { complexity: input.complexity } : {}),
+          ...(inheritedModel !== null ? { model: inheritedModel } : {}),
+          ...(parentMeta.specifiedProvider ? { provider: parentMeta.specifiedProvider } : {}),
+          ...(inheritedEffort !== undefined ? { reasoningEffort: inheritedEffort } : {}),
+          ...(inheritedLocked ? { modelLocked: true } : {}),
+          ...(inheritedAccount ? { account: inheritedAccount } : {}),
           ...(input.threads ? { threads: input.threads } : {}),
         }],
       })
@@ -1579,19 +1770,32 @@ export class Domain {
   }
 
   private modelRequest(row: TicketIndexRow) {
-    const { poolKey, role } = row
-    const roles = this.settings.pools[poolKey].roles
-    const baseModel = role === 'router' ? roles.router
+    const execPool = resolveEffectiveExecutionPool(row.poolKey)
+    const { role } = row
+    const roles = this.settings.pools[execPool].roles
+    const poolBase = role === 'router' ? roles.router
       : role === 'reviewer' ? (roles.reviewer ?? roles.worker)
       : role === 'watchdog' ? roles.watchdog
       : roles.worker
     const meta = getTicketMeta(this.store, row.id)
+    const locked = meta.modelLocked === true
+    const baseModel: RoleModel = {
+      model: meta.specifiedModel ?? poolBase.model,
+      ...(meta.specifiedProvider !== undefined && meta.specifiedProvider !== null
+        ? { provider: meta.specifiedProvider }
+        : poolBase.provider !== undefined ? { provider: poolBase.provider } : {}),
+      ...(meta.specifiedReasoningEffort !== undefined && meta.specifiedReasoningEffort !== null
+        ? { reasoningEffort: meta.specifiedReasoningEffort }
+        : poolBase.reasoningEffort !== undefined ? { reasoningEffort: poolBase.reasoningEffort } : {}),
+      ...(!locked && poolBase.fallbacks ? { fallbacks: poolBase.fallbacks } : {}),
+    }
     const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
     return {
       role,
       complexity: meta.complexity ?? 'standard',
       baseModel,
-      ...(baseModel.fallbacks ? { fallbackModels: baseModel.fallbacks } : {}),
+      locked,
+      ...(!locked && baseModel.fallbacks ? { fallbackModels: baseModel.fallbacks } : {}),
       failedAttempts: row.gateRetries,
       spentTokens: tokenUsage?.totalTokens ?? null,
       budgetTokens: meta.budgetTokens ?? null,
@@ -1612,15 +1816,22 @@ export class Domain {
 
   beginLaunch(ticketId: string): DispatchHandle | null {
     return this.store.atomic(() => {
-      const row = this.requireTicket(ticketId)
-      if (!this.selectRunnable().some(candidate => candidate.id === row.id)) return null
+      const initialRow = this.requireTicket(ticketId)
+      if (!this.selectRunnable().some(candidate => candidate.id === initialRow.id)) return null
+      const row = initialRow.poolKey === 'agy-app' ? this.migrateLegacyAgyAppRow(initialRow) : initialRow
+      if (!row) return null
+      const execPool = resolveEffectiveExecutionPool(row.poolKey)
       const limit = this.rateLimit(row)
-      const adapterName = this.settings.pools[row.poolKey].adapter
+      const adapterName = this.settings.pools[execPool].adapter
+      const account = this.ticketAccount(row)
+      const request = this.modelRequest(row)
+      const meta = getTicketMeta(this.store, row.id)
       const baseAdmission = selectModelForDispatch(this.store, {
         ticketId: row.id,
         adapter: adapterName,
-        account: 'default',
-        roleModel: this.modelRequest(row).baseModel,
+        account,
+        roleModel: request.baseModel,
+        locked: request.locked,
         nowMs: this.clockMs(),
         commit: true,
       })
@@ -1628,6 +1839,7 @@ export class Domain {
         this.store.saveDoc('ticket_admission', row.id, {
           requestedModel: baseAdmission.requestedModel,
           retryAt: baseAdmission.retryAt,
+          retryAtKnown: baseAdmission.retryAtKnown,
           reason: baseAdmission.reason,
         })
         this.store.updateTicketIndex({ ...row, waitReason: baseAdmission.reason, updatedAt: this.now() })
@@ -1636,6 +1848,10 @@ export class Domain {
       let roleModel: RoleModel
       let admission = baseAdmission
       if (limit?.kind === 'fallback') {
+        if (request.locked) {
+          this.store.updateTicketIndex({ ...row, waitReason: '显式模型已锁定，禁止降级，等待冷却', updatedAt: this.now() })
+          return null
+        }
         const { ticketId, assignmentId, generation, poolKey, accessMode, source } = limit
         const checked = this.decideRateLimit(row, { ticketId, assignmentId, generation, poolKey, accessMode, source })
         if (checked.kind === 'backoff') {
@@ -1646,7 +1862,6 @@ export class Domain {
       } else if (baseAdmission.degraded) {
         roleModel = baseAdmission.roleModel
       } else {
-        const request = this.modelRequest(row)
         const decision = selectRoleModel(limit ? { ...request, baseModel: limit.source, failedAttempts: 0 } : request)
         if (!decision.allowed) {
           if (!limit) throw new Error(decision.reason)
@@ -1713,16 +1928,22 @@ export class Domain {
       const { model, provider, reasoningEffort } = roleModel
       this.store.saveDoc('launch_model', launchAttemptId, { model, provider, reasoningEffort })
       this.store.saveDoc('assignment_model', `${assignment.id}:${generation}`, {
+        specifiedModel: meta.specifiedModel ?? null,
+        specifiedReasoningEffort: meta.specifiedReasoningEffort ?? null,
+        modelLocked: meta.modelLocked === true,
         requestedModel: admission.requestedModel,
         selectedModel: admission.selectedModel,
+        requestedReasoningEffort: roleModel.reasoningEffort ?? null,
         degraded: admission.degraded,
         degradeReason: admission.degradeReason,
         retryAt: admission.retryAt,
+        ...(admission.retryAtKnown !== undefined ? { retryAtKnown: admission.retryAtKnown } : {}),
+        account,
       })
       this.onLaunchPrepared?.(ctx)
       return {
         ticketId: row.id,
-        poolKey: row.poolKey,
+        poolKey: execPool,
         ctx,
         roleModel,
       }
@@ -1812,7 +2033,17 @@ export class Domain {
         endedAt: null,
       }
       this.store.saveWorkerHandle(savedHandle)
-      if (handle.requestedModel !== undefined || handle.confirmedModel !== undefined || handle.modelConfirmed !== undefined) {
+      if (
+        handle.requestedModel !== undefined
+        || handle.confirmedModel !== undefined
+        || handle.modelConfirmed !== undefined
+        || handle.modelMismatch !== undefined
+        || handle.requestedReasoningEffort !== undefined
+        || handle.confirmedReasoningEffort !== undefined
+        || handle.reasoningConfirmed !== undefined
+        || handle.reasoningMismatch !== undefined
+        || handle.modelWarning !== undefined
+      ) {
         const modelKey = `${assignmentId}:${generation}`
         const prevModel = this.store.getDoc<Record<string, unknown>>('assignment_model', modelKey) ?? {}
         this.store.saveDoc('assignment_model', modelKey, {
@@ -1820,7 +2051,16 @@ export class Domain {
           ...(handle.requestedModel !== undefined ? { requestedModel: handle.requestedModel } : {}),
           ...(handle.confirmedModel !== undefined ? { confirmedModel: handle.confirmedModel } : {}),
           ...(handle.modelConfirmed !== undefined ? { modelConfirmed: handle.modelConfirmed } : {}),
+          ...(handle.modelMismatch !== undefined ? { modelMismatch: handle.modelMismatch } : {}),
+          ...(handle.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: handle.requestedReasoningEffort } : {}),
+          ...(handle.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: handle.confirmedReasoningEffort } : {}),
+          ...(handle.reasoningConfirmed !== undefined ? { reasoningConfirmed: handle.reasoningConfirmed } : {}),
+          ...(handle.reasoningMismatch !== undefined ? { reasoningMismatch: handle.reasoningMismatch } : {}),
+          ...(handle.modelWarning !== undefined ? { modelWarning: handle.modelWarning } : {}),
         })
+      }
+      if (getTicketMeta(this.store, row.id).humanPriority) {
+        saveTicketMeta(this.store, row.id, { humanPriority: 0 })
       }
       this.store.updateTicketIndex({
         ...row,
@@ -1856,6 +2096,7 @@ export class Domain {
     isRateLimit429 = false,
     retryAfterMs,
     model,
+    account,
   }: {
     ticketId: string
     poolKey: PoolKey
@@ -1866,6 +2107,7 @@ export class Domain {
     isRateLimit429?: boolean
     retryAfterMs?: number | null
     model?: string | null
+    account?: string | null
   }): TicketView {
     return this.store.atomic(() => {
       const row = this.requireTicket(ticketId)
@@ -1877,9 +2119,17 @@ export class Domain {
       ) {
         return this.view(row)
       }
-      if (poolKey !== row.poolKey) throw new Error('启动回执的执行池不匹配')
+      if (resolveEffectiveExecutionPool(poolKey) !== resolveEffectiveExecutionPool(row.poolKey)) {
+        throw new Error('启动回执的执行池不匹配')
+      }
       const limit = isRateLimit429 === true
-        ? this.recordRateLimit(ticketId, assignmentId, generation, { retryAfterMs, model, message: reason }) : undefined
+        ? this.recordRateLimit(ticketId, assignmentId, generation, {
+            retryAfterMs,
+            model,
+            account: account ?? this.ticketAccount(row),
+            message: reason,
+          })
+        : undefined
       if (limit && this.activeHandle(row)) {
         return this.needsReconcile(ticketId, rateLimitReason(limit, '已收到执行句柄，静默未确认'), assignmentId, generation)
       }
@@ -1887,6 +2137,18 @@ export class Domain {
         this.store.markLeaseDirty(row.id, assignmentId, generation, true)
         this.store.updateTicketIndex({...row, status:'needs_reconcile', launchAttemptId:null,
           waitReason:'启动请求结果不明，保留租约等待核对。' + (limit ? rateLimitReason(limit, reason) : reason), updatedAt:this.now()})
+        this.onGenerationEnded?.(assignmentId, generation)
+        return this.view(this.requireTicket(row.id))
+      }
+      if (!limit && row.accessMode === 'write' && this.store.getDoc('prepare_workspace_started', launchAttemptId)) {
+        this.store.markLeaseDirty(row.id, assignmentId, generation, true)
+        this.store.updateTicketIndex({
+          ...row,
+          status: 'needs_reconcile',
+          launchAttemptId: null,
+          waitReason: `准备工作区失败，保留租约等待核对：${reason}`,
+          updatedAt: this.now(),
+        })
         this.onGenerationEnded?.(assignmentId, generation)
         return this.view(this.requireTicket(row.id))
       }
@@ -1934,6 +2196,16 @@ export class Domain {
 
   async reconcileStartup(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<string[]> {
     const reconciled: string[] = []
+    for (const row of this.store.listTicketIndices({ status: 'queued' })) {
+      if (row.poolKey !== 'agy-app') continue
+      this.store.atomic(() => {
+        const fresh = this.requireTicket(row.id)
+        if (fresh.status === 'queued' && fresh.poolKey === 'agy-app') {
+          this.migrateLegacyAgyAppRow(fresh)
+          reconciled.push(fresh.id)
+        }
+      })
+    }
     const launching = this.store.listTicketIndices({ status: 'launching' })
     for (const row of launching) {
       if (!row.activeAssignmentId || !row.launchAttemptId) continue
@@ -2262,6 +2534,9 @@ export class Domain {
         waitReason = null
       }
 
+      if (nextStatus === 'queued' || stopTarget === 'queued') {
+        saveTicketMeta(this.store, row.id, { humanPriority: 1 })
+      }
       this.store.updateTicketIndex({
         ...row,
         accessMode: nextMode,
@@ -2302,6 +2577,7 @@ export class Domain {
         throw new Error('无目录工单仅支持 live_read 访问模式，禁止升级为 write 或 exclusive_exec')
       }
       const resolvedChannel = channel ?? { surface: row.surface, clientSessionId: row.clientSessionId }
+      const originMeta = getTicketMeta(this.store, row.id)
       const eventId = key('escalate-follow', opId)
       const refs = [
         `延续自工单: ${ticketRef(row.id)}`,
@@ -2328,9 +2604,14 @@ export class Domain {
           instructions: `${text}\n\n[原工单上下文]\n${refs}`,
           mode: nextMode,
           role: nextMode === 'live_read' ? row.role : 'worker',
-          targetPool: row.poolKey,
+          targetPool: resolveEffectiveExecutionPool(row.poolKey),
           isolateWorktree: row.isolateWorktree,
           gitDeliveryMode: row.gitDeliveryMode,
+          ...(originMeta.specifiedModel ? { model: originMeta.specifiedModel } : {}),
+          ...(originMeta.specifiedProvider ? { provider: originMeta.specifiedProvider } : {}),
+          ...(originMeta.specifiedReasoningEffort ? { reasoningEffort: originMeta.specifiedReasoningEffort } : {}),
+          ...(originMeta.modelLocked ? { modelLocked: true } : {}),
+          ...(originMeta.account ? { account: originMeta.account } : {}),
         }],
       })
       return createdId!
@@ -2603,6 +2884,7 @@ export class Domain {
 
   ingestEvent(input: {
     precheck?: boolean
+    requireUniqueSubscription?: boolean
     opId: string
     source: string
     thread: string
@@ -2667,6 +2949,46 @@ export class Domain {
         at,
       }, [ref])
 
+      const existingThread = this.store.threads.get(normalizedThreadKey)
+      if (existingThread) {
+        const ctxSet = new Set(existingThread.context ?? [])
+        const activeNonContext = existingThread.subscriptions
+          .filter(cid => !ctxSet.has(cid))
+          .map(cid => this.store.getTicketIndex(cid))
+          .filter((row): row is TicketIndexRow => Boolean(row && row.status !== 'cancelled'))
+        const nonHumanWriteConflict = !human && activeNonContext.some(r => r.accessMode !== 'live_read')
+        if (
+          !nonHumanWriteConflict
+          && activeNonContext.length > 1
+          && (
+            input.requireUniqueSubscription === true
+            || (!external && (
+              input.source === 'local'
+              || input.source === 'local-event'
+              || activeNonContext.some(r => r.accessMode !== 'live_read')
+            ))
+          )
+        ) {
+          const noticeText = `[多义事件待澄清] ${eventRef(eventId)} (${normalizedThreadKey}) 同时命中多个订阅工单 (${activeNonContext.map(r => r.id).join(', ')})，请确认目标后通过 sa_follow 或 sa_submit 处理`
+          if (targetRouter) {
+            this.store.enqueueOutbox({
+              id: key('ambiguous-event', eventId),
+              channel: buildChannelRef({ surface: targetRouter.surface, clientSessionId: targetRouter.clientSessionId }, targetRouter.workspaceDir),
+              kind: 'notice',
+              text: noticeText,
+            }, true)
+          } else {
+            this.deferEvent(this.getEventRecord(eventId)!)
+          }
+          return {
+            route: 'slow_path_router',
+            eventRef: eventRef(eventId),
+            threadKey: normalizedThreadKey,
+            fanoutTicketIds: [],
+          }
+        }
+      }
+
       const received = this.engine.receive(trigger)
       if (received === 'duplicate' || received === 'filtered') {
         return {
@@ -2710,6 +3032,15 @@ export class Domain {
             const nextVersion = human ? row.requirementsVersion + 1 : row.requirementsVersion
             if (human) this.appendRequirement(row.id, { version: nextVersion, triggerId: trigger.id, mode: row.accessMode })
             if (!needsApproval) this.ensurePendingAssignmentForResume(core, '订阅 Thread 收到新事件自动唤醒')
+            if (needsApproval && core.channels[0]) {
+              this.store.enqueueOutbox({
+                id: key('reauth-event', row.id, eventId),
+                channel: core.channels[0],
+                kind: 'notice',
+                ticketId: row.id,
+                text: `[事件需重评授权] ${row.id} 收到外部线程输入 (${normalizedThreadKey})，已暂停等待人工确认后恢复`,
+              }, true)
+            }
             this.store.updateTicketIndex({
               ...row,
               status: needsApproval ? 'paused' : 'queued',
@@ -2777,9 +3108,14 @@ export class Domain {
         if (!this.policy.revalidate(core.mandate)) {
           throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
         }
+        const targetRow = row.poolKey === 'agy-app' ? this.migrateLegacyAgyAppRow(row) : row
+        if (!targetRow) {
+          throw new Error(`历史 AGY App 工单 ${row.id} 未通过迁移核对，无法恢复`)
+        }
         this.ensurePendingAssignmentForResume(core, '人工恢复工单')
+        saveTicketMeta(this.store, targetRow.id, { humanPriority: 1 })
         this.store.updateTicketIndex({
-          ...row,
+          ...targetRow,
           status: 'queued',
           waitReason: null,
           updatedAt: this.now(),
@@ -3168,6 +3504,7 @@ export class Domain {
 
       const core = this.coreTicket(row)
       this.engine.report(core.id, { state:'progress', summary:'人类已响应', question:null })
+      saveTicketMeta(this.store, row.id, { humanPriority: 1 })
       this.store.saveWorkerHandle({ ...handle, status:'running' })
       this.store.updateTicketIndex({ ...row, status:'running', waitReason:null, updatedAt:at })
       if (input.native) return row.id
@@ -3370,6 +3707,28 @@ export class Domain {
 
     if (!this.dependenciesCurrent(stillVerifying.id)) {
       return this.needsReconcile(stillVerifying.id, '上游报告已失效，需重新验收', handle.assignmentId, handle.generation)
+    }
+    if (report.accepted) {
+      const modelMeta = this.store.getDoc<{
+        specifiedModel?: string | null
+        confirmedModel?: string | null
+        modelMismatch?: boolean
+        reasoningMismatch?: boolean
+        modelLocked?: boolean
+      }>('assignment_model', `${handle.assignmentId}:${handle.generation}`)
+      const ticketMeta = getTicketMeta(this.store, stillVerifying.id)
+      const isLocked = modelMeta?.modelLocked === true || ticketMeta.modelLocked === true
+      const lockedModel = modelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? null
+      const modelMismatch = modelMeta?.modelMismatch === true
+        || Boolean(lockedModel && modelMeta?.confirmedModel && modelMeta.confirmedModel !== lockedModel)
+      if (isLocked && (modelMismatch || modelMeta?.reasoningMismatch === true)) {
+        return this.fail(
+          stillVerifying.id,
+          `实证模型或推理档位与锁定要求不符（要求 ${lockedModel ?? 'default'}，实证 ${modelMeta?.confirmedModel ?? '未知'}），禁止按原要求报成功`,
+          handle.assignmentId,
+          handle.generation,
+        )
+      }
     }
     const allChildIds = listChildTicketIds(this.store, stillVerifying.id)
     if (allChildIds.length > 0) {
@@ -3768,8 +4127,10 @@ export class Domain {
       (other.status === 'queued' || holdsSlot(other)))
       .map(({workspaceDir,repoCommonDir}) => ({workspaceDir,repoCommonDir}))
     const existing = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
+    this.store.saveDoc('prepare_workspace_started', ctx.launchAttemptId, true)
     const {tree, workspaceDir, repoCommonDir} = await manager.prepareWrite({
       workspaceDir:row.workspaceDir, ticketId:row.id, generation:ctx.generation, isolate:row.isolateWorktree,
+      requireCleanBase: Boolean(trial),
       ...(existing ? {existing} : {}), otherWrites,
     })
     if (trial) {
@@ -3832,8 +4193,11 @@ export class Domain {
     const launched: string[] = []
     const errors: { ticketId: string; message: string }[] = []
 
-    const candidates = this.selectRunnable().filter(candidate => !poolFilter || candidate.poolKey === poolFilter)
-    const executorFor = (pool: PoolKey) => adapters[this.settings.pools[pool].adapter] ?? adapters.memory
+    const poolScope = poolFilter ? resolveEffectiveExecutionPool(poolFilter) : undefined
+    const candidates = this.selectRunnable().filter(
+      candidate => !poolScope || resolveEffectiveExecutionPool(candidate.poolKey) === poolScope,
+    )
+    const executorFor = (pool: PoolKey) => adapters[this.settings.pools[resolveEffectiveExecutionPool(pool)].adapter] ?? adapters.memory
     const executors = new Set(candidates.map(candidate => executorFor(candidate.poolKey)))
     await Promise.all([...executors].map(async executor => {
       for (const candidate of candidates.filter(item => executorFor(item.poolKey) === executor)) {
@@ -3850,18 +4214,19 @@ export class Domain {
           continue
         }
         if (!plan) continue
-        const adapterKind = this.settings.pools[plan.poolKey].adapter
+        const adapterKind = this.settings.pools[resolveEffectiveExecutionPool(plan.poolKey)].adapter
         const adapter = adapters[adapterKind] ?? adapters.memory
-        if (!adapter) {
+        if (!adapter || adapterKind === 'agy-app') {
+          const reason = adapterKind === 'agy-app' ? 'AGY App 已退出后台执行池，禁止启动 App Worker' : `缺少适配器 ${adapterKind}`
           this.abortLaunch({
             ticketId: plan.ticketId,
             poolKey: plan.poolKey,
             assignmentId: plan.ctx.assignmentId,
             generation: plan.ctx.generation,
             launchAttemptId: plan.ctx.launchAttemptId,
-            reason: `缺少适配器 ${adapterKind}`,
+            reason,
           })
-          errors.push({ ticketId: plan.ticketId, message: `缺少适配器 ${adapterKind}` })
+          errors.push({ ticketId: plan.ticketId, message: reason })
           continue
         }
 
@@ -3893,6 +4258,7 @@ export class Domain {
             isRateLimit429: rate429,
             retryAfterMs: rate429 ? parseRetryAfterMs(msg) : undefined,
             model: plan.roleModel.model,
+            account: this.ticketAccount(candidate),
           })
           errors.push({ ticketId: plan.ticketId, message: aborted.rateLimit ? aborted.waitReason ?? msg : msg })
         }

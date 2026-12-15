@@ -15,6 +15,7 @@ import { parseDeliveryProof, type DeliveryProof } from './delivery-ledger.ts'
 import { readCodexRolloutUsage } from './adapters/codex-transcript.ts'
 import {
   aggregateTokenUsage,
+  EXECUTION_POOL_KEYS,
   isNoWorkspace,
   isPoolKey,
   isSameTokenUsage,
@@ -22,10 +23,12 @@ import {
   parseAgentRole,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
+  parseExecutionPoolKey,
   parseGitDeliveryMode,
   parsePoolKey,
   parseTokenUsage,
   POOL_KEYS,
+  resolveEffectiveExecutionPool,
   resolveSurfaceAutoRoute,
   subtractTokenUsage,
   type AccessMode,
@@ -33,12 +36,14 @@ import {
   type AutoRoutePolicy,
   type ChannelContext,
   type ControlAction,
+  type ExecutionPoolKey,
   type HostRoutingSettings,
   type HostWorkerAdapter,
   type LaunchContext,
   type OutboxRecord,
   type PoolKey,
   type RateLimitEvidenceProvider,
+  type ReasoningEffort,
   type RouterSessionView,
   type TaskInput,
   type TicketStatus,
@@ -193,9 +198,14 @@ const ROUTER_TOOLS = [
               },
               targetPool: {
                 type: 'string',
-                enum: ['agy-app', 'agy-cli', 'codex-cli'],
-                description: '仅 role="reviewer" 跨池复核时指定',
+                enum: ['agy-cli', 'codex-cli'],
+                description: '显式指定执行池（默认跟随入口所属体系；仅支持 agy-cli | codex-cli）',
               },
+              model: { type: 'string', description: '可选：显式指定并锁定的模型' },
+              provider: { type: 'string', description: '可选：指定模型提供方' },
+              reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
+              modelLocked: { type: 'boolean', description: '是否锁定指定模型禁止降级' },
+              account: { type: 'string', description: '可选：指定账号标识用于配额冷却隔离' },
               isolateWorktree: { type: 'boolean', description: '同仓并发写时是否隔离 git worktree' },
               gitDeliveryMode: {
                 type: 'string',
@@ -297,6 +307,9 @@ const ROUTER_TOOLS = [
         priority: { type: 'integer' },
         budgetTokens: { type: 'integer', minimum: 1 },
         complexity: { type: 'string', enum: ['simple', 'standard', 'complex'] },
+        model: { type: 'string' },
+        reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        modelLocked: { type: 'boolean' },
         foregroundRevision: { type: 'integer', minimum: 0 },
       },
     },
@@ -567,11 +580,19 @@ function truncateText(value: string, maxChars: number): string {
   return value.length > maxChars ? `${value.slice(0, maxChars - 1)}…` : value
 }
 
+function parseOptionalEffort(value: unknown): ReasoningEffort | undefined {
+  if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') {
+    return value
+  }
+  return undefined
+}
+
 function compactTicketForRouter(ticket: TicketSummaryView) {
   return {
     id: ticket.id,
     coreId: ticket.coreId,
     surface: ticket.surface,
+    ...(ticket.originSurface !== undefined ? { originSurface: ticket.originSurface } : {}),
     poolKey: ticket.poolKey,
     clientSessionId: ticket.clientSessionId,
     workspace: ticket.workspace,
@@ -591,6 +612,22 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     waitReason: ticket.waitReason,
     ...(ticket.rateLimit ? { rateLimit: ticket.rateLimit } : {}),
     ...(ticket.queueReason !== undefined ? { queueReason: ticket.queueReason } : {}),
+    ...(ticket.specifiedModel !== undefined ? { specifiedModel: ticket.specifiedModel } : {}),
+    ...(ticket.specifiedReasoningEffort !== undefined ? { specifiedReasoningEffort: ticket.specifiedReasoningEffort } : {}),
+    ...(ticket.modelLocked !== undefined ? { modelLocked: ticket.modelLocked } : {}),
+    ...(ticket.requestedModel !== undefined ? { requestedModel: ticket.requestedModel } : {}),
+    ...(ticket.selectedModel !== undefined ? { selectedModel: ticket.selectedModel } : {}),
+    ...(ticket.confirmedModel !== undefined ? { confirmedModel: ticket.confirmedModel } : {}),
+    ...(ticket.modelConfirmed !== undefined ? { modelConfirmed: ticket.modelConfirmed } : {}),
+    ...(ticket.modelMismatch !== undefined ? { modelMismatch: ticket.modelMismatch } : {}),
+    ...(ticket.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: ticket.requestedReasoningEffort } : {}),
+    ...(ticket.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: ticket.confirmedReasoningEffort } : {}),
+    ...(ticket.reasoningConfirmed !== undefined ? { reasoningConfirmed: ticket.reasoningConfirmed } : {}),
+    ...(ticket.reasoningMismatch !== undefined ? { reasoningMismatch: ticket.reasoningMismatch } : {}),
+    ...(ticket.modelWarning !== undefined ? { modelWarning: ticket.modelWarning } : {}),
+    ...(ticket.retryAt !== undefined ? { retryAt: ticket.retryAt } : {}),
+    ...(ticket.retryAtKnown !== undefined ? { retryAtKnown: ticket.retryAtKnown } : {}),
+    ...(ticket.account !== undefined ? { account: ticket.account } : {}),
     ...(ticket.priority !== undefined ? { priority: ticket.priority } : {}),
     ...(ticket.parentTicketId !== undefined ? { parentTicketId: ticket.parentTicketId } : {}),
     ...(ticket.childTicketIds !== undefined ? { childTicketIds: ticket.childTicketIds } : {}),
@@ -620,7 +657,7 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     const deps = Array.isArray(obj.dependencies)
       ? obj.dependencies.filter((d): d is string => typeof d === 'string')
       : undefined
-    const targetPool = obj.targetPool !== undefined ? parsePoolKey(obj.targetPool, 'targetPool') : undefined
+    const targetPool = obj.targetPool !== undefined ? parseExecutionPoolKey(obj.targetPool, 'targetPool') : undefined
     if (obj.isolateWorktree !== undefined && typeof obj.isolateWorktree !== 'boolean') {
       throw new Error('isolateWorktree 必须为布尔值')
     }
@@ -630,6 +667,10 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     const threads = Array.isArray(obj.threads)
       ? obj.threads.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
       : undefined
+    const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined
+    const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
+    const reasoningEffort = parseOptionalEffort(obj.reasoningEffort)
+    const account = typeof obj.account === 'string' && obj.account.trim() ? obj.account.trim() : undefined
     return {
       ...(typeof obj.key === 'string' ? { key: obj.key } : {}),
       title: String(obj.title ?? ''),
@@ -645,6 +686,11 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
       ...(typeof obj.budgetTokens === 'number' && Number.isFinite(obj.budgetTokens) ? { budgetTokens: obj.budgetTokens } : {}),
       ...(obj.complexity === 'simple' || obj.complexity === 'standard' || obj.complexity === 'complex'
         ? { complexity: obj.complexity } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(provider !== undefined ? { provider } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(typeof obj.modelLocked === 'boolean' ? { modelLocked: obj.modelLocked } : {}),
+      ...(account !== undefined ? { account } : {}),
     }
   })
 }
@@ -655,6 +701,8 @@ export class CoordinatorServer {
   readonly watchdog: Watchdog
   readonly authToken: string
   private readonly adapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
+  private readonly manageLegacyAgyAppDrain: boolean
+  private readonly legacyUsageCb?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   private readonly coalesceMs: number
   private readonly allowOrigins: ReadonlySet<string>
   private readonly panelHtmlProvider: () => string
@@ -692,12 +740,15 @@ export class CoordinatorServer {
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath())
     if (options.adapters !== undefined) {
+      this.manageLegacyAgyAppDrain = false
       this.adapters = { ...options.adapters }
     } else {
       const recordUsage = (assignmentId: string, generation: number, usage: TokenUsageSummary) => {
         const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
         if (updated) this.notifyChange('worker.usage', updated)
       }
+      this.manageLegacyAgyAppDrain = true
+      this.legacyUsageCb = recordUsage
       this.ownedCodexAdapter = new CodexAppServerAdapter({
         superAgentHome: this.paths.homeDir,
         codexSocketPath: this.paths.codexSockPath,
@@ -705,7 +756,6 @@ export class CoordinatorServer {
         onTokenUsage: recordUsage,
       })
       this.adapters = {
-        'agy-app': new AgyAppAdapter({ paths: this.paths, onTokenUsage: recordUsage }),
         'agy-cli': new AgyCliAdapter({ paths: this.paths, onTokenUsage: recordUsage }),
         'codex-app-server': this.ownedCodexAdapter,
       }
@@ -794,8 +844,9 @@ export class CoordinatorServer {
           if (!original || original.role === 'watchdog') return {summary:'诊断工单不再触发诊断'}
           const [review] = this.domain.submit({
             opId: 'diagnose:' + ctx.assignmentId + ':' + ctx.generation, workspace:ctx.workspaceDir,
-            channel:{surface:ctx.poolKey,clientSessionId:original.clientSessionId},message:'异常进展核查',
-            tasks:[{role:'watchdog',mode:'live_read',gitDeliveryMode:'local_only',title:'核查 ' + ctx.ticketId,
+            channel:{surface:original.surface,clientSessionId:original.clientSessionId},message:'异常进展核查',
+            tasks:[{role:'watchdog',mode:'live_read',gitDeliveryMode:'local_only',
+              targetPool:resolveEffectiveExecutionPool(ctx.poolKey),title:'核查 ' + ctx.ticketId,
               instructions:'只读诊断停滞原因、已有成果及安全恢复建议，不得修改或重跑。\n' +
                 JSON.stringify({goal:original.title,last:original.summary,reason:ctx.reason})}],
           })
@@ -805,6 +856,7 @@ export class CoordinatorServer {
       } : {}),
       ...options.watchdogOptions,
     })
+    this.syncLegacyAgyAppDrainAdapter()
     this.outboxRelay = new OutboxRelay({
       store: this.domain.store,
       coalesceMs: this.coalesceMs,
@@ -823,6 +875,21 @@ export class CoordinatorServer {
     let sse = 0
     for (const s of this.sessions.values()) sse += s.sseClients.size
     return this.eventStream.clientCount + sse
+  }
+
+  hasLegacyAgyAppDrainChannel(): boolean {
+    return Boolean(this.adapters['agy-app'])
+  }
+
+  syncLegacyAgyAppDrainAdapter(): void {
+    if (!this.manageLegacyAgyAppDrain) return
+    if (this.domain.hasInFlightLegacyAgyAppExecutions()) {
+      if (!this.adapters['agy-app']) {
+        this.adapters['agy-app'] = new AgyAppAdapter({ paths: this.paths, onTokenUsage: this.legacyUsageCb })
+      }
+      return
+    }
+    delete this.adapters['agy-app']
   }
   get port(): number { return this.boundPort }
   get mcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp` }
@@ -1211,7 +1278,9 @@ export class CoordinatorServer {
       this.syncWorkerSessionsMirror()
       await this.eventStream.start()
       this.stopped = false
+      this.syncLegacyAgyAppDrainAdapter()
       await this.domain.reconcileStartup(this.adapters)
+      this.syncLegacyAgyAppDrainAdapter()
       if (this.domain.store.listTicketIndices({status:'queued'}).length) this.scheduleDispatch()
       for (const item of this.domain.store.listPendingAttentions()) {
         if (this.domain.store.getDoc('native_request',item.id)) this.domain.expireAttention(item.id)
@@ -1423,6 +1492,7 @@ export class CoordinatorServer {
   private async scheduleControls() {
     const dispatched = this.domain.dispatchStops(this.adapters).then(summary => {
       if (!this.stopped) {
+        this.syncLegacyAgyAppDrainAdapter()
         if (summary.stopped.length || summary.errors.length) this.notifyChange('dispatch.tick', summary)
         if (summary.stopped.some(id => this.domain.get(id)?.status === 'queued')) {
           void this.scheduleDispatch()
@@ -1438,9 +1508,9 @@ export class CoordinatorServer {
     this.domain.evaluateDue()
     const runs: Array<Promise<unknown>> = []
     const queuedPools = new Set(
-      this.domain.store.listTicketIndices({ status: 'queued' }).map(row => row.poolKey),
+      this.domain.store.listTicketIndices({ status: 'queued' }).map(row => resolveEffectiveExecutionPool(row.poolKey)),
     )
-    for (const pool of POOL_KEYS) {
+    for (const pool of EXECUTION_POOL_KEYS) {
       if (queuedPools.has(pool)) {
         runs.push(this.runPoolDispatch(pool).catch(error => {
           if (!this.stopped) this.notifyChange('dispatch.tick', { errors: [String(error)] })
@@ -1466,7 +1536,7 @@ export class CoordinatorServer {
     this.domain.evaluateDue()
     const seenLanes = new Set<HostWorkerAdapter | PoolKey>()
     const launchRuns: Array<Promise<DispatchSummary>> = []
-    for (const pool of POOL_KEYS) {
+    for (const pool of EXECUTION_POOL_KEYS) {
       const laneKey = this.dispatchLaneKey(pool)
       if (seenLanes.has(laneKey)) continue
       seenLanes.add(laneKey)
@@ -1498,6 +1568,7 @@ export class CoordinatorServer {
       errors: [...poolResults.flatMap(r => r.errors), ...deliveries.errors, ...controls.errors],
     }
     if (!this.stopped) {
+      this.syncLegacyAgyAppDrainAdapter()
       this.drainOutbox()
       if (summary.delivered.length || summary.stopped.length || summary.errors.length) {
         this.notifyChange('dispatch.tick', summary)
@@ -1522,6 +1593,7 @@ export class CoordinatorServer {
       return this.domain.needsReconcile(id, '执行轮验收异常 ' + String(error), assignmentId, generation)
     }).then(view => {
       if (!this.stopped && view) {
+        this.syncLegacyAgyAppDrainAdapter()
         this.drainOutbox()
         this.notifyChange('worker.report', view)
         if (view.status === 'completed' || view.status === 'failed' || view.status === 'needs_reconcile') {
@@ -1596,6 +1668,7 @@ export class CoordinatorServer {
       await this.checkPendingResults()
       const report = await this.watchdog.inspectOnce()
       if (!this.stopped) {
+        this.syncLegacyAgyAppDrainAdapter()
         this.drainOutbox()
         const applied = report.reconciled.some(entry => entry.applied)
         this.notifyChange('watchdog.tick', {
@@ -2305,14 +2378,19 @@ export class CoordinatorServer {
 
   private buildPools(allTickets: readonly TicketSummaryView[] = this.domain.listSummaries({ all: true })) {
     const settings = this.domain.getSettings()
-    return POOL_KEYS.map(poolKey => {
-      const poolTickets = allTickets.filter(t => t.poolKey === poolKey)
+    return EXECUTION_POOL_KEYS.map((poolKey: ExecutionPoolKey) => {
+      const poolTickets = allTickets.filter(t => resolveEffectiveExecutionPool(t.poolKey) === poolKey)
+      const legacyDrainingCount = poolKey === 'agy-cli'
+        ? poolTickets.filter(t => t.poolKey === 'agy-app' && t.holdsSlot).length
+        : 0
       return {
         poolKey,
         maxWorkers: settings.pools[poolKey].maxWorkers,
         activeSlots: poolTickets.filter(t => t.holdsSlot).length,
         queuedCount: poolTickets.filter(t => t.status === 'queued').length,
         rateLimited: this.domain.isPoolRateLimited(poolKey),
+        legacyDrainingCount,
+        quotaScope: 'local_slots_only' as const,
         tokenUsage: aggregateTokenUsage(poolTickets.map(t => t.tokenUsage)),
       }
     })
@@ -3147,6 +3225,9 @@ export class CoordinatorServer {
         ...(typeof args.budgetTokens === 'number' ? { budgetTokens: args.budgetTokens } : {}),
         ...(args.complexity === 'simple' || args.complexity === 'standard' || args.complexity === 'complex'
           ? { complexity: args.complexity } : {}),
+        ...(typeof args.model === 'string' && args.model.trim() ? { model: args.model.trim() } : {}),
+        ...(parseOptionalEffort(args.reasoningEffort) !== undefined ? { reasoningEffort: parseOptionalEffort(args.reasoningEffort) } : {}),
+        ...(typeof args.modelLocked === 'boolean' ? { modelLocked: args.modelLocked } : {}),
       })
       void this.scheduleDispatch()
       this.notifyChange('ticket.submitted', { tickets: [child] })
@@ -3203,6 +3284,7 @@ export class CoordinatorServer {
         controlled = this.domain.control({ opId, id: ticketId, action })
       }
       const dispatch = action === 'resume' ? await this.scheduleDispatch() : await this.scheduleControls()
+      this.syncLegacyAgyAppDrainAdapter()
       const ticket = this.domain.get(controlled.id) ?? controlled
       this.notifyChange('ticket.controlled', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)

@@ -1251,7 +1251,7 @@ const PANEL_SCRIPT = String.raw`
     const poolUsageSummary = data.workerPoolTokenUsage !== undefined ? data.workerPoolTokenUsage : data.totalTokenUsage;
     const box = h('section', { className: 'section', 'data-role': 'pools' },
       h('div', { className: 'section-head' },
-        h('h2', { text: '三端 Worker 并发池' }, h('span', { className: 'count-pill', text: String(pools.length) })),
+        h('h2', { text: '双执行池占用（AGY CLI / Codex CLI）' }, h('span', { className: 'count-pill', text: String(pools.length) })),
         h('span', { className: 'ticket-meta', text: 'Worker 池汇总: ' + formatTokenUsageText(poolUsageSummary) })));
 
     if (pools.length === 0) {
@@ -1287,7 +1287,7 @@ const PANEL_SCRIPT = String.raw`
           h('span', { className: 'pool-name', text: pool.poolKey }),
           h('span', {
             className: 'pool-meta',
-            text: '排队 ' + pool.queuedCount + (pool.rateLimited ? ' · 限流退避中' : '') + ' · Token: ' + formatTokenUsageText(pool.tokenUsage)
+            text: '排队 ' + pool.queuedCount + (pool.rateLimited ? ' · 冷却中（宿主余额未知）' : '') + (pool.legacyDrainingCount > 0 ? ' · 旧App退场 ' + pool.legacyDrainingCount : '') + ' · Token: ' + formatTokenUsageText(pool.tokenUsage)
           }))),
       h('div', { className: 'pool-right' },
         h('div', { className: 'bar-track pool-track' },
@@ -1298,7 +1298,7 @@ const PANEL_SCRIPT = String.raw`
             'data-active': active > 0 ? 'true' : 'false',
             style: 'width:' + pct + '%'
           })),
-        h('span', { className: 'pool-slots', text: '运行 ' + active + '/' + maxW }),
+        h('span', { className: 'pool-slots', text: '本地占用 ' + active + '/' + maxW + '（非余额）' }),
         h('span', { className: 'pool-arrow', text: '›' })));
 
       row.addEventListener('click', activatePool);

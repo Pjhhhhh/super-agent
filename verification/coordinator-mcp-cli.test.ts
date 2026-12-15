@@ -246,9 +246,10 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
         }),
       })
       assert.equal(submitARes.status, 200)
-      const submitAJson = await submitARes.json() as { result: { structuredContent: { tickets: { assignmentId: string; generation: number; poolKey: string }[] } } }
+      const submitAJson = await submitARes.json() as { result: { structuredContent: { tickets: { assignmentId: string; generation: number; poolKey: string; surface: string }[] } } }
       const ticketA = submitAJson.result.structuredContent.tickets[0]!
-      assert.equal(ticketA.poolKey, 'agy-app')
+      assert.equal(ticketA.surface, 'agy-app')
+      assert.equal(ticketA.poolKey, 'agy-cli')
 
       await coordinator.runDispatchTick()
       const sessionInfo = adapter.inspectSession(ticketA.assignmentId)!

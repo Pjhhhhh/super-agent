@@ -142,9 +142,9 @@ test('十单监听只返回一次，慢启动不阻塞派单，新窗口可找�
 
 test('桌面追加失败后等待原会话静默，再带新要求重排，不重复启动', () => isolated(async(c,a,work)=>{
   const start=a.startAssignment.bind(a)
-  a.startAssignment=async(...args)=>({...await start(...args),adapter:'agy-app'})
+  a.startAssignment=async(...args)=>({...await start(...args),adapter:'agy-cli'})
   Object.assign(a, { capabilities: { ...a.capabilities, canStopHard: false } })
-  const adapters={'agy-app':a}
+  const adapters={'agy-cli':a}
   const {domain}=c
   domain.submit({opId:'initial',workspace:work,message:'initial',channel:{surface:'agy-app',clientSessionId:'app'},tasks:[task('read')]})
   await domain.dispatchTick(adapters)
@@ -457,7 +457,7 @@ test('P0-2 单池启动挂起时不阻塞其他池派单、在跑工单追加投
     paths: resolvePaths({ homeDir: join(root, 'state') }),
     settings: DEFAULT_HOST_ROUTING_SETTINGS,
     port: 0,
-    adapters: { 'agy-app': appAdapter, 'codex-app-server': codexAdapter, memory: codexAdapter },
+    adapters: { 'agy-cli': appAdapter, 'codex-app-server': codexAdapter, memory: codexAdapter },
     watchdogIntervalMs: null,
   })
   try {

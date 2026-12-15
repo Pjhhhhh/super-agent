@@ -15,6 +15,7 @@ import {
   type LaunchContext,
   type MissedResultCandidate,
   type QuiescenceState,
+  type ReasoningEffort,
   type RoleModel,
   type TokenUsageSummary,
   type WorkerAsyncEvent,
@@ -720,14 +721,27 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
+  private parseEffort(value: string | undefined): ReasoningEffort | null {
+    if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') {
+      return value
+    }
+    return null
+  }
+
   private async tryApplyRoleModel(
     session: ManagedAgyCliSession,
     sessionId: string,
     roleModel: RoleModel,
+    newSessionMeta?: { readonly currentModelId?: string | null },
   ): Promise<{
     readonly requestedModel: string | null
     readonly confirmedModel: string | null
     readonly modelConfirmed: boolean
+    readonly modelMismatch: boolean
+    readonly requestedReasoningEffort: ReasoningEffort | null
+    readonly confirmedReasoningEffort: ReasoningEffort | null
+    readonly reasoningConfirmed: boolean
+    readonly reasoningMismatch: boolean
     readonly reasoningApplied: boolean
     readonly warning?: string
   }> {
@@ -736,23 +750,38 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       : null
     let confirmedModel: string | null = null
     let modelConfirmed = false
+    let modelMismatch = false
+    const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
+    let confirmedReasoningEffort: ReasoningEffort | null = null
+    let reasoningConfirmed = !requestedReasoningEffort
+    let reasoningMismatch = false
     let reasoningApplied = !roleModel.reasoningEffort
     const warnings: string[] = []
 
-    if (modelId) {
-      const checkResponseMatch = (raw: unknown): boolean => {
-        const res = asRecord(raw)
-        const returned = firstNonEmptyString(res.modelId, res.model)
-        return !returned || returned === modelId
+    const applyModelResponse = (raw: unknown, methodName: string): void => {
+      const res = asRecord(raw)
+      const returned = firstNonEmptyString(res.modelId, res.model)
+      if (!returned) {
+        confirmedModel = null
+        modelConfirmed = false
+        modelMismatch = false
+        return
       }
+      confirmedModel = returned
+      if (returned === modelId) {
+        modelConfirmed = true
+        modelMismatch = false
+      } else {
+        modelConfirmed = false
+        modelMismatch = true
+        warnings.push(`${methodName} 返回模型 ${returned} 与请求 ${modelId} 不一致`)
+      }
+    }
+
+    if (modelId) {
       try {
         const raw = await this.sendRequest(session, 'session/set_model', { sessionId, modelId }, this.handshakeTimeoutMs)
-        if (checkResponseMatch(raw)) {
-          confirmedModel = modelId
-          modelConfirmed = true
-        } else {
-          warnings.push(`session/set_model 返回模型与请求 ${modelId} 不一致`)
-        }
+        applyModelResponse(raw, 'session/set_model')
       } catch (error) {
         if ((error as { status?: number }).status === 429) throw error
         try {
@@ -762,14 +791,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
             { sessionId, configId: 'model', value: modelId },
             this.handshakeTimeoutMs,
           )
-          if (checkResponseMatch(raw)) {
-            confirmedModel = modelId
-            modelConfirmed = true
-          } else {
-            warnings.push(`session/set_config_option(model) 返回模型与请求 ${modelId} 不一致`)
-          }
+          applyModelResponse(raw, 'session/set_config_option(model)')
         } catch (fallbackError) {
           if ((fallbackError as { status?: number }).status === 429) throw fallbackError
+          if (newSessionMeta?.currentModelId && newSessionMeta.currentModelId !== modelId) {
+            confirmedModel = newSessionMeta.currentModelId
+            modelMismatch = true
+          }
           warnings.push(`模型设置被拒绝: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`)
         }
       }
@@ -777,16 +805,36 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (roleModel.reasoningEffort) {
       const mapped = roleModel.reasoningEffort === 'max' ? 'xhigh' : roleModel.reasoningEffort
       try {
-        await this.sendRequest(
+        const raw = await this.sendRequest(
           session,
           'session/set_config_option',
           { sessionId, configId: 'thought_level', value: mapped },
           this.handshakeTimeoutMs,
         )
-        reasoningApplied = true
+        const res = asRecord(raw)
+        const returnedEffort = firstNonEmptyString(res.value, res.thoughtLevel, res.effort)
+        if (returnedEffort) {
+          confirmedReasoningEffort = this.parseEffort(returnedEffort)
+          if (returnedEffort === mapped || returnedEffort === roleModel.reasoningEffort) {
+            reasoningConfirmed = true
+            reasoningMismatch = false
+            reasoningApplied = true
+          } else {
+            reasoningConfirmed = false
+            reasoningMismatch = true
+            reasoningApplied = false
+            warnings.push(`推理档位返回 ${returnedEffort} 与请求 ${mapped} 不一致`)
+          }
+        } else {
+          confirmedReasoningEffort = null
+          reasoningConfirmed = false
+          reasoningMismatch = false
+          reasoningApplied = true
+        }
       } catch (error) {
         if ((error as { status?: number }).status === 429) throw error
         reasoningApplied = false
+        reasoningConfirmed = false
         warnings.push(`推理档位 ${mapped} 设置失败: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
@@ -798,6 +846,11 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       requestedModel: modelId,
       confirmedModel,
       modelConfirmed,
+      modelMismatch,
+      requestedReasoningEffort,
+      confirmedReasoningEffort,
+      reasoningConfirmed,
+      reasoningMismatch,
       reasoningApplied,
       ...(warnings.length ? { warning: warnings.join('; ') } : {}),
     }
@@ -1020,7 +1073,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         throw new Error('agy acp session/new 未返回有效的 sessionId')
       }
       session.sessionId = sessionId
-      const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel)
+      const modelsObj = asRecord(created.models)
+      const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) ?? null
+      const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel, { currentModelId })
       this.sessions.set(ctx.assignmentId, session)
       this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
 
@@ -1034,6 +1089,12 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         requestedModel: modelApply.requestedModel,
         confirmedModel: modelApply.confirmedModel,
         modelConfirmed: modelApply.modelConfirmed,
+        modelMismatch: modelApply.modelMismatch,
+        requestedReasoningEffort: modelApply.requestedReasoningEffort,
+        confirmedReasoningEffort: modelApply.confirmedReasoningEffort,
+        reasoningConfirmed: modelApply.reasoningConfirmed,
+        reasoningMismatch: modelApply.reasoningMismatch,
+        ...(modelApply.warning ? { modelWarning: modelApply.warning } : {}),
       }
     } catch (error) {
       this.sessions.delete(ctx.assignmentId)

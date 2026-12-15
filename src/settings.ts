@@ -83,10 +83,12 @@ function mergePool(raw: unknown, fallback: SurfacePoolConfig): SurfacePoolConfig
   const maxWorkers = typeof obj.maxWorkers === 'number' && Number.isSafeInteger(obj.maxWorkers) && obj.maxWorkers > 0
     ? obj.maxWorkers
     : fallback.maxWorkers
+  const account = typeof obj.account === 'string' && obj.account.trim() ? obj.account.trim() : fallback.account
   const rawRoles = asRecord(obj.roles)
   return {
     maxWorkers,
     adapter: fallback.adapter,
+    ...(account !== undefined ? { account } : {}),
     roles: {
       router: mergeRoleModel(rawRoles?.router, fallback.roles.router),
       worker: mergeRoleModel(rawRoles?.worker, fallback.roles.worker),
@@ -176,9 +178,11 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
   }
 
   const rawPools = asRecord(parsed.pools)
+  const rawAgyCliPool = rawPools?.[POOL_KEYS[1]] ?? rawPools?.[POOL_KEYS[0]]
+  const agyCliPool = mergePool(rawAgyCliPool, DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'])
   const pools: Record<PoolKey, SurfacePoolConfig> = {
-    'agy-app': mergePool(rawPools?.[POOL_KEYS[0]], DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app']),
-    'agy-cli': mergePool(rawPools?.[POOL_KEYS[1]], DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli']),
+    'agy-app': agyCliPool,
+    'agy-cli': agyCliPool,
     'codex-cli': mergePool(rawPools?.[POOL_KEYS[2]], DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli']),
   }
 

@@ -7,18 +7,22 @@ import { fileURLToPath } from 'node:url'
 import {
   NO_WORKSPACE_SCOPE,
   POOL_KEYS,
+  executionPoolSupportsNoWorkspace,
   isNoWorkspace,
   parseAccessMode,
   parseAgentRole,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
+  parseExecutionPoolKey,
   parsePoolKey,
   poolSupportsNoWorkspace,
+  resolveDefaultExecutionPool,
   resolveSurfaceAutoRoute,
   type AutoRouteDecisionMode,
   type AutoRouteMode,
   type AutoRoutePolicy,
   type PoolKey,
+  type ReasoningEffort,
   type TaskInput,
 } from './contracts.ts'
 import { Domain } from './domain.ts'
@@ -1126,15 +1130,27 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const surfaceRaw = parsed.flags.get('--surface')
     const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
     const surface: PoolKey = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : settings.defaultSurface
-    if (isNoWs && !poolSupportsNoWorkspace(surface)) {
-      throw new Error(`无目录会话仅支持 agy-app 或 agy-cli；当前 surface 为 ${surface}，请显式指定 --surface agy-app 或 --surface agy-cli`)
+    const targetPoolRaw = parsed.flags.get('--target-pool')
+    const targetPool = targetPoolRaw !== undefined ? parseExecutionPoolKey(targetPoolRaw, '--target-pool') : undefined
+    const effectivePool = targetPool ?? resolveDefaultExecutionPool(surface)
+    if (isNoWs && !executionPoolSupportsNoWorkspace(effectivePool)) {
+      throw new Error(`无目录会话仅支持 AGY CLI 只读执行；当前目标池为 ${effectivePool}（Codex CLI 不支持无目录工单）`)
     }
+    const model = parsed.flags.get('--model')?.trim() || undefined
+    const effortRaw = parsed.flags.get('--effort')?.trim()
+    const reasoningEffort: ReasoningEffort | undefined =
+      effortRaw === 'low' || effortRaw === 'medium' || effortRaw === 'high' || effortRaw === 'xhigh' || effortRaw === 'max'
+        ? effortRaw
+        : undefined
     const clientSessionId = parsed.flags.get('--session') ?? `cli-${process.pid}`
     const task: TaskInput = {
       title,
       instructions: message,
       mode,
       role,
+      ...(targetPool !== undefined ? { targetPool } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     }
     const result = await callRouterMcpTool(
       conn,

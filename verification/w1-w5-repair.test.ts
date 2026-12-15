@@ -403,7 +403,7 @@ rl.on('line', async line => {
     opId: 'w3-app-w', workspace: work, channel: { surface: 'agy-app', clientSessionId: 's-app' },
     message: 'write task', tasks: [{ title: 'w', instructions: 'w', mode: 'write', role: 'worker' }],
   })
-  await domain.dispatchTick({ 'agy-app': agyApp })
+  domain.start(wt!.id, { hostSessionId: 'conv-w3-1', adapter: 'agy-app' })
   domain.follow({ opId: 'w3-app-f', id: wt!.id, text: '追加写入要求' })
   await domain.dispatchTick({ 'agy-app': agyApp })
   assert.equal(domain.get(wt!.id)?.status, 'needs_reconcile')

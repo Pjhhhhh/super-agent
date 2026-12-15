@@ -1,7 +1,7 @@
 /** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -29,7 +29,7 @@ const NO_WORKSPACE = 'sa:no-workspace'
 const PANEL_URI = 'ui://super-agent/panel.html'
 
 function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), 'super-agent-t07-'))
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'super-agent-t07-')))
   return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
 }
 
@@ -325,7 +325,7 @@ test('4. 默认装配（无注入适配器）可启停且 events.sock 随生命�
     try {
       assert.ok(existsSync(paths.eventsSockPath))
       const client = await openMcpClient(coordinator)
-      assert.deepEqual((await client.call('sa_status', { all: true })).pools.map((p: { poolKey: string }) => p.poolKey), ['agy-app', 'agy-cli', 'codex-cli'])
+      assert.deepEqual((await client.call('sa_status', { all: true })).pools.map((p: { poolKey: string }) => p.poolKey), ['agy-cli', 'codex-cli'])
     } finally {
       await coordinator.stop()
     }
@@ -745,8 +745,8 @@ test('8. Token 用量解析/跨代次累加、CLI/面板/events.sock 展示与�
 
       const panel = await mountPanel(coordinator, client)
       assert.ok(panel.root.byAttr('data-role', 'kpi-summary').length === 1, '必须渲染三栏 KPI 总览')
-      assert.ok(panel.root.byAttr('data-role', 'pool-bar').length === 3, '必须渲染三端并发池容量条')
-      const poolText = panel.root.byAttr('data-pool', 'agy-app')[0]!.textContent
+      assert.ok(panel.root.byAttr('data-role', 'pool-bar').length === 2, '必须渲染双执行池并发容量条')
+      const poolText = panel.root.byAttr('data-pool', 'agy-cli')[0]!.textContent
       assert.ok(poolText.includes('200 tok'))
       assert.ok(panel.root.byAttr('data-role', 'token-usage')[0]!.textContent.includes('200 tok'))
 

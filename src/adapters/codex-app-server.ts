@@ -17,6 +17,7 @@ import {
   type LaunchContext,
   type MissedResultCandidate,
   type QuiescenceState,
+  type ReasoningEffort,
   type RoleModel,
   type TokenUsageSummary,
   type WorkerHandle,
@@ -1372,6 +1373,39 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         generation: ctx.generation,
         hostSessionId: threadId,
         hostTurnId: turnId,
+        ...(() => {
+          const threadResp = asRecord(rawThreadStart)
+          const turnResp = asRecord(rawTurnStart)
+          const pickStr = (...vals: readonly unknown[]) => {
+            for (const v of vals) if (typeof v === 'string' && v.trim()) return v.trim()
+            return null
+          }
+          const parseEffort = (v: string | null): ReasoningEffort | null => (
+            v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max' ? v : null
+          )
+          const requestedModel = roleModel.model?.trim() || null
+          const confirmedModel = pickStr(turnObj.model, turnResp.model, threadObj.model, threadResp.model)
+          const modelConfirmed = Boolean(requestedModel && confirmedModel === requestedModel)
+          const modelMismatch = Boolean(requestedModel && confirmedModel && confirmedModel !== requestedModel)
+          const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
+          const confirmedReasoningEffort = parseEffort(pickStr(turnObj.effort, turnResp.effort, turnObj.reasoningEffort, turnResp.reasoningEffort))
+          const reasoningConfirmed = Boolean(requestedReasoningEffort && confirmedReasoningEffort === requestedReasoningEffort)
+          const reasoningMismatch = Boolean(requestedReasoningEffort && confirmedReasoningEffort && confirmedReasoningEffort !== requestedReasoningEffort)
+          const warnings: string[] = []
+          if (modelMismatch) warnings.push(`Codex 实证模型 ${confirmedModel} 与请求 ${requestedModel} 不一致`)
+          if (reasoningMismatch) warnings.push(`Codex 实证档位 ${confirmedReasoningEffort} 与请求 ${requestedReasoningEffort} 不一致`)
+          return {
+            requestedModel,
+            confirmedModel,
+            modelConfirmed,
+            modelMismatch,
+            requestedReasoningEffort,
+            confirmedReasoningEffort,
+            reasoningConfirmed,
+            reasoningMismatch,
+            ...(warnings.length ? { modelWarning: warnings.join('; ') } : {}),
+          }
+        })(),
       }
     } catch (error) {
       session.stopped = true

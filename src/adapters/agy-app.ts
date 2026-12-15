@@ -353,87 +353,18 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     return undefined
   }
 
-  async startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle> {
-    const { endpoint } = this.resolveEndpoint()
-    const noWorkspace = isNoWorkspace(ctx.workspaceDir)
-    const projectId = this.resolveProjectId(ctx, endpoint)
-    const model = typeof roleModel.model === 'string' && roleModel.model.trim()
-      ? roleModel.model.trim()
-      : undefined
-
-    const requestBody: Record<string, unknown> = {
-      title: `[Super Agent] ${ctx.ticketId} (g${ctx.generation})`,
-      tags: noWorkspace ? ['super-agent', 'no-workspace'] : ['super-agent'],
-      prompt: [{ text: buildAgyAppWorkerPrompt(ctx) }],
-      ...(!noWorkspace && projectId !== undefined ? { projectId } : {}),
-      ...(model !== undefined ? { model } : {}),
-    }
-
-    const result = await this.callConversationService('CreateConversation', requestBody)
-    const conversation = asRecord(result.body.conversation)
-    const conversationId = pickNonEmptyString(conversation.id, result.body.id) ?? ''
-
-    if (!conversationId) {
-      throw new Error('Antigravity CreateConversation 未返回有效的 conversation.id')
-    }
-
-    if (this.autoArchive) {
-      await this.callConversationService('UpdateConversation', {
-        conversationId,
-        annotations: { archived: true },
-      }).catch(() => {})
-    }
-
-    const confirmedModel = pickNonEmptyString(conversation.model, result.body.model) ?? null
-    return {
-      adapter: this.adapter,
-      assignmentId: ctx.assignmentId,
-      generation: ctx.generation,
-      hostSessionId: conversationId,
-      hostTurnId: null,
-      pgid: null,
-      requestedModel: model ?? null,
-      confirmedModel,
-      modelConfirmed: Boolean(model && confirmedModel === model),
-    }
+  async startAssignment(_ctx: LaunchContext, _roleModel: RoleModel): Promise<WorkerHandle> {
+    throw new Error('AGY App 已退出后台执行池，禁止启动新的 App Worker；历史在途单仅支持查询、停止与静默确认')
   }
 
-  async deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
+  async deliverInput(_handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
     const attemptId = batch[0]?.attemptId ?? 'noop'
-    if (!handle.hostSessionId.trim() || handle.generation < 1) {
-      return { attemptId, accepted: false, unavailable: true, reason: '桌面会话标识与当前 Assignment 不匹配' }
+    return {
+      attemptId,
+      accepted: false,
+      unavailable: true,
+      reason: 'AGY App 已退出后台执行池，不支持向旧会话追加输入',
     }
-    if (!this.followMethod) {
-      return {
-        attemptId,
-        accepted: false,
-        unavailable: true,
-        reason: 'AGY App 未声明或未证实可靠的原会话追加 RPC',
-      }
-    }
-    const text = batch.map(item => {
-      const version = item.requirementsVersion === undefined ? '' : ` requirementsVersion=${item.requirementsVersion}`
-      return `[${item.kind}${version} ${item.ref}] ${item.text}`
-    }).join('\n\n')
-    if (!text.trim()) {
-      return { attemptId, accepted: false, unavailable: true, reason: '追加输入为空' }
-    }
-    const result = await this.callConversationService(this.followMethod, {
-      conversationId: handle.hostSessionId,
-      text,
-      prompt: [{ text }],
-    })
-    if (result.notFound || !isFollowAccepted(result.body, handle.hostSessionId)) {
-      return {
-        attemptId,
-        accepted: false,
-        unavailable: true,
-        reason: 'ConversationService 未确认同一对话已接收追加输入',
-      }
-    }
-    const message = asRecord(result.body.message)
-    const hostTurnId = pickNonEmptyString(result.body.messageId, message.id, result.body.userMessageId)
-    return { attemptId, accepted: true, ...(hostTurnId ? { hostTurnId } : {}) }
   }
 
   async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {

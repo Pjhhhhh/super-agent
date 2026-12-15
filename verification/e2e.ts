@@ -26,6 +26,7 @@ import './real-entrypoint-acceptance.test.ts'
 import './review-hardening.test.ts'
 import './live-defects-fix.test.ts'
 import './w1-w5-repair.test.ts'
+import './w1-decouple.test.ts'
 import './repo-invariants.test.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings, type LandingGateCheck } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
@@ -87,7 +88,7 @@ test('1. 单真源 SQLite 结构无 sa_local_* 影子表且 Store.atomic 保存�
   })
 })
 
-test('2. 三端分池互不饿死、429 按 Assignment 退避与跨池 Reviewer 调度', async () => {
+test('2. 三端二池隔离（AGY App/CLI 共享 agy-cli 池）、429 按 Assignment 退避与显式跨池调度', async () => {
   await withTempWorkspace(async dir => {
     const clock = makeClock()
     const repoA = join(dir, 'repo-a')
@@ -112,75 +113,103 @@ test('2. 三端分池互不饿死、429 按 Assignment 退避与跨池 Reviewer 
       domain.submit({
         opId: 'sub-agy-app',
         workspace: repoA,
-        message: 'AGY App 独立运行并派跨池复核',
+        message: 'AGY App 路由到 agy-cli 共享池',
         channel: { surface: 'agy-app', clientSessionId: 'win-app-1' },
         tasks: [
           { title: 'A1', instructions: 'App 本端执行', mode: 'live_read', role: 'worker' },
-          { title: 'R1', instructions: '跨端指定 agy-cli 复核', mode: 'live_read', role: 'reviewer', targetPool: 'agy-cli' },
+        ],
+      })
+      domain.submit({
+        opId: 'sub-agy-cli',
+        workspace: repoA,
+        message: 'AGY CLI 共用 agy-cli 池',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-cli-1' },
+        tasks: [
+          { title: 'L1', instructions: 'CLI 同池执行', mode: 'live_read', role: 'worker' },
+          { title: 'L2', instructions: 'CLI 超额排队', mode: 'live_read', role: 'worker' },
         ],
       })
 
       const tick1 = await domain.dispatchTick(adapters)
       assert.deepEqual([...tick1.launched].sort(), ['T-01', 'T-02', 'T-04', 'T-05'].sort())
-      assert.equal(domain.get('T-03')?.status, 'queued', 'codex-cli 满 2 槽仅阻滞同池 T-03，不阻碍另两端')
-      assert.equal(domain.get('T-05')?.poolKey, 'agy-cli', '显式跨池 reviewer 应路由至 targetPool')
-      assert.equal(domain.get('T-05')?.surface, 'agy-app', '原端回投标识保留发起 surface')
+      assert.equal(domain.get('T-03')?.status, 'queued', 'codex-cli 满 2 槽仅阻滞同池 T-03')
+      assert.equal(domain.get('T-04')?.poolKey, 'agy-cli', 'agy-app 默认映射至 agy-cli 执行池')
+      assert.equal(domain.get('T-04')?.surface, 'agy-app', '原端回投标识保留发起 surface')
+      assert.equal(domain.get('T-05')?.poolKey, 'agy-cli')
+      assert.equal(domain.get('T-06')?.status, 'queued', 'agy-app 与 agy-cli 共享 maxWorkers=2 上限')
 
       assert.throws(() => domain.submit({
-        opId: 'sub-bad-cross',
+        opId: 'sub-bad-app-pool',
         workspace: repoB,
-        message: '非法写跨池',
+        message: '禁止指定 agy-app 作为执行池',
         channel: { surface: 'agy-app', clientSessionId: 'win-app-1' },
-        tasks: [{ title: 'W-bad', instructions: 'x', mode: 'write', role: 'worker', targetPool: 'codex-cli' }],
+        tasks: [{ title: 'W-bad', instructions: 'x', mode: 'live_read', role: 'worker', targetPool: 'agy-app' as never }],
       }))
 
-      domain.submit({
-        opId: 'sub-429',
+      domain.control({ opId: 'pause-c1', id: 'T-01', action: 'pause' })
+      domain.control({ opId: 'pause-c2', id: 'T-02', action: 'pause' })
+      domain.control({ opId: 'cancel-c3', id: 'T-03', action: 'cancel' })
+      await domain.dispatchTick(adapters)
+      assert.equal(domain.get('T-06')?.status, 'queued', 'codex-cli 空闲时不借调执行 agy-cli 排队单')
+
+      domain.control({ opId: 'pause-a1', id: 'T-04', action: 'pause' })
+      domain.control({ opId: 'pause-l1', id: 'T-05', action: 'pause' })
+      await domain.dispatchTick(adapters)
+
+      const [cross] = domain.submit({
+        opId: 'sub-explicit-cross',
         workspace: repoB,
-        message: '模拟 agy-cli 触发 429 后 codex-cli/agy-app 不受影响',
-        channel: { surface: 'agy-cli', clientSessionId: 'win-cli-1' },
-        tasks: [{ title: 'CLI-429', instructions: '限流单', mode: 'live_read', role: 'worker' }],
+        message: '用户显式跨体系派单到 codex-cli',
+        channel: { surface: 'agy-app', clientSessionId: 'win-app-1' },
+        tasks: [{ title: 'X1', instructions: '跨池执行', mode: 'live_read', role: 'worker', targetPool: 'codex-cli' }],
       })
+      assert.equal(cross!.poolKey, 'codex-cli')
+      assert.equal(cross!.surface, 'agy-app')
+
+      domain.control({ opId: 'pause-l2', id: 'T-06', action: 'pause' })
+      await domain.dispatchTick(adapters)
+      assert.equal(domain.get('T-07')?.status, 'running')
+
       domain.submit({
-        opId: 'sub-app-2',
+        opId: 'sub-429-agy',
         workspace: repoB,
-        message: 'App 第二个单应继续跑通',
+        message: '模拟 agy-cli 触发 429',
         channel: { surface: 'agy-app', clientSessionId: 'win-app-2' },
-        tasks: [{ title: 'App-2', instructions: '正常执行', mode: 'live_read', role: 'worker' }],
+        tasks: [{ title: 'App-429', instructions: '限流单', mode: 'live_read', role: 'worker' }],
       })
+      const limitedId = 'T-08'
       adapter.failNextStartWith429 = true
 
       const tick2 = await domain.dispatchTick(adapters)
-      assert.deepEqual(tick2.launched, ['T-07'])
-      assert.deepEqual(tick2.errors.map(error => error.ticketId), ['T-06'])
-      const limited = domain.get('T-06')!
+      assert.deepEqual(tick2.errors.map(error => error.ticketId), [limitedId])
+      const limited = domain.get(limitedId)!
       assert.equal(limited.status, 'queued')
       assert.ok(limited.assignmentId)
       assert.equal(limited.rateLimit?.kind, 'backoff')
       assert.match(limited.waitReason ?? '', /429/)
-      assert.equal(domain.store.listLeases(repoB).filter(l => l.ticketId === 'T-06').length, 0)
+      assert.equal(domain.store.listLeases(repoB).filter(l => l.ticketId === limitedId).length, 0)
 
       domain.submit({
         opId: 'sub-cli-after-429',
-        workspace: repoB,
-        message: 'T-06 退避期内同池新单可用剩余槽位',
+        workspace: repoA,
+        message: '退避期内同池另一账号可用剩余槽位',
         channel: { surface: 'agy-cli', clientSessionId: 'win-cli-1' },
-        tasks: [{ title: 'CLI-Peer', instructions: '同池独立运行', mode: 'live_read', role: 'worker' }],
+        tasks: [{ title: 'CLI-Peer', instructions: '同池独立运行', mode: 'live_read', role: 'worker', account: 'peer-acct' }],
       })
       const tick3 = await domain.dispatchTick(adapters)
-      assert.deepEqual(tick3.launched, ['T-08'])
-      assert.equal(domain.get('T-08')?.poolKey, limited.poolKey)
-      assert.equal(domain.get('T-08')?.status, 'running')
+      assert.deepEqual(tick3.launched, ['T-09'])
+      assert.equal(domain.get('T-09')?.poolKey, limited.poolKey)
+      assert.equal(domain.get('T-09')?.status, 'running')
 
-      domain.control({ opId: 'pause-cli-peer', id: 'T-08', action: 'pause' })
-      assert.deepEqual((await domain.dispatchTick(adapters)).stopped, ['T-08'])
+      domain.control({ opId: 'pause-cli-peer', id: 'T-09', action: 'pause' })
+      assert.deepEqual((await domain.dispatchTick(adapters)).stopped, ['T-09'])
       assert.deepEqual((await domain.dispatchTick(adapters)).launched, [])
-      assert.equal(domain.get('T-06')?.status, 'queued')
+      assert.equal(domain.get(limitedId)?.status, 'queued')
       clock.advanceMs(20_000)
       const tick4 = await domain.dispatchTick(adapters)
-      assert.deepEqual(tick4.launched, ['T-06'])
-      assert.equal(domain.get('T-06')?.assignmentId, limited.assignmentId)
-      assert.equal(domain.get('T-06')?.generation, limited.generation + 1)
+      assert.deepEqual(tick4.launched, [limitedId])
+      assert.equal(domain.get(limitedId)?.assignmentId, limited.assignmentId)
+      assert.equal(domain.get(limitedId)?.generation, limited.generation + 1)
     } finally {
       domain.close()
     }

@@ -195,15 +195,15 @@ test('P2. Watchdog.inspectOnce 对运行中 agy-app Worker 走 probeQuiescenceOn
 
     try {
       for (let i = 0; i < 3; i++) {
-        coordinator.domain.submit({
+        const [tk] = coordinator.domain.submit({
           opId: `p2-sub-${i}`,
           workspace: repo,
           message: `task ${i}`,
           channel: { surface: 'agy-app', clientSessionId: `tab-${i}` },
           tasks: [{ title: `T-${i}`, instructions: 'run', mode: 'live_read', role: 'worker' }],
         })
+        coordinator.domain.start(tk!.id, { hostSessionId: `conv-p2-${i}`, adapter: 'agy-app' })
       }
-      await coordinator.runDispatchTick()
 
       const t0 = Date.now()
       const report = await coordinator.watchdog.inspectOnce()

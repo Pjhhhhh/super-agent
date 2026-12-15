@@ -1,7 +1,7 @@
 /** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -22,7 +22,7 @@ import {
 const execFile = promisify(execFileCb)
 
 function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), 'super-agent-t03-'))
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'super-agent-t03-')))
   return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
 }
 
@@ -734,7 +734,8 @@ test('12. Watchdog agy-app 60s 静默宽限期防误杀，超时后准确判定 
         channel: { surface: 'codex-cli', clientSessionId: 'thr-no-grace' },
         tasks: [{ title: 'Mem-Orphan', instructions: '立即孤儿判定', mode: 'live_read', role: 'worker' }],
       })
-      await domain.dispatchTick({ 'agy-app': mockAgyAppAdapter, memory: memAdapter })
+      domain.start('T-01', { hostSessionId: 'conv-T-01', adapter: 'agy-app' })
+      await domain.dispatchTick({ memory: memAdapter })
       assert.equal(domain.get('T-01')?.status, 'running')
       assert.equal(domain.get('T-02')?.status, 'running')
 

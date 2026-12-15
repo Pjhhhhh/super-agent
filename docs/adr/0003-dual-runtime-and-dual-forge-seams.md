@@ -7,3 +7,11 @@
   2. 在 `Domain` 内硬编码单一 CLI 参数或只建单一全局队列池（多池之间互相饿死，无法接入对口 Worker）。
   3. 单 `Coordinator` 内引入不透明 `poolLimits` 分池与 `Executor` 三宿主对口接缝，配合 `Source`/`Channel` 接缝管控工作区与双平台交付（选中）。
 - **Consequences**: `Engine` 状态机无需感知底层具体宿主与托管平台；三端各自保持独立并发池与原路回投手感，同时共享单一原子写锁、统一编号与全机重编译安全护栏。
+
+## 架构演进（取代说明）
+
+依据当前冻结规格，本 ADR 中「三入口一一绑定三执行池（含 `agy-app` 后台 Worker 池）」的部分已被取代：
+
+- **三前台入口与双后台执行池**：保留 `agy-app`、`agy-cli`、`codex-cli` 三个平等前台入口；后台仅保留 `agy-cli` 与 `codex-cli` 两个执行池，`agy-app` 完全退出后台 Worker、Reviewer 与诊断执行职责（仅在存量在途单退场期间保留只读查停与静默确认通道）。
+- **默认执行映射**：`agy-app → agy-cli`、`agy-cli → agy-cli`、`codex-cli → codex-cli`；`agy-app` 与 `agy-cli` 共享 `agy-cli` 执行池并发上限与相应配额，限流不自动跨体系转移。
+- **保留接缝**：单 `Coordinator`、SQLite `sa_lease` 原子写锁、`git worktree` 并发写隔离与 GitHub/Gitea 双托管交付接缝保持有效。

@@ -12,8 +12,11 @@ function prepare(request: PrepareWriteRequest, manager: WorkspaceManager) {
     other.workspaceDir.startsWith(topLevelDir + sep) ||
     manager.inspectWorkspace(other.workspaceDir).repoCommonDir === repoCommonDir)
   if (!existing && !request.isolate && !sameRepo) return {repoCommonDir, workspaceDir}
-  if (!topLevelDir) throw new Error('隔离写入需要可检出的 Git 仓库')
-  if (!existing && manager.inspectWorktreeStatus(workspaceDir).dirty) {
+  if (!topLevelDir) {
+    if (request.isolate) throw new Error('隔离写入需要可检出的 Git 仓库')
+    return { repoCommonDir, workspaceDir }
+  }
+  if (!existing && request.requireCleanBase && manager.inspectWorktreeStatus(workspaceDir).dirty) {
     throw new Error('原工作树有未提交内容，无法保证独立工作树包含这些输入')
   }
   const tree = existing ?? manager.allocateWorktree(workspaceDir, request)

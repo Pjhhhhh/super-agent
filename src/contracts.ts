@@ -5,6 +5,53 @@ import type { ReplyStatus } from '../vendor/deepseek/core/ports.ts'
 export const POOL_KEYS = ['agy-app', 'agy-cli', 'codex-cli'] as const
 export type PoolKey = (typeof POOL_KEYS)[number]
 
+export const SURFACE_KEYS = ['agy-app', 'agy-cli', 'codex-cli'] as const
+export type SurfaceKey = (typeof SURFACE_KEYS)[number]
+
+export const EXECUTION_POOL_KEYS = ['agy-cli', 'codex-cli'] as const
+export type ExecutionPoolKey = (typeof EXECUTION_POOL_KEYS)[number]
+
+export const DEFAULT_SURFACE_TO_EXECUTION_POOL: Readonly<Record<SurfaceKey, ExecutionPoolKey>> = {
+  'agy-app': 'agy-cli',
+  'agy-cli': 'agy-cli',
+  'codex-cli': 'codex-cli',
+}
+
+export function isSurfaceKey(value: unknown): value is SurfaceKey {
+  return value === 'agy-app' || value === 'agy-cli' || value === 'codex-cli'
+}
+
+export function parseSurfaceKey(value: unknown, field = 'surface'): SurfaceKey {
+  if (!isSurfaceKey(value)) throw new Error(`${field} 无效：必须为 ${SURFACE_KEYS.join(' | ')}`)
+  return value
+}
+
+export function isExecutionPoolKey(value: unknown): value is ExecutionPoolKey {
+  return value === 'agy-cli' || value === 'codex-cli'
+}
+
+export function parseExecutionPoolKey(value: unknown, field = 'targetPool'): ExecutionPoolKey {
+  if (value === 'agy-app') {
+    throw new Error('AGY App 已退出后台执行池，禁止指定 agy-app；仅支持 agy-cli | codex-cli')
+  }
+  if (!isExecutionPoolKey(value)) {
+    throw new Error(`${field} 无效：必须为 ${EXECUTION_POOL_KEYS.join(' | ')}`)
+  }
+  return value
+}
+
+export function resolveDefaultExecutionPool(surface: SurfaceKey): ExecutionPoolKey {
+  return DEFAULT_SURFACE_TO_EXECUTION_POOL[surface]
+}
+
+export function resolveEffectiveExecutionPool(poolKey: PoolKey): ExecutionPoolKey {
+  return poolKey === 'agy-app' ? 'agy-cli' : poolKey
+}
+
+export function executionPoolSupportsNoWorkspace(pool: ExecutionPoolKey): boolean {
+  return pool === 'agy-cli'
+}
+
 export const NO_WORKSPACE_SCOPE = 'sa:no-workspace' as const
 export type NoWorkspaceScope = typeof NO_WORKSPACE_SCOPE
 
@@ -88,6 +135,7 @@ export type RateLimitEvidenceProvider = (context: RateLimitContext) => unknown
 export interface SurfacePoolConfig {
   readonly maxWorkers: number
   readonly adapter: Exclude<AdapterKind, 'memory'>
+  readonly account?: string
   readonly roles: {
     readonly router: RoleModel
     readonly worker: RoleModel
@@ -153,7 +201,7 @@ export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {
   pools: {
     'agy-app': {
       maxWorkers: 8,
-      adapter: 'agy-app',
+      adapter: 'agy-cli',
       roles: { router: DEFAULT_ROLE_MODEL, worker: DEFAULT_ROLE_MODEL, watchdog: DEFAULT_ROLE_MODEL },
     },
     'agy-cli': {
@@ -188,6 +236,11 @@ export interface TaskInput {
   readonly priority?: number
   readonly budgetTokens?: number
   readonly complexity?: 'simple' | 'standard' | 'complex'
+  readonly model?: string | null
+  readonly provider?: string
+  readonly reasoningEffort?: ReasoningEffort
+  readonly modelLocked?: boolean
+  readonly account?: string
 }
 
 export interface LaunchContext {
@@ -216,6 +269,13 @@ export interface WorkerHandle {
   readonly requestedModel?: string | null
   readonly confirmedModel?: string | null
   readonly modelConfirmed?: boolean
+  readonly modelMismatch?: boolean
+  readonly requestedReasoningEffort?: ReasoningEffort | null
+  readonly confirmedReasoningEffort?: ReasoningEffort | null
+  readonly reasoningConfirmed?: boolean
+  readonly reasoningMismatch?: boolean
+  readonly modelWarning?: string | null
+  readonly account?: string | null
 }
 
 export interface WorkerInput {
@@ -416,6 +476,7 @@ export interface TicketSummaryView {
   readonly id: string
   readonly coreId: string
   readonly surface: PoolKey
+  readonly originSurface?: SurfaceKey
   readonly poolKey: PoolKey
   readonly clientSessionId: string
   readonly repoCommonDir: string
@@ -437,13 +498,24 @@ export interface TicketSummaryView {
   readonly waitReason: string | null
   readonly rateLimit?: AssignmentRateLimit
   readonly queueReason?: string | null
+  readonly specifiedModel?: string | null
+  readonly specifiedReasoningEffort?: ReasoningEffort | null
+  readonly modelLocked?: boolean
   readonly requestedModel?: string | null
   readonly selectedModel?: string | null
   readonly confirmedModel?: string | null
   readonly modelConfirmed?: boolean
+  readonly modelMismatch?: boolean
+  readonly requestedReasoningEffort?: ReasoningEffort | null
+  readonly confirmedReasoningEffort?: ReasoningEffort | null
+  readonly reasoningConfirmed?: boolean
+  readonly reasoningMismatch?: boolean
+  readonly modelWarning?: string | null
   readonly degraded?: boolean
   readonly degradeReason?: string | null
   readonly retryAt?: string | null
+  readonly retryAtKnown?: boolean
+  readonly account?: string | null
   readonly priority?: number
   readonly parentTicketId?: string | null
   readonly childTicketIds?: readonly string[]
@@ -481,13 +553,24 @@ export interface AssignmentView {
   readonly workspace: string
   readonly status: AssignmentStatus
   readonly rateLimit?: AssignmentRateLimit
+  readonly specifiedModel?: string | null
+  readonly specifiedReasoningEffort?: ReasoningEffort | null
+  readonly modelLocked?: boolean
   readonly requestedModel?: string | null
   readonly selectedModel?: string | null
   readonly confirmedModel?: string | null
   readonly modelConfirmed?: boolean
+  readonly modelMismatch?: boolean
+  readonly requestedReasoningEffort?: ReasoningEffort | null
+  readonly confirmedReasoningEffort?: ReasoningEffort | null
+  readonly reasoningConfirmed?: boolean
+  readonly reasoningMismatch?: boolean
+  readonly modelWarning?: string | null
   readonly degraded?: boolean
   readonly degradeReason?: string | null
   readonly retryAt?: string | null
+  readonly retryAtKnown?: boolean
+  readonly account?: string | null
   readonly dependencyReports: Readonly<Record<string, string>>
   readonly tokenUsage: TokenUsageSummary | null
   readonly startedAt: string

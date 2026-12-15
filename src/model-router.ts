@@ -11,6 +11,7 @@ export interface ModelRoutingRequest {
   readonly complexity: TaskComplexity
   readonly baseModel: RoleModel
   readonly fallbackModels?: readonly RoleModel[]
+  readonly locked?: boolean
   readonly failedAttempts?: number
   readonly failure?: {
     readonly kind: 'rate_limit'
@@ -81,6 +82,21 @@ const COMPLEXITY_EFFORT: Readonly<Record<TaskComplexity, ReasoningEffort>> = {
 
 export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision {
   if (req.failure?.kind === 'rate_limit') {
+    if (req.locked) {
+      const rateLimit: RateLimitDecision = {
+        kind: 'backoff',
+        reason: '显式模型已锁定，禁止降级，仅按冷却退避',
+        evidence: null,
+      }
+      return {
+        allowed: false,
+        selected: req.failure.context.source,
+        reasoningEffort: req.failure.context.source.reasoningEffort,
+        degraded: false,
+        reason: rateLimit.reason,
+        rateLimit,
+      }
+    }
     const rateLimit = decideRateLimit(req, req.failure)
     const allowed = rateLimit.kind === 'fallback'
     const selected = allowed ? rateLimit.selected : req.failure.context.source
@@ -102,7 +118,7 @@ export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision 
 
   const failures = Math.max(0, req.failedAttempts ?? 0)
   const fallbacks = req.fallbackModels ?? []
-  if (failures > 0 && fallbacks.length > 0) {
+  if (failures > 0 && fallbacks.length > 0 && !req.locked) {
     const idx = Math.min(failures - 1, fallbacks.length - 1)
     const chosen = fallbacks[idx]!
     return {

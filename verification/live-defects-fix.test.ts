@@ -545,9 +545,9 @@ test('W3：agy-app 能力未知时拒绝追加，只读由 Coordinator 安全重
   const [readTicket] = c.domain.submit({
     opId: 'w3-app-read', workspace: ws,
     channel: { surface: 'agy-app', clientSessionId: 's-w3-app' },
-    message: 'desktop follow', tasks: [{ title: 't', instructions: 'read', mode: 'live_read', role: 'reviewer', targetPool: 'agy-app' }],
+    message: 'desktop follow', tasks: [{ title: 't', instructions: 'read', mode: 'live_read', role: 'reviewer' }],
   })
-  await c.runDispatchTick()
+  c.domain.start(readTicket!.id, { hostSessionId: 'conv-w3', adapter: 'agy-app' })
   const reading = c.domain.get(readTicket!.id)!
   assert.equal(reading.status, 'running')
   c.domain.follow({ opId: 'w3-follow-read', id: readTicket!.id, text: '追加一句' })
@@ -555,7 +555,7 @@ test('W3：agy-app 能力未知时拒绝追加，只读由 Coordinator 安全重
   const requeued = c.domain.get(readTicket!.id)!
   assert.equal(requeued.status, 'pause_requested')
   assert.equal(requeued.stopTarget, 'queued')
-  assert.match(requeued.waitReason ?? '', /未证实/)
+  assert.match(requeued.waitReason ?? '', /退出后台执行池/)
   assert.equal(adapter.stopRequestSent(reading.assignmentId!), true)
   assert.equal(c.domain.store.listLeases().some(lease => lease.assignmentId === reading.assignmentId), true)
   runState = 'RUN_STATE_IDLE'
@@ -570,16 +570,16 @@ test('W3：agy-app 能力未知时拒绝追加，只读由 Coordinator 安全重
     opId: 'w3-app-write', workspace: writeRoot,
     channel: { surface: 'agy-app', clientSessionId: 's-w3-write' },
     message: 'desktop write follow',
-    tasks: [{ title: 'w', instructions: 'edit', mode: 'write', role: 'worker', targetPool: 'agy-app' }],
+    tasks: [{ title: 'w', instructions: 'edit', mode: 'write', role: 'worker' }],
   })
-  await c.runDispatchTick()
+  c.domain.start(writeTicket!.id, { hostSessionId: 'conv-w3-write', adapter: 'agy-app' })
   const writing = c.domain.get(writeTicket!.id)!
   assert.equal(writing.status, 'running')
   c.domain.follow({ opId: 'w3-follow-write', id: writeTicket!.id, text: '改验收标准' })
   await c.runDispatchTick()
   const held = c.domain.get(writeTicket!.id)!
   assert.equal(held.status, 'needs_reconcile')
-  assert.match(held.waitReason ?? '', /未证实/)
+  assert.match(held.waitReason ?? '', /退出后台执行池|未证实/)
   assert.equal(c.domain.store.listLeases(writeRoot).length, 1)
   assert.equal(adapter.stopRequestSent(writing.assignmentId!), false)
 })
