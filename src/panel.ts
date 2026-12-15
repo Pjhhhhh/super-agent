@@ -1444,6 +1444,17 @@ const PANEL_SCRIPT = String.raw`
       const blockerText = ticket.childBlockers.map(function (b) { return b.id + '(' + b.status + '): ' + b.reason; }).join('; ');
       box.append(h('div', { className: 'ticket-meta', 'data-role': 'child-blockers', text: '阻塞子工单: ' + blockerText }));
     }
+    if (ticket.stopState && ticket.stopState !== 'none') {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'stop-state', text: '停止状态: ' + ticket.stopState }));
+    }
+    if (ticket.retainedServices && ticket.retainedServices.length) {
+      const svcText = ticket.retainedServices.map(function (s) { return s.label + (s.pid ? '(pid=' + s.pid + ')' : ''); }).join(', ');
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'retained-services', text: '保留服务: ' + svcText }));
+    }
+    if (ticket.inputDeliveries && ticket.inputDeliveries.length) {
+      const inputText = ticket.inputDeliveries.map(function (d) { return d.kind + ':' + d.state; }).join(', ');
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'input-deliveries', text: '输入投递: ' + inputText }));
+    }
 
     const takeover = takeoverCommand(ticket.poolKey, ticket.threadId);
     if (takeover) {

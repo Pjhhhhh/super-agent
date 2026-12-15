@@ -68,6 +68,7 @@ export interface AgyCliAdapterOptions {
   readonly homeEnvDir?: string
   readonly transcriptBrainDir?: string
   readonly handshakeTimeoutMs?: number
+  readonly cancelGraceMs?: number
   readonly stopGraceMs?: number
   readonly idleKeepAliveMs?: number
   readonly isTicketVerifying?: (assignmentId: string) => boolean
@@ -105,6 +106,9 @@ interface ManagedAgyCliSession {
   confirmedModel: string | null
   modelConfirmed: boolean
   reasoningApplied: boolean
+  lastStopReason: string | null
+  lastExitCode: number | null
+  lastSignal: NodeJS.Signals | null
   idleTimer?: ReturnType<typeof setTimeout>
 }
 
@@ -340,6 +344,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private readonly agyBin: string
   private readonly baseArgs: readonly string[]
   private readonly handshakeTimeoutMs: number
+  private readonly cancelGraceMs: number
   private readonly stopGraceMs: number
   private readonly idleKeepAliveMs: number
   private readonly effectiveHome: string
@@ -356,6 +361,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_AGY_CLI_ARGS]
     validateRelativeDirFlags(this.baseArgs)
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
+    this.cancelGraceMs = options.cancelGraceMs ?? 300
     this.stopGraceMs = options.stopGraceMs ?? 4_000
     this.idleKeepAliveMs = options.idleKeepAliveMs ?? 90_000
     this.effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
@@ -408,7 +414,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     session: ManagedAgyCliSession,
     kind: WorkerAsyncEvent['kind'],
     message: string,
-    extra?: { readonly retryAfterMs?: number | null; readonly model?: string | null },
+    extra?: { readonly retryAfterMs?: number | null; readonly model?: string | null; readonly stopReason?: string | null },
   ): void {
     if (this.verifyingCheck?.(session.ctx.assignmentId) === true) return
     const event: WorkerAsyncEvent = {
@@ -419,6 +425,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       message,
       ...(extra?.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}),
       ...(extra?.model !== undefined ? { model: extra.model } : {}),
+      ...(extra?.stopReason !== undefined ? { stopReason: extra.stopReason } : {}),
     }
     if (this.onAsyncEvent) {
       this.onAsyncEvent(event)
@@ -912,17 +919,38 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         this.reportUsagePayload(session, result)
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
+        const resRec = asRecord(result)
+        const rawStop = typeof resRec.stopReason === 'string'
+          ? resRec.stopReason.trim()
+          : (typeof resRec.stop_reason === 'string' ? resRec.stop_reason.trim() : '')
+        const stopReason = rawStop || 'end_turn'
+        session.lastStopReason = stopReason
         if (session.quotaWarning) {
           if (!session.quotaReported) {
             session.quotaReported = true
             this.publishAsync(session, 'rate_limit', session.quotaWarning, {
               retryAfterMs: parseRetryAfterFromText(session.quotaWarning),
               model: session.confirmedModel ?? session.requestedModel,
+              stopReason,
             })
           }
           return
         }
+        if (stopReason !== 'end_turn') {
+          const msg = stopReason === 'cancelled'
+            ? 'AGY CLI 执行已取消 (stopReason=cancelled)'
+            : `AGY CLI 未正常结束 (stopReason=${stopReason})`
+          this.publishAsync(session, 'error', msg, {
+            model: session.confirmedModel ?? session.requestedModel,
+            stopReason,
+          })
+          return
+        }
         this.armIdleTimer(session)
+        this.publishAsync(session, 'idle', 'AGY CLI 当前轮已空闲', {
+          model: session.confirmedModel ?? session.requestedModel,
+          stopReason,
+        })
       }
     }).catch((error: unknown) => {
       if (session.turnSeq !== turnToken) return
@@ -1008,6 +1036,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       confirmedModel: null,
       modelConfirmed: false,
       reasoningApplied: !roleModel.reasoningEffort,
+      lastStopReason: null,
+      lastExitCode: null,
+      lastSignal: null,
     }
 
     const rejectPendingOnExit = (reason: string) => {
@@ -1031,6 +1062,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       this.clearIdleTimer(session)
       session.exited = true
       session.promptInFlight = false
+      session.lastExitCode = code
+      session.lastSignal = signal
       if (session.sessionId) {
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
       }
@@ -1142,21 +1175,28 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (session) this.clearIdleTimer(session)
     if (session && !session.exited) {
       this.sendNotification(session, 'session/cancel', { sessionId: handle.hostSessionId })
+      const cancelDeadline = Date.now() + this.cancelGraceMs
+      while (Date.now() < cancelDeadline && !session.exited && session.promptInFlight) {
+        await sleep(25)
+      }
       try { session.child.stdin?.end() } catch {}
     }
 
     const pgid = handle.pgid
     if (pgid && pgid > 1 && Number.isSafeInteger(pgid)) {
-      try { process.kill(-pgid, 'SIGTERM') } catch {}
-      const deadline = Date.now() + this.stopGraceMs
-      while (Date.now() < deadline && isPgidAlive(pgid)) {
-        await sleep(25)
-      }
-      if (isPgidAlive(pgid)) {
-        try { process.kill(-pgid, 'SIGKILL') } catch {}
-        const killDeadline = Date.now() + 300
-        while (Date.now() < killDeadline && isPgidAlive(pgid)) {
-          await sleep(20)
+      const sameOwner = !session || (session.pgid === pgid && session.ctx.generation === handle.generation && session.sessionId === handle.hostSessionId)
+      if (sameOwner) {
+        try { process.kill(-pgid, 'SIGTERM') } catch {}
+        const deadline = Date.now() + this.stopGraceMs
+        while (Date.now() < deadline && isPgidAlive(pgid)) {
+          await sleep(25)
+        }
+        if (isPgidAlive(pgid)) {
+          try { process.kill(-pgid, 'SIGKILL') } catch {}
+          const killDeadline = Date.now() + 300
+          while (Date.now() < killDeadline && isPgidAlive(pgid)) {
+            await sleep(20)
+          }
         }
       }
     }
@@ -1207,6 +1247,28 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     return this.inspectGroup(handle, true)
   }
 
+  checkInputInHistory(
+    handle: WorkerHandle,
+    input: WorkerInput,
+  ): 'found' | 'missing' | 'unknown' {
+    const sid = handle.hostSessionId.trim()
+    if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
+      return 'unknown'
+    }
+    const transcriptPath = join(this.transcriptBrainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
+    if (!existsSync(transcriptPath)) return 'unknown'
+    let raw = ''
+    try {
+      raw = readFileSync(transcriptPath, 'utf8')
+    } catch {
+      return 'unknown'
+    }
+    const needle = input.text.trim()
+    if (!needle) return 'unknown'
+    if (raw.includes(needle) || (input.ref && raw.includes(input.ref))) return 'found'
+    return 'missing'
+  }
+
   collectMissedResult(
     handle: WorkerHandle,
     _context: {
@@ -1234,6 +1296,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
     const lines = raw.split('\n')
     let lastReply = ''
+    let transcriptStopReason: string | null = null
     for (const line of lines) {
       const trimmed = line.trim()
       if (!trimmed) continue
@@ -1243,6 +1306,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       } catch {
         continue
       }
+      const rawStop = firstNonEmptyString(row.stopReason, row.stop_reason, asRecord(row.result).stopReason)
+      if (rawStop) transcriptStopReason = rawStop
       const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
       const rowSource = typeof row.source === 'string' ? row.source.toUpperCase() : ''
       if (rowType !== 'PLANNER_RESPONSE' && rowSource !== 'MODEL') continue
@@ -1250,7 +1315,30 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       if (text) lastReply = text
     }
     if (!lastReply) return null
+    const stopReason = active?.lastStopReason ?? transcriptStopReason
+    const exitCode = active?.exited ? active.lastExitCode : null
+    const incompleteByStop = Boolean(stopReason && stopReason !== 'end_turn')
+    const incompleteByExit = Boolean(exitCode !== null && exitCode !== 0 && stopReason !== 'end_turn')
     const requirementsVersion = handle.requirementsVersion ?? 1
+    if (incompleteByStop || incompleteByExit) {
+      return {
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        requirementsVersion,
+        threadId: handle.hostSessionId,
+        turnId: handle.hostTurnId ?? null,
+        summary: lastReply,
+        accepted: false,
+        evidence: [{
+          source: 'agy.transcript.planner_response',
+          threadId: handle.hostSessionId,
+          incomplete: true,
+          ...(stopReason ? { stopReason } : {}),
+          ...(exitCode !== null ? { exitCode } : {}),
+          recovered: true,
+        }],
+      }
+    }
     return {
       assignmentId: handle.assignmentId,
       generation: handle.generation,
@@ -1318,6 +1406,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       confirmedModel: handle.confirmedModel ?? null,
       modelConfirmed: handle.modelConfirmed ?? false,
       reasoningApplied: true,
+      lastStopReason: null,
+      lastExitCode: null,
+      lastSignal: null,
     }
     const cleanup = () => {
       try { child.stdin?.end() } catch {}

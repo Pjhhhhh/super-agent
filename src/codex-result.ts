@@ -5,14 +5,166 @@ import { execFileSync } from 'node:child_process'
 import type { Domain, ReportInput } from './domain.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 
-export function readCodexFinal(threadId: string, turnId: string, home = process.env.CODEX_HOME || join(homedir(), '.codex')) {
-  const path = resolveCodexRolloutPath({threadId, codexHomeDir: home})
+export type CodexAnswerPhase = 'final_answer' | 'partial_answer' | 'unphased' | 'commentary_only'
+
+export interface CodexAnswerResult {
+  readonly phase: CodexAnswerPhase
+  readonly text: string
+  readonly complete: boolean
+  readonly source: string
+}
+
+export function classifyCodexMessages(
+  messages: readonly { readonly phase?: string | null; readonly text: string }[],
+  taskCompleteMessage?: string | null,
+  turnCompleted = false,
+): CodexAnswerResult | null {
+  const cleaned = messages
+    .map(m => ({ phase: m.phase ?? null, text: m.text.trim() }))
+    .filter(m => m.text.length > 0)
+
+  const finals = cleaned.filter(m => m.phase === 'final_answer')
+  if (finals.length > 0) {
+    return {
+      phase: 'final_answer',
+      text: finals[finals.length - 1]!.text,
+      complete: true,
+      source: 'codex.final_answer',
+    }
+  }
+
+  const nonCommentary = cleaned.filter(m => m.phase !== 'commentary')
+  const partials = nonCommentary.filter(m => m.phase === 'partial_answer')
+  if (partials.length > 0) {
+    return {
+      phase: 'partial_answer',
+      text: partials[partials.length - 1]!.text,
+      complete: false,
+      source: 'codex.partial_answer',
+    }
+  }
+
+  const trimmedTaskComplete = typeof taskCompleteMessage === 'string' ? taskCompleteMessage.trim() : ''
+  const commentarySet = new Set(cleaned.filter(m => m.phase === 'commentary').map(m => m.text))
+  if (trimmedTaskComplete && !commentarySet.has(trimmedTaskComplete)) {
+    return {
+      phase: 'final_answer',
+      text: trimmedTaskComplete,
+      complete: true,
+      source: 'codex.task_complete',
+    }
+  }
+
+  const unphased = nonCommentary.filter(m => !m.phase)
+  if (unphased.length > 0) {
+    const text = unphased[unphased.length - 1]!.text
+    return turnCompleted
+      ? { phase: 'unphased', text, complete: true, source: 'codex.unphased' }
+      : { phase: 'partial_answer', text, complete: false, source: 'codex.unphased_incomplete' }
+  }
+
+  return null
+}
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const item of content) {
+    if (typeof item === 'object' && item !== null) {
+      const rec = item as Record<string, unknown>
+      if (typeof rec.text === 'string' && rec.text.trim()) parts.push(rec.text.trim())
+    }
+  }
+  return parts.join('\n').trim()
+}
+
+export function readCodexAnswer(
+  threadId: string,
+  turnId: string,
+  home = process.env.CODEX_HOME || join(homedir(), '.codex'),
+): CodexAnswerResult | null {
+  const path = resolveCodexRolloutPath({ threadId, codexHomeDir: home })
   if (!path || !turnId) return null
   const sessionRoot = realpathSync(join(home, 'sessions'))
   if (!realpathSync(path).startsWith(sessionRoot + sep)) return null
   const fd = openSync(path, 'r')
   try {
-    const {size} = fstatSync(fd)
+    const { size } = fstatSync(fd)
+    const read = (at: number, length: number) => {
+      const bytes = Buffer.alloc(length)
+      return bytes.toString('utf8', 0, readSync(fd, bytes, 0, length, at))
+    }
+    const first = JSON.parse(read(0, Math.min(size, 512 * 1024)).split('\n', 1)[0]!)
+    if (first.type !== 'session_meta' || first.payload?.id !== threadId) return null
+    const start = Math.max(0, size - 1024 * 1024)
+    const lines = read(start, size - start).split('\n')
+    if (start) lines.shift()
+    if (fstatSync(fd).size !== size) return null
+
+    const messages: Array<{ phase?: string | null; text: string }> = []
+    let taskCompleteMessage: string | null = null
+    let turnCompleted = false
+    let currentTurnId: string | null = null
+
+    for (const line of lines) {
+      if (!line.trim()) continue
+      let event: Record<string, unknown>
+      try {
+        event = JSON.parse(line) as Record<string, unknown>
+      } catch {
+        continue
+      }
+      const p = (typeof event.payload === 'object' && event.payload !== null
+        ? event.payload
+        : {}) as Record<string, unknown>
+      if (event.type === 'event_msg') {
+        if (typeof p.turn_id === 'string') currentTurnId = p.turn_id
+        if (p.type === 'task_started' && p.turn_id === turnId) {
+          currentTurnId = turnId
+          continue
+        }
+        if (p.type === 'agent_message' && (!p.turn_id || p.turn_id === turnId) && currentTurnId === turnId) {
+          const txt = typeof p.message === 'string' ? p.message : typeof p.text === 'string' ? p.text : ''
+          const phase = typeof p.phase === 'string' ? p.phase : null
+          if (txt.trim()) messages.push({ phase, text: txt })
+        }
+        if (p.type === 'task_complete' && p.turn_id === turnId) {
+          turnCompleted = true
+          if (typeof p.last_agent_message === 'string' && p.last_agent_message.trim()) {
+            taskCompleteMessage = p.last_agent_message.trim()
+          }
+        }
+      } else if (event.type === 'response_item') {
+        const itemTurnId = typeof p.turn_id === 'string' ? p.turn_id : currentTurnId
+        if (itemTurnId === turnId && p.role === 'assistant') {
+          const text = extractMessageText(p.content)
+          const phase = typeof p.phase === 'string' ? p.phase : null
+          if (text) messages.push({ phase, text })
+        }
+      }
+    }
+
+    return classifyCodexMessages(messages, taskCompleteMessage, turnCompleted)
+  } catch {
+    return null
+  } finally {
+    closeSync(fd)
+  }
+}
+
+export function readCodexFinal(threadId: string, turnId: string, home = process.env.CODEX_HOME || join(homedir(), '.codex')) {
+  const path = resolveCodexRolloutPath({ threadId, codexHomeDir: home })
+  if (!path || !turnId) return null
+  try {
+    const sessionRoot = realpathSync(join(home, 'sessions'))
+    if (!realpathSync(path).startsWith(sessionRoot + sep)) return null
+  } catch {
+    return null
+  }
+  const fd = openSync(path, 'r')
+  try {
+    const { size } = fstatSync(fd)
     const read = (at: number, length: number) => {
       const bytes = Buffer.alloc(length)
       return bytes.toString('utf8', 0, readSync(fd, bytes, 0, length, at))
@@ -30,12 +182,66 @@ export function readCodexFinal(threadId: string, turnId: string, home = process.
       const p = event.payload
       if (p?.type === 'token_count') continue
       if (p?.type !== 'task_complete' || p.turn_id !== turnId || typeof p.last_agent_message !== 'string') return null
-      return p.last_agent_message.trim() || null
+      const answer = readCodexAnswer(threadId, turnId, home)
+      if (answer && !answer.complete) return null
+      return (answer?.text || p.last_agent_message).trim() || null
     }
     return null
   } catch {
     return null
-  } finally { closeSync(fd) }
+  } finally {
+    closeSync(fd)
+  }
+}
+
+export function hasCodexInputInHistory(
+  threadId: string,
+  textSnippet: string,
+  home = process.env.CODEX_HOME || join(homedir(), '.codex'),
+): 'found' | 'missing' | 'unknown' {
+  const needle = textSnippet.trim()
+  if (!needle) return 'unknown'
+  const path = resolveCodexRolloutPath({ threadId, codexHomeDir: home })
+  if (!path) return 'unknown'
+  try {
+    const sessionRoot = realpathSync(join(home, 'sessions'))
+    if (!realpathSync(path).startsWith(sessionRoot + sep)) return 'unknown'
+  } catch {
+    return 'unknown'
+  }
+  const fd = openSync(path, 'r')
+  try {
+    const { size } = fstatSync(fd)
+    const start = Math.max(0, size - 1024 * 1024)
+    const bytes = Buffer.alloc(size - start)
+    const raw = bytes.toString('utf8', 0, readSync(fd, bytes, 0, size - start, start))
+    const lines = raw.split('\n')
+    if (start) lines.shift()
+    for (const line of lines) {
+      if (!line.trim()) continue
+      let event: Record<string, unknown>
+      try {
+        event = JSON.parse(line) as Record<string, unknown>
+      } catch {
+        continue
+      }
+      const p = (typeof event.payload === 'object' && event.payload !== null
+        ? event.payload
+        : {}) as Record<string, unknown>
+      if (event.type === 'response_item' && p.role === 'user') {
+        const text = extractMessageText(p.content)
+        if (text.includes(needle)) return 'found'
+      } else if (event.type === 'event_msg' && p.type === 'user_message') {
+        const text = typeof p.message === 'string' ? p.message : typeof p.text === 'string' ? p.text : ''
+        if (text.includes(needle)) return 'found'
+      }
+    }
+    return 'missing'
+  } catch {
+    return 'unknown'
+  } finally {
+    closeSync(fd)
+  }
 }
 
 export function collectCodexResult(domain: Domain, id: string, home?: string): ReportInput | null {

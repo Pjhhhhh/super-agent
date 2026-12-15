@@ -640,6 +640,9 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     ...(ticket.reviewStatus && ticket.reviewStatus !== 'not_required' ? { reviewStatus: ticket.reviewStatus } : {}),
     ...(ticket.childBlockers?.length ? { childBlockers: ticket.childBlockers } : {}),
     ...(ticket.verification ? { verification: ticket.verification } : {}),
+    ...(ticket.stopState && ticket.stopState !== 'none' ? { stopState: ticket.stopState } : {}),
+    ...(ticket.retainedServices?.length ? { retainedServices: ticket.retainedServices } : {}),
+    ...(ticket.inputDeliveries?.length ? { inputDeliveries: ticket.inputDeliveries } : {}),
     summary: ticket.summary ? truncateText(ticket.summary, 300) : null,
     tokenUsage: ticket.tokenUsage,
     updatedAt: ticket.updatedAt,
@@ -1034,6 +1037,10 @@ export class CoordinatorServer {
 
   private async handleWorkerAsyncEvent(adapter: HostWorkerAdapter, event: WorkerAsyncEvent): Promise<void> {
     if (this.stopped || !this.matchesAsyncIdentity(adapter, event)) return
+    if (event.kind === 'idle') {
+      void this.scheduleDispatch()
+      return
+    }
     if (event.kind === 'rate_limit') {
       await this.finishObservedRateLimit(adapter, event)
       return

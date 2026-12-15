@@ -51,6 +51,8 @@ import {
   type GitDeliveryMode,
   type HostRoutingSettings,
   type HostWorkerAdapter,
+  type InputDeliveryState,
+  type InputDeliveryView,
   type LandingGateCheck,
   type LandingGateContext,
   type LandingGateResult,
@@ -61,8 +63,10 @@ import {
   type QuiescenceState,
   type ReadPage,
   type ReasoningEffort,
+  type RetainedServiceRecord,
   type ReviewStatus,
   type RoleModel,
+  type StopState,
   type TaskInput,
   type TicketStatus,
   type TicketSummaryView,
@@ -938,6 +942,70 @@ export class Domain {
     return 'working'
   }
 
+  private computeStopState(row: TicketIndexRow): StopState {
+    if (STOP_REQUESTED_STATUSES.has(row.status)) return 'stop_requested'
+    if (row.status === 'paused' || row.status === 'cancelled') return 'stopped'
+    if (
+      row.status === 'needs_reconcile'
+      && (row.stopTarget !== null
+        || Boolean(row.waitReason?.includes('停止'))
+        || Boolean(row.waitReason?.includes('静默')))
+    ) {
+      return 'unknown'
+    }
+    return 'none'
+  }
+
+  private getStoredInputDeliveries(
+    ticketId: string,
+  ): Array<InputDeliveryView & { inFlightAttemptId?: string | null }> {
+    return this.store.getDoc<Array<InputDeliveryView & { inFlightAttemptId?: string | null }>>('input_delivery', ticketId) ?? []
+  }
+
+  private saveStoredInputDeliveries(
+    ticketId: string,
+    records: readonly (InputDeliveryView & { inFlightAttemptId?: string | null })[],
+  ): void {
+    this.store.saveDoc('input_delivery', ticketId, records)
+  }
+
+  private publicInputDeliveries(ticketId: string): InputDeliveryView[] {
+    return this.getStoredInputDeliveries(ticketId).map(({ inFlightAttemptId: _unused, ...rest }) => rest)
+  }
+
+  private getRetainedServices(ticketId: string): RetainedServiceRecord[] {
+    return this.store.getDoc<RetainedServiceRecord[]>('retained_services', ticketId) ?? []
+  }
+
+  recordRetainedService(input: {
+    opId: string
+    ticketId: string
+    label: string
+    command?: string | null
+    pid?: number | null
+    url?: string | null
+  }): RetainedServiceRecord {
+    requiredText(input.opId, '操作编号')
+    requiredText(input.ticketId, '工单编号')
+    requiredText(input.label, '服务名称')
+    return this.operation(input.opId, `retained-service:${input.ticketId}`, () => {
+      const row = this.requireTicket(input.ticketId)
+      const list = this.getRetainedServices(row.id)
+      const existing = list.find(s => s.id === input.opId)
+      if (existing) return existing
+      const record: RetainedServiceRecord = {
+        id: input.opId,
+        label: input.label.trim(),
+        command: input.command ?? null,
+        pid: input.pid ?? null,
+        url: input.url ?? null,
+        recordedAt: this.now(),
+      }
+      this.store.saveDoc('retained_services', row.id, [...list, record])
+      return record
+    })
+  }
+
   private saveVerificationFinding(
     ticketId: string,
     finding: VerificationFinding,
@@ -1051,6 +1119,9 @@ export class Domain {
       dependencies: row.dependencies,
       checkpointAt: row.checkpointAt,
       stopTarget: row.stopTarget,
+      stopState: this.computeStopState(row),
+      ...(this.getRetainedServices(row.id).length > 0 ? { retainedServices: this.getRetainedServices(row.id) } : {}),
+      ...(this.publicInputDeliveries(row.id).length > 0 ? { inputDeliveries: this.publicInputDeliveries(row.id) } : {}),
       tokenUsage,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
@@ -1266,6 +1337,9 @@ export class Domain {
         dependencies: row.dependencies,
         checkpointAt: row.checkpointAt,
         stopTarget: row.stopTarget,
+        stopState: this.computeStopState(row),
+        ...(this.getRetainedServices(row.id).length > 0 ? { retainedServices: this.getRetainedServices(row.id) } : {}),
+        ...(this.publicInputDeliveries(row.id).length > 0 ? { inputDeliveries: this.publicInputDeliveries(row.id) } : {}),
         tokenUsage,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
@@ -2559,6 +2633,12 @@ export class Domain {
         })
       }
     }
+    for (const row of this.store.listTicketIndices({ status: 'running' })) {
+      if (this.getStoredInputDeliveries(row.id).some(d => Boolean(d.inFlightAttemptId))) {
+        const changed = await this.reconcileUncertainInputs(row.id, adapters)
+        if (changed) reconciled.push(row.id)
+      }
+    }
     return reconciled
   }
 
@@ -2772,6 +2852,25 @@ export class Domain {
       this.engine.receive(trigger)
       const nextVersion = row.requirementsVersion + 1
       this.appendRequirement(row.id, { version: nextVersion, triggerId: trigger.id, mode: nextMode })
+      const addedInput = this.coreTicket(row).inputs.at(-1)
+      if (addedInput) {
+        const deliveries = this.getStoredInputDeliveries(row.id)
+        if (!deliveries.some(d => d.inputId === addedInput.id)) {
+          const preview = text.replace(/\s+/g, ' ').trim().slice(0, 80)
+          deliveries.push({
+            inputId: addedInput.id,
+            attemptId: key('attempt', opId, addedInput.id),
+            kind: addedInput.kind,
+            textPreview: preview,
+            state: 'queued',
+            attempts: 0,
+            hostTurnId: null,
+            inFlightAttemptId: null,
+            updatedAt: this.now(),
+          })
+          this.saveStoredInputDeliveries(row.id, deliveries)
+        }
+      }
 
       let nextStatus = row.status
       let stopTarget: TicketIndexRow['stopTarget'] = row.stopTarget
@@ -3476,7 +3575,7 @@ export class Domain {
   }
 
   observeWorkerEvent(event: WorkerAsyncEvent): TicketView | undefined {
-    if (event.kind === 'rate_limit') return this.get(event.ticketId)
+    if (event.kind === 'rate_limit' || event.kind === 'idle') return this.get(event.ticketId)
     return this.store.atomic(() => {
       const row = this.store.getTicketIndex(event.ticketId)
       if (!row) return undefined
@@ -3494,10 +3593,24 @@ export class Domain {
       if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused' || row.status === 'needs_reconcile') {
         return this.view(row)
       }
-      const reason = event.message.trim() || '宿主异步执行失败'
+      const baseReason = event.message.trim() || '宿主异步执行失败'
+      const reason = event.stopReason && !baseReason.includes(event.stopReason)
+        ? `${baseReason} (stopReason=${event.stopReason})`
+        : event.errorCategory && !baseReason.includes(event.errorCategory)
+          ? `${baseReason} [${event.errorCategory}]`
+          : baseReason
       if (event.kind === 'exit' && row.accessMode !== 'write' && !row.stopTarget) {
         this.confirmInterrupted(row.id, event.assignmentId, event.generation, reason)
         return this.view(this.requireTicket(row.id))
+      }
+      if (event.kind === 'error') {
+        this.saveVerificationFinding(row.id, {
+          passed: false,
+          source: 'report',
+          satisfied: [],
+          missing: [reason],
+          at: this.now(),
+        })
       }
       if (row.accessMode === 'live_read' && event.kind === 'error' && !row.stopTarget) {
         return this.fail(row.id, reason, event.assignmentId, event.generation)
@@ -4268,6 +4381,13 @@ export class Domain {
     this.store.deleteDoc('parent_join', fresh.id)
     this.store.deleteDoc('pending_review', fresh.id)
     this.store.deleteDoc('report_source', currentHandle.assignmentId)
+    const deliveries = this.getStoredInputDeliveries(fresh.id)
+    if (deliveries.some(d => d.state === 'host_accepted')) {
+      this.saveStoredInputDeliveries(
+        fresh.id,
+        deliveries.map(d => (d.state === 'host_accepted' ? { ...d, state: 'in_history' as const, inFlightAttemptId: null, updatedAt: at } : d)),
+      )
+    }
     this.saveReport({
       id: reportId,
       ticketId: fresh.id,
@@ -4408,6 +4528,29 @@ export class Domain {
     report: ReportInput,
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
   ): Promise<TicketView> {
+    const evList = evidenceList(report.evidence)
+    const incompleteEv = evList.find(item => {
+      if (typeof item !== 'object' || item === null) return false
+      const rec = item as Record<string, unknown>
+      if (rec.incomplete === true) return true
+      if (typeof rec.stopReason === 'string' && rec.stopReason && rec.stopReason !== 'end_turn') return true
+      return false
+    }) as Record<string, unknown> | undefined
+    if (report.accepted === false || incompleteEv) {
+      const reason = typeof incompleteEv?.stopReason === 'string'
+        ? `执行未正常结束 (${incompleteEv.stopReason})，残留内容不可直接判为完成`
+        : typeof incompleteEv?.phase === 'string'
+          ? `仅捕获到半截输出 (${incompleteEv.phase})，缺少完整最终回答`
+          : '漏报候选未获接受或结果不完整，需人工核对'
+      this.saveVerificationFinding(id, {
+        passed: false,
+        source: 'missed_recovery',
+        satisfied: [],
+        missing: [reason],
+        at: this.now(),
+      })
+      return this.needsReconcile(id, reason, report.assignmentId, report.generation)
+    }
     const incompleteReason = this.isIncompleteOrProgressOnlySummary(report.summary)
     if (incompleteReason) {
       this.saveVerificationFinding(id, {
@@ -4794,6 +4937,91 @@ export class Domain {
     return { launched, delivered: [], stopped: [], errors }
   }
 
+  async reconcileUncertainInputs(
+    ticketId: string,
+    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
+  ): Promise<boolean> {
+    const row = this.store.getTicketIndex(ticketId)
+    if (!row || !row.activeAssignmentId) return false
+    const handle = this.store.getWorkerHandle(row.activeAssignmentId)
+    if (!handle || handle.generation !== row.activeGeneration) return false
+    const deliveries = this.getStoredInputDeliveries(row.id)
+    const uncertain = deliveries.filter(d => Boolean(d.inFlightAttemptId))
+    if (uncertain.length === 0) return false
+    const adapter = adapters[handle.adapter]
+    const core = this.coreTicket(row)
+    const versions = new Map(this.getRequirementHistory(row.id).map(item => [item.triggerId, item.version]))
+    const candidateInputs: WorkerInput[] = []
+    for (const input of core.inputs) {
+      if (!core.undelivered.includes(input.id)) continue
+      if (input.kind === 'trigger') {
+        const trigger = this.store.triggers.get(input.triggerId)
+        if (!trigger) continue
+        const requirementsVersion = versions.get(trigger.id)
+        const text = this.triggerText(trigger)
+        const ref = typeof trigger.meta.eventId === 'string' ? eventRef(trigger.meta.eventId) : `trigger:${trigger.id}`
+        candidateInputs.push({
+          id: input.id,
+          attemptId: key('attempt', row.id, input.id),
+          kind: trigger.meta.attentionReply === true ? 'attention_reply' : (requirementsVersion ? 'follow' : 'event'),
+          ref,
+          text,
+          ...(requirementsVersion !== undefined ? { requirementsVersion } : {}),
+        })
+      }
+    }
+    const workerHandle: WorkerHandle = {
+      adapter: handle.adapter,
+      assignmentId: handle.assignmentId,
+      generation: handle.generation,
+      hostSessionId: handle.hostSessionId,
+      hostTurnId: handle.hostTurnId,
+      pgid: handle.pgid,
+    }
+    let changed = false
+    let needsHuman = false
+    let canResumeRunning = false
+    const foundIds: string[] = []
+    const nextDeliveries = [...deliveries]
+    for (let i = 0; i < nextDeliveries.length; i += 1) {
+      const rec = nextDeliveries[i]!
+      if (!rec.inFlightAttemptId) continue
+      const inputItem = candidateInputs.find(w => w.id === rec.inputId)
+      if (!inputItem || !adapter?.checkInputInHistory) {
+        nextDeliveries[i] = { ...rec, state: 'unknown', updatedAt: this.now() }
+        needsHuman = true
+        changed = true
+        continue
+      }
+      const probe = await adapter.checkInputInHistory(workerHandle, inputItem)
+      if (probe === 'found') {
+        nextDeliveries[i] = { ...rec, state: 'in_history', inFlightAttemptId: null, updatedAt: this.now() }
+        foundIds.push(rec.inputId)
+        canResumeRunning = true
+        changed = true
+      } else if (probe === 'missing') {
+        nextDeliveries[i] = { ...rec, state: 'queued', inFlightAttemptId: null, updatedAt: this.now() }
+        canResumeRunning = true
+        changed = true
+      } else {
+        nextDeliveries[i] = { ...rec, state: 'unknown', updatedAt: this.now() }
+        needsHuman = true
+        changed = true
+      }
+    }
+    if (changed) this.saveStoredInputDeliveries(row.id, nextDeliveries)
+    if (!needsHuman && canResumeRunning && row.status === 'needs_reconcile') {
+      this.store.updateTicketIndex({ ...row, status: 'running', waitReason: null, updatedAt: this.now() })
+    }
+    if (foundIds.length > 0) {
+      this.markInputsDelivered(row.id, handle.assignmentId, handle.generation, foundIds, handle.hostTurnId ?? undefined)
+    }
+    if (needsHuman) {
+      this.needsReconcile(row.id, '断连重启后未能确认追加输入是否进入宿主历史，禁止盲目重发', handle.assignmentId, handle.generation)
+    }
+    return changed
+  }
+
   async dispatchDeliveries(
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
   ): Promise<DispatchSummary> {
@@ -4812,11 +5040,43 @@ export class Domain {
       if (previous) return previous
 
       const run = (async () => {
+        if (this.getStoredInputDeliveries(row.id).some(d => Boolean(d.inFlightAttemptId))) {
+          await this.reconcileUncertainInputs(row.id, adapters)
+          const refreshed = this.requireTicket(row.id)
+          if (refreshed.status !== 'running' || refreshed.activeAssignmentId !== handle.assignmentId) return
+        }
         const batch = this.pendingInputs(row.id)
         if (!batch.length) {
           this.store.atomic(() => this.store.delivered(handle.assignmentId))
           return
         }
+        const batchIds = new Set(batch.map(item => item.id))
+        const attemptId = batch[0]!.attemptId
+        this.store.atomic(() => {
+          const existing = this.getStoredInputDeliveries(row.id)
+          const at = this.now()
+          const updated = existing.map(d => (
+            batchIds.has(d.inputId)
+              ? { ...d, attempts: d.attempts + 1, inFlightAttemptId: attemptId, updatedAt: at }
+              : d
+          ))
+          for (const item of batch) {
+            if (!updated.some(d => d.inputId === item.id)) {
+              updated.push({
+                inputId: item.id,
+                attemptId: item.attemptId,
+                kind: item.kind,
+                textPreview: item.text.replace(/\s+/g, ' ').trim().slice(0, 80),
+                state: 'queued',
+                attempts: 1,
+                hostTurnId: null,
+                inFlightAttemptId: attemptId,
+                updatedAt: at,
+              })
+            }
+          }
+          this.saveStoredInputDeliveries(row.id, updated)
+        })
         const ack = await adapter.deliverInput({
           adapter: handle.adapter,
           assignmentId: handle.assignmentId,
@@ -4828,6 +5088,12 @@ export class Domain {
           const current = this.requireTicket(row.id)
           if (current.status === 'running' && current.activeAssignmentId === handle.assignmentId
             && current.activeGeneration === handle.generation) {
+            const existing = this.getStoredInputDeliveries(row.id)
+            const at = this.now()
+            this.saveStoredInputDeliveries(
+              row.id,
+              existing.map(d => (batchIds.has(d.inputId) ? { ...d, state: 'unknown' as const, updatedAt: at } : d)),
+            )
             const limit = isRateLimitError(error)
               ? this.recordRateLimit(row.id, handle.assignmentId, handle.generation) : undefined
             const detail = '无法确认追加输入是否送达 ' + String(error)
@@ -4846,6 +5112,16 @@ export class Domain {
           return
         }
         if (ack.accepted) {
+          const existing = this.getStoredInputDeliveries(row.id)
+          const at = this.now()
+          this.saveStoredInputDeliveries(
+            row.id,
+            existing.map(d => (
+              batchIds.has(d.inputId)
+                ? { ...d, state: 'host_accepted' as const, hostTurnId: ack.hostTurnId ?? d.hostTurnId ?? null, inFlightAttemptId: null, updatedAt: at }
+                : d
+            )),
+          )
           const updated = this.markInputsDelivered(
             row.id,
             handle.assignmentId,
@@ -4854,35 +5130,47 @@ export class Domain {
             ack.hostTurnId,
           )
           if (updated) delivered.push(row.id)
-        } else if (ack.unavailable === true) {
-          const fresh = this.requireTicket(row.id)
-          if (fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation
-            || fresh.status !== 'running') return
-          const reason = ack.reason?.trim() || '宿主无法向当前 Assignment 追加输入'
-          if (fresh.accessMode === 'live_read' || adapter.capabilities?.canStopHard === true) {
-            this.store.updateTicketIndex({
-              ...fresh, status: 'pause_requested', stopTarget: 'queued', waitReason: reason, updatedAt: this.now(),
-            })
-          } else {
-            this.needsReconcile(row.id, reason, handle.assignmentId, handle.generation)
-          }
-        } else if (adapter.capabilities && !adapter.capabilities.canSteerInFlight) {
-          const q = await (adapter.probeQuiescenceOnce?.(handle) ?? adapter.confirmQuiescence(handle))
-          const current = this.requireTicket(row.id)
-          if (current.activeAssignmentId !== handle.assignmentId || current.activeGeneration !== handle.generation
-            || current.status !== 'running') return
-          if (q.unknown) {
-            this.needsReconcile(row.id, q.reason ?? '追加时原执行状态未知', handle.assignmentId, handle.generation)
-          } else if (q.quiescent) {
-            this.confirmInterrupted(row.id, handle.assignmentId, handle.generation, '原执行已退出，携带未确认输入重新调度')
-            stopped.push(row.id)
-          } else {
-            this.store.updateTicketIndex({ ...current, waitReason: ack.reason?.trim() || '追加输入等待执行端确认' })
-          }
         } else {
-          const fresh = this.requireTicket(row.id)
-          if (fresh.status === 'running' && fresh.activeAssignmentId === handle.assignmentId) {
-            this.store.updateTicketIndex({ ...fresh, waitReason: ack.reason?.trim() || '追加输入等待执行端确认' })
+          const existing = this.getStoredInputDeliveries(row.id)
+          const at = this.now()
+          this.saveStoredInputDeliveries(
+            row.id,
+            existing.map(d => (
+              batchIds.has(d.inputId)
+                ? { ...d, state: 'queued' as const, inFlightAttemptId: null, updatedAt: at }
+                : d
+            )),
+          )
+          if (ack.unavailable === true) {
+            const fresh = this.requireTicket(row.id)
+            if (fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation
+              || fresh.status !== 'running') return
+            const reason = ack.reason?.trim() || '宿主无法向当前 Assignment 追加输入'
+            if (fresh.accessMode === 'live_read' || adapter.capabilities?.canStopHard === true) {
+              this.store.updateTicketIndex({
+                ...fresh, status: 'pause_requested', stopTarget: 'queued', waitReason: reason, updatedAt: this.now(),
+              })
+            } else {
+              this.needsReconcile(row.id, reason, handle.assignmentId, handle.generation)
+            }
+          } else if (adapter.capabilities && !adapter.capabilities.canSteerInFlight) {
+            const q = await (adapter.probeQuiescenceOnce?.(handle) ?? adapter.confirmQuiescence(handle))
+            const current = this.requireTicket(row.id)
+            if (current.activeAssignmentId !== handle.assignmentId || current.activeGeneration !== handle.generation
+              || current.status !== 'running') return
+            if (q.unknown) {
+              this.needsReconcile(row.id, q.reason ?? '追加时原执行状态未知', handle.assignmentId, handle.generation)
+            } else if (q.quiescent) {
+              this.confirmInterrupted(row.id, handle.assignmentId, handle.generation, '原执行已退出，携带未确认输入重新调度')
+              stopped.push(row.id)
+            } else {
+              this.store.updateTicketIndex({ ...current, waitReason: ack.reason?.trim() || '追加输入等待执行端确认' })
+            }
+          } else {
+            const fresh = this.requireTicket(row.id)
+            if (fresh.status === 'running' && fresh.activeAssignmentId === handle.assignmentId) {
+              this.store.updateTicketIndex({ ...fresh, waitReason: ack.reason?.trim() || '追加输入等待执行端确认' })
+            }
           }
         }
       })().finally(() => this.delivering.delete(handle.assignmentId))

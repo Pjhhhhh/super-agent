@@ -330,15 +330,41 @@ export interface MissedResultCandidate {
  * HostWorkerAdapter 异步事件。状态所有权在 Domain：旧 ticket / assignment / generation 不得改变新代次。
  * rate_limit 走退避；exit 表示进程已退出；timeout 与 error 表示结果不明或执行失败。
  */
+export type StopState = 'none' | 'stop_requested' | 'stopped' | 'unknown'
+export type CodexErrorCategory = 'rate_limit' | 'context_exhausted' | 'steer_unavailable' | 'sandbox_denied' | 'network_error' | 'unknown'
+export type InputDeliveryState = 'queued' | 'host_accepted' | 'in_history' | 'unknown'
+
+export interface RetainedServiceRecord {
+  readonly id: string
+  readonly label: string
+  readonly command?: string | null
+  readonly pid?: number | null
+  readonly url?: string | null
+  readonly recordedAt: string
+}
+
+export interface InputDeliveryView {
+  readonly inputId: string
+  readonly attemptId: string
+  readonly kind: string
+  readonly textPreview: string
+  readonly state: InputDeliveryState
+  readonly attempts: number
+  readonly hostTurnId?: string | null
+  readonly updatedAt: string
+}
+
 export interface WorkerAsyncEvent {
   readonly ticketId: string
   readonly assignmentId: string
   readonly generation: number
-  readonly kind: 'rate_limit' | 'error' | 'exit' | 'timeout'
+  readonly kind: 'rate_limit' | 'error' | 'exit' | 'timeout' | 'idle'
   readonly message: string
   readonly retryAfterMs?: number | null
   readonly model?: string | null
   readonly account?: string | null
+  readonly stopReason?: string | null
+  readonly errorCategory?: CodexErrorCategory
 }
 
 export interface HostWorkerAdapter {
@@ -349,6 +375,10 @@ export interface HostWorkerAdapter {
   requestStop(handle: WorkerHandle, reason: string): Promise<void>
   probeQuiescenceOnce?(handle: WorkerHandle): Promise<QuiescenceState>
   confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState>
+  checkInputInHistory?(
+    handle: WorkerHandle,
+    input: WorkerInput,
+  ): Promise<'found' | 'missing' | 'unknown'> | 'found' | 'missing' | 'unknown'
   collectMissedResult?(
     handle: WorkerHandle,
     context: {
@@ -553,6 +583,9 @@ export interface TicketSummaryView {
   readonly dependencies: readonly string[]
   readonly checkpointAt: string | null
   readonly stopTarget: 'paused' | 'cancelled' | 'queued' | null
+  readonly stopState?: StopState
+  readonly retainedServices?: readonly RetainedServiceRecord[]
+  readonly inputDeliveries?: readonly InputDeliveryView[]
   readonly tokenUsage: TokenUsageSummary | null
   readonly createdAt: string
   readonly updatedAt: string
