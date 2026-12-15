@@ -26,6 +26,7 @@ export interface HeartbeatOutboxItem {
   readonly kind: OutboxRecord['kind']
   readonly ticketId: string | null
   readonly ticketIds?: readonly string[]
+  readonly itemRefs?: readonly { readonly id: string; readonly ticketId: string | null; readonly kind: OutboxRecord['kind'] }[]
   readonly text: string
 }
 
@@ -364,16 +365,21 @@ export class OutboxRelay {
         text: truncateText(item.text, 260),
       }))
     }
-    const ticketIds = [...new Set(items.flatMap(m =>
-      m.ticketId ? [idByCoreId.get(m.ticketId) ?? m.ticketId] : []))]
+    const itemRefs = items.map(m => ({
+      id: m.id,
+      ticketId: m.ticketId ? (idByCoreId.get(m.ticketId) ?? m.ticketId) : null,
+      kind: m.kind,
+    }))
+    const ticketIds = [...new Set(itemRefs.flatMap(r => (r.ticketId ? [r.ticketId] : [])))]
     return [{
       id: items.at(-1)!.id,
       ackId,
       ids: items.map(m => m.id),
       ticketIds,
+      itemRefs,
       kind: 'reply',
       ticketId: null,
-      text: truncateText(formatCoalescedOutboxText(items, idByCoreId), 420),
+      text: truncateText(formatCoalescedOutboxText(items, idByCoreId), 360) + ' (可用 sa_read outbox:<id> 逐项找回原文)',
     }]
   }
 

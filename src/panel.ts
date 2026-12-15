@@ -1455,6 +1455,12 @@ const PANEL_SCRIPT = String.raw`
       const inputText = ticket.inputDeliveries.map(function (d) { return d.kind + ':' + d.state; }).join(', ');
       box.append(h('div', { className: 'ticket-meta', 'data-role': 'input-deliveries', text: '输入投递: ' + inputText }));
     }
+    if (ticket.originSurface && ticket.originSurface !== ticket.surface) {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'origin-surface', text: '原入口: ' + ticket.originSurface + ' → 当前: ' + ticket.surface + ' (执行池: ' + ticket.poolKey + ')' }));
+    }
+    if (ticket.migrationFrozen) {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'migration-frozen', text: '体系迁移冻结中，禁止旧代派生' }));
+    }
 
     const takeover = takeoverCommand(ticket.poolKey, ticket.threadId);
     if (takeover) {

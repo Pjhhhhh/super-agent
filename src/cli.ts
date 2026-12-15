@@ -1076,7 +1076,14 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
     const id = parsed.positionals[0]
     if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
-    const foregroundRevision = parseIntFlag(parsed.flags.get('--revision') ?? '', '--revision', { min: 0 })
+    const foregroundRevision = parsed.flags.get('--revision') !== undefined
+      ? parseIntFlag(parsed.flags.get('--revision') ?? '', '--revision', { min: 0 })
+      : undefined
+    const scope = parsed.flags.get('--scope')?.trim()
+    const sourcePool = parsed.flags.get('--source-pool')?.trim()
+    const newModel = parsed.flags.get('--new-model')?.trim()
+    const newReasoningEffort = parsed.flags.get('--new-effort')?.trim()
+    const crossSystem = parsed.booleans.has('--cross-system') || Boolean(scope || sourcePool || newModel)
     const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
     const preauthId = parsed.flags.get('--preauth')?.trim()
     const reportRef = parsed.flags.get('--report')
@@ -1087,8 +1094,18 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const result = await fetch(`http://127.0.0.1:${conn.port}/router/foreground`, {
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conn.authToken },
-      body: JSON.stringify({ id, surface, workspace, clientSessionId, foregroundRevision,
-        action: command, authorized, ...(preauthId ? { preauthId } : {}), reportRef, instructions, opId: randomUUID() }),
+      body: JSON.stringify({
+        id, surface, workspace, clientSessionId,
+        ...(foregroundRevision !== undefined ? { foregroundRevision } : {}),
+        action: command, authorized,
+        ...(preauthId ? { preauthId } : {}),
+        ...(crossSystem ? { crossSystem: true } : {}),
+        ...(scope ? { scope } : {}),
+        ...(sourcePool ? { sourcePool } : {}),
+        ...(newModel ? { newModel } : {}),
+        ...(newReasoningEffort ? { newReasoningEffort } : {}),
+        reportRef, instructions, opId: randomUUID(),
+      }),
     })
     const data = await result.json() as { error?: string }
     if (!result.ok) throw new Error(data.error ?? '前台操作失败')

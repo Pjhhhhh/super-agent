@@ -3,6 +3,7 @@ import {
   isNoWorkspace,
   isSurfaceKey,
   type AccessMode,
+  type ExecutionPoolKey,
   type GitDeliveryMode,
   type ReasoningEffort,
   type SurfaceKey,
@@ -24,6 +25,13 @@ export interface TicketSchedulingMeta {
   readonly originSurface?: SurfaceKey | null
   readonly reviewRequired?: boolean
   readonly reviewTargetTicketId?: string | null
+  readonly explicitPool?: ExecutionPoolKey | null
+  readonly previousModelLock?: {
+    readonly poolKey: ExecutionPoolKey
+    readonly model?: string | null
+    readonly reasoningEffort?: ReasoningEffort | null
+    readonly replacedAt: string
+  } | null
 }
 
 const ACCESS_MODE_RANK: Readonly<Record<AccessMode, number>> = {
@@ -131,6 +139,15 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
     originSurface: isSurfaceKey(raw?.originSurface) ? raw.originSurface : null,
     reviewRequired: raw?.reviewRequired === true,
     reviewTargetTicketId: parseOptionalText(raw?.reviewTargetTicketId),
+    explicitPool: raw?.explicitPool === 'agy-cli' || raw?.explicitPool === 'codex-cli' ? raw.explicitPool : null,
+    previousModelLock: raw?.previousModelLock && (raw.previousModelLock.poolKey === 'agy-cli' || raw.previousModelLock.poolKey === 'codex-cli')
+      ? {
+          poolKey: raw.previousModelLock.poolKey,
+          model: parseOptionalText(raw.previousModelLock.model),
+          reasoningEffort: parseEffort(raw.previousModelLock.reasoningEffort),
+          replacedAt: parseOptionalText(raw.previousModelLock.replacedAt) ?? '',
+        }
+      : null,
   }
 }
 
@@ -149,6 +166,8 @@ export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<Tic
     originSurface: meta.originSurface !== undefined ? meta.originSurface : current.originSurface,
     reviewRequired: meta.reviewRequired !== undefined ? meta.reviewRequired : current.reviewRequired,
     reviewTargetTicketId: meta.reviewTargetTicketId !== undefined ? meta.reviewTargetTicketId : current.reviewTargetTicketId,
+    explicitPool: meta.explicitPool !== undefined ? meta.explicitPool : current.explicitPool,
+    previousModelLock: meta.previousModelLock !== undefined ? meta.previousModelLock : current.previousModelLock,
   })
 }
 

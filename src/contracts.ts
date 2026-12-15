@@ -330,6 +330,37 @@ export interface MissedResultCandidate {
  * HostWorkerAdapter 异步事件。状态所有权在 Domain：旧 ticket / assignment / generation 不得改变新代次。
  * rate_limit 走退避；exit 表示进程已退出；timeout 与 error 表示结果不明或执行失败。
  */
+export type TakeoverScope = 'ticket' | 'project' | 'pool'
+export type TakeoverItemOutcome = 'taken_over' | 'blocked' | 'skipped'
+
+export interface TakeoverItemResult {
+  readonly ticketId: string
+  readonly outcome: TakeoverItemOutcome
+  readonly reason: string
+  readonly originSurface: SurfaceKey
+  readonly fromSurface: PoolKey
+  readonly toSurface: PoolKey
+  readonly fromPool: ExecutionPoolKey
+  readonly toPool: ExecutionPoolKey
+  readonly foregroundRevision: number
+  readonly movedOutboxCount: number
+  readonly keptExecution?: boolean
+  readonly attentionId?: string | null
+}
+
+export interface TakeoverBatchResult {
+  readonly opId: string
+  readonly targetSurface: SurfaceKey
+  readonly targetPool: ExecutionPoolKey
+  readonly targetSessionId: string
+  readonly items: readonly TakeoverItemResult[]
+  readonly summary: {
+    readonly takenOver: number
+    readonly blocked: number
+    readonly skipped: number
+  }
+}
+
 export type StopState = 'none' | 'stop_requested' | 'stopped' | 'unknown'
 export type CodexErrorCategory = 'rate_limit' | 'context_exhausted' | 'steer_unavailable' | 'sandbox_denied' | 'network_error' | 'unknown'
 export type InputDeliveryState = 'queued' | 'host_accepted' | 'in_history' | 'unknown'
@@ -586,6 +617,8 @@ export interface TicketSummaryView {
   readonly stopState?: StopState
   readonly retainedServices?: readonly RetainedServiceRecord[]
   readonly inputDeliveries?: readonly InputDeliveryView[]
+  readonly explicitPool?: ExecutionPoolKey | null
+  readonly migrationFrozen?: boolean
   readonly tokenUsage: TokenUsageSummary | null
   readonly createdAt: string
   readonly updatedAt: string

@@ -340,6 +340,27 @@ const ROUTER_TOOLS = [
     },
   },
   {
+    name: 'sa_takeover',
+    description: '主动接管工单、项目或执行池未完任务并迁移至当前入口所属执行体系',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        opId: { type: 'string' },
+        id: { type: 'string' },
+        ticketIds: { type: 'array', items: { type: 'string' } },
+        scope: { type: 'string', enum: ['ticket', 'project', 'pool'] },
+        sourcePool: { type: 'string', enum: ['agy-cli', 'codex-cli'] },
+        workspace: { type: 'string' },
+        foregroundRevision: { type: 'integer', minimum: 0 },
+        newModel: { type: 'string' },
+        newReasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
+        lockNewModel: { type: 'boolean' },
+        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
+        clientSessionId: { type: 'string' },
+      },
+    },
+  },
+  {
     name: 'sa_resolve_attention',
     description: '回复工单挂起的 Attention 提问或安全审批',
     _meta: { ui: { visibility: ['model', 'app'] } },
@@ -643,6 +664,8 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     ...(ticket.stopState && ticket.stopState !== 'none' ? { stopState: ticket.stopState } : {}),
     ...(ticket.retainedServices?.length ? { retainedServices: ticket.retainedServices } : {}),
     ...(ticket.inputDeliveries?.length ? { inputDeliveries: ticket.inputDeliveries } : {}),
+    ...(ticket.explicitPool ? { explicitPool: ticket.explicitPool } : {}),
+    ...(ticket.migrationFrozen ? { migrationFrozen: true } : {}),
     summary: ticket.summary ? truncateText(ticket.summary, 300) : null,
     tokenUsage: ticket.tokenUsage,
     updatedAt: ticket.updatedAt,
@@ -2559,8 +2582,34 @@ export class CoordinatorServer {
           this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) throw new Error('缺少有效前台、工单或目录')
       const workspace = this.domain.normalizeWorkspaceScope(body.workspace)
       const ticket = this.domain.store.getTicketIndex(id)
-      if (!ticket || ticket.workspaceDir !== workspace || surface !== ticket.surface) throw new Error('前台与工单范围不匹配')
+      const isCrossTakeover = body.action === 'takeover'
+        && (body.crossSystem === true || body.scope !== undefined || body.sourcePool !== undefined
+          || body.newModel !== undefined || (ticket && surface !== ticket.surface))
+      if (!ticket || ticket.workspaceDir !== workspace || (!isCrossTakeover && surface !== ticket.surface)) {
+        throw new Error('前台与工单范围不匹配')
+      }
       if (body.action === 'takeover') {
+        if (isCrossTakeover) {
+          const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId.trim() : randomUUID()
+          const batch = await this.domain.takeOverExecution({
+            opId,
+            targetSurface: surface,
+            targetSessionId: clientSessionId,
+            workspace,
+            ...(body.scope === 'ticket' || body.scope === 'project' || body.scope === 'pool' ? { scope: body.scope } : {}),
+            ...(body.scope === undefined ? { ticketIds: [id] } : {}),
+            ...(body.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(body.sourcePool, 'sourcePool') } : {}),
+            ...(typeof body.foregroundRevision === 'number' ? { expectedRevision: body.foregroundRevision } : {}),
+            ...(typeof body.newModel === 'string' && body.newModel.trim() ? { newModel: body.newModel.trim() } : {}),
+            ...(parseOptionalEffort(body.newReasoningEffort) !== undefined
+              ? { newReasoningEffort: parseOptionalEffort(body.newReasoningEffort) }
+              : {}),
+          }, this.adapters)
+          this.drainOutbox()
+          void this.scheduleDispatch()
+          this.notifyChange('ticket.controlled', { takeover: batch })
+          return sendJson(res, 200, batch)
+        }
         const expected = body.foregroundRevision
         if (typeof expected !== 'number' || !Number.isSafeInteger(expected)) throw new Error('请指定前台版本')
         const useWorkbench = body.workbenchIdentity && typeof body.workbenchIdentity === 'object'
@@ -3235,18 +3284,102 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_read') {
+      const refStr = String(args.ref ?? '').trim()
+      if (refStr === 'outbox:pending') {
+        const wsScope = session.workspaceBound && session.defaultWorkspace
+          ? session.defaultWorkspace
+          : session.defaultWorkspace ?? 'sa:no-workspace'
+        const pending = session.channel
+          ? this.domain.store.pendingOutbox({
+              source: 'local:' + session.channel.surface,
+              thread: session.channel.clientSessionId,
+              workspace: wsScope,
+            })
+          : this.domain.store.listOutbox('pending')
+        const items = pending.map(item => ({
+          id: item.id,
+          kind: item.kind,
+          ticketId: item.ticketId ? (this.domain.store.getTicketIndex(item.ticketId)?.id ?? item.ticketId) : null,
+          text: item.text,
+          status: item.status,
+          createdAt: item.createdAt,
+        }))
+        const payload = { ref: refStr, items, nextOffset: null }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
+      if (refStr.startsWith('outbox:')) {
+        const outboxId = refStr.slice('outbox:'.length).trim()
+        const rec = this.domain.store.getOutboxById(outboxId)
+        if (!rec) throw new Error(`找不到引用 ${refStr}`)
+        if (session.workspaceBound && session.defaultWorkspace && rec.channel.address.workspace
+            && this.domain.normalizeWorkspaceScope(rec.channel.address.workspace) !== session.defaultWorkspace) {
+          throw new Error('找不到当前工作区内的引用')
+        }
+        const audit = this.domain.store.getDoc('delivery_audit', rec.id) ?? null
+        const payload = {
+          ref: refStr,
+          items: [{
+            id: rec.id,
+            kind: rec.kind,
+            ticketId: rec.ticketId ? (this.domain.store.getTicketIndex(rec.ticketId)?.id ?? rec.ticketId) : null,
+            text: rec.text,
+            status: rec.status,
+            createdAt: rec.createdAt,
+            updatedAt: rec.updatedAt,
+            audit,
+          }],
+          nextOffset: null,
+        }
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
+      }
       if (session.workspaceBound && session.defaultWorkspace &&
-          !this.domain.canReadReference(String(args.ref ?? ''),session.defaultWorkspace,session.channel)) {
+          !this.domain.canReadReference(refStr, session.defaultWorkspace, session.channel)) {
         throw new Error('找不到当前工作区内的引用')
       }
-      const page = this.domain.read(String(args.ref ?? ''), {
+      const page = this.domain.read(refStr, {
         offset: typeof args.offset === 'number' ? args.offset : 0,
         limit: typeof args.limit === 'number' ? args.limit : 20,
       })
-      if (!page) throw new Error(`找不到引用 ${String(args.ref ?? '')}`)
+      if (!page) throw new Error(`找不到引用 ${refStr}`)
       return {
         content: [{ type: 'text', text: JSON.stringify(page) }],
         structuredContent: page,
+      }
+    }
+
+    if (name === 'sa_takeover') {
+      const ch = this.resolveSessionChannel(session, args)
+      if (!ch) throw new Error('接管需要指定 surface 与 clientSessionId')
+      const opId = typeof args.opId === 'string' && args.opId.trim() ? args.opId.trim() : randomUUID()
+      const ticketIds = Array.isArray(args.ticketIds)
+        ? args.ticketIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        : typeof args.id === 'string' && args.id.trim()
+          ? [args.id.trim()]
+          : undefined
+      const workspace = typeof args.workspace === 'string' && args.workspace.trim()
+        ? args.workspace.trim()
+        : session.defaultWorkspace
+      const batch = await this.domain.takeOverExecution({
+        opId,
+        targetSurface: ch.surface,
+        targetSessionId: ch.clientSessionId,
+        ...(workspace ? { workspace } : {}),
+        ...(args.scope === 'ticket' || args.scope === 'project' || args.scope === 'pool' ? { scope: args.scope } : {}),
+        ...(ticketIds ? { ticketIds } : {}),
+        ...(args.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(args.sourcePool, 'sourcePool') } : {}),
+        ...(typeof args.foregroundRevision === 'number' ? { expectedRevision: args.foregroundRevision } : {}),
+        ...(typeof args.newModel === 'string' && args.newModel.trim() ? { newModel: args.newModel.trim() } : {}),
+        ...(parseOptionalEffort(args.newReasoningEffort) !== undefined
+          ? { newReasoningEffort: parseOptionalEffort(args.newReasoningEffort) }
+          : {}),
+        ...(typeof args.lockNewModel === 'boolean' ? { lockNewModel: args.lockNewModel } : {}),
+      }, this.adapters)
+      this.drainOutbox()
+      void this.scheduleDispatch()
+      this.notifyChange('ticket.controlled', { takeover: batch })
+      return {
+        content: [{ type: 'text', text: JSON.stringify(batch) }],
+        structuredContent: batch,
       }
     }
 

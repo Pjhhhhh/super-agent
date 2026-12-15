@@ -67,6 +67,9 @@ import {
   type ReviewStatus,
   type RoleModel,
   type StopState,
+  type TakeoverBatchResult,
+  type TakeoverItemResult,
+  type TakeoverScope,
   type TaskInput,
   type TicketStatus,
   type TicketSummaryView,
@@ -1122,6 +1125,8 @@ export class Domain {
       stopState: this.computeStopState(row),
       ...(this.getRetainedServices(row.id).length > 0 ? { retainedServices: this.getRetainedServices(row.id) } : {}),
       ...(this.publicInputDeliveries(row.id).length > 0 ? { inputDeliveries: this.publicInputDeliveries(row.id) } : {}),
+      ...(meta.explicitPool ? { explicitPool: meta.explicitPool } : {}),
+      ...(this.store.getDoc<{ frozen?: boolean }>('takeover_migration', row.id)?.frozen === true ? { migrationFrozen: true } : {}),
       tokenUsage,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
@@ -1340,6 +1345,8 @@ export class Domain {
         stopState: this.computeStopState(row),
         ...(this.getRetainedServices(row.id).length > 0 ? { retainedServices: this.getRetainedServices(row.id) } : {}),
         ...(this.publicInputDeliveries(row.id).length > 0 ? { inputDeliveries: this.publicInputDeliveries(row.id) } : {}),
+        ...(meta.explicitPool ? { explicitPool: meta.explicitPool } : {}),
+        ...(this.store.getDoc<{ frozen?: boolean }>('takeover_migration', row.id)?.frozen === true ? { migrationFrozen: true } : {}),
         tokenUsage,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
@@ -1823,6 +1830,7 @@ export class Domain {
         ...(account !== null ? { account } : {}),
         ...(entry.task.reviewRequired === true ? { reviewRequired: true } : {}),
         ...(entry.task.reviewTargetTicketId?.trim() ? { reviewTargetTicketId: entry.task.reviewTargetTicketId.trim() } : {}),
+        ...(entry.task.targetPool !== undefined ? { explicitPool: parseExecutionPoolKey(entry.task.targetPool, 'targetPool') } : {}),
       })
       this.appendRequirement(id, { version: 1, triggerId: trigger.id, mode: entry.accessMode })
     }
@@ -2010,6 +2018,7 @@ export class Domain {
     dependencies?: readonly string[]
     reviewRequired?: boolean
     reviewTargetTicketId?: string
+    targetPool?: ExecutionPoolKey
     threads?: readonly string[]
   }): TicketView {
     requiredText(input.opId, '操作编号')
@@ -2017,6 +2026,9 @@ export class Domain {
     requiredText(input.title, '子工单标题')
     requiredText(input.instructions, '子工单要求')
     const parentRow = this.requireTicket(input.parentTicketId)
+    if (this.store.getDoc<{ frozen?: boolean }>('takeover_migration', parentRow.id)?.frozen === true) {
+      throw new Error(`工单 ${parentRow.id} 正在执行体系迁移中，冻结期间禁止旧代派生子工单`)
+    }
     const accessMode = parseAccessMode(input.mode ?? parentRow.accessMode)
     const role = parseAgentRole(input.role ?? (accessMode === 'live_read' ? 'reviewer' : 'worker'))
     const gitDeliveryMode = input.gitDeliveryMode === undefined
@@ -2034,6 +2046,9 @@ export class Domain {
     const childId = this.operation(input.opId, `spawn-child:${parentRow.id}`, () => {
       const freshParent = this.requireTicket(parentRow.id)
       this.assertNotAssessment(freshParent.id)
+      if (this.store.getDoc<{ frozen?: boolean }>('takeover_migration', freshParent.id)?.frozen === true) {
+        throw new Error(`工单 ${freshParent.id} 正在执行体系迁移中，冻结期间禁止旧代派生子工单`)
+      }
       if (waitingForThreads(freshParent)) {
         throw new Error(`父工单 ${freshParent.id} 正在等待工作 Thread 关闭，不允许派生子工单`)
       }
@@ -2061,7 +2076,7 @@ export class Domain {
           instructions: input.instructions,
           mode: accessMode,
           role,
-          targetPool: resolveEffectiveExecutionPool(freshParent.poolKey),
+          targetPool: input.targetPool ?? resolveEffectiveExecutionPool(freshParent.poolKey),
           gitDeliveryMode,
           isolateWorktree: input.isolateWorktree ?? freshParent.isolateWorktree,
           priority,
@@ -2079,6 +2094,9 @@ export class Domain {
         }],
       })
       assertNoDependencyCycle(this.store, id!, dependencies, freshParent.id)
+      if (input.targetPool === undefined) {
+        saveTicketMeta(this.store, id!, { explicitPool: null })
+      }
       linkChildTicket(this.store, freshParent.id, id!)
       return id!
     }, { parentId: parentRow.id, title: input.title, instructions: input.instructions, accessMode, workspace, gitDeliveryMode })
@@ -3764,12 +3782,15 @@ export class Domain {
         this.store.saveAttention({ ...previous, status: 'withdrawn', resolvedAt: at })
       }
       const core = this.coreTicket(row)
-      this.engine.report(core.id, { state: 'waiting', summary: input.prompt, question: input.prompt })
+      const locatedPrompt = input.prompt.startsWith(`[${row.id}`)
+        ? input.prompt
+        : `[${row.id} | kind=${input.kind} | gen=${handle.generation} | ws=${row.workspaceDir}] ${input.prompt}`
+      this.engine.report(core.id, { state: 'waiting', summary: locatedPrompt, question: locatedPrompt })
       const reply = this.engine.reply({
         purpose: 'attention',
         ticketId: core.id,
-        question: input.prompt,
-        text: input.prompt,
+        question: locatedPrompt,
+        text: locatedPrompt,
       })
       this.store.markOutboxImmediate(reply.id)
       const coreAfter = this.coreTicket(row)
@@ -4864,7 +4885,8 @@ export class Domain {
 
     const poolScope = poolFilter ? resolveEffectiveExecutionPool(poolFilter) : undefined
     const candidates = this.selectRunnable().filter(
-      candidate => !poolScope || resolveEffectiveExecutionPool(candidate.poolKey) === poolScope,
+      candidate => (!poolScope || resolveEffectiveExecutionPool(candidate.poolKey) === poolScope)
+        && this.store.getDoc<{ frozen?: boolean }>('takeover_migration', candidate.id)?.frozen !== true,
     )
     const executorFor = (pool: PoolKey) => adapters[this.settings.pools[resolveEffectiveExecutionPool(pool)].adapter] ?? adapters.memory
     const executors = new Set(candidates.map(candidate => executorFor(candidate.poolKey)))
@@ -5502,5 +5524,391 @@ export class Domain {
       items: items.slice(offset, offset + limit),
       nextOffset: offset + limit < items.length ? offset + limit : null,
     }
+  }
+
+  async takeOverExecution(
+    input: {
+      readonly opId: string
+      readonly targetSurface: PoolKey
+      readonly targetSessionId: string
+      readonly workspace?: string | null
+      readonly scope?: TakeoverScope
+      readonly ticketIds?: readonly string[]
+      readonly sourcePool?: ExecutionPoolKey
+      readonly expectedRevision?: number
+      readonly newModel?: string | null
+      readonly newReasoningEffort?: ReasoningEffort | null
+      readonly lockNewModel?: boolean
+    },
+    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>> = {},
+  ): Promise<TakeoverBatchResult> {
+    requiredText(input.opId, '操作编号')
+    requiredText(input.targetSessionId, '目标会话编号')
+    const existingOp = this.store.getDoc<TakeoverBatchResult>('takeover_op', input.opId)
+    if (existingOp) return existingOp
+
+    const targetSurface = parsePoolKey(input.targetSurface, 'targetSurface')
+    const targetPool = resolveDefaultExecutionPool(targetSurface)
+    const targetSessionId = input.targetSessionId.trim()
+    if (this.store.isKnownWorkerHostSessionId(targetSessionId)) {
+      throw new Error('目标会话编号不能为后台 Worker 会话')
+    }
+    const normalizedWorkspace = input.workspace ? this.normalizeWorkspaceScope(input.workspace) : null
+    const scope: TakeoverScope = input.scope
+      ?? (input.ticketIds?.length ? 'ticket' : input.sourcePool ? 'pool' : 'project')
+
+    const roots: TicketIndexRow[] = []
+    if (input.ticketIds?.length) {
+      for (const rawId of input.ticketIds) {
+        roots.push(this.requireTicket(rawId))
+      }
+    } else if (scope === 'pool') {
+      if (!input.sourcePool) throw new Error('按执行池接管需要指定 sourcePool')
+      const sourcePool = parseExecutionPoolKey(input.sourcePool, 'sourcePool')
+      for (const row of this.store.listTicketIndices()) {
+        if (resolveEffectiveExecutionPool(row.poolKey) !== sourcePool) continue
+        if (normalizedWorkspace && row.workspaceDir !== normalizedWorkspace) continue
+        roots.push(row)
+      }
+    } else {
+      if (!normalizedWorkspace) throw new Error('按项目接管需要指定 workspace')
+      for (const row of this.store.listTicketIndices()) {
+        if (row.workspaceDir !== normalizedWorkspace) continue
+        roots.push(row)
+      }
+    }
+
+    const rootIds = new Set(roots.map(r => r.id))
+    const orderedIds: string[] = []
+    const seen = new Set<string>()
+    const visit = (id: string) => {
+      if (seen.has(id)) return
+      seen.add(id)
+      orderedIds.push(id)
+      for (const childId of listChildTicketIds(this.store, id)) {
+        visit(childId)
+      }
+    }
+    for (const root of roots) visit(root.id)
+
+    const items: TakeoverItemResult[] = []
+    for (const ticketId of orderedIds) {
+      const row = this.requireTicket(ticketId)
+      const meta = getTicketMeta(this.store, row.id)
+      const originSurface = meta.originSurface ?? row.surface
+      const fromSurface = row.surface
+      const fromPool = resolveEffectiveExecutionPool(row.poolKey)
+      const revNow = this.store.foregroundRevision(row.id)
+
+      if (TERMINAL_STATUSES.has(row.status)) {
+        items.push({
+          ticketId: row.id,
+          outcome: 'skipped',
+          reason: `工单已处于终态 (${row.status})，保留既有成果`,
+          originSurface,
+          fromSurface,
+          toSurface: fromSurface,
+          fromPool,
+          toPool: fromPool,
+          foregroundRevision: revNow,
+          movedOutboxCount: 0,
+        })
+        continue
+      }
+
+      if (normalizedWorkspace && row.workspaceDir !== normalizedWorkspace) {
+        items.push({
+          ticketId: row.id,
+          outcome: 'blocked',
+          reason: '工单工作区与接管目录不匹配',
+          originSurface,
+          fromSurface,
+          toSurface: fromSurface,
+          fromPool,
+          toPool: fromPool,
+          foregroundRevision: revNow,
+          movedOutboxCount: 0,
+        })
+        continue
+      }
+
+      if (isNoWorkspace(row.workspaceDir) && !executionPoolSupportsNoWorkspace(targetPool)) {
+        items.push({
+          ticketId: row.id,
+          outcome: 'blocked',
+          reason: `目标执行池 ${targetPool} 不支持无目录工单`,
+          originSurface,
+          fromSurface,
+          toSurface: fromSurface,
+          fromPool,
+          toPool: fromPool,
+          foregroundRevision: revNow,
+          movedOutboxCount: 0,
+        })
+        continue
+      }
+
+      if (input.expectedRevision !== undefined && rootIds.has(row.id) && revNow !== input.expectedRevision) {
+        items.push({
+          ticketId: row.id,
+          outcome: 'blocked',
+          reason: '前台版本已变化，请刷新后重试',
+          originSurface,
+          fromSurface,
+          toSurface: fromSurface,
+          fromPool,
+          toPool: fromPool,
+          foregroundRevision: revNow,
+          movedOutboxCount: 0,
+        })
+        continue
+      }
+
+      if (fromPool !== targetPool && (row.role === 'reviewer' || Boolean(meta.reviewTargetTicketId)) && meta.explicitPool === fromPool) {
+        const handle = this.activeHandle(row)
+        if ((row.status === 'running' || row.status === 'launching') && handle) {
+          const oldAdapter = adapters[handle.adapter]
+          if (oldAdapter) {
+            await oldAdapter.requestStop({
+              adapter: handle.adapter,
+              assignmentId: handle.assignmentId,
+              generation: handle.generation,
+              hostSessionId: handle.hostSessionId,
+              hostTurnId: handle.hostTurnId,
+              pgid: handle.pgid,
+            }, 'explicit_review_conflict').catch(() => {})
+            const q = await oldAdapter.confirmQuiescence({
+              adapter: handle.adapter,
+              assignmentId: handle.assignmentId,
+              generation: handle.generation,
+              hostSessionId: handle.hostSessionId,
+              hostTurnId: handle.hostTurnId,
+              pgid: handle.pgid,
+            }).catch(err => ({ quiescent: false, unknown: true, reason: String(err) }))
+            if (!q.quiescent || q.unknown) {
+              this.needsReconcile(row.id, q.reason ?? '显式旧体系复核停稳未确认', handle.assignmentId, handle.generation)
+              items.push({
+                ticketId: row.id,
+                outcome: 'blocked',
+                reason: q.reason ?? '显式旧体系复核停稳未确认，已保留租约等待核对',
+                originSurface,
+                fromSurface,
+                toSurface: fromSurface,
+                fromPool,
+                toPool: fromPool,
+                foregroundRevision: revNow,
+                movedOutboxCount: 0,
+              })
+              continue
+            }
+          }
+          this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
+          this.store.releaseLease(row.id, handle.assignmentId)
+          this.onGenerationEnded?.(handle.assignmentId, handle.generation)
+        }
+        const conflictReason = `显式限定 ${fromPool} 的独立复核与目标体系 ${targetPool} 冲突，请确认保留原复核或授权改派`
+        this.store.updateTicketIndex({
+          ...this.requireTicket(row.id),
+          status: 'paused',
+          activeAssignmentId: null,
+          launchAttemptId: null,
+          stopTarget: null,
+          waitReason: conflictReason,
+          updatedAt: this.now(),
+        })
+        const moved = this.store.transferTicketForeground({
+          ticketId: row.id,
+          targetSurface,
+          targetPool: fromPool,
+          targetSessionId,
+          allowCrossSurface: true,
+        })
+        const attentionId = randomUUID()
+        const at = this.now()
+        this.store.saveAttention({
+          id: attentionId,
+          coreAttentionId: null,
+          ticketId: row.id,
+          assignmentId: handle?.assignmentId ?? `takeover-conflict:${row.id}`,
+          generation: row.activeGeneration,
+          kind: 'approval',
+          prompt: `[${row.id} | explicit_review_conflict | ws=${row.workspaceDir}] ${conflictReason}`,
+          options: ['授权改派到新体系', '保留原体系复核', '暂保持暂停'],
+          status: 'pending',
+          response: null,
+          createdAt: at,
+          resolvedAt: null,
+          expiresAt: null,
+        })
+        this.store.enqueueOutbox({
+          id: key('takeover-conflict', row.id, input.opId),
+          channel: buildChannelRef({ surface: targetSurface, clientSessionId: targetSessionId }, row.workspaceDir),
+          kind: 'notice',
+          ticketId: row.id,
+          text: `[${row.id} | explicit_review_conflict | ws=${row.workspaceDir}] ${conflictReason} (attention:${attentionId})`,
+        }, true)
+        items.push({
+          ticketId: row.id,
+          outcome: 'blocked',
+          reason: conflictReason,
+          originSurface,
+          fromSurface,
+          toSurface: targetSurface,
+          fromPool,
+          toPool: fromPool,
+          foregroundRevision: moved.revision,
+          movedOutboxCount: moved.moved.length,
+          attentionId,
+        })
+        continue
+      }
+
+      if (fromPool === targetPool) {
+        const moved = this.store.transferTicketForeground({
+          ticketId: row.id,
+          targetSurface,
+          targetPool,
+          targetSessionId,
+          allowCrossSurface: true,
+        })
+        items.push({
+          ticketId: row.id,
+          outcome: 'taken_over',
+          reason: '同执行池接管，仅转移前台持有者并保留健康执行',
+          originSurface,
+          fromSurface,
+          toSurface: targetSurface,
+          fromPool,
+          toPool: targetPool,
+          foregroundRevision: moved.revision,
+          movedOutboxCount: moved.moved.length,
+          keptExecution: true,
+        })
+        continue
+      }
+
+      this.store.saveDoc('takeover_migration', row.id, {
+        opId: input.opId,
+        targetSurface,
+        targetPool,
+        targetSessionId,
+        frozen: true,
+        at: this.now(),
+      })
+
+      const handle = this.activeHandle(row)
+      if ((row.status === 'running' || row.status === 'launching') && handle) {
+        const oldAdapter = adapters[handle.adapter]
+        if (oldAdapter) {
+          await oldAdapter.requestStop({
+            adapter: handle.adapter,
+            assignmentId: handle.assignmentId,
+            generation: handle.generation,
+            hostSessionId: handle.hostSessionId,
+            hostTurnId: handle.hostTurnId,
+            pgid: handle.pgid,
+          }, 'takeover_migration').catch(() => {})
+          const q = await oldAdapter.confirmQuiescence({
+            adapter: handle.adapter,
+            assignmentId: handle.assignmentId,
+            generation: handle.generation,
+            hostSessionId: handle.hostSessionId,
+            hostTurnId: handle.hostTurnId,
+            pgid: handle.pgid,
+          }).catch(err => ({ quiescent: false, unknown: true, reason: String(err) }))
+          if (!q.quiescent || q.unknown) {
+            this.needsReconcile(row.id, q.reason ?? '跨体系迁移前旧执行未证实停稳', handle.assignmentId, handle.generation)
+            items.push({
+              ticketId: row.id,
+              outcome: 'blocked',
+              reason: q.reason ?? '旧执行未证实停稳，已保留租约等待核对',
+              originSurface,
+              fromSurface,
+              toSurface: fromSurface,
+              fromPool,
+              toPool: fromPool,
+              foregroundRevision: revNow,
+              movedOutboxCount: 0,
+            })
+            continue
+          }
+        }
+        this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
+        this.store.releaseLease(row.id, handle.assignmentId)
+        this.onGenerationEnded?.(handle.assignmentId, handle.generation)
+        this.store.updateTicketIndex({
+          ...this.requireTicket(row.id),
+          status: 'queued',
+          activeAssignmentId: null,
+          launchAttemptId: null,
+          stopTarget: null,
+          waitReason: `已从 ${fromPool} 停稳迁移至 ${targetPool}，等待目标池调度`,
+          updatedAt: this.now(),
+        })
+      }
+
+      const previousModelLock = meta.specifiedModel || meta.modelLocked
+        ? {
+            poolKey: fromPool,
+            model: meta.specifiedModel ?? null,
+            reasoningEffort: meta.specifiedReasoningEffort ?? null,
+            replacedAt: this.now(),
+          }
+        : meta.previousModelLock ?? null
+      if (input.newModel?.trim()) {
+        saveTicketMeta(this.store, row.id, {
+          previousModelLock,
+          specifiedModel: input.newModel.trim(),
+          specifiedProvider: null,
+          specifiedReasoningEffort: input.newReasoningEffort ?? null,
+          modelLocked: input.lockNewModel !== false,
+        })
+      } else {
+        saveTicketMeta(this.store, row.id, {
+          previousModelLock,
+          specifiedModel: null,
+          specifiedProvider: null,
+          specifiedReasoningEffort: null,
+          modelLocked: false,
+        })
+      }
+
+      this.store.deleteDoc('takeover_migration', row.id)
+      const moved = this.store.transferTicketForeground({
+        ticketId: row.id,
+        targetSurface,
+        targetPool,
+        targetSessionId,
+        allowCrossSurface: true,
+      })
+      items.push({
+        ticketId: row.id,
+        outcome: 'taken_over',
+        reason: `已完成从 ${fromPool} 到 ${targetPool} 的停稳迁移`,
+        originSurface,
+        fromSurface,
+        toSurface: targetSurface,
+        fromPool,
+        toPool: targetPool,
+        foregroundRevision: moved.revision,
+        movedOutboxCount: moved.moved.length,
+        keptExecution: false,
+      })
+    }
+
+    const batchResult: TakeoverBatchResult = {
+      opId: input.opId,
+      targetSurface,
+      targetPool,
+      targetSessionId,
+      items,
+      summary: {
+        takenOver: items.filter(i => i.outcome === 'taken_over').length,
+        blocked: items.filter(i => i.outcome === 'blocked').length,
+        skipped: items.filter(i => i.outcome === 'skipped').length,
+      },
+    }
+    this.store.saveDoc('takeover_op', input.opId, batchResult)
+    return batchResult
   }
 }
