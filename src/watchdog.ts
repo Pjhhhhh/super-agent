@@ -2,14 +2,16 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { uptime } from 'node:os'
 import { promisify } from 'node:util'
-import type {
-  AdapterKind,
-  HostWorkerAdapter,
-  PoolKey,
-  RoleModel,
-  TicketStatus,
-  TicketView,
-  WorkerHandle,
+import { key } from '../vendor/deepseek/core/index.ts'
+import {
+  resolveEffectiveExecutionPool,
+  type AdapterKind,
+  type HostWorkerAdapter,
+  type PoolKey,
+  type RoleModel,
+  type TicketStatus,
+  type TicketView,
+  type WorkerHandle,
 } from './contracts.ts'
 import type { Domain } from './domain.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
@@ -21,10 +23,12 @@ export const DEFAULT_TICKET_COOLDOWN_MS = 15 * 60 * 1000
 export const DEFAULT_MAX_CONCURRENT_DIAGNOSTICS = 1
 export const DEFAULT_MAX_PER_FINGERPRINT = 2
 export const DEFAULT_AGY_APP_ORPHAN_GRACE_MS = 60 * 1000
+export const DEFAULT_MAX_SAFE_RECOVERIES = 2
 
 const WATCHDOG_STATE_KIND = 'watchdog_state'
 const HEARTBEAT_DOC_ID = 'heartbeat'
 const BREAKER_DOC_ID = 'breaker'
+const RECOVERY_ALERTS_DOC_ID = 'recovery_alerts'
 
 const ACTIVE_WATCHDOG_STATUSES = new Set<TicketStatus>([
   'launching',
@@ -46,6 +50,7 @@ export type WatchdogAnomalyKind =
   | 'orphan_quiescent'
   | 'orphan_process_dead'
   | 'orphan_handle_ended'
+  | 'host_unreachable'
 
 export type CircuitBreakerBlockReason =
   | 'global_concurrency_limit'
@@ -117,7 +122,7 @@ export type WatchdogDiagnosisOutcome =
       readonly status: 'skipped_exempt'
       readonly ticketId: string
       readonly fingerprint: string
-      readonly exemptReason: 'waiting' | 'rate_limited'
+      readonly exemptReason: 'waiting' | 'rate_limited' | 'normal_wait'
     }
 
 export interface WatchdogReconcileRequest {
@@ -162,6 +167,8 @@ export interface WatchdogReport {
   readonly inspectedCount: number
   readonly exemptedWaiting: readonly string[]
   readonly exemptedRateLimited: readonly string[]
+  readonly exemptedNormalWait?: readonly string[]
+  readonly recovered?: readonly string[]
   readonly reconciled: readonly WatchdogReconcileEntry[]
   readonly diagnoses: readonly WatchdogDiagnosisOutcome[]
 }
@@ -182,6 +189,7 @@ export interface WatchdogOptions {
   readonly ticketCooldownMs?: number
   readonly maxPerFingerprint?: number
   readonly agyAppOrphanGraceMs?: number
+  readonly maxSafeRecoveries?: number
   readonly diagnose?: WatchdogDiagnoseHook
 }
 
@@ -300,6 +308,7 @@ export class Watchdog {
   private readonly ticketCooldownMs: number
   private readonly maxPerFingerprint: number
   private readonly agyAppOrphanGraceMs: number
+  private readonly maxSafeRecoveries: number
   private readonly diagnose?: WatchdogDiagnoseHook
   private activeDiagnostics = 0
 
@@ -319,6 +328,7 @@ export class Watchdog {
     this.ticketCooldownMs = options.ticketCooldownMs ?? DEFAULT_TICKET_COOLDOWN_MS
     this.maxPerFingerprint = options.maxPerFingerprint ?? DEFAULT_MAX_PER_FINGERPRINT
     this.agyAppOrphanGraceMs = options.agyAppOrphanGraceMs ?? DEFAULT_AGY_APP_ORPHAN_GRACE_MS
+    this.maxSafeRecoveries = options.maxSafeRecoveries ?? DEFAULT_MAX_SAFE_RECOVERIES
     this.diagnose = options.diagnose
   }
 
@@ -482,6 +492,14 @@ export class Watchdog {
         exemptReason: 'rate_limited',
       }
     }
+    if (currentRow && this.isNormalWaitExempt(currentRow)) {
+      return {
+        status: 'skipped_exempt',
+        ticketId: request.ticketId,
+        fingerprint: request.fingerprint,
+        exemptReason: 'normal_wait',
+      }
+    }
     if (!this.diagnose) {
       return {
         status: 'skipped_disabled',
@@ -502,12 +520,13 @@ export class Watchdog {
     }
 
     try {
-      const roleModel = this.domain.getSettings().pools[request.poolKey].roles.watchdog
+      const effectivePool = resolveEffectiveExecutionPool(request.poolKey)
+      const roleModel = this.domain.getSettings().pools[effectivePool].roles.watchdog
       const result = await this.diagnose({
         ticketId: request.ticketId,
         assignmentId: request.assignmentId,
         generation: request.generation,
-        poolKey: request.poolKey,
+        poolKey: effectivePool,
         role: 'watchdog',
         accessMode: 'live_read',
         roleModel,
@@ -533,6 +552,39 @@ export class Watchdog {
     }
   }
 
+  private isNormalWaitExempt(row: TicketIndexRow): boolean {
+    if (this.domain.store.getDoc<{ frozen?: boolean }>('takeover_migration', row.id)?.frozen === true) return true
+    if (row.status === 'verifying' && (
+      Boolean(this.domain.store.getDoc('parent_join', row.id))
+      || Boolean(this.domain.store.getDoc('pending_review', row.id))
+    )) {
+      return true
+    }
+    return false
+  }
+
+  private getAlertMap(): Record<string, {
+    fingerprint: string
+    assignmentId: string
+    generation: number
+    count: number
+    exhausted: boolean
+    alertedAt: string
+  }> {
+    return this.domain.store.getDoc(WATCHDOG_STATE_KIND, RECOVERY_ALERTS_DOC_ID) ?? {}
+  }
+
+  private saveAlertMap(map: Record<string, {
+    fingerprint: string
+    assignmentId: string
+    generation: number
+    count: number
+    exhausted: boolean
+    alertedAt: string
+  }>): void {
+    this.domain.store.saveDoc(WATCHDOG_STATE_KIND, RECOVERY_ALERTS_DOC_ID, map)
+  }
+
   private async detectAnomaly(
     row: TicketIndexRow,
     handle: WorkerHandleRow,
@@ -551,6 +603,12 @@ export class Watchdog {
         const quiescence = adapter.probeQuiescenceOnce
           ? await adapter.probeQuiescenceOnce(workerHandle)
           : await adapter.confirmQuiescence(workerHandle)
+        if (quiescence.unknown) {
+          return {
+            anomaly: 'host_unreachable',
+            reason: quiescence.reason ?? 'Watchdog 检测到宿主失联或静默状态未知，保留占用等待核对',
+          }
+        }
         if (quiescence.quiescent) {
           if (handle.adapter === 'agy-app') {
             const mtimeAdapter = adapter as TranscriptMtimeProvider
@@ -598,11 +656,40 @@ export class Watchdog {
 
     const exemptedWaiting: string[] = []
     const exemptedRateLimited: string[] = []
+    const exemptedNormalWait: string[] = []
+    const recovered: string[] = []
     const reconciled: WatchdogReconcileEntry[] = []
     const pendingDiagnoses: WatchdogDiagnosisRequest[] = []
     let inspectedCount = 0
 
     const rows = this.domain.store.listTicketIndices()
+    const alertMap = this.getAlertMap()
+    let alertsChanged = false
+    for (const row of rows) {
+      const prior = alertMap[row.id]
+      if (!prior) continue
+      const healthyRunning = row.status === 'running'
+        && row.activeGeneration > prior.generation
+        && row.checkpointAt
+        && Date.parse(row.checkpointAt) > Date.parse(prior.alertedAt)
+      if (row.status === 'completed' || healthyRunning) {
+        this.domain.store.enqueueOutbox({
+          id: key('watchdog-recovered', row.id, prior.alertedAt),
+          channel: {
+            source: 'local:' + row.surface,
+            thread: row.clientSessionId,
+            address: { surface: row.surface, clientSessionId: row.clientSessionId, workspace: row.workspaceDir },
+          },
+          kind: 'notice',
+          ticketId: row.id,
+          text: `[Watchdog 恢复更新] ${row.id} 已恢复至 ${row.status}，原异常已解除。`,
+        }, true)
+        delete alertMap[row.id]
+        alertsChanged = true
+      }
+    }
+    if (alertsChanged) this.saveAlertMap(alertMap)
+
     const candidates: Array<{ row: TicketIndexRow; handle: WorkerHandleRow }> = []
     for (const row of rows) {
       if (row.status === 'waiting') {
@@ -614,6 +701,10 @@ export class Watchdog {
         && (row.status === 'queued' || ACTIVE_WATCHDOG_STATUSES.has(row.status))
       ) {
         exemptedRateLimited.push(row.id)
+        continue
+      }
+      if (this.isNormalWaitExempt(row)) {
+        exemptedNormalWait.push(row.id)
         continue
       }
       if (!ACTIVE_WATCHDOG_STATUSES.has(row.status)) {
@@ -651,6 +742,41 @@ export class Watchdog {
       const detected = detections[idx]
       if (!detected) continue
       const { row, handle } = candidates[idx]!
+      const adapter = this.adapters[handle.adapter]
+      if ((detected.anomaly === 'orphan_quiescent' || detected.anomaly === 'orphan_handle_ended') && adapter?.collectMissedResult) {
+        const missed = await adapter.collectMissedResult(toWorkerHandle(handle), {
+          ticketId: row.id,
+          accessMode: row.accessMode,
+          gitDeliveryMode: row.gitDeliveryMode,
+          workspaceDir: row.workspaceDir,
+        })
+        if (missed && missed.assignmentId === handle.assignmentId && missed.generation === handle.generation) {
+          const afterMissed = await this.domain.verifyMissedResult(row.id, {
+            assignmentId: missed.assignmentId,
+            generation: missed.generation,
+            requirementsVersion: missed.requirementsVersion,
+            threadId: missed.threadId,
+            turnId: missed.turnId ?? null,
+            summary: missed.summary,
+            accepted: missed.accepted,
+            evidence: missed.evidence,
+          }, this.adapters).catch(() => null)
+          if (afterMissed && afterMissed.status !== 'running') {
+            recovered.push(row.id)
+            reconciled.push({
+              ticketId: row.id,
+              assignmentId: handle.assignmentId,
+              generation: handle.generation,
+              anomaly: detected.anomaly,
+              reason: '漏报已通过统一验收门禁处理',
+              fingerprint: buildErrorFingerprint(detected.anomaly, detected.reason),
+              applied: false,
+              statusAfter: afterMissed.status,
+            })
+            continue
+          }
+        }
+      }
 
       const current = this.domain.store.getTicketIndex(row.id)
       const changed = current?.status !== row.status || current.updatedAt !== row.updatedAt
@@ -673,12 +799,44 @@ export class Watchdog {
         statusAfter: cas.ticket?.status ?? null,
       })
 
+      if (cas.applied) {
+        const alerts = this.getAlertMap()
+        const prev = alerts[row.id]
+        const nextCount = (prev?.count ?? 0) + 1
+        const latestRow = this.domain.store.getTicketIndex(row.id) ?? row
+        const sameIncident = prev && prev.fingerprint === fingerprint && prev.assignmentId === handle.assignmentId && prev.generation === handle.generation
+        const hitLimit = nextCount > this.maxSafeRecoveries
+        if (hitLimit && (!prev?.exhausted || !sameIncident)) {
+          this.domain.store.enqueueOutbox({
+            id: key('watchdog-limit', row.id, handle.assignmentId, String(handle.generation)),
+            channel: {
+              source: 'local:' + latestRow.surface,
+              thread: latestRow.clientSessionId,
+              address: { surface: latestRow.surface, clientSessionId: latestRow.clientSessionId, workspace: latestRow.workspaceDir },
+            },
+            kind: 'notice',
+            ticketId: row.id,
+            text: `[Watchdog 安全恢复已达上限 (${nextCount}/${this.maxSafeRecoveries})] ${row.id} 异常 ${detected.anomaly}: ${detected.reason}，请人工核查现场与缺失证据`,
+          }, true)
+        }
+        alerts[row.id] = {
+          fingerprint,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          count: nextCount,
+          exhausted: hitLimit,
+          alertedAt: checkedAt,
+        }
+        this.saveAlertMap(alerts)
+      }
+
       if (cas.applied && row.role !== 'watchdog') {
+        const currentPool = this.domain.store.getTicketIndex(row.id)?.poolKey ?? row.poolKey
         pendingDiagnoses.push({
           ticketId: row.id,
           assignmentId: handle.assignmentId,
           generation: handle.generation,
-          poolKey: row.poolKey,
+          poolKey: resolveEffectiveExecutionPool(currentPool),
           workspaceDir: row.workspaceDir,
           reason: detected.reason,
           fingerprint,
@@ -699,6 +857,8 @@ export class Watchdog {
       inspectedCount,
       exemptedWaiting,
       exemptedRateLimited,
+      ...(exemptedNormalWait.length ? { exemptedNormalWait } : {}),
+      ...(recovered.length ? { recovered } : {}),
       reconciled,
       diagnoses,
     }

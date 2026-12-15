@@ -2983,6 +2983,8 @@ export class CoordinatorServer {
         text: String(obj.text ?? ''),
         ...(typeof obj.human === 'boolean' ? { human: obj.human } : {}),
         ...(typeof obj.actorId === 'string' ? { actorId: obj.actorId } : {}),
+        ...(typeof obj.precheck === 'boolean' ? { precheck: obj.precheck } : {}),
+        ...(typeof obj.offlineRouter === 'boolean' ? { offlineRouter: obj.offlineRouter } : {}),
         ...(obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)
           ? { metadata: obj.metadata as Record<string, unknown> }
           : {}),
