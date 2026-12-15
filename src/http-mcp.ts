@@ -9,7 +9,7 @@ import { AgyCliAdapter, type AgyCliAsyncError } from './adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest, type CodexApprovalBridgeDecision } from './adapters/codex-app-server.ts'
 import { WorkspaceManager, createWorkspaceLandingGate } from './workspace-manager.ts'
-import { ForgeChannel } from './forge-channel.ts'
+import { ForgeChannel, type DeliverResult } from './forge-channel.ts'
 import { collectCodexResult } from './codex-result.ts'
 import { parseDeliveryProof, type DeliveryProof } from './delivery-ledger.ts'
 import { readCodexRolloutUsage } from './adapters/codex-transcript.ts'
@@ -212,6 +212,8 @@ const ROUTER_TOOLS = [
                 enum: ['local_only', 'push_pr', 'auto_merge_authorized'],
                 description: 'Git 交付策略',
               },
+              reviewRequired: { type: 'boolean', description: '是否在本地验收后绑定当前版本人工/独立复核' },
+              reviewTargetTicketId: { type: 'string', description: '复核工单指向的目标工单 ID' },
               threads: {
                 type: 'array',
                 items: { type: 'string' },
@@ -304,6 +306,8 @@ const ROUTER_TOOLS = [
         workspace: { type: 'string' },
         gitDeliveryMode: { type: 'string', enum: ['local_only', 'push_pr', 'auto_merge_authorized'] },
         isolateWorktree: { type: 'boolean' },
+        reviewRequired: { type: 'boolean' },
+        reviewTargetTicketId: { type: 'string' },
         priority: { type: 'integer' },
         budgetTokens: { type: 'integer', minimum: 1 },
         complexity: { type: 'string', enum: ['simple', 'standard', 'complex'] },
@@ -631,6 +635,11 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     ...(ticket.priority !== undefined ? { priority: ticket.priority } : {}),
     ...(ticket.parentTicketId !== undefined ? { parentTicketId: ticket.parentTicketId } : {}),
     ...(ticket.childTicketIds !== undefined ? { childTicketIds: ticket.childTicketIds } : {}),
+    ...(ticket.deliveryStage !== undefined ? { deliveryStage: ticket.deliveryStage } : {}),
+    ...(ticket.reviewRequired ? { reviewRequired: true } : {}),
+    ...(ticket.reviewStatus && ticket.reviewStatus !== 'not_required' ? { reviewStatus: ticket.reviewStatus } : {}),
+    ...(ticket.childBlockers?.length ? { childBlockers: ticket.childBlockers } : {}),
+    ...(ticket.verification ? { verification: ticket.verification } : {}),
     summary: ticket.summary ? truncateText(ticket.summary, 300) : null,
     tokenUsage: ticket.tokenUsage,
     updatedAt: ticket.updatedAt,
@@ -671,6 +680,9 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
     const reasoningEffort = parseOptionalEffort(obj.reasoningEffort)
     const account = typeof obj.account === 'string' && obj.account.trim() ? obj.account.trim() : undefined
+    const reviewTargetTicketId = typeof obj.reviewTargetTicketId === 'string' && obj.reviewTargetTicketId.trim()
+      ? obj.reviewTargetTicketId.trim().toUpperCase()
+      : undefined
     return {
       ...(typeof obj.key === 'string' ? { key: obj.key } : {}),
       title: String(obj.title ?? ''),
@@ -691,6 +703,8 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(typeof obj.modelLocked === 'boolean' ? { modelLocked: obj.modelLocked } : {}),
       ...(account !== undefined ? { account } : {}),
+      ...(typeof obj.reviewRequired === 'boolean' ? { reviewRequired: obj.reviewRequired } : {}),
+      ...(reviewTargetTicketId !== undefined ? { reviewTargetTicketId } : {}),
     }
   })
 }
@@ -781,8 +795,8 @@ export class CoordinatorServer {
       workspaces,
       rateLimitEvidence: options.rateLimitEvidence,
       landingGate: async ctx => {
-        if (ctx.accessMode === 'live_read') return {passed:true}
-        const remote = ctx.gitDeliveryMode !== 'local_only'
+        if (ctx.accessMode === 'live_read') return { passed: true, satisfied: ['只读任务无需工作区交付'] }
+        const remote = ctx.gitDeliveryMode !== 'local_only' && !ctx.skipRemoteDelivery
         const verify = createWorkspaceLandingGate({ workspaceManager: workspaces, requireCleanWorktree: remote,
           verification: settings.verification, originalWorkspaceDir: this.domain.store.getTicketIndex(ctx.ticketId)?.workspaceDir })
         const checked = await verify(ctx)
@@ -800,8 +814,23 @@ export class CoordinatorServer {
         }
         const ticket = current()
         const deliveryKey = ctx.assignmentId + ':' + ctx.generation
+        const existingResult = this.domain.store.getDoc<DeliverResult>('forge_result', deliveryKey)
+        if (existingResult && existingResult.pushed && existingResult.prCreated && existingResult.prNumber
+            && (ctx.gitDeliveryMode !== 'auto_merge_authorized' || existingResult.merged)) {
+          return { passed: true, summary: existingResult.summary, evidence: [...(checked.evidence ?? []), existingResult] }
+        }
         if (this.domain.store.getDoc('forge_requested', deliveryKey)) {
-          return { passed: false, summary: '交付已请求，请核对远端结果' }
+          const reconciled = await forge.reconcileExistingDelivery({
+            workspaceDir: ctx.workspaceDir,
+            gitDeliveryMode: ctx.gitDeliveryMode,
+            expectedCommit: checked.verifiedCommit,
+          })
+          if (reconciled.found && reconciled.result) {
+            this.domain.store.saveDoc('forge_result', deliveryKey, reconciled.result)
+            return { passed: true, summary: reconciled.result.summary, evidence: [...(checked.evidence ?? []), reconciled.result] }
+          }
+          const reason = reconciled.reason ?? '远端交付状态未确认，需人工核对后决定'
+          return { passed: false, needsReconcile: true, summary: reason, missing: [reason] }
         }
         try {
           const result = await forge.deliver({ workspaceDir: ctx.workspaceDir, title: ticket.title,
@@ -813,11 +842,15 @@ export class CoordinatorServer {
           this.domain.store.saveDoc('forge_result', deliveryKey, result)
           if (!result.pushed || !result.prCreated || !result.prNumber ||
               (ctx.gitDeliveryMode === 'auto_merge_authorized' && !result.merged)) {
-            return { passed: false, summary: '远端交付结果不完整，请核对' }
+            return { passed: false, needsReconcile: true, summary: '远端交付结果不完整，请核对', missing: ['远端交付结果不完整'] }
           }
           return {passed:true, summary:result.summary, evidence:[...(checked.evidence ?? []), result]}
         } catch (error) {
-          return { passed: false, summary: error instanceof Error ? error.message : String(error) }
+          const msg = error instanceof Error ? error.message : String(error)
+          if (this.domain.store.getDoc('forge_requested', deliveryKey)) {
+            return { passed: false, needsReconcile: true, summary: msg, missing: [msg] }
+          }
+          return { passed: false, summary: msg }
         }
       },
       ...(options.clock ? { clock: options.clock } : {}),
@@ -1603,7 +1636,7 @@ export class CoordinatorServer {
             truncateText(view.summary ?? view.waitReason ?? view.title, 120),
           )
         }
-        if (view.status !== 'verifying') void this.scheduleDispatch()
+        if (view.status !== 'verifying' || this.domain.listReadyWaitingParents().length > 0) void this.scheduleDispatch()
       }
       return view
     }).finally(()=>this.pendingVerifications.delete(key))
@@ -1652,7 +1685,7 @@ export class CoordinatorServer {
         const current = this.domain.store.getTicketIndex(row.id)
         if (current?.status !== row.status || current.activeAssignmentId !== assignmentId ||
             current.activeGeneration !== generation || current.requirementsVersion !== row.requirementsVersion) return
-        if (report) return this.domain.recoverMissedAnswer(row.id, report)
+        if (report) return this.domain.verifyMissedResult(row.id, report, this.adapters)
         return this.domain.resumeVerification(row.id,this.adapters)
       }))
     }
@@ -3228,6 +3261,9 @@ export class CoordinatorServer {
         ...(typeof args.model === 'string' && args.model.trim() ? { model: args.model.trim() } : {}),
         ...(parseOptionalEffort(args.reasoningEffort) !== undefined ? { reasoningEffort: parseOptionalEffort(args.reasoningEffort) } : {}),
         ...(typeof args.modelLocked === 'boolean' ? { modelLocked: args.modelLocked } : {}),
+        ...(typeof args.reviewRequired === 'boolean' ? { reviewRequired: args.reviewRequired } : {}),
+        ...(typeof args.reviewTargetTicketId === 'string' && args.reviewTargetTicketId.trim()
+          ? { reviewTargetTicketId: args.reviewTargetTicketId.trim().toUpperCase() } : {}),
       })
       void this.scheduleDispatch()
       this.notifyChange('ticket.submitted', { tickets: [child] })

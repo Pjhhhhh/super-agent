@@ -612,12 +612,170 @@ export class ForgeChannel {
     throw new Error('PR 的仓库、分支、提交或合并状态不匹配，请核对远端结果')
   }
 
+  private async findExistingPr(
+    target: Extract<ForgeTarget, { kind: 'github' | 'gitea' }>,
+    workspaceDir: string,
+    branchName: string,
+    baseBranch: string,
+  ): Promise<
+    | { readonly state: 'found'; readonly prNumber: number; readonly prUrl?: string; readonly headSha?: string; readonly merged: boolean }
+    | { readonly state: 'none' }
+    | { readonly state: 'uncertain'; readonly reason: string }
+  > {
+    const repo = `${target.owner}/${target.repo}`
+    if (target.kind === 'github') {
+      const response = await this.runExec(
+        this.ghBin,
+        [
+          'pr', 'list',
+          '--repo', `${target.host}/${repo}`,
+          '--head', branchName,
+          '--state', 'all',
+          '--json', 'number,url,baseRefName,headRefName,headRefOid,isCrossRepository,state',
+        ],
+        workspaceDir,
+      )
+      if (!response.ok) {
+        return { state: 'uncertain', reason: `无法查询 GitHub PR: ${response.stderr.trim() || response.stdout.trim() || String(response.code)}` }
+      }
+      try {
+        const items = JSON.parse(response.stdout) as Array<{
+          number?: number
+          url?: string
+          baseRefName?: string
+          headRefName?: string
+          headRefOid?: string
+          isCrossRepository?: boolean
+          state?: string
+        }>
+        const match = Array.isArray(items)
+          ? items.find(
+              item =>
+                typeof item.number === 'number'
+                && item.isCrossRepository === false
+                && item.headRefName === branchName
+                && item.baseRefName === baseBranch,
+            )
+          : undefined
+        if (!match || typeof match.number !== 'number') return { state: 'none' }
+        return {
+          state: 'found',
+          prNumber: match.number,
+          ...(match.url ? { prUrl: match.url } : {}),
+          ...(match.headRefOid ? { headSha: match.headRefOid } : {}),
+          merged: match.state === 'MERGED',
+        }
+      } catch {
+        return { state: 'uncertain', reason: '解析 GitHub PR 列表输出失败' }
+      }
+    }
+    try {
+      const { baseUrl, token } = this.resolveGiteaRestCredentials(target)
+      const response = await this.fetchImpl(`${baseUrl}/api/v1/repos/${repo}/pulls?state=all`, {
+        headers: { Authorization: `token ${token}`, Accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(this.commandTimeoutMs),
+      })
+      if (!response.ok) {
+        return { state: 'uncertain', reason: `查询 Gitea PR 失败 (HTTP ${response.status})` }
+      }
+      const items = (await response.json()) as Array<{
+        number?: number
+        html_url?: string
+        merged?: boolean
+        state?: string
+        head?: { ref?: string; sha?: string; repo?: { full_name?: string } }
+        base?: { ref?: string }
+      }>
+      const match = Array.isArray(items)
+        ? items.find(
+            item =>
+              typeof item.number === 'number'
+              && String(item.head?.repo?.full_name ?? '').toLowerCase() === repo.toLowerCase()
+              && item.head?.ref === branchName
+              && item.base?.ref === baseBranch,
+          )
+        : undefined
+      if (!match || typeof match.number !== 'number') return { state: 'none' }
+      return {
+        state: 'found',
+        prNumber: match.number,
+        ...(match.html_url ? { prUrl: match.html_url } : {}),
+        ...(match.head?.sha ? { headSha: match.head.sha } : {}),
+        merged: match.merged === true || match.state === 'closed',
+      }
+    } catch (error) {
+      return { state: 'uncertain', reason: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  async reconcileExistingDelivery(input: {
+    readonly workspaceDir: string
+    readonly gitDeliveryMode: GitDeliveryMode
+    readonly branchName?: string
+    readonly baseBranch?: string
+    readonly remoteName?: string
+    readonly expectedCommit?: string
+  }): Promise<{
+    readonly found: boolean
+    readonly result?: DeliverResult
+    readonly uncertain?: boolean
+    readonly reason?: string
+  }> {
+    if (isNoWorkspace(input.workspaceDir) || input.gitDeliveryMode === 'local_only') {
+      return { found: false, reason: '本地交付无需核对远端' }
+    }
+    const inspection = this.workspaceManager.inspectWorkspace(input.workspaceDir)
+    if (!inspection.isGitRepo) return { found: false, uncertain: true, reason: '非 Git 仓库，无法核对远端' }
+    const remoteName = input.remoteName?.trim() || 'origin'
+    const target = await this.detectForgeTarget(inspection.workspaceDir, remoteName)
+    if (target.kind !== 'github' && target.kind !== 'gitea') {
+      return { found: false, uncertain: true, reason: '未识别远端托管平台，无法核对已有交付' }
+    }
+    const branchName = input.branchName?.trim() || (await this.resolveCurrentBranch(inspection.workspaceDir))
+    const baseBranch = await this.resolveBaseBranch(inspection.workspaceDir, remoteName, input.baseBranch)
+    const expectedCommit = input.expectedCommit || this.workspaceManager.currentCommit(inspection.workspaceDir) || undefined
+    const existing = await this.findExistingPr(target, inspection.workspaceDir, branchName, baseBranch)
+    if (existing.state === 'uncertain') {
+      return { found: false, uncertain: true, reason: existing.reason }
+    }
+    if (existing.state === 'none') {
+      return { found: false, uncertain: true, reason: '远端未查到匹配当前提交的 PR，请人工核对后再决定' }
+    }
+    if (expectedCommit && existing.headSha && existing.headSha !== expectedCommit) {
+      return { found: false, uncertain: true, reason: `远端 PR #${existing.prNumber} 提交 (${existing.headSha}) 与当前验收提交 (${expectedCommit}) 不一致` }
+    }
+    const autoMergeAllowed = this.isAutoMergeAllowed(inspection.repoCommonDir, input.gitDeliveryMode)
+    if (input.gitDeliveryMode === 'auto_merge_authorized' && autoMergeAllowed && !existing.merged) {
+      return { found: false, uncertain: true, reason: `远端 PR #${existing.prNumber} 尚未合并，请核对是否继续合并` }
+    }
+    return {
+      found: true,
+      result: {
+        status: existing.merged ? 'merged' : 'pr_created',
+        platform: target.kind,
+        via: target.kind === 'github' ? 'gh' : 'tea',
+        pushed: true,
+        prCreated: true,
+        merged: existing.merged,
+        branchName,
+        baseBranch,
+        prNumber: existing.prNumber,
+        ...(existing.prUrl ? { prUrl: existing.prUrl } : {}),
+        ...(expectedCommit ? { verifiedCommit: expectedCommit } : {}),
+        summary: `已核对并复用远端既有 ${target.kind === 'github' ? 'GitHub' : 'Gitea'} PR #${existing.prNumber}`,
+      },
+    }
+  }
+
   private async deliverGitHub(
     target: Extract<ForgeTarget, { kind: 'github' }>,
     workspaceDir: string,
     repoCommonDir: string,
     input: DeliverInput & {branchName:string, baseBranch:string},
   ): Promise<DeliverResult> {
+    let prNumber: number | undefined
+    let prUrl: string | undefined
     input.beforeMutation?.()
     const createRes = await this.runExec(
       this.ghBin,
@@ -637,12 +795,22 @@ export class ForgeChannel {
       workspaceDir,
     )
     if (!createRes.ok) {
-      throw new Error(`gh 创建 PR 失败: ${createRes.stderr.trim() || createRes.stdout.trim()}`)
+      const errText = createRes.stderr.trim() || createRes.stdout.trim()
+      if (/already exists/i.test(errText)) {
+        const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
+        if (existing.state === 'found' && (!input.expectedCommit || existing.headSha === input.expectedCommit)) {
+          prNumber = existing.prNumber
+          prUrl = existing.prUrl
+        }
+      }
+      if (!prNumber) {
+        throw new Error(`gh 创建 PR 失败: ${errText}`)
+      }
+    } else {
+      const parsed = extractPrFromText(`${createRes.stdout}\n${createRes.stderr}`)
+      prNumber = parsed.prNumber
+      prUrl = parsed.prUrl
     }
-
-    const parsed = extractPrFromText(`${createRes.stdout}\n${createRes.stderr}`)
-    const prNumber = parsed.prNumber
-    const prUrl = parsed.prUrl
 
     await this.confirmPr(target, workspaceDir, input, prNumber, false)
     if (input.gitDeliveryMode !== 'auto_merge_authorized') {
@@ -717,6 +885,9 @@ export class ForgeChannel {
     const repoSlug = `${target.owner}/${target.repo}`
     const login = this.readTeaLogins().find(item => item.url && stripTrailingSlash(item.url) === target.baseUrl)
     const selectLogin = login?.name ? ['--login', login.name] : ['--remote', input.remoteName ?? 'origin']
+    let via: 'tea' | 'gitea-rest' = 'tea'
+    let prNumber: number | undefined
+    let prUrl: string | undefined
     input.beforeMutation?.()
     const teaCreateRes = await this.runExec(
       this.teaBin,
@@ -738,28 +909,43 @@ export class ForgeChannel {
       workspaceDir,
     )
 
-    let via: 'tea' | 'gitea-rest' = 'tea'
-    let prNumber: number | undefined
-    let prUrl: string | undefined
-
     if (teaCreateRes.ok) {
       const parsed = extractPrFromText(`${teaCreateRes.stdout}\n${teaCreateRes.stderr}`)
       prNumber = parsed.prNumber
       prUrl = parsed.prUrl
     } else {
-      if (teaCreateRes.code !== 'ENOENT' && !/no logins configured|not logged in/i.test(teaCreateRes.stderr)) {
-        throw new Error('tea 创建 PR 结果不明，请先核对远端')
+      const teaErr = teaCreateRes.stderr.trim() || teaCreateRes.stdout.trim()
+      if (/already exists/i.test(teaErr)) {
+        const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
+        if (existing.state === 'found' && (!input.expectedCommit || existing.headSha === input.expectedCommit)) {
+          prNumber = existing.prNumber
+          prUrl = existing.prUrl
+        }
       }
-      input.beforeMutation?.()
-      via = 'gitea-rest'
-      try {
-        const restCreated = await this.createGiteaPrViaRest(target, input)
-        prNumber = restCreated.prNumber
-        prUrl = restCreated.prUrl
-      } catch (restError) {
-        const teaMsg = teaCreateRes.stderr.trim() || teaCreateRes.stdout.trim() || String(teaCreateRes.code)
-        const restMsg = restError instanceof Error ? restError.message : String(restError)
-        throw new Error(`Gitea PR 创建失败（tea: ${teaMsg}；REST 回退: ${restMsg}）`)
+      if (!prNumber) {
+        if (teaCreateRes.code !== 'ENOENT' && !/no logins configured|not logged in/i.test(teaCreateRes.stderr)) {
+          throw new Error('tea 创建 PR 结果不明，请先核对远端')
+        }
+        input.beforeMutation?.()
+        via = 'gitea-rest'
+        try {
+          const restCreated = await this.createGiteaPrViaRest(target, input)
+          prNumber = restCreated.prNumber
+          prUrl = restCreated.prUrl
+        } catch (restError) {
+          const teaMsg = teaErr || String(teaCreateRes.code)
+          const restMsg = restError instanceof Error ? restError.message : String(restError)
+          if (/409|already exists/i.test(restMsg)) {
+            const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
+            if (existing.state === 'found' && (!input.expectedCommit || existing.headSha === input.expectedCommit)) {
+              prNumber = existing.prNumber
+              prUrl = existing.prUrl
+            }
+          }
+          if (!prNumber) {
+            throw new Error(`Gitea PR 创建失败（tea: ${teaMsg}；REST 回退: ${restMsg}）`)
+          }
+        }
       }
     }
 

@@ -385,11 +385,11 @@ rl.on('line', async line => {
     { ticketId: 'T-M', accessMode: 'live_read', gitDeliveryMode: 'local_only', workspaceDir: work },
   )
   assert.equal(recovered?.summary, 'recovered read-only answer')
-  const blockedWrite = agyCli.collectMissedResult(
+  const recoveredWrite = agyCli.collectMissedResult(
     { adapter: 'agy-cli', assignmentId: 'a-m', generation: 1, hostSessionId: 'sess-missed-1', requirementsVersion: 1 },
     { ticketId: 'T-M', accessMode: 'write', gitDeliveryMode: 'local_only', workspaceDir: work },
   )
-  assert.equal(blockedWrite, null)
+  assert.equal(recoveredWrite?.summary, 'recovered read-only answer')
 
   const agyApp = new AgyAppAdapter({
     paths,

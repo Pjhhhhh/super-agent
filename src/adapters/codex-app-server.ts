@@ -1647,14 +1647,14 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
 
   collectMissedResult(
     handle: WorkerHandle,
-    context: {
+    _context: {
       readonly ticketId: string
       readonly accessMode: AccessMode
       readonly gitDeliveryMode: GitDeliveryMode
       readonly workspaceDir: string
     },
   ): MissedResultCandidate | null {
-    if (context.accessMode !== 'live_read' || context.gitDeliveryMode !== 'local_only' || !handle.hostTurnId) {
+    if (!handle.hostTurnId) {
       return null
     }
     const summary = readCodexFinal(handle.hostSessionId, handle.hostTurnId, this.codexHome)
@@ -1668,7 +1668,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       turnId: handle.hostTurnId,
       summary,
       accepted: true,
-      evidence: [{ source: 'codex.task_complete', threadId: handle.hostSessionId, turnId: handle.hostTurnId }],
+      evidence: [{ source: 'codex.task_complete', threadId: handle.hostSessionId, turnId: handle.hostTurnId, recovered: true }],
     }
   }
 }

@@ -241,6 +241,8 @@ export interface TaskInput {
   readonly reasoningEffort?: ReasoningEffort
   readonly modelLocked?: boolean
   readonly account?: string
+  readonly reviewRequired?: boolean
+  readonly reviewTargetTicketId?: string
 }
 
 export interface LaunchContext {
@@ -361,6 +363,24 @@ export interface HostWorkerAdapter {
   setAsyncEventCallback?(cb: (event: WorkerAsyncEvent) => void): void
 }
 
+export type DeliveryStage = 'working' | 'verified' | 'pending_review' | 'pending_delivery' | 'delivered' | 'needs_reconcile'
+export type ReviewStatus = 'not_required' | 'pending_review' | 'approved' | 'stale' | 'rejected'
+
+export interface VerificationFinding {
+  readonly passed: boolean
+  readonly source: 'report' | 'missed_recovery' | 'resume_verification'
+  readonly satisfied: readonly string[]
+  readonly missing: readonly string[]
+  readonly at: string
+}
+
+export interface ChildBlockerView {
+  readonly id: string
+  readonly title: string
+  readonly status: TicketStatus
+  readonly reason: string
+}
+
 export interface LandingGateContext {
   readonly requirementsVersion?: number
   readonly ticketId: string
@@ -372,6 +392,7 @@ export interface LandingGateContext {
   readonly workspaceDir: string
   readonly summary: string
   readonly evidence: readonly unknown[]
+  readonly skipRemoteDelivery?: boolean
 }
 
 export interface LandingGateResult {
@@ -379,6 +400,9 @@ export interface LandingGateResult {
   readonly passed: boolean
   readonly summary?: string
   readonly evidence?: readonly unknown[]
+  readonly needsReconcile?: boolean
+  readonly satisfied?: readonly string[]
+  readonly missing?: readonly string[]
 }
 
 export type LandingGateCheck = (ctx: LandingGateContext) => Promise<LandingGateResult> | LandingGateResult
@@ -519,6 +543,13 @@ export interface TicketSummaryView {
   readonly priority?: number
   readonly parentTicketId?: string | null
   readonly childTicketIds?: readonly string[]
+  readonly childBlockers?: readonly ChildBlockerView[]
+  readonly verification?: VerificationFinding | null
+  readonly reviewRequired?: boolean
+  readonly reviewStatus?: ReviewStatus
+  readonly reviewedRequirementsVersion?: number | null
+  readonly reviewedArtifactDigest?: string | null
+  readonly deliveryStage?: DeliveryStage
   readonly dependencies: readonly string[]
   readonly checkpointAt: string | null
   readonly stopTarget: 'paused' | 'cancelled' | 'queued' | null

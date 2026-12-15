@@ -1329,9 +1329,13 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const formatTicketLine = (t: any) => {
       const id = String(t?.id ?? '')
       const status = String(t?.status ?? '')
+      const stage = typeof t?.deliveryStage === 'string'
+        && (t.deliveryStage === 'pending_review' || t.deliveryStage === 'pending_delivery' || t.deliveryStage === 'needs_reconcile')
+        ? `/${t.deliveryStage}`
+        : ''
       const ws = String(t?.workspace ?? '')
       const summary = String(t?.summary ?? t?.waitReason ?? t?.title ?? '').replace(/\s+/g, ' ').slice(0, 160)
-      return `[Super Agent Wakeup] ${id} (${status}) [${ws}]: ${summary}`
+      return `[Super Agent Wakeup] ${id} (${status}${stage}) [${ws}]: ${summary}`
     }
     const formatAttentionLine = (a: any) => {
       const id = String(a?.id ?? '')

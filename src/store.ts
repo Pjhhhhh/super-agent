@@ -426,6 +426,10 @@ export class Store implements Repositories {
     `).run(kind, id, JSON.stringify(value))
   }
 
+  deleteDoc(kind: string, id: string): void {
+    this.db.prepare('DELETE FROM sa_aggregate WHERE kind=? AND id=?').run(kind, id)
+  }
+
   private values<T>(sql: string, ...args: SQLInputValue[]): T[] {
     return this.db.prepare(sql).all(...args).map(row => parseJson<T>(String(row.value)))
   }

@@ -22,6 +22,8 @@ export interface TicketSchedulingMeta {
   readonly account?: string | null
   readonly humanPriority?: number
   readonly originSurface?: SurfaceKey | null
+  readonly reviewRequired?: boolean
+  readonly reviewTargetTicketId?: string | null
 }
 
 const ACCESS_MODE_RANK: Readonly<Record<AccessMode, number>> = {
@@ -127,6 +129,8 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
     account: parseOptionalText(raw?.account),
     humanPriority: typeof raw?.humanPriority === 'number' && Number.isFinite(raw.humanPriority) ? Math.max(0, Math.trunc(raw.humanPriority)) : 0,
     originSurface: isSurfaceKey(raw?.originSurface) ? raw.originSurface : null,
+    reviewRequired: raw?.reviewRequired === true,
+    reviewTargetTicketId: parseOptionalText(raw?.reviewTargetTicketId),
   }
 }
 
@@ -143,7 +147,59 @@ export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<Tic
     account: meta.account !== undefined ? meta.account : current.account,
     humanPriority: meta.humanPriority !== undefined ? meta.humanPriority : current.humanPriority,
     originSurface: meta.originSurface !== undefined ? meta.originSurface : current.originSurface,
+    reviewRequired: meta.reviewRequired !== undefined ? meta.reviewRequired : current.reviewRequired,
+    reviewTargetTicketId: meta.reviewTargetTicketId !== undefined ? meta.reviewTargetTicketId : current.reviewTargetTicketId,
   })
+}
+
+export function isDescendantOf(store: Store, candidateId: string, ancestorId: string): boolean {
+  let cursor: string | null = candidateId
+  for (let i = 0; i < 32 && cursor; i++) {
+    const parent = getParentTicketId(store, cursor)
+    if (!parent) return false
+    if (parent === ancestorId) return true
+    cursor = parent
+  }
+  return false
+}
+
+export function assertNoDependencyCycle(
+  store: Store,
+  ticketId: string,
+  candidateDeps: readonly string[],
+  candidateParentId?: string | null,
+): void {
+  const adj = new Map<string, Set<string>>()
+  const addEdge = (from: string, to: string) => {
+    if (from === to) throw new Error('检测到循环依赖，禁止建立父子或依赖闭环')
+    let next = adj.get(from)
+    if (!next) {
+      next = new Set<string>()
+      adj.set(from, next)
+    }
+    next.add(to)
+  }
+  for (const row of store.listTicketIndices()) {
+    for (const dep of row.dependencies) addEdge(row.id, dep)
+    const parent = getParentTicketId(store, row.id)
+    if (parent) addEdge(parent, row.id)
+  }
+  for (const dep of candidateDeps) addEdge(ticketId, dep)
+  if (candidateParentId) addEdge(candidateParentId, ticketId)
+  const visited = new Set<string>()
+  const stack: string[] = [ticketId]
+  while (stack.length > 0) {
+    const node = stack.pop()!
+    const neighbors = adj.get(node)
+    if (!neighbors) continue
+    for (const next of neighbors) {
+      if (next === ticketId) throw new Error('检测到循环依赖，禁止建立父子或依赖闭环')
+      if (!visited.has(next)) {
+        visited.add(next)
+        stack.push(next)
+      }
+    }
+  }
 }
 
 export function listActiveChildren(store: Store, parentId: string): TicketIndexRow[] {

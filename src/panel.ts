@@ -1431,6 +1431,19 @@ const PANEL_SCRIPT = String.raw`
     }
     box.append(h('div', { className: 'ticket-meta', 'data-role': 'token-usage', text: 'Token 用量: ' + formatTokenUsageText(ticket.tokenUsage) }));
     if (ticket.waitReason) box.append(h('div', { className: 'ticket-meta', text: '等待原因: ' + ticket.waitReason }));
+    if (ticket.deliveryStage && ticket.deliveryStage !== 'working') {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'delivery-stage', text: '交付阶段: ' + ticket.deliveryStage }));
+    }
+    if (ticket.reviewStatus && ticket.reviewStatus !== 'not_required') {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'review-status', text: '复核状态: ' + ticket.reviewStatus }));
+    }
+    if (ticket.verification && ticket.verification.missing && ticket.verification.missing.length) {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'verification-missing', text: '验收缺口: ' + ticket.verification.missing.join('; ') }));
+    }
+    if (ticket.childBlockers && ticket.childBlockers.length) {
+      const blockerText = ticket.childBlockers.map(function (b) { return b.id + '(' + b.status + '): ' + b.reason; }).join('; ');
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'child-blockers', text: '阻塞子工单: ' + blockerText }));
+    }
 
     const takeover = takeoverCommand(ticket.poolKey, ticket.threadId);
     if (takeover) {

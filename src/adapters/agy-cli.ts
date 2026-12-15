@@ -1209,14 +1209,15 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   collectMissedResult(
     handle: WorkerHandle,
-    context: {
+    _context: {
       readonly ticketId: string
       readonly accessMode: AccessMode
       readonly gitDeliveryMode: GitDeliveryMode
       readonly workspaceDir: string
     },
   ): MissedResultCandidate | null {
-    if (context.accessMode !== 'live_read' || context.gitDeliveryMode !== 'local_only') {
+    const active = this.sessions.get(handle.assignmentId)
+    if (active && !active.exited && active.promptInFlight) {
       return null
     }
     const sid = handle.hostSessionId.trim()
@@ -1258,7 +1259,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       turnId: handle.hostTurnId ?? null,
       summary: lastReply,
       accepted: true,
-      evidence: [{ source: 'agy.transcript.planner_response', threadId: handle.hostSessionId }],
+      evidence: [{ source: 'agy.transcript.planner_response', threadId: handle.hostSessionId, recovered: true }],
     }
   }
 

@@ -44,7 +44,9 @@ import {
   type AutoRouteMode,
   type AutoRoutePolicy,
   type ChannelContext,
+  type ChildBlockerView,
   type ControlAction,
+  type DeliveryStage,
   type ExecutionPoolKey,
   type GitDeliveryMode,
   type HostRoutingSettings,
@@ -59,12 +61,14 @@ import {
   type QuiescenceState,
   type ReadPage,
   type ReasoningEffort,
+  type ReviewStatus,
   type RoleModel,
   type TaskInput,
   type TicketStatus,
   type TicketSummaryView,
   type TicketView,
   type TokenUsageSummary,
+  type VerificationFinding,
   type WorkerAsyncEvent,
   type WorkerHandle,
   type WorkerInput,
@@ -72,8 +76,10 @@ import {
 import { Store, type TicketIndexRow, type WorkerHandleRow } from './store.ts'
 import {
   assertCanSpawnChild,
+  assertNoDependencyCycle,
   getParentTicketId,
   getTicketMeta,
+  isDescendantOf,
   linkChildTicket,
   listActiveChildren,
   listChildTicketIds,
@@ -743,6 +749,202 @@ export class Domain {
     return null
   }
 
+  private waitingForChildren(row: TicketIndexRow): boolean {
+    return row.status === 'verifying' && Boolean(this.store.getDoc('parent_join', row.id))
+  }
+
+  private waitingForReview(row: TicketIndexRow): boolean {
+    return row.status === 'verifying' && Boolean(this.store.getDoc('pending_review', row.id))
+  }
+
+  private ticketHoldsSlot(row: TicketIndexRow): boolean {
+    return SLOT_HOLDING_STATUSES.has(row.status)
+      && !waitingForThreads(row)
+      && !this.waitingForChildren(row)
+      && !this.waitingForReview(row)
+  }
+
+  private isIncompleteOrProgressOnlySummary(summary: string): string | null {
+    const trimmed = summary.trim()
+    if (!trimmed) return '缺少有效交付结论'
+    if (trimmed.endsWith('...') || trimmed.endsWith('…')) {
+      return '回收文本疑似截断（以省略号结尾），禁止按完成收尾'
+    }
+    const isShort = trimmed.length < 160
+    const progressPrefix = /^(正在|准备|开始|继续|稍等|马上|我将|接下来|working on|in progress|checking|investigating|let me|running tests)/i
+    const hasConclusion = /(完成|结论|结果|已修复|已更新|通过|summary|done|fixed|verified|passed)/i
+    if (isShort && progressPrefix.test(trimmed) && !hasConclusion.test(trimmed)) {
+      return '仅包含过程进度描述，缺少最终结论与证据'
+    }
+    return null
+  }
+
+  private evaluateChildBlockers(parentId: string): {
+    readonly blockers: ChildBlockerView[]
+    readonly activeBlockers: ChildBlockerView[]
+    readonly terminalBlockers: ChildBlockerView[]
+  } {
+    const childIds = listChildTicketIds(this.store, parentId)
+    const blockers: ChildBlockerView[] = []
+    const activeBlockers: ChildBlockerView[] = []
+    const terminalBlockers: ChildBlockerView[] = []
+    for (const cid of childIds) {
+      const child = this.store.getTicketIndex(cid)
+      if (!child) {
+        const entry: ChildBlockerView = { id: cid, title: cid, status: 'failed', reason: '子工单记录缺失' }
+        blockers.push(entry)
+        terminalBlockers.push(entry)
+        continue
+      }
+      if (this.store.getPendingAttentionForTicket(child.id)) {
+        const entry: ChildBlockerView = { id: child.id, title: child.title, status: child.status, reason: '等待人工审批' }
+        blockers.push(entry)
+        activeBlockers.push(entry)
+        continue
+      }
+      if (child.status === 'failed' || child.status === 'cancelled') {
+        const reason = child.status === 'cancelled' ? '已取消' : (child.waitReason ?? child.summary ?? '执行失败')
+        const entry: ChildBlockerView = { id: child.id, title: child.title, status: child.status, reason }
+        blockers.push(entry)
+        terminalBlockers.push(entry)
+        continue
+      }
+      if (child.status === 'completed') {
+        const report = child.latestReportId ? this.getReport(child.latestReportId) : undefined
+        if (!child.latestReportId || !report?.accepted) {
+          const entry: ChildBlockerView = {
+            id: child.id,
+            title: child.title,
+            status: child.status,
+            reason: '缺少有效验收报告（Thread 关闭不能替代成功报告）',
+          }
+          blockers.push(entry)
+          terminalBlockers.push(entry)
+          continue
+        }
+        if (child.gitDeliveryMode !== 'local_only') {
+          const delivered = child.activeAssignmentId
+            ? this.store.getDoc('forge_result', `${child.activeAssignmentId}:${child.activeGeneration}`)
+            : undefined
+          if (!delivered) {
+            const entry: ChildBlockerView = {
+              id: child.id,
+              title: child.title,
+              status: child.status,
+              reason: '尚未完成远端交付确认',
+            }
+            blockers.push(entry)
+            terminalBlockers.push(entry)
+            continue
+          }
+        }
+        continue
+      }
+      const entry: ChildBlockerView = {
+        id: child.id,
+        title: child.title,
+        status: child.status,
+        reason: child.waitReason ?? `当前状态 ${child.status}`,
+      }
+      blockers.push(entry)
+      activeBlockers.push(entry)
+    }
+    return { blockers, activeBlockers, terminalBlockers }
+  }
+
+  private evaluateReviewState(
+    row: TicketIndexRow,
+    currentArtifactDigest?: string | null,
+  ): {
+    readonly reviewRequired: boolean
+    readonly reviewStatus: ReviewStatus
+    readonly reviewedRequirementsVersion: number | null
+    readonly reviewedArtifactDigest: string | null
+  } {
+    const meta = getTicketMeta(this.store, row.id)
+    if (!meta.reviewRequired) {
+      return {
+        reviewRequired: false,
+        reviewStatus: 'not_required',
+        reviewedRequirementsVersion: null,
+        reviewedArtifactDigest: null,
+      }
+    }
+    const review = this.store.getDoc<{
+      requirementsVersion: number
+      artifactDigest?: string | null
+      approved: boolean
+    }>('ticket_review', row.id)
+    if (!review) {
+      return {
+        reviewRequired: true,
+        reviewStatus: 'pending_review',
+        reviewedRequirementsVersion: null,
+        reviewedArtifactDigest: null,
+      }
+    }
+    const pending = this.store.getDoc<{ artifactDigest?: string | null }>('pending_review', row.id)
+    const digest = currentArtifactDigest
+      ?? (row.accessMode !== 'live_read' ? this.workspaces?.currentCommit(row.workspaceDir) : undefined)
+      ?? pending?.artifactDigest
+      ?? null
+    if (
+      review.requirementsVersion !== row.requirementsVersion
+      || (digest && review.artifactDigest && review.artifactDigest !== digest)
+    ) {
+      return {
+        reviewRequired: true,
+        reviewStatus: 'stale',
+        reviewedRequirementsVersion: review.requirementsVersion,
+        reviewedArtifactDigest: review.artifactDigest ?? null,
+      }
+    }
+    return {
+      reviewRequired: true,
+      reviewStatus: review.approved ? 'approved' : 'rejected',
+      reviewedRequirementsVersion: review.requirementsVersion,
+      reviewedArtifactDigest: review.artifactDigest ?? null,
+    }
+  }
+
+  private isReviewSettled(row: TicketIndexRow): boolean {
+    const pending = this.store.getDoc<{
+      assignmentId: string
+      generation: number
+      requirementsVersion: number
+      artifactDigest?: string | null
+    }>('pending_review', row.id)
+    if (!pending || pending.assignmentId !== row.activeAssignmentId || pending.generation !== row.activeGeneration) {
+      return false
+    }
+    const state = this.evaluateReviewState(row)
+    return state.reviewStatus === 'approved' || state.reviewStatus === 'rejected'
+  }
+
+  private computeDeliveryStage(row: TicketIndexRow, reviewStatus: ReviewStatus): DeliveryStage {
+    if (row.status === 'needs_reconcile') return 'needs_reconcile'
+    if (this.waitingForReview(row)) return 'pending_review'
+    if (row.status === 'completed') return 'delivered'
+    if (row.status === 'waiting') return 'verified'
+    if (row.status === 'verifying') {
+      if (row.gitDeliveryMode !== 'local_only' && row.activeAssignmentId) {
+        const key = `${row.activeAssignmentId}:${row.activeGeneration}`
+        if (this.store.getDoc('forge_requested', key) && !this.store.getDoc('forge_result', key)) {
+          return 'pending_delivery'
+        }
+      }
+      if (reviewStatus === 'pending_review' || reviewStatus === 'stale') return 'pending_review'
+    }
+    return 'working'
+  }
+
+  private saveVerificationFinding(
+    ticketId: string,
+    finding: VerificationFinding,
+  ): void {
+    this.store.saveDoc('verification_result', ticketId, finding)
+  }
+
   private view(row: TicketIndexRow): TicketView {
     const handle = this.store.getWorkerHandle(row.activeAssignmentId)
     const attention = this.store.getPendingAttentionForTicket(row.id)
@@ -792,7 +994,7 @@ export class Domain {
       role: row.role,
       gitDeliveryMode: row.gitDeliveryMode,
       status,
-      holdsSlot: holdsSlot(row),
+      holdsSlot: this.ticketHoldsSlot(row),
       requirementsVersion: row.requirementsVersion,
       executionRequirementsVersion: handle?.requirementsVersion ?? null,
       rateLimit,
@@ -830,6 +1032,22 @@ export class Domain {
       priority: meta.priority,
       parentTicketId: getParentTicketId(this.store, row.id),
       childTicketIds: listChildTicketIds(this.store, row.id),
+      ...(listChildTicketIds(this.store, row.id).length > 0 ? { childBlockers: this.evaluateChildBlockers(row.id).blockers } : {}),
+      ...(this.store.getDoc<VerificationFinding>('verification_result', row.id)
+        ? { verification: this.store.getDoc<VerificationFinding>('verification_result', row.id) }
+        : {}),
+      ...(() => {
+        const rev = this.evaluateReviewState(row)
+        return {
+          ...(rev.reviewRequired ? {
+            reviewRequired: true,
+            reviewStatus: rev.reviewStatus,
+            reviewedRequirementsVersion: rev.reviewedRequirementsVersion,
+            reviewedArtifactDigest: rev.reviewedArtifactDigest,
+          } : {}),
+          deliveryStage: this.computeDeliveryStage(row, rev.reviewStatus),
+        }
+      })(),
       dependencies: row.dependencies,
       checkpointAt: row.checkpointAt,
       stopTarget: row.stopTarget,
@@ -994,7 +1212,7 @@ export class Domain {
         role: row.role,
         gitDeliveryMode: row.gitDeliveryMode,
         status,
-        holdsSlot: holdsSlot(row),
+        holdsSlot: this.ticketHoldsSlot(row),
         requirementsVersion: row.requirementsVersion,
         executionRequirementsVersion: handle?.requirementsVersion ?? null,
         rateLimit: this.rateLimit(row),
@@ -1029,6 +1247,22 @@ export class Domain {
         summary: row.summary,
         waitReason: blocked ?? (workspaceWriter ? `等待 ${workspaceWriter} 释放工作区租约` : row.waitReason),
         queueReason: row.status === 'queued' ? this.explainQueueReason(row) : null,
+        ...(listChildTicketIds(this.store, row.id).length > 0 ? { childBlockers: this.evaluateChildBlockers(row.id).blockers } : {}),
+        ...(this.store.getDoc<VerificationFinding>('verification_result', row.id)
+          ? { verification: this.store.getDoc<VerificationFinding>('verification_result', row.id) }
+          : {}),
+        ...(() => {
+          const rev = this.evaluateReviewState(row)
+          return {
+            ...(rev.reviewRequired ? {
+              reviewRequired: true,
+              reviewStatus: rev.reviewStatus,
+              reviewedRequirementsVersion: rev.reviewedRequirementsVersion,
+              reviewedArtifactDigest: rev.reviewedArtifactDigest,
+            } : {}),
+            deliveryStage: this.computeDeliveryStage(row, rev.reviewStatus),
+          }
+        })(),
         dependencies: row.dependencies,
         checkpointAt: row.checkpointAt,
         stopTarget: row.stopTarget,
@@ -1502,6 +1736,7 @@ export class Domain {
       const specifiedReasoningEffort = entry.task.reasoningEffort ?? null
       const modelLocked = entry.task.modelLocked ?? Boolean(specifiedModel)
       const account = entry.task.account?.trim() || this.settings.pools[entry.poolKey].account?.trim() || null
+      assertNoDependencyCycle(this.store, id, dependencies[index]!)
       saveTicketMeta(this.store, id, {
         originSurface: surface,
         ...(entry.task.priority !== undefined ? { priority: entry.task.priority } : {}),
@@ -1512,6 +1747,8 @@ export class Domain {
         ...(specifiedReasoningEffort !== null ? { specifiedReasoningEffort } : {}),
         ...(modelLocked ? { modelLocked: true } : {}),
         ...(account !== null ? { account } : {}),
+        ...(entry.task.reviewRequired === true ? { reviewRequired: true } : {}),
+        ...(entry.task.reviewTargetTicketId?.trim() ? { reviewTargetTicketId: entry.task.reviewTargetTicketId.trim() } : {}),
       })
       this.appendRequirement(id, { version: 1, triggerId: trigger.id, mode: entry.accessMode })
     }
@@ -1520,12 +1757,13 @@ export class Domain {
 
   private countPoolSlots(poolKey: PoolKey, rows: readonly TicketIndexRow[]): number {
     const execPool = resolveEffectiveExecutionPool(poolKey)
-    return rows.filter(row => resolveEffectiveExecutionPool(row.poolKey) === execPool && holdsSlot(row)).length
+    return rows.filter(row => resolveEffectiveExecutionPool(row.poolKey) === execPool && this.ticketHoldsSlot(row)).length
   }
 
   private countExclusiveExec(rows: readonly TicketIndexRow[]): number {
     return rows.filter(row =>
-      row.status === 'verifying' || (holdsSlot(row) && row.accessMode === 'exclusive_exec'),
+      (row.status === 'verifying' && !this.waitingForChildren(row) && !this.waitingForReview(row))
+      || (this.ticketHoldsSlot(row) && row.accessMode === 'exclusive_exec'),
     ).length
   }
 
@@ -1551,6 +1789,14 @@ export class Domain {
     }
     const previous = currentLeases.find(lease => lease.ticketId === candidate.id)
     if (previous && this.store.getWorkerHandle(previous.assignmentId)?.status !== 'failed') return false
+    for (const parentRow of this.store.listTicketIndices({ status: 'verifying' })) {
+      if (parentRow.id === candidate.id) continue
+      const join = this.store.getDoc<{ workspaceDir?: string; workspaceProtected?: boolean }>('parent_join', parentRow.id)
+      if (!join?.workspaceProtected || !join.workspaceDir) continue
+      if (overlaps(join.workspaceDir) && !isDescendantOf(this.store, candidate.id, parentRow.id)) {
+        return false
+      }
+    }
     const activeOnWorkspace = currentLeases.filter(lease => overlaps(lease.workspaceDir) && lease.ticketId !== candidate.id)
     const batchModes = new Set<AccessMode>()
     for (const [dir, modes] of reservedWorkspaces) if (overlaps(dir)) for (const mode of modes) batchModes.add(mode)
@@ -1687,6 +1933,9 @@ export class Domain {
     model?: string | null
     reasoningEffort?: ReasoningEffort
     modelLocked?: boolean
+    dependencies?: readonly string[]
+    reviewRequired?: boolean
+    reviewTargetTicketId?: string
     threads?: readonly string[]
   }): TicketView {
     requiredText(input.opId, '操作编号')
@@ -1697,7 +1946,7 @@ export class Domain {
     const accessMode = parseAccessMode(input.mode ?? parentRow.accessMode)
     const role = parseAgentRole(input.role ?? (accessMode === 'live_read' ? 'reviewer' : 'worker'))
     const gitDeliveryMode = input.gitDeliveryMode === undefined
-      ? parentRow.gitDeliveryMode
+      ? (accessMode === 'write' ? parentRow.gitDeliveryMode : 'local_only')
       : parseGitDeliveryMode(input.gitDeliveryMode)
     const workspace = input.workspace ? this.normalizeWorkspace(input.workspace) : parentRow.workspaceDir
     const parentMeta = getTicketMeta(this.store, parentRow.id)
@@ -1707,6 +1956,7 @@ export class Domain {
     const inheritedEffort = input.reasoningEffort ?? parentMeta.specifiedReasoningEffort ?? undefined
     const inheritedLocked = input.modelLocked ?? parentMeta.modelLocked ?? false
     const inheritedAccount = parentMeta.account ?? undefined
+    const dependencies = (input.dependencies ?? []).map(d => d.trim()).filter(Boolean)
     const childId = this.operation(input.opId, `spawn-child:${parentRow.id}`, () => {
       const freshParent = this.requireTicket(parentRow.id)
       this.assertNotAssessment(freshParent.id)
@@ -1714,6 +1964,7 @@ export class Domain {
         throw new Error(`父工单 ${freshParent.id} 正在等待工作 Thread 关闭，不允许派生子工单`)
       }
       assertCanSpawnChild(freshParent, { workspace, accessMode, gitDeliveryMode, budgetTokens }, parentMeta)
+      for (const depId of dependencies) this.requireTicket(depId)
       const eventId = key('subtask-event', freshParent.id, input.opId)
       this.saveEventRecord({
         id: eventId,
@@ -1740,6 +1991,7 @@ export class Domain {
           gitDeliveryMode,
           isolateWorktree: input.isolateWorktree ?? freshParent.isolateWorktree,
           priority,
+          ...(dependencies.length > 0 ? { dependencies } : {}),
           ...(budgetTokens !== null && budgetTokens !== undefined ? { budgetTokens } : {}),
           ...(input.complexity ? { complexity: input.complexity } : {}),
           ...(inheritedModel !== null ? { model: inheritedModel } : {}),
@@ -1747,9 +1999,12 @@ export class Domain {
           ...(inheritedEffort !== undefined ? { reasoningEffort: inheritedEffort } : {}),
           ...(inheritedLocked ? { modelLocked: true } : {}),
           ...(inheritedAccount ? { account: inheritedAccount } : {}),
+          ...(input.reviewRequired === true ? { reviewRequired: true } : {}),
+          ...(input.reviewTargetTicketId?.trim() ? { reviewTargetTicketId: input.reviewTargetTicketId.trim() } : {}),
           ...(input.threads ? { threads: input.threads } : {}),
         }],
       })
+      assertNoDependencyCycle(this.store, id!, dependencies, freshParent.id)
       linkChildTicket(this.store, freshParent.id, id!)
       return id!
     }, { parentId: parentRow.id, title: input.title, instructions: input.instructions, accessMode, workspace, gitDeliveryMode })
@@ -1764,9 +2019,10 @@ export class Domain {
       .map(row => this.view(row))
     const activeCount = children.filter(c => !TERMINAL_STATUSES.has(c.status)).length
     const failed = children.filter(c => c.status === 'failed').map(c => ({ id: c.id, reason: c.waitReason ?? c.summary ?? '失败' }))
+    const childBlockers = this.evaluateChildBlockers(parent.id).blockers
     const reports = children.flatMap(c => c.refs.report ? [{ id: c.id, reportRef: c.refs.report, summary: c.summary }] : [])
     const tokenUsage = aggregateTokenUsage([parent.tokenUsage, ...children.map(c => c.tokenUsage)])
-    return { parent, children, activeCount, failed, reports, tokenUsage }
+    return { parent, children, activeCount, failed, childBlockers, reports, tokenUsage }
   }
 
   private modelRequest(row: TicketIndexRow) {
@@ -3730,39 +3986,52 @@ export class Domain {
         )
       }
     }
-    const allChildIds = listChildTicketIds(this.store, stillVerifying.id)
-    if (allChildIds.length > 0) {
-      const childRows = allChildIds.map(cid => this.store.getTicketIndex(cid)).filter((r): r is TicketIndexRow => Boolean(r))
-      const activeChildren = childRows.filter(c => !TERMINAL_STATUSES.has(c.status))
-      if (activeChildren.length > 0) {
-        const ids = activeChildren.map(c => `${c.id}(${c.status})`).join('、')
-        this.store.atomic(() => {
-          const fresh = this.requireTicket(stillVerifying.id)
-          if (fresh.status !== 'verifying' || fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation) return
-          this.store.saveDoc('parent_join', fresh.id, {
-            assignmentId: handle.assignmentId,
-            generation: handle.generation,
-            childIds: allChildIds,
-            at: this.now(),
-          })
-          this.store.updateTicketIndex({
-            ...fresh,
-            waitReason: `等待子工单全部结束: ${ids}`,
-            updatedAt: this.now(),
-          })
+    const reportSource = this.store.getDoc<'report' | 'missed_recovery' | 'resume_verification'>('report_source', handle.assignmentId) ?? 'report'
+    const childCheck = this.evaluateChildBlockers(stillVerifying.id)
+    if (childCheck.activeBlockers.length > 0) {
+      const ids = childCheck.activeBlockers.map(c => `${c.id}(${c.reason})`).join('、')
+      this.store.atomic(() => {
+        const fresh = this.requireTicket(stillVerifying.id)
+        if (fresh.status !== 'verifying' || fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation) return
+        this.store.saveDoc('parent_join', fresh.id, {
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          childIds: listChildTicketIds(this.store, fresh.id),
+          workspaceDir: handle.workspaceDir,
+          workspaceProtected: fresh.accessMode !== 'live_read',
+          at: this.now(),
         })
-        return this.view(this.requireTicket(stillVerifying.id))
-      }
-      const abnormalChildren = childRows.filter(c => c.status === 'failed' || c.status === 'cancelled')
-      if (abnormalChildren.length > 0 && (this.coreTicket(stillVerifying).follows?.length ?? 0) === 0) {
-        const ids = abnormalChildren.map(c => `${c.id}(${c.status})`).join('、')
-        return this.needsReconcile(
-          stillVerifying.id,
-          `子工单未成功完成，阻止父工单自动结单: ${ids}`,
-          handle.assignmentId,
-          handle.generation,
-        )
-      }
+        this.store.releaseLease(fresh.id, handle.assignmentId)
+        this.saveVerificationFinding(fresh.id, {
+          passed: false,
+          source: reportSource,
+          satisfied: [],
+          missing: childCheck.activeBlockers.map(b => `${b.id}: ${b.reason}`),
+          at: this.now(),
+        })
+        this.store.updateTicketIndex({
+          ...fresh,
+          waitReason: `等待子工单全部结束: ${ids}`,
+          updatedAt: this.now(),
+        })
+      })
+      return this.view(this.requireTicket(stillVerifying.id))
+    }
+    if (childCheck.terminalBlockers.length > 0 && (this.coreTicket(stillVerifying).follows?.length ?? 0) === 0) {
+      const ids = childCheck.terminalBlockers.map(c => `${c.id}(${c.reason})`).join('、')
+      this.saveVerificationFinding(stillVerifying.id, {
+        passed: false,
+        source: reportSource,
+        satisfied: [],
+        missing: childCheck.terminalBlockers.map(b => `${b.id}: ${b.reason}`),
+        at: this.now(),
+      })
+      return this.needsReconcile(
+        stillVerifying.id,
+        `子工单未成功完成，阻止父工单自动结单: ${ids}`,
+        handle.assignmentId,
+        handle.generation,
+      )
     }
     const evidence = evidenceList(report.evidence)
     const trial = this.trialFor(stillVerifying.id)
@@ -3777,6 +4046,75 @@ export class Domain {
       workspaceDir: handle.workspaceDir,
       summary: report.summary,
       evidence,
+    }
+    const ticketMeta = getTicketMeta(this.store, stillVerifying.id)
+    if (report.accepted && ticketMeta.reviewRequired) {
+      const localGate = trial
+        ? await this.verifyTrial(stillVerifying, ctx, trial)
+        : await this.landingGate({ ...ctx, skipRemoteDelivery: true })
+      if (!localGate.passed) {
+        this.saveVerificationFinding(stillVerifying.id, {
+          passed: false,
+          source: reportSource,
+          satisfied: localGate.satisfied ?? [],
+          missing: localGate.missing?.length ? localGate.missing : [localGate.summary ?? '本地验收门禁未通过'],
+          at: this.now(),
+        })
+        return this.fail(
+          stillVerifying.id,
+          localGate.summary ?? '本地验收门禁未通过',
+          handle.assignmentId,
+          handle.generation,
+        )
+      }
+      const artifactDigest = localGate.verifiedCommit ?? key('artifact', report.summary, JSON.stringify(evidence))
+      const rev = this.evaluateReviewState(stillVerifying, artifactDigest)
+      if (rev.reviewStatus === 'rejected') {
+        this.store.deleteDoc('pending_review', stillVerifying.id)
+        this.saveVerificationFinding(stillVerifying.id, {
+          passed: false,
+          source: reportSource,
+          satisfied: ['本地验收通过'],
+          missing: ['复核结论为拒绝，需回修后重新提交'],
+          at: this.now(),
+        })
+        return this.fail(
+          stillVerifying.id,
+          '复核结论为拒绝，需回修后重新提交',
+          handle.assignmentId,
+          handle.generation,
+        )
+      }
+      if (rev.reviewStatus !== 'approved') {
+        const waitText = rev.reviewStatus === 'stale'
+          ? '产物或需求版本已变化，旧复核结论已失效，等待重新复核'
+          : '已通过本地验收，等待针对当前版本的复核通过'
+        this.store.atomic(() => {
+          const fresh = this.requireTicket(stillVerifying.id)
+          if (fresh.status !== 'verifying' || fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation) return
+          this.store.saveDoc('pending_review', fresh.id, {
+            assignmentId: handle.assignmentId,
+            generation: handle.generation,
+            requirementsVersion: report.requirementsVersion,
+            artifactDigest,
+            at: this.now(),
+          })
+          this.saveVerificationFinding(fresh.id, {
+            passed: false,
+            source: reportSource,
+            satisfied: localGate.satisfied?.length ? localGate.satisfied : ['本地验收通过'],
+            missing: [waitText],
+            at: this.now(),
+          })
+          this.store.updateTicketIndex({
+            ...fresh,
+            waitReason: waitText,
+            updatedAt: this.now(),
+          })
+        })
+        return this.view(this.requireTicket(stillVerifying.id))
+      }
+      this.store.deleteDoc('pending_review', stillVerifying.id)
     }
     const gate = !report.accepted ? { passed: false, summary: '执行方自行报告结果待回修', evidence: [] }
       : trial ? await this.verifyTrial(stillVerifying, ctx, trial) : await this.landingGate(ctx)
@@ -3799,6 +4137,48 @@ export class Domain {
       if (!this.dependenciesCurrent(fresh.id)) {
         return this.needsReconcile(fresh.id, '验收期间上游报告已失效', handle.assignmentId, handle.generation)
       }
+      const recheckChildren = this.evaluateChildBlockers(fresh.id)
+      if (recheckChildren.activeBlockers.length > 0) {
+        const ids = recheckChildren.activeBlockers.map(c => `${c.id}(${c.reason})`).join('、')
+        this.store.saveDoc('parent_join', fresh.id, {
+          assignmentId: currentHandle.assignmentId,
+          generation: currentHandle.generation,
+          childIds: listChildTicketIds(this.store, fresh.id),
+          workspaceDir: currentHandle.workspaceDir,
+          workspaceProtected: fresh.accessMode !== 'live_read',
+          at,
+        })
+        this.store.releaseLease(fresh.id, currentHandle.assignmentId)
+        this.saveVerificationFinding(fresh.id, {
+          passed: false,
+          source: reportSource,
+          satisfied: [],
+          missing: recheckChildren.activeBlockers.map(b => `${b.id}: ${b.reason}`),
+          at,
+        })
+        this.store.updateTicketIndex({
+          ...fresh,
+          waitReason: `等待子工单全部结束: ${ids}`,
+          updatedAt: at,
+        })
+        return this.view(this.requireTicket(fresh.id))
+      }
+      if (recheckChildren.terminalBlockers.length > 0 && (this.coreTicket(fresh).follows?.length ?? 0) === 0) {
+        const ids = recheckChildren.terminalBlockers.map(c => `${c.id}(${c.reason})`).join('、')
+        this.saveVerificationFinding(fresh.id, {
+          passed: false,
+          source: reportSource,
+          satisfied: [],
+          missing: recheckChildren.terminalBlockers.map(b => `${b.id}: ${b.reason}`),
+          at,
+        })
+        return this.needsReconcile(
+          fresh.id,
+          `子工单未成功完成，阻止父工单自动结单: ${ids}`,
+          currentHandle.assignmentId,
+          currentHandle.generation,
+        )
+      }
       const mergedEvidence = [...evidence, ...(gate.evidence ?? [])]
       const tree = this.store.getDoc<AllocatedWorktree>('worktree', fresh.id)
       const finalSummary = [report.summary, gate.summary, tree ? '工作树 ' + tree.worktreePath + ' 分支 ' + tree.branchName : ''].filter(Boolean).join('\n')
@@ -3814,6 +4194,17 @@ export class Domain {
       )
 
       if (!gate.passed) {
+        const missing = gate.missing?.length ? gate.missing : [gate.summary ?? '验收门禁未通过']
+        this.saveVerificationFinding(fresh.id, {
+          passed: false,
+          source: reportSource,
+          satisfied: gate.satisfied ?? [],
+          missing,
+          at,
+        })
+        if (gate.needsReconcile === true) {
+          return this.needsReconcile(fresh.id, finalSummary, currentHandle.assignmentId, currentHandle.generation)
+        }
         this.saveReport({
           id: reportId,
           ticketId: fresh.id,
@@ -3837,6 +4228,16 @@ export class Domain {
         } else {
           this.store.releaseLease(fresh.id, currentHandle.assignmentId)
         }
+        const core = this.coreTicket(fresh)
+        if (!canAutoRetry && core.channels[0]) {
+          this.store.enqueueOutbox({
+            id: key('gate-failed-alert', fresh.id, currentHandle.assignmentId, String(currentHandle.generation)),
+            channel: core.channels[0],
+            kind: 'notice',
+            ticketId: fresh.id,
+            text: `[验收未通过] ${fresh.id}: ${missing.join('；')}`,
+          }, true)
+        }
         this.store.updateTicketIndex({
           ...fresh,
           status: canAutoRetry ? 'queued' : 'failed',
@@ -3850,6 +4251,13 @@ export class Domain {
         return this.view(this.requireTicket(fresh.id))
       }
 
+      this.saveVerificationFinding(fresh.id, {
+        passed: true,
+        source: reportSource,
+        satisfied: gate.satisfied?.length ? gate.satisfied : [gate.summary ?? '验收门禁通过'],
+        missing: [],
+        at,
+      })
       return this.commitResult(fresh, currentHandle, report, reportId, finalSummary, mergedEvidence)
     })
   }
@@ -3857,6 +4265,9 @@ export class Domain {
   private commitResult(fresh: TicketIndexRow, currentHandle: WorkerHandleRow, report: ReportInput,
     reportId: string, finalSummary: string, mergedEvidence: readonly unknown[]): TicketView {
     const at = this.now()
+    this.store.deleteDoc('parent_join', fresh.id)
+    this.store.deleteDoc('pending_review', fresh.id)
+    this.store.deleteDoc('report_source', currentHandle.assignmentId)
     this.saveReport({
       id: reportId,
       ticketId: fresh.id,
@@ -3888,7 +4299,49 @@ export class Domain {
       checkpointAt: at,
       updatedAt: at,
     })
+    const meta = getTicketMeta(this.store, fresh.id)
+    if (meta.reviewTargetTicketId) {
+      const target = this.store.getTicketIndex(meta.reviewTargetTicketId)
+      if (target) {
+        const pending = this.store.getDoc<{ requirementsVersion?: number; artifactDigest?: string | null }>('pending_review', target.id)
+        this.store.saveDoc('ticket_review', target.id, {
+          targetTicketId: target.id,
+          reviewerTicketId: fresh.id,
+          requirementsVersion: pending?.requirementsVersion ?? target.requirementsVersion,
+          artifactDigest: pending?.artifactDigest ?? null,
+          approved: report.accepted,
+          summary: finalSummary,
+          at,
+        })
+      }
+    }
     return this.view(this.requireTicket(fresh.id))
+  }
+
+  recordReviewVerdict(input: {
+    opId: string
+    targetTicketId: string
+    reviewerTicketId?: string | null
+    requirementsVersion: number
+    artifactDigest?: string | null
+    approved: boolean
+    summary: string
+  }): TicketView {
+    requiredText(input.opId, '操作编号')
+    requiredText(input.targetTicketId, '目标工单编号')
+    return this.operation(input.opId, `review:${input.targetTicketId}`, () => {
+      const target = this.requireTicket(input.targetTicketId)
+      this.store.saveDoc('ticket_review', target.id, {
+        targetTicketId: target.id,
+        reviewerTicketId: input.reviewerTicketId ?? null,
+        requirementsVersion: input.requirementsVersion,
+        artifactDigest: input.artifactDigest ?? null,
+        approved: input.approved,
+        summary: input.summary,
+        at: this.now(),
+      })
+      return this.view(this.requireTicket(target.id))
+    })
   }
 
   dependenciesCurrent(id: string): boolean {
@@ -3906,6 +4359,17 @@ export class Domain {
   }
 
   recoverMissedAnswer(id: string, report: ReportInput): TicketView {
+    const incompleteReason = this.isIncompleteOrProgressOnlySummary(report.summary)
+    if (incompleteReason) {
+      this.saveVerificationFinding(id, {
+        passed: false,
+        source: 'missed_recovery',
+        satisfied: [],
+        missing: [incompleteReason],
+        at: this.now(),
+      })
+      return this.needsReconcile(id, incompleteReason, report.assignmentId, report.generation)
+    }
     return this.store.atomic(() => {
       const row = this.requireTicket(id)
       const handle = this.store.getWorkerHandle(row.activeAssignmentId)
@@ -3922,10 +4386,70 @@ export class Domain {
         || this.coreTicket(row).inputs.some(i=>i.kind==='trigger' && i.deliveredTo===handle.assignmentId && !i.readAt)
         || (this.store.getDoc<number>('launch_version',handle.launchAttemptId) ?? 1) !== report.requirementsVersion
       ) throw new Error('无法确认只读执行结果归属')
+      const childCheck = this.evaluateChildBlockers(row.id)
+      if (childCheck.blockers.length > 0) {
+        throw new Error(`子工单未完成，无法直接收尾: ${childCheck.blockers.map(b => b.id).join(', ')}`)
+      }
       this.store.outbox.withdraw(key('reconcile-alert', row.id, handle.assignmentId, String(handle.generation)))
+      this.saveVerificationFinding(row.id, {
+        passed: true,
+        source: 'missed_recovery',
+        satisfied: ['只读漏报补收通过'],
+        missing: [],
+        at: this.now(),
+      })
       const reportId = key('recovered-final', handle.assignmentId, report.turnId ?? String(handle.generation))
       return this.commitResult(row, handle, report, reportId, report.summary, evidenceList(report.evidence))
     })
+  }
+
+  async verifyMissedResult(
+    id: string,
+    report: ReportInput,
+    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
+  ): Promise<TicketView> {
+    const incompleteReason = this.isIncompleteOrProgressOnlySummary(report.summary)
+    if (incompleteReason) {
+      this.saveVerificationFinding(id, {
+        passed: false,
+        source: 'missed_recovery',
+        satisfied: [],
+        missing: [incompleteReason],
+        at: this.now(),
+      })
+      return this.needsReconcile(id, incompleteReason, report.assignmentId, report.generation)
+    }
+    const prepared = this.store.atomic(() => {
+      const row = this.requireTicket(id)
+      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
+      if (!handle
+        || !['running', 'needs_reconcile'].includes(row.status)
+        || row.stopTarget !== null
+        || handle.status !== 'running'
+        || this.store.getPendingAttentionForTicket(row.id)
+        || handle.assignmentId !== report.assignmentId
+        || row.activeGeneration !== report.generation
+        || handle.generation !== report.generation
+        || (report.threadId !== undefined && handle.hostSessionId !== report.threadId)
+        || (handle.hostTurnId && report.turnId && handle.hostTurnId !== report.turnId)
+        || handle.requirementsVersion !== report.requirementsVersion
+        || row.requirementsVersion !== report.requirementsVersion
+        || !this.dependenciesCurrent(id)
+        || this.coreTicket(row).undelivered.length > 0
+        || this.coreTicket(row).inputs.some(i => i.kind === 'trigger' && i.deliveredTo === handle.assignmentId && !i.readAt)
+        || (this.store.getDoc<number>('launch_version', handle.launchAttemptId) ?? 1) !== report.requirementsVersion
+      ) {
+        return { proceed: false as const, row, view: this.view(row) }
+      }
+      if (row.status === 'needs_reconcile') {
+        this.store.outbox.withdraw(key('reconcile-alert', row.id, handle.assignmentId, String(handle.generation)))
+        this.store.updateTicketIndex({ ...row, status: 'running', waitReason: null, updatedAt: this.now() })
+      }
+      this.store.saveDoc('report_source', handle.assignmentId, 'missed_recovery')
+      return this.prepareVerification(row.id, report)
+    })
+    if (!prepared.proceed || !prepared.handle) return prepared.view
+    return this.finishVerification(prepared, report, adapters)
   }
 
   async resumeVerification(id: string, adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>) {
@@ -4124,7 +4648,7 @@ export class Domain {
     if (!manager || isNoWorkspace(row.workspaceDir) || ctx.accessMode !== 'write') return ctx
     const otherWrites = this.store.listTicketIndices().filter(other =>
       other.id !== row.id && other.accessMode === 'write' &&
-      (other.status === 'queued' || holdsSlot(other)))
+      (other.status === 'queued' || this.ticketHoldsSlot(other)))
       .map(({workspaceDir,repoCommonDir}) => ({workspaceDir,repoCommonDir}))
     const existing = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
     this.store.saveDoc('prepare_workspace_started', ctx.launchAttemptId, true)
@@ -4161,13 +4685,15 @@ export class Domain {
     for (const row of this.store.listTicketIndices({ status: 'verifying' })) {
       if (!row.activeAssignmentId) continue
       const join = this.store.getDoc<{ assignmentId: string; generation: number }>('parent_join', row.id)
-      if (!join || join.assignmentId !== row.activeAssignmentId || join.generation !== row.activeGeneration) continue
-      const childIds = listChildTicketIds(this.store, row.id)
-      const hasActive = childIds.some(cid => {
-        const child = this.store.getTicketIndex(cid)
-        return Boolean(child && !TERMINAL_STATUSES.has(child.status))
-      })
-      if (!hasActive) ready.push(row.id)
+      if (join && join.assignmentId === row.activeAssignmentId && join.generation === row.activeGeneration) {
+        if (this.evaluateChildBlockers(row.id).activeBlockers.length === 0) {
+          ready.push(row.id)
+        }
+        continue
+      }
+      if (this.isReviewSettled(row)) {
+        ready.push(row.id)
+      }
     }
     return ready
   }
