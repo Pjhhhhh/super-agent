@@ -125,6 +125,15 @@ export class OutboxRelay {
     for (const [ackId, attempt] of this.attempts) {
       if (attempt.ids.some(id => transferred.has(id))) this.release(ackId, 'transferred')
     }
+    for (const [channelKey, bucket] of this.debounceIds) {
+      for (const id of ids) bucket.delete(id)
+      if (bucket.size === 0) {
+        const timer = this.debounceTimers.get(channelKey)
+        if (timer) clearTimeout(timer)
+        this.debounceTimers.delete(channelKey)
+        this.debounceIds.delete(channelKey)
+      }
+    }
   }
 
   private confirm(
@@ -176,20 +185,21 @@ export class OutboxRelay {
     } else if (proofOrLegacyStages) {
       rawStages = proofOrLegacyStages as Record<string, unknown>
     }
-    if (!proof && rawStages) {
-      assertNoStageEscalation({ kind: 'sse_ack' }, rawStages)
+    if (rawStages) {
+      assertNoStageEscalation(proof ?? { kind: 'sse_ack' }, rawStages)
     }
     let count = 0
     for (const id of ackIds) {
       const attempt = this.attempts.get(id)
       if (!attempt) {
-        ackOutboxBatchWithIsolation(
-          this.options.store,
-          { source: expectedSource, thread: clientSessionId, workspace, ids: [] },
-          id,
-          proof ?? { kind: 'sse_ack' },
-          rawStages ? { rawStages } : undefined,
-        )
+        const priorAck = this.options.store.getDoc<{ source: string; thread: string; workspace: string }>('outbox_ack', id)
+        if (priorAck && (
+          priorAck.source !== expectedSource
+          || priorAck.thread !== clientSessionId
+          || priorAck.workspace !== expectedWorkspace
+        )) {
+          throw new Error('禁止跨工作区或跨会话重放 Outbox 确认凭据')
+        }
         continue
       }
       const scope = attempt.scope

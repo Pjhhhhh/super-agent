@@ -167,7 +167,10 @@ export function ackOutboxBatchWithIsolation(
     }
   }
 
-  const pending = store.pendingOutbox(scope)
+  const idSet = scope.ids && scope.ids.length > 0 ? new Set(scope.ids) : null
+  const pending = idSet
+    ? store.pendingOutbox(scope).filter(item => idSet.has(item.id))
+    : store.pendingOutbox(scope)
   const at = new Date().toISOString()
   const stages = resolveDeliveryStagesFromProof(proof, at)
   const confirmed: OutboxRecord[] = []

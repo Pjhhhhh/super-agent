@@ -351,8 +351,16 @@ test('W4-15 三入口六向接管、任务树递归迁移、冻结防旧代派�
         targetSurface: 'codex-cli',
         targetSessionId: 'codex-1',
         ticketIds: [parent.id],
+        newModel: 'gpt-5-codex',
       }, adapters)
       assert.deepEqual(replay, crossToCodex)
+      await assert.rejects(() => domain.takeOverExecution({
+        opId: 'w4-15-cli-to-codex',
+        targetSurface: 'codex-cli',
+        targetSessionId: 'codex-1',
+        ticketIds: [parent.id],
+        newModel: 'other-model',
+      }, adapters), /opId/)
 
       const newChildAfter = domain.spawnChildTicket({
         opId: 'w4-15-after-child',

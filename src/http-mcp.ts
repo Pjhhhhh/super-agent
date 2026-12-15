@@ -26,6 +26,8 @@ import {
   parseExecutionPoolKey,
   parseGitDeliveryMode,
   parsePoolKey,
+  parseReviewVerdict,
+  parseTakeoverReviewConflictDecision,
   parseTokenUsage,
   POOL_KEYS,
   resolveEffectiveExecutionPool,
@@ -44,6 +46,7 @@ import {
   type PoolKey,
   type RateLimitEvidenceProvider,
   type ReasoningEffort,
+  type ReviewReportPayload,
   type RouterSessionView,
   type TaskInput,
   type TicketStatus,
@@ -308,6 +311,7 @@ const ROUTER_TOOLS = [
         isolateWorktree: { type: 'boolean' },
         reviewRequired: { type: 'boolean' },
         reviewTargetTicketId: { type: 'string' },
+        targetPool: { type: 'string', enum: ['agy-cli', 'codex-cli'] },
         priority: { type: 'integer' },
         budgetTokens: { type: 'integer', minimum: 1 },
         complexity: { type: 'string', enum: ['simple', 'standard', 'complex'] },
@@ -351,6 +355,7 @@ const ROUTER_TOOLS = [
         scope: { type: 'string', enum: ['ticket', 'project', 'pool'] },
         sourcePool: { type: 'string', enum: ['agy-cli', 'codex-cli'] },
         workspace: { type: 'string' },
+        allowAllWorkspaces: { type: 'boolean' },
         foregroundRevision: { type: 'integer', minimum: 0 },
         newModel: { type: 'string' },
         newReasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
@@ -373,6 +378,7 @@ const ROUTER_TOOLS = [
         attentionId: { type: 'string' },
         allow: { type: 'boolean' },
         scope: { type: 'string', enum: ['once'] },
+        decision: { type: 'string', enum: ['reassign', 'keep_original', 'keep_paused'] },
         reply: { type: 'string' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
@@ -486,6 +492,17 @@ const WORKER_TOOLS = [
         turnId: { type: 'string' },
         evidence: {},
         tokenUsage: { type: 'object' },
+        reviewVerdict: {
+          type: 'object',
+          required: ['verdict', 'targetTicketId'],
+          properties: {
+            verdict: { type: 'string', enum: ['approved', 'changes_requested', 'rejected', 'inconclusive'] },
+            targetTicketId: { type: 'string' },
+            targetRequirementsVersion: { type: 'integer', minimum: 1 },
+            targetArtifactDigest: { type: 'string' },
+            summary: { type: 'string' },
+          },
+        },
       },
     },
   },
@@ -1588,6 +1605,20 @@ export class CoordinatorServer {
       t.status === 'pause_requested' || t.status === 'cancel_requested' || (t.status === 'needs_reconcile' && t.stopTarget === 'cancelled'))) {
       runs.push(this.scheduleControls())
     }
+    for (const parentId of this.domain.listReadyWaitingParents()) {
+      const parentRow = this.domain.store.getTicketIndex(parentId)
+      const parentHandle = parentRow ? this.domain.store.getWorkerHandle(parentRow.activeAssignmentId) : undefined
+      if (!parentRow || parentRow.status !== 'verifying' || !parentHandle || parentHandle.generation !== parentRow.activeGeneration) {
+        continue
+      }
+      runs.push(this.verifyResult(
+        parentRow.id,
+        parentHandle.assignmentId,
+        parentHandle.generation,
+        'verifying',
+        () => this.domain.resumeVerification(parentRow.id, this.adapters),
+      ))
+    }
     if (!runs.length) return { scheduled: true as const }
     return Promise.race([
       Promise.allSettled(runs).then(() => ({ scheduled: true as const })),
@@ -2570,6 +2601,45 @@ export class CoordinatorServer {
     }
   }
 
+  private parseTakeoverScope(rawScope: unknown): 'ticket' | 'project' | 'pool' | undefined {
+    if (rawScope === undefined) return undefined
+    if (rawScope === 'ticket' || rawScope === 'project' || rawScope === 'pool') return rawScope
+    throw new Error(`接管范围 scope 无效：${String(rawScope)}`)
+  }
+
+  private parseTakeoverTicketIds(rawTicketIds: unknown, rawId: unknown): string[] | undefined {
+    let fromId: string | undefined
+    if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
+      const normalized = String(rawId).trim().toUpperCase()
+      if (!/^T-\d+$/.test(normalized)) {
+        throw new Error(`工单编号无效: ${String(rawId)}`)
+      }
+      fromId = normalized
+    }
+    if (rawTicketIds !== undefined) {
+      if (!Array.isArray(rawTicketIds)) {
+        throw new Error('ticketIds 必须为工单编号数组')
+      }
+      const normalized: string[] = []
+      const seen = new Set<string>()
+      for (const entry of rawTicketIds) {
+        if (typeof entry !== 'string' || !/^T-\d+$/i.test(entry.trim())) {
+          throw new Error(`工单编号无效: ${String(entry)}`)
+        }
+        const upper = entry.trim().toUpperCase()
+        if (!seen.has(upper)) {
+          seen.add(upper)
+          normalized.push(upper)
+        }
+      }
+      if (fromId !== undefined && (normalized.length !== 1 || normalized[0] !== fromId)) {
+        throw new Error('接管参数冲突：id 与 ticketIds 不一致')
+      }
+      return normalized
+    }
+    return fromId !== undefined ? [fromId] : undefined
+  }
+
   private async handleForeground(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!this.verifyRouterAuth(req, res)) return
     if (req.method !== 'POST') return sendJson(res, 405, { error: '前台操作需要 POST' })
@@ -2577,38 +2647,57 @@ export class CoordinatorServer {
       const body = asObj(await readJsonBody(req))
       const surface = parsePoolKey(body.surface, 'surface')
       const clientSessionId = typeof body.clientSessionId === 'string' ? body.clientSessionId.trim() : ''
-      const id = String(body.id ?? '').toUpperCase()
-      if (!clientSessionId || !/^T-\d+$/.test(id) || typeof body.workspace !== 'string' || !body.workspace.trim() ||
-          this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) throw new Error('缺少有效前台、工单或目录')
-      const workspace = this.domain.normalizeWorkspaceScope(body.workspace)
-      const ticket = this.domain.store.getTicketIndex(id)
-      const isCrossTakeover = body.action === 'takeover'
-        && (body.crossSystem === true || body.scope !== undefined || body.sourcePool !== undefined
-          || body.newModel !== undefined || (ticket && surface !== ticket.surface))
-      if (!ticket || ticket.workspaceDir !== workspace || (!isCrossTakeover && surface !== ticket.surface)) {
-        throw new Error('前台与工单范围不匹配')
+      if (!clientSessionId || typeof body.workspace !== 'string' || !body.workspace.trim() ||
+          this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) {
+        throw new Error('缺少有效前台会话或目录')
       }
+      const workspace = this.domain.normalizeWorkspaceScope(body.workspace)
+
       if (body.action === 'takeover') {
+        const scope = this.parseTakeoverScope(body.scope)
+        const ticketIds = this.parseTakeoverTicketIds(body.ticketIds, body.id)
+        if (body.allowAllWorkspaces !== undefined && typeof body.allowAllWorkspaces !== 'boolean') {
+          throw new Error('allowAllWorkspaces 必须为布尔值')
+        }
+        const singleTicket = ticketIds?.length === 1 ? this.domain.store.getTicketIndex(ticketIds[0]!) : undefined
+        const isCrossTakeover = body.crossSystem === true
+          || scope !== undefined
+          || body.sourcePool !== undefined
+          || body.newModel !== undefined
+          || body.allowAllWorkspaces === true
+          || (ticketIds !== undefined && ticketIds.length !== 1)
+          || (singleTicket !== undefined && surface !== singleTicket.surface)
         if (isCrossTakeover) {
+          if (singleTicket && singleTicket.workspaceDir !== workspace) {
+            throw new Error('前台与工单范围不匹配')
+          }
           const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId.trim() : randomUUID()
           const batch = await this.domain.takeOverExecution({
             opId,
             targetSurface: surface,
             targetSessionId: clientSessionId,
             workspace,
-            ...(body.scope === 'ticket' || body.scope === 'project' || body.scope === 'pool' ? { scope: body.scope } : {}),
-            ...(body.scope === undefined ? { ticketIds: [id] } : {}),
+            ...(scope !== undefined ? { scope } : {}),
+            ...(ticketIds !== undefined ? { ticketIds } : {}),
             ...(body.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(body.sourcePool, 'sourcePool') } : {}),
-            ...(typeof body.foregroundRevision === 'number' ? { expectedRevision: body.foregroundRevision } : {}),
-            ...(typeof body.newModel === 'string' && body.newModel.trim() ? { newModel: body.newModel.trim() } : {}),
+            ...(body.allowAllWorkspaces === true ? { allowAllWorkspaces: true } : {}),
+            ...(body.foregroundRevision !== undefined ? { expectedRevision: body.foregroundRevision as number } : {}),
+            ...(body.newModel !== undefined && body.newModel !== null ? { newModel: String(body.newModel) } : {}),
             ...(parseOptionalEffort(body.newReasoningEffort) !== undefined
               ? { newReasoningEffort: parseOptionalEffort(body.newReasoningEffort) }
               : {}),
           }, this.adapters)
+          this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
           this.drainOutbox()
           void this.scheduleDispatch()
           this.notifyChange('ticket.controlled', { takeover: batch })
           return sendJson(res, 200, batch)
+        }
+        const id = ticketIds?.[0] ?? ''
+        if (!/^T-\d+$/.test(id)) throw new Error('缺少有效工单编号')
+        const ticket = this.domain.store.getTicketIndex(id)
+        if (!ticket || ticket.workspaceDir !== workspace || surface !== ticket.surface) {
+          throw new Error('前台与工单范围不匹配')
         }
         const expected = body.foregroundRevision
         if (typeof expected !== 'number' || !Number.isSafeInteger(expected)) throw new Error('请指定前台版本')
@@ -2638,6 +2727,13 @@ export class CoordinatorServer {
             }),
           } : {}),
         })
+      }
+
+      const id = String(body.id ?? '').toUpperCase()
+      if (!/^T-\d+$/.test(id)) throw new Error('缺少有效前台、工单或目录')
+      const ticket = this.domain.store.getTicketIndex(id)
+      if (!ticket || ticket.workspaceDir !== workspace || surface !== ticket.surface) {
+        throw new Error('前台与工单范围不匹配')
       }
       this.checkForeground(id, { surface, clientSessionId }, body.foregroundRevision)
       if (body.action === 'trial') {
@@ -3285,6 +3381,28 @@ export class CoordinatorServer {
 
     if (name === 'sa_read') {
       const refStr = String(args.ref ?? '').trim()
+      const serializeOutboxItem = (rec: OutboxRecord, audit?: unknown) => {
+        const ticketId = rec.ticketId ? (this.domain.store.getTicketIndex(rec.ticketId)?.id ?? rec.ticketId) : null
+        const pendingAtt = ticketId ? this.domain.store.getPendingAttentionForTicket(ticketId) : undefined
+        return {
+          id: rec.id,
+          kind: rec.kind,
+          ticketId,
+          text: rec.text,
+          status: rec.status,
+          createdAt: rec.createdAt,
+          ...(audit !== undefined ? { updatedAt: rec.updatedAt, audit } : {}),
+          pendingAttention: pendingAtt
+            ? {
+                id: pendingAtt.id,
+                kind: pendingAtt.kind,
+                prompt: pendingAtt.prompt,
+                options: pendingAtt.options,
+                status: pendingAtt.status,
+              }
+            : null,
+        }
+      }
       if (refStr === 'outbox:pending') {
         const wsScope = session.workspaceBound && session.defaultWorkspace
           ? session.defaultWorkspace
@@ -3296,14 +3414,7 @@ export class CoordinatorServer {
               workspace: wsScope,
             })
           : this.domain.store.listOutbox('pending')
-        const items = pending.map(item => ({
-          id: item.id,
-          kind: item.kind,
-          ticketId: item.ticketId ? (this.domain.store.getTicketIndex(item.ticketId)?.id ?? item.ticketId) : null,
-          text: item.text,
-          status: item.status,
-          createdAt: item.createdAt,
-        }))
+        const items = pending.map(item => serializeOutboxItem(item))
         const payload = { ref: refStr, items, nextOffset: null }
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
       }
@@ -3315,19 +3426,16 @@ export class CoordinatorServer {
             && this.domain.normalizeWorkspaceScope(rec.channel.address.workspace) !== session.defaultWorkspace) {
           throw new Error('找不到当前工作区内的引用')
         }
+        if (session.channel && (
+          rec.channel.source !== 'local:' + session.channel.surface
+          || rec.channel.thread !== session.channel.clientSessionId
+        )) {
+          throw new Error('无权读取非当前持有窗口的 Outbox 消息')
+        }
         const audit = this.domain.store.getDoc('delivery_audit', rec.id) ?? null
         const payload = {
           ref: refStr,
-          items: [{
-            id: rec.id,
-            kind: rec.kind,
-            ticketId: rec.ticketId ? (this.domain.store.getTicketIndex(rec.ticketId)?.id ?? rec.ticketId) : null,
-            text: rec.text,
-            status: rec.status,
-            createdAt: rec.createdAt,
-            updatedAt: rec.updatedAt,
-            audit,
-          }],
+          items: [serializeOutboxItem(rec, audit)],
           nextOffset: null,
         }
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
@@ -3351,29 +3459,43 @@ export class CoordinatorServer {
       const ch = this.resolveSessionChannel(session, args)
       if (!ch) throw new Error('接管需要指定 surface 与 clientSessionId')
       const opId = typeof args.opId === 'string' && args.opId.trim() ? args.opId.trim() : randomUUID()
-      const ticketIds = Array.isArray(args.ticketIds)
-        ? args.ticketIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-        : typeof args.id === 'string' && args.id.trim()
-          ? [args.id.trim()]
-          : undefined
-      const workspace = typeof args.workspace === 'string' && args.workspace.trim()
+      const scope = this.parseTakeoverScope(args.scope)
+      const ticketIds = this.parseTakeoverTicketIds(args.ticketIds, args.id)
+      if (args.allowAllWorkspaces !== undefined && typeof args.allowAllWorkspaces !== 'boolean') {
+        throw new Error('allowAllWorkspaces 必须为布尔值')
+      }
+      if (args.workspace !== undefined && args.workspace !== null && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
+        throw new Error('工作目录 不能为空')
+      }
+      let workspace = typeof args.workspace === 'string' && args.workspace.trim()
         ? args.workspace.trim()
         : session.defaultWorkspace
+      if (session.workspaceBound && session.defaultWorkspace) {
+        if (args.allowAllWorkspaces === true) {
+          throw new Error('当前工作区绑定会话禁止跨全工作区接管')
+        }
+        if (workspace && this.domain.normalizeWorkspaceScope(workspace) !== session.defaultWorkspace) {
+          throw new Error('目标工作区与当前会话绑定目录不一致')
+        }
+        workspace = session.defaultWorkspace
+      }
       const batch = await this.domain.takeOverExecution({
         opId,
         targetSurface: ch.surface,
         targetSessionId: ch.clientSessionId,
         ...(workspace ? { workspace } : {}),
-        ...(args.scope === 'ticket' || args.scope === 'project' || args.scope === 'pool' ? { scope: args.scope } : {}),
-        ...(ticketIds ? { ticketIds } : {}),
+        ...(scope !== undefined ? { scope } : {}),
+        ...(ticketIds !== undefined ? { ticketIds } : {}),
         ...(args.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(args.sourcePool, 'sourcePool') } : {}),
-        ...(typeof args.foregroundRevision === 'number' ? { expectedRevision: args.foregroundRevision } : {}),
-        ...(typeof args.newModel === 'string' && args.newModel.trim() ? { newModel: args.newModel.trim() } : {}),
+        ...(args.allowAllWorkspaces === true ? { allowAllWorkspaces: true } : {}),
+        ...(args.foregroundRevision !== undefined ? { expectedRevision: args.foregroundRevision as number } : {}),
+        ...(args.newModel !== undefined && args.newModel !== null ? { newModel: String(args.newModel) } : {}),
         ...(parseOptionalEffort(args.newReasoningEffort) !== undefined
           ? { newReasoningEffort: parseOptionalEffort(args.newReasoningEffort) }
           : {}),
         ...(typeof args.lockNewModel === 'boolean' ? { lockNewModel: args.lockNewModel } : {}),
       }, this.adapters)
+      this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
       this.drainOutbox()
       void this.scheduleDispatch()
       this.notifyChange('ticket.controlled', { takeover: batch })
@@ -3404,6 +3526,7 @@ export class CoordinatorServer {
         ...(typeof args.reviewRequired === 'boolean' ? { reviewRequired: args.reviewRequired } : {}),
         ...(typeof args.reviewTargetTicketId === 'string' && args.reviewTargetTicketId.trim()
           ? { reviewTargetTicketId: args.reviewTargetTicketId.trim().toUpperCase() } : {}),
+        ...(args.targetPool !== undefined ? { targetPool: parseExecutionPoolKey(args.targetPool, 'targetPool') } : {}),
       })
       void this.scheduleDispatch()
       this.notifyChange('ticket.submitted', { tickets: [child] })
@@ -3485,7 +3608,7 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_resolve_attention') {
-      this.resolveSessionChannel(session, args)
+      const ch = this.resolveSessionChannel(session, args)
       const attentionId = String(args.attentionId ?? '')
       const respond = this.nativeRequests.get(attentionId)
       if (!respond && this.domain.store.getDoc('native_request',attentionId)
@@ -3493,6 +3616,9 @@ export class CoordinatorServer {
         this.domain.expireAttention(attentionId)
         throw new Error('原生审批请求已失效')
       }
+      const decision = args.decision !== undefined
+        ? parseTakeoverReviewConflictDecision(args.decision)
+        : undefined
       const resolved = this.domain.resolveAttention({
         native: !!respond,
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
@@ -3500,6 +3626,9 @@ export class CoordinatorServer {
         ...(typeof args.allow === 'boolean' ? { allow: args.allow } : {}),
         ...(args.scope === 'once' ? { scope: 'once' as const } : {}),
         ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
+        ...(decision !== undefined ? { decision } : {}),
+        ...(ch ? { callerChannel: ch } : {}),
+        ...(typeof args.foregroundRevision === 'number' ? { expectedRevision: args.foregroundRevision } : {}),
       })
       respond?.({allow:args.allow === true, ...(typeof args.reply === 'string' ? {reply:args.reply} : {})})
       const dispatch = await this.scheduleDispatch()
@@ -3642,6 +3771,36 @@ export class CoordinatorServer {
             && !Number.isSafeInteger(args.requirementsVersion)) {
           throw new Error('请明确回报已处理的 requirementsVersion，不得推定最新版')
         }
+        let reviewVerdict: ReviewReportPayload | undefined
+        if (args.reviewVerdict !== undefined) {
+          if (typeof args.reviewVerdict !== 'object' || args.reviewVerdict === null || Array.isArray(args.reviewVerdict)) {
+            throw new Error('reviewVerdict 必须为对象')
+          }
+          const rv = args.reviewVerdict as Record<string, unknown>
+          const verdict = parseReviewVerdict(rv.verdict)
+          const rawTargetId = typeof rv.targetTicketId === 'string' ? rv.targetTicketId.trim().toUpperCase() : ''
+          if (!/^T-\d+$/.test(rawTargetId)) {
+            throw new Error('reviewVerdict.targetTicketId 必须为合法工单编号')
+          }
+          if (rv.targetRequirementsVersion !== undefined
+              && (typeof rv.targetRequirementsVersion !== 'number' || !Number.isSafeInteger(rv.targetRequirementsVersion) || rv.targetRequirementsVersion < 1)) {
+            throw new Error('reviewVerdict.targetRequirementsVersion 必须为正整数')
+          }
+          if (rv.targetArtifactDigest !== undefined && rv.targetArtifactDigest !== null
+              && (typeof rv.targetArtifactDigest !== 'string' || !rv.targetArtifactDigest.trim())) {
+            throw new Error('reviewVerdict.targetArtifactDigest 必须为非空字符串')
+          }
+          if (rv.summary !== undefined && typeof rv.summary !== 'string') {
+            throw new Error('reviewVerdict.summary 必须为字符串')
+          }
+          reviewVerdict = {
+            verdict,
+            targetTicketId: rawTargetId,
+            ...(typeof rv.targetRequirementsVersion === 'number' ? { targetRequirementsVersion: rv.targetRequirementsVersion } : {}),
+            ...(typeof rv.targetArtifactDigest === 'string' ? { targetArtifactDigest: rv.targetArtifactDigest.trim() } : rv.targetArtifactDigest === null ? { targetArtifactDigest: null } : {}),
+            ...(typeof rv.summary === 'string' ? { summary: rv.summary } : {}),
+          }
+        }
         const reportInput: ReportInput = {
           assignmentId: tokenRecord.assignmentId,
           generation: tokenRecord.generation,
@@ -3651,6 +3810,7 @@ export class CoordinatorServer {
           summary: String(args.summary ?? ''),
           accepted: args.accepted === true,
           ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
+          ...(reviewVerdict ? { reviewVerdict } : {}),
         }
         const prepared = this.domain.prepareVerification(tokenRecord.ticketId, reportInput)
         let view = prepared.view

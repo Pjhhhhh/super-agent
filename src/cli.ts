@@ -15,6 +15,7 @@ import {
   parseAutoRouteMode,
   parseExecutionPoolKey,
   parsePoolKey,
+  parseTakeoverReviewConflictDecision,
   poolSupportsNoWorkspace,
   resolveDefaultExecutionPool,
   resolveSurfaceAutoRoute,
@@ -94,6 +95,8 @@ const BOOLEAN_FLAGS = new Set([
   '--reset',
   '--bot',
   '--context',
+  '--cross-system',
+  '--allow-all-workspaces',
   '--help',
   '-h',
 ])
@@ -145,12 +148,20 @@ const VALUE_FLAGS = new Set([
   '--explain',
   '--to-home',
   '--scope',
+  '--tickets',
+  '--source-pool',
+  '--target-pool',
+  '--model',
+  '--effort',
+  '--new-model',
+  '--new-effort',
   '--expires',
   '--max-trials',
   '--sources',
   '--id',
   '--answer',
   '--progress',
+  '--decision',
 ])
 
 function parseCliArgs(args: readonly string[]): ParsedCliArgs {
@@ -1074,16 +1085,31 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
     const clientSessionId = parsed.flags.get('--session')?.trim()
     const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
-    const id = parsed.positionals[0]
-    if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
+    const id = parsed.positionals[0]?.trim()
+    const scope = parsed.flags.get('--scope')?.trim()
+    if (scope !== undefined && scope !== 'ticket' && scope !== 'project' && scope !== 'pool') {
+      throw new Error(`接管范围 --scope 无效：${scope}`)
+    }
+    const rawTicketsFlag = parsed.flags.get('--tickets')
+    const ticketIds = rawTicketsFlag !== undefined
+      ? (rawTicketsFlag.trim() === '' ? [] : rawTicketsFlag.split(',').map(v => v.trim()))
+      : undefined
+    if (command === 'trial') {
+      if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
+    } else {
+      if (!clientSessionId) throw new Error('请指定 --session')
+      if (scope !== 'project' && scope !== 'pool' && !id && ticketIds === undefined) {
+        throw new Error('请指定工单或 --tickets')
+      }
+    }
     const foregroundRevision = parsed.flags.get('--revision') !== undefined
       ? parseIntFlag(parsed.flags.get('--revision') ?? '', '--revision', { min: 0 })
       : undefined
-    const scope = parsed.flags.get('--scope')?.trim()
     const sourcePool = parsed.flags.get('--source-pool')?.trim()
+    const allowAllWorkspaces = parsed.booleans.has('--allow-all-workspaces')
     const newModel = parsed.flags.get('--new-model')?.trim()
     const newReasoningEffort = parsed.flags.get('--new-effort')?.trim()
-    const crossSystem = parsed.booleans.has('--cross-system') || Boolean(scope || sourcePool || newModel)
+    const crossSystem = parsed.booleans.has('--cross-system') || Boolean(scope || sourcePool || newModel || ticketIds)
     const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
     const preauthId = parsed.flags.get('--preauth')?.trim()
     const reportRef = parsed.flags.get('--report')
@@ -1095,13 +1121,16 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conn.authToken },
       body: JSON.stringify({
-        id, surface, workspace, clientSessionId,
+        ...(id ? { id } : {}),
+        ...(ticketIds !== undefined ? { ticketIds } : {}),
+        surface, workspace, clientSessionId,
         ...(foregroundRevision !== undefined ? { foregroundRevision } : {}),
         action: command, authorized,
         ...(preauthId ? { preauthId } : {}),
         ...(crossSystem ? { crossSystem: true } : {}),
         ...(scope ? { scope } : {}),
         ...(sourcePool ? { sourcePool } : {}),
+        ...(allowAllWorkspaces ? { allowAllWorkspaces: true } : {}),
         ...(newModel ? { newModel } : {}),
         ...(newReasoningEffort ? { newReasoningEffort } : {}),
         reportRef, instructions, opId: randomUUID(),
@@ -1313,12 +1342,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const deny = parsed.booleans.has('--deny')
     if (allow && deny) throw new Error('--allow 与 --deny 不能同时使用')
     const reply = parsed.flags.get('--reply')
+    const decisionRaw = parsed.flags.get('--decision')
+    const decision = decisionRaw !== undefined ? parseTakeoverReviewConflictDecision(decisionRaw) : undefined
     const result = await callRouterMcpTool(conn, 'sa_resolve_attention', {
       ...foreground(),
       opId: randomUUID(),
       attentionId,
       ...(allow || deny ? { allow } : {}),
       ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
+      ...(decision !== undefined ? { decision } : {}),
       ...(reply !== undefined ? { reply } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)

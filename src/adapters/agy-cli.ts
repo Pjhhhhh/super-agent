@@ -1,10 +1,13 @@
 /** @author Pjh */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
 import {
+  extractWorkerInputTags,
+  formatWorkerInputEnvelope,
   isNoWorkspace,
+  matchesWorkerInputIdentity,
   parseTokenUsage,
   type AccessMode,
   type AttentionKind,
@@ -1157,10 +1160,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (!stdin || stdin.destroyed || stdin.writableEnded) {
       return { attemptId, accepted: false, reason: 'AGY CLI 会话标准输入已关闭' }
     }
-    const mergedText = batch.map(item => {
-      const version = item.requirementsVersion === undefined ? '' : ' requirementsVersion=' + item.requirementsVersion
-      return `[${item.kind}${version} ${item.ref}] ${item.text}`
-    }).join('\n\n')
+    const mergedText = batch.map(item => formatWorkerInputEnvelope(item, handle)).join('\n\n')
     const nextTurnNum = session.turnSeq + 1
     this.startAsyncPrompt(session, mergedText)
     return {
@@ -1258,14 +1258,49 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const transcriptPath = join(this.transcriptBrainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
     if (!existsSync(transcriptPath)) return 'unknown'
     let raw = ''
+    let mtimeMs = 0
     try {
+      const stat = statSync(transcriptPath)
+      mtimeMs = stat.mtimeMs
       raw = readFileSync(transcriptPath, 'utf8')
     } catch {
       return 'unknown'
     }
     const needle = input.text.trim()
-    if (!needle) return 'unknown'
-    if (raw.includes(needle) || (input.ref && raw.includes(input.ref))) return 'found'
+    if (!needle && !input.id) return 'unknown'
+    const collectStrings = (value: unknown, depth = 0): string[] => {
+      if (depth > 6 || value === null || value === undefined) return []
+      if (typeof value === 'string') return [value]
+      if (Array.isArray(value)) return value.flatMap(item => collectStrings(item, depth + 1))
+      if (typeof value === 'object') {
+        return Object.values(value as Record<string, unknown>).flatMap(v => collectStrings(v, depth + 1))
+      }
+      return []
+    }
+    let corruptedLines = 0
+    let sawUntaggedSameText = false
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        corruptedLines++
+        continue
+      }
+      const lineText = collectStrings(parsed).join('\n')
+      if (!lineText) continue
+      if (matchesWorkerInputIdentity(lineText, input, handle)) return 'found'
+      if (extractWorkerInputTags(lineText).length === 0 && needle && lineText.includes(needle)) {
+        sawUntaggedSameText = true
+      }
+    }
+    if (corruptedLines > 0) return 'unknown'
+    if (input.sentAt) {
+      const sentMs = Date.parse(input.sentAt)
+      if (Number.isFinite(sentMs) && mtimeMs + 50 < sentMs) return 'unknown'
+    }
+    if (sawUntaggedSameText) return 'unknown'
     return 'missing'
   }
 

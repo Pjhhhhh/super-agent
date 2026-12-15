@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import {
+  formatWorkerInputEnvelope,
   parseTokenUsage,
   type AccessMode,
   type AttentionKind,
@@ -555,15 +556,15 @@ function buildWorkerDeveloperInstructions(
   ].join('\n')
 }
 
-function formatWorkerInputBatch(batch: readonly WorkerInput[]): CodexUserInputText[] {
-  return batch.map(item => {
-    const versionTag = item.requirementsVersion !== undefined ? ` requirementsVersion=${item.requirementsVersion}` : ''
-    return {
-      type: 'text',
-      text: `[${item.kind}${versionTag} ${item.ref}]\n${item.text}`,
-      text_elements: [],
-    }
-  })
+function formatWorkerInputBatch(
+  batch: readonly WorkerInput[],
+  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
+): CodexUserInputText[] {
+  return batch.map(item => ({
+    type: 'text',
+    text: formatWorkerInputEnvelope(item, handle),
+    text_elements: [],
+  }))
 }
 
 function extractApprovalSummary(
@@ -1614,7 +1615,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
 
     await this.ensureConnected()
-    const input = formatWorkerInputBatch(batch)
+    const input = formatWorkerInputBatch(batch, handle)
     const expectedTurnId = session?.activeTurnId ?? handle.hostTurnId ?? null
 
     if (!expectedTurnId || session?.stopped) return {attemptId, accepted:false}
@@ -1843,7 +1844,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     handle: WorkerHandle,
     input: WorkerInput,
   ): 'found' | 'missing' | 'unknown' {
-    return hasCodexInputInHistory(handle.hostSessionId, input.text, this.codexHome)
+    return hasCodexInputInHistory(handle.hostSessionId, { input, handle }, this.codexHome)
   }
 
   collectMissedResult(

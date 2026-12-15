@@ -28,6 +28,8 @@ import {
   parseExecutionPoolKey,
   parseGitDeliveryMode,
   parsePoolKey,
+  parseReviewVerdict,
+  parseTakeoverReviewConflictDecision,
   poolSupportsNoWorkspace,
   resolveDefaultExecutionPool,
   resolveEffectiveExecutionPool,
@@ -64,11 +66,16 @@ import {
   type ReadPage,
   type ReasoningEffort,
   type RetainedServiceRecord,
+  type ReviewReportPayload,
   type ReviewStatus,
+  type ReviewVerdict,
   type RoleModel,
   type StopState,
+  type SurfaceKey,
   type TakeoverBatchResult,
   type TakeoverItemResult,
+  type TakeoverMigrationState,
+  type TakeoverReviewConflictDecision,
   type TakeoverScope,
   type TaskInput,
   type TicketStatus,
@@ -92,6 +99,7 @@ import {
   listChildTicketIds,
   normalizePriority,
   saveTicketMeta,
+  type TicketSchedulingMeta,
 } from './subtasks.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
@@ -142,6 +150,72 @@ interface RequirementRecord {
   readonly text: string
 }
 
+type TakeoverMigrationPhase = 'stopping' | 'stopped'
+
+interface TakeoverMigrationDoc {
+  readonly opId: string
+  readonly ticketId: string
+  readonly rootId: string
+  readonly fromSurface: PoolKey
+  readonly fromPool: ExecutionPoolKey
+  readonly fromSessionId: string
+  readonly targetSurface: SurfaceKey
+  readonly targetPool: ExecutionPoolKey
+  readonly targetSessionId: string
+  readonly phase: TakeoverMigrationPhase
+  readonly frozen: boolean
+  readonly originalStatus: TicketStatus
+  readonly isReviewConflict: boolean
+  readonly newModel?: string | null
+  readonly newReasoningEffort?: ReasoningEffort | null
+  readonly lockNewModel?: boolean
+  readonly startedAt: string
+  readonly updatedAt: string
+}
+
+interface TakeoverOpDoc {
+  readonly opId: string
+  readonly fingerprint: string
+  readonly status: 'in_progress' | 'completed' | 'failed'
+  readonly result?: TakeoverBatchResult
+  readonly error?: string
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+interface TakeoverReviewConflictDoc {
+  readonly attentionId: string
+  readonly ticketId: string
+  readonly opId: string
+  readonly fromPool: ExecutionPoolKey
+  readonly targetSurface: SurfaceKey
+  readonly targetPool: ExecutionPoolKey
+  readonly targetSessionId: string
+  readonly reviewTargetTicketId: string | null
+  readonly newModel?: string | null
+  readonly newReasoningEffort?: ReasoningEffort | null
+  readonly lockNewModel?: boolean
+  readonly status: 'pending' | 'resolved' | 'withdrawn'
+  readonly decision?: TakeoverReviewConflictDecision
+  readonly createdAt: string
+  readonly resolvedAt?: string | null
+}
+
+interface MigrationCheckpointDoc {
+  readonly opId: string
+  readonly fromSurface: PoolKey
+  readonly fromPool: ExecutionPoolKey
+  readonly toSurface: SurfaceKey
+  readonly toPool: ExecutionPoolKey
+  readonly previousAssignmentId: string | null
+  readonly previousGeneration: number
+  readonly summary: string | null
+  readonly latestReportId: string | null
+  readonly worktreeDir: string | null
+  readonly dirtyHint: string | null
+  readonly at: string
+}
+
 export interface ReportInput {
   readonly assignmentId: string
   readonly generation: number
@@ -151,6 +225,7 @@ export interface ReportInput {
   readonly summary: string
   readonly evidence?: unknown
   readonly accepted: boolean
+  readonly reviewVerdict?: ReviewReportPayload
 }
 
 interface ReportRecord {
@@ -309,6 +384,7 @@ export class Domain {
   private onWorkerHandleSaved?: (handle: WorkerHandle) => void
   private onGenerationEnded?: (assignmentId: string, generation: number) => void
   private readonly rateLimitEvidence?: RateLimitEvidenceProvider
+  private readonly activeTakeoverOps = new Map<string, Promise<TakeoverBatchResult>>()
   private readonly manualPoolBackoff = new Map<PoolKey, number>()
   private settings: HostRoutingSettings
   private policy: Policy
@@ -747,6 +823,7 @@ export class Domain {
   }
 
   private blockedReason(row: TicketIndexRow): string | null {
+    if (this.isMigrationFrozen(row.id)) return '正在执行体系迁移中，冻结期间禁止派发'
     for (const depId of row.dependencies) {
       const upstream = this.requireTicket(depId)
       if (upstream.status !== 'completed' || !upstream.latestReportId) {
@@ -865,6 +942,8 @@ export class Domain {
   ): {
     readonly reviewRequired: boolean
     readonly reviewStatus: ReviewStatus
+    readonly reviewVerdict: ReviewVerdict | null
+    readonly reviewerTicketId: string | null
     readonly reviewedRequirementsVersion: number | null
     readonly reviewedArtifactDigest: string | null
   } {
@@ -873,23 +952,47 @@ export class Domain {
       return {
         reviewRequired: false,
         reviewStatus: 'not_required',
+        reviewVerdict: null,
+        reviewerTicketId: null,
         reviewedRequirementsVersion: null,
         reviewedArtifactDigest: null,
       }
     }
     const review = this.store.getDoc<{
+      targetTicketId?: string
+      reviewerTicketId?: string | null
       requirementsVersion: number
       artifactDigest?: string | null
-      approved: boolean
+      verdict?: ReviewVerdict
+      approved?: boolean
     }>('ticket_review', row.id)
-    if (!review) {
+    if (!review || (review.targetTicketId && review.targetTicketId !== row.id)) {
       return {
         reviewRequired: true,
         reviewStatus: 'pending_review',
+        reviewVerdict: null,
+        reviewerTicketId: null,
         reviewedRequirementsVersion: null,
         reviewedArtifactDigest: null,
       }
     }
+    if (review.reviewerTicketId) {
+      const reviewer = this.store.getTicketIndex(review.reviewerTicketId)
+      const reviewerMeta = reviewer ? getTicketMeta(this.store, reviewer.id) : undefined
+      if (!reviewer || reviewer.role !== 'reviewer' || reviewerMeta?.reviewTargetTicketId !== row.id) {
+        return {
+          reviewRequired: true,
+          reviewStatus: 'pending_review',
+          reviewVerdict: null,
+          reviewerTicketId: null,
+          reviewedRequirementsVersion: null,
+          reviewedArtifactDigest: null,
+        }
+      }
+    }
+    const verdict: ReviewVerdict = review.verdict
+      ? parseReviewVerdict(review.verdict)
+      : (review.approved === true ? 'approved' : 'rejected')
     const pending = this.store.getDoc<{ artifactDigest?: string | null }>('pending_review', row.id)
     const digest = currentArtifactDigest
       ?? (row.accessMode !== 'live_read' ? this.workspaces?.currentCommit(row.workspaceDir) : undefined)
@@ -897,18 +1000,22 @@ export class Domain {
       ?? null
     if (
       review.requirementsVersion !== row.requirementsVersion
-      || (digest && review.artifactDigest && review.artifactDigest !== digest)
+      || (digest && (!review.artifactDigest || review.artifactDigest !== digest))
     ) {
       return {
         reviewRequired: true,
         reviewStatus: 'stale',
+        reviewVerdict: verdict,
+        reviewerTicketId: review.reviewerTicketId ?? null,
         reviewedRequirementsVersion: review.requirementsVersion,
         reviewedArtifactDigest: review.artifactDigest ?? null,
       }
     }
     return {
       reviewRequired: true,
-      reviewStatus: review.approved ? 'approved' : 'rejected',
+      reviewStatus: verdict,
+      reviewVerdict: verdict,
+      reviewerTicketId: review.reviewerTicketId ?? null,
       reviewedRequirementsVersion: review.requirementsVersion,
       reviewedArtifactDigest: review.artifactDigest ?? null,
     }
@@ -925,7 +1032,7 @@ export class Domain {
       return false
     }
     const state = this.evaluateReviewState(row)
-    return state.reviewStatus === 'approved' || state.reviewStatus === 'rejected'
+    return state.reviewStatus === 'approved' || state.reviewStatus === 'changes_requested' || state.reviewStatus === 'rejected'
   }
 
   private computeDeliveryStage(row: TicketIndexRow, reviewStatus: ReviewStatus): DeliveryStage {
@@ -940,7 +1047,9 @@ export class Domain {
           return 'pending_delivery'
         }
       }
-      if (reviewStatus === 'pending_review' || reviewStatus === 'stale') return 'pending_review'
+      if (reviewStatus === 'pending_review' || reviewStatus === 'stale' || reviewStatus === 'inconclusive') {
+        return 'pending_review'
+      }
     }
     return 'working'
   }
@@ -961,19 +1070,40 @@ export class Domain {
 
   private getStoredInputDeliveries(
     ticketId: string,
-  ): Array<InputDeliveryView & { inFlightAttemptId?: string | null }> {
-    return this.store.getDoc<Array<InputDeliveryView & { inFlightAttemptId?: string | null }>>('input_delivery', ticketId) ?? []
+  ): Array<InputDeliveryView & {
+    inFlightAttemptId?: string | null
+    assignmentId?: string | null
+    generation?: number | null
+    sentAt?: string | null
+  }> {
+    return this.store.getDoc<Array<InputDeliveryView & {
+      inFlightAttemptId?: string | null
+      assignmentId?: string | null
+      generation?: number | null
+      sentAt?: string | null
+    }>>('input_delivery', ticketId) ?? []
   }
 
   private saveStoredInputDeliveries(
     ticketId: string,
-    records: readonly (InputDeliveryView & { inFlightAttemptId?: string | null })[],
+    records: readonly (InputDeliveryView & {
+      inFlightAttemptId?: string | null
+      assignmentId?: string | null
+      generation?: number | null
+      sentAt?: string | null
+    })[],
   ): void {
     this.store.saveDoc('input_delivery', ticketId, records)
   }
 
   private publicInputDeliveries(ticketId: string): InputDeliveryView[] {
-    return this.getStoredInputDeliveries(ticketId).map(({ inFlightAttemptId: _unused, ...rest }) => rest)
+    return this.getStoredInputDeliveries(ticketId).map(({
+      inFlightAttemptId: _unusedInFlight,
+      assignmentId: _unusedAssignment,
+      generation: _unusedGeneration,
+      sentAt: _unusedSentAt,
+      ...rest
+    }) => rest)
   }
 
   private getRetainedServices(ticketId: string): RetainedServiceRecord[] {
@@ -1113,6 +1243,8 @@ export class Domain {
           ...(rev.reviewRequired ? {
             reviewRequired: true,
             reviewStatus: rev.reviewStatus,
+            reviewVerdict: rev.reviewVerdict,
+            reviewerTicketId: rev.reviewerTicketId,
             reviewedRequirementsVersion: rev.reviewedRequirementsVersion,
             reviewedArtifactDigest: rev.reviewedArtifactDigest,
           } : {}),
@@ -1126,7 +1258,7 @@ export class Domain {
       ...(this.getRetainedServices(row.id).length > 0 ? { retainedServices: this.getRetainedServices(row.id) } : {}),
       ...(this.publicInputDeliveries(row.id).length > 0 ? { inputDeliveries: this.publicInputDeliveries(row.id) } : {}),
       ...(meta.explicitPool ? { explicitPool: meta.explicitPool } : {}),
-      ...(this.store.getDoc<{ frozen?: boolean }>('takeover_migration', row.id)?.frozen === true ? { migrationFrozen: true } : {}),
+      ...(this.isMigrationFrozen(row.id) ? { migrationFrozen: true } : {}),
       tokenUsage,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
@@ -1333,6 +1465,8 @@ export class Domain {
             ...(rev.reviewRequired ? {
               reviewRequired: true,
               reviewStatus: rev.reviewStatus,
+              reviewVerdict: rev.reviewVerdict,
+              reviewerTicketId: rev.reviewerTicketId,
               reviewedRequirementsVersion: rev.reviewedRequirementsVersion,
               reviewedArtifactDigest: rev.reviewedArtifactDigest,
             } : {}),
@@ -1346,7 +1480,7 @@ export class Domain {
         ...(this.getRetainedServices(row.id).length > 0 ? { retainedServices: this.getRetainedServices(row.id) } : {}),
         ...(this.publicInputDeliveries(row.id).length > 0 ? { inputDeliveries: this.publicInputDeliveries(row.id) } : {}),
         ...(meta.explicitPool ? { explicitPool: meta.explicitPool } : {}),
-        ...(this.store.getDoc<{ frozen?: boolean }>('takeover_migration', row.id)?.frozen === true ? { migrationFrozen: true } : {}),
+        ...(this.isMigrationFrozen(row.id) ? { migrationFrozen: true } : {}),
         tokenUsage,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
@@ -1874,9 +2008,14 @@ export class Domain {
     for (const parentRow of this.store.listTicketIndices({ status: 'verifying' })) {
       if (parentRow.id === candidate.id) continue
       const join = this.store.getDoc<{ workspaceDir?: string; workspaceProtected?: boolean }>('parent_join', parentRow.id)
-      if (!join?.workspaceProtected || !join.workspaceDir) continue
-      if (overlaps(join.workspaceDir) && !isDescendantOf(this.store, candidate.id, parentRow.id)) {
+      if (join?.workspaceProtected && join.workspaceDir && overlaps(join.workspaceDir) && !isDescendantOf(this.store, candidate.id, parentRow.id)) {
         return false
+      }
+      if (candidate.accessMode !== 'live_read') {
+        const pendingReview = this.store.getDoc<{ workspaceDir?: string; workspaceProtected?: boolean }>('pending_review', parentRow.id)
+        if (pendingReview?.workspaceProtected && pendingReview.workspaceDir && overlaps(pendingReview.workspaceDir)) {
+          return false
+        }
       }
     }
     const activeOnWorkspace = currentLeases.filter(lease => overlaps(lease.workspaceDir) && lease.ticketId !== candidate.id)
@@ -2026,7 +2165,7 @@ export class Domain {
     requiredText(input.title, '子工单标题')
     requiredText(input.instructions, '子工单要求')
     const parentRow = this.requireTicket(input.parentTicketId)
-    if (this.store.getDoc<{ frozen?: boolean }>('takeover_migration', parentRow.id)?.frozen === true) {
+    if (this.isMigrationFrozen(parentRow.id)) {
       throw new Error(`工单 ${parentRow.id} 正在执行体系迁移中，冻结期间禁止旧代派生子工单`)
     }
     const accessMode = parseAccessMode(input.mode ?? parentRow.accessMode)
@@ -2046,7 +2185,7 @@ export class Domain {
     const childId = this.operation(input.opId, `spawn-child:${parentRow.id}`, () => {
       const freshParent = this.requireTicket(parentRow.id)
       this.assertNotAssessment(freshParent.id)
-      if (this.store.getDoc<{ frozen?: boolean }>('takeover_migration', freshParent.id)?.frozen === true) {
+      if (this.isMigrationFrozen(freshParent.id)) {
         throw new Error(`工单 ${freshParent.id} 正在执行体系迁移中，冻结期间禁止旧代派生子工单`)
       }
       if (waitingForThreads(freshParent)) {
@@ -2152,14 +2291,39 @@ export class Domain {
 
   private buildLaunchInstructions(row: TicketIndexRow, dependencyReports: Record<string, string>): string {
     const base = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
+    const meta = getTicketMeta(this.store, row.id)
+    const parts = [base]
+    if (meta.reviewTargetTicketId) {
+      const target = this.store.getTicketIndex(meta.reviewTargetTicketId)
+      const pending = target ? this.store.getDoc<{ requirementsVersion?: number; artifactDigest?: string | null }>('pending_review', target.id) : undefined
+      const digest = pending?.artifactDigest ?? (target && target.accessMode !== 'live_read' ? this.workspaces?.currentCommit(target.workspaceDir) : undefined) ?? null
+      parts.push([
+        '[复核契约]',
+        `当前工单为目标 ${meta.reviewTargetTicketId} 的独立 Reviewer。`,
+        `sa_worker_report.accepted=true 仅表示你完成了审查工作；必须同时提交结构化 reviewVerdict: { verdict: 'approved' | 'changes_requested' | 'rejected' | 'inconclusive', targetTicketId: '${meta.reviewTargetTicketId}', targetRequirementsVersion: ${pending?.requirementsVersion ?? target?.requirementsVersion ?? 1}${digest ? `, targetArtifactDigest: '${digest}'` : ''}, summary }。`,
+      ].join('\n'))
+    }
     const deps = Object.entries(dependencyReports)
-    if (!deps.length) return scanAndRedactSecrets(base).redacted
-    const lines = deps.map(([depId, repRef]) => {
-      const repId = repRef.startsWith('report:') ? repRef.slice('report:'.length) : repRef
-      const summary = this.getReport(repId)?.summary
-      return summary ? `- ${depId} (${repRef}): ${bounded(summary, 1200)}` : `- ${depId}: ${repRef}`
-    }).join('\n')
-    return scanAndRedactSecrets(`${base}\n\n[前置依赖产物]\n${lines}`).redacted
+    if (deps.length) {
+      const lines = deps.map(([depId, repRef]) => {
+        const repId = repRef.startsWith('report:') ? repRef.slice('report:'.length) : repRef
+        const summary = this.getReport(repId)?.summary
+        return summary ? `- ${depId} (${repRef}): ${bounded(summary, 1200)}` : `- ${depId}: ${repRef}`
+      }).join('\n')
+      parts.push(`[前置依赖产物]\n${lines}`)
+    }
+    const checkpoint = this.store.getDoc<MigrationCheckpointDoc>('migration_checkpoint', row.id)
+    if (checkpoint) {
+      parts.push([
+        '[迁移检查点]',
+        `本工单已从 ${checkpoint.fromPool} 安全迁移至 ${checkpoint.toPool}（原执行代次 gen=${checkpoint.previousGeneration}）。`,
+        ...(checkpoint.summary ? [`上一代检查点/进度摘要: ${bounded(checkpoint.summary, 1200)}`] : []),
+        ...(checkpoint.latestReportId ? [`上一代报告引用: ${checkpoint.latestReportId}`] : []),
+        ...(checkpoint.dirtyHint ? [checkpoint.dirtyHint] : []),
+        '请基于既有进展与工作区现状继续完成任务，避免重复已验证完成的工作。',
+      ].join('\n'))
+    }
+    return scanAndRedactSecrets(parts.join('\n\n')).redacted
   }
 
   beginLaunch(ticketId: string): DispatchHandle | null {
@@ -2544,6 +2708,32 @@ export class Domain {
 
   async reconcileStartup(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<string[]> {
     const reconciled: string[] = []
+    for (const entry of this.store.listDocs<TakeoverMigrationDoc>('takeover_migration')) {
+      const mig = entry.value
+      const current = this.store.getTicketIndex(entry.id)
+      if (!current || TERMINAL_STATUSES.has(current.status)) {
+        this.store.deleteDoc('takeover_migration', entry.id)
+        continue
+      }
+      if (mig.phase === 'stopped') {
+        this.finalizeStoppedMigration(current.id, mig, { hadActiveRun: false, preservedVerifying: false })
+        reconciled.push(current.id)
+        continue
+      }
+      const barrier = await this.enforceMigrationStopBarrier(
+        current.id,
+        adapters,
+        mig.isReviewConflict ? 'explicit_review_conflict' : 'takeover_migration',
+      )
+      if (barrier.stopped) {
+        this.finalizeStoppedMigration(current.id, mig, {
+          hadActiveRun: barrier.hadActiveRun,
+          preservedVerifying: barrier.preservedVerifying,
+          handle: barrier.handle,
+        })
+      }
+      reconciled.push(current.id)
+    }
     for (const row of this.store.listTicketIndices({ status: 'queued' })) {
       if (row.poolKey !== 'agy-app') continue
       this.store.atomic(() => {
@@ -2651,7 +2841,10 @@ export class Domain {
         })
       }
     }
-    for (const row of this.store.listTicketIndices({ status: 'running' })) {
+    for (const row of [
+      ...this.store.listTicketIndices({ status: 'running' }),
+      ...this.store.listTicketIndices({ status: 'needs_reconcile' }),
+    ]) {
       if (this.getStoredInputDeliveries(row.id).some(d => Boolean(d.inFlightAttemptId))) {
         const changed = await this.reconcileUncertainInputs(row.id, adapters)
         if (changed) reconciled.push(row.id)
@@ -2820,6 +3013,7 @@ export class Domain {
       this.assertNotAssessment(ticketId)
       if (this.trialFor(ticketId)) throw new Error('试修仅限授权时的要求，不能追加范围')
       const row = this.requireTicket(ticketId)
+      if (this.isMigrationFrozen(row.id)) throw new Error(`工单 ${row.id} 正在执行体系迁移中，冻结期间禁止追加要求`)
       if (row.status === 'needs_reconcile' || row.stopTarget) throw new Error('需先确认当前执行状态')
       if (row.status === 'waiting' && !waitingForThreads(row)) throw new Error('请先答复原 Attention')
       if (row.status === 'cancelled' || row.status === 'cancel_requested') {
@@ -2909,6 +3103,9 @@ export class Domain {
 
       if (nextStatus === 'queued' || stopTarget === 'queued') {
         saveTicketMeta(this.store, row.id, { humanPriority: 1 })
+      }
+      if (row.status === 'verifying' || nextStatus === 'queued' || stopTarget === 'queued') {
+        this.store.deleteDoc('pending_review', row.id)
       }
       this.store.updateTicketIndex({
         ...row,
@@ -3462,6 +3659,9 @@ export class Domain {
     const ticketId = initial.id
     this.operation(opId, `control:${ticketId}:${action}`, () => {
       const row = this.requireTicket(ticketId)
+      if (this.isMigrationFrozen(row.id)) {
+        throw new Error(`工单 ${row.id} 正在执行体系迁移中，冻结期间禁止执行控制操作`)
+      }
       const activeHandle = this.activeHandle(row)
       if (row.status === 'needs_reconcile') {
         if (action === 'resume') throw new Error('执行状态待核对，无法直接恢复')
@@ -3515,7 +3715,8 @@ export class Domain {
               waitReason:'正在启动，收到执行句柄后停止并确认静默'})
             return ticketId
           }
-          this.store.releaseLease(row.id)
+          this.store.deleteDoc('takeover_migration', row.id)
+      this.store.releaseLease(row.id)
           if (row.activeAssignmentId) this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
         }
         if (activeHandle) {
@@ -3531,7 +3732,8 @@ export class Domain {
         if (target === 'cancelled') {
           this.finishAssessment(row, '')
           this.engine.stopTicket(row.coreId, '用户取消')
-          this.store.releaseLease(row.id)
+          this.store.deleteDoc('takeover_migration', row.id)
+      this.store.releaseLease(row.id)
         }
         this.store.updateTicketIndex({
           ...row,
@@ -3608,7 +3810,7 @@ export class Domain {
       ) {
         return this.view(row)
       }
-      if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused' || row.status === 'needs_reconcile') {
+      if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused' || row.status === 'needs_reconcile' || this.isMigrationFrozen(row.id)) {
         return this.view(row)
       }
       const baseReason = event.message.trim() || '宿主异步执行失败'
@@ -3661,7 +3863,7 @@ export class Domain {
   confirmInterrupted(id: string, assignmentId: string, generation: number, reason: string): TicketView {
     return this.store.atomic(() => {
       const row = this.requireTicket(id)
-      if (row.status === 'needs_reconcile') return this.view(row)
+      if (row.status === 'needs_reconcile' || this.isMigrationFrozen(row.id)) return this.view(row)
       if (row.stopTarget) return this.confirmStopped(id, assignmentId, generation)
       const handle = this.activeHandle(row)
       if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
@@ -3690,6 +3892,7 @@ export class Domain {
         || handle.generation !== input.generation
         || STOP_REQUESTED_STATUSES.has(row.status)
         || ['needs_reconcile', 'verifying'].includes(row.status)
+        || this.isMigrationFrozen(row.id)
       ) {
         return this.view(row)
       }
@@ -3773,6 +3976,7 @@ export class Domain {
         || handle.generation !== input.generation
         || (row.status !== 'running' && row.status !== 'waiting')
         || row.stopTarget !== null
+        || this.isMigrationFrozen(row.id)
       ) {
         throw new Error(`工单 ${row.id} 当前执行代次已变更，拒绝创建 Attention`)
       }
@@ -3835,6 +4039,9 @@ export class Domain {
     reply?: string
     allow?: boolean
     scope?: 'once'
+    decision?: TakeoverReviewConflictDecision
+    callerChannel?: ChannelContext
+    expectedRevision?: number
   }): TicketView {
     const attention = this.store.getAttention(input.attentionId)
     if (!attention) throw new Error(`找不到 Attention ${input.attentionId}`)
@@ -3849,6 +4056,123 @@ export class Domain {
         throw new Error(`Attention ${current.id} 状态为 ${current.status}，无法重复处理`)
       }
       const row = this.requireTicket(current.ticketId)
+      if (this.isMigrationFrozen(row.id)) {
+        throw new Error(`工单 ${row.id} 正在执行体系迁移，冻结期间禁止处理 Attention`)
+      }
+      const at = this.now()
+      if (current.kind === 'takeover_review_conflict') {
+        const conflict = this.store.getDoc<TakeoverReviewConflictDoc>('takeover_review_conflict', current.id)
+        if (!conflict || conflict.ticketId !== row.id || conflict.status !== 'pending') {
+          throw new Error('复核冲突记录已失效')
+        }
+        if (TERMINAL_STATUSES.has(row.status) || row.status !== 'paused') {
+          throw new Error(`工单 ${row.id} 当前状态为 ${row.status}，复核冲突审批已失效`)
+        }
+        if (input.callerChannel) {
+          if (input.callerChannel.surface !== row.surface || input.callerChannel.clientSessionId !== row.clientSessionId) {
+            throw new Error(`无权在非当前持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 处理复核冲突审批，请在 ${row.surface}:${row.clientSessionId} 操作`)
+          }
+        }
+        const revNow = this.store.foregroundRevision(row.id)
+        if (input.expectedRevision !== undefined && input.expectedRevision !== revNow) {
+          throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，当前 ${revNow}），请刷新后重试`)
+        }
+        const decision = this.resolveReviewConflictDecision(input)
+        this.store.saveAttention({
+          ...current,
+          status: 'resolved',
+          response: {
+            ...(input.allow !== undefined ? { allow: input.allow } : { allow: decision !== 'keep_paused' }),
+            reply: input.reply?.trim() || decision,
+          },
+          resolvedAt: at,
+        })
+        this.store.saveDoc('takeover_review_conflict', current.id, {
+          ...conflict,
+          status: 'resolved',
+          decision,
+          resolvedAt: at,
+        })
+        if (decision === 'keep_paused') {
+          this.store.updateTicketIndex({
+            ...row,
+            waitReason: '用户决定暂保持暂停，等待后续人工确认（不触发模型调用）',
+            updatedAt: at,
+          })
+          return row.id
+        }
+        const meta = getTicketMeta(this.store, row.id)
+        const targetPool = decision === 'reassign' ? conflict.targetPool : conflict.fromPool
+        if (decision === 'reassign') {
+          const previousModelLock = meta.specifiedModel || meta.modelLocked
+            ? {
+                poolKey: conflict.fromPool,
+                model: meta.specifiedModel ?? null,
+                reasoningEffort: meta.specifiedReasoningEffort ?? null,
+                replacedAt: at,
+              }
+            : meta.previousModelLock ?? null
+          saveTicketMeta(this.store, row.id, {
+            explicitPool: null,
+            explicitOldPoolReauthorizedAt: null,
+            previousModelLock,
+            ...(conflict.newModel?.trim()
+              ? {
+                  specifiedModel: conflict.newModel.trim(),
+                  specifiedProvider: null,
+                  specifiedReasoningEffort: conflict.newReasoningEffort ?? null,
+                  modelLocked: conflict.lockNewModel !== false,
+                }
+              : {
+                  specifiedModel: null,
+                  specifiedProvider: null,
+                  specifiedReasoningEffort: null,
+                  modelLocked: false,
+                }),
+          })
+          this.store.transferTicketForeground({
+            ticketId: row.id,
+            targetSurface: row.surface,
+            targetPool: conflict.targetPool,
+            targetSessionId: row.clientSessionId,
+            allowCrossSurface: true,
+          })
+        } else {
+          saveTicketMeta(this.store, row.id, {
+            explicitPool: conflict.fromPool,
+            explicitOldPoolReauthorizedAt: at,
+            humanPriority: 1,
+          })
+        }
+        const freshRow = this.requireTicket(row.id)
+        this.saveMigrationCheckpoint(freshRow, {
+          opId: conflict.opId,
+          fromSurface: row.surface,
+          fromPool: conflict.fromPool,
+          toSurface: row.surface,
+          toPool: targetPool,
+          previousAssignmentId: current.assignmentId,
+          previousGeneration: row.activeGeneration,
+        })
+        const core = this.coreTicket(freshRow)
+        const note = decision === 'reassign'
+          ? `用户已授权将独立复核从 ${conflict.fromPool} 改派至 ${conflict.targetPool} 继续执行。`
+          : `用户已按新授权保留 ${conflict.fromPool} 继续独立复核，请完成目标工单审查并提交结构化 reviewVerdict。`
+        this.prepareNextPendingAssignmentForMigration(core, note, note)
+        saveTicketMeta(this.store, freshRow.id, { humanPriority: 1 })
+        this.store.updateTicketIndex({
+          ...freshRow,
+          status: 'queued',
+          activeAssignmentId: null,
+          launchAttemptId: null,
+          stopTarget: null,
+          waitReason: decision === 'reassign'
+            ? `已授权改派至 ${conflict.targetPool} 重新复核`
+            : `已按新授权保留 ${conflict.fromPool} 继续复核`,
+          updatedAt: at,
+        })
+        return row.id
+      }
       const handle = this.activeHandle(row)
       if (!handle || handle.status !== 'waiting' || row.status !== 'waiting' || row.stopTarget
           || handle.assignmentId !== current.assignmentId || handle.generation !== current.generation
@@ -3864,7 +4188,6 @@ export class Domain {
       }
       if (current.kind === 'question' && !answerText) throw new Error('提问类 Attention 需要提供回复正文')
 
-      const at = this.now()
       if (this.store.getDoc('approval_once', current.id)) {
         throw new Error(`Attention ${current.id} 的单次审批已消费，禁止重复使用`)
       }
@@ -3924,7 +4247,11 @@ export class Domain {
       }, [thread])
       this.engine.receive(trigger)
       return row.id
-    }, {allow:input.allow, reply:input.reply?.trim()})
+    }, {
+      allow: input.allow,
+      reply: input.reply?.trim(),
+      decision: input.decision,
+    })
 
     return this.view(this.requireTicket(ticketId))
   }
@@ -3946,6 +4273,7 @@ export class Domain {
       const evidence = evidenceList(report.evidence)
       const turnConsistent = !handle.hostTurnId || !report.turnId || report.turnId === handle.hostTurnId
       const valid = row.status === 'running' && handle.status === 'running'
+        && !this.isMigrationFrozen(row.id)
         && !this.store.getPendingAttentionForTicket(row.id)
         && (report.threadId === undefined || report.threadId === handle.hostSessionId)
         && row.stopTarget === null
@@ -4079,7 +4407,8 @@ export class Domain {
 
     const stillVerifying = this.requireTicket(prepared.row.id)
     if (stillVerifying.status !== 'verifying' || stillVerifying.activeAssignmentId !== handle.assignmentId ||
-        stillVerifying.activeGeneration !== handle.generation || stillVerifying.stopTarget) return this.view(stillVerifying)
+        stillVerifying.activeGeneration !== handle.generation || stillVerifying.stopTarget
+        || this.isMigrationFrozen(stillVerifying.id)) return this.view(stillVerifying)
     if (quiescence.unknown) return this.needsReconcile(prepared.row.id, quiescence.reason ?? '无法确认静默', handle.assignmentId, handle.generation)
     if (!quiescence.quiescent) {
       if ((adapter?.capabilities?.canStopHard === false && quiescence.reason?.includes('仍在运行'))
@@ -4182,6 +4511,28 @@ export class Domain {
       evidence,
     }
     const ticketMeta = getTicketMeta(this.store, stillVerifying.id)
+    let reviewSubmissionError: string | null = null
+    if (report.accepted) {
+      if (ticketMeta.reviewTargetTicketId) {
+        const target = this.store.getTicketIndex(ticketMeta.reviewTargetTicketId)
+        const targetMeta = target ? getTicketMeta(this.store, target.id) : undefined
+        if (stillVerifying.role !== 'reviewer') {
+          reviewSubmissionError = `工单 ${stillVerifying.id} 角色为 ${stillVerifying.role}，无权提交复核结论`
+        } else if (!target || !targetMeta?.reviewRequired) {
+          reviewSubmissionError = `复核目标 ${ticketMeta.reviewTargetTicketId} 不存在或未启用 reviewRequired`
+        } else if (!isNoWorkspace(target.workspaceDir) && target.workspaceDir !== stillVerifying.workspaceDir && target.repoCommonDir !== stillVerifying.repoCommonDir) {
+          reviewSubmissionError = `Reviewer ${stillVerifying.id} 与目标 ${target.id} 工作区范围不一致`
+        } else if (!report.reviewVerdict) {
+          reviewSubmissionError = 'Reviewer 报告缺少结构化 reviewVerdict（必须明确 approved / changes_requested / rejected / inconclusive）'
+        } else if (report.reviewVerdict.targetTicketId.toUpperCase() !== target.id) {
+          reviewSubmissionError = `复核目标不匹配：预期 ${target.id}，实际 ${report.reviewVerdict.targetTicketId}`
+        } else {
+          parseReviewVerdict(report.reviewVerdict.verdict)
+        }
+      } else if (report.reviewVerdict) {
+        reviewSubmissionError = `工单 ${stillVerifying.id} 未绑定 reviewTargetTicketId，禁止提交未经授权的 reviewVerdict`
+      }
+    }
     if (report.accepted && ticketMeta.reviewRequired) {
       const localGate = trial
         ? await this.verifyTrial(stillVerifying, ctx, trial)
@@ -4203,55 +4554,108 @@ export class Domain {
       }
       const artifactDigest = localGate.verifiedCommit ?? key('artifact', report.summary, JSON.stringify(evidence))
       const rev = this.evaluateReviewState(stillVerifying, artifactDigest)
-      if (rev.reviewStatus === 'rejected') {
-        this.store.deleteDoc('pending_review', stillVerifying.id)
-        this.saveVerificationFinding(stillVerifying.id, {
-          passed: false,
-          source: reportSource,
-          satisfied: ['本地验收通过'],
-          missing: ['复核结论为拒绝，需回修后重新提交'],
-          at: this.now(),
+      if (rev.reviewStatus === 'rejected' || rev.reviewStatus === 'changes_requested') {
+        const rejectReason = rev.reviewStatus === 'changes_requested'
+          ? '复核结论要求修改，需返修后重新验收并再次复核'
+          : '复核结论为拒绝，需返修后重新验收并再次复核'
+        return this.store.atomic(() => {
+          const fresh = this.requireTicket(stillVerifying.id)
+          const currentHandle = this.store.getWorkerHandle(handle.assignmentId)
+          if (
+            fresh.status !== 'verifying'
+            || fresh.activeAssignmentId !== handle.assignmentId
+            || fresh.activeGeneration !== handle.generation
+            || !currentHandle
+          ) {
+            return this.view(fresh)
+          }
+          const at = this.now()
+          this.store.deleteDoc('pending_review', fresh.id)
+          this.saveVerificationFinding(fresh.id, {
+            passed: false,
+            source: reportSource,
+            satisfied: ['本地验收通过'],
+            missing: [rejectReason],
+            at,
+          })
+          this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'failed', rejectReason)
+          this.store.releaseLease(fresh.id, currentHandle.assignmentId)
+          this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
+          const core = this.coreTicket(fresh)
+          if (core.channels[0]) {
+            this.store.enqueueOutbox({
+              id: key('review-failed-alert', fresh.id, currentHandle.assignmentId, String(currentHandle.generation), rev.reviewStatus),
+              channel: core.channels[0],
+              kind: 'notice',
+              ticketId: fresh.id,
+              text: `[复核未通过:${rev.reviewStatus}] ${fresh.id}: ${rejectReason}`,
+            }, true)
+          }
+          this.store.updateTicketIndex({
+            ...fresh,
+            status: 'failed',
+            waitReason: rejectReason,
+            summary: bounded(rejectReason),
+            checkpointAt: at,
+            updatedAt: at,
+          })
+          return this.view(this.requireTicket(fresh.id))
         })
-        return this.fail(
-          stillVerifying.id,
-          '复核结论为拒绝，需回修后重新提交',
-          handle.assignmentId,
-          handle.generation,
-        )
       }
       if (rev.reviewStatus !== 'approved') {
         const waitText = rev.reviewStatus === 'stale'
           ? '产物或需求版本已变化，旧复核结论已失效，等待重新复核'
-          : '已通过本地验收，等待针对当前版本的复核通过'
+          : rev.reviewStatus === 'inconclusive'
+            ? '复核结论为无法确定，需补充证据并重新复核后才可交付'
+            : '已通过本地验收，等待针对当前版本的复核通过'
         this.store.atomic(() => {
           const fresh = this.requireTicket(stillVerifying.id)
           if (fresh.status !== 'verifying' || fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation) return
+          const at = this.now()
           this.store.saveDoc('pending_review', fresh.id, {
             assignmentId: handle.assignmentId,
             generation: handle.generation,
             requirementsVersion: report.requirementsVersion,
             artifactDigest,
-            at: this.now(),
+            workspaceDir: handle.workspaceDir,
+            workspaceProtected: fresh.accessMode !== 'live_read',
+            at,
           })
+          this.store.releaseLease(fresh.id, handle.assignmentId)
           this.saveVerificationFinding(fresh.id, {
             passed: false,
             source: reportSource,
             satisfied: localGate.satisfied?.length ? localGate.satisfied : ['本地验收通过'],
             missing: [waitText],
-            at: this.now(),
+            at,
           })
           this.store.updateTicketIndex({
             ...fresh,
             waitReason: waitText,
-            updatedAt: this.now(),
+            updatedAt: at,
           })
+          if (rev.reviewStatus === 'inconclusive') {
+            const core = this.coreTicket(fresh)
+            if (core.channels[0]) {
+              this.store.enqueueOutbox({
+                id: key('review-inconclusive', fresh.id, String(fresh.requirementsVersion), artifactDigest),
+                channel: core.channels[0],
+                kind: 'notice',
+                ticketId: fresh.id,
+                text: `[复核无法确定] ${fresh.id}: ${waitText}`,
+              }, true)
+            }
+          }
         })
         return this.view(this.requireTicket(stillVerifying.id))
       }
       this.store.deleteDoc('pending_review', stillVerifying.id)
     }
-    const gate = !report.accepted ? { passed: false, summary: '执行方自行报告结果待回修', evidence: [] }
-      : trial ? await this.verifyTrial(stillVerifying, ctx, trial) : await this.landingGate(ctx)
+    const gate: LandingGateResult = !report.accepted
+      ? { passed: false, summary: '执行方自行报告结果待回修', evidence: [] }
+      : reviewSubmissionError
+        ? { passed: false, summary: reviewSubmissionError, missing: [reviewSubmissionError], evidence: [] }
+        : trial ? await this.verifyTrial(stillVerifying, ctx, trial) : await this.landingGate(ctx)
 
     return this.store.atomic(() => {
       const fresh = this.requireTicket(stillVerifying.id)
@@ -4262,6 +4666,7 @@ export class Domain {
         || fresh.activeGeneration !== handle.generation
         || fresh.requirementsVersion !== report.requirementsVersion
         || fresh.stopTarget !== null
+        || this.isMigrationFrozen(fresh.id)
         || !currentHandle
       ) {
         return this.view(fresh)
@@ -4355,7 +4760,7 @@ export class Domain {
         this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'failed', finalSummary)
         this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
 
-        const canAutoRetry = !trial && report.accepted && fresh.gateRetries < this.maxGateRetries
+        const canAutoRetry = !trial && report.accepted && !reviewSubmissionError && fresh.gateRetries < this.maxGateRetries
         if (!canAutoRetry) this.finishAssessment(fresh, '')
         if (fresh.accessMode === 'write' && canAutoRetry) {
           this.store.markLeaseDirty(fresh.id, currentHandle.assignmentId, currentHandle.generation, true)
@@ -4441,19 +4846,44 @@ export class Domain {
       updatedAt: at,
     })
     const meta = getTicketMeta(this.store, fresh.id)
-    if (meta.reviewTargetTicketId) {
+    if (meta.reviewTargetTicketId && report.reviewVerdict) {
       const target = this.store.getTicketIndex(meta.reviewTargetTicketId)
-      if (target) {
+      const targetMeta = target ? getTicketMeta(this.store, target.id) : undefined
+      if (target && fresh.role === 'reviewer' && targetMeta?.reviewRequired
+          && report.reviewVerdict.targetTicketId.toUpperCase() === target.id) {
+        const verdict = parseReviewVerdict(report.reviewVerdict.verdict)
         const pending = this.store.getDoc<{ requirementsVersion?: number; artifactDigest?: string | null }>('pending_review', target.id)
+        const reviewedVersion = report.reviewVerdict.targetRequirementsVersion ?? pending?.requirementsVersion ?? target.requirementsVersion
+        const reviewedDigest = report.reviewVerdict.targetArtifactDigest !== undefined
+          ? report.reviewVerdict.targetArtifactDigest
+          : (pending && reviewedVersion === pending.requirementsVersion ? pending.artifactDigest ?? null : null)
+        const reviewSummary = report.reviewVerdict.summary?.trim() || finalSummary
         this.store.saveDoc('ticket_review', target.id, {
           targetTicketId: target.id,
           reviewerTicketId: fresh.id,
-          requirementsVersion: pending?.requirementsVersion ?? target.requirementsVersion,
-          artifactDigest: pending?.artifactDigest ?? null,
-          approved: report.accepted,
-          summary: finalSummary,
+          reviewerRole: fresh.role,
+          reviewerPool: resolveEffectiveExecutionPool(fresh.poolKey),
+          reviewerAssignmentId: currentHandle.assignmentId,
+          reviewerGeneration: currentHandle.generation,
+          requirementsVersion: reviewedVersion,
+          artifactDigest: reviewedDigest,
+          verdict,
+          approved: verdict === 'approved',
+          summary: reviewSummary,
           at,
         })
+        if (verdict !== 'approved') {
+          const targetCore = this.coreTicket(target)
+          if (targetCore.channels[0]) {
+            this.store.enqueueOutbox({
+              id: key('review-verdict-notice', target.id, fresh.id, currentHandle.assignmentId, String(currentHandle.generation), verdict),
+              channel: targetCore.channels[0],
+              kind: 'notice',
+              ticketId: target.id,
+              text: `[复核结论:${verdict}] ${fresh.id} 对 ${target.id} 提交复核结论：${bounded(reviewSummary, 220)}`,
+            }, true)
+          }
+        }
       }
     }
     return this.view(this.requireTicket(fresh.id))
@@ -4465,19 +4895,46 @@ export class Domain {
     reviewerTicketId?: string | null
     requirementsVersion: number
     artifactDigest?: string | null
-    approved: boolean
+    verdict?: ReviewVerdict
+    approved?: boolean
     summary: string
   }): TicketView {
     requiredText(input.opId, '操作编号')
     requiredText(input.targetTicketId, '目标工单编号')
+    if (!Number.isSafeInteger(input.requirementsVersion) || input.requirementsVersion < 1) {
+      throw new Error('复核绑定的需求版本必须为正整数')
+    }
+    const resolvedVerdict: ReviewVerdict = input.verdict !== undefined
+      ? parseReviewVerdict(input.verdict)
+      : typeof input.approved === 'boolean'
+        ? (input.approved ? 'approved' : 'rejected')
+        : (() => { throw new Error('recordReviewVerdict 需要提供 verdict 或 approved') })()
+    if (input.verdict !== undefined && input.approved !== undefined && (resolvedVerdict === 'approved') !== input.approved) {
+      throw new Error('verdict 与 approved 布尔值冲突')
+    }
     return this.operation(input.opId, `review:${input.targetTicketId}`, () => {
       const target = this.requireTicket(input.targetTicketId)
+      const targetMeta = getTicketMeta(this.store, target.id)
+      if (!targetMeta.reviewRequired) {
+        throw new Error(`工单 ${target.id} 未启用 reviewRequired`)
+      }
+      if (input.reviewerTicketId) {
+        const reviewer = this.requireTicket(input.reviewerTicketId)
+        const reviewerMeta = getTicketMeta(this.store, reviewer.id)
+        if (reviewer.role !== 'reviewer' || reviewerMeta.reviewTargetTicketId !== target.id) {
+          throw new Error(`工单 ${reviewer.id} 无权对 ${target.id} 出具复核结论`)
+        }
+        if (!isNoWorkspace(target.workspaceDir) && target.workspaceDir !== reviewer.workspaceDir && target.repoCommonDir !== reviewer.repoCommonDir) {
+          throw new Error(`Reviewer ${reviewer.id} 与目标 ${target.id} 不属于同一工作区`)
+        }
+      }
       this.store.saveDoc('ticket_review', target.id, {
         targetTicketId: target.id,
         reviewerTicketId: input.reviewerTicketId ?? null,
         requirementsVersion: input.requirementsVersion,
         artifactDigest: input.artifactDigest ?? null,
-        approved: input.approved,
+        verdict: resolvedVerdict,
+        approved: resolvedVerdict === 'approved',
         summary: input.summary,
         at: this.now(),
       })
@@ -4515,6 +4972,7 @@ export class Domain {
       const row = this.requireTicket(id)
       const handle = this.store.getWorkerHandle(row.activeAssignmentId)
       if (!handle || handle.accessMode !== 'live_read'
+        || this.isMigrationFrozen(row.id)
         || row.accessMode !== 'live_read' || row.gitDeliveryMode !== 'local_only'
         || !['running', 'needs_reconcile'].includes(row.status) || row.stopTarget !== null
         || handle.status !== 'running' || this.store.getPendingAttentionForTicket(row.id)
@@ -4587,6 +5045,7 @@ export class Domain {
       const row = this.requireTicket(id)
       const handle = this.store.getWorkerHandle(row.activeAssignmentId)
       if (!handle
+        || this.isMigrationFrozen(row.id)
         || !['running', 'needs_reconcile'].includes(row.status)
         || row.stopTarget !== null
         || handle.status !== 'running'
@@ -4646,7 +5105,7 @@ export class Domain {
       const handle = this.activeHandle(row)
       if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused') return this.view(row)
       if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
-      if (row.stopTarget || row.status === 'needs_reconcile') return this.view(row)
+      if (row.stopTarget || row.status === 'needs_reconcile' || this.isMigrationFrozen(row.id)) return this.view(row)
       if (row.accessMode !== 'live_read') return this.needsReconcile(row.id,reason,assignmentId,generation)
       this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', reason)
       this.finishAssessment(row, '')
@@ -4752,6 +5211,7 @@ export class Domain {
         throw new Error('缺少外部句柄，无法确认原执行已退出')
       }
       if (action === 'cancel') {
+        this.store.deleteDoc('takeover_migration', row.id)
         if (currentHandle) {
           this.store.saveWorkerHandle({ ...currentHandle, status: 'stopped', endedAt: this.now() })
           this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
@@ -4760,7 +5220,8 @@ export class Domain {
         }
         this.finishAssessment(row, '')
         this.engine.stopTicket(row.coreId, currentHandle ? '人工核对后取消' : '人工核实无残留执行后取消')
-        this.store.releaseLease(row.id)
+        this.store.deleteDoc('takeover_migration', row.id)
+      this.store.releaseLease(row.id)
         this.store.updateTicketIndex({
           ...row,
           status: 'cancelled',
@@ -4781,6 +5242,7 @@ export class Domain {
         }
         this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核实无残留执行后重试')
       }
+      this.store.deleteDoc('takeover_migration', row.id)
       this.store.releaseLease(row.id)
       this.store.updateTicketIndex({
         ...row,
@@ -4886,7 +5348,7 @@ export class Domain {
     const poolScope = poolFilter ? resolveEffectiveExecutionPool(poolFilter) : undefined
     const candidates = this.selectRunnable().filter(
       candidate => (!poolScope || resolveEffectiveExecutionPool(candidate.poolKey) === poolScope)
-        && this.store.getDoc<{ frozen?: boolean }>('takeover_migration', candidate.id)?.frozen !== true,
+        && !this.isMigrationFrozen(candidate.id),
     )
     const executorFor = (pool: PoolKey) => adapters[this.settings.pools[resolveEffectiveExecutionPool(pool)].adapter] ?? adapters.memory
     const executors = new Set(candidates.map(candidate => executorFor(candidate.poolKey)))
@@ -4984,11 +5446,26 @@ export class Domain {
         const ref = typeof trigger.meta.eventId === 'string' ? eventRef(trigger.meta.eventId) : `trigger:${trigger.id}`
         candidateInputs.push({
           id: input.id,
-          attemptId: key('attempt', row.id, input.id),
+          attemptId: key('attempt', row.id, input.id, String(handle.generation)),
           kind: trigger.meta.attentionReply === true ? 'attention_reply' : (requirementsVersion ? 'follow' : 'event'),
           ref,
           text,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
           ...(requirementsVersion !== undefined ? { requirementsVersion } : {}),
+        })
+      } else if (input.kind === 'text' || input.kind === 'resumed') {
+        const text = input.kind === 'text'
+          ? input.text
+          : `恢复工单执行，请结合补充消息 ${eventRef(this.store.triggers.get(input.triggerId)?.meta.eventId as string ?? input.triggerId)} 继续。`
+        candidateInputs.push({
+          id: input.id,
+          attemptId: key('attempt', row.id, input.id, String(handle.generation)),
+          kind: 'note',
+          ref: `input:${row.id}:${input.id}`,
+          text,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
         })
       }
     }
@@ -5008,7 +5485,17 @@ export class Domain {
     for (let i = 0; i < nextDeliveries.length; i += 1) {
       const rec = nextDeliveries[i]!
       if (!rec.inFlightAttemptId) continue
-      const inputItem = candidateInputs.find(w => w.id === rec.inputId)
+      const baseInput = candidateInputs.find(w => w.id === rec.inputId)
+      const inputItem: WorkerInput | undefined = baseInput
+        ? {
+            ...baseInput,
+            attemptId: rec.inFlightAttemptId ?? rec.attemptId,
+            assignmentId: rec.assignmentId ?? handle.assignmentId,
+            generation: rec.generation ?? handle.generation,
+            sentAt: rec.sentAt ?? rec.updatedAt,
+            hostTurnId: rec.hostTurnId ?? handle.hostTurnId ?? null,
+          }
+        : undefined
       if (!inputItem || !adapter?.checkInputInHistory) {
         nextDeliveries[i] = { ...rec, state: 'unknown', updatedAt: this.now() }
         needsHuman = true
@@ -5033,6 +5520,7 @@ export class Domain {
     }
     if (changed) this.saveStoredInputDeliveries(row.id, nextDeliveries)
     if (!needsHuman && canResumeRunning && row.status === 'needs_reconcile') {
+      this.store.outbox.withdraw(key('reconcile-alert', row.id, handle.assignmentId, String(handle.generation)))
       this.store.updateTicketIndex({ ...row, status: 'running', waitReason: null, updatedAt: this.now() })
     }
     if (foundIds.length > 0) {
@@ -5054,7 +5542,7 @@ export class Domain {
     const effects = this.store.listEffects('delivery')
     await Promise.all(effects.map(async effect => {
       const row = this.store.getTicketIndex(effect.ticketId)
-      if (!row || row.status !== 'running' || row.activeAssignmentId !== effect.id || this.rateLimit(row)) return
+      if (!row || row.status !== 'running' || row.activeAssignmentId !== effect.id || this.rateLimit(row) || this.isMigrationFrozen(row.id)) return
       const handle = this.store.getWorkerHandle(effect.id)
       const adapter = handle ? adapters[handle.adapter] : undefined
       if (!handle || !adapter) return
@@ -5068,18 +5556,28 @@ export class Domain {
           if (refreshed.status !== 'running' || refreshed.activeAssignmentId !== handle.assignmentId) return
         }
         const batch = this.pendingInputs(row.id)
+        if (this.isMigrationFrozen(row.id)) return
         if (!batch.length) {
           this.store.atomic(() => this.store.delivered(handle.assignmentId))
           return
         }
         const batchIds = new Set(batch.map(item => item.id))
         const attemptId = batch[0]!.attemptId
+        const sendAt = this.now()
         this.store.atomic(() => {
           const existing = this.getStoredInputDeliveries(row.id)
-          const at = this.now()
           const updated = existing.map(d => (
             batchIds.has(d.inputId)
-              ? { ...d, attempts: d.attempts + 1, inFlightAttemptId: attemptId, updatedAt: at }
+              ? {
+                  ...d,
+                  attemptId: batch.find(item => item.id === d.inputId)?.attemptId ?? d.attemptId,
+                  attempts: d.attempts + 1,
+                  inFlightAttemptId: attemptId,
+                  assignmentId: handle.assignmentId,
+                  generation: handle.generation,
+                  sentAt: sendAt,
+                  updatedAt: sendAt,
+                }
               : d
           ))
           for (const item of batch) {
@@ -5093,12 +5591,22 @@ export class Domain {
                 attempts: 1,
                 hostTurnId: null,
                 inFlightAttemptId: attemptId,
-                updatedAt: at,
+                assignmentId: handle.assignmentId,
+                generation: handle.generation,
+                sentAt: sendAt,
+                updatedAt: sendAt,
               })
             }
           }
           this.saveStoredInputDeliveries(row.id, updated)
         })
+        const enrichedBatch = batch.map(item => ({
+          ...item,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          sentAt: sendAt,
+          hostTurnId: handle.hostTurnId ?? null,
+        }))
         const ack = await adapter.deliverInput({
           adapter: handle.adapter,
           assignmentId: handle.assignmentId,
@@ -5106,7 +5614,7 @@ export class Domain {
           hostSessionId: handle.hostSessionId,
           hostTurnId: handle.hostTurnId,
           pgid: handle.pgid,
-        }, batch).catch(error => {
+        }, enrichedBatch).catch(error => {
           const current = this.requireTicket(row.id)
           if (current.status === 'running' && current.activeAssignmentId === handle.assignmentId
             && current.activeGeneration === handle.generation) {
@@ -5535,6 +6043,7 @@ export class Domain {
       readonly scope?: TakeoverScope
       readonly ticketIds?: readonly string[]
       readonly sourcePool?: ExecutionPoolKey
+      readonly allowAllWorkspaces?: boolean
       readonly expectedRevision?: number
       readonly newModel?: string | null
       readonly newReasoningEffort?: ReasoningEffort | null
@@ -5544,194 +6053,839 @@ export class Domain {
   ): Promise<TakeoverBatchResult> {
     requiredText(input.opId, '操作编号')
     requiredText(input.targetSessionId, '目标会话编号')
-    const existingOp = this.store.getDoc<TakeoverBatchResult>('takeover_op', input.opId)
-    if (existingOp) return existingOp
-
     const targetSurface = parsePoolKey(input.targetSurface, 'targetSurface')
     const targetPool = resolveDefaultExecutionPool(targetSurface)
     const targetSessionId = input.targetSessionId.trim()
     if (this.store.isKnownWorkerHostSessionId(targetSessionId)) {
       throw new Error('目标会话编号不能为后台 Worker 会话')
     }
+    if (input.workspace !== undefined && input.workspace !== null && (typeof input.workspace !== 'string' || !input.workspace.trim())) {
+      throw new Error('接管工作区不能为空')
+    }
+    if (input.expectedRevision !== undefined && (typeof input.expectedRevision !== 'number' || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0)) {
+      throw new Error('expectedRevision 必须为非负整数')
+    }
+    if (input.newModel !== undefined && input.newModel !== null && (typeof input.newModel !== 'string' || !input.newModel.trim())) {
+      throw new Error('newModel 不能为空字符串')
+    }
+    if (input.scope !== undefined && input.scope !== 'ticket' && input.scope !== 'project' && input.scope !== 'pool') {
+      throw new Error(`接管范围 scope 无效：${String(input.scope)}`)
+    }
     const normalizedWorkspace = input.workspace ? this.normalizeWorkspaceScope(input.workspace) : null
-    const scope: TakeoverScope = input.scope
-      ?? (input.ticketIds?.length ? 'ticket' : input.sourcePool ? 'pool' : 'project')
+    if (input.ticketIds !== undefined && !Array.isArray(input.ticketIds)) {
+      throw new Error('ticketIds 必须为工单编号数组')
+    }
 
-    const roots: TicketIndexRow[] = []
-    if (input.ticketIds?.length) {
-      for (const rawId of input.ticketIds) {
-        roots.push(this.requireTicket(rawId))
+    let scope: TakeoverScope
+    if (input.scope !== undefined) {
+      scope = input.scope
+      if (scope === 'ticket') {
+        if (input.sourcePool !== undefined) throw new Error('按工单接管禁止同时指定 sourcePool')
+        if (input.allowAllWorkspaces === true) throw new Error('按工单接管禁止指定 allowAllWorkspaces')
+        if (!input.ticketIds || input.ticketIds.length === 0) {
+          throw new Error('按工单接管必须提供非空 ticketIds')
+        }
+      } else if (scope === 'project') {
+        if (input.ticketIds !== undefined) throw new Error('按项目接管禁止同时指定 ticketIds')
+        if (input.sourcePool !== undefined) throw new Error('按项目接管禁止同时指定 sourcePool')
+        if (input.allowAllWorkspaces === true) throw new Error('按项目接管禁止指定 allowAllWorkspaces')
+        if (!normalizedWorkspace) throw new Error('按项目接管必须指定合法 workspace')
+      } else {
+        if (input.ticketIds !== undefined) throw new Error('按执行池接管禁止同时指定 ticketIds')
+        if (!input.sourcePool) throw new Error('按执行池接管必须指定 sourcePool')
+        parseExecutionPoolKey(input.sourcePool, 'sourcePool')
+        if (!normalizedWorkspace && input.allowAllWorkspaces !== true) {
+          throw new Error('按执行池接管必须指定 workspace 范围或显式授权 allowAllWorkspaces')
+        }
+        if (normalizedWorkspace && input.allowAllWorkspaces === true) {
+          throw new Error('按执行池接管不能同时指定 workspace 与 allowAllWorkspaces')
+        }
       }
-    } else if (scope === 'pool') {
-      if (!input.sourcePool) throw new Error('按执行池接管需要指定 sourcePool')
-      const sourcePool = parseExecutionPoolKey(input.sourcePool, 'sourcePool')
+    } else {
+      if (input.ticketIds !== undefined && input.sourcePool !== undefined) {
+        throw new Error('接管参数冲突：ticketIds 与 sourcePool 不能同时指定')
+      }
+      if (input.ticketIds !== undefined) {
+        if (input.allowAllWorkspaces === true) throw new Error('按工单接管禁止指定 allowAllWorkspaces')
+        if (input.ticketIds.length === 0) throw new Error('按工单接管必须提供非空 ticketIds')
+        scope = 'ticket'
+      } else if (input.sourcePool !== undefined) {
+        parseExecutionPoolKey(input.sourcePool, 'sourcePool')
+        if (!normalizedWorkspace && input.allowAllWorkspaces !== true) {
+          throw new Error('按执行池接管必须指定 workspace 范围或显式授权 allowAllWorkspaces')
+        }
+        if (normalizedWorkspace && input.allowAllWorkspaces === true) {
+          throw new Error('按执行池接管不能同时指定 workspace 与 allowAllWorkspaces')
+        }
+        scope = 'pool'
+      } else if (normalizedWorkspace) {
+        if (input.allowAllWorkspaces === true) throw new Error('按项目接管禁止指定 allowAllWorkspaces')
+        scope = 'project'
+      } else {
+        throw new Error('接管作用范围不明确：请明确指定 scope 与对应工单、项目或执行池范围')
+      }
+    }
+
+    const normalizedTicketIds: string[] = []
+    if (scope === 'ticket') {
+      const seenTicketIds = new Set<string>()
+      for (const rawId of input.ticketIds!) {
+        if (typeof rawId !== 'string' || !/^T-\d+$/i.test(rawId.trim())) {
+          throw new Error(`工单编号无效: ${String(rawId)}`)
+        }
+        const normalizedId = rawId.trim().toUpperCase()
+        if (seenTicketIds.has(normalizedId)) continue
+        seenTicketIds.add(normalizedId)
+        this.requireTicket(normalizedId)
+        normalizedTicketIds.push(normalizedId)
+      }
+    }
+
+    const newModelNormalized = input.newModel?.trim() || null
+    const lockNewModelNormalized = newModelNormalized ? (input.lockNewModel !== false) : false
+    const fingerprint = JSON.stringify({
+      targetSurface,
+      targetPool,
+      targetSessionId,
+      scope,
+      workspace: normalizedWorkspace,
+      ticketIds: normalizedTicketIds,
+      sourcePool: input.sourcePool ?? null,
+      allowAllWorkspaces: input.allowAllWorkspaces === true,
+      expectedRevision: input.expectedRevision ?? null,
+      newModel: newModelNormalized,
+      newReasoningEffort: input.newReasoningEffort ?? null,
+      lockNewModel: lockNewModelNormalized,
+    })
+
+    const existingRaw = this.store.getDoc<TakeoverOpDoc | TakeoverBatchResult>('takeover_op', input.opId)
+    if (existingRaw) {
+      if ('fingerprint' in existingRaw) {
+        if (existingRaw.fingerprint !== fingerprint) {
+          throw new Error(`opId ${input.opId} 已存在但接管参数不一致，拒绝复用`)
+        }
+        if (existingRaw.status === 'completed' && existingRaw.result) {
+          return existingRaw.result
+        }
+        if (existingRaw.status === 'failed') {
+          throw new Error(existingRaw.error ?? `opId ${input.opId} 接管此前已失败`)
+        }
+      } else {
+        return existingRaw
+      }
+    }
+
+    const inFlight = this.activeTakeoverOps.get(input.opId)
+    if (inFlight) return inFlight
+
+    const run = this.executeTakeover({
+      opId: input.opId,
+      targetSurface,
+      targetPool,
+      targetSessionId,
+      normalizedWorkspace,
+      scope,
+      normalizedTicketIds,
+      sourcePool: input.sourcePool,
+      expectedRevision: input.expectedRevision,
+      newModel: newModelNormalized,
+      newReasoningEffort: input.newReasoningEffort ?? null,
+      lockNewModel: lockNewModelNormalized,
+      fingerprint,
+      existingCreatedAt: existingRaw && 'createdAt' in existingRaw ? existingRaw.createdAt : undefined,
+      isCrashResume: Boolean(existingRaw && 'status' in existingRaw && existingRaw.status === 'in_progress'),
+    }, adapters)
+    this.activeTakeoverOps.set(input.opId, run)
+    try {
+      return await run
+    } finally {
+      if (this.activeTakeoverOps.get(input.opId) === run) {
+        this.activeTakeoverOps.delete(input.opId)
+      }
+    }
+  }
+
+  private async executeTakeover(
+    params: {
+      readonly opId: string
+      readonly targetSurface: SurfaceKey
+      readonly targetPool: ExecutionPoolKey
+      readonly targetSessionId: string
+      readonly normalizedWorkspace: string | null
+      readonly scope: TakeoverScope
+      readonly normalizedTicketIds: readonly string[]
+      readonly sourcePool?: ExecutionPoolKey
+      readonly expectedRevision?: number
+      readonly newModel: string | null
+      readonly newReasoningEffort: ReasoningEffort | null
+      readonly lockNewModel: boolean
+      readonly fingerprint: string
+      readonly existingCreatedAt?: string
+      readonly isCrashResume: boolean
+    },
+    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
+  ): Promise<TakeoverBatchResult> {
+    const roots: TicketIndexRow[] = []
+    if (params.scope === 'ticket') {
+      for (const id of params.normalizedTicketIds) {
+        roots.push(this.requireTicket(id))
+      }
+    } else if (params.scope === 'pool') {
+      const sourcePool = parseExecutionPoolKey(params.sourcePool, 'sourcePool')
       for (const row of this.store.listTicketIndices()) {
         if (resolveEffectiveExecutionPool(row.poolKey) !== sourcePool) continue
-        if (normalizedWorkspace && row.workspaceDir !== normalizedWorkspace) continue
+        if (params.normalizedWorkspace && row.workspaceDir !== params.normalizedWorkspace) continue
         roots.push(row)
       }
     } else {
-      if (!normalizedWorkspace) throw new Error('按项目接管需要指定 workspace')
       for (const row of this.store.listTicketIndices()) {
-        if (row.workspaceDir !== normalizedWorkspace) continue
+        if (row.workspaceDir !== params.normalizedWorkspace) continue
         roots.push(row)
       }
     }
 
-    const rootIds = new Set(roots.map(r => r.id))
-    const orderedIds: string[] = []
-    const seen = new Set<string>()
-    const visit = (id: string) => {
-      if (seen.has(id)) return
-      seen.add(id)
-      orderedIds.push(id)
-      for (const childId of listChildTicketIds(this.store, id)) {
-        visit(childId)
+    const explicitRootIds = new Set(roots.map(r => r.id))
+    const topRoots = roots.filter(root => {
+      let cursor = getParentTicketId(this.store, root.id)
+      const guard = new Set<string>()
+      while (cursor && !guard.has(cursor)) {
+        guard.add(cursor)
+        if (explicitRootIds.has(cursor)) return false
+        cursor = getParentTicketId(this.store, cursor)
+      }
+      return true
+    })
+
+    const orderedTrees: { rootId: string; nodeIds: string[] }[] = []
+    const globalSeen = new Set<string>()
+    for (const root of topRoots) {
+      const nodeIds: string[] = []
+      const visit = (id: string) => {
+        if (globalSeen.has(id)) return
+        globalSeen.add(id)
+        nodeIds.push(id)
+        for (const childId of listChildTicketIds(this.store, id)) {
+          visit(childId)
+        }
+      }
+      visit(root.id)
+      if (nodeIds.length > 0) orderedTrees.push({ rootId: root.id, nodeIds })
+    }
+
+    type NodePlan =
+      | { readonly kind: 'done'; readonly ticketId: string; readonly item: TakeoverItemResult }
+      | { readonly kind: 'same_pool'; readonly ticketId: string; readonly row: TicketIndexRow; readonly originSurface: SurfaceKey; readonly fromPool: ExecutionPoolKey }
+      | { readonly kind: 'migrate'; readonly ticketId: string; readonly rootId: string; readonly row: TicketIndexRow; readonly originSurface: SurfaceKey; readonly fromPool: ExecutionPoolKey; readonly isReviewConflict: boolean }
+
+    const nodePlans: NodePlan[] = []
+    for (const tree of orderedTrees) {
+      const blockedSubtree = new Set<string>()
+      for (const ticketId of tree.nodeIds) {
+        const row = this.requireTicket(ticketId)
+        const meta = getTicketMeta(this.store, row.id)
+        const originSurface = meta.originSurface ?? row.surface
+        const fromSurface = row.surface
+        const fromPool = resolveEffectiveExecutionPool(row.poolKey)
+        const revNow = this.store.foregroundRevision(row.id)
+
+        if (TERMINAL_STATUSES.has(row.status)) {
+          nodePlans.push({
+            kind: 'done',
+            ticketId: row.id,
+            item: {
+              ticketId: row.id,
+              outcome: 'skipped',
+              migrationState: 'skipped',
+              reason: `工单已处于终态 (${row.status})，保留既有成果`,
+              originSurface,
+              fromSurface,
+              toSurface: fromSurface,
+              fromPool,
+              toPool: fromPool,
+              foregroundRevision: revNow,
+              movedOutboxCount: 0,
+              movedOutboxIds: [],
+            },
+          })
+          continue
+        }
+
+        const parentId = getParentTicketId(this.store, row.id)
+        if (parentId && blockedSubtree.has(parentId)) {
+          blockedSubtree.add(row.id)
+          nodePlans.push({
+            kind: 'done',
+            ticketId: row.id,
+            item: {
+              ticketId: row.id,
+              outcome: 'blocked',
+              reason: `父工单 ${parentId} 未通过接管资格校验，禁止迁移子工单`,
+              originSurface,
+              fromSurface,
+              toSurface: fromSurface,
+              fromPool,
+              toPool: fromPool,
+              foregroundRevision: revNow,
+              movedOutboxCount: 0,
+              movedOutboxIds: [],
+            },
+          })
+          continue
+        }
+
+        const existingMig = this.store.getDoc<TakeoverMigrationDoc>('takeover_migration', row.id)
+        let blockReason: string | null = null
+        if (existingMig && existingMig.opId !== params.opId) {
+          blockReason = `工单 ${row.id} 正在执行其他迁移操作 (${existingMig.opId})，请稍后重试`
+        } else if (params.normalizedWorkspace && row.workspaceDir !== params.normalizedWorkspace) {
+          blockReason = '工单工作区与接管目录不匹配'
+        } else if (isNoWorkspace(row.workspaceDir) && !executionPoolSupportsNoWorkspace(params.targetPool)) {
+          blockReason = `目标执行池 ${params.targetPool} 不支持无目录工单`
+        } else if (
+          !params.isCrashResume
+          && params.expectedRevision !== undefined
+          && explicitRootIds.has(row.id)
+          && revNow !== params.expectedRevision
+        ) {
+          blockReason = '前台版本已变化，请刷新后重试'
+        } else if (!this.policy.revalidate(this.coreTicket(row).mandate)) {
+          blockReason = `工单 ${row.id} 的授权已失效，禁止接管`
+        }
+
+        if (blockReason) {
+          blockedSubtree.add(row.id)
+          nodePlans.push({
+            kind: 'done',
+            ticketId: row.id,
+            item: {
+              ticketId: row.id,
+              outcome: 'blocked',
+              reason: blockReason,
+              originSurface,
+              fromSurface,
+              toSurface: fromSurface,
+              fromPool,
+              toPool: fromPool,
+              foregroundRevision: revNow,
+              movedOutboxCount: 0,
+              movedOutboxIds: [],
+            },
+          })
+          continue
+        }
+
+        const reviewConflict = this.isExplicitReviewConflict(row, meta, fromPool, params.targetPool)
+        if (fromPool === params.targetPool && !reviewConflict) {
+          nodePlans.push({ kind: 'same_pool', ticketId: row.id, row, originSurface, fromPool })
+        } else {
+          nodePlans.push({
+            kind: 'migrate',
+            ticketId: row.id,
+            rootId: tree.rootId,
+            row,
+            originSurface,
+            fromPool,
+            isReviewConflict: reviewConflict,
+          })
+        }
       }
     }
-    for (const root of roots) visit(root.id)
 
-    const items: TakeoverItemResult[] = []
-    for (const ticketId of orderedIds) {
+    const resultById = new Map<string, TakeoverItemResult>()
+    const migrationsToRun: TakeoverMigrationDoc[] = []
+    this.store.atomic(() => {
+      const at = this.now()
+      this.store.saveDoc('takeover_op', params.opId, {
+        opId: params.opId,
+        fingerprint: params.fingerprint,
+        status: 'in_progress',
+        createdAt: params.existingCreatedAt ?? at,
+        updatedAt: at,
+      } satisfies TakeoverOpDoc)
+
+      for (const plan of nodePlans) {
+        if (plan.kind === 'done') {
+          resultById.set(plan.ticketId, plan.item)
+          continue
+        }
+        const fresh = this.requireTicket(plan.ticketId)
+        const revNow = this.store.foregroundRevision(fresh.id)
+        if (
+          !params.isCrashResume
+          && params.expectedRevision !== undefined
+          && explicitRootIds.has(fresh.id)
+          && revNow !== params.expectedRevision
+        ) {
+          throw new Error(`前台版本在接管冻结期间发生变化 (${fresh.id})`)
+        }
+        const existingMig = this.store.getDoc<TakeoverMigrationDoc>('takeover_migration', fresh.id)
+        if (existingMig && existingMig.opId !== params.opId) {
+          throw new Error(`工单 ${fresh.id} 存在并发迁移 (${existingMig.opId})`)
+        }
+
+        if (plan.kind === 'same_pool') {
+          if (params.isCrashResume && fresh.surface === params.targetSurface && fresh.clientSessionId === params.targetSessionId) {
+            resultById.set(fresh.id, {
+              ticketId: fresh.id,
+              outcome: 'taken_over',
+              migrationState: 'kept_execution',
+              reason: '同执行池接管，仅转移前台持有者并保留健康执行',
+              originSurface: plan.originSurface,
+              fromSurface: fresh.surface,
+              toSurface: params.targetSurface,
+              fromPool: plan.fromPool,
+              toPool: params.targetPool,
+              foregroundRevision: revNow,
+              movedOutboxCount: 0,
+              movedOutboxIds: [],
+              keptExecution: true,
+            })
+            continue
+          }
+          const moved = this.store.transferTicketForeground({
+            ticketId: fresh.id,
+            targetSurface: params.targetSurface,
+            targetPool: params.targetPool,
+            targetSessionId: params.targetSessionId,
+            allowCrossSurface: true,
+          })
+          resultById.set(fresh.id, {
+            ticketId: fresh.id,
+            outcome: 'taken_over',
+            migrationState: 'kept_execution',
+            reason: '同执行池接管，仅转移前台持有者并保留健康执行',
+            originSurface: plan.originSurface,
+            fromSurface: fresh.surface,
+            toSurface: params.targetSurface,
+            fromPool: plan.fromPool,
+            toPool: params.targetPool,
+            foregroundRevision: moved.revision,
+            movedOutboxCount: moved.moved.length,
+            movedOutboxIds: moved.moved,
+            keptExecution: true,
+          })
+          continue
+        }
+
+        const migDoc: TakeoverMigrationDoc = existingMig ?? {
+          opId: params.opId,
+          ticketId: fresh.id,
+          rootId: plan.rootId,
+          fromSurface: fresh.surface,
+          fromPool: plan.fromPool,
+          fromSessionId: fresh.clientSessionId,
+          targetSurface: params.targetSurface,
+          targetPool: params.targetPool,
+          targetSessionId: params.targetSessionId,
+          phase: 'stopping',
+          frozen: true,
+          originalStatus: fresh.status,
+          isReviewConflict: plan.isReviewConflict,
+          newModel: params.newModel,
+          newReasoningEffort: params.newReasoningEffort,
+          lockNewModel: params.lockNewModel,
+          startedAt: at,
+          updatedAt: at,
+        }
+        this.store.saveDoc('takeover_migration', fresh.id, migDoc)
+        migrationsToRun.push(migDoc)
+      }
+    })
+
+    for (const mig of migrationsToRun) {
+      const currentMig = this.store.getDoc<TakeoverMigrationDoc>('takeover_migration', mig.ticketId)
+      if (!currentMig) continue
+      if (currentMig.phase === 'stopped') {
+        const finalized = this.finalizeStoppedMigration(currentMig.ticketId, currentMig, {
+          hadActiveRun: currentMig.originalStatus === 'running' || currentMig.originalStatus === 'waiting',
+          preservedVerifying: false,
+        })
+        resultById.set(currentMig.ticketId, finalized)
+        continue
+      }
+
+      const barrier = await this.enforceMigrationStopBarrier(
+        currentMig.ticketId,
+        adapters,
+        currentMig.isReviewConflict ? 'explicit_review_conflict' : 'takeover_migration',
+      )
+      if (!barrier.stopped) {
+        const latestRow = this.requireTicket(currentMig.ticketId)
+        const meta = getTicketMeta(this.store, latestRow.id)
+        const originSurface = meta.originSurface ?? latestRow.surface
+        const revNow = this.store.foregroundRevision(latestRow.id)
+        resultById.set(latestRow.id, {
+          ticketId: latestRow.id,
+          outcome: 'blocked',
+          migrationState: 'needs_reconcile',
+          reason: barrier.failureReason,
+          originSurface,
+          fromSurface: latestRow.surface,
+          toSurface: latestRow.surface,
+          fromPool: currentMig.fromPool,
+          toPool: currentMig.fromPool,
+          foregroundRevision: revNow,
+          movedOutboxCount: 0,
+          movedOutboxIds: [],
+        })
+        continue
+      }
+
+      const updatedMig = this.store.getDoc<TakeoverMigrationDoc>('takeover_migration', currentMig.ticketId) ?? currentMig
+      const finalized = this.finalizeStoppedMigration(currentMig.ticketId, updatedMig, {
+        hadActiveRun: barrier.hadActiveRun,
+        preservedVerifying: barrier.preservedVerifying,
+        handle: barrier.handle,
+      })
+      resultById.set(currentMig.ticketId, finalized)
+    }
+
+    const items = orderedTrees.flatMap(tree =>
+      tree.nodeIds
+        .map(id => resultById.get(id))
+        .filter((item): item is TakeoverItemResult => item !== undefined),
+    )
+
+    const batchResult: TakeoverBatchResult = {
+      opId: params.opId,
+      targetSurface: params.targetSurface,
+      targetPool: params.targetPool,
+      targetSessionId: params.targetSessionId,
+      items,
+      summary: {
+        takenOver: items.filter(i => i.outcome === 'taken_over').length,
+        blocked: items.filter(i => i.outcome === 'blocked').length,
+        skipped: items.filter(i => i.outcome === 'skipped').length,
+      },
+    }
+    this.store.saveDoc('takeover_op', params.opId, {
+      opId: params.opId,
+      fingerprint: params.fingerprint,
+      status: 'completed',
+      result: batchResult,
+      createdAt: params.existingCreatedAt ?? this.now(),
+      updatedAt: this.now(),
+    } satisfies TakeoverOpDoc)
+    return batchResult
+  }
+
+  private isMigrationFrozen(ticketId: string): boolean {
+    let cursor: string | null = ticketId
+    const seen = new Set<string>()
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      if (this.store.getDoc<{ frozen?: boolean }>('takeover_migration', cursor)?.frozen === true) return true
+      cursor = getParentTicketId(this.store, cursor)
+    }
+    return false
+  }
+
+  private isExplicitReviewConflict(
+    row: TicketIndexRow,
+    meta: TicketSchedulingMeta,
+    fromPool: ExecutionPoolKey,
+    targetPool: ExecutionPoolKey,
+  ): boolean {
+    return fromPool !== targetPool && (row.role === 'reviewer' || Boolean(meta.reviewTargetTicketId)) && meta.explicitPool === fromPool
+  }
+
+  private resolveReviewConflictDecision(input: {
+    decision?: TakeoverReviewConflictDecision
+    reply?: string
+    allow?: boolean
+  }): TakeoverReviewConflictDecision {
+    let resolved: TakeoverReviewConflictDecision | null = input.decision !== undefined
+      ? parseTakeoverReviewConflictDecision(input.decision)
+      : null
+    if (!resolved && input.reply?.trim()) {
+      const trimmed = input.reply.trim()
+      if (trimmed === 'reassign' || trimmed === '授权改派到新体系') resolved = 'reassign'
+      else if (trimmed === 'keep_original' || trimmed === '保留原体系复核') resolved = 'keep_original'
+      else if (trimmed === 'keep_paused' || trimmed === '暂保持暂停') resolved = 'keep_paused'
+    }
+    if (!resolved && input.allow === false) resolved = 'keep_paused'
+    if (!resolved) {
+      throw new Error('处理显式旧体系复核冲突需要明确 decision（reassign / keep_original / keep_paused）')
+    }
+    if (input.allow === true && resolved === 'keep_paused') {
+      throw new Error('暂保持暂停与 allow=true 冲突')
+    }
+    if (input.allow === false && resolved !== 'keep_paused') {
+      throw new Error(`禁止同时拒绝（allow=false）并授权执行 ${resolved}`)
+    }
+    return resolved
+  }
+
+  private saveMigrationCheckpoint(
+    row: TicketIndexRow,
+    meta: Omit<MigrationCheckpointDoc, 'summary' | 'latestReportId' | 'worktreeDir' | 'dirtyHint' | 'at'>,
+  ): void {
+    const summary = row.summary
+      ?? (row.latestReportId ? this.getReport(row.latestReportId)?.summary : null)
+      ?? row.waitReason
+      ?? null
+    const worktreeDoc = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
+    const dirtyHint = worktreeDoc?.worktreePath
+      ? `工作树路径: ${worktreeDoc.worktreePath} (分支: ${worktreeDoc.branchName})`
+      : row.accessMode === 'write'
+        ? `工作区目录: ${row.workspaceDir}`
+        : null
+    this.store.saveDoc('migration_checkpoint', row.id, {
+      ...meta,
+      summary,
+      latestReportId: row.latestReportId,
+      worktreeDir: worktreeDoc?.worktreePath ?? null,
+      dirtyHint,
+      at: this.now(),
+    } satisfies MigrationCheckpointDoc)
+  }
+
+  private prepareNextPendingAssignmentForMigration(core: Ticket, reason: string, note: string): void {
+    const latest = latestAssignment(core)
+    if (latest?.state === 'pending') {
+      if (!this.store.hasEffect('launch', latest.id)) {
+        this.store.executor.start(core, latest)
+      }
+    } else {
+      const running = runningAssignment(core)
+      if (running) {
+        this.tickets.restart(core, running, reason, note)
+      } else if (!core.ended) {
+        this.engine.retryTicket(core.id)
+      }
+    }
+    const refreshed = this.store.tickets.get(core.id)
+    const next = refreshed ? latestAssignment(refreshed) : undefined
+    if (!next || next.state !== 'pending' || !this.store.hasEffect('launch', next.id)) {
+      throw new Error(`迁移未能为工单 ${core.id} 准备下一个合法待派发 Assignment`)
+    }
+  }
+
+  private async enforceMigrationStopBarrier(
+    ticketId: string,
+    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
+    reasonLabel: 'takeover_migration' | 'explicit_review_conflict',
+  ): Promise<
+    | { readonly stopped: true; readonly hadActiveRun: boolean; readonly preservedVerifying: boolean; readonly handle?: WorkerHandleRow }
+    | { readonly stopped: false; readonly failureReason: string }
+  > {
+    const row = this.requireTicket(ticketId)
+    const rawHandle = this.activeHandle(row) ?? (row.activeAssignmentId ? this.store.getWorkerHandle(row.activeAssignmentId) : undefined)
+    const unendedHandle = rawHandle && !['stopped', 'completed', 'failed', 'interrupted'].includes(rawHandle.status)
+      ? rawHandle
+      : undefined
+    const handleRefOf = (h: WorkerHandleRow): WorkerHandle => ({
+      adapter: h.adapter,
+      assignmentId: h.assignmentId,
+      generation: h.generation,
+      hostSessionId: h.hostSessionId,
+      hostTurnId: h.hostTurnId,
+      pgid: h.pgid,
+    })
+
+    if (row.status === 'needs_reconcile') {
+      if (unendedHandle && adapters[unendedHandle.adapter]) {
+        const ref = handleRefOf(unendedHandle)
+        await adapters[unendedHandle.adapter]!.requestStop(ref, reasonLabel).catch(() => {})
+        await adapters[unendedHandle.adapter]!.confirmQuiescence(ref).catch(() => {})
+      }
+      this.store.deleteDoc('takeover_migration', row.id)
+      return {
+        stopped: false,
+        failureReason: row.waitReason ?? '工单处于待人工核对状态，迁移前须先确认旧执行停稳并保留租约',
+      }
+    }
+
+    if (row.status === 'launching' && !unendedHandle) {
+      if (row.launchAttemptId && this.store.getDoc('launch_requested', row.launchAttemptId)) {
+        this.store.atomic(() => {
+          const fresh = this.requireTicket(row.id)
+          if (fresh.accessMode !== 'live_read') {
+            this.store.markLeaseDirty(fresh.id, fresh.activeAssignmentId ?? fresh.launchAttemptId!, fresh.activeGeneration, true)
+          }
+          this.store.updateTicketIndex({
+            ...fresh,
+            status: 'needs_reconcile',
+            launchAttemptId: null,
+            waitReason: '迁移时原启动请求结果不明，保留租约等待核对',
+            updatedAt: this.now(),
+          })
+          this.store.deleteDoc('takeover_migration', fresh.id)
+        })
+        return { stopped: false, failureReason: '迁移时原启动请求结果不明，已保留租约等待核对' }
+      }
+      this.store.atomic(() => {
+        const mig = this.store.getDoc<TakeoverMigrationDoc>('takeover_migration', row.id)
+        if (mig) this.store.saveDoc('takeover_migration', row.id, { ...mig, phase: 'stopped', updatedAt: this.now() })
+      })
+      return { stopped: true, hadActiveRun: false, preservedVerifying: false }
+    }
+
+    const migDoc = this.store.getDoc<TakeoverMigrationDoc>('takeover_migration', row.id)
+    if (
+      row.status === 'verifying'
+      && (this.waitingForChildren(row) || this.waitingForReview(row))
+      && !migDoc?.isReviewConflict
+    ) {
+      if (unendedHandle) {
+        const oldAdapter = adapters[unendedHandle.adapter]
+        if (!oldAdapter) {
+          this.needsReconcile(
+            row.id,
+            `迁移前缺少执行端 ${unendedHandle.adapter}，无法确认静默，保留租约等待核对`,
+            unendedHandle.assignmentId,
+            unendedHandle.generation,
+          )
+          this.store.deleteDoc('takeover_migration', row.id)
+          return { stopped: false, failureReason: `迁移前缺少执行端 ${unendedHandle.adapter}，无法确认静默` }
+        }
+        const ref = handleRefOf(unendedHandle)
+        let q = await oldAdapter.confirmQuiescence(ref).catch(err => ({ quiescent: false, unknown: true, reason: String(err) }))
+        if (!q.quiescent && !q.unknown) {
+          const stopErr = await oldAdapter.requestStop(ref, reasonLabel).then(() => null, err => String(err))
+          if (stopErr) {
+            this.needsReconcile(row.id, `迁移停止旧执行失败: ${stopErr}`, unendedHandle.assignmentId, unendedHandle.generation)
+            this.store.deleteDoc('takeover_migration', row.id)
+            return { stopped: false, failureReason: `迁移停止旧执行失败: ${stopErr}` }
+          }
+          q = await oldAdapter.confirmQuiescence(ref).catch(err => ({ quiescent: false, unknown: true, reason: String(err) }))
+        }
+        if (q.unknown || !q.quiescent) {
+          const blockReason = q.reason ?? '迁移前旧执行停稳未确认，已保留租约等待核对'
+          this.needsReconcile(row.id, blockReason, unendedHandle.assignmentId, unendedHandle.generation)
+          this.store.deleteDoc('takeover_migration', row.id)
+          return { stopped: false, failureReason: blockReason }
+        }
+      }
+      this.store.atomic(() => {
+        const mig = this.store.getDoc<TakeoverMigrationDoc>('takeover_migration', row.id)
+        if (mig) this.store.saveDoc('takeover_migration', row.id, { ...mig, phase: 'stopped', updatedAt: this.now() })
+      })
+      return { stopped: true, hadActiveRun: false, preservedVerifying: true, ...(rawHandle ? { handle: rawHandle } : {}) }
+    }
+
+    const needsActiveStop = unendedHandle !== undefined || (
+      ['running', 'launching', 'waiting', 'verifying', 'pause_requested', 'cancel_requested'].includes(row.status)
+      && !waitingForThreads(row)
+    )
+    if (!needsActiveStop) {
+      this.store.atomic(() => {
+        const mig = this.store.getDoc<TakeoverMigrationDoc>('takeover_migration', row.id)
+        if (mig) this.store.saveDoc('takeover_migration', row.id, { ...mig, phase: 'stopped', updatedAt: this.now() })
+      })
+      return { stopped: true, hadActiveRun: false, preservedVerifying: false }
+    }
+
+    if (!unendedHandle) {
+      this.store.atomic(() => {
+        const fresh = this.requireTicket(row.id)
+        if (fresh.accessMode !== 'live_read') {
+          this.store.markLeaseDirty(fresh.id, fresh.activeAssignmentId ?? 'missing-handle', fresh.activeGeneration, true)
+        }
+        this.store.updateTicketIndex({
+          ...fresh,
+          status: 'needs_reconcile',
+          waitReason: '迁移时缺失有效执行句柄，无法确认原执行已退出，保留租约等待核对',
+          updatedAt: this.now(),
+        })
+        this.store.deleteDoc('takeover_migration', fresh.id)
+      })
+      return { stopped: false, failureReason: '迁移时缺失有效执行句柄，无法确认停稳，已转人工核对' }
+    }
+
+    const oldAdapter = adapters[unendedHandle.adapter]
+    if (!oldAdapter) {
+      this.needsReconcile(
+        row.id,
+        `迁移前缺少执行端 ${unendedHandle.adapter}，无法确认停稳，保留租约等待核对`,
+        unendedHandle.assignmentId,
+        unendedHandle.generation,
+      )
+      this.store.deleteDoc('takeover_migration', row.id)
+      return { stopped: false, failureReason: `迁移前缺少执行端 ${unendedHandle.adapter}，无法确认停稳` }
+    }
+
+    const ref = handleRefOf(unendedHandle)
+    const stopErr = await oldAdapter.requestStop(ref, reasonLabel).then(() => null, err => String(err))
+    if (stopErr) {
+      const reason = `迁移停止旧执行失败: ${stopErr}`
+      this.needsReconcile(row.id, reason, unendedHandle.assignmentId, unendedHandle.generation)
+      this.store.deleteDoc('takeover_migration', row.id)
+      return { stopped: false, failureReason: reason }
+    }
+
+    const q = await oldAdapter.confirmQuiescence(ref).catch(err => ({
+      quiescent: false,
+      unknown: true,
+      reason: String(err),
+    }))
+    if (q.unknown || !q.quiescent) {
+      const reason = q.reason ?? '迁移前旧执行停稳未确认，已保留租约等待核对'
+      this.needsReconcile(row.id, reason, unendedHandle.assignmentId, unendedHandle.generation)
+      this.store.deleteDoc('takeover_migration', row.id)
+      return { stopped: false, failureReason: reason }
+    }
+
+    this.store.atomic(() => {
+      const fresh = this.requireTicket(row.id)
+      const at = this.now()
+      this.store.saveWorkerHandle({ ...unendedHandle, status: 'interrupted', endedAt: at })
+      this.withdrawAttention(fresh)
+      this.store.releaseLease(fresh.id, unendedHandle.assignmentId)
+      this.onGenerationEnded?.(unendedHandle.assignmentId, unendedHandle.generation)
+      const mig = this.store.getDoc<TakeoverMigrationDoc>('takeover_migration', fresh.id)
+      if (mig) this.store.saveDoc('takeover_migration', fresh.id, { ...mig, phase: 'stopped', updatedAt: at })
+    })
+    return { stopped: true, hadActiveRun: true, preservedVerifying: false, handle: unendedHandle }
+  }
+
+  private finalizeStoppedMigration(
+    ticketId: string,
+    mig: TakeoverMigrationDoc,
+    opts: { readonly hadActiveRun: boolean; readonly preservedVerifying: boolean; readonly handle?: WorkerHandleRow },
+  ): TakeoverItemResult {
+    return this.store.atomic(() => {
       const row = this.requireTicket(ticketId)
       const meta = getTicketMeta(this.store, row.id)
-      const originSurface = meta.originSurface ?? row.surface
-      const fromSurface = row.surface
-      const fromPool = resolveEffectiveExecutionPool(row.poolKey)
-      const revNow = this.store.foregroundRevision(row.id)
+      const originSurface = meta.originSurface ?? mig.fromSurface
+      const at = this.now()
 
-      if (TERMINAL_STATUSES.has(row.status)) {
-        items.push({
-          ticketId: row.id,
-          outcome: 'skipped',
-          reason: `工单已处于终态 (${row.status})，保留既有成果`,
-          originSurface,
-          fromSurface,
-          toSurface: fromSurface,
-          fromPool,
-          toPool: fromPool,
-          foregroundRevision: revNow,
-          movedOutboxCount: 0,
+      if (mig.isReviewConflict) {
+        const conflictReason = `显式限定 ${mig.fromPool} 的独立复核与目标体系 ${mig.targetPool} 冲突，请确认保留原复核或授权改派`
+        this.withdrawAttention(row)
+        this.saveMigrationCheckpoint(row, {
+          opId: mig.opId,
+          fromSurface: mig.fromSurface,
+          fromPool: mig.fromPool,
+          toSurface: mig.targetSurface,
+          toPool: mig.fromPool,
+          previousAssignmentId: opts.handle?.assignmentId ?? row.activeAssignmentId ?? null,
+          previousGeneration: opts.handle?.generation ?? row.activeGeneration,
         })
-        continue
-      }
-
-      if (normalizedWorkspace && row.workspaceDir !== normalizedWorkspace) {
-        items.push({
-          ticketId: row.id,
-          outcome: 'blocked',
-          reason: '工单工作区与接管目录不匹配',
-          originSurface,
-          fromSurface,
-          toSurface: fromSurface,
-          fromPool,
-          toPool: fromPool,
-          foregroundRevision: revNow,
-          movedOutboxCount: 0,
-        })
-        continue
-      }
-
-      if (isNoWorkspace(row.workspaceDir) && !executionPoolSupportsNoWorkspace(targetPool)) {
-        items.push({
-          ticketId: row.id,
-          outcome: 'blocked',
-          reason: `目标执行池 ${targetPool} 不支持无目录工单`,
-          originSurface,
-          fromSurface,
-          toSurface: fromSurface,
-          fromPool,
-          toPool: fromPool,
-          foregroundRevision: revNow,
-          movedOutboxCount: 0,
-        })
-        continue
-      }
-
-      if (input.expectedRevision !== undefined && rootIds.has(row.id) && revNow !== input.expectedRevision) {
-        items.push({
-          ticketId: row.id,
-          outcome: 'blocked',
-          reason: '前台版本已变化，请刷新后重试',
-          originSurface,
-          fromSurface,
-          toSurface: fromSurface,
-          fromPool,
-          toPool: fromPool,
-          foregroundRevision: revNow,
-          movedOutboxCount: 0,
-        })
-        continue
-      }
-
-      if (fromPool !== targetPool && (row.role === 'reviewer' || Boolean(meta.reviewTargetTicketId)) && meta.explicitPool === fromPool) {
-        const handle = this.activeHandle(row)
-        if ((row.status === 'running' || row.status === 'launching') && handle) {
-          const oldAdapter = adapters[handle.adapter]
-          if (oldAdapter) {
-            await oldAdapter.requestStop({
-              adapter: handle.adapter,
-              assignmentId: handle.assignmentId,
-              generation: handle.generation,
-              hostSessionId: handle.hostSessionId,
-              hostTurnId: handle.hostTurnId,
-              pgid: handle.pgid,
-            }, 'explicit_review_conflict').catch(() => {})
-            const q = await oldAdapter.confirmQuiescence({
-              adapter: handle.adapter,
-              assignmentId: handle.assignmentId,
-              generation: handle.generation,
-              hostSessionId: handle.hostSessionId,
-              hostTurnId: handle.hostTurnId,
-              pgid: handle.pgid,
-            }).catch(err => ({ quiescent: false, unknown: true, reason: String(err) }))
-            if (!q.quiescent || q.unknown) {
-              this.needsReconcile(row.id, q.reason ?? '显式旧体系复核停稳未确认', handle.assignmentId, handle.generation)
-              items.push({
-                ticketId: row.id,
-                outcome: 'blocked',
-                reason: q.reason ?? '显式旧体系复核停稳未确认，已保留租约等待核对',
-                originSurface,
-                fromSurface,
-                toSurface: fromSurface,
-                fromPool,
-                toPool: fromPool,
-                foregroundRevision: revNow,
-                movedOutboxCount: 0,
-              })
-              continue
-            }
-          }
-          this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
-          this.store.releaseLease(row.id, handle.assignmentId)
-          this.onGenerationEnded?.(handle.assignmentId, handle.generation)
-        }
-        const conflictReason = `显式限定 ${fromPool} 的独立复核与目标体系 ${targetPool} 冲突，请确认保留原复核或授权改派`
         this.store.updateTicketIndex({
-          ...this.requireTicket(row.id),
+          ...row,
           status: 'paused',
           activeAssignmentId: null,
           launchAttemptId: null,
           stopTarget: null,
           waitReason: conflictReason,
-          updatedAt: this.now(),
+          updatedAt: at,
         })
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
-          targetSurface,
-          targetPool: fromPool,
-          targetSessionId,
+          targetSurface: mig.targetSurface,
+          targetPool: mig.fromPool,
+          targetSessionId: mig.targetSessionId,
           allowCrossSurface: true,
         })
         const attentionId = randomUUID()
-        const at = this.now()
         this.store.saveAttention({
           id: attentionId,
           coreAttentionId: null,
           ticketId: row.id,
-          assignmentId: handle?.assignmentId ?? `takeover-conflict:${row.id}`,
+          assignmentId: opts.handle?.assignmentId ?? `takeover-conflict:${row.id}`,
           generation: row.activeGeneration,
-          kind: 'approval',
+          kind: 'takeover_review_conflict',
           prompt: `[${row.id} | explicit_review_conflict | ws=${row.workspaceDir}] ${conflictReason}`,
           options: ['授权改派到新体系', '保留原体系复核', '暂保持暂停'],
           status: 'pending',
@@ -5740,128 +6894,62 @@ export class Domain {
           resolvedAt: null,
           expiresAt: null,
         })
+        this.store.saveDoc('takeover_review_conflict', attentionId, {
+          attentionId,
+          ticketId: row.id,
+          opId: mig.opId,
+          fromPool: mig.fromPool,
+          targetSurface: mig.targetSurface,
+          targetPool: mig.targetPool,
+          targetSessionId: mig.targetSessionId,
+          reviewTargetTicketId: meta.reviewTargetTicketId ?? getParentTicketId(this.store, row.id) ?? null,
+          newModel: mig.newModel ?? null,
+          newReasoningEffort: mig.newReasoningEffort ?? null,
+          lockNewModel: mig.lockNewModel ?? false,
+          status: 'pending',
+          createdAt: at,
+          resolvedAt: null,
+        } satisfies TakeoverReviewConflictDoc)
         this.store.enqueueOutbox({
-          id: key('takeover-conflict', row.id, input.opId),
-          channel: buildChannelRef({ surface: targetSurface, clientSessionId: targetSessionId }, row.workspaceDir),
+          id: key('takeover-conflict', row.id, mig.opId),
+          channel: buildChannelRef({ surface: mig.targetSurface, clientSessionId: mig.targetSessionId }, row.workspaceDir),
           kind: 'notice',
           ticketId: row.id,
           text: `[${row.id} | explicit_review_conflict | ws=${row.workspaceDir}] ${conflictReason} (attention:${attentionId})`,
         }, true)
-        items.push({
+        this.store.deleteDoc('takeover_migration', row.id)
+        return {
           ticketId: row.id,
           outcome: 'blocked',
+          migrationState: 'waiting_approval',
           reason: conflictReason,
           originSurface,
-          fromSurface,
-          toSurface: targetSurface,
-          fromPool,
-          toPool: fromPool,
+          fromSurface: mig.fromSurface,
+          toSurface: mig.targetSurface,
+          fromPool: mig.fromPool,
+          toPool: mig.fromPool,
           foregroundRevision: moved.revision,
           movedOutboxCount: moved.moved.length,
+          movedOutboxIds: moved.moved,
           attentionId,
-        })
-        continue
-      }
-
-      if (fromPool === targetPool) {
-        const moved = this.store.transferTicketForeground({
-          ticketId: row.id,
-          targetSurface,
-          targetPool,
-          targetSessionId,
-          allowCrossSurface: true,
-        })
-        items.push({
-          ticketId: row.id,
-          outcome: 'taken_over',
-          reason: '同执行池接管，仅转移前台持有者并保留健康执行',
-          originSurface,
-          fromSurface,
-          toSurface: targetSurface,
-          fromPool,
-          toPool: targetPool,
-          foregroundRevision: moved.revision,
-          movedOutboxCount: moved.moved.length,
-          keptExecution: true,
-        })
-        continue
-      }
-
-      this.store.saveDoc('takeover_migration', row.id, {
-        opId: input.opId,
-        targetSurface,
-        targetPool,
-        targetSessionId,
-        frozen: true,
-        at: this.now(),
-      })
-
-      const handle = this.activeHandle(row)
-      if ((row.status === 'running' || row.status === 'launching') && handle) {
-        const oldAdapter = adapters[handle.adapter]
-        if (oldAdapter) {
-          await oldAdapter.requestStop({
-            adapter: handle.adapter,
-            assignmentId: handle.assignmentId,
-            generation: handle.generation,
-            hostSessionId: handle.hostSessionId,
-            hostTurnId: handle.hostTurnId,
-            pgid: handle.pgid,
-          }, 'takeover_migration').catch(() => {})
-          const q = await oldAdapter.confirmQuiescence({
-            adapter: handle.adapter,
-            assignmentId: handle.assignmentId,
-            generation: handle.generation,
-            hostSessionId: handle.hostSessionId,
-            hostTurnId: handle.hostTurnId,
-            pgid: handle.pgid,
-          }).catch(err => ({ quiescent: false, unknown: true, reason: String(err) }))
-          if (!q.quiescent || q.unknown) {
-            this.needsReconcile(row.id, q.reason ?? '跨体系迁移前旧执行未证实停稳', handle.assignmentId, handle.generation)
-            items.push({
-              ticketId: row.id,
-              outcome: 'blocked',
-              reason: q.reason ?? '旧执行未证实停稳，已保留租约等待核对',
-              originSurface,
-              fromSurface,
-              toSurface: fromSurface,
-              fromPool,
-              toPool: fromPool,
-              foregroundRevision: revNow,
-              movedOutboxCount: 0,
-            })
-            continue
-          }
         }
-        this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
-        this.store.releaseLease(row.id, handle.assignmentId)
-        this.onGenerationEnded?.(handle.assignmentId, handle.generation)
-        this.store.updateTicketIndex({
-          ...this.requireTicket(row.id),
-          status: 'queued',
-          activeAssignmentId: null,
-          launchAttemptId: null,
-          stopTarget: null,
-          waitReason: `已从 ${fromPool} 停稳迁移至 ${targetPool}，等待目标池调度`,
-          updatedAt: this.now(),
-        })
       }
 
       const previousModelLock = meta.specifiedModel || meta.modelLocked
         ? {
-            poolKey: fromPool,
+            poolKey: mig.fromPool,
             model: meta.specifiedModel ?? null,
             reasoningEffort: meta.specifiedReasoningEffort ?? null,
-            replacedAt: this.now(),
+            replacedAt: at,
           }
         : meta.previousModelLock ?? null
-      if (input.newModel?.trim()) {
+      if (mig.newModel?.trim()) {
         saveTicketMeta(this.store, row.id, {
           previousModelLock,
-          specifiedModel: input.newModel.trim(),
+          specifiedModel: mig.newModel.trim(),
           specifiedProvider: null,
-          specifiedReasoningEffort: input.newReasoningEffort ?? null,
-          modelLocked: input.lockNewModel !== false,
+          specifiedReasoningEffort: mig.newReasoningEffort ?? null,
+          modelLocked: mig.lockNewModel !== false,
         })
       } else {
         saveTicketMeta(this.store, row.id, {
@@ -5873,42 +6961,128 @@ export class Domain {
         })
       }
 
+      if ((row.status === 'paused' && !opts.hadActiveRun && mig.originalStatus === 'paused') || waitingForThreads(row)) {
+        this.store.deleteDoc('takeover_migration', row.id)
+        const moved = this.store.transferTicketForeground({
+          ticketId: row.id,
+          targetSurface: mig.targetSurface,
+          targetPool: mig.targetPool,
+          targetSessionId: mig.targetSessionId,
+          allowCrossSurface: true,
+        })
+        return {
+          ticketId: row.id,
+          outcome: 'taken_over',
+          migrationState: 'preserved_state',
+          reason: `已完成从 ${mig.fromPool} 到 ${mig.targetPool} 的停稳迁移（保留既有暂停/等待状态）`,
+          originSurface,
+          fromSurface: mig.fromSurface,
+          toSurface: mig.targetSurface,
+          fromPool: mig.fromPool,
+          toPool: mig.targetPool,
+          foregroundRevision: moved.revision,
+          movedOutboxCount: moved.moved.length,
+          movedOutboxIds: moved.moved,
+          keptExecution: false,
+        }
+      }
+
+      const preservedVerifying = opts.preservedVerifying
+        || (row.status === 'verifying' && (this.waitingForChildren(row) || this.waitingForReview(row)))
+      if (preservedVerifying) {
+        this.saveMigrationCheckpoint(row, {
+          opId: mig.opId,
+          fromSurface: mig.fromSurface,
+          fromPool: mig.fromPool,
+          toSurface: mig.targetSurface,
+          toPool: mig.targetPool,
+          previousAssignmentId: opts.handle?.assignmentId ?? row.activeAssignmentId ?? null,
+          previousGeneration: opts.handle?.generation ?? row.activeGeneration,
+        })
+        this.store.deleteDoc('takeover_migration', row.id)
+        const moved = this.store.transferTicketForeground({
+          ticketId: row.id,
+          targetSurface: mig.targetSurface,
+          targetPool: mig.targetPool,
+          targetSessionId: mig.targetSessionId,
+          allowCrossSurface: true,
+        })
+        return {
+          ticketId: row.id,
+          outcome: 'taken_over',
+          migrationState: 'preserved_state',
+          reason: `已完成从 ${mig.fromPool} 到 ${mig.targetPool} 的停稳迁移（保留既有验收等待状态）`,
+          originSurface,
+          fromSurface: mig.fromSurface,
+          toSurface: mig.targetSurface,
+          fromPool: mig.fromPool,
+          toPool: mig.targetPool,
+          foregroundRevision: moved.revision,
+          movedOutboxCount: moved.moved.length,
+          movedOutboxIds: moved.moved,
+          keptExecution: false,
+        }
+      }
+
+      if (opts.hadActiveRun || mig.originalStatus !== 'queued' || row.activeGeneration > 0 || row.summary || row.latestReportId) {
+        this.saveMigrationCheckpoint(row, {
+          opId: mig.opId,
+          fromSurface: mig.fromSurface,
+          fromPool: mig.fromPool,
+          toSurface: mig.targetSurface,
+          toPool: mig.targetPool,
+          previousAssignmentId: opts.handle?.assignmentId ?? row.activeAssignmentId ?? null,
+          previousGeneration: opts.handle?.generation ?? row.activeGeneration,
+        })
+      }
+
+      const checkpointSummary = row.summary ?? (row.latestReportId ? this.getReport(row.latestReportId)?.summary : null) ?? ''
+      const restartNote = [
+        `工单已从 ${mig.fromPool} 安全迁移至 ${mig.targetPool}。`,
+        ...(checkpointSummary ? [`上一代检查点摘要: ${bounded(checkpointSummary, 600)}`] : []),
+        '请基于既有进展与工作区现状继续执行原任务。',
+      ].join(' ')
+      const lingering = row.activeAssignmentId ? this.store.getWorkerHandle(row.activeAssignmentId) : undefined
+      if (lingering && !['stopped', 'completed', 'failed', 'interrupted'].includes(lingering.status)) {
+        this.store.saveWorkerHandle({ ...lingering, status: 'interrupted', endedAt: at })
+        this.onGenerationEnded?.(lingering.assignmentId, lingering.generation)
+      }
+      this.store.releaseLease(row.id)
+      const core = this.coreTicket(row)
+      this.prepareNextPendingAssignmentForMigration(core, `从 ${mig.fromPool} 迁移至 ${mig.targetPool}`, restartNote)
+
       this.store.deleteDoc('takeover_migration', row.id)
       const moved = this.store.transferTicketForeground({
         ticketId: row.id,
-        targetSurface,
-        targetPool,
-        targetSessionId,
+        targetSurface: mig.targetSurface,
+        targetPool: mig.targetPool,
+        targetSessionId: mig.targetSessionId,
         allowCrossSurface: true,
       })
-      items.push({
+      this.store.updateTicketIndex({
+        ...this.requireTicket(row.id),
+        status: 'queued',
+        activeAssignmentId: null,
+        launchAttemptId: null,
+        stopTarget: null,
+        waitReason: `已从 ${mig.fromPool} 停稳迁移至 ${mig.targetPool}，等待目标池调度`,
+        updatedAt: at,
+      })
+      return {
         ticketId: row.id,
         outcome: 'taken_over',
-        reason: `已完成从 ${fromPool} 到 ${targetPool} 的停稳迁移`,
+        migrationState: 'stopped_queued',
+        reason: `已完成从 ${mig.fromPool} 到 ${mig.targetPool} 的停稳迁移`,
         originSurface,
-        fromSurface,
-        toSurface: targetSurface,
-        fromPool,
-        toPool: targetPool,
+        fromSurface: mig.fromSurface,
+        toSurface: mig.targetSurface,
+        fromPool: mig.fromPool,
+        toPool: mig.targetPool,
         foregroundRevision: moved.revision,
         movedOutboxCount: moved.moved.length,
+        movedOutboxIds: moved.moved,
         keptExecution: false,
-      })
-    }
-
-    const batchResult: TakeoverBatchResult = {
-      opId: input.opId,
-      targetSurface,
-      targetPool,
-      targetSessionId,
-      items,
-      summary: {
-        takenOver: items.filter(i => i.outcome === 'taken_over').length,
-        blocked: items.filter(i => i.outcome === 'blocked').length,
-        skipped: items.filter(i => i.outcome === 'skipped').length,
-      },
-    }
-    this.store.saveDoc('takeover_op', input.opId, batchResult)
-    return batchResult
+      }
+    })
   }
 }

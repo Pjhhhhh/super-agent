@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import type { Domain, ReportInput } from './domain.ts'
+import { extractWorkerInputTags, matchesWorkerInputIdentity, type WorkerHandle, type WorkerInput } from './contracts.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 
 export type CodexAnswerPhase = 'final_answer' | 'partial_answer' | 'unphased' | 'commentary_only'
@@ -196,11 +197,16 @@ export function readCodexFinal(threadId: string, turnId: string, home = process.
 
 export function hasCodexInputInHistory(
   threadId: string,
-  textSnippet: string,
+  query: string | {
+    readonly input: WorkerInput
+    readonly handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>
+  },
   home = process.env.CODEX_HOME || join(homedir(), '.codex'),
 ): 'found' | 'missing' | 'unknown' {
-  const needle = textSnippet.trim()
-  if (!needle) return 'unknown'
+  const inputQuery = typeof query === 'string' ? null : query.input
+  const handleQuery = typeof query === 'string' ? undefined : query.handle
+  const needle = (typeof query === 'string' ? query : query.input.text).trim()
+  if (!needle && !inputQuery) return 'unknown'
   const path = resolveCodexRolloutPath({ threadId, codexHomeDir: home })
   if (!path) return 'unknown'
   try {
@@ -211,31 +217,50 @@ export function hasCodexInputInHistory(
   }
   const fd = openSync(path, 'r')
   try {
-    const { size } = fstatSync(fd)
+    const stat = fstatSync(fd)
+    const size = stat.size
     const start = Math.max(0, size - 1024 * 1024)
+    const truncated = start > 0
     const bytes = Buffer.alloc(size - start)
     const raw = bytes.toString('utf8', 0, readSync(fd, bytes, 0, size - start, start))
     const lines = raw.split('\n')
-    if (start) lines.shift()
+    if (truncated) lines.shift()
+    let corruptedLines = 0
+    let sawUntaggedSameText = false
     for (const line of lines) {
       if (!line.trim()) continue
       let event: Record<string, unknown>
       try {
         event = JSON.parse(line) as Record<string, unknown>
       } catch {
+        corruptedLines++
         continue
       }
       const p = (typeof event.payload === 'object' && event.payload !== null
         ? event.payload
         : {}) as Record<string, unknown>
+      let text: string | null = null
       if (event.type === 'response_item' && p.role === 'user') {
-        const text = extractMessageText(p.content)
-        if (text.includes(needle)) return 'found'
+        text = extractMessageText(p.content)
       } else if (event.type === 'event_msg' && p.type === 'user_message') {
-        const text = typeof p.message === 'string' ? p.message : typeof p.text === 'string' ? p.text : ''
-        if (text.includes(needle)) return 'found'
+        text = typeof p.message === 'string' ? p.message : typeof p.text === 'string' ? p.text : ''
+      }
+      if (text === null) continue
+      if (inputQuery) {
+        if (matchesWorkerInputIdentity(text, inputQuery, handleQuery)) return 'found'
+        if (extractWorkerInputTags(text).length === 0 && needle && text.includes(needle)) {
+          sawUntaggedSameText = true
+        }
+      } else if (text.includes(needle)) {
+        return 'found'
       }
     }
+    if (truncated || corruptedLines > 0) return 'unknown'
+    if (inputQuery?.sentAt) {
+      const sentMs = Date.parse(inputQuery.sentAt)
+      if (Number.isFinite(sentMs) && stat.mtimeMs + 50 < sentMs) return 'unknown'
+    }
+    if (sawUntaggedSameText) return 'unknown'
     return 'missing'
   } catch {
     return 'unknown'

@@ -26,6 +26,7 @@ export interface TicketSchedulingMeta {
   readonly reviewRequired?: boolean
   readonly reviewTargetTicketId?: string | null
   readonly explicitPool?: ExecutionPoolKey | null
+  readonly explicitOldPoolReauthorizedAt?: string | null
   readonly previousModelLock?: {
     readonly poolKey: ExecutionPoolKey
     readonly model?: string | null

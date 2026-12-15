@@ -90,7 +90,7 @@ export type TicketStatus =
   | 'needs_reconcile'
 
 export type AssignmentStatus = 'launching' | 'running' | 'waiting' | 'stopped' | 'completed' | 'failed' | 'interrupted'
-export type AttentionKind = 'question' | 'approval'
+export type AttentionKind = 'question' | 'approval' | 'takeover_review_conflict'
 export type AttentionStatus = 'pending' | 'resolved' | 'expired' | 'withdrawn'
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
@@ -287,6 +287,63 @@ export interface WorkerInput {
   readonly text: string
   readonly ref: string
   readonly requirementsVersion?: number
+  readonly assignmentId?: string
+  readonly generation?: number
+  readonly sentAt?: string
+  readonly hostTurnId?: string | null
+}
+
+const SA_INPUT_TAG_RE = /\[sa-input\s+([^\]]+)\]/g
+
+export function formatWorkerInputEnvelope(
+  item: WorkerInput,
+  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
+): string {
+  const assignmentId = item.assignmentId ?? handle?.assignmentId ?? ''
+  const generation = item.generation ?? handle?.generation
+  const metaParts = [
+    `id=${item.id}`,
+    `attempt=${item.attemptId}`,
+    ...(assignmentId ? [`assignment=${assignmentId}`] : []),
+    ...(generation !== undefined ? [`gen=${generation}`] : []),
+  ]
+  const versionTag = item.requirementsVersion !== undefined ? ` requirementsVersion=${item.requirementsVersion}` : ''
+  return `[sa-input ${metaParts.join(' ')}]\n[${item.kind}${versionTag} ${item.ref}] ${item.text}`
+}
+
+export function extractWorkerInputTags(text: string): ReadonlyArray<Readonly<Record<string, string>>> {
+  const tags: Record<string, string>[] = []
+  SA_INPUT_TAG_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = SA_INPUT_TAG_RE.exec(text)) !== null) {
+    const record: Record<string, string> = {}
+    for (const token of match[1]!.trim().split(/\s+/)) {
+      const eq = token.indexOf('=')
+      if (eq <= 0) continue
+      const k = token.slice(0, eq).trim()
+      const v = token.slice(eq + 1).trim()
+      if (k && v) record[k] = v
+    }
+    if (record.id) tags.push(record)
+  }
+  return tags
+}
+
+export function matchesWorkerInputIdentity(
+  text: string,
+  input: WorkerInput,
+  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
+): boolean {
+  const expectedAssignment = input.assignmentId ?? handle?.assignmentId
+  const expectedGen = input.generation ?? handle?.generation
+  for (const tag of extractWorkerInputTags(text)) {
+    if (tag.id !== input.id) continue
+    if (tag.assignment && expectedAssignment && tag.assignment !== expectedAssignment) continue
+    if (tag.gen && expectedGen !== undefined && Number(tag.gen) !== expectedGen) continue
+    if (tag.attempt === input.attemptId) return true
+    if (!tag.attempt || (expectedAssignment && tag.assignment === expectedAssignment)) return true
+  }
+  return false
 }
 
 export interface DeliveryAck {
@@ -332,10 +389,24 @@ export interface MissedResultCandidate {
  */
 export type TakeoverScope = 'ticket' | 'project' | 'pool'
 export type TakeoverItemOutcome = 'taken_over' | 'blocked' | 'skipped'
+export type TakeoverMigrationState =
+  | 'kept_execution'
+  | 'stopped_queued'
+  | 'waiting_approval'
+  | 'needs_reconcile'
+  | 'preserved_state'
+  | 'skipped'
+export type TakeoverReviewConflictDecision = 'reassign' | 'keep_original' | 'keep_paused'
+
+export function parseTakeoverReviewConflictDecision(value: unknown): TakeoverReviewConflictDecision {
+  if (value === 'reassign' || value === 'keep_original' || value === 'keep_paused') return value
+  throw new Error(`复核冲突审批决定无效：${String(value)}`)
+}
 
 export interface TakeoverItemResult {
   readonly ticketId: string
   readonly outcome: TakeoverItemOutcome
+  readonly migrationState?: TakeoverMigrationState
   readonly reason: string
   readonly originSurface: SurfaceKey
   readonly fromSurface: PoolKey
@@ -344,6 +415,7 @@ export interface TakeoverItemResult {
   readonly toPool: ExecutionPoolKey
   readonly foregroundRevision: number
   readonly movedOutboxCount: number
+  readonly movedOutboxIds?: readonly string[]
   readonly keptExecution?: boolean
   readonly attentionId?: string | null
 }
@@ -425,7 +497,30 @@ export interface HostWorkerAdapter {
 }
 
 export type DeliveryStage = 'working' | 'verified' | 'pending_review' | 'pending_delivery' | 'delivered' | 'needs_reconcile'
-export type ReviewStatus = 'not_required' | 'pending_review' | 'approved' | 'stale' | 'rejected'
+export type ReviewVerdict = 'approved' | 'changes_requested' | 'rejected' | 'inconclusive'
+export type ReviewStatus =
+  | 'not_required'
+  | 'pending_review'
+  | 'approved'
+  | 'changes_requested'
+  | 'rejected'
+  | 'inconclusive'
+  | 'stale'
+
+export interface ReviewReportPayload {
+  readonly verdict: ReviewVerdict
+  readonly targetTicketId: string
+  readonly targetRequirementsVersion?: number
+  readonly targetArtifactDigest?: string | null
+  readonly summary?: string
+}
+
+export function parseReviewVerdict(value: unknown): ReviewVerdict {
+  if (value === 'approved' || value === 'changes_requested' || value === 'rejected' || value === 'inconclusive') {
+    return value
+  }
+  throw new Error('复核结论 verdict 无效：仅支持 approved | changes_requested | rejected | inconclusive')
+}
 
 export interface VerificationFinding {
   readonly passed: boolean
@@ -608,6 +703,8 @@ export interface TicketSummaryView {
   readonly verification?: VerificationFinding | null
   readonly reviewRequired?: boolean
   readonly reviewStatus?: ReviewStatus
+  readonly reviewVerdict?: ReviewVerdict | null
+  readonly reviewerTicketId?: string | null
   readonly reviewedRequirementsVersion?: number | null
   readonly reviewedArtifactDigest?: string | null
   readonly deliveryStage?: DeliveryStage

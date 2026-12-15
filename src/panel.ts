@@ -1392,14 +1392,19 @@ const PANEL_SCRIPT = String.raw`
         h('strong', { text: item.ticketId }),
         h('span', { className: 'badge', 'data-status': 'waiting', text: item.kind }),
         h('span', { text: item.prompt })));
-    const row = h('div', { className: 'row' },
-      button('允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary' }),
-      button('拒绝', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false }); }, { className: 'compact danger' }),
-      reply,
-      button('回复', 'reply', function () {
-        if (!reply.value) return;
-        mutate('sa_resolve_attention', { attentionId: item.id, reply: reply.value });
-      }, { className: 'compact' }));
+    const row = item.kind === 'takeover_review_conflict'
+      ? h('div', { className: 'row' },
+          button('授权改派到新体系', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'reassign' }); }, { className: 'compact primary' }),
+          button('保留原体系复核', 'reply', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'keep_original' }); }, { className: 'compact' }),
+          button('暂保持暂停', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false, decision: 'keep_paused' }); }, { className: 'compact danger' }))
+      : h('div', { className: 'row' },
+          button('允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary' }),
+          button('拒绝', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false }); }, { className: 'compact danger' }),
+          reply,
+          button('回复', 'reply', function () {
+            if (!reply.value) return;
+            mutate('sa_resolve_attention', { attentionId: item.id, reply: reply.value });
+          }, { className: 'compact' }));
     box.append(row);
     return box;
   }
