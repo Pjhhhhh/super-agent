@@ -27,6 +27,7 @@ import { hasCodexInputInHistory } from '../src/codex-result.ts'
 import { formatWorkerInputEnvelope } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { getTicketMeta } from '../src/subtasks.ts'
 
 function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-audit-')))
@@ -1150,6 +1151,14 @@ test('Category B & C (P0-02, P0-03, P0-05, P1-02, P1-03): 跨体系接管重启�
       assert.equal(codex.launched.length, codexCountBeforePause)
       assert.equal(coordinator.domain.get(confParentId)!.deliveryStage, 'pending_review')
 
+      // keep_paused 后禁止通过 sa_control(resume) 绕过复核冲突门禁直接恢复旧体系
+      const bypassResume = await mcpCall(port, coordinator.authToken, sidConfCodex, 'sa_control', {
+        opId: 'c2-bypass-resume',
+        id: revPausedId,
+        action: 'resume',
+      })
+      assert.equal(bypassResume.isError, true, 'keep_paused 后不得通过 control(resume) 绕过冲突审批')
+
       // 重复审批必须拒绝
       const dupApprove = await mcpCall(port, coordinator.authToken, sidConfCodex, 'sa_resolve_attention', {
         opId: 'c2-dup',
@@ -1198,6 +1207,14 @@ test('Category B & C (P0-02, P0-03, P0-05, P1-02, P1-03): 跨体系接管重启�
         assert.equal(decKeepOrig.isError, false, decKeepOrig.rawText)
         await waitUntil(() => Boolean(agy2.latestContext(revKeepOrigId)))
         assert.equal(coordinator2.domain.get(revKeepOrigId)!.poolKey, 'agy-cli')
+        assert.ok(
+          getTicketMeta(coordinator2.domain.store, revKeepOrigId).explicitOldPoolReauthorizedAt,
+          '保留原体系复核决策必须持久化 explicitOldPoolReauthorizedAt',
+        )
+        assert.equal(
+          getTicketMeta(coordinator2.domain.store, revReassignId).explicitOldPoolReauthorizedAt,
+          null,
+        )
       } finally {
         await coordinator2.stop()
       }
@@ -1636,6 +1653,213 @@ test('Category E (P1-04): 跨体系接管解除旧占用、旧窗延迟 ACK 零�
       assert.equal(singleRead.isError, false)
       assert.ok(singleRead.data.items[0]!.text.includes('超6条明细#8-FULL-'))
       assert.ok(singleRead.data.items[0]!.pendingAttention?.prompt.includes('审批详情正文-UNIQUE'))
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('Review-regression: isolateWorktree 独立复核通过不误判 stale、cancel_requested 不复活、父停机失败级联阻断子单及 Outbox 预检零副作用', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const repo = join(dir, 'repo-wt')
+    const otherRepo = join(dir, 'repo-other')
+    for (const r of [repo, otherRepo]) {
+      mkdirSync(r, { recursive: true })
+      execFileSync('git', ['init', '-b', 'main'], { cwd: r, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: r, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: r, stdio: 'ignore' })
+      writeFileSync(join(r, 'README.md'), 'init\n', 'utf8')
+      execFileSync('git', ['add', 'README.md'], { cwd: r, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: r, stdio: 'ignore' })
+    }
+    const agy = new MockHostAdapter('agy-cli')
+    const codex = new MockHostAdapter('codex-app-server')
+    const coordinator = new CoordinatorServer({
+      paths: resolvePaths({ homeDir }),
+      settings: makeSettings(10),
+      port: 0,
+      coalesceMs: 20,
+      watchdogIntervalMs: null,
+      adapters: { 'agy-cli': agy, 'codex-app-server': codex },
+    })
+    const port = await coordinator.start()
+    try {
+      // 1. isolateWorktree + reviewRequired: worktree commit !== main HEAD，独立 Reviewer 通过后必须唤醒完成
+      const sidAgy = await mcpInit(port, coordinator.authToken, 'agy-cli', 'wt-agy', repo)
+      const subWt = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sidAgy, 'sa_submit', {
+        opId: 'rev-wt-sub',
+        message: '隔离 worktree 复核闭环',
+        tasks: [{
+          key: 'wt', title: 'WT 写工单', instructions: '在独立工作树修改',
+          mode: 'write', isolateWorktree: true, gitDeliveryMode: 'local_only', reviewRequired: true, role: 'worker',
+        }],
+      })
+      const wtId = subWt.data.tickets[0]!.id
+      await waitUntil(() => Boolean(agy.latestContext(wtId)))
+      const wtCtx = agy.latestContext(wtId)!
+      assert.notEqual(wtCtx.workspaceDir, repo)
+      writeFileSync(join(wtCtx.workspaceDir, 'wt.txt'), 'wt-change\n', 'utf8')
+      execFileSync('git', ['add', 'wt.txt'], { cwd: wtCtx.workspaceDir, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'feat: wt commit'], { cwd: wtCtx.workspaceDir, stdio: 'ignore' })
+      const wtSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wtCtx.workspaceDir, encoding: 'utf8' }).trim()
+      agy.markExited(wtCtx.assignmentId)
+      const repWt = await workerReportCall(port, wtCtx.workerTokenPath, {
+        accepted: true,
+        requirementsVersion: 1,
+        summary: 'worktree 提交完毕',
+      })
+      assert.equal(repWt.isError, false, repWt.rawText)
+      assert.equal(repWt.data.status, 'verifying')
+
+      const revSpawn = await mcpCall<{ id: string }>(port, coordinator.authToken, sidAgy, 'sa_spawn_subtask', {
+        opId: 'rev-wt-reviewer',
+        parentTicketId: wtId,
+        title: '复核 WT 提交',
+        instructions: '核查 wt.txt 并提交 approved',
+        mode: 'live_read',
+        role: 'reviewer',
+        reviewTargetTicketId: wtId,
+      })
+      const revId = revSpawn.data.id
+      await waitUntil(() => Boolean(agy.latestContext(revId)))
+      const revCtx = agy.latestContext(revId)!
+      agy.markExited(revCtx.assignmentId)
+      await workerReportCall(port, revCtx.workerTokenPath, {
+        accepted: true,
+        requirementsVersion: 1,
+        summary: 'WT 复核通过',
+        reviewVerdict: {
+          verdict: 'approved',
+          targetTicketId: wtId,
+          targetRequirementsVersion: 1,
+          targetArtifactDigest: wtSha,
+          summary: '工作树提交审验合格',
+        },
+      })
+      await waitUntil(() => coordinator.domain.get(wtId)?.status === 'completed')
+      assert.equal(coordinator.domain.get(wtId)!.reviewStatus, 'approved')
+
+      // 2. cancel_requested 工单跨池接管后绝不复活成 queued
+      const subCan = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sidAgy, 'sa_submit', {
+        opId: 'rev-can-sub',
+        message: '取消中接管不复活',
+        tasks: [{ key: 'can', title: '取消中单', instructions: '运行中取消', mode: 'live_read', role: 'worker' }],
+      })
+      const canId = subCan.data.tickets[0]!.id
+      await waitUntil(() => Boolean(agy.latestContext(canId)))
+      coordinator.domain.control({ opId: 'rev-can-ctrl', id: canId, action: 'cancel' })
+      assert.equal(coordinator.domain.get(canId)!.status, 'cancel_requested')
+      const sidCodex = await mcpInit(port, coordinator.authToken, 'codex-cli', 'wt-cdx', repo)
+      const tkCan = await mcpCall<{ summary: { takenOver: number }; items: Array<{ ticketId: string; toPool: string }> }>(
+        port, coordinator.authToken, sidCodex, 'sa_takeover', { opId: 'rev-can-tk', scope: 'ticket', ticketIds: [canId] },
+      )
+      assert.equal(tkCan.isError, false, tkCan.rawText)
+      assert.equal(tkCan.data.summary.takenOver, 1)
+      assert.equal(coordinator.domain.get(canId)!.status, 'cancelled', 'cancel_requested 跨池停稳后应保持 cancelled 而非复活成 queued')
+
+      // pause_requested 跨池停稳后亦保持 paused 而非复活成 queued
+      const subPause = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sidAgy, 'sa_submit', {
+        opId: 'rev-pause-sub',
+        message: '暂停中接管不复活',
+        tasks: [{ key: 'ps', title: '暂停中单', instructions: '运行中暂停', mode: 'live_read', role: 'worker' }],
+      })
+      const psId = subPause.data.tickets[0]!.id
+      await waitUntil(() => Boolean(agy.latestContext(psId)))
+      coordinator.domain.control({ opId: 'rev-ps-ctrl', id: psId, action: 'pause' })
+      assert.equal(coordinator.domain.get(psId)!.status, 'pause_requested')
+      const tkPause = await mcpCall<{ summary: { takenOver: number } }>(
+        port, coordinator.authToken, sidCodex, 'sa_takeover', { opId: 'rev-ps-tk', scope: 'ticket', ticketIds: [psId] },
+      )
+      assert.equal(tkPause.isError, false, tkPause.rawText)
+      assert.equal(tkPause.data.summary.takenOver, 1)
+      assert.equal(coordinator.domain.get(psId)!.status, 'paused', 'pause_requested 跨池停稳后应保持 paused 而非复活成 queued')
+
+      // 3. 父单停机屏障运行时失败 -> 级联阻断子单迁移（父子禁止分裂）
+      const subParent = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sidAgy, 'sa_submit', {
+        opId: 'rev-p-fail',
+        message: '父单停机失败级联测试',
+        tasks: [{ key: 'pf', title: '未知状态父单', instructions: '保持运行', mode: 'live_read', role: 'worker' }],
+      })
+      const pfId = subParent.data.tickets[0]!.id
+      await waitUntil(() => Boolean(agy.latestContext(pfId)))
+      agy.setState(agy.latestContext(pfId)!.assignmentId, { quiescent: false, unknown: true, reason: '模拟宿主停机探测未知' })
+      const childSpawn = await mcpCall<{ id: string }>(port, coordinator.authToken, sidAgy, 'sa_spawn_subtask', {
+        opId: 'rev-c-sub',
+        parentTicketId: pfId,
+        title: '随父子单',
+        instructions: '父失败时不得独自迁走',
+        mode: 'live_read',
+        role: 'worker',
+      })
+      const cfId = childSpawn.data.id
+      const cascadeRes = await mcpCall<{ summary: { takenOver: number; blocked: number }; items: Array<{ ticketId: string; outcome: string }> }>(
+        port, coordinator.authToken, sidCodex, 'sa_takeover', { opId: 'rev-pf-tk', scope: 'ticket', ticketIds: [pfId] },
+      )
+      assert.equal(cascadeRes.isError, false, cascadeRes.rawText)
+      assert.equal(cascadeRes.data.summary.blocked, 2)
+      assert.equal(cascadeRes.data.summary.takenOver, 0)
+      assert.equal(coordinator.domain.get(pfId)!.poolKey, 'agy-cli')
+      assert.equal(coordinator.domain.get(cfId)!.poolKey, 'agy-cli', '父单运行时停机屏障失败时子单必须级联中止迁移')
+
+      // 4. OutboxRelay.acknowledge 预检：同批靠后出现跨工作区 ackId 时抛出且前方有效条目不被提前确认
+      await mcpInit(port, coordinator.authToken, 'codex-cli', 'other-win', otherRepo)
+      coordinator.domain.store.enqueueOutbox({
+        id: 'ack-other-1',
+        channel: { source: 'local:codex-cli', thread: 'other-win', address: { surface: 'codex-cli', clientSessionId: 'other-win', workspace: otherRepo } },
+        kind: 'notice',
+        text: '他仓消息',
+      }, true)
+      const hbOther = await (await fetch(`http://127.0.0.1:${port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({ surface: 'codex-cli', clientSessionId: 'other-win', workspace: otherRepo, status: 'active', requireOutboxAck: true }),
+      })).json() as { deliveredOutbox: Array<{ id: string; ackId: string }> }
+      const otherAck = hbOther.deliveredOutbox.find(m => m.id === 'ack-other-1')!.ackId
+      await fetch(`http://127.0.0.1:${port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({
+          surface: 'codex-cli', clientSessionId: 'other-win', workspace: otherRepo,
+          ackOutbox: [otherAck], deliveryProof: { kind: 'stdout_sink' },
+        }),
+      })
+
+      coordinator.domain.store.enqueueOutbox({
+        id: 'ack-cur-valid',
+        channel: { source: 'local:codex-cli', thread: 'wt-cdx', address: { surface: 'codex-cli', clientSessionId: 'wt-cdx', workspace: repo } },
+        kind: 'notice',
+        text: '当前仓有效消息',
+      }, true)
+      const hbCur = await (await fetch(`http://127.0.0.1:${port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({ surface: 'codex-cli', clientSessionId: 'wt-cdx', workspace: repo, status: 'active', requireOutboxAck: true }),
+      })).json() as { deliveredOutbox: Array<{ id: string; ackId: string }> }
+      const curAck = hbCur.deliveredOutbox.find(m => m.id === 'ack-cur-valid')!.ackId
+      const mixedAckRes = await fetch(`http://127.0.0.1:${port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({
+          surface: 'codex-cli', clientSessionId: 'wt-cdx', workspace: repo,
+          ackOutbox: [curAck, otherAck], deliveryProof: { kind: 'stdout_sink' },
+        }),
+      })
+      assert.equal(mixedAckRes.status, 403)
+      assert.ok(
+        coordinator.domain.store.pendingOutbox({ source: 'local:codex-cli', thread: 'wt-cdx', workspace: repo })
+          .some(m => m.id === 'ack-cur-valid'),
+        '整批校验失败时不得产生部分确认副作用',
+      )
+
+      // 5. newReasoningEffort 非法枚举与 newModel 非字符串必须在 HTTP 入口拒绝
+      const badEffortRes = await mcpCall(port, coordinator.authToken, sidCodex, 'sa_takeover', {
+        opId: 'rev-bad-effort',
+        scope: 'ticket',
+        ticketIds: [canId],
+        newReasoningEffort: 'turbo',
+      })
+      assert.equal(badEffortRes.isError, true, '非法 reasoningEffort 不得静默忽略')
     } finally {
       await coordinator.stop()
     }

@@ -686,6 +686,9 @@ export class Watchdog {
         }, true)
         delete alertMap[row.id]
         alertsChanged = true
+      } else if (row.status === 'cancelled' || row.status === 'failed') {
+        delete alertMap[row.id]
+        alertsChanged = true
       }
     }
     if (alertsChanged) this.saveAlertMap(alertMap)
@@ -751,6 +754,7 @@ export class Watchdog {
           workspaceDir: row.workspaceDir,
         })
         if (missed && missed.assignmentId === handle.assignmentId && missed.generation === handle.generation) {
+          let missedVerifyError: string | null = null
           const afterMissed = await this.domain.verifyMissedResult(row.id, {
             assignmentId: missed.assignmentId,
             generation: missed.generation,
@@ -760,20 +764,30 @@ export class Watchdog {
             summary: missed.summary,
             accepted: missed.accepted,
             evidence: missed.evidence,
-          }, this.adapters).catch(() => null)
+          }, this.adapters).catch(err => {
+            missedVerifyError = err instanceof Error ? err.message : String(err)
+            return null
+          })
           if (afterMissed && afterMissed.status !== 'running') {
-            recovered.push(row.id)
+            if (afterMissed.status !== 'needs_reconcile') {
+              recovered.push(row.id)
+            }
             reconciled.push({
               ticketId: row.id,
               assignmentId: handle.assignmentId,
               generation: handle.generation,
               anomaly: detected.anomaly,
-              reason: '漏报已通过统一验收门禁处理',
+              reason: afterMissed.status === 'needs_reconcile'
+                ? (afterMissed.waitReason ?? '漏报验收未通过，转入人工核对')
+                : '漏报已通过统一验收门禁处理',
               fingerprint: buildErrorFingerprint(detected.anomaly, detected.reason),
-              applied: false,
+              applied: afterMissed.status === 'needs_reconcile',
               statusAfter: afterMissed.status,
             })
             continue
+          }
+          if (missedVerifyError) {
+            detected.reason = `${detected.reason}（漏报补收失败: ${missedVerifyError}）`
           }
         }
       }

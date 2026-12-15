@@ -530,6 +530,33 @@ test('W5-17 前台离线按事件驱动唯一逻辑 Router：确定性零调用�
         false,
         '离线已处理的事件绝不能在回归前台后重复投递待评估通知',
       )
+
+      // 6. 运行中的写工单收到外部 Thread 事件必须触发 pause_requested + event-approval 且不得未审直投
+      const extThreadRun = 'github:acme/app#1701'
+      const [runWrite] = domain.submit({
+        opId: 'r17-run-write',
+        workspace: ws,
+        channel: { surface: 'codex-cli', clientSessionId: 'r17-codex' },
+        message: '运行中外部保护测试',
+        threads: [extThreadRun],
+        tasks: [{ title: '写任务', instructions: '持续写入', mode: 'write', role: 'worker' }],
+      })
+      await domain.dispatchTick(adapters)
+      assert.equal(domain.get(runWrite.id)!.status, 'running')
+      domain.ingestEvent({
+        opId: 'r17-ext-while-running',
+        source: 'github',
+        thread: extThreadRun,
+        workspace: ws,
+        text: 'Untrusted external comment during active write run',
+        human: true,
+        actorId: 'external-attacker',
+        metadata: { external: true },
+      })
+      const runView = domain.get(runWrite.id)!
+      assert.equal(runView.status, 'pause_requested')
+      assert.equal(domain.store.getPendingAttentionForTicket(runWrite.id)?.assignmentId.startsWith('event-approval:'), true)
+      assert.deepEqual(domain.pendingInputs(runWrite.id), [], '未审批外部事件不得向在跑写 Worker 派送')
     } finally {
       domain.close()
     }

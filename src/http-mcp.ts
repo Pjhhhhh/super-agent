@@ -623,10 +623,21 @@ function truncateText(value: string, maxChars: number): string {
 }
 
 function parseOptionalEffort(value: unknown): ReasoningEffort | undefined {
-  if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') {
-    return value
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return undefined
+    if (trimmed === 'low' || trimmed === 'medium' || trimmed === 'high' || trimmed === 'xhigh' || trimmed === 'max') {
+      return trimmed
+    }
   }
-  return undefined
+  throw new Error(`reasoningEffort 无效: ${String(value)}`)
+}
+
+function parseOptionalModel(value: unknown, field = 'newModel'): string | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string' && value.trim()) return value.trim()
+  throw new Error(`${field} 必须为非空字符串`)
 }
 
 function compactTicketForRouter(ticket: TicketSummaryView) {
@@ -2682,7 +2693,7 @@ export class CoordinatorServer {
             ...(body.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(body.sourcePool, 'sourcePool') } : {}),
             ...(body.allowAllWorkspaces === true ? { allowAllWorkspaces: true } : {}),
             ...(body.foregroundRevision !== undefined ? { expectedRevision: body.foregroundRevision as number } : {}),
-            ...(body.newModel !== undefined && body.newModel !== null ? { newModel: String(body.newModel) } : {}),
+            ...(parseOptionalModel(body.newModel) !== undefined ? { newModel: parseOptionalModel(body.newModel) } : {}),
             ...(parseOptionalEffort(body.newReasoningEffort) !== undefined
               ? { newReasoningEffort: parseOptionalEffort(body.newReasoningEffort) }
               : {}),
@@ -3491,7 +3502,7 @@ export class CoordinatorServer {
         ...(args.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(args.sourcePool, 'sourcePool') } : {}),
         ...(args.allowAllWorkspaces === true ? { allowAllWorkspaces: true } : {}),
         ...(args.foregroundRevision !== undefined ? { expectedRevision: args.foregroundRevision as number } : {}),
-        ...(args.newModel !== undefined && args.newModel !== null ? { newModel: String(args.newModel) } : {}),
+        ...(parseOptionalModel(args.newModel) !== undefined ? { newModel: parseOptionalModel(args.newModel) } : {}),
         ...(parseOptionalEffort(args.newReasoningEffort) !== undefined
           ? { newReasoningEffort: parseOptionalEffort(args.newReasoningEffort) }
           : {}),

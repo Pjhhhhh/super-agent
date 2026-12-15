@@ -1108,7 +1108,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const sourcePool = parsed.flags.get('--source-pool')?.trim()
     const allowAllWorkspaces = parsed.booleans.has('--allow-all-workspaces')
     const newModel = parsed.flags.get('--new-model')?.trim()
-    const newReasoningEffort = parsed.flags.get('--new-effort')?.trim()
+    const rawNewEffort = parsed.flags.get('--new-effort')
+    const newReasoningEffort = rawNewEffort?.trim() || undefined
+    if (rawNewEffort !== undefined && (!newReasoningEffort || !['low', 'medium', 'high', 'xhigh', 'max'].includes(newReasoningEffort))) {
+      throw new Error(`--new-effort 无效: ${rawNewEffort}`)
+    }
     const crossSystem = parsed.booleans.has('--cross-system') || Boolean(scope || sourcePool || newModel || ticketIds)
     const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
     const preauthId = parsed.flags.get('--preauth')?.trim()
@@ -1183,7 +1187,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       throw new Error(`无目录会话仅支持 AGY CLI 只读执行；当前目标池为 ${effectivePool}（Codex CLI 不支持无目录工单）`)
     }
     const model = parsed.flags.get('--model')?.trim() || undefined
-    const effortRaw = parsed.flags.get('--effort')?.trim()
+    const rawEffort = parsed.flags.get('--effort')
+    const effortRaw = rawEffort?.trim()
+    if (rawEffort !== undefined && (!effortRaw || !['low', 'medium', 'high', 'xhigh', 'max'].includes(effortRaw))) {
+      throw new Error(`--effort 无效: ${rawEffort}`)
+    }
     const reasoningEffort: ReasoningEffort | undefined =
       effortRaw === 'low' || effortRaw === 'medium' || effortRaw === 'high' || effortRaw === 'xhigh' || effortRaw === 'max'
         ? effortRaw

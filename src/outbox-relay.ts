@@ -188,20 +188,21 @@ export class OutboxRelay {
     if (rawStages) {
       assertNoStageEscalation(proof ?? { kind: 'sse_ack' }, rawStages)
     }
+    for (const id of ackIds) {
+      if (this.attempts.has(id)) continue
+      const priorAck = this.options.store.getDoc<{ source: string; thread: string; workspace: string }>('outbox_ack', id)
+      if (priorAck && (
+        priorAck.source !== expectedSource
+        || priorAck.thread !== clientSessionId
+        || priorAck.workspace !== expectedWorkspace
+      )) {
+        throw new Error('禁止跨工作区或跨会话重放 Outbox 确认凭据')
+      }
+    }
     let count = 0
     for (const id of ackIds) {
       const attempt = this.attempts.get(id)
-      if (!attempt) {
-        const priorAck = this.options.store.getDoc<{ source: string; thread: string; workspace: string }>('outbox_ack', id)
-        if (priorAck && (
-          priorAck.source !== expectedSource
-          || priorAck.thread !== clientSessionId
-          || priorAck.workspace !== expectedWorkspace
-        )) {
-          throw new Error('禁止跨工作区或跨会话重放 Outbox 确认凭据')
-        }
-        continue
-      }
+      if (!attempt) continue
       const scope = attempt.scope
       if (scope.source !== expectedSource || scope.thread !== clientSessionId || scope.workspace !== expectedWorkspace) {
         continue

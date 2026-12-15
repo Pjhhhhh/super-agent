@@ -141,6 +141,7 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
     reviewRequired: raw?.reviewRequired === true,
     reviewTargetTicketId: parseOptionalText(raw?.reviewTargetTicketId),
     explicitPool: raw?.explicitPool === 'agy-cli' || raw?.explicitPool === 'codex-cli' ? raw.explicitPool : null,
+    explicitOldPoolReauthorizedAt: parseOptionalText(raw?.explicitOldPoolReauthorizedAt),
     previousModelLock: raw?.previousModelLock && (raw.previousModelLock.poolKey === 'agy-cli' || raw.previousModelLock.poolKey === 'codex-cli')
       ? {
           poolKey: raw.previousModelLock.poolKey,
@@ -168,6 +169,9 @@ export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<Tic
     reviewRequired: meta.reviewRequired !== undefined ? meta.reviewRequired : current.reviewRequired,
     reviewTargetTicketId: meta.reviewTargetTicketId !== undefined ? meta.reviewTargetTicketId : current.reviewTargetTicketId,
     explicitPool: meta.explicitPool !== undefined ? meta.explicitPool : current.explicitPool,
+    explicitOldPoolReauthorizedAt: meta.explicitOldPoolReauthorizedAt !== undefined
+      ? meta.explicitOldPoolReauthorizedAt
+      : current.explicitOldPoolReauthorizedAt,
     previousModelLock: meta.previousModelLock !== undefined ? meta.previousModelLock : current.previousModelLock,
   })
 }
