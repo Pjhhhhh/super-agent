@@ -980,11 +980,33 @@ const PANEL_SCRIPT = String.raw`
     });
   }
 
+  function resolveMutationRevision(args, attention) {
+    if (args.targetTicketId) {
+      const targetCand = attention && Array.isArray(attention.ambiguousCandidates)
+        ? attention.ambiguousCandidates.find(function (c) { return c.ticketId === args.targetTicketId; })
+        : null;
+      if (targetCand && typeof targetCand.foregroundRevision === 'number') return targetCand.foregroundRevision;
+      const targetTicket = (state.data.tickets || []).find(function (item) { return item.id === args.targetTicketId; });
+      if (targetTicket && typeof targetTicket.foregroundRevision === 'number') return targetTicket.foregroundRevision;
+    }
+    if (attention && Array.isArray(attention.ambiguousCandidates) && attention.ambiguousCandidates.length > 0) {
+      const pool = attention.ambiguousCandidates.filter(function (c) { return c.heldByCaller !== false; });
+      const candidates = pool.length > 0 ? pool : attention.ambiguousCandidates;
+      let maxRev = 0;
+      candidates.forEach(function (c) {
+        if (typeof c.foregroundRevision === 'number' && c.foregroundRevision > maxRev) maxRev = c.foregroundRevision;
+      });
+      return maxRev;
+    }
+    const ticket = (state.data.tickets || []).find(function (item) { return item.id === (args.id || (attention && attention.ticketId)); });
+    return ticket && typeof ticket.foregroundRevision === 'number' ? ticket.foregroundRevision : 0;
+  }
+
   function mutate(name, args) {
     const payload = { opId: uuid() };
-    const attention = args.attentionId && (state.data.attentions || []).find(item => item.id === args.attentionId);
-    const ticket = (state.data.tickets || []).find(item => item.id === (args.id || (attention && attention.ticketId)));
-    if (ticket && ticket.foregroundRevision) payload.foregroundRevision = ticket.foregroundRevision;
+    const attention = args.attentionId && (state.data.attentions || []).find(function (item) { return item.id === args.attentionId; });
+    const rev = resolveMutationRevision(args, attention);
+    if (rev > 0) payload.foregroundRevision = rev;
     Object.keys(args).forEach(function (key) { payload[key] = args[key]; });
     return callTool(name, payload).then(function () {
       return refresh(false, true);
@@ -1386,25 +1408,51 @@ const PANEL_SCRIPT = String.raw`
   }
 
   function renderAttention(item) {
+    const isAmbiguous = Boolean(
+      item.ambiguous
+      || (typeof item.assignmentId === 'string' && item.assignmentId.indexOf('ambiguous-event:') === 0)
+    );
     const reply = h('input', { type: 'text', placeholder: '输入补充答复或审批备注…', 'data-role': 'attention-reply' });
     const box = h('div', { className: 'attention', 'data-attention-id': item.id },
       h('div', { className: 'row' },
         h('strong', { text: item.ticketId }),
-        h('span', { className: 'badge', 'data-status': 'waiting', text: item.kind }),
+        h('span', { className: 'badge', 'data-status': 'waiting', text: isAmbiguous ? '多义路由' : item.kind }),
         h('span', { text: item.prompt })));
-    const row = item.kind === 'takeover_review_conflict'
-      ? h('div', { className: 'row' },
-          button('授权改派到新体系', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'reassign' }); }, { className: 'compact primary' }),
-          button('保留原体系复核', 'reply', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'keep_original' }); }, { className: 'compact' }),
-          button('暂保持暂停', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false, decision: 'keep_paused' }); }, { className: 'compact danger' }))
-      : h('div', { className: 'row' },
-          button('允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary' }),
-          button('拒绝', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false }); }, { className: 'compact danger' }),
-          reply,
-          button('回复', 'reply', function () {
-            if (!reply.value) return;
-            mutate('sa_resolve_attention', { attentionId: item.id, reply: reply.value });
-          }, { className: 'compact' }));
+    let row;
+    if (item.kind === 'takeover_review_conflict') {
+      row = h('div', { className: 'row' },
+        button('授权改派到新体系', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'reassign' }); }, { className: 'compact primary' }),
+        button('保留原体系复核', 'reply', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'keep_original' }); }, { className: 'compact' }),
+        button('暂保持暂停', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false, decision: 'keep_paused' }); }, { className: 'compact danger' }));
+    } else if (isAmbiguous) {
+      const candidates = Array.isArray(item.ambiguousCandidates) && item.ambiguousCandidates.length > 0
+        ? item.ambiguousCandidates
+        : [{ ticketId: item.ticketId, title: '' }];
+      row = h('div', { className: 'row', 'data-role': 'ambiguous-actions' });
+      candidates.forEach(function (cand) {
+        const label = '转入 ' + cand.ticketId + (cand.title ? ' · ' + cand.title : '');
+        row.append(button(label, 'route-candidate', function () {
+          mutate('sa_resolve_attention', { attentionId: item.id, allow: true, targetTicketId: cand.ticketId });
+        }, { className: 'compact primary', 'data-target-ticket': cand.ticketId }));
+      });
+      row.append(
+        button('暂不处理', 'defer', function () {
+          mutate('sa_resolve_attention', { attentionId: item.id, defer: true });
+        }, { className: 'compact' }),
+        button('忽略事件', 'dismiss', function () {
+          mutate('sa_resolve_attention', { attentionId: item.id, allow: false });
+        }, { className: 'compact danger' })
+      );
+    } else {
+      row = h('div', { className: 'row' },
+        button('允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary' }),
+        button('拒绝', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false }); }, { className: 'compact danger' }),
+        reply,
+        button('回复', 'reply', function () {
+          if (!reply.value) return;
+          mutate('sa_resolve_attention', { attentionId: item.id, reply: reply.value });
+        }, { className: 'compact' }));
+    }
     box.append(row);
     return box;
   }

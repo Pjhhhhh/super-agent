@@ -22,6 +22,7 @@ import {
   NO_WORKSPACE_SCOPE,
   parseAccessMode,
   parseAgentRole,
+  parseAmbiguousAttentionAction,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
   parseExecutionPoolKey,
@@ -58,7 +59,7 @@ import {
   type WorkerAsyncEvent,
   type WorkerHandle,
 } from './contracts.ts'
-import { Domain, type DispatchSummary, type ReportInput } from './domain.ts'
+import { Domain, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
 import { OutboxRelay } from './outbox-relay.ts'
 import { renderPanelHtml } from './panel.ts'
@@ -379,6 +380,7 @@ const ROUTER_TOOLS = [
         foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
         attentionId: { type: 'string' },
         allow: { type: 'boolean' },
+        defer: { type: 'boolean', description: '仅用于多义事件：暂缓处理并保留待办' },
         scope: { type: 'string', enum: ['once'] },
         decision: { type: 'string', enum: ['reassign', 'keep_original', 'keep_paused'] },
         targetTicketId: { type: 'string', description: '多义事件路由时显式指定接手工单编号' },
@@ -2450,14 +2452,26 @@ export class CoordinatorServer {
     })
     const ticketById = new Map(tickets.map(ticket => [ticket.id, ticket]))
     const revisions = this.domain.store.foregroundRevisions()
-    const seenAttentionTicketIds = new Set<string>()
+    const seenAttentionIds = new Set<string>()
+    const seenAmbigEvents = new Set<string>()
     const attentions: Array<Record<string, unknown>> = []
     for (const pending of this.domain.store.listPendingAttentions()) {
-      if (seenAttentionTicketIds.has(pending.ticketId)) continue
-      seenAttentionTicketIds.add(pending.ticketId)
-      const ticket = ticketById.get(pending.ticketId)
-      if (!ticket) continue
-      attentions.push({ ...pending, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace })
+      const projected = this.projectAttentionForView(pending, {
+        ticketById,
+        revisions,
+        normalizedWorkspace,
+        sessionChannel,
+        all,
+      })
+      if (!projected) continue
+      if (pending.assignmentId.startsWith('ambiguous-event:')) {
+        if (seenAmbigEvents.has(pending.assignmentId)) continue
+        seenAmbigEvents.add(pending.assignmentId)
+      } else {
+        if (seenAttentionIds.has(pending.id)) continue
+        seenAttentionIds.add(pending.id)
+      }
+      attentions.push(projected)
     }
     const pools = this.buildPools(allTickets)
     const routerData = this.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace: normalizedWorkspace })
@@ -2484,6 +2498,113 @@ export class CoordinatorServer {
           (!sessionChannel || item.channel.thread === sessionChannel.clientSessionId) &&
           (!normalizedWorkspace || item.channel.address.workspace === normalizedWorkspace))),
     }
+  }
+
+  private projectAttentionForView(
+    att: ReturnType<Domain['store']['listPendingAttentions']>[number],
+    opts: {
+      readonly ticketById: ReadonlyMap<string, TicketSummaryView>
+      readonly revisions: ReadonlyMap<string, number>
+      readonly normalizedWorkspace: string | undefined
+      readonly sessionChannel: ChannelContext | undefined
+      readonly all: boolean
+    },
+  ): Record<string, unknown> | null {
+    if (!att.assignmentId.startsWith('ambiguous-event:')) {
+      const ticket = opts.ticketById.get(att.ticketId)
+      if (!ticket) return null
+      return { ...att, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace }
+    }
+    const eventId = att.assignmentId.slice('ambiguous-event:'.length)
+    const ambig = this.domain.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
+    if (
+      !ambig
+      || (ambig.status !== 'pending' && ambig.status !== 'deferred')
+      || this.domain.isEventRetracted(eventId)
+      || this.domain.isEventHandled(eventId)
+    ) {
+      return null
+    }
+    if (
+      opts.normalizedWorkspace !== undefined
+      && ambig.workspace
+      && !isNoWorkspace(ambig.workspace)
+      && ambig.workspace !== opts.normalizedWorkspace
+    ) {
+      return null
+    }
+    const liveRows = this.domain.getAmbiguousLiveCandidates(ambig)
+    const visibleRows = liveRows.filter(r => {
+      if (!opts.ticketById.has(r.id)) return false
+      if (opts.all) return true
+      const scope = opts.normalizedWorkspace ?? r.workspaceDir
+      return this.domain.canReadReference(r.id, scope, opts.sessionChannel)
+    })
+    if (visibleRows.length === 0) return null
+    const lead = opts.ticketById.get(visibleRows[0]!.id)!
+    const ambiguousCandidates = visibleRows.map(r => {
+      const view = opts.ticketById.get(r.id)!
+      return {
+        ticketId: r.id,
+        title: view.title,
+        status: view.status,
+        surface: r.surface,
+        clientSessionId: r.clientSessionId,
+        poolKey: view.poolKey,
+        foregroundRevision: opts.revisions.get(r.id) ?? 0,
+        ...(opts.sessionChannel
+          ? { heldByCaller: r.surface === opts.sessionChannel.surface && r.clientSessionId === opts.sessionChannel.clientSessionId }
+          : {}),
+      }
+    })
+    const redacted = visibleRows.length < liveRows.length || liveRows.length < ambig.candidateTicketIds.length
+    const options = [...visibleRows.map(r => `转入 ${r.id}`), '暂不处理', '忽略事件']
+    const prompt = redacted
+      ? `[多义事件待澄清] event:${eventId} (${ambig.threadKey}) 涉及当前有权候选工单 (${visibleRows.map(r => r.id).join(', ')})，请确认目标工单或暂缓/忽略`
+      : att.prompt
+    return {
+      ...att,
+      ticketId: lead.id,
+      poolKey: lead.poolKey,
+      surface: lead.surface,
+      workspace: lead.workspace,
+      prompt,
+      options,
+      ambiguous: true,
+      ambiguousEventId: eventId,
+      ambiguousCandidates,
+    }
+  }
+
+  private collectHeartbeatAttentions(
+    tickets: readonly TicketSummaryView[],
+    workspace: string,
+    sessionChannel?: ChannelContext,
+  ): Array<{ readonly id: string; readonly ticketId: string; readonly kind: string; readonly prompt: string }> {
+    const ticketById = new Map(tickets.map(t => [t.id, t]))
+    const revisions = this.domain.store.foregroundRevisions()
+    const seenIds = new Set<string>()
+    const result: Array<{ readonly id: string; readonly ticketId: string; readonly kind: string; readonly prompt: string }> = []
+    for (const pending of this.domain.store.listPendingAttentions()) {
+      const projected = this.projectAttentionForView(pending, {
+        ticketById,
+        revisions,
+        normalizedWorkspace: workspace,
+        sessionChannel,
+        all: false,
+      })
+      if (!projected) continue
+      const keyId = pending.assignmentId.startsWith('ambiguous-event:') ? pending.assignmentId : pending.id
+      if (seenIds.has(keyId)) continue
+      seenIds.add(keyId)
+      result.push({
+        id: String(projected.id),
+        ticketId: String(projected.ticketId),
+        kind: String(projected.kind),
+        prompt: String(projected.prompt),
+      })
+    }
+    return result
   }
 
   private buildPools(allTickets: readonly TicketSummaryView[] = this.domain.listSummaries({ all: true })) {
@@ -2536,18 +2657,42 @@ export class CoordinatorServer {
     })
 
 
+    const targetById = new Map(targets.map(t => [t.id, t]))
     const ticketById = new Map(allTickets.map(t => [t.id, t]))
-    const pendingByTicketId = new Map<string, ReturnType<typeof this.domain.store.listPendingAttentions>[number]>()
+    const revisions = this.domain.store.foregroundRevisions()
+    const waitChannel: ChannelContext | undefined = reg.surface && reg.clientSessionId
+      ? { surface: reg.surface, clientSessionId: reg.clientSessionId }
+      : undefined
+    const seenWaitAttIds = new Set<string>()
+    const seenWaitAmbig = new Set<string>()
+    const pendingAttentions: Array<Record<string, unknown>> = []
     for (const att of this.domain.store.listPendingAttentions()) {
-      if (att.assignmentId.startsWith('ambiguous-event:') && (att.response as { deferred?: boolean } | null)?.deferred === true) {
+      if (att.assignmentId.startsWith('ambiguous-event:')) {
+        if (seenWaitAmbig.has(att.assignmentId)) continue
+        const resp = att.response as { deferred?: boolean; deferredChannels?: readonly string[] } | null
+        const waitChanKey = waitChannel ? `${waitChannel.surface}:${waitChannel.clientSessionId}` : null
+        const isDeferredForWaiter = Array.isArray(resp?.deferredChannels)
+          ? (resp.deferredChannels.includes('*') || (waitChanKey ? resp.deferredChannels.includes(waitChanKey) : resp?.deferred === true))
+          : resp?.deferred === true
+        if (isDeferredForWaiter) continue
+        const projected = this.projectAttentionForView(att, {
+          ticketById: targetById,
+          revisions,
+          normalizedWorkspace: reg.workspace,
+          sessionChannel: waitChannel,
+          all: !reg.surface && !reg.workspace,
+        })
+        if (!projected) continue
+        seenWaitAmbig.add(att.assignmentId)
+        pendingAttentions.push(projected)
         continue
       }
-      if (!pendingByTicketId.has(att.ticketId)) pendingByTicketId.set(att.ticketId, att)
+      if (seenWaitAttIds.has(att.id)) continue
+      const targetTicket = targetById.get(att.ticketId)
+      if (!targetTicket) continue
+      seenWaitAttIds.add(att.id)
+      pendingAttentions.push({ ...att, poolKey: targetTicket.poolKey, surface: targetTicket.surface, workspace: targetTicket.workspace })
     }
-    const pendingAttentions = targets.flatMap(t => {
-      const pending = pendingByTicketId.get(t.id)
-      return pending ? [{ ...pending, poolKey: t.poolKey, surface: t.surface, workspace: t.workspace }] : []
-    })
     const remainingActiveIds = targets.filter(t => !terminalOrPaused.has(t.status)).map(t => t.id)
     const outbox = this.recentOutbox(allTickets).filter(
       item => item.ticketId ? targets.some(t => t.id === item.ticketId) :
@@ -2929,10 +3074,7 @@ export class CoordinatorServer {
       .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
       .slice(-6)
       .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode, foregroundRevision: this.domain.store.foregroundRevision(t.id) }))
-    const pendingAttentions = sessionTickets.flatMap(t => {
-      const pending = this.domain.store.getPendingAttentionForTicket(t.id)
-      return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
-    })
+    const pendingAttentions = this.collectHeartbeatAttentions(sessionTickets, workspace, { surface, clientSessionId })
     const rolloverTickets = !isNoWorkspace(workspace)
       ? allSurfaceTickets.filter(t =>
           t.workspace === workspace
@@ -2943,10 +3085,7 @@ export class CoordinatorServer {
     const workspaceActiveTickets = rolloverTickets
       .slice(-6)
       .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode, foregroundRevision: this.domain.store.foregroundRevision(t.id) }))
-    const workspacePendingAttentions = rolloverTickets.flatMap(t => {
-      const pending = this.domain.store.getPendingAttentionForTicket(t.id)
-      return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
-    })
+    const workspacePendingAttentions = this.collectHeartbeatAttentions(rolloverTickets, workspace)
     if (status === 'active') this.domain.claimEvents(workspace, {surface,clientSessionId})
     if (status === 'idle') {
       const normalizedWorkspace = outboxWorkspace(workspace)
@@ -3145,34 +3284,52 @@ export class CoordinatorServer {
     }
     if (['sa_control', 'sa_follow', 'sa_subscribe', 'sa_resolve_attention', 'sa_spawn_subtask'].includes(name)) {
       const channel = this.resolveSessionChannel(session, args)
+      const holder = this.resolveBoundForegroundHolder(session, channel)
       const resolveAtt = name === 'sa_resolve_attention'
         ? this.domain.store.getAttention(String(args.attentionId ?? ''))
         : undefined
-      const explicitAmbigTarget = resolveAtt?.assignmentId.startsWith('ambiguous-event:')
-        && args.allow !== false
-        && typeof args.targetTicketId === 'string'
-        && args.targetTicketId.trim()
-        ? args.targetTicketId.trim().toUpperCase()
-        : undefined
-      if (resolveAtt?.assignmentId.startsWith('ambiguous-event:') && session.workspaceBound && session.defaultWorkspace) {
-        const ambig = this.domain.store.getDoc<{ workspace?: string; workspaceExplicit?: boolean }>(
-          'ambiguous_event',
-          resolveAtt.assignmentId.slice('ambiguous-event:'.length),
-        )
-        if (ambig?.workspaceExplicit && ambig.workspace && ambig.workspace !== session.defaultWorkspace) {
+      if (resolveAtt?.assignmentId.startsWith('ambiguous-event:')) {
+        const eventId = resolveAtt.assignmentId.slice('ambiguous-event:'.length)
+        const ambig = this.domain.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
+        if (session.workspaceBound && session.defaultWorkspace) {
+          if (ambig?.workspace && !isNoWorkspace(ambig.workspace) && ambig.workspace !== session.defaultWorkspace) {
+            throw new Error('目标不属于当前工作区')
+          }
+          if (ambig?.workspaceExplicit && ambig.workspace && ambig.workspace !== session.defaultWorkspace) {
+            throw new Error('目标不属于当前工作区')
+          }
+        }
+        let parsedRouteTarget: string | undefined
+        try {
+          const parsed = parseAmbiguousAttentionAction({
+            allow: args.allow,
+            defer: args.defer,
+            targetTicketId: args.targetTicketId,
+            reply: args.reply,
+          })
+          if (parsed.action === 'route') parsedRouteTarget = parsed.targetTicketId
+        } catch {}
+        if (parsedRouteTarget && session.workspaceBound && session.defaultWorkspace
+            && !this.domain.canReadReference(parsedRouteTarget, session.defaultWorkspace, channel)) {
           throw new Error('目标不属于当前工作区')
         }
+        if (!holder && ambig) {
+          const liveRows = this.domain.getAmbiguousLiveCandidates(ambig)
+          if (args.foregroundRevision !== undefined || liveRows.some(r => this.domain.store.foregroundRevision(r.id) > 0)) {
+            throw new Error('前台版本已变化，请核对当前持有者')
+          }
+        }
+      } else {
+        const rawId = name === 'sa_resolve_attention'
+          ? resolveAtt?.ticketId
+          : String((name === 'sa_subscribe' ? args.ticketId : name === 'sa_spawn_subtask' ? args.parentTicketId : args.id) ?? '').trim()
+        const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
+        if (session.workspaceBound && session.defaultWorkspace && (!id || !this.domain.canReadReference(id, session.defaultWorkspace, channel))) {
+          throw new Error('目标不属于当前工作区')
+        }
+        if (id) this.checkForeground(id, holder, args.foregroundRevision)
+        else if (channel && name === 'sa_subscribe') throw new Error('前台退订必须指定工单')
       }
-      const rawId = name === 'sa_resolve_attention'
-        ? (explicitAmbigTarget ?? resolveAtt?.ticketId)
-        : String((name === 'sa_subscribe' ? args.ticketId : name === 'sa_spawn_subtask' ? args.parentTicketId : args.id) ?? '').trim()
-      const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
-      if (session.workspaceBound && session.defaultWorkspace && (!id || !this.domain.canReadReference(id, session.defaultWorkspace, channel))) {
-        throw new Error('目标不属于当前工作区')
-      }
-      const holder = this.resolveBoundForegroundHolder(session, channel)
-      if (id) this.checkForeground(id, holder, args.foregroundRevision)
-      else if (channel && name === 'sa_subscribe') throw new Error('前台退订必须指定工单')
     }
 
     if (name === decisionMemoryTool.name) {
@@ -3690,12 +3847,16 @@ export class CoordinatorServer {
 
     if (name === 'sa_resolve_attention') {
       const ch = this.resolveSessionChannel(session, args)
+      const holder = this.resolveBoundForegroundHolder(session, ch)
       const attentionId = String(args.attentionId ?? '')
       const respond = this.nativeRequests.get(attentionId)
       if (!respond && this.domain.store.getDoc('native_request',attentionId)
           && this.domain.store.getAttention(attentionId)?.status === 'pending') {
         this.domain.expireAttention(attentionId)
         throw new Error('原生审批请求已失效')
+      }
+      if (args.defer !== undefined && typeof args.defer !== 'boolean') {
+        throw new Error('defer 必须为布尔值')
       }
       const decision = args.decision !== undefined
         ? parseTakeoverReviewConflictDecision(args.decision)
@@ -3709,11 +3870,12 @@ export class CoordinatorServer {
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         attentionId,
         ...(typeof args.allow === 'boolean' ? { allow: args.allow } : {}),
+        ...(typeof args.defer === 'boolean' ? { defer: args.defer } : {}),
         ...(args.scope === 'once' ? { scope: 'once' as const } : {}),
         ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
         ...(decision !== undefined ? { decision } : {}),
         ...(targetTicketId !== undefined ? { targetTicketId } : {}),
-        ...(ch ? { callerChannel: ch } : {}),
+        ...(holder ? { callerChannel: holder } : {}),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       })
       respond?.({allow:args.allow === true, ...(typeof args.reply === 'string' ? {reply:args.reply} : {})})

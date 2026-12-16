@@ -21,6 +21,7 @@ import {
   NO_WORKSPACE_SCOPE,
   parseAccessMode,
   parseAgentRole,
+  parseAmbiguousAttentionAction,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
   parseAutoRoutePolicy,
@@ -265,7 +266,7 @@ interface PendingExternalInputDoc {
   readonly releasedTriggerId: string | null
 }
 
-interface AmbiguousEventDoc {
+export interface AmbiguousEventDoc {
   readonly eventId: string
   readonly attentionId: string
   readonly candidateTicketIds: readonly string[]
@@ -3764,6 +3765,24 @@ export class Domain {
     if (!pending.includes(event.id)) this.store.saveDoc('pending_events', event.workspace, [...pending, event.id])
   }
 
+  getAmbiguousLiveCandidates(ambig: AmbiguousEventDoc): TicketIndexRow[] {
+    const liveThread = this.store.threads.get(ambig.threadKey)
+    if (!liveThread) return []
+    const ctxSet = new Set(liveThread.context ?? [])
+    const results: TicketIndexRow[] = []
+    for (const candidateId of ambig.candidateTicketIds) {
+      const candidate = this.store.getTicketIndex(candidateId)
+      if (!candidate) continue
+      if (TERMINAL_STATUSES.has(candidate.status) || candidate.stopTarget === 'cancelled') continue
+      if (this.store.getDoc<AssessmentRef>('assessment', candidate.id)) continue
+      if (this.trialFor(candidate.id)) continue
+      if (ambig.workspace && !isNoWorkspace(ambig.workspace) && candidate.workspaceDir !== ambig.workspace) continue
+      if (!liveThread.subscriptions.includes(candidate.coreId) || ctxSet.has(candidate.coreId)) continue
+      results.push(candidate)
+    }
+    return results
+  }
+
   private assertNotAssessment(id: string): void {
     if (this.store.getDoc<AssessmentRef>('assessment', id)) {
       throw new Error('后台评估仅用于当前 Eval，不能追加工作或派生工单')
@@ -4980,6 +4999,7 @@ export class Domain {
     native?: boolean
     reply?: string
     allow?: boolean
+    defer?: boolean
     scope?: 'once'
     decision?: TakeoverReviewConflictDecision
     targetTicketId?: string
@@ -4999,11 +5019,286 @@ export class Domain {
       if (current.status !== 'pending') {
         throw new Error(`Attention ${current.id} 状态为 ${current.status}，无法重复处理`)
       }
+      const at = this.now()
+      const isAmbiguous = current.assignmentId.startsWith('ambiguous-event:')
+      if (isAmbiguous) {
+        const eventId = current.assignmentId.slice('ambiguous-event:'.length)
+        const ambig = this.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
+        if (
+          !ambig
+          || (ambig.status !== 'pending' && ambig.status !== 'deferred')
+          || this.isEventRetracted(eventId)
+          || this.isEventHandled(eventId)
+        ) {
+          throw new Error(`多义事件 ${eventRef(eventId)} 已处理或已失效`)
+        }
+        const parsed = parseAmbiguousAttentionAction({
+          allow: input.allow,
+          defer: input.defer,
+          targetTicketId: input.targetTicketId,
+          reply: input.reply,
+        })
+        const liveCandidates = this.getAmbiguousLiveCandidates(ambig)
+        const matchesCaller = (candidate: TicketIndexRow) => (
+          !input.callerChannel
+          || (candidate.surface === input.callerChannel.surface && candidate.clientSessionId === input.callerChannel.clientSessionId)
+        )
+        if (parsed.action === 'defer') {
+          if (liveCandidates.length === 0) {
+            throw new Error(`多义事件 ${eventRef(eventId)} 当前已无活跃候选工单，请刷新后重试`)
+          }
+          const heldCandidates = liveCandidates.filter(matchesCaller)
+          if (input.callerChannel && heldCandidates.length === 0) {
+            throw new Error(`无权在非持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 暂缓多义事件`)
+          }
+          const unfrozenHeld = heldCandidates.filter(candidate => !this.isMigrationFrozen(candidate.id))
+          if (unfrozenHeld.length === 0) {
+            throw new Error('所持候选工单正在执行体系迁移，冻结期间禁止暂缓操作')
+          }
+          const heldRevs = unfrozenHeld.map(candidate => this.store.foregroundRevision(candidate.id))
+          if (input.expectedRevision !== undefined) {
+            if (!heldRevs.includes(input.expectedRevision)) {
+              throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，所持候选当前版本 ${heldRevs.join(', ')}），请刷新后重试`)
+            }
+          } else if (input.callerChannel && heldRevs.every(rev => rev > 0)) {
+            throw new Error(`所持候选前台版本已更新（当前 ${heldRevs.join(', ')}），请提供 foregroundRevision 后重试`)
+          }
+          const prevResp = (current.response ?? {}) as { deferredChannels?: readonly string[] }
+          const nextChannels = new Set<string>(Array.isArray(prevResp.deferredChannels) ? prevResp.deferredChannels : [])
+          nextChannels.add(input.callerChannel ? `${input.callerChannel.surface}:${input.callerChannel.clientSessionId}` : '*')
+          const deferReply = parsed.reply ?? '暂不处理'
+          this.store.saveDoc('ambiguous_event', eventId, {
+            ...ambig,
+            status: 'deferred',
+            resolvedAt: null,
+          } satisfies AmbiguousEventDoc)
+          this.store.saveAttention({
+            ...current,
+            status: 'pending',
+            response: {
+              deferred: true,
+              deferredChannels: [...nextChannels],
+              reply: deferReply,
+            },
+            resolvedAt: null,
+          })
+          return unfrozenHeld[0]!.id
+        }
+        if (parsed.action === 'dismiss') {
+          if (liveCandidates.length === 0) {
+            throw new Error(`多义事件 ${eventRef(eventId)} 当前已无未终态活跃候选工单，禁止全局忽略`)
+          }
+          const frozenCandidate = liveCandidates.find(candidate => this.isMigrationFrozen(candidate.id))
+          if (frozenCandidate) {
+            throw new Error(`多义事件全局忽略失败：候选工单 ${frozenCandidate.id} 正在执行体系迁移`)
+          }
+          if (input.callerChannel) {
+            const caller = input.callerChannel
+            const foreign = liveCandidates.filter(candidate => !matchesCaller(candidate))
+            if (foreign.length > 0) {
+              const owned = liveCandidates.filter(matchesCaller)
+              const ownedHint = owned.length > 0 ? `转入本窗候选 (${owned.map(r => r.id).join(', ')})、` : ''
+              throw new Error(`多义事件尚有其他窗口持有的活跃候选，拒绝在 (${caller.surface}:${caller.clientSessionId}) 单方面全局忽略；可选择${ownedHint}暂缓(defer=true)，或先接管其他活跃候选后再忽略`)
+            }
+          }
+          const requiredRev = Math.max(...liveCandidates.map(candidate => this.store.foregroundRevision(candidate.id)))
+          if (input.expectedRevision !== undefined && input.expectedRevision !== requiredRev) {
+            throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，当前 ${requiredRev}），请刷新后重试`)
+          }
+          if (input.expectedRevision === undefined && input.callerChannel && requiredRev > 0) {
+            throw new Error(`前台版本已更新（当前 ${requiredRev}），请提供 foregroundRevision 后重试`)
+          }
+          if (!this.markEventHandled(eventId, 'ambiguous_dismissed')) {
+            throw new Error(`多义事件 ${eventRef(eventId)} 已处理或已失效`)
+          }
+          const answerText = parsed.reply ?? '已明确忽略该多义事件'
+          this.store.saveDoc('ambiguous_event', eventId, {
+            ...ambig,
+            status: 'dismissed',
+            resolvedAt: at,
+          } satisfies AmbiguousEventDoc)
+          this.store.saveAttention({
+            ...current,
+            status: 'resolved',
+            response: { allow: false, reply: answerText },
+            resolvedAt: at,
+          })
+          return liveCandidates[0]!.id
+        }
+        const selectedId = parsed.targetTicketId
+        if (!ambig.candidateTicketIds.includes(selectedId)) {
+          throw new Error(`目标工单 ${selectedId} 不在事件 ${eventRef(eventId)} 的候选订阅范围内 (${ambig.candidateTicketIds.join(', ')})`)
+        }
+        const targetRow = this.store.getTicketIndex(selectedId)
+        if (!targetRow) {
+          throw new Error(`多义事件路由失败：目标工单 ${selectedId} 不存在`)
+        }
+        if (TERMINAL_STATUSES.has(targetRow.status) || targetRow.stopTarget === 'cancelled') {
+          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 当前状态为 ${targetRow.status}，请改选其他有效候选工单`)
+        }
+        if (this.isMigrationFrozen(targetRow.id)) {
+          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 正在执行体系迁移`)
+        }
+        this.assertNotAssessment(targetRow.id)
+        if (this.trialFor(targetRow.id)) {
+          throw new Error(`多义事件路由失败：试修工单 ${targetRow.id} 不能接收多义事件`)
+        }
+        const defaultCandidate = this.store.getTicketIndex(ambig.defaultTicketId)
+        if (
+          (ambig.workspace && !isNoWorkspace(ambig.workspace) && targetRow.workspaceDir !== ambig.workspace)
+          || (defaultCandidate && targetRow.workspaceDir !== defaultCandidate.workspaceDir)
+        ) {
+          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 工作区与事件来源工作区不符`)
+        }
+        const liveThread = this.store.threads.get(ambig.threadKey)
+        if (!liveThread || !liveThread.subscriptions.includes(targetRow.coreId) || (liveThread.context ?? []).includes(targetRow.coreId)) {
+          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 当前未持有 ${ambig.threadKey} 的有效非上下文订阅`)
+        }
+        if (input.callerChannel) {
+          if (input.callerChannel.surface !== targetRow.surface || input.callerChannel.clientSessionId !== targetRow.clientSessionId) {
+            throw new Error(`无权在非目标持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 路由多义事件至 ${targetRow.id}`)
+          }
+        }
+        const targetRev = this.store.foregroundRevision(targetRow.id)
+        if (input.expectedRevision !== undefined && input.expectedRevision !== targetRev) {
+          throw new Error(`目标工单 ${targetRow.id} 前台版本已过期（预期 ${input.expectedRevision}，当前 ${targetRev}），请刷新后重试`)
+        }
+        if (input.expectedRevision === undefined && input.callerChannel && targetRev > 0) {
+          throw new Error(`目标工单 ${targetRow.id} 前台版本已更新（当前 ${targetRev}），请提供 foregroundRevision 后重试`)
+        }
+        const targetCore = this.coreTicket(targetRow)
+        if (!this.policy.revalidate(targetCore.mandate)) {
+          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 的 Mandate 授权已失效`)
+        }
+        const needsExternalApproval = (ambig.external || !ambig.human) && targetRow.accessMode !== 'live_read'
+        if (!this.markEventHandled(eventId, needsExternalApproval ? `ambiguous_quarantined:${targetRow.id}` : `ambiguous_routed:${targetRow.id}`)) {
+          throw new Error(`多义事件 ${eventRef(eventId)} 已由其他路径认领，禁止重复处理`)
+        }
+        const answerText = parsed.reply ?? `已确认路由至 ${targetRow.id}`
+        this.store.saveDoc('ambiguous_event', eventId, {
+          ...ambig,
+          status: 'routed',
+          routedTicketId: targetRow.id,
+          resolvedAt: at,
+        } satisfies AmbiguousEventDoc)
+        this.store.saveAttention({
+          ...current,
+          status: 'resolved',
+          response: { allow: true, reply: answerText },
+          resolvedAt: at,
+        })
+        if (needsExternalApproval) {
+          const attId = key('evt-att', targetRow.id, eventId)
+          const existingQueue = this.getPendingExternalInputs(targetRow.id)
+          if (!existingQueue.some(item => item.eventId === eventId)) {
+            this.savePendingExternalInputs(targetRow.id, [
+              ...existingQueue,
+              {
+                id: key('ext-in', targetRow.id, eventId),
+                ticketId: targetRow.id,
+                eventId,
+                attentionId: attId,
+                source: ambig.source,
+                threadKey: ambig.threadKey,
+                threadRef: ambig.threadRef,
+                text: ambig.text,
+                human: ambig.human,
+                actorId: ambig.actorId,
+                metadata: ambig.metadata,
+                status: 'pending',
+                createdAt: at,
+                decidedAt: null,
+                releasedAt: null,
+                releasedTriggerId: null,
+              },
+            ])
+          }
+          this.emitExternalEventApproval(targetRow, eventId, ambig.threadKey, at)
+          const canResumePaused = (waitingForThreads(targetRow) || (ambig.human && ['completed', 'failed'].includes(targetRow.status)))
+            && targetCore.ended?.by !== 'human'
+            && !this.activeHandle(targetRow)
+          if (['running', 'verifying', 'launching'].includes(targetRow.status) && !targetRow.stopTarget) {
+            this.store.updateTicketIndex({
+              ...targetRow,
+              status: targetRow.status === 'launching' ? 'launching' : 'pause_requested',
+              stopTarget: 'paused',
+              waitReason: '多义外部事件路由后仍需人工授权写入',
+              updatedAt: at,
+            })
+          } else if (targetRow.status === 'queued' || canResumePaused) {
+            this.store.updateTicketIndex({
+              ...targetRow,
+              status: 'paused',
+              waitReason: '多义外部事件路由后等待人工授权写入',
+              updatedAt: at,
+            })
+          }
+          return targetRow.id
+        }
+        const activeHandle = this.activeHandle(targetRow)
+        const canResume = (waitingForThreads(targetRow) || (ambig.human && ['completed', 'failed'].includes(targetRow.status)))
+          && targetCore.ended?.by !== 'human'
+          && !activeHandle
+        if (canResume) {
+          this.ensurePendingAssignmentForResume(targetCore, '多义事件确认路由至当前工单')
+        }
+        const localRef = localThread(targetRow.id)
+        const localKey = threadKey(localRef)
+        const existingLocalThread = this.store.threads.get(localKey)
+        if (existingLocalThread && !existingLocalThread.subscriptions.includes(targetRow.coreId)) {
+          this.store.threads.save({
+            ...existingLocalThread,
+            subscriptions: [...existingLocalThread.subscriptions, targetRow.coreId],
+          })
+        }
+        const originTrigger = this.store.triggers.get(targetCore.origin.triggerId)
+        const routedTrigger: Trigger = {
+          id: key('trigger', 'ambig-route', targetRow.id, eventId),
+          source: originTrigger?.source ?? `local:${targetRow.surface}`,
+          threads: [localRef],
+          text: '',
+          human: true,
+          at,
+          actor: { source: ambig.source, id: ambig.actorId ?? 'owner' },
+          addressed: 'direct',
+          ...(originTrigger?.channel ? { channel: originTrigger.channel } : {}),
+          meta: { eventId, ambiguousRoutedTo: targetRow.id },
+        }
+        this.engine.receive(routedTrigger)
+        if (ambig.human && !targetRow.stopTarget && ['queued', 'launching', 'running', 'waiting', 'paused', 'verifying'].includes(targetRow.status) && !canResume) {
+          const version = targetRow.requirementsVersion + 1
+          this.appendRequirement(targetRow.id, { version, triggerId: routedTrigger.id, mode: targetRow.accessMode })
+          this.store.updateTicketIndex({
+            ...targetRow,
+            requirementsVersion: version,
+            updatedAt: at,
+            ...(targetRow.status === 'verifying' ? { status: 'pause_requested' as const, stopTarget: 'queued' as const } : {}),
+          })
+        } else if (canResume) {
+          const nextVersion = ambig.human ? targetRow.requirementsVersion + 1 : targetRow.requirementsVersion
+          if (ambig.human) this.appendRequirement(targetRow.id, { version: nextVersion, triggerId: routedTrigger.id, mode: targetRow.accessMode })
+          this.store.updateTicketIndex({
+            ...targetRow,
+            status: 'queued',
+            requirementsVersion: nextVersion,
+            waitReason: null,
+            summary: null,
+            latestReportId: null,
+            updatedAt: at,
+          })
+        }
+        return targetRow.id
+      }
+      if (input.defer === true) {
+        throw new Error('仅多义事件澄清支持 defer=true 暂缓操作')
+      }
+      if (input.targetTicketId?.trim()) {
+        throw new Error('仅多义事件澄清支持 targetTicketId 参数')
+      }
       const row = this.requireTicket(current.ticketId)
       if (this.isMigrationFrozen(row.id)) {
         throw new Error(`工单 ${row.id} 正在执行体系迁移，冻结期间禁止处理 Attention`)
       }
-      const at = this.now()
       if (current.kind === 'takeover_review_conflict') {
         const conflict = this.store.getDoc<TakeoverReviewConflictDoc>('takeover_review_conflict', current.id)
         if (!conflict || conflict.ticketId !== row.id || conflict.status !== 'pending') {
@@ -5189,227 +5484,6 @@ export class Domain {
         }
         return row.id
       }
-      if (current.assignmentId.startsWith('ambiguous-event:')) {
-        const eventId = current.assignmentId.slice('ambiguous-event:'.length)
-        const ambig = this.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
-        if (
-          !ambig
-          || (ambig.status !== 'pending' && ambig.status !== 'deferred')
-          || this.isEventRetracted(eventId)
-          || this.isEventHandled(eventId)
-        ) {
-          throw new Error(`多义事件 ${eventRef(eventId)} 已处理或已失效`)
-        }
-        const replyTrim = input.reply?.trim() ?? ''
-        const wantsDefer = !input.targetTicketId && (
-          replyTrim === '暂不处理'
-          || (input.allow === false && !replyTrim)
-        )
-        const wantsDismiss = replyTrim === '忽略事件' || (input.allow === false && !wantsDefer)
-        if (!wantsDefer && !wantsDismiss && typeof input.allow !== 'boolean') {
-          throw new Error('多义事件澄清需要明确 allow=true 或 allow=false')
-        }
-        if (wantsDefer || wantsDismiss) {
-          if (input.callerChannel && (input.callerChannel.surface !== row.surface || input.callerChannel.clientSessionId !== row.clientSessionId)) {
-            throw new Error(`无权在非当前持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 处理多义事件`)
-          }
-          const revNow = this.store.foregroundRevision(row.id)
-          if (input.expectedRevision !== undefined && input.expectedRevision !== revNow) {
-            throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，当前 ${revNow}），请刷新后重试`)
-          }
-          if (wantsDefer) {
-            this.store.saveDoc('ambiguous_event', eventId, {
-              ...ambig,
-              status: 'deferred',
-              resolvedAt: null,
-            } satisfies AmbiguousEventDoc)
-            this.store.saveAttention({
-              ...current,
-              status: 'pending',
-              response: { allow: false, deferred: true, reply: '暂不处理' },
-              resolvedAt: null,
-            })
-            return row.id
-          }
-          if (!this.markEventHandled(eventId, 'ambiguous_dismissed')) {
-            throw new Error(`多义事件 ${eventRef(eventId)} 已处理或已失效`)
-          }
-          const answerText = replyTrim || '已明确忽略该多义事件'
-          this.store.saveDoc('ambiguous_event', eventId, {
-            ...ambig,
-            status: 'dismissed',
-            resolvedAt: at,
-          } satisfies AmbiguousEventDoc)
-          this.store.saveAttention({
-            ...current,
-            status: 'resolved',
-            response: { allow: false, reply: answerText },
-            resolvedAt: at,
-          })
-          return row.id
-        }
-        const replyMatch = input.reply?.match(/\b(T-\d+)\b/i)?.[1]?.toUpperCase()
-        const selectedId = input.targetTicketId?.trim().toUpperCase() || replyMatch || ambig.defaultTicketId
-        if (!ambig.candidateTicketIds.includes(selectedId)) {
-          throw new Error(`目标工单 ${selectedId} 不在事件 ${eventRef(eventId)} 的候选订阅范围内 (${ambig.candidateTicketIds.join(', ')})`)
-        }
-        const targetRow = this.store.getTicketIndex(selectedId)
-        if (!targetRow) {
-          throw new Error(`多义事件路由失败：目标工单 ${selectedId} 不存在`)
-        }
-        if (TERMINAL_STATUSES.has(targetRow.status) || targetRow.stopTarget === 'cancelled') {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 当前状态为 ${targetRow.status}，请改选其他有效候选工单`)
-        }
-        if (this.isMigrationFrozen(targetRow.id)) {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 正在执行体系迁移`)
-        }
-        this.assertNotAssessment(targetRow.id)
-        if (this.trialFor(targetRow.id)) {
-          throw new Error(`多义事件路由失败：试修工单 ${targetRow.id} 不能接收多义事件`)
-        }
-        const defaultCandidate = this.store.getTicketIndex(ambig.defaultTicketId)
-        if (
-          (ambig.workspace && !isNoWorkspace(ambig.workspace) && targetRow.workspaceDir !== ambig.workspace)
-          || (defaultCandidate && targetRow.workspaceDir !== defaultCandidate.workspaceDir)
-        ) {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 工作区与事件来源工作区不符`)
-        }
-        const liveThread = this.store.threads.get(ambig.threadKey)
-        if (!liveThread || !liveThread.subscriptions.includes(targetRow.coreId) || (liveThread.context ?? []).includes(targetRow.coreId)) {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 当前未持有 ${ambig.threadKey} 的有效非上下文订阅`)
-        }
-        if (input.callerChannel) {
-          if (input.callerChannel.surface !== targetRow.surface || input.callerChannel.clientSessionId !== targetRow.clientSessionId) {
-            throw new Error(`无权在非目标持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 路由多义事件至 ${targetRow.id}`)
-          }
-        }
-        const targetRev = this.store.foregroundRevision(targetRow.id)
-        if (input.expectedRevision !== undefined && input.expectedRevision !== targetRev) {
-          throw new Error(`目标工单 ${targetRow.id} 前台版本已过期（预期 ${input.expectedRevision}，当前 ${targetRev}），请刷新后重试`)
-        }
-        const targetCore = this.coreTicket(targetRow)
-        if (!this.policy.revalidate(targetCore.mandate)) {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 的 Mandate 授权已失效`)
-        }
-        const needsExternalApproval = (ambig.external || !ambig.human) && targetRow.accessMode !== 'live_read'
-        if (!this.markEventHandled(eventId, needsExternalApproval ? `ambiguous_quarantined:${targetRow.id}` : `ambiguous_routed:${targetRow.id}`)) {
-          throw new Error(`多义事件 ${eventRef(eventId)} 已由其他路径认领，禁止重复处理`)
-        }
-        const answerText = replyTrim || `已确认路由至 ${targetRow.id}`
-        this.store.saveDoc('ambiguous_event', eventId, {
-          ...ambig,
-          status: 'routed',
-          routedTicketId: targetRow.id,
-          resolvedAt: at,
-        } satisfies AmbiguousEventDoc)
-        this.store.saveAttention({
-          ...current,
-          status: 'resolved',
-          response: { allow: true, reply: answerText },
-          resolvedAt: at,
-        })
-        if (needsExternalApproval) {
-          const attId = key('evt-att', targetRow.id, eventId)
-          const existingQueue = this.getPendingExternalInputs(targetRow.id)
-          if (!existingQueue.some(item => item.eventId === eventId)) {
-            this.savePendingExternalInputs(targetRow.id, [
-              ...existingQueue,
-              {
-                id: key('ext-in', targetRow.id, eventId),
-                ticketId: targetRow.id,
-                eventId,
-                attentionId: attId,
-                source: ambig.source,
-                threadKey: ambig.threadKey,
-                threadRef: ambig.threadRef,
-                text: ambig.text,
-                human: ambig.human,
-                actorId: ambig.actorId,
-                metadata: ambig.metadata,
-                status: 'pending',
-                createdAt: at,
-                decidedAt: null,
-                releasedAt: null,
-                releasedTriggerId: null,
-              },
-            ])
-          }
-          this.emitExternalEventApproval(targetRow, eventId, ambig.threadKey, at)
-          const canResumePaused = (waitingForThreads(targetRow) || (ambig.human && ['completed', 'failed'].includes(targetRow.status)))
-            && targetCore.ended?.by !== 'human'
-            && !this.activeHandle(targetRow)
-          if (['running', 'verifying', 'launching'].includes(targetRow.status) && !targetRow.stopTarget) {
-            this.store.updateTicketIndex({
-              ...targetRow,
-              status: targetRow.status === 'launching' ? 'launching' : 'pause_requested',
-              stopTarget: 'paused',
-              waitReason: '多义外部事件路由后仍需人工授权写入',
-              updatedAt: at,
-            })
-          } else if (targetRow.status === 'queued' || canResumePaused) {
-            this.store.updateTicketIndex({
-              ...targetRow,
-              status: 'paused',
-              waitReason: '多义外部事件路由后等待人工授权写入',
-              updatedAt: at,
-            })
-          }
-          return targetRow.id
-        }
-        const activeHandle = this.activeHandle(targetRow)
-        const canResume = (waitingForThreads(targetRow) || (ambig.human && ['completed', 'failed'].includes(targetRow.status)))
-          && targetCore.ended?.by !== 'human'
-          && !activeHandle
-        if (canResume) {
-          this.ensurePendingAssignmentForResume(targetCore, '多义事件确认路由至当前工单')
-        }
-        const localRef = localThread(targetRow.id)
-        const localKey = threadKey(localRef)
-        const existingLocalThread = this.store.threads.get(localKey)
-        if (existingLocalThread && !existingLocalThread.subscriptions.includes(targetRow.coreId)) {
-          this.store.threads.save({
-            ...existingLocalThread,
-            subscriptions: [...existingLocalThread.subscriptions, targetRow.coreId],
-          })
-        }
-        const originTrigger = this.store.triggers.get(targetCore.origin.triggerId)
-        const routedTrigger: Trigger = {
-          id: key('trigger', 'ambig-route', targetRow.id, eventId),
-          source: originTrigger?.source ?? `local:${targetRow.surface}`,
-          threads: [localRef],
-          text: '',
-          human: true,
-          at,
-          actor: { source: ambig.source, id: ambig.actorId ?? 'owner' },
-          addressed: 'direct',
-          ...(originTrigger?.channel ? { channel: originTrigger.channel } : {}),
-          meta: { eventId, ambiguousRoutedTo: targetRow.id },
-        }
-        this.engine.receive(routedTrigger)
-        if (ambig.human && !targetRow.stopTarget && ['queued', 'launching', 'running', 'waiting', 'paused', 'verifying'].includes(targetRow.status) && !canResume) {
-          const version = targetRow.requirementsVersion + 1
-          this.appendRequirement(targetRow.id, { version, triggerId: routedTrigger.id, mode: targetRow.accessMode })
-          this.store.updateTicketIndex({
-            ...targetRow,
-            requirementsVersion: version,
-            updatedAt: at,
-            ...(targetRow.status === 'verifying' ? { status: 'pause_requested' as const, stopTarget: 'queued' as const } : {}),
-          })
-        } else if (canResume) {
-          const nextVersion = ambig.human ? targetRow.requirementsVersion + 1 : targetRow.requirementsVersion
-          if (ambig.human) this.appendRequirement(targetRow.id, { version: nextVersion, triggerId: routedTrigger.id, mode: targetRow.accessMode })
-          this.store.updateTicketIndex({
-            ...targetRow,
-            status: 'queued',
-            requirementsVersion: nextVersion,
-            waitReason: null,
-            summary: null,
-            latestReportId: null,
-            updatedAt: at,
-          })
-        }
-        return targetRow.id
-      }
       const handle = this.activeHandle(row)
       if (!handle || handle.status !== 'waiting' || row.status !== 'waiting' || row.stopTarget
           || handle.assignmentId !== current.assignmentId || handle.generation !== current.generation
@@ -5486,6 +5560,7 @@ export class Domain {
       return row.id
     }, {
       allow: input.allow,
+      defer: input.defer,
       reply: input.reply?.trim(),
       decision: input.decision,
       targetTicketId: input.targetTicketId,
@@ -5496,16 +5571,24 @@ export class Domain {
         const ambigEventId = freshAtt.assignmentId.slice('ambiguous-event:'.length)
         const ambigDoc = this.store.getDoc<AmbiguousEventDoc>('ambiguous_event', ambigEventId)
         if (ambigDoc && (ambigDoc.status === 'pending' || ambigDoc.status === 'deferred') && !this.isEventHandled(ambigEventId) && !this.isEventRetracted(ambigEventId)) {
-          const hostRow = this.store.getTicketIndex(freshAtt.ticketId)
-          const targetCandidate = input.targetTicketId ? this.store.getTicketIndex(input.targetTicketId.trim().toUpperCase()) : undefined
-          const sameWorkspaceTarget = targetCandidate && (!ambigDoc.workspace || isNoWorkspace(ambigDoc.workspace) || targetCandidate.workspaceDir === ambigDoc.workspace)
-            ? targetCandidate
+          const liveRows = this.getAmbiguousLiveCandidates(ambigDoc)
+          const sameWorkspaceRow = (candidate?: TicketIndexRow): TicketIndexRow | undefined => (
+            candidate && (!ambigDoc.workspace || isNoWorkspace(ambigDoc.workspace) || candidate.workspaceDir === ambigDoc.workspace)
+              ? candidate
+              : undefined
+          )
+          const callerHeldRow = input.callerChannel
+            ? liveRows.find(r => r.surface === input.callerChannel!.surface && r.clientSessionId === input.callerChannel!.clientSessionId)
             : undefined
-          const notifyRow = sameWorkspaceTarget ?? hostRow
+          const targetCandidate = input.targetTicketId
+            ? sameWorkspaceRow(this.store.getTicketIndex(input.targetTicketId.trim().toUpperCase()))
+            : undefined
+          const hostRow = sameWorkspaceRow(this.store.getTicketIndex(freshAtt.ticketId))
+          const notifyRow = callerHeldRow ?? (targetCandidate && liveRows.some(r => r.id === targetCandidate.id) ? targetCandidate : undefined) ?? liveRows[0] ?? hostRow
           if (notifyRow) {
             const msg = error instanceof Error ? error.message : String(error)
             this.store.enqueueOutbox({
-              id: key('ambig-route-err', freshAtt.id, msg, String(this.clockMs())),
+              id: key('ambig-route-err', freshAtt.id, notifyRow.id, msg, String(this.clockMs())),
               channel: buildChannelRef({ surface: notifyRow.surface, clientSessionId: notifyRow.clientSessionId }, notifyRow.workspaceDir),
               kind: 'notice',
               ticketId: notifyRow.id,

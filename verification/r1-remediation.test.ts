@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
+import vm from 'node:vm'
 import {
   DEFAULT_HOST_ROUTING_SETTINGS,
   extractWorkerInputTags,
@@ -27,9 +28,10 @@ import {
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { Watchdog, type WatchdogDiagnosisContext } from '../src/watchdog.ts'
 import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
-import { hasCodexInputInHistory } from '../src/codex-result.ts'
+import { hasCodexInputInHistory, readCodexAnswer } from '../src/codex-result.ts'
 import { callDecisionMemory } from '../src/decision-memory.ts'
 import { Domain } from '../src/domain.ts'
+import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
 
 function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
@@ -3196,8 +3198,7 @@ test('T22-23-R2 (P1-4): 多义事件前台抢先认领后旧审批同步失效�
       const deferRes = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
         opId: 'p14-defer-call',
         attentionId: deferAtt.id,
-        allow: false,
-        reply: '暂不处理',
+        defer: true,
       })
       assert.equal(deferRes.isError, false, deferRes.rawText)
       assert.equal(coord.domain.store.getAttention(deferAtt.id)!.status, 'pending', '选择暂不处理后必须保留待处理能力')
@@ -3306,7 +3307,7 @@ test('T25-R2 (P1-5): 正文双换行嵌套完整 sa-input 信封绝不误判为�
     assert.equal(inspectWorkerInputIdentity(outerEnv, outerInput, agyHandle), 'match')
     assert.equal(inspectWorkerInputIdentity(outerEnv, { ...outerInput, attemptId: 'att-retry' }, agyHandle), 'match')
     assert.equal(inspectWorkerInputIdentity(outerEnv, quotedInput, agyHandle), 'none', '正文嵌套完整信封绝不能返回 match')
-    assert.equal(inspectWorkerInputIdentity(handNoLenOuter, quotedInput, agyHandle), 'none', '无长度帧正文嵌套亦不得返回 match')
+    assert.equal(inspectWorkerInputIdentity(handNoLenOuter, quotedInput, agyHandle), 'incomplete', '无长度帧正文嵌套无法区分引用与旧批量，必须返回 incomplete')
 
     const futureMs = Date.parse('2026-12-16T01:05:00.000Z')
     writeFileSync(transcriptPath, JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: outerEnv }) + '\n', 'utf8')
@@ -3528,6 +3529,1219 @@ test('T27-R2: Watchdog 安全恢复入队与恢复计数原子一致性及默认
       assert.equal(dDef.get(td.id)!.status, 'needs_reconcile')
     } finally {
       dDef.close()
+    }
+  })
+})
+
+test('T25-R3-1: Astra 旧格式双条批量丢 ACK 重启禁止重发第二条，新格式对照组零重发且无关旧历史不阻断 missing 补发', async () => {
+  await withTempDir(async dir => {
+    const agyHome = join(dir, 'agy-home')
+    const agyPaths = resolvePaths({ homeDir: agyHome })
+    const brainDir = join(agyHome, '.gemini', 'antigravity-cli', 'brain')
+    const agyAdapter = new AgyCliAdapter({ paths: agyPaths, transcriptBrainDir: brainDir })
+    const repo = join(dir, 'repo-t25-r3-1')
+    mkdirSync(repo, { recursive: true })
+    const dbPath = join(dir, 'state-t25-r3-1.sqlite')
+
+    const formatLegacyEnvelope = (item: WorkerInput, h: WorkerHandle): string => {
+      const assignmentId = item.assignmentId ?? h.assignmentId
+      const generation = item.generation ?? h.generation
+      return `[sa-input id=${item.id} attempt=${item.attemptId} assignment=${assignmentId} gen=${generation}]\n[${item.kind} ${item.ref}] ${item.text}`
+    }
+
+    const writeTicketLog = (sid: string, rows: unknown[]) => {
+      const ld = join(brainDir, sid, '.system_generated', 'logs')
+      mkdirSync(ld, { recursive: true })
+      const p = join(ld, 'transcript.jsonl')
+      writeFileSync(p, rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8')
+      const fut = new Date(Date.now() + 60_000)
+      utimesSync(p, fut, fut)
+    }
+
+    const sends: Record<string, WorkerInput[][]> = {}
+    const makeRecoveryAdapter = (failOnSend: boolean, useLegacyFormat: boolean): HostWorkerAdapter => ({
+      adapter: 'agy-cli',
+      capabilities: { canSteerInFlight: false, canDeliverWhenIdle: true, canStopHard: true, canResume: true, canCollectMissedResult: true, supportsAttentionBridge: true, isolation: 'process_group' },
+      async startAssignment(ctx) {
+        return {
+          adapter: 'agy-cli',
+          assignmentId: ctx.assignmentId,
+          generation: ctx.generation,
+          hostSessionId: `agy-r3-${ctx.ticketId}`,
+          hostTurnId: 'turn-init',
+        }
+      },
+      async deliverInput(h, batch) {
+        const sid = h.hostSessionId
+        if (!sends[sid]) sends[sid] = []
+        sends[sid]!.push([...batch])
+        if (failOnSend) {
+          const body = batch
+            .map(item => (useLegacyFormat ? formatLegacyEnvelope(item, h) : formatWorkerInputEnvelope(item, h)))
+            .join('\n\n')
+          if (!batch.some(i => i.text === 'THIRD_MISSING_NEW')) {
+            writeTicketLog(sid, [{ step_index: 1, type: 'USER_INPUT', content: body }])
+          }
+          throw new Error('simulated crash before ack')
+        }
+        const body = batch.map(item => formatWorkerInputEnvelope(item, h)).join('\n\n')
+        writeTicketLog(sid, [{ step_index: 2, type: 'USER_INPUT', content: body }])
+        return { attemptId: batch[0]!.attemptId, accepted: true, hostTurnId: 'turn-ok' }
+      },
+      async requestStop() {},
+      async confirmQuiescence() { return { quiescent: false } },
+      checkInputInHistory(h, inp) {
+        return agyAdapter.checkInputInHistory(h, inp)
+      },
+    })
+
+    const d1 = new Domain({ dbPath, settings: makeSettings(10) })
+    let d1Closed = false
+    let tLegacyId = ''
+    let tNewId = ''
+    let tThirdId = ''
+    try {
+      const [tLegacy] = d1.submit({
+        opId: 'r3-sub-legacy', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'w-r3' },
+        message: '旧格式批量', tasks: [{ title: 'legacy', instructions: 'read', mode: 'live_read', role: 'worker' }],
+      })
+      const [tNew] = d1.submit({
+        opId: 'r3-sub-new', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'w-r3' },
+        message: '新格式对照', tasks: [{ title: 'newfmt', instructions: 'read', mode: 'live_read', role: 'worker' }],
+      })
+      const [tThird] = d1.submit({
+        opId: 'r3-sub-third', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'w-r3' },
+        message: '无关旧历史不污染', tasks: [{ title: 'third', instructions: 'read', mode: 'live_read', role: 'worker' }],
+      })
+      tLegacyId = tLegacy.id
+      tNewId = tNew.id
+      tThirdId = tThird.id
+
+      const launchAdapter = makeRecoveryAdapter(false, false)
+      await d1.dispatchLaunches({ 'agy-cli': launchAdapter })
+
+      d1.follow({ opId: 'r3-leg-1', id: tLegacyId, text: 'FIRST_LEGACY' })
+      d1.follow({ opId: 'r3-leg-2', id: tLegacyId, text: 'SECOND_LEGACY' })
+      await d1.dispatchDeliveries({ 'agy-cli': makeRecoveryAdapter(true, true) })
+
+      d1.follow({ opId: 'r3-new-1', id: tNewId, text: 'FIRST_NEW' })
+      d1.follow({ opId: 'r3-new-2', id: tNewId, text: 'SECOND_NEW' })
+      await d1.dispatchDeliveries({ 'agy-cli': makeRecoveryAdapter(true, false) })
+
+      const thirdHandle: WorkerHandle = {
+        adapter: 'agy-cli',
+        assignmentId: d1.get(tThirdId)!.assignmentId!,
+        generation: 1,
+        hostSessionId: `agy-r3-${tThirdId}`,
+        hostTurnId: 'turn-init',
+      }
+      const oldUnrelated1: WorkerInput = {
+        id: 'in-old-unrelated-1', attemptId: 'att-old-1', kind: 'follow', ref: 'event:old1',
+        text: '旧历史一', assignmentId: thirdHandle.assignmentId, generation: 1,
+      }
+      const oldUnrelated2: WorkerInput = {
+        id: 'in-old-unrelated-2', attemptId: 'att-old-2', kind: 'follow', ref: 'event:old2',
+        text: '旧历史二', assignmentId: thirdHandle.assignmentId, generation: 1,
+      }
+      writeTicketLog(
+        thirdHandle.hostSessionId,
+        [{ step_index: 0, type: 'USER_INPUT', content: `${formatLegacyEnvelope(oldUnrelated1, thirdHandle)}\n\n${formatLegacyEnvelope(oldUnrelated2, thirdHandle)}` }],
+      )
+      d1.follow({ opId: 'r3-third-1', id: tThirdId, text: 'THIRD_MISSING_NEW' })
+      await d1.dispatchDeliveries({ 'agy-cli': makeRecoveryAdapter(true, false) })
+
+      assert.equal(sends[`agy-r3-${tLegacyId}`]!.length, 1)
+      assert.deepEqual(sends[`agy-r3-${tLegacyId}`]![0]!.map(i => i.text), ['FIRST_LEGACY', 'SECOND_LEGACY'])
+      assert.equal(sends[`agy-r3-${tNewId}`]!.length, 1)
+      assert.equal(sends[`agy-r3-${tThirdId}`]!.length, 1)
+
+      d1.close()
+      d1Closed = true
+
+      const d2 = new Domain({ dbPath, settings: makeSettings(10) })
+      try {
+        const resumeAdapter = makeRecoveryAdapter(false, false)
+        await d2.reconcileStartup({ 'agy-cli': resumeAdapter })
+        await d2.dispatchDeliveries({ 'agy-cli': resumeAdapter })
+
+        assert.equal(sends[`agy-r3-${tLegacyId}`]!.length, 1, '旧格式双条批量重启后绝不能重发第二条')
+        assert.deepEqual(
+          d2.get(tLegacyId)!.inputDeliveries?.map(d => d.state),
+          ['in_history', 'unknown'],
+          '旧格式首条命中 in_history，次条必须保守为 unknown',
+        )
+        assert.equal(d2.get(tLegacyId)!.status, 'needs_reconcile')
+
+        assert.equal(sends[`agy-r3-${tNewId}`]!.length, 1, '新格式对照组重启后零重发')
+        assert.deepEqual(d2.get(tNewId)!.inputDeliveries?.map(d => d.state), ['in_history', 'in_history'])
+        assert.equal(d2.get(tNewId)!.status, 'running')
+
+        assert.equal(sends[`agy-r3-${tThirdId}`]!.length, 2, '无关旧批量历史存在时，真正 missing 的新 Input 必须精准补发 1 次')
+        assert.deepEqual(sends[`agy-r3-${tThirdId}`]![1]!.map(i => i.text), ['THIRD_MISSING_NEW'])
+        assert.deepEqual(d2.get(tThirdId)!.inputDeliveries?.map(d => d.state), ['host_accepted'])
+        assert.equal(d2.get(tThirdId)!.status, 'running')
+      } finally {
+        d2.close()
+      }
+    } finally {
+      if (!d1Closed) d1.close()
+    }
+  })
+})
+
+test('T25-R3-2: 严格 len 解析、边界损坏、旧格式次条与 -len- 正常字段边界矩阵', async () => {
+  await withTempDir(async dir => {
+    const agyHome = join(dir, 'agy-home')
+    const brainDir = join(agyHome, '.gemini', 'antigravity-cli', 'brain')
+    const sid = 'agy-r3-matrix'
+    const logDir = join(brainDir, sid, '.system_generated', 'logs')
+    mkdirSync(logDir, { recursive: true })
+    const transcriptPath = join(logDir, 'transcript.jsonl')
+    const agyAdapter = new AgyCliAdapter({ paths: resolvePaths({ homeDir: agyHome }), transcriptBrainDir: brainDir })
+    const handle: WorkerHandle = {
+      adapter: 'agy-cli',
+      assignmentId: 'assignment:m3:0',
+      generation: 1,
+      hostSessionId: sid,
+      hostTurnId: 'turn-m3',
+    }
+    const mkInput = (id: string, text: string, extra?: Partial<WorkerInput>): WorkerInput => ({
+      id,
+      attemptId: `att-${id}`,
+      kind: 'follow',
+      ref: `event:${id}`,
+      text,
+      assignmentId: handle.assignmentId,
+      generation: 1,
+      sentAt: '2026-12-16T00:00:00.000Z',
+      ...extra,
+    })
+    const legacyFmt = (inp: WorkerInput, h: WorkerHandle = handle) =>
+      `[sa-input id=${inp.id} attempt=${inp.attemptId} assignment=${inp.assignmentId ?? h.assignmentId} gen=${inp.generation ?? h.generation}]\n[${inp.kind} ${inp.ref}] ${inp.text}`
+    const writeLog = (content: string) => {
+      writeFileSync(transcriptPath, JSON.stringify({ step_index: 0, type: 'USER_INPUT', content }) + '\n', 'utf8')
+      const fut = new Date(Date.now() + 60_000)
+      utimesSync(transcriptPath, fut, fut)
+    }
+
+    const i1 = mkInput('in-m1', '第一条')
+    const i2 = mkInput('in-m2', '第二条')
+    const iOther = mkInput('in-m3', '无关新输入')
+    const iWrongGen = mkInput('in-m2', '第二条', { generation: 2 })
+    const iWrongAssign = mkInput('in-m2', '第二条', { assignmentId: 'assignment:m3:other' })
+    const iRetry1 = mkInput('in-m1', '第一条', { attemptId: 'att-retry-1' })
+
+    const legacyBatch = `${legacyFmt(i1)}\n\n${legacyFmt(i2)}`
+    assert.equal(inspectWorkerInputIdentity(legacyBatch, i1, handle), 'match')
+    assert.equal(inspectWorkerInputIdentity(legacyBatch, iRetry1, handle), 'match')
+    assert.equal(inspectWorkerInputIdentity(legacyBatch, i2, handle), 'incomplete')
+    assert.equal(inspectWorkerInputIdentity(legacyBatch, iOther, handle), 'none')
+    assert.equal(inspectWorkerInputIdentity(legacyBatch, iWrongGen, handle), 'none')
+    assert.equal(inspectWorkerInputIdentity(legacyBatch, iWrongAssign, handle), 'none')
+    writeLog(legacyBatch)
+    assert.equal(agyAdapter.checkInputInHistory(handle, i1), 'found')
+    assert.equal(agyAdapter.checkInputInHistory(handle, i2), 'unknown')
+    assert.equal(agyAdapter.checkInputInHistory(handle, iOther), 'missing')
+
+    const legacyTruncNoId = `${legacyFmt(i1)}\n\n[sa-input attempt=att-x]`
+    assert.equal(inspectWorkerInputIdentity(legacyTruncNoId, i1, handle), 'incomplete')
+    assert.equal(inspectWorkerInputIdentity(legacyTruncNoId, iOther, handle), 'incomplete')
+
+    const emptyA = mkInput('in-empty-a', '')
+    const emptyB = mkInput('in-empty-b', '')
+    const envEmptyA = formatWorkerInputEnvelope(emptyA, handle)
+    const envEmptyB = formatWorkerInputEnvelope(emptyB, handle)
+    assert.equal(inspectWorkerInputIdentity(envEmptyA, emptyA, handle), 'match')
+    assert.equal(inspectWorkerInputIdentity(`${envEmptyA}\n\n${envEmptyB}`, emptyB, handle), 'match')
+    assert.equal(inspectWorkerInputIdentity(`${envEmptyA}\n${envEmptyB}`, emptyB, handle), 'match')
+    writeLog(`${envEmptyA}\n\n${envEmptyB}`)
+    assert.equal(agyAdapter.checkInputInHistory(handle, emptyA), 'found')
+    assert.equal(agyAdapter.checkInputInHistory(handle, emptyB), 'found')
+
+    const envI1 = formatWorkerInputEnvelope(i1, handle)
+    const envI2 = formatWorkerInputEnvelope(i2, handle)
+    for (const badHeader of [
+      `[sa-input id=${i1.id} attempt=${i1.attemptId} len= assignment=${handle.assignmentId} gen=1]\n[follow event:1] x`,
+      `[sa-input id=${i1.id} attempt=${i1.attemptId} len assignment=${handle.assignmentId} gen=1]\n[follow event:1] x`,
+      `[sa-input id=${i1.id} attempt=${i1.attemptId} len=1 len=1 assignment=${handle.assignmentId} gen=1]\n[follow event:1] x`,
+      `[sa-input id=${i1.id} attempt=${i1.attemptId} len=1 len=2 assignment=${handle.assignmentId} gen=1]\n[follow event:1] x`,
+      `[sa-input id=${i1.id} attempt=${i1.attemptId} len=abc assignment=${handle.assignmentId} gen=1]\n[follow event:1] x`,
+      `[sa-input id=${i1.id} attempt=${i1.attemptId} len=-1 assignment=${handle.assignmentId} gen=1]\n[follow event:1] x`,
+      `[sa-input id=${i1.id} attempt=${i1.attemptId} len=1.5 assignment=${handle.assignmentId} gen=1]\n[follow event:1] x`,
+      `[sa-input id=${i1.id} attempt=${i1.attemptId} len=99999999999999999999 assignment=${handle.assignmentId} gen=1]\n[follow event:1] x`,
+    ]) {
+      const combined = `${badHeader}\n\n${envI2}`
+      assert.equal(inspectWorkerInputIdentity(combined, i1, handle), 'incomplete', `非法 len 不得退化或匹配: ${badHeader}`)
+      assert.equal(inspectWorkerInputIdentity(combined, i2, handle), 'incomplete', `非法 len 后续相关 Input 必须保守: ${badHeader}`)
+      assert.equal(inspectWorkerInputIdentity(combined, iOther, handle), 'none', `有明确 id 的非法 len 不应误伤无关 Input`)
+    }
+
+    const tooLong = envI1.replace(/len=\d+/, 'len=999')
+    assert.equal(inspectWorkerInputIdentity(`${tooLong}\n\n${envI2}`, i1, handle), 'incomplete')
+    assert.equal(inspectWorkerInputIdentity(`${tooLong}\n\n${envI2}`, i2, handle), 'incomplete')
+
+    const tooShort = `${envI1} extra-tail`
+    assert.equal(inspectWorkerInputIdentity(`${tooShort}\n\n${envI2}`, i1, handle), 'incomplete')
+    assert.equal(inspectWorkerInputIdentity(`${tooShort}\n\n${envI2}`, i2, handle), 'incomplete')
+
+    for (const brokenSep of [`${envI1} ${envI2}`, `${envI1}\n---bad---\n${envI2}`, `${envI1}\n\n\n${envI2}`]) {
+      assert.equal(inspectWorkerInputIdentity(brokenSep, i1, handle), 'incomplete')
+      assert.equal(inspectWorkerInputIdentity(brokenSep, i2, handle), 'incomplete')
+    }
+
+    writeLog(`${envI1}\n${envI2}`)
+    assert.equal(agyAdapter.checkInputInHistory(handle, i1), 'unknown', 'AGY 帧分隔仅为 \\n\\n，单换行视为边界异常')
+    assert.equal(agyAdapter.checkInputInHistory(handle, i2), 'unknown')
+
+    const partialNext = `${envI1}\n\n[sa-input id=${i2.id} attempt=${i2.attemptId}`
+    assert.equal(inspectWorkerInputIdentity(partialNext, i1, handle), 'match')
+    assert.equal(inspectWorkerInputIdentity(partialNext, i2, handle), 'incomplete')
+
+    const partialNoIdNext = `${envI1}\n\n[sa-input`
+    assert.equal(inspectWorkerInputIdentity(partialNoIdNext, i1, handle), 'match')
+    assert.equal(inspectWorkerInputIdentity(partialNoIdNext, iOther, handle), 'incomplete')
+
+    const withLenSubstr = mkInput('in-len-1', '包含 -len- 正常字段', { attemptId: 'att-len-2' })
+    assert.equal(inspectWorkerInputIdentity(legacyFmt(withLenSubstr), withLenSubstr, handle), 'match')
+    assert.equal(inspectWorkerInputIdentity(formatWorkerInputEnvelope(withLenSubstr, handle), withLenSubstr, handle), 'match')
+    assert.equal(inspectWorkerInputIdentity(`${legacyFmt(withLenSubstr)}\n\n${legacyFmt(i2)}`, i2, handle), 'incomplete')
+  })
+})
+
+test('T25-R3-3: Codex 独立 content 块去伪证、双日志与单/双换行兼容、readCodexAnswer 不受影响', async () => {
+  await withTempDir(async dir => {
+    const codexHome = join(dir, 'codex-home')
+    const sessDir = join(codexHome, 'sessions', '2026', '12', '16')
+    mkdirSync(sessDir, { recursive: true })
+    const sid = 'codex-r3-sess'
+    const rolloutPath = join(sessDir, `rollout-20261216-${sid}.jsonl`)
+    const handle: WorkerHandle = {
+      adapter: 'codex-app-server',
+      assignmentId: 'assignment:c3:0',
+      generation: 1,
+      hostSessionId: sid,
+      hostTurnId: 'turn-c3',
+    }
+    const c1: WorkerInput = {
+      id: 'in-c1', attemptId: 'att-c1', kind: 'follow', ref: 'event:c1',
+      text: 'CODEX_FIRST', assignmentId: handle.assignmentId, generation: 1,
+      sentAt: '2026-12-16T00:00:00.000Z',
+    }
+    const c2: WorkerInput = {
+      id: 'in-c2', attemptId: 'att-c2', kind: 'follow', ref: 'event:c2',
+      text: 'CODEX_SECOND', assignmentId: handle.assignmentId, generation: 1,
+      sentAt: '2026-12-16T00:00:00.000Z',
+    }
+    const c3: WorkerInput = {
+      id: 'in-c3', attemptId: 'att-c3', kind: 'follow', ref: 'event:c3',
+      text: 'CODEX_THIRD', assignmentId: handle.assignmentId, generation: 1,
+      sentAt: '2026-12-16T00:00:00.000Z',
+    }
+    const legacyFmt = (inp: WorkerInput) =>
+      `[sa-input id=${inp.id} attempt=${inp.attemptId} assignment=${inp.assignmentId} gen=${inp.generation}]\n[${inp.kind} ${inp.ref}] ${inp.text}`
+    const writeRollout = (rows: unknown[]) => {
+      writeFileSync(rolloutPath, rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8')
+      const fut = new Date(Date.now() + 60_000)
+      utimesSync(rolloutPath, fut, fut)
+    }
+
+    writeRollout([
+      { type: 'session_meta', payload: { id: sid } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: `[sa-input id=${c1.id} attempt=${c1.attemptId} assignment=${handle.assignmentId} gen=1]` },
+            { type: 'input_text', text: `[follow event:c1] ${c1.text}` },
+          ],
+        },
+      },
+    ])
+    assert.equal(
+      hasCodexInputInHistory(sid, { input: c1, handle }, codexHome),
+      'unknown',
+      '跨越两个 content 元素的分裂碎片绝不能因 parts.join 产生虚假 found',
+    )
+
+    writeRollout([
+      { type: 'session_meta', payload: { id: sid } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: formatWorkerInputEnvelope(c1, handle) },
+            { type: 'input_text', text: legacyFmt(c2) },
+          ],
+        },
+      },
+    ])
+    assert.equal(hasCodexInputInHistory(sid, { input: c1, handle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(sid, { input: c2, handle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(sid, { input: c3, handle }, codexHome), 'missing')
+
+    writeRollout([
+      { type: 'session_meta', payload: { id: sid } },
+      {
+        type: 'event_msg',
+        payload: {
+          type: 'user_message',
+          message: `${formatWorkerInputEnvelope(c1, handle)}\n${formatWorkerInputEnvelope(c2, handle)}`,
+        },
+      },
+    ])
+    assert.equal(hasCodexInputInHistory(sid, { input: c1, handle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(sid, { input: c2, handle }, codexHome), 'found')
+
+    writeRollout([
+      { type: 'session_meta', payload: { id: sid } },
+      {
+        type: 'event_msg',
+        payload: {
+          type: 'user_message',
+          message: `${formatWorkerInputEnvelope(c1, handle)}\n\n${formatWorkerInputEnvelope(c2, handle)}`,
+        },
+      },
+    ])
+    assert.equal(hasCodexInputInHistory(sid, { input: c1, handle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(sid, { input: c2, handle }, codexHome), 'found')
+
+    writeRollout([
+      { type: 'session_meta', payload: { id: sid } },
+      {
+        type: 'event_msg',
+        payload: { type: 'user_message', message: `${legacyFmt(c1)}\n\n${legacyFmt(c2)}` },
+      },
+    ])
+    assert.equal(hasCodexInputInHistory(sid, { input: c1, handle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(sid, { input: c2, handle }, codexHome), 'unknown')
+
+    writeRollout([
+      { type: 'session_meta', payload: { id: sid } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: legacyFmt(c1) },
+            { type: 'input_text', text: legacyFmt(c2) },
+          ],
+        },
+      },
+      {
+        type: 'event_msg',
+        payload: { type: 'user_message', message: `${legacyFmt(c1)}\n\n${legacyFmt(c2)}` },
+      },
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-c3' } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          content: [
+            { type: 'output_text', text: 'line-a' },
+            { type: 'output_text', text: 'line-b' },
+          ],
+        },
+      },
+      { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-c3', last_agent_message: 'line-a\nline-b' } },
+    ])
+    assert.equal(hasCodexInputInHistory(sid, { input: c1, handle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(sid, { input: c2, handle }, codexHome), 'found')
+    const ans = readCodexAnswer(sid, 'turn-c3', codexHome)
+    assert.equal(ans?.complete, true)
+    assert.equal(ans?.text, 'line-a\nline-b')
+
+    writeRollout([
+      { type: 'session_meta', payload: { id: sid } },
+      {
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: legacyFmt(c1) }] },
+      },
+      {
+        type: 'event_msg',
+        payload: { type: 'user_message', message: `[sa-input id=${c1.id} attempt=${c1.attemptId}]` },
+      },
+    ])
+    assert.equal(hasCodexInputInHistory(sid, { input: c1, handle }, codexHome), 'unknown', '存在真实矛盾记录仍必须保守 unknown')
+
+    const cOuter: WorkerInput = {
+      ...c1,
+      text: `引用段落：\n\n${formatWorkerInputEnvelope(c2, handle)}`,
+    }
+    writeRollout([
+      { type: 'session_meta', payload: { id: sid } },
+      { type: 'event_msg', payload: { type: 'user_message', message: formatWorkerInputEnvelope(cOuter, handle) } },
+    ])
+    assert.equal(hasCodexInputInHistory(sid, { input: cOuter, handle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(sid, { input: c2, handle }, codexHome), 'missing')
+
+    writeRollout([
+      { type: 'session_meta', payload: { id: sid } },
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: 'UNFRAMED_PART_A' },
+            { type: 'input_text', text: 'UNFRAMED_PART_B' },
+          ],
+        },
+      },
+    ])
+    assert.equal(
+      hasCodexInputInHistory(sid, { input: { ...c1, text: 'UNFRAMED_PART_A\nUNFRAMED_PART_B' }, handle }, codexHome),
+      'missing',
+      '移除 parts.join 后未打标跨块拼接不得伪造 untagged 命中证据',
+    )
+  })
+})
+
+class R3FakeElement {
+  readonly attrs: Record<string, string> = {}
+  readonly listeners = new Map<string, ((event: unknown) => void)[]>()
+  children: (R3FakeElement | string)[] = []
+  value = ''
+  checked = false
+  disabled = false
+  className = ''
+  constructor(readonly tagName: string) {}
+  setAttribute(name: string, value: unknown): void { this.attrs[name] = String(value) }
+  append(...nodes: (R3FakeElement | string)[]): void { this.children.push(...nodes) }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
+  }
+  fire(type: string): void { for (const listener of this.listeners.get(type) ?? []) listener({ target: this }) }
+  get textContent(): string {
+    return this.children.map(child => (typeof child === 'string' ? child : child.textContent)).join('')
+  }
+  set textContent(value: string) { this.children = value === '' ? [] : [value] }
+  find(predicate: (el: R3FakeElement) => boolean): R3FakeElement[] {
+    const hits: R3FakeElement[] = predicate(this) ? [this] : []
+    for (const child of this.children) if (typeof child !== 'string') hits.push(...child.find(predicate))
+    return hits
+  }
+  byAttr(name: string, value: string): R3FakeElement[] { return this.find(el => el.attrs[name] === value) }
+}
+
+async function mountR3Panel(port: number, token: string, sessionId: string) {
+  const root = new R3FakeElement('main')
+  const toolCalls: Array<{ name: string; arguments: Record<string, unknown> }> = []
+  const messageListeners: ((event: { data: unknown }) => void)[] = []
+  let inflight = 0
+  const deliver = (data: unknown) => { for (const listener of messageListeners) listener({ data }) }
+  const respond = async (message: { id?: number; method?: string; params?: any }) => {
+    inflight++
+    try {
+      if (message.method === 'ui/initialize') {
+        deliver({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            protocolVersion: message.params.protocolVersion,
+            hostCapabilities: { serverTools: {} },
+            hostContext: { theme: 'dark', styles: { variables: {} } },
+          },
+        })
+      } else if (message.method === 'tools/call') {
+        toolCalls.push(JSON.parse(JSON.stringify({ name: message.params.name, arguments: message.params.arguments })))
+        const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'Mcp-Session-Id': sessionId },
+          body: JSON.stringify({ jsonrpc: '2.0', id: message.id ?? 1, method: 'tools/call', params: message.params }),
+        })
+        const payload = await res.json() as { result?: unknown; error?: unknown }
+        deliver({ jsonrpc: '2.0', id: message.id, ...(payload.error ? { error: payload.error } : { result: payload.result }) })
+      }
+    } finally {
+      inflight--
+    }
+  }
+  const docObj = {
+    activeElement: null as { tagName: string } | null,
+    getElementById: () => root,
+    createElement: (tag: string) => new R3FakeElement(tag),
+    documentElement: { scrollHeight: 640, style: { setProperty: () => {} } },
+  }
+  const sandbox = {
+    document: docObj,
+    window: {
+      parent: { postMessage: (msg: { id?: number; method?: string; params?: any }) => { void respond(msg) } },
+      addEventListener: (type: string, listener: (event: { data: unknown }) => void) => {
+        if (type === 'message') messageListeners.push(listener)
+      },
+    },
+    setInterval: () => 0,
+  }
+  const script = /<script>([\s\S]*)<\/script>/.exec(renderPanelHtml())![1]!
+  vm.runInNewContext(script, sandbox)
+  const settle = async () => {
+    for (let stable = 0; stable < 3;) {
+      await new Promise(r => setTimeout(r, 10))
+      stable = inflight === 0 ? stable + 1 : 0
+    }
+  }
+  await settle()
+  return { root, toolCalls, settle }
+}
+
+test('T22-R3-1: 多义事件严格动作解析、互斥校验、回滚可操作提示与普通审批隔离', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo-t22-r3-1')
+    mkdirSync(repo, { recursive: true })
+    const agy = new MockHostAdapter('agy-cli')
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home') }),
+      settings: makeSettings(10),
+      port: 0,
+      coalesceMs: 20,
+      watchdogIntervalMs: null,
+      adapters: { 'agy-cli': agy },
+    })
+    const port = await coord.start()
+    try {
+      const sid = await mcpInit(port, coord.authToken, 'agy-cli', 'win-parse', repo)
+      const [t1] = coord.domain.submit({
+        opId: 'r3-p-t1', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'win-parse' },
+        message: '候选一', tasks: [{ title: '候选一', instructions: 'i1', mode: 'live_read', role: 'worker' }],
+      })
+      const [t2] = coord.domain.submit({
+        opId: 'r3-p-t2', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'win-parse' },
+        message: '候选二', tasks: [{ title: '候选二', instructions: 'i2', mode: 'live_read', role: 'worker' }],
+      })
+      const [t3] = coord.domain.submit({
+        opId: 'r3-p-t3', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'win-parse' },
+        message: '候选三', tasks: [{ title: '候选三', instructions: 'i3', mode: 'live_read', role: 'worker' }],
+      })
+      const thread = 'local:t22-r3-parse'
+      coord.domain.subscribeThread({ opId: 'r3-p-s1', ticketId: t1.id, thread })
+      coord.domain.subscribeThread({ opId: 'r3-p-s2', ticketId: t2.id, thread })
+      coord.domain.subscribeThread({ opId: 'r3-p-s3', ticketId: t3.id, thread })
+      await coord.domain.dispatchLaunches({ 'agy-cli': agy })
+
+      const ev1 = coord.domain.ingestEvent({
+        opId: 'r3-p-ev1', source: 'local-event', thread, workspace: repo,
+        text: 'PARSE_TARGET_CHECK', human: true,
+      })
+      const att1 = coord.domain.store.listAttentions(t1.id)
+        .find(a => a.assignmentId === `ambiguous-event:${ev1.eventRef.slice('event:'.length)}`)!
+
+      const rejectedPayloads: Array<Record<string, unknown>> = [
+        { allow: true },
+        { reply: `不要转入 ${t2.id}` },
+        { allow: true, reply: `不要转入 ${t2.id}` },
+        { reply: `${t2.id} 和 ${t3.id} 哪个更合适？` },
+        { allow: true, targetTicketId: t2.id, reply: `转入 ${t1.id}` },
+        { reply: `${t2.id} ${t3.id}` },
+        { allow: true, defer: true },
+        { allow: false, defer: true },
+        { allow: false, targetTicketId: t2.id },
+        { defer: true, targetTicketId: t2.id },
+        { allow: false, reply: '暂不处理' },
+        { allow: true, reply: '暂不处理' },
+        { allow: true, reply: '忽略事件' },
+        { defer: true, reply: `转入 ${t2.id}` },
+      ]
+      for (let i = 0; i < rejectedPayloads.length; i += 1) {
+        const res = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+          opId: `r3-p-bad-${i}`,
+          attentionId: att1.id,
+          ...rejectedPayloads[i],
+        })
+        assert.equal(res.isError, true, `非法参数必须拒绝并抛错回滚: ${JSON.stringify(rejectedPayloads[i])}`)
+        assert.equal((res.data as { ticket?: unknown }).ticket, undefined, '失败时不得返回 TicketView 成功回执')
+        assert.equal(coord.domain.store.getAttention(att1.id)!.status, 'pending')
+        assert.equal(coord.domain.pendingInputs(t1.id).length, 0)
+        assert.equal(coord.domain.pendingInputs(t2.id).length, 0)
+        assert.equal(coord.domain.pendingInputs(t3.id).length, 0)
+      }
+      assert.ok(
+        coord.domain.store.listOutbox('pending').some(m => m.text.includes('多义事件路由提示')),
+        '拒绝失败后应向有权窗口发出可操作提示',
+      )
+
+      const routeByText = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+        opId: 'r3-p-good-text',
+        attentionId: att1.id,
+        reply: `转入 ${t2.id}`,
+      })
+      assert.equal(routeByText.isError, false, routeByText.rawText)
+      assert.equal(coord.domain.store.getAttention(att1.id)!.status, 'resolved')
+      const deliveredToT2 = coord.domain.pendingInputs(t2.id).filter(i => i.text.includes('PARSE_TARGET_CHECK')).length
+        + agy.delivered.filter(d => d.handle.hostSessionId.includes(t2.id) && d.batch.some(i => i.text.includes('PARSE_TARGET_CHECK'))).length
+      assert.equal(deliveredToT2, 1, '转入 T-02 仅向目标 Worker 投递 1 次')
+      assert.equal(coord.domain.pendingInputs(t1.id).length, 0)
+
+      const ev2 = coord.domain.ingestEvent({
+        opId: 'r3-p-ev2', source: 'local-event', thread, workspace: repo,
+        text: 'PARSE_BARE_TICKET_ID', human: true,
+      })
+      const att2 = coord.domain.store.listAttentions(t1.id)
+        .find(a => a.assignmentId === `ambiguous-event:${ev2.eventRef.slice('event:'.length)}`)!
+      const routeByBareId = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+        opId: 'r3-p-good-bare',
+        attentionId: att2.id,
+        reply: t3.id,
+      })
+      assert.equal(routeByBareId.isError, false, routeByBareId.rawText)
+      const deliveredToT3 = coord.domain.pendingInputs(t3.id).filter(i => i.text.includes('PARSE_BARE_TICKET_ID')).length
+        + agy.delivered.filter(d => d.handle.hostSessionId.includes(t3.id) && d.batch.some(i => i.text.includes('PARSE_BARE_TICKET_ID'))).length
+      assert.equal(deliveredToT3, 1, '直接回复工单编号仅向目标 Worker 投递 1 次')
+
+      const t1View = coord.domain.get(t1.id)!
+      const normAtt = coord.domain.raiseAttention({
+        id: t1.id,
+        assignmentId: t1View.assignmentId!,
+        generation: t1View.generation,
+        kind: 'approval',
+        prompt: '普通敏感操作审批',
+        options: ['allow', 'deny'],
+      })
+      const badNormalDefer = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+        opId: 'r3-p-norm-defer',
+        attentionId: normAtt.id,
+        defer: true,
+      })
+      assert.equal(badNormalDefer.isError, true, '普通非多义 Attention 禁止使用 defer=true')
+      assert.equal(coord.domain.store.getAttention(normAtt.id)!.status, 'pending')
+
+      const okNormal = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+        opId: 'r3-p-norm-ok',
+        attentionId: normAtt.id,
+        allow: true,
+      })
+      assert.equal(okNormal.isError, false, okNormal.rawText)
+      assert.equal(coord.domain.store.getAttention(normAtt.id)!.status, 'resolved')
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('T22-R3-2: 跨窗口分持、默认候选换体、权限不可见、全局忽略、暂缓重启持久、同单多Attention 与写隔离', async () => {
+  await withTempDir(async dir => {
+    const repoA = join(dir, 'repo-a')
+    const repoB = join(dir, 'repo-b')
+    mkdirSync(repoA, { recursive: true })
+    mkdirSync(repoB, { recursive: true })
+    const homeDir = join(dir, 'home')
+    const dbPath = resolvePaths({ homeDir }).dbPath
+    const agy = new MockHostAdapter('agy-cli')
+    const codex = new MockHostAdapter('codex-app-server')
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir }),
+      settings: makeSettings(10),
+      port: 0,
+      coalesceMs: 20,
+      watchdogIntervalMs: null,
+      adapters: { 'agy-cli': agy, 'codex-app-server': codex },
+    })
+    const port = await coord.start()
+    try {
+      const sidWinA = await mcpInit(port, coord.authToken, 'agy-cli', 'win-a', repoA)
+      const sidWinA2 = await mcpInit(port, coord.authToken, 'agy-cli', 'win-a2', repoA)
+      const sidCodexB = await mcpInit(port, coord.authToken, 'codex-cli', 'win-codex-b', repoA)
+      const sidOtherWs = await mcpInit(port, coord.authToken, 'agy-cli', 'win-other-ws', repoB)
+      const sidNoWs1 = await mcpInit(port, coord.authToken, 'agy-cli', 'win-nws-1')
+      const sidNoWs2 = await mcpInit(port, coord.authToken, 'agy-cli', 'win-nws-2')
+
+      const [tDefault] = coord.domain.submit({
+        opId: 'r3-c-t1', workspace: repoA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+        message: 'SECRET_DEFAULT_CODEX_TITLE',
+        tasks: [{ title: 'SECRET_DEFAULT_CODEX_TITLE', instructions: 'i1', mode: 'live_read', role: 'worker' }],
+      })
+      const [tTargetB] = coord.domain.submit({
+        opId: 'r3-c-t2', workspace: repoA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+        message: 'CODEX_TARGET_TITLE',
+        tasks: [{ title: 'CODEX_TARGET_TITLE', instructions: 'i2', mode: 'live_read', role: 'worker' }],
+      })
+      const [tKeepA] = coord.domain.submit({
+        opId: 'r3-c-t3', workspace: repoA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+        message: 'AGY_LOCAL_CANDIDATE',
+        tasks: [{ title: 'AGY_LOCAL_CANDIDATE', instructions: 'i3', mode: 'live_read', role: 'worker' }],
+      })
+      await mcpCall(port, coord.authToken, sidOtherWs, 'sa_submit', {
+        opId: 'r3-c-otherws',
+        message: 'OTHER_WS_ONLY',
+        tasks: [{ title: 'OTHER_WS_ONLY', instructions: 'ib', mode: 'live_read', role: 'worker' }],
+      })
+      await coord.runDispatchTick()
+
+      await coord.domain.takeOverExecution({
+        opId: 'r3-tk-t1-codex',
+        targetSurface: 'codex-cli',
+        targetSessionId: 'win-codex-other',
+        workspace: repoA,
+        scope: 'ticket',
+        ticketIds: [tDefault.id],
+      }, { 'agy-cli': agy, 'codex-app-server': codex })
+      await coord.domain.takeOverExecution({
+        opId: 'r3-tk-t2-codex',
+        targetSurface: 'codex-cli',
+        targetSessionId: 'win-codex-b',
+        workspace: repoA,
+        scope: 'ticket',
+        ticketIds: [tTargetB.id],
+      }, { 'agy-cli': agy, 'codex-app-server': codex })
+      await coord.runDispatchTick()
+
+      const sharedThread = 'local:r3-split-thread'
+      coord.domain.subscribeThread({ opId: 'r3-sub-1', ticketId: tDefault.id, thread: sharedThread })
+      coord.domain.subscribeThread({ opId: 'r3-sub-2', ticketId: tTargetB.id, thread: sharedThread })
+      coord.domain.subscribeThread({ opId: 'r3-sub-3', ticketId: tKeepA.id, thread: sharedThread })
+
+      const evSplit = coord.domain.ingestEvent({
+        opId: 'r3-ev-split',
+        source: 'local-event',
+        thread: sharedThread,
+        workspace: repoA,
+        text: 'SPLIT_CROSS_SYSTEM_INPUT',
+        human: true,
+      })
+      const attSplit = coord.domain.store.listAttentions(tDefault.id)
+        .find(a => a.assignmentId === `ambiguous-event:${evSplit.eventRef.slice('event:'.length)}`)!
+      assert.ok(attSplit)
+      assert.notEqual(coord.domain.store.foregroundRevision(tTargetB.id), coord.domain.store.foregroundRevision(tKeepA.id))
+
+      const statusWinA = await mcpCall<{ attentions: Array<Record<string, any>> }>(port, coord.authToken, sidWinA, 'sa_status', {})
+      assert.equal(statusWinA.isError, false)
+      const winAAtt = statusWinA.data.attentions.find(a => a.id === attSplit.id)
+      assert.ok(winAAtt, '即使默认候选被另一体系接管，持有活跃候选 tKeepA 的 agy-cli 窗口仍必须看到该 Attention')
+      assert.deepEqual(
+        (winAAtt!.ambiguousCandidates as Array<{ ticketId: string }>).map(c => c.ticketId),
+        [tKeepA.id],
+        'agy-cli 窗口只可见有权候选，无权 codex-cli 候选不可见',
+      )
+      assert.equal(JSON.stringify(winAAtt).includes('SECRET_DEFAULT_CODEX_TITLE'), false, '无权候选标题绝不能泄露')
+      assert.equal(JSON.stringify(winAAtt).includes(tDefault.id), false, '无权默认候选编号绝不能泄露')
+      assert.equal(JSON.stringify(winAAtt).includes(tTargetB.id), false, '无权他窗候选编号绝不能泄露')
+
+      const panelOtherWs = await mcpCall<{ attentions: Array<Record<string, any>> }>(port, coord.authToken, sidOtherWs, 'sa_open_panel', {})
+      assert.equal(panelOtherWs.data.attentions.some(a => a.id === attSplit.id), false, '其他工作区窗口绝不能看到该多义事件')
+
+      const [tNoWsA] = coord.domain.submit({
+        opId: 'r3-nws-1', workspace: 'sa:no-workspace', channel: { surface: 'agy-cli', clientSessionId: 'win-nws-1' },
+        message: 'NWS_A_ONLY', tasks: [{ title: 'NWS_A_ONLY', instructions: 'n1', mode: 'live_read', role: 'worker' }],
+      })
+      const [tNoWsB] = coord.domain.submit({
+        opId: 'r3-nws-2', workspace: 'sa:no-workspace', channel: { surface: 'agy-cli', clientSessionId: 'win-nws-2' },
+        message: 'NWS_SECRET_B', tasks: [{ title: 'NWS_SECRET_B', instructions: 'n2', mode: 'live_read', role: 'worker' }],
+      })
+      coord.domain.subscribeThread({ opId: 'r3-nws-s1', ticketId: tNoWsA.id, thread: 'local:nws-shared' })
+      coord.domain.subscribeThread({ opId: 'r3-nws-s2', ticketId: tNoWsB.id, thread: 'local:nws-shared' })
+      const evNws = coord.domain.ingestEvent({
+        opId: 'r3-nws-ev', source: 'local-event', thread: 'local:nws-shared', text: 'NWS_EVENT', human: true,
+      })
+      const attNws = coord.domain.store.listAttentions(tNoWsA.id)
+        .find(a => a.assignmentId === `ambiguous-event:${evNws.eventRef.slice('event:'.length)}`)!
+      const stNoWs1 = await mcpCall<{ attentions: Array<Record<string, any>> }>(port, coord.authToken, sidNoWs1, 'sa_status', { workspace: 'sa:no-workspace' })
+      const nwsAttFor1 = stNoWs1.data.attentions.find(a => a.id === attNws.id)!
+      assert.ok(nwsAttFor1)
+      assert.equal(JSON.stringify(nwsAttFor1).includes('NWS_SECRET_B'), false, '无目录同端不同会话候选信息绝不泄露')
+      assert.equal(JSON.stringify(nwsAttFor1).includes(tNoWsB.id), false)
+      void sidNoWs2
+
+      const waitCodexB = await mcpCall<{ wokenBy: string; attentions: Array<{ id: string }> }>(port, coord.authToken, sidCodexB, 'sa_wait', {
+        ticketIds: [tTargetB.id],
+        timeoutMs: 300,
+      })
+      assert.equal(waitCodexB.data.wokenBy, 'attention', '默认候选被他人接管时，持有 tTargetB 的窗口 wait 必须正常唤醒')
+      assert.ok(waitCodexB.data.attentions.some(a => a.id === attSplit.id))
+
+      const dismissSplitA = await mcpCall(port, coord.authToken, sidWinA, 'sa_resolve_attention', {
+        opId: 'r3-dismiss-split-a',
+        attentionId: attSplit.id,
+        allow: false,
+      })
+      assert.equal(dismissSplitA.isError, true, '分持时窗口 A 禁止单方面全局忽略')
+      assert.equal(coord.domain.store.getAttention(attSplit.id)!.status, 'pending')
+
+      const tTargetRev = coord.domain.store.foregroundRevision(tTargetB.id)
+      const missingRevRoute = await mcpCall(port, coord.authToken, sidCodexB, 'sa_resolve_attention', {
+        opId: 'r3-b-missing-rev',
+        attentionId: attSplit.id,
+        allow: true,
+        targetTicketId: tTargetB.id,
+      })
+      assert.equal(missingRevRoute.isError, true, '目标工单版本已变但未传 foregroundRevision 时必须拒绝')
+
+      const staleRevDefer = await mcpCall(port, coord.authToken, sidCodexB, 'sa_resolve_attention', {
+        opId: 'r3-b-stale-defer',
+        attentionId: attSplit.id,
+        defer: true,
+        foregroundRevision: 0,
+      })
+      assert.equal(staleRevDefer.isError, true, '暂缓传递过期 foregroundRevision 必须拒绝')
+
+      const deferB = await mcpCall(port, coord.authToken, sidCodexB, 'sa_resolve_attention', {
+        opId: 'r3-b-ok-defer',
+        attentionId: attSplit.id,
+        defer: true,
+        foregroundRevision: tTargetRev,
+      })
+      assert.equal(deferB.isError, false, deferB.rawText)
+      assert.equal(coord.domain.store.getAttention(attSplit.id)!.status, 'pending')
+
+      const waitAfterDeferB = await mcpCall<{ wokenBy: string }>(port, coord.authToken, sidCodexB, 'sa_wait', {
+        ticketIds: [tTargetB.id],
+        timeoutMs: 120,
+      })
+      assert.equal(waitAfterDeferB.data.wokenBy, 'timeout', '已暂缓的窗口 sa_wait 不应空转唤醒')
+
+      const waitAWhileBDeferred = await mcpCall<{ wokenBy: string }>(port, coord.authToken, sidWinA, 'sa_wait', {
+        ticketIds: [tKeepA.id],
+        timeoutMs: 300,
+      })
+      assert.equal(waitAWhileBDeferred.data.wokenBy, 'attention', '窗口 B 暂缓后，另一有权窗口 A 仍可响应并处理')
+
+      await coord.stop()
+
+      const coord2 = new CoordinatorServer({
+        paths: resolvePaths({ homeDir }),
+        settings: makeSettings(10),
+        port: 0,
+        coalesceMs: 20,
+        watchdogIntervalMs: null,
+        adapters: { 'agy-cli': agy, 'codex-app-server': codex },
+      })
+      const port2 = await coord2.start()
+      try {
+        assert.equal(coord2.domain.store.getAttention(attSplit.id)!.status, 'pending', '重启后已暂缓多义 Attention 必须保持 pending')
+        const sidCodexB2 = await mcpInit(port2, coord2.authToken, 'codex-cli', 'win-codex-b', repoA)
+        const sidWinA_2 = await mcpInit(port2, coord2.authToken, 'agy-cli', 'win-a', repoA)
+        const sidWinA2_2 = await mcpInit(port2, coord2.authToken, 'agy-cli', 'win-a2', repoA)
+
+        const tTargetRev2 = coord2.domain.store.foregroundRevision(tTargetB.id)
+        const resumeRouteB = await mcpCall(port2, coord2.authToken, sidCodexB2, 'sa_resolve_attention', {
+          opId: 'r3-b-route-after-defer',
+          attentionId: attSplit.id,
+          allow: true,
+          targetTicketId: tTargetB.id,
+          foregroundRevision: tTargetRev2,
+        })
+        assert.equal(resumeRouteB.isError, false, resumeRouteB.rawText)
+        assert.equal(coord2.domain.store.getAttention(attSplit.id)!.status, 'resolved')
+
+        const dupSameOp = await mcpCall(port2, coord2.authToken, sidCodexB2, 'sa_resolve_attention', {
+          opId: 'r3-b-route-after-defer',
+          attentionId: attSplit.id,
+          allow: true,
+          targetTicketId: tTargetB.id,
+          foregroundRevision: tTargetRev2,
+        })
+        assert.equal(dupSameOp.isError, false, '同 opId 重复提交应幂等返回且不得重复投递')
+        assert.equal(
+          coord2.domain.pendingInputs(tTargetB.id).filter(i => i.text.includes('SPLIT_CROSS_SYSTEM_INPUT')).length
+            + codex.delivered.filter(d => d.handle.hostSessionId.includes(tTargetB.id) && d.batch.some(i => i.text.includes('SPLIT_CROSS_SYSTEM_INPUT'))).length,
+          1,
+          '幂等重复提交绝不能向 Worker 投递两次',
+        )
+
+        const dupDiffOp = await mcpCall(port2, coord2.authToken, sidCodexB2, 'sa_resolve_attention', {
+          opId: 'r3-b-route-dup-diff-op',
+          attentionId: attSplit.id,
+          allow: true,
+          targetTicketId: tTargetB.id,
+          foregroundRevision: tTargetRev2,
+        })
+        assert.equal(dupDiffOp.isError, true, '新 opId 重复路由已解决 Attention 必须拒绝')
+
+        const evDismissFlow = coord2.domain.ingestEvent({
+          opId: 'r3-ev-dismiss-flow',
+          source: 'local-event',
+          thread: sharedThread,
+          workspace: repoA,
+          text: 'DISMISS_UNIFIED_FLOW',
+          human: true,
+        })
+        const attDismiss = coord2.domain.store.listAttentions(tDefault.id)
+          .find(a => a.assignmentId === `ambiguous-event:${evDismissFlow.eventRef.slice('event:'.length)}`)!
+
+        coord2.domain.control({ opId: 'r3-pause-t3', id: tKeepA.id, action: 'pause' })
+        await coord2.runDispatchTick()
+        assert.equal(coord2.domain.get(tKeepA.id)!.status, 'paused')
+
+        const dismissBlockedByPaused = await mcpCall(port2, coord2.authToken, sidCodexB2, 'sa_resolve_attention', {
+          opId: 'r3-dismiss-by-b-while-t3-paused',
+          attentionId: attDismiss.id,
+          allow: false,
+          foregroundRevision: tTargetRev2,
+        })
+        assert.equal(dismissBlockedByPaused.isError, true, 'paused 候选仍属活跃候选，窗口 B 不得单方面全局忽略')
+
+        coord2.domain.control({ opId: 'r3-cancel-t1', id: tDefault.id, action: 'cancel' })
+        await coord2.runDispatchTick()
+        const tkT2 = await coord2.domain.takeOverExecution({
+          opId: 'r3-unify-t2-to-a',
+          targetSurface: 'agy-cli',
+          targetSessionId: 'win-a',
+          workspace: repoA,
+          scope: 'ticket',
+          ticketIds: [tTargetB.id],
+        }, { 'agy-cli': agy, 'codex-app-server': codex })
+        assert.equal(tkT2.summary.takenOver, 1)
+        const maxActiveRev = Math.max(
+          coord2.domain.store.foregroundRevision(tTargetB.id),
+          coord2.domain.store.foregroundRevision(tKeepA.id),
+        )
+        const dismissUnified = await mcpCall(port2, coord2.authToken, sidWinA_2, 'sa_resolve_attention', {
+          opId: 'r3-dismiss-unified-ok',
+          attentionId: attDismiss.id,
+          allow: false,
+          foregroundRevision: maxActiveRev,
+        })
+        assert.equal(dismissUnified.isError, false, dismissUnified.rawText)
+        assert.equal(coord2.domain.store.getAttention(attDismiss.id)!.status, 'resolved')
+
+        const evEmptyActive = coord2.domain.ingestEvent({
+          opId: 'r3-ev-empty-active',
+          source: 'local-event',
+          thread: sharedThread,
+          workspace: repoA,
+          text: 'EMPTY_ACTIVE_CHECK',
+          human: true,
+        })
+        const attEmptyActive = coord2.domain.store.listAttentions(tTargetB.id)
+          .find(a => a.assignmentId === `ambiguous-event:${evEmptyActive.eventRef.slice('event:'.length)}`)!
+        coord2.domain.control({ opId: 'r3-cancel-t2-end', id: tTargetB.id, action: 'cancel' })
+        coord2.domain.control({ opId: 'r3-cancel-t3-end', id: tKeepA.id, action: 'cancel' })
+        await coord2.runDispatchTick()
+        const dismissEmpty = await mcpCall(port2, coord2.authToken, sidWinA_2, 'sa_resolve_attention', {
+          opId: 'r3-dismiss-empty-active',
+          attentionId: attEmptyActive.id,
+          allow: false,
+          foregroundRevision: maxActiveRev,
+        })
+        assert.equal(dismissEmpty.isError, true, '有效活跃候选为空时全局忽略必须拒绝')
+
+        const [tM1] = coord2.domain.submit({
+          opId: 'r3-multi-1', workspace: repoA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+          message: 'MULTI_ATT_1', tasks: [{ title: 'MULTI_1', instructions: 'm1', mode: 'write', role: 'worker' }],
+        })
+        const [tM2] = coord2.domain.submit({
+          opId: 'r3-multi-2', workspace: repoA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+          message: 'MULTI_2', tasks: [{ title: 'MULTI_2', instructions: 'm2', mode: 'write', role: 'worker' }],
+        })
+        const multiThread = 'github:acme/multi#1'
+        coord2.domain.subscribeThread({ opId: 'r3-ms1', ticketId: tM1.id, thread: multiThread })
+        coord2.domain.subscribeThread({ opId: 'r3-ms2', ticketId: tM2.id, thread: multiThread })
+        await coord2.runDispatchTick()
+        const m1View = coord2.domain.get(tM1.id)!
+        coord2.domain.raiseAttention({
+          id: tM1.id, assignmentId: m1View.assignmentId!, generation: m1View.generation,
+          kind: 'question', prompt: '同单已有普通提问',
+        })
+        const mEv1 = coord2.domain.ingestEvent({
+          opId: 'r3-mev-1', source: 'github', thread: multiThread, workspace: repoA,
+          text: 'EXT_MULTI_1', human: true, requireUniqueSubscription: true, metadata: { external: true },
+        })
+        const mEv2 = coord2.domain.ingestEvent({
+          opId: 'r3-mev-2', source: 'github', thread: multiThread, workspace: repoA,
+          text: 'EXT_MULTI_2', human: true, requireUniqueSubscription: true, metadata: { external: true },
+        })
+        const panelMulti = await mcpCall<{ attentions: Array<{ id: string; assignmentId: string }> }>(
+          port2, coord2.authToken, sidWinA_2, 'sa_open_panel', {},
+        )
+        const multiReturned = panelMulti.data.attentions.filter(a =>
+          a.assignmentId === `ambiguous-event:${mEv1.eventRef.slice('event:'.length)}`
+          || a.assignmentId === `ambiguous-event:${mEv2.eventRef.slice('event:'.length)}`
+          || (a.assignmentId === m1View.assignmentId! && coord2.domain.store.getAttention(a.id)?.kind === 'question'),
+        )
+        assert.equal(multiReturned.length, 3, '同一工单挂多个 Attention 时不得被 seenAttentionTicketIds 隐藏')
+
+        const attRetract = multiReturned.find(a => a.assignmentId.includes(mEv2.eventRef.slice('event:'.length)))!
+        assert.ok(attRetract)
+        coord2.domain.markEventRetracted(mEv2.eventRef, 'r3-retract-m2')
+        const lateAfterRetract = await mcpCall(port2, coord2.authToken, sidWinA_2, 'sa_resolve_attention', {
+          opId: 'r3-route-after-retract-m2',
+          attentionId: attRetract.id,
+          allow: true,
+          targetTicketId: tM2.id,
+        })
+        assert.equal(lateAfterRetract.isError, true, '已撤回多义事件禁止继续路由')
+
+        const attWriteAmbig = multiReturned.find(a => a.assignmentId.includes(mEv1.eventRef.slice('event:'.length)))!
+        const routeToWrite = await mcpCall(port2, coord2.authToken, sidWinA_2, 'sa_resolve_attention', {
+          opId: 'r3-route-to-write',
+          attentionId: attWriteAmbig.id,
+          allow: true,
+          targetTicketId: tM1.id,
+        })
+        assert.equal(routeToWrite.isError, false, routeToWrite.rawText)
+        assert.equal(coord2.domain.pendingInputs(tM1.id).some(i => i.text.includes('EXT_MULTI_1')), false)
+        assert.ok(coord2.domain.store.listAttentions(tM1.id).some(a => a.status === 'pending' && a.assignmentId.startsWith('event-approval:')))
+        void sidWinA2
+        void sidWinA2_2
+        void dbPath
+      } finally {
+        await coord2.stop()
+      }
+    } finally {
+      await coord.stop().catch(() => {})
+    }
+  })
+})
+
+test('T22-R3-3: 面板候选按钮与分持/版本感知 mutate + 真实 CLI approve 子进程端到端验收', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo-cli-panel')
+    mkdirSync(repo, { recursive: true })
+    const homeDir = join(dir, 'home')
+    const cliBin = resolve(process.cwd(), 'bin/super-agent.mjs')
+    const execFileAsync = promisify(execFile)
+    const agy = new MockHostAdapter('agy-cli')
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir }),
+      settings: makeSettings(10),
+      port: 0,
+      coalesceMs: 20,
+      watchdogIntervalMs: null,
+      adapters: { 'agy-cli': agy },
+    })
+    const port = await coord.start()
+    try {
+      const sidA = await mcpInit(port, coord.authToken, 'agy-cli', 'panel-win-a', repo)
+      const [t1] = coord.domain.submit({
+        opId: 'r3-cp-1', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'panel-win-other' },
+        message: '默认旧窗单', tasks: [{ title: '默认旧窗', instructions: 'i1', mode: 'live_read', role: 'worker' }],
+      })
+      const [t2] = coord.domain.submit({
+        opId: 'r3-cp-2', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'panel-win-other' },
+        message: '目标接管单', tasks: [{ title: '目标接管标题', instructions: 'i2', mode: 'live_read', role: 'worker' }],
+      })
+      await coord.domain.takeOverExecution({
+        opId: 'r3-cp-tk-2',
+        targetSurface: 'agy-cli',
+        targetSessionId: 'panel-win-a',
+        workspace: repo,
+        scope: 'ticket',
+        ticketIds: [t2.id],
+      }, { 'agy-cli': agy })
+      const sharedThread = 'local:r3-panel-cli'
+      coord.domain.subscribeThread({ opId: 'r3-cp-s1', ticketId: t1.id, thread: sharedThread })
+      coord.domain.subscribeThread({ opId: 'r3-cp-s2', ticketId: t2.id, thread: sharedThread })
+      await coord.runDispatchTick()
+
+      const evPanelRoute = coord.domain.ingestEvent({
+        opId: 'r3-cp-ev-1', source: 'local-event', thread: sharedThread, workspace: repo,
+        text: 'PANEL_ROUTE_PAYLOAD', human: true,
+      })
+      const attPanel = coord.domain.store.listAttentions(t1.id)
+        .find(a => a.assignmentId === `ambiguous-event:${evPanelRoute.eventRef.slice('event:'.length)}`)!
+
+      const panel = await mountR3Panel(port, coord.authToken, sidA)
+      const attDom = panel.root.byAttr('data-attention-id', attPanel.id)[0]!
+      assert.ok(attDom, '面板必须展示多义 Attention')
+      const pickBtn = attDom.byAttr('data-target-ticket', t2.id)[0]!
+      assert.ok(pickBtn, '面板必须渲染具体候选工单选择按钮')
+      assert.ok(pickBtn.textContent.includes('目标接管标题'), '候选按钮必须展示有权工单标题')
+      assert.ok(attDom.byAttr('data-action', 'defer')[0], '面板必须渲染暂不处理按钮')
+      assert.ok(attDom.byAttr('data-action', 'dismiss')[0], '面板必须渲染忽略事件按钮')
+
+      pickBtn.fire('click')
+      await panel.settle()
+      const resolveCall = panel.toolCalls.filter(c => c.name === 'sa_resolve_attention').at(-1)!
+      assert.equal(resolveCall.arguments.targetTicketId, t2.id)
+      assert.equal(
+        resolveCall.arguments.foregroundRevision,
+        coord.domain.store.foregroundRevision(t2.id),
+        '面板 mutate() 必须传实际 targetTicketId 的 foregroundRevision',
+      )
+      assert.equal(coord.domain.store.getAttention(attPanel.id)!.status, 'resolved')
+      await coord.runDispatchTick()
+      assert.equal(
+        agy.delivered.filter(d => d.handle.hostSessionId.includes(t2.id) && d.batch.some(i => i.text.includes('PANEL_ROUTE_PAYLOAD'))).length
+          + coord.domain.pendingInputs(t2.id).filter(i => i.text.includes('PANEL_ROUTE_PAYLOAD')).length,
+        1,
+      )
+
+      const evPanelDefer = coord.domain.ingestEvent({
+        opId: 'r3-cp-ev-2', source: 'local-event', thread: sharedThread, workspace: repo,
+        text: 'PANEL_DEFER_THEN_CLI', human: true,
+      })
+      const attDeferPanel = coord.domain.store.listAttentions(t1.id)
+        .find(a => a.assignmentId === `ambiguous-event:${evPanelDefer.eventRef.slice('event:'.length)}`)!
+      panel.root.byAttr('data-action', 'refresh')[0]!.fire('click')
+      await panel.settle()
+      panel.root.byAttr('data-attention-id', attDeferPanel.id)[0]!.byAttr('data-action', 'defer')[0]!.fire('click')
+      await panel.settle()
+      assert.equal(coord.domain.store.getAttention(attDeferPanel.id)!.status, 'pending')
+
+      const cliEnv = { ...process.env, HOME: join(dir, 'cli-proc-home') }
+      mkdirSync(cliEnv.HOME, { recursive: true })
+      const runApprove = (args: string[]) => execFileAsync(process.execPath, [cliBin, 'approve', ...args, '--home', homeDir], {
+        cwd: repo,
+        env: cliEnv,
+        encoding: 'utf8',
+      })
+
+      for (const badFlags of [
+        [attDeferPanel.id, '--allow', '--defer'],
+        [attDeferPanel.id, '--deny', '--defer'],
+        [attDeferPanel.id, '--target', t2.id, '--defer'],
+        [attDeferPanel.id, '--target', t2.id, '--deny'],
+        [attDeferPanel.id, '--target', 'BAD-ID'],
+      ]) {
+        await assert.rejects(() => runApprove(badFlags), `CLI 冲突参数必须报错退出: ${badFlags.join(' ')}`)
+      }
+
+      const t2Rev = coord.domain.store.foregroundRevision(t2.id)
+      const deferCliOut = await runApprove([
+        attDeferPanel.id,
+        '--defer',
+        '--reply',
+        '稍后再定',
+        '--surface',
+        'agy-cli',
+        '--session',
+        'panel-win-a',
+        '--revision',
+        String(t2Rev),
+      ])
+      assert.equal(coord.domain.store.getAttention(attDeferPanel.id)!.status, 'pending', deferCliOut.stdout)
+      assert.equal((coord.domain.store.getAttention(attDeferPanel.id)!.response as { reply?: string })?.reply, '稍后再定')
+
+      const routeCliOut = await runApprove([
+        attDeferPanel.id,
+        '--allow',
+        '--target',
+        t2.id,
+        '--surface',
+        'agy-cli',
+        '--session',
+        'panel-win-a',
+        '--revision',
+        String(t2Rev),
+      ])
+      assert.ok(routeCliOut.stdout.includes(t2.id))
+      assert.equal(coord.domain.store.getAttention(attDeferPanel.id)!.status, 'resolved')
+
+      await coord.domain.takeOverExecution({
+        opId: 'r3-cp-tk-1',
+        targetSurface: 'agy-cli',
+        targetSessionId: 'panel-win-a',
+        workspace: repo,
+        scope: 'ticket',
+        ticketIds: [t1.id],
+      }, { 'agy-cli': agy })
+      const evPanelDismiss = coord.domain.ingestEvent({
+        opId: 'r3-cp-ev-3', source: 'local-event', thread: sharedThread, workspace: repo,
+        text: 'PANEL_DISMISS_UNIFIED', human: true,
+      })
+      const attDismissPanel = coord.domain.store.listAttentions(t1.id)
+        .find(a => a.assignmentId === `ambiguous-event:${evPanelDismiss.eventRef.slice('event:'.length)}`)!
+      panel.root.byAttr('data-action', 'refresh')[0]!.fire('click')
+      await panel.settle()
+      panel.root.byAttr('data-attention-id', attDismissPanel.id)[0]!.byAttr('data-action', 'dismiss')[0]!.fire('click')
+      await panel.settle()
+      assert.equal(coord.domain.store.getAttention(attDismissPanel.id)!.status, 'resolved')
+    } finally {
+      await coord.stop()
     }
   })
 })

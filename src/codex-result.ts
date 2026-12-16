@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import type { Domain, ReportInput } from './domain.ts'
-import { extractWorkerInputTags, inspectWorkerInputIdentity, type WorkerHandle, type WorkerInput } from './contracts.ts'
+import { extractWorkerInputTags, inspectWorkerInputIdentityDetail, type WorkerHandle, type WorkerInput } from './contracts.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 
 export type CodexAnswerPhase = 'final_answer' | 'partial_answer' | 'unphased'
@@ -130,7 +130,6 @@ function extractRawUserMessageBlocks(content: unknown): string[] {
       if (typeof rec.text === 'string' && rec.text.length > 0) parts.push(rec.text)
     }
   }
-  if (parts.length > 1) parts.push(parts.join('\n'))
   return parts
 }
 
@@ -256,7 +255,8 @@ export function hasCodexInputInHistory(
     if (truncated) lines.shift()
     let corruptedLines = 0
     let sawUntaggedSameText = false
-    let sawIncomplete = false
+    let sawCorrupted = false
+    let sawLegacyAmbiguous = false
     let matchedCount = 0
     for (const line of lines) {
       if (!line.trim()) continue
@@ -281,9 +281,10 @@ export function hasCodexInputInHistory(
       if (inputQuery) {
         let sawUntaggedCandidate = false
         for (const text of texts) {
-          const matchState = inspectWorkerInputIdentity(text, inputQuery, handleQuery)
-          if (matchState === 'incomplete') sawIncomplete = true
-          else if (matchState === 'match') matchedCount++
+          const detail = inspectWorkerInputIdentityDetail(text, inputQuery, handleQuery, { frameDelimiters: ['\n\n', '\n'] })
+          if (detail === 'corrupted') sawCorrupted = true
+          else if (detail === 'legacy_ambiguous') sawLegacyAmbiguous = true
+          else if (detail === 'match') matchedCount++
           else if (extractWorkerInputTags(text).length === 0 && needle && text.includes(needle)) {
             sawUntaggedCandidate = true
           }
@@ -293,8 +294,9 @@ export function hasCodexInputInHistory(
         return 'found'
       }
     }
-    if (sawIncomplete) return 'unknown'
+    if (sawCorrupted) return 'unknown'
     if (matchedCount > 0) return 'found'
+    if (sawLegacyAmbiguous) return 'unknown'
     if (truncated || corruptedLines > 0) return 'unknown'
     if (inputQuery?.sentAt) {
       const sentMs = Date.parse(inputQuery.sentAt)

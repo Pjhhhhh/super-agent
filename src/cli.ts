@@ -83,6 +83,7 @@ const BOOLEAN_FLAGS = new Set([
   '--include-archived',
   '--allow',
   '--deny',
+  '--defer',
   '--accepted',
   '--rejected',
   '--dirty',
@@ -130,6 +131,7 @@ const VALUE_FLAGS = new Set([
   '--evidence',
   '--requirements-version',
   '--ticket',
+  '--target',
   '--timeout',
   '--source',
   '--revision',
@@ -486,7 +488,7 @@ function usage(): string {
     '  pause <ticketId>                暂停工单',
     '  cancel <ticketId>               取消工单',
     '  resume <ticketId>               恢复暂停/失败工单',
-    '  approve <attentionId> [--allow|--deny] [--reply R]',
+    '  approve <attentionId> [--allow|--deny|--defer] [--target T-01] [--reply R]',
     '  event --source S --thread source:id --text T [--workspace W] [--bot] [--actor A]',
     '  poll-sources [--once]           轮询外部 GitHub / Gitea 评论事件源',
     '  subscribe <ticketId> --thread source:id [--context]',
@@ -1358,19 +1360,41 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (!attentionId) throw new Error('approve 需要提供 <attentionId>')
     const allow = parsed.booleans.has('--allow')
     const deny = parsed.booleans.has('--deny')
-    if (allow && deny) throw new Error('--allow 与 --deny 不能同时使用')
+    const defer = parsed.booleans.has('--defer')
+    if ([allow, deny, defer].filter(Boolean).length > 1) {
+      throw new Error('--allow、--deny 与 --defer 不能同时使用')
+    }
+    const rawTarget = parsed.flags.get('--target')
+    const targetTrim = rawTarget?.trim()
+    if (rawTarget !== undefined && !targetTrim) {
+      throw new Error('--target 不能为空')
+    }
+    if (targetTrim !== undefined) {
+      if (!/^T-\d+$/i.test(targetTrim)) throw new Error(`无效 --target 工单编号: ${targetTrim}`)
+      if (deny || defer) throw new Error('--target 不能与 --deny 或 --defer 同时使用')
+    }
+    const targetTicketId = targetTrim ? targetTrim.toUpperCase() : undefined
     const reply = parsed.flags.get('--reply')
     const decisionRaw = parsed.flags.get('--decision')
     const decision = decisionRaw !== undefined ? parseTakeoverReviewConflictDecision(decisionRaw) : undefined
-    const result = await callRouterMcpTool(conn, 'sa_resolve_attention', {
-      ...foreground(),
-      opId: randomUUID(),
-      attentionId,
-      ...(allow || deny ? { allow } : {}),
-      ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
-      ...(decision !== undefined ? { decision } : {}),
-      ...(reply !== undefined ? { reply } : {}),
-    })
+    const fg = foreground()
+    const result = await callRouterMcpTool(
+      conn,
+      'sa_resolve_attention',
+      {
+        ...fg,
+        opId: randomUUID(),
+        attentionId,
+        ...(allow ? { allow: true } : deny ? { allow: false } : {}),
+        ...(defer ? { defer: true } : {}),
+        ...(targetTicketId !== undefined ? { targetTicketId } : {}),
+        ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
+        ...(decision !== undefined ? { decision } : {}),
+        ...(reply !== undefined ? { reply } : {}),
+      },
+      fg.surface,
+      fg.clientSessionId,
+    )
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
   }

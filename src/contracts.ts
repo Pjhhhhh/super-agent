@@ -295,71 +295,166 @@ export interface WorkerInput {
 
 export type WorkerInputIdentityMatch = 'match' | 'incomplete' | 'none'
 
-const ANCHORED_ENVELOPE_RE = /^\[sa-input\s+([^\n\]]+)\]\n\[(follow|event|note|attention_reply)(?:[ \t]+requirementsVersion=\d+)?(?:[ \t]+[^\n\]]*)?\](?: |$)/
+export type WorkerInputIdentityDetail = 'match' | 'legacy_ambiguous' | 'corrupted' | 'none'
 
-function parseSaInputFields(rawParams: string): Record<string, string> {
-  const record: Record<string, string> = {}
-  for (const token of rawParams.trim().split(/\s+/)) {
+export interface WorkerInputIdentityOptions {
+  readonly frameDelimiters?: readonly ('\n\n' | '\n')[]
+}
+
+const ANCHORED_ENVELOPE_RE = /^\[sa-input\s+([^\n\]]+)\]\n\[(follow|event|note|attention_reply)(?:[ \t]+requirementsVersion=\d+)?(?:[ \t]+[^\n\]]*)?\](?: |(?=\n|$))/
+const DEFAULT_FRAME_DELIMITERS: readonly ('\n\n' | '\n')[] = ['\n\n', '\n']
+const TAIL_SA_INPUT_RE = /\[sa-input(?=$|[\s\]])/g
+
+interface ParsedSaInputHeader {
+  readonly fields: Readonly<Record<string, string>>
+  readonly len: { readonly kind: 'absent' } | { readonly kind: 'invalid' } | { readonly kind: 'valid'; readonly value: number }
+  readonly duplicateIdentity: boolean
+}
+
+function parseSaInputHeaderRaw(rawParams: string): ParsedSaInputHeader {
+  const fields: Record<string, string> = {}
+  let lenCount = 0
+  let lenValue: number | null = null
+  let lenInvalid = false
+  let duplicateIdentity = false
+  for (const token of rawParams.trim().split(/\s+/).filter(Boolean)) {
+    if (token === 'len') {
+      lenCount += 1
+      lenInvalid = true
+      continue
+    }
+    if (token.startsWith('len=')) {
+      lenCount += 1
+      const rawVal = token.slice(4)
+      if (!/^\d+$/.test(rawVal)) {
+        lenInvalid = true
+      } else {
+        const numVal = Number(rawVal)
+        if (!Number.isSafeInteger(numVal)) {
+          lenInvalid = true
+        } else {
+          lenValue = numVal
+        }
+      }
+      continue
+    }
     const eq = token.indexOf('=')
     if (eq <= 0) continue
     const k = token.slice(0, eq).trim()
     const v = token.slice(eq + 1).trim()
-    if (k && v) record[k] = v
+    if (!k || !v) continue
+    if ((k === 'id' || k === 'attempt' || k === 'assignment' || k === 'gen') && k in fields) {
+      duplicateIdentity = true
+    }
+    fields[k] = v
   }
-  return record
+  const len = lenCount === 0
+    ? { kind: 'absent' as const }
+    : (lenCount > 1 || lenInvalid || lenValue === null)
+      ? { kind: 'invalid' as const }
+      : { kind: 'valid' as const, value: lenValue }
+  return { fields, len, duplicateIdentity }
 }
 
-function parseAnchoredEnvelopeBlocks(text: string): {
-  readonly tags: ReadonlyArray<Readonly<Record<string, string>>>
-  readonly incompleteHeaders: ReadonlyArray<Readonly<Record<string, string>>>
+function collectConservativeTailClues(
+  text: string,
+  fromOffset: number,
+  outHeaders: Record<string, string>[],
+  onMissingId: () => void,
+): void {
+  const re = new RegExp(TAIL_SA_INPUT_RE.source, 'g')
+  re.lastIndex = Math.max(0, fromOffset)
+  while (true) {
+    const m = re.exec(text)
+    if (!m) break
+    const lineEnd = text.indexOf('\n', m.index)
+    const headerLine = lineEnd >= 0 ? text.slice(m.index, lineEnd) : text.slice(m.index)
+    const closeBracket = headerLine.indexOf(']')
+    const paramSlice = closeBracket >= 0
+      ? headerLine.slice('[sa-input'.length, closeBracket)
+      : headerLine.slice('[sa-input'.length)
+    const parsed = parseSaInputHeaderRaw(paramSlice)
+    if (parsed.fields.id) outHeaders.push(parsed.fields)
+    else onMissingId()
+  }
+}
+
+function parseAnchoredEnvelopeBlocks(
+  text: string,
+  frameDelimiters: readonly ('\n\n' | '\n')[] = DEFAULT_FRAME_DELIMITERS,
+): {
+  readonly tags: ReadonlyArray<{ readonly fields: Readonly<Record<string, string>>; readonly lenVerified: boolean }>
+  readonly corruptedHeaders: ReadonlyArray<Readonly<Record<string, string>>>
+  readonly legacyTailHeaders: ReadonlyArray<Readonly<Record<string, string>>>
   readonly truncatedWithoutId: boolean
 } {
   if (!text.startsWith('[sa-input')) {
-    return { tags: [], incompleteHeaders: [], truncatedWithoutId: false }
+    return { tags: [], corruptedHeaders: [], legacyTailHeaders: [], truncatedWithoutId: false }
   }
-  const tags: Record<string, string>[] = []
-  const incompleteHeaders: Record<string, string>[] = []
+  const tags: Array<{ readonly fields: Readonly<Record<string, string>>; readonly lenVerified: boolean }> = []
+  const corruptedHeaders: Record<string, string>[] = []
+  const legacyTailHeaders: Record<string, string>[] = []
   let truncatedWithoutId = false
   let pos = 0
   while (pos >= 0 && pos < text.length) {
     const slice = text.slice(pos)
     const match = ANCHORED_ENVELOPE_RE.exec(slice)
     if (match) {
-      const record = parseSaInputFields(match[1]!)
-      const parsedLen = record.len !== undefined && /^\d+$/.test(record.len) ? Number(record.len) : null
+      const header = parseSaInputHeaderRaw(match[1]!)
       const bodyStart = pos + match[0].length
-      if (parsedLen !== null) {
-        if (bodyStart + parsedLen > text.length) {
-          if (record.id) incompleteHeaders.push(record)
+      if (header.len.kind === 'valid' && !header.duplicateIdentity) {
+        const nextPos = bodyStart + header.len.value
+        if (nextPos > text.length) {
+          if (header.fields.id) corruptedHeaders.push(header.fields)
+          else truncatedWithoutId = true
+          collectConservativeTailClues(text, bodyStart, corruptedHeaders, () => { truncatedWithoutId = true })
+          break
+        }
+        if (nextPos === text.length) {
+          if (header.fields.id) tags.push({ fields: header.fields, lenVerified: true })
           else truncatedWithoutId = true
           break
         }
-        if (record.id) tags.push(record)
-        const nextPos = bodyStart + parsedLen
-        if (text.slice(nextPos, nextPos + 2) === '\n\n' && text.slice(nextPos + 2).startsWith('[sa-input')) {
-          pos = nextPos + 2
+        const matchedDelim = frameDelimiters.find(
+          delim => text.startsWith(delim, nextPos) && text.startsWith('[sa-input', nextPos + delim.length),
+        )
+        if (matchedDelim) {
+          if (header.fields.id) tags.push({ fields: header.fields, lenVerified: true })
+          else truncatedWithoutId = true
+          pos = nextPos + matchedDelim.length
           continue
         }
+        if (header.fields.id) corruptedHeaders.push(header.fields)
+        else truncatedWithoutId = true
+        collectConservativeTailClues(text, nextPos, corruptedHeaders, () => { truncatedWithoutId = true })
         break
       }
-      if (record.id) tags.push(record)
+      if (header.len.kind === 'invalid' || header.duplicateIdentity) {
+        if (header.fields.id) corruptedHeaders.push(header.fields)
+        else truncatedWithoutId = true
+        collectConservativeTailClues(text, bodyStart, corruptedHeaders, () => { truncatedWithoutId = true })
+        break
+      }
+      if (header.fields.id) tags.push({ fields: header.fields, lenVerified: false })
+      else truncatedWithoutId = true
+      collectConservativeTailClues(text, bodyStart, legacyTailHeaders, () => { truncatedWithoutId = true })
       break
     }
     const lineEnd = text.indexOf('\n', pos)
     const firstLine = lineEnd >= 0 ? text.slice(pos, lineEnd) : slice
     const closeBracket = firstLine.indexOf(']')
-    if (closeBracket >= 0) {
-      const fields = parseSaInputFields(firstLine.slice('[sa-input'.length, closeBracket))
-      if (fields.id) incompleteHeaders.push(fields)
-      else truncatedWithoutId = true
-    } else {
-      const fields = parseSaInputFields(firstLine.slice('[sa-input'.length))
-      if (fields.id) incompleteHeaders.push(fields)
-      else truncatedWithoutId = true
+    const paramSlice = closeBracket >= 0
+      ? firstLine.slice('[sa-input'.length, closeBracket)
+      : firstLine.slice('[sa-input'.length)
+    const header = parseSaInputHeaderRaw(paramSlice)
+    if (header.fields.id) corruptedHeaders.push(header.fields)
+    else truncatedWithoutId = true
+    if (lineEnd >= 0) {
+      collectConservativeTailClues(text, lineEnd + 1, corruptedHeaders, () => { truncatedWithoutId = true })
     }
     break
   }
-  return { tags, incompleteHeaders, truncatedWithoutId }
+  return { tags, corruptedHeaders, legacyTailHeaders, truncatedWithoutId }
 }
 
 export function formatWorkerInputEnvelope(
@@ -380,7 +475,7 @@ export function formatWorkerInputEnvelope(
 }
 
 export function extractWorkerInputTags(text: string): ReadonlyArray<Readonly<Record<string, string>>> {
-  return parseAnchoredEnvelopeBlocks(text).tags
+  return parseAnchoredEnvelopeBlocks(text).tags.map(t => t.fields)
 }
 
 function isSameAssignmentAndGeneration(
@@ -396,41 +491,69 @@ function isSameAssignmentAndGeneration(
   return 'match'
 }
 
-export function inspectWorkerInputIdentity(
+export function inspectWorkerInputIdentityDetail(
   text: string,
   input: WorkerInput,
   handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
-): WorkerInputIdentityMatch {
-  const parsed = parseAnchoredEnvelopeBlocks(text)
+  options?: WorkerInputIdentityOptions,
+): WorkerInputIdentityDetail {
+  const delimiters = options?.frameDelimiters ?? DEFAULT_FRAME_DELIMITERS
+  const parsed = parseAnchoredEnvelopeBlocks(text, delimiters)
   const expectedAssignment = input.assignmentId ?? handle?.assignmentId
   const expectedGen = input.generation ?? handle?.generation
-  let sawMatch = false
-  let sawIncomplete = parsed.truncatedWithoutId
+  let sawLenVerifiedMatch = false
+  let sawUnframedMatch = false
+  let sawOwnCorrupted = false
+  let sawOwnLegacy = false
 
-  for (const tag of parsed.tags) {
+  for (const tagEntry of parsed.tags) {
+    const tag = tagEntry.fields
     if (tag.id !== input.id) continue
     const binding = isSameAssignmentAndGeneration(tag, expectedAssignment, expectedGen)
     if (binding === 'mismatch') continue
     if (binding === 'incomplete') {
-      sawIncomplete = true
+      sawOwnCorrupted = true
       continue
     }
     if (typeof tag.attempt !== 'string' || tag.attempt.length === 0) {
-      sawIncomplete = true
+      sawOwnCorrupted = true
       continue
     }
-    sawMatch = true
+    if (tagEntry.lenVerified) sawLenVerifiedMatch = true
+    else sawUnframedMatch = true
   }
 
-  for (const incomplete of parsed.incompleteHeaders) {
-    if (incomplete.id !== input.id) continue
-    const binding = isSameAssignmentAndGeneration(incomplete, expectedAssignment, expectedGen)
+  for (const corrupted of parsed.corruptedHeaders) {
+    if (corrupted.id !== input.id) continue
+    const binding = isSameAssignmentAndGeneration(corrupted, expectedAssignment, expectedGen)
     if (binding === 'mismatch') continue
-    sawIncomplete = true
+    sawOwnCorrupted = true
   }
 
-  if (sawIncomplete) return 'incomplete'
-  return sawMatch ? 'match' : 'none'
+  for (const legacyTail of parsed.legacyTailHeaders) {
+    if (legacyTail.id !== input.id) continue
+    const binding = isSameAssignmentAndGeneration(legacyTail, expectedAssignment, expectedGen)
+    if (binding === 'mismatch') continue
+    sawOwnLegacy = true
+  }
+
+  if (sawOwnCorrupted) return 'corrupted'
+  if (sawLenVerifiedMatch) return 'match'
+  if (parsed.truncatedWithoutId) return 'corrupted'
+  if (sawUnframedMatch) return 'match'
+  if (sawOwnLegacy) return 'legacy_ambiguous'
+  return 'none'
+}
+
+export function inspectWorkerInputIdentity(
+  text: string,
+  input: WorkerInput,
+  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
+  options?: WorkerInputIdentityOptions,
+): WorkerInputIdentityMatch {
+  const detail = inspectWorkerInputIdentityDetail(text, input, handle, options)
+  if (detail === 'match' || detail === 'none') return detail
+  return 'incomplete'
 }
 
 export function matchesWorkerInputIdentity(
@@ -1164,4 +1287,112 @@ export function computeEffectiveTokens(usage: TokenUsageSummary | null | undefin
     totalTokens: usage.totalTokens,
     cacheHitRate,
   }
+}
+
+export type AmbiguousAttentionAction =
+  | { readonly action: 'route'; readonly targetTicketId: string; readonly reply?: string }
+  | { readonly action: 'defer'; readonly reply?: string }
+  | { readonly action: 'dismiss'; readonly reply?: string }
+
+export interface AmbiguousAttentionActionInput {
+  readonly allow?: unknown
+  readonly defer?: unknown
+  readonly targetTicketId?: unknown
+  readonly reply?: unknown
+}
+
+export function parseAmbiguousAttentionAction(input: AmbiguousAttentionActionInput): AmbiguousAttentionAction {
+  if (input.defer !== undefined && typeof input.defer !== 'boolean') {
+    throw new Error('defer 必须为布尔值')
+  }
+  if (input.allow !== undefined && typeof input.allow !== 'boolean') {
+    throw new Error('allow 必须为布尔值')
+  }
+  if (input.targetTicketId !== undefined && typeof input.targetTicketId !== 'string') {
+    throw new Error('targetTicketId 必须为工单编号字符串')
+  }
+  if (input.reply !== undefined && typeof input.reply !== 'string') {
+    throw new Error('reply 必须为字符串')
+  }
+
+  const rawTarget = typeof input.targetTicketId === 'string' ? input.targetTicketId.trim() : ''
+  if (input.targetTicketId !== undefined && !rawTarget) {
+    throw new Error('targetTicketId 不能为空')
+  }
+  if (rawTarget && !/^T-\d+$/i.test(rawTarget)) {
+    throw new Error(`无效目标工单编号: ${rawTarget}`)
+  }
+  const structuredTarget = rawTarget ? rawTarget.toUpperCase() : undefined
+  const replyTrim = typeof input.reply === 'string' ? input.reply.trim() : ''
+  const deferFlag = input.defer === true
+  const allowFlag = typeof input.allow === 'boolean' ? input.allow : undefined
+
+  if (deferFlag && allowFlag !== undefined) {
+    throw new Error('defer 与 allow 不能同时指定')
+  }
+  if (deferFlag && structuredTarget) {
+    throw new Error('targetTicketId 与 defer 不能同时指定')
+  }
+  if (allowFlag === false && structuredTarget) {
+    throw new Error('targetTicketId 与 allow=false 不能同时指定')
+  }
+
+  const replyDefer = replyTrim === '暂不处理'
+  const replyDismiss = replyTrim === '忽略事件'
+  const exactRouteMatch = /^(?:转入\s*)?(T-\d+)$/i.exec(replyTrim)
+  const replyRouteTarget = exactRouteMatch ? exactRouteMatch[1]!.toUpperCase() : undefined
+  const allReplyTicketIds = [...new Set([...replyTrim.matchAll(/\b(T-\d+)\b/gi)].map(m => m[1]!.toUpperCase()))]
+
+  if (deferFlag) {
+    if (replyDismiss || allReplyTicketIds.length > 0) {
+      throw new Error('暂缓操作不能与忽略事件或目标工单指令混用')
+    }
+    return { action: 'defer', ...(replyTrim ? { reply: replyTrim } : {}) }
+  }
+
+  if (allowFlag === false) {
+    if (replyDefer || allReplyTicketIds.length > 0) {
+      throw new Error('全局忽略操作不能与暂缓或目标工单指令混用')
+    }
+    return { action: 'dismiss', ...(replyTrim ? { reply: replyTrim } : {}) }
+  }
+
+  if (structuredTarget) {
+    if (replyDefer || replyDismiss) {
+      throw new Error(`已指定目标工单 ${structuredTarget}，不能同时指定暂缓或忽略事件`)
+    }
+    if (allReplyTicketIds.some(id => id !== structuredTarget)) {
+      throw new Error(`目标工单冲突：结构化目标为 ${structuredTarget}，但回复包含其他工单 ${allReplyTicketIds.join(', ')}`)
+    }
+    if (/(?:不要|别|并非|取消|拒绝)(?:\s*(?:转入|选择|路由))?\s*T-\d+/i.test(replyTrim)) {
+      throw new Error(`回复指令与目标工单 ${structuredTarget} 矛盾`)
+    }
+    return { action: 'route', targetTicketId: structuredTarget, ...(replyTrim ? { reply: replyTrim } : {}) }
+  }
+
+  if (replyDefer) {
+    if (allowFlag === true) {
+      throw new Error('allow=true 不能用于暂缓多义事件，请改用 defer=true 或省略 allow')
+    }
+    return { action: 'defer', reply: replyTrim }
+  }
+
+  if (replyDismiss) {
+    if (allowFlag === true) {
+      throw new Error('allow=true 不能用于全局忽略多义事件，请改用 allow=false')
+    }
+    return { action: 'dismiss', reply: replyTrim }
+  }
+
+  if (replyRouteTarget) {
+    return { action: 'route', targetTicketId: replyRouteTarget, reply: replyTrim }
+  }
+
+  if (allReplyTicketIds.length > 1) {
+    throw new Error(`多义事件存在多个冲突目标 (${allReplyTicketIds.join(', ')})，请通过 targetTicketId 明确指定唯一工单`)
+  }
+  if (replyTrim) {
+    throw new Error('无法识别的多义事件指令：请明确指定 targetTicketId，或仅回复“T-编号” / “转入 T-编号” / “暂不处理” / “忽略事件”')
+  }
+  throw new Error('多义事件必须明确指定 targetTicketId、defer=true 或 allow=false')
 }
