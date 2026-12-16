@@ -5,7 +5,8 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
-const SRC_BIN_COMMENT_RATCHET_MAX = 53
+const SRC_BIN_COMMENT_RATCHET_MAX = 48
+const VERIFICATION_COMMENT_RATCHET_MAX = 22
 
 function walkFiles(dir: string, exts: readonly string[]): string[] {
   const full = join(REPO_ROOT, dir)
@@ -34,7 +35,10 @@ function countCommentsAndSuppressions(files: readonly string[]): {
     for (let i = 0; i < lines.length; i++) {
       const raw = lines[i]!
       const trimmed = raw.trim()
-      if (/@ts-ignore|@ts-expect-error|eslint-disable/.test(trimmed)) {
+      if (
+        rel !== 'verification/repo-invariants.test.ts' &&
+        /@ts-ignore|@ts-expect-error|eslint-disable/.test(trimmed)
+      ) {
         suppressions.push(`${rel}:${i + 1}: ${trimmed}`)
       }
       if (inBlock) {
@@ -53,18 +57,31 @@ function countCommentsAndSuppressions(files: readonly string[]): {
   return { commentLines, suppressions }
 }
 
-test('repo-invariants: src 与 bin 零抑制注释且注释行数不超过单向收紧基线', () => {
-  const files = [...walkFiles('src', ['.ts']), ...walkFiles('bin', ['.mjs'])]
-  const { commentLines, suppressions } = countCommentsAndSuppressions(files)
+test('repo-invariants: src/bin 与 verification 零抑制注释且注释行数不超过单向收紧基线', () => {
+  const srcBinFiles = [...walkFiles('src', ['.ts']), ...walkFiles('bin', ['.mjs'])]
+  const srcBin = countCommentsAndSuppressions(srcBinFiles)
   assert.deepEqual(
-    suppressions,
+    srcBin.suppressions,
     [],
-    `发现被禁止的抑制注释，请修复根因并删除抑制: ${suppressions.join('; ')}`,
+    `src/ 与 bin/ 发现被禁止的抑制注释: ${srcBin.suppressions.join('; ')}`,
   )
   assert.ok(
-    commentLines <= SRC_BIN_COMMENT_RATCHET_MAX,
-    `src/ 与 bin/ 注释行数 (${commentLines}) 超过单向收紧基线 (${SRC_BIN_COMMENT_RATCHET_MAX})；` +
+    srcBin.commentLines <= SRC_BIN_COMMENT_RATCHET_MAX,
+    `src/ 与 bin/ 注释行数 (${srcBin.commentLines}) 超过单向收紧基线 (${SRC_BIN_COMMENT_RATCHET_MAX})；` +
       '请删除多余注释或重命名/提炼函数使代码自明，若净减少可下调 SRC_BIN_COMMENT_RATCHET_MAX。',
+  )
+
+  const verificationFiles = walkFiles('verification', ['.ts', '.mjs'])
+  const verification = countCommentsAndSuppressions(verificationFiles)
+  assert.deepEqual(
+    verification.suppressions,
+    [],
+    `verification/ 发现被禁止的抑制注释: ${verification.suppressions.join('; ')}`,
+  )
+  assert.ok(
+    verification.commentLines <= VERIFICATION_COMMENT_RATCHET_MAX,
+    `verification/ 注释行数 (${verification.commentLines}) 超过单向收紧基线 (${VERIFICATION_COMMENT_RATCHET_MAX})；` +
+      '请删除测试中的叙述性注释，若净减少可下调 VERIFICATION_COMMENT_RATCHET_MAX。',
   )
 })
 
@@ -118,7 +135,7 @@ test('repo-invariants: 正式文档相对链接、架构图资产与 README 模�
   }
 })
 
-test('repo-invariants: 正式现状文档不包含已过时分支或波次过程残留', () => {
+test('repo-invariants: 正式现状文档不包含已过时分支、波次过程残留或已淘汰三执行池表述', () => {
   const statusDocs = [
     'README.md',
     'AGENTS.md',
@@ -127,7 +144,15 @@ test('repo-invariants: 正式现状文档不包含已过时分支或波次过程
     'docs/ASSIGNMENT-POLICY.md',
     'docs/LOCAL-RELIABILITY-PLAN.md',
   ]
-  const forbiddenPatterns = [/Wave 6/i, /\.scratch\/sa-full\b/, /\bfeat\/sa-full-local\b/, /技能可用性/]
+  const forbiddenPatterns = [
+    /Wave 6/i,
+    /\.scratch\/sa-full\b/,
+    /\bfeat\/sa-full-local\b/,
+    /技能可用性/,
+    /AGY App Worker 池/,
+    /三端对口\s*`?Worker`?\s*池/,
+    /10\s*\/\s*10\s*\/\s*10/,
+  ]
   const hits: string[] = []
   for (const rel of statusDocs) {
     const text = readFileSync(join(REPO_ROOT, rel), 'utf8')
@@ -135,5 +160,5 @@ test('repo-invariants: 正式现状文档不包含已过时分支或波次过程
       if (pat.test(text)) hits.push(`${rel} matched ${pat}`)
     }
   }
-  assert.deepEqual(hits, [], `现状文档残留过时过程记录: ${hits.join('; ')}`)
+  assert.deepEqual(hits, [], `现状文档残留过时过程记录或已淘汰三池表述: ${hits.join('; ')}`)
 })

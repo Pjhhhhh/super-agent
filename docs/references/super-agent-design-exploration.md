@@ -27,7 +27,7 @@
   - **2.2 Worker 层**：彼此上下文隔离、挂载完整执行工具并配置最强模型；不直接对人类输出，而是向 `Router` 汇报，由 `Router` 统一对人回复并同步全局记忆；内部可再派生 Subagent 或 Agent Team，对 `Router` 透明。
 - **本项目对照**：
   - 三个前台入口默认直通（`passthrough`）。显式启用 `auto-route` 后，[auto-route-hook.mjs](../../bin/auto-route-hook.mjs) 与 [hooks-config.ts](../../src/hooks-config.ts) 让前台承担只读 `Router` 角色，并支持 `/direct <任务>` 单轮直通。
-  - 后台 `Worker` 按三端一一对口分池调度（`AgyAppAdapter`、`AgyCliAdapter` 90s Warm Keep-Alive、`CodexAppServerAdapter`），各池独立配额（默认 8，本机可配 10/10/10）；[subtasks.ts](../../src/subtasks.ts) 支持父子工单权限单调收敛、级联取消与子全完后自动重入父单验收。
+  - 后台 `Worker` 收敛为 `agy-cli`（`AgyCliAdapter`，90s Warm Keep-Alive，承接 `agy-app` 与 `agy-cli` 入口）与 `codex-cli`（`CodexAppServerAdapter`）双执行池，各池独立配额（限流不跨体系自动转移）；[subtasks.ts](../../src/subtasks.ts) 支持父子工单权限单调收敛、级联取消与子全完后自动重入父单验收。
   - [model-router.ts](../../src/model-router.ts) 与 [execution-admission.ts](../../src/execution-admission.ts) 落地 `RoleModel` 四角色分层、预算守卫与按 `(adapter, account, model)` 键的持久化准入冷却及受控单次降级。
 
 ---
@@ -95,7 +95,7 @@
 | 原文模块 | 原文核心思想 | 本项目实现路径 | 当前状态 |
 |---|---|---|---|
 | **2.1 Router 层** | 只读全局协调与拆单，不亲自动手干活，可用轻量模型 | `Auto-Route Gate` + `auto-route-hook.mjs` + `/direct` 单回合免检 + `roles.router` | 默认直通，Hook 已隔离验证 |
-| **2.2 Worker 层** | 上下文隔离、完整工具、高阶模型、不直连人类 | `AgyAppAdapter` / `AgyCliAdapter`（90s 热保活） / `CodexAppServerAdapter` 三池隔离 + `ExecutionAdmission` | 协议与替身已验证，真实登录三端界面待验 |
+| **2.2 Worker 层** | 上下文隔离、完整工具、高阶模型、不直连人类 | `agy-cli`（承接 `agy-app` 与 `agy-cli`）与 `codex-cli` 双执行池 + `ExecutionAdmission` | 协议与替身已验证，真实登录三端界面待验 |
 | **3.1~3.2 过滤与直通** | Fast Path 程序规则 + Slow Path 语义 + `Thread` 订阅直通 | `SourcePoller` + `POST /events` + `sa_subscribe` + `/t` 订阅直通、撤回重评与 `POST /threads/lifecycle` | 已测评论轮询、撤回混批与五类本机来源，外部平台身份待验 |
 | **3.3 `Inline & Spill`** | 上下文当 Cache 管理：高频短摘要内联、长内容按引用链式召回 | `TicketSummaryView` 紧凑载荷 + `sa_read` 8 跳分页展开（含 `delivery:<id>`） + 14 天热点折叠 | 已测跨月更正、过期和历史召回，长期质量待验 |
 | **3.4 提前行动** | 静默复现与试修，确认有效才交付 | 明确开启的只读预查（`runWatchdogTick` 空闲驱动）与人工授权试修 | 已测空闲 precheck 与独立工作树试修 |
