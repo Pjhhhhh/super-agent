@@ -15,6 +15,7 @@ import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { ingestLocalSource } from '../src/local-source.ts'
+import { selectRoleModel } from '../src/model-router.ts'
 import { resolvePaths } from '../src/paths.ts'
 
 const exec = promisify(execFile)
@@ -598,4 +599,55 @@ test('W5 第五批：长配额持久化冷却跨重启生效、同池健康模�
   const parsedStatus = JSON.parse(stdout)
   assert.equal(parsedStatus.versionSkew, true)
   assert.equal(parsedStatus.buildInfo.gitSha, '0000000')
+})
+
+test('Orchestrator 系列自动管理思考档位：未显式配置时不注入默认 reasoningEffort', () => {
+  const autoWorker = selectRoleModel({
+    role: 'worker',
+    complexity: 'standard',
+    baseModel: { model: 'gemini-pro-orchestrator-neon' },
+  })
+  assert.equal(autoWorker.reasoningEffort, undefined)
+  assert.equal(autoWorker.selected.reasoningEffort, undefined)
+
+  const autoRouter = selectRoleModel({
+    role: 'router',
+    complexity: 'simple',
+    baseModel: { model: 'gemini-pro-orchestrator-neon' },
+  })
+  assert.equal(autoRouter.reasoningEffort, undefined)
+  assert.equal(autoRouter.selected.reasoningEffort, undefined)
+
+  const explicitOrch = selectRoleModel({
+    role: 'worker',
+    complexity: 'standard',
+    baseModel: { model: 'gemini-pro-orchestrator-neon', reasoningEffort: 'high' },
+  })
+  assert.equal(explicitOrch.reasoningEffort, 'high')
+  assert.equal(explicitOrch.selected.reasoningEffort, 'high')
+
+  const autoFallback = selectRoleModel({
+    role: 'worker',
+    complexity: 'standard',
+    baseModel: { model: 'gemini-4-neon' },
+    failedAttempts: 1,
+    fallbackModels: [{ model: 'gemini-pro-orchestrator-neon' }],
+  })
+  assert.equal(autoFallback.degraded, true)
+  assert.equal(autoFallback.reasoningEffort, undefined)
+  assert.equal(autoFallback.selected.reasoningEffort, undefined)
+
+  const standardWorker = selectRoleModel({
+    role: 'worker',
+    complexity: 'standard',
+    baseModel: { model: 'gemini-4-neon' },
+  })
+  assert.equal(standardWorker.reasoningEffort, 'medium')
+
+  const standardRouter = selectRoleModel({
+    role: 'router',
+    complexity: 'standard',
+    baseModel: { model: 'gemini-4-neon' },
+  })
+  assert.equal(standardRouter.reasoningEffort, 'low')
 })

@@ -80,6 +80,10 @@ const COMPLEXITY_EFFORT: Readonly<Record<TaskComplexity, ReasoningEffort>> = {
   complex: 'high',
 }
 
+function usesAutoThinkingLevel(model?: string | null): boolean {
+  return typeof model === 'string' && /^gemini-pro-orchestrator(?:-|$)/i.test(model.trim())
+}
+
 export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision {
   if (req.failure?.kind === 'rate_limit') {
     if (req.locked) {
@@ -121,25 +125,26 @@ export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision 
   if (failures > 0 && fallbacks.length > 0 && !req.locked) {
     const idx = Math.min(failures - 1, fallbacks.length - 1)
     const chosen = fallbacks[idx]!
+    const fallbackDefaultEffort = usesAutoThinkingLevel(chosen.model) ? undefined : COMPLEXITY_EFFORT[req.complexity]
+    const fallbackEffort = chosen.reasoningEffort ?? fallbackDefaultEffort
     return {
       allowed: true,
-      selected: chosen,
-      reasoningEffort: chosen.reasoningEffort ?? COMPLEXITY_EFFORT[req.complexity],
+      selected: fallbackEffort !== undefined ? { ...chosen, reasoningEffort: fallbackEffort } : { ...chosen },
+      reasoningEffort: fallbackEffort,
       degraded: true,
       reason: `第 ${failures} 次失败后降级切换至备用配置`,
     }
   }
 
-  const defaultEffort: ReasoningEffort = req.role === 'router' || req.role === 'watchdog'
-    ? 'low'
-    : COMPLEXITY_EFFORT[req.complexity]
+  let defaultEffort: ReasoningEffort | undefined
+  if (!usesAutoThinkingLevel(req.baseModel.model)) {
+    defaultEffort = req.role === 'router' || req.role === 'watchdog' ? 'low' : COMPLEXITY_EFFORT[req.complexity]
+  }
+  const selectedEffort = req.baseModel.reasoningEffort ?? defaultEffort
   return {
     allowed: true,
-    selected: {
-      ...req.baseModel,
-      reasoningEffort: req.baseModel.reasoningEffort ?? defaultEffort,
-    },
-    reasoningEffort: req.baseModel.reasoningEffort ?? defaultEffort,
+    selected: selectedEffort !== undefined ? { ...req.baseModel, reasoningEffort: selectedEffort } : { ...req.baseModel },
+    reasoningEffort: selectedEffort,
     degraded: false,
     reason: `按角色 ${req.role} 与复杂度 ${req.complexity} 选择`,
   }
