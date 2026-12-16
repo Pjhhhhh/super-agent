@@ -2539,6 +2539,9 @@ export class CoordinatorServer {
     const ticketById = new Map(allTickets.map(t => [t.id, t]))
     const pendingByTicketId = new Map<string, ReturnType<typeof this.domain.store.listPendingAttentions>[number]>()
     for (const att of this.domain.store.listPendingAttentions()) {
+      if (att.assignmentId.startsWith('ambiguous-event:') && (att.response as { deferred?: boolean } | null)?.deferred === true) {
+        continue
+      }
       if (!pendingByTicketId.has(att.ticketId)) pendingByTicketId.set(att.ticketId, att)
     }
     const pendingAttentions = targets.flatMap(t => {
@@ -3142,8 +3145,26 @@ export class CoordinatorServer {
     }
     if (['sa_control', 'sa_follow', 'sa_subscribe', 'sa_resolve_attention', 'sa_spawn_subtask'].includes(name)) {
       const channel = this.resolveSessionChannel(session, args)
+      const resolveAtt = name === 'sa_resolve_attention'
+        ? this.domain.store.getAttention(String(args.attentionId ?? ''))
+        : undefined
+      const explicitAmbigTarget = resolveAtt?.assignmentId.startsWith('ambiguous-event:')
+        && args.allow !== false
+        && typeof args.targetTicketId === 'string'
+        && args.targetTicketId.trim()
+        ? args.targetTicketId.trim().toUpperCase()
+        : undefined
+      if (resolveAtt?.assignmentId.startsWith('ambiguous-event:') && session.workspaceBound && session.defaultWorkspace) {
+        const ambig = this.domain.store.getDoc<{ workspace?: string; workspaceExplicit?: boolean }>(
+          'ambiguous_event',
+          resolveAtt.assignmentId.slice('ambiguous-event:'.length),
+        )
+        if (ambig?.workspaceExplicit && ambig.workspace && ambig.workspace !== session.defaultWorkspace) {
+          throw new Error('目标不属于当前工作区')
+        }
+      }
       const rawId = name === 'sa_resolve_attention'
-        ? this.domain.store.getAttention(String(args.attentionId ?? ''))?.ticketId
+        ? (explicitAmbigTarget ?? resolveAtt?.ticketId)
         : String((name === 'sa_subscribe' ? args.ticketId : name === 'sa_spawn_subtask' ? args.parentTicketId : args.id) ?? '').trim()
       const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
       if (session.workspaceBound && session.defaultWorkspace && (!id || !this.domain.canReadReference(id, session.defaultWorkspace, channel))) {

@@ -119,6 +119,21 @@ function extractMessageText(content: unknown): string {
   return parts.join('\n').trim()
 }
 
+function extractRawUserMessageBlocks(content: unknown): string[] {
+  if (typeof content === 'string') return content ? [content] : []
+  if (!Array.isArray(content)) return []
+  const parts: string[] = []
+  for (const item of content) {
+    if (typeof item === 'object' && item !== null) {
+      const rec = item as Record<string, unknown>
+      if (rec.type !== undefined && rec.type !== 'input_text' && rec.type !== 'text' && rec.type !== 'output_text') continue
+      if (typeof rec.text === 'string' && rec.text.length > 0) parts.push(rec.text)
+    }
+  }
+  if (parts.length > 1) parts.push(parts.join('\n'))
+  return parts
+}
+
 export function readCodexAnswer(
   threadId: string,
   turnId: string,
@@ -255,21 +270,26 @@ export function hasCodexInputInHistory(
       const p = (typeof event.payload === 'object' && event.payload !== null
         ? event.payload
         : {}) as Record<string, unknown>
-      let text: string | null = null
+      let texts: string[] = []
       if (event.type === 'response_item' && p.role === 'user' && (p.type === undefined || p.type === 'message')) {
-        text = extractMessageText(p.content)
+        texts = extractRawUserMessageBlocks(p.content)
       } else if (event.type === 'event_msg' && p.type === 'user_message') {
-        text = extractEventMsgText(p)
+        const raw = extractEventMsgText(p)
+        if (raw) texts = [raw]
       }
-      if (text === null) continue
+      if (texts.length === 0) continue
       if (inputQuery) {
-        const matchState = inspectWorkerInputIdentity(text, inputQuery, handleQuery)
-        if (matchState === 'incomplete') sawIncomplete = true
-        else if (matchState === 'match') matchedCount++
-        else if (extractWorkerInputTags(text).length === 0 && needle && text.includes(needle)) {
-          sawUntaggedSameText = true
+        let sawUntaggedCandidate = false
+        for (const text of texts) {
+          const matchState = inspectWorkerInputIdentity(text, inputQuery, handleQuery)
+          if (matchState === 'incomplete') sawIncomplete = true
+          else if (matchState === 'match') matchedCount++
+          else if (extractWorkerInputTags(text).length === 0 && needle && text.includes(needle)) {
+            sawUntaggedCandidate = true
+          }
         }
-      } else if (text.includes(needle)) {
+        if (sawUntaggedCandidate) sawUntaggedSameText = true
+      } else if (texts.some(text => text.includes(needle))) {
         return 'found'
       }
     }

@@ -130,6 +130,7 @@ interface EventRecord {
   readonly precheckChannel?: ChannelContext
   readonly id: string
   readonly workspace: string
+  readonly workspaceExplicit?: boolean
   readonly source: 'user' | 'event' | 'assessment'
   readonly topic?: string
   readonly triggerId?: string
@@ -224,6 +225,9 @@ interface ReviewBindingDoc {
   readonly targetAssignmentId: string | null
   readonly targetGeneration: number
   readonly targetAccessMode: AccessMode
+  readonly reviewerTicketId?: string
+  readonly reviewerAssignmentId?: string | null
+  readonly reviewerGeneration?: number
   readonly boundAt: string
 }
 
@@ -267,6 +271,7 @@ interface AmbiguousEventDoc {
   readonly candidateTicketIds: readonly string[]
   readonly defaultTicketId: string
   readonly workspace: string
+  readonly workspaceExplicit?: boolean
   readonly source: string
   readonly threadKey: string
   readonly threadRef: ThreadRef
@@ -275,7 +280,7 @@ interface AmbiguousEventDoc {
   readonly external: boolean
   readonly actorId: string | null
   readonly metadata: Record<string, unknown>
-  readonly status: 'pending' | 'routed' | 'dismissed'
+  readonly status: 'pending' | 'deferred' | 'routed' | 'dismissed' | 'claimed_elsewhere'
   readonly routedTicketId: string | null
   readonly createdAt: string
   readonly resolvedAt: string | null
@@ -1001,7 +1006,22 @@ export class Domain {
     return { blockers, activeBlockers, terminalBlockers }
   }
 
+  private hasReviewableTargetDeliverable(
+    row: TicketIndexRow,
+    fallbackPending?: { artifactDigest?: string | null; workspaceDir?: string | null },
+  ): boolean {
+    if (fallbackPending) return true
+    if (this.store.getDoc('pending_review', row.id)) return true
+    if (row.status === 'verifying' || row.status === 'completed') return true
+    if (row.latestReportId) {
+      const rep = this.getReport(row.latestReportId)
+      if (!rep || rep.requirementsVersion === row.requirementsVersion) return true
+    }
+    return false
+  }
+
   private resolveTargetDigest(row: TicketIndexRow, fallbackPending?: { artifactDigest?: string | null; workspaceDir?: string | null }): string | null {
+    if (!this.hasReviewableTargetDeliverable(row, fallbackPending)) return null
     const pending = fallbackPending ?? this.store.getDoc<{ artifactDigest?: string | null; workspaceDir?: string | null }>('pending_review', row.id)
     const effectiveDir = pending?.workspaceDir
       ?? this.store.getWorkerHandle(row.activeAssignmentId)?.workspaceDir
@@ -1016,7 +1036,7 @@ export class Domain {
     }
     if (row.latestReportId) {
       const rep = this.getReport(row.latestReportId)
-      if (rep) {
+      if (rep && rep.requirementsVersion === row.requirementsVersion) {
         const ev = this.store.getDoc<unknown[]>('evidence', rep.id) ?? []
         return key('artifact', rep.summary, JSON.stringify(ev))
       }
@@ -1024,7 +1044,14 @@ export class Domain {
     return null
   }
 
-  private captureReviewBinding(target: TicketIndexRow): ReviewBindingDoc {
+  private captureReviewBinding(
+    target: TicketIndexRow,
+    reviewerMeta?: {
+      reviewerTicketId?: string
+      reviewerAssignmentId?: string | null
+      reviewerGeneration?: number
+    },
+  ): ReviewBindingDoc {
     const pending = this.store.getDoc<{
       assignmentId?: string
       generation?: number
@@ -1039,23 +1066,74 @@ export class Domain {
       targetAssignmentId: pending?.assignmentId ?? target.activeAssignmentId ?? null,
       targetGeneration: pending?.generation ?? target.activeGeneration,
       targetAccessMode: target.accessMode,
+      ...(reviewerMeta?.reviewerTicketId ? { reviewerTicketId: reviewerMeta.reviewerTicketId } : {}),
+      ...(reviewerMeta?.reviewerAssignmentId !== undefined ? { reviewerAssignmentId: reviewerMeta.reviewerAssignmentId } : {}),
+      ...(reviewerMeta?.reviewerGeneration !== undefined ? { reviewerGeneration: reviewerMeta.reviewerGeneration } : {}),
       boundAt: this.now(),
     }
   }
 
   private refreshReviewerLaunchBinding(reviewerRow: TicketIndexRow, targetId: string, assignmentId: string, generation: number): ReviewBindingDoc | null {
     const target = this.store.getTicketIndex(targetId)
-    if (!target) return this.store.getDoc<ReviewBindingDoc>('review_binding', reviewerRow.id) ?? null
     const existing = this.store.getDoc<ReviewBindingDoc>('review_binding', reviewerRow.id)
-    const fresh = this.captureReviewBinding(target)
-    const effective = !existing
+    if (!target) return existing ?? null
+    const fresh = this.captureReviewBinding(target, {
+      reviewerTicketId: reviewerRow.id,
+      reviewerAssignmentId: assignmentId,
+      reviewerGeneration: generation,
+    })
+    const base = !existing
       ? fresh
       : (!existing.targetArtifactDigest && fresh.targetArtifactDigest && fresh.targetRequirementsVersion === existing.targetRequirementsVersion)
         ? fresh
         : existing
+    const effective: ReviewBindingDoc = {
+      ...base,
+      reviewerTicketId: reviewerRow.id,
+      reviewerAssignmentId: assignmentId,
+      reviewerGeneration: generation,
+    }
     this.store.saveDoc('review_binding', reviewerRow.id, effective)
     this.store.saveDoc('review_binding_assignment', `${assignmentId}:${generation}`, effective)
     return effective
+  }
+
+  private validateReviewBindingSubmission(
+    reviewerRow: TicketIndexRow,
+    target: TicketIndexRow,
+    verdict: ReviewVerdict,
+    reportedVersion: number,
+    reportedDigest: string,
+    handle?: Pick<WorkerHandleRow, 'assignmentId' | 'generation'>,
+  ): string | null {
+    const assignmentBinding = handle
+      ? this.store.getDoc<ReviewBindingDoc>('review_binding_assignment', `${handle.assignmentId}:${handle.generation}`)
+      : undefined
+    const ticketBinding = this.store.getDoc<ReviewBindingDoc>('review_binding', reviewerRow.id)
+    const binding = assignmentBinding ?? ticketBinding
+    if (!binding) {
+      return '缺少 Reviewer 启动绑定快照，禁止直接放行，请重新发起有效复核'
+    }
+    if (handle && !assignmentBinding && binding.reviewerAssignmentId && (
+      binding.reviewerAssignmentId !== handle.assignmentId || binding.reviewerGeneration !== handle.generation
+    )) {
+      return `Reviewer ${reviewerRow.id} 当前执行代次与绑定快照不符，禁止沿用过期绑定提交复核`
+    }
+    if (binding.targetTicketId !== target.id) {
+      return `复核绑定目标不一致：快照 ${binding.targetTicketId}，实际 ${target.id}`
+    }
+    if (reportedVersion !== binding.targetRequirementsVersion) {
+      return `复核声明需求版本 v${reportedVersion} 与启动绑定快照 v${binding.targetRequirementsVersion} 不符`
+    }
+    if (!binding.targetArtifactDigest?.trim()) {
+      return verdict === 'approved'
+        ? 'Reviewer 启动时目标尚无有效产物摘要，仅可预查，禁止直接批准后续产物，请重新发起复核'
+        : null
+    }
+    if (reportedDigest !== binding.targetArtifactDigest.trim()) {
+      return `复核声明产物摘要 ${reportedDigest} 与启动绑定快照 ${binding.targetArtifactDigest} 不符`
+    }
+    return null
   }
 
   private shouldPreserveExistingReview(target: TicketIndexRow, existing: StoredTicketReview | undefined, incoming: StoredTicketReview): boolean {
@@ -1107,6 +1185,8 @@ export class Domain {
     const review = this.store.getDoc<{
       targetTicketId?: string
       reviewerTicketId?: string | null
+      reviewerAssignmentId?: string | null
+      reviewerGeneration?: number
       requirementsVersion: number
       artifactDigest?: string | null
       verdict?: ReviewVerdict
@@ -1149,8 +1229,36 @@ export class Domain {
       ?? (row.accessMode !== 'live_read' ? this.workspaces?.currentCommit(effectiveDir) : undefined)
       ?? pending?.artifactDigest
       ?? null
+    let bindingStale = false
+    if (verdict === 'approved' && review.reviewerTicketId) {
+      const reviewerMeta = getTicketMeta(this.store, review.reviewerTicketId)
+      const requiresSnapshotBinding = Boolean(
+        review.reviewerAssignmentId || reviewerMeta.reviewTargetTicketId?.trim().toUpperCase() === row.id,
+      )
+      if (requiresSnapshotBinding) {
+        const revBinding = (review.reviewerAssignmentId && review.reviewerGeneration !== undefined
+          ? this.store.getDoc<ReviewBindingDoc>('review_binding_assignment', `${review.reviewerAssignmentId}:${review.reviewerGeneration}`)
+          : undefined)
+          ?? this.store.getDoc<ReviewBindingDoc>('review_binding', review.reviewerTicketId)
+        if (
+          !revBinding
+          || revBinding.targetTicketId !== row.id
+          || revBinding.targetRequirementsVersion !== row.requirementsVersion
+          || !revBinding.targetArtifactDigest?.trim()
+          || revBinding.targetArtifactDigest.trim() !== review.artifactDigest?.trim()
+          || (digest && revBinding.targetArtifactDigest.trim() !== digest)
+          || (review.reviewerAssignmentId && revBinding.reviewerAssignmentId && (
+            revBinding.reviewerAssignmentId !== review.reviewerAssignmentId
+            || revBinding.reviewerGeneration !== review.reviewerGeneration
+          ))
+        ) {
+          bindingStale = true
+        }
+      }
+    }
     if (
-      (verdict === 'approved' && (!Number.isSafeInteger(review.requirementsVersion) || !review.artifactDigest?.trim()))
+      bindingStale
+      || (verdict === 'approved' && (!Number.isSafeInteger(review.requirementsVersion) || !review.artifactDigest?.trim()))
       || review.requirementsVersion !== row.requirementsVersion
       || (digest && (!review.artifactDigest || review.artifactDigest !== digest))
     ) {
@@ -1698,6 +1806,9 @@ export class Domain {
     const ids = this.operation(input.opId, `submit:${workspaceDir}:${surface}:${clientSessionId}`, () => {
       const eventId = input.eventRef ? input.eventRef.replace(/^event:/, '') : key('message', input.opId)
       const event = input.eventRef ? this.getEventRecord(eventId) : undefined
+      if (input.eventRef && this.isEventRetracted(eventId)) {
+        throw new Error(`事件 ${input.eventRef} 已撤回，禁止建单`)
+      }
       if (input.eventRef && (event?.source !== 'event' || event.workspace !== workspaceDir)) {
         throw new Error('预查工单需要关联同目录的本机事件')
       }
@@ -2063,7 +2174,7 @@ export class Domain {
       if (boundTargetId) {
         const boundTarget = this.store.getTicketIndex(boundTargetId)
         if (boundTarget) {
-          this.store.saveDoc('review_binding', id, this.captureReviewBinding(boundTarget))
+          this.store.saveDoc('review_binding', id, this.captureReviewBinding(boundTarget, { reviewerTicketId: id }))
         }
       }
     }
@@ -2713,6 +2824,7 @@ export class Domain {
       if (handle.hostTurnId) {
         this.saveTurnRecord(assignmentId, handle.hostTurnId, savedHandle.requirementsVersion)
       }
+      this.advanceApprovedExternalInputs(row.id)
       return this.toAssignmentView(savedHandle)
     })
   }
@@ -2790,9 +2902,13 @@ export class Domain {
         if (row.stopTarget === 'cancelled') {
           this.finishAssessment(row, '')
           this.engine.stopTicket(row.coreId, '用户取消')
+          this.setManualPause(row.id, false)
         }
         this.store.updateTicketIndex({...row, status:row.stopTarget, stopTarget:null, launchAttemptId:null,
           activeAssignmentId:null, waitReason:null, updatedAt:this.now()})
+        if (row.stopTarget !== 'cancelled') {
+          this.advanceApprovedExternalInputs(row.id)
+        }
         return this.view(this.requireTicket(row.id))
       }
       if (limit) {
@@ -3569,13 +3685,44 @@ export class Domain {
     })
   }
 
+  private invalidateAmbiguousEvent(
+    eventId: string,
+    reason: string,
+    nextStatus: 'claimed_elsewhere' | 'dismissed' = 'claimed_elsewhere',
+  ): void {
+    const cleanId = eventId.startsWith('event:') ? eventId.slice('event:'.length) : eventId
+    if (!cleanId) return
+    const ambig = this.store.getDoc<AmbiguousEventDoc>('ambiguous_event', cleanId)
+    if (!ambig) return
+    const at = this.now()
+    if (ambig.status === 'pending' || ambig.status === 'deferred') {
+      this.store.saveDoc('ambiguous_event', cleanId, {
+        ...ambig,
+        status: nextStatus,
+        resolvedAt: at,
+      } satisfies AmbiguousEventDoc)
+    }
+    const att = this.store.getAttention(ambig.attentionId)
+    if (att && att.status === 'pending') {
+      this.store.saveAttention({
+        ...att,
+        status: 'withdrawn',
+        response: { allow: false, reply: reason },
+        resolvedAt: at,
+      })
+    }
+  }
+
   markEventRetracted(eventId: string, opId?: string): void {
     const cleanId = eventId.startsWith('event:') ? eventId.slice('event:'.length) : eventId
     if (!cleanId) return
-    this.store.saveDoc('retracted_event', cleanId, {
-      eventId: cleanId,
-      opId: opId ?? null,
-      retractedAt: this.now(),
+    this.store.atomic(() => {
+      this.store.saveDoc('retracted_event', cleanId, {
+        eventId: cleanId,
+        opId: opId ?? null,
+        retractedAt: this.now(),
+      })
+      this.invalidateAmbiguousEvent(cleanId, '来源事件已撤回，多义澄清已失效', 'dismissed')
     })
   }
 
@@ -3595,6 +3742,7 @@ export class Domain {
     const cleanId = eventId.startsWith('event:') ? eventId.slice('event:'.length) : eventId
     if (!cleanId) return false
     return this.store.atomic(() => {
+      if (this.isEventRetracted(cleanId)) return false
       if (this.store.getDoc('event_handled', cleanId)) return false
       this.store.saveDoc('event_handled', cleanId, { eventId: cleanId, handledBy, at: this.now() })
       const rec = this.getEventRecord(cleanId)
@@ -3603,6 +3751,9 @@ export class Domain {
         if (pending?.includes(cleanId)) {
           this.store.saveDoc('pending_events', rec.workspace, pending.filter(id => id !== cleanId))
         }
+      }
+      if (!handledBy.startsWith('ambiguous_')) {
+        this.invalidateAmbiguousEvent(cleanId, `事件已由 ${handledBy} 认领，原多义澄清失效`, 'claimed_elsewhere')
       }
       return true
     })
@@ -3773,8 +3924,9 @@ export class Domain {
     requiredText(input.text, 'text')
     const ref = parseThreadRef(input.thread)
     const normalizedThreadKey = threadKey(ref)
-    const resolvedWorkspace = input.workspace?.trim()
-      ? this.resolveSubmitWorkspace(input.workspace)
+    const workspaceExplicit = Boolean(input.workspace?.trim())
+    const resolvedWorkspace = workspaceExplicit
+      ? this.resolveSubmitWorkspace(input.workspace!)
       : NO_WORKSPACE_SCOPE
 
     return this.operation(input.opId, `ingest:${input.source}:${normalizedThreadKey}`, () => {
@@ -3812,6 +3964,7 @@ export class Domain {
       this.saveEventRecord({
         id: eventId,
         workspace: resolvedWorkspace,
+        workspaceExplicit,
         ...(precheckChannel ? {precheckChannel} : {}),
         source: 'event',
         summary: bounded(input.text),
@@ -3836,6 +3989,17 @@ export class Domain {
           .filter(cid => !ctxSet.has(cid))
           .map(cid => this.store.getTicketIndex(cid))
           .filter((row): row is TicketIndexRow => Boolean(row && row.status !== 'cancelled'))
+        if (workspaceExplicit && !isNoWorkspace(resolvedWorkspace)) {
+          const crossWs = activeNonContext.find(r => r.workspaceDir !== resolvedWorkspace)
+          if (crossWs) {
+            throw new Error(`订阅目标工单 ${crossWs.id} 工作区与事件工作区不符`)
+          }
+        } else if (activeNonContext.length > 1) {
+          const workspaces = new Set(activeNonContext.map(r => r.workspaceDir))
+          if (workspaces.size > 1) {
+            throw new Error('订阅目标跨越多个工作区，未明确指定事件工作区禁止路由')
+          }
+        }
         const nonHumanWriteConflict = !human && activeNonContext.some(r => r.accessMode !== 'live_read')
         if (
           !nonHumanWriteConflict
@@ -3859,6 +4023,7 @@ export class Domain {
             candidateTicketIds: activeNonContext.map(r => r.id),
             defaultTicketId: firstTicket.id,
             workspace: resolvedWorkspace,
+            workspaceExplicit,
             source: input.source.trim(),
             threadKey: normalizedThreadKey,
             threadRef: ref,
@@ -3891,7 +4056,7 @@ export class Domain {
               generation: firstTicket.activeGeneration,
               kind: 'approval',
               prompt: noticeText,
-              options: [...activeNonContext.map(r => `转入 ${r.id}`), '暂不处理'],
+              options: [...activeNonContext.map(r => `转入 ${r.id}`), '暂不处理', '忽略事件'],
               status: 'pending',
               response: null,
               createdAt: at,
@@ -3984,7 +4149,7 @@ export class Domain {
             const canResume = (waitingForThreads(row) || (human && ['completed', 'failed'].includes(row.status)))
               && core.ended?.by !== 'human'
               && !this.activeHandle(row)
-            if (human && !row.stopTarget && ['running', 'verifying', 'launching'].includes(row.status)) {
+            if (human && !row.stopTarget && ['queued', 'launching', 'running', 'waiting', 'paused', 'verifying'].includes(row.status) && !canResume) {
               const version = row.requirementsVersion + 1
               this.appendRequirement(row.id, { version, triggerId: trigger.id, mode: row.accessMode })
               this.store.updateTicketIndex({
@@ -4135,7 +4300,7 @@ export class Domain {
         }
         const pendingAttList = this.store.listAttentions(row.id).filter(a => a.status === 'pending')
         if (
-          this.hasPendingExternalInputs(row.id)
+          this.hasUnapprovedExternalInputs(row.id)
           || pendingAttList.some(a => a.assignmentId.startsWith('event-approval:'))
         ) {
           throw new Error(`工单 ${row.id} 存在未审批的外部输入或待澄清事件，请先通过 Attention 决议后再恢复`)
@@ -4147,10 +4312,15 @@ export class Domain {
         if (!targetRow) {
           throw new Error(`历史 AGY App 工单 ${row.id} 未通过迁移核对，无法恢复`)
         }
-        this.ensurePendingAssignmentForResume(core, '人工恢复工单')
-        saveTicketMeta(this.store, targetRow.id, { humanPriority: 1 })
+        this.setManualPause(targetRow.id, false)
+        const advanced = this.advanceApprovedExternalInputs(targetRow.id)
+        if (advanced.status === 'queued') {
+          return ticketId
+        }
+        this.ensurePendingAssignmentForResume(this.coreTicket(advanced), '人工恢复工单')
+        saveTicketMeta(this.store, advanced.id, { humanPriority: 1 })
         this.store.updateTicketIndex({
-          ...targetRow,
+          ...advanced,
           status: 'queued',
           waitReason: null,
           updatedAt: this.now(),
@@ -4168,7 +4338,7 @@ export class Domain {
         const target = action === 'cancel' ? 'cancelled' : 'paused'
         if (row.stopTarget === 'cancelled') return ticketId
         if (target === 'cancelled') {
-          this.store.deleteDoc('manual_pause_after_approve', row.id)
+          this.setManualPause(row.id, false)
           this.withdrawAllAttentions(row, 'withdrawn', false)
           const extItems = this.getPendingExternalInputs(row.id)
           if (extItems.some(i => i.status === 'pending' || i.status === 'approved_pending_stop')) {
@@ -4181,9 +4351,7 @@ export class Domain {
             )
           }
         } else {
-          if (row.status === 'pause_requested' && this.getPendingExternalInputs(row.id).some(i => i.status === 'approved_pending_stop')) {
-            this.store.saveDoc('manual_pause_after_approve', row.id, true)
-          }
+          this.setManualPause(row.id, true)
           this.withdrawAttention(row)
         }
         for (const child of listActiveChildren(this.store, row.id)) {
@@ -4252,7 +4420,7 @@ export class Domain {
         this.store.saveWorkerHandle({ ...handle, status: 'stopped', endedAt: this.now() })
         this.finishAssessment(row, '')
         this.engine.stopTicket(row.coreId, '用户取消')
-        this.store.deleteDoc('manual_pause_after_approve', row.id)
+        this.setManualPause(row.id, false)
         const extItems = this.getPendingExternalInputs(row.id)
         if (extItems.some(i => i.status === 'pending' || i.status === 'approved_pending_stop')) {
           const at = this.now()
@@ -4273,33 +4441,25 @@ export class Domain {
       }
       this.store.releaseLease(row.id, assignmentId)
       this.onGenerationEnded?.(assignmentId, generation)
-      const manualPause = Boolean(this.store.getDoc('manual_pause_after_approve', row.id))
-      this.store.deleteDoc('manual_pause_after_approve', row.id)
-      const approvedPending = target === 'paused' && !manualPause
-        ? this.getPendingExternalInputs(row.id).filter(i => i.status === 'approved_pending_stop')
-        : []
       this.store.updateTicketIndex({
         ...row,
         status: target,
-        activeAssignmentId: target === 'queued' || approvedPending.length > 0 ? null : row.activeAssignmentId,
+        activeAssignmentId: target === 'queued' ? null : row.activeAssignmentId,
         launchAttemptId: null,
         stopTarget: null,
         waitReason: null,
         updatedAt: this.now(),
       })
-      if (approvedPending.length > 0) {
-        const pausedRow = this.requireTicket(row.id)
-        if (!this.policy.revalidate(this.coreTicket(pausedRow).mandate)) {
+      if (target !== 'cancelled') {
+        try {
+          this.advanceApprovedExternalInputs(row.id)
+        } catch (err) {
+          const stoppedRow = this.requireTicket(row.id)
           this.store.updateTicketIndex({
-            ...pausedRow,
-            waitReason: `工单 ${pausedRow.id} 的 Mandate 已不再受当前 Policy 授权，保留暂停`,
+            ...stoppedRow,
+            waitReason: err instanceof Error ? err.message : String(err),
             updatedAt: this.now(),
           })
-          return this.view(this.requireTicket(row.id))
-        }
-        const releaseAt = this.now()
-        for (const item of approvedPending) {
-          this.releaseApprovedExternalInput(this.requireTicket(row.id), item, releaseAt)
         }
       }
       return this.view(this.requireTicket(row.id))
@@ -4455,6 +4615,20 @@ export class Domain {
     this.store.saveDoc('pending_external_inputs', ticketId, items)
   }
 
+  private isManuallyPaused(ticketId: string): boolean {
+    return Boolean(this.store.getDoc('manual_pause', ticketId))
+  }
+
+  private setManualPause(ticketId: string, paused: boolean): void {
+    if (paused) this.store.saveDoc('manual_pause', ticketId, { at: this.now() })
+    else this.store.deleteDoc('manual_pause', ticketId)
+  }
+
+  private hasUnapprovedExternalInputs(ticketId: string): boolean {
+    return this.getPendingExternalInputs(ticketId).some(item => item.status === 'pending')
+      || this.store.listAttentions(ticketId).some(a => a.status === 'pending' && a.assignmentId.startsWith('event-approval:'))
+  }
+
   private hasPendingExternalInputs(ticketId: string): boolean {
     return this.getPendingExternalInputs(ticketId).some(item => item.status === 'pending' || item.status === 'approved_pending_stop')
   }
@@ -4465,7 +4639,12 @@ export class Domain {
     )
   }
 
-  private releaseApprovedExternalInput(row: TicketIndexRow, item: PendingExternalInputDoc, at: string): TicketIndexRow {
+  private releaseApprovedExternalInput(
+    row: TicketIndexRow,
+    item: PendingExternalInputDoc,
+    at: string,
+    options?: { preserveActiveExecution?: boolean; keepPausedReason?: string | null },
+  ): TicketIndexRow {
     if (item.status === 'released') return row
     const core = this.coreTicket(row)
     if (!this.policy.revalidate(core.mandate)) {
@@ -4476,8 +4655,8 @@ export class Domain {
       throw new Error(`历史 AGY App 工单 ${row.id} 未通过迁移核对，无法恢复`)
     }
     const activeHandle = this.activeHandle(targetRow)
-    if (!activeHandle || ['completed', 'failed'].includes(targetRow.status)) {
-      this.ensurePendingAssignmentForResume(core, '人工批准外部事件恢复')
+    if (!options?.preserveActiveExecution && (!activeHandle || ['completed', 'failed'].includes(targetRow.status))) {
+      this.ensurePendingAssignmentForResume(this.coreTicket(targetRow), '人工批准外部事件恢复')
     }
     const localRef = localThread(targetRow.id)
     const localKey = threadKey(localRef)
@@ -4532,20 +4711,90 @@ export class Domain {
     this.savePendingExternalInputs(targetRow.id, updatedItems)
     this.store.deleteDoc('pending_review', targetRow.id)
     saveTicketMeta(this.store, targetRow.id, { humanPriority: 1 })
-    const updatedRow: TicketIndexRow = {
-      ...this.requireTicket(targetRow.id),
-      status: 'queued',
-      requirementsVersion: nextVersion,
-      activeAssignmentId: null,
-      launchAttemptId: null,
-      stopTarget: null,
-      waitReason: null,
-      summary: null,
-      latestReportId: null,
-      updatedAt: at,
-    }
+    const latestRow = this.requireTicket(targetRow.id)
+    const updatedRow: TicketIndexRow = options?.preserveActiveExecution
+      ? {
+          ...latestRow,
+          requirementsVersion: nextVersion,
+          ...(options.keepPausedReason !== undefined ? { waitReason: options.keepPausedReason } : {}),
+          updatedAt: at,
+        }
+      : {
+          ...latestRow,
+          status: 'queued',
+          requirementsVersion: nextVersion,
+          activeAssignmentId: null,
+          launchAttemptId: null,
+          stopTarget: null,
+          waitReason: null,
+          summary: null,
+          latestReportId: null,
+          updatedAt: at,
+        }
     this.store.updateTicketIndex(updatedRow)
     return updatedRow
+  }
+
+  private advanceApprovedExternalInputs(ticketId: string, at = this.now()): TicketIndexRow {
+    let row = this.requireTicket(ticketId)
+    const approved = this.getPendingExternalInputs(row.id).filter(item => item.status === 'approved_pending_stop')
+    if (approved.length === 0) return row
+    if (TERMINAL_STATUSES.has(row.status) || row.stopTarget === 'cancelled' || row.status === 'cancel_requested') {
+      return row
+    }
+    const core = this.coreTicket(row)
+    if (!this.policy.revalidate(core.mandate)) {
+      throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
+    }
+    if (row.status === 'pause_requested' || row.status === 'launching') {
+      this.store.updateTicketIndex({
+        ...row,
+        waitReason: row.waitReason ?? '已批准外部事件，等待当前操作稳定后自动纳管',
+        updatedAt: at,
+      })
+      return this.requireTicket(row.id)
+    }
+    if (row.status === 'verifying') {
+      if (!row.stopTarget) {
+        this.store.updateTicketIndex({
+          ...row,
+          status: 'pause_requested',
+          stopTarget: 'paused',
+          waitReason: '已批准新外部事件，停止当前验收轮以纳管新版本要求',
+          updatedAt: at,
+        })
+      }
+      return this.requireTicket(row.id)
+    }
+    const holdPaused = this.isManuallyPaused(row.id)
+      || Boolean(this.store.getDoc('takeover_review_pause', row.id))
+      || this.store.listAttentions(row.id).some(a => a.status === 'pending' && a.kind === 'takeover_review_conflict')
+    const activeHandle = this.activeHandle(row)
+    if (row.status === 'paused') {
+      if (holdPaused) {
+        for (const item of approved) {
+          row = this.releaseApprovedExternalInput(this.requireTicket(row.id), item, at, {
+            preserveActiveExecution: true,
+            keepPausedReason: '已批准外部事件，保持人工暂停等待显式恢复',
+          })
+        }
+        return row
+      }
+      for (const item of approved) {
+        row = this.releaseApprovedExternalInput(this.requireTicket(row.id), item, at)
+      }
+      return row
+    }
+    if (['running', 'waiting', 'queued', 'needs_reconcile'].includes(row.status)) {
+      const preserve = Boolean(activeHandle) || row.status !== 'queued'
+      for (const item of approved) {
+        row = this.releaseApprovedExternalInput(this.requireTicket(row.id), item, at, {
+          preserveActiveExecution: preserve,
+        })
+      }
+      return row
+    }
+    return row
   }
 
   private emitExternalEventApproval(
@@ -4907,7 +5156,7 @@ export class Domain {
               existingQueue.map(item => (item.id === targetExt.id ? { ...item, status: 'rejected' as const, decidedAt: at } : item)),
             )
           }
-          if (row.status === 'paused') {
+          if (row.status === 'paused' && !this.isManuallyPaused(row.id)) {
             this.store.updateTicketIndex({
               ...row,
               waitReason: '已拒绝外部事件恢复执行',
@@ -4916,26 +5165,19 @@ export class Domain {
           }
           return row.id
         }
-        this.store.deleteDoc('manual_pause_after_approve', row.id)
         const core = this.coreTicket(row)
         if (!this.policy.revalidate(core.mandate)) {
           throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
         }
         if (targetExt) {
-          if (['pause_requested', 'launching'].includes(row.status) || Boolean(this.activeHandle(row))) {
-            this.savePendingExternalInputs(
-              row.id,
-              existingQueue.map(item => (item.id === targetExt.id ? { ...item, status: 'approved_pending_stop' as const, decidedAt: at } : item)),
-            )
-            this.store.updateTicketIndex({
-              ...row,
-              waitReason: '已批准外部事件，等待旧执行静默后自动恢复',
-              updatedAt: at,
-            })
-          } else {
-            this.releaseApprovedExternalInput(row, targetExt, at)
-          }
-        } else if (row.status === 'paused') {
+          this.savePendingExternalInputs(
+            row.id,
+            existingQueue.map(item => (item.id === targetExt.id
+              ? { ...item, status: item.status === 'released' ? ('released' as const) : ('approved_pending_stop' as const), decidedAt: item.decidedAt ?? at }
+              : item)),
+          )
+          this.advanceApprovedExternalInputs(row.id, at)
+        } else if (row.status === 'paused' && !this.isManuallyPaused(row.id)) {
           this.ensurePendingAssignmentForResume(core, '人工批准外部事件恢复')
           saveTicketMeta(this.store, row.id, { humanPriority: 1 })
           this.store.updateTicketIndex({
@@ -4948,13 +5190,26 @@ export class Domain {
         return row.id
       }
       if (current.assignmentId.startsWith('ambiguous-event:')) {
-        if (typeof input.allow !== 'boolean') throw new Error('多义事件澄清需要明确 allow=true 或 allow=false')
         const eventId = current.assignmentId.slice('ambiguous-event:'.length)
         const ambig = this.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
-        if (!ambig || ambig.status !== 'pending') {
+        if (
+          !ambig
+          || (ambig.status !== 'pending' && ambig.status !== 'deferred')
+          || this.isEventRetracted(eventId)
+          || this.isEventHandled(eventId)
+        ) {
           throw new Error(`多义事件 ${eventRef(eventId)} 已处理或已失效`)
         }
-        if (!input.allow) {
+        const replyTrim = input.reply?.trim() ?? ''
+        const wantsDefer = !input.targetTicketId && (
+          replyTrim === '暂不处理'
+          || (input.allow === false && !replyTrim)
+        )
+        const wantsDismiss = replyTrim === '忽略事件' || (input.allow === false && !wantsDefer)
+        if (!wantsDefer && !wantsDismiss && typeof input.allow !== 'boolean') {
+          throw new Error('多义事件澄清需要明确 allow=true 或 allow=false')
+        }
+        if (wantsDefer || wantsDismiss) {
           if (input.callerChannel && (input.callerChannel.surface !== row.surface || input.callerChannel.clientSessionId !== row.clientSessionId)) {
             throw new Error(`无权在非当前持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 处理多义事件`)
           }
@@ -4962,7 +5217,24 @@ export class Domain {
           if (input.expectedRevision !== undefined && input.expectedRevision !== revNow) {
             throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，当前 ${revNow}），请刷新后重试`)
           }
-          const answerText = input.reply?.trim() || '暂不处理该多义事件'
+          if (wantsDefer) {
+            this.store.saveDoc('ambiguous_event', eventId, {
+              ...ambig,
+              status: 'deferred',
+              resolvedAt: null,
+            } satisfies AmbiguousEventDoc)
+            this.store.saveAttention({
+              ...current,
+              status: 'pending',
+              response: { allow: false, deferred: true, reply: '暂不处理' },
+              resolvedAt: null,
+            })
+            return row.id
+          }
+          if (!this.markEventHandled(eventId, 'ambiguous_dismissed')) {
+            throw new Error(`多义事件 ${eventRef(eventId)} 已处理或已失效`)
+          }
+          const answerText = replyTrim || '已明确忽略该多义事件'
           this.store.saveDoc('ambiguous_event', eventId, {
             ...ambig,
             status: 'dismissed',
@@ -4991,6 +5263,21 @@ export class Domain {
         if (this.isMigrationFrozen(targetRow.id)) {
           throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 正在执行体系迁移`)
         }
+        this.assertNotAssessment(targetRow.id)
+        if (this.trialFor(targetRow.id)) {
+          throw new Error(`多义事件路由失败：试修工单 ${targetRow.id} 不能接收多义事件`)
+        }
+        const defaultCandidate = this.store.getTicketIndex(ambig.defaultTicketId)
+        if (
+          (ambig.workspace && !isNoWorkspace(ambig.workspace) && targetRow.workspaceDir !== ambig.workspace)
+          || (defaultCandidate && targetRow.workspaceDir !== defaultCandidate.workspaceDir)
+        ) {
+          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 工作区与事件来源工作区不符`)
+        }
+        const liveThread = this.store.threads.get(ambig.threadKey)
+        if (!liveThread || !liveThread.subscriptions.includes(targetRow.coreId) || (liveThread.context ?? []).includes(targetRow.coreId)) {
+          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 当前未持有 ${ambig.threadKey} 的有效非上下文订阅`)
+        }
         if (input.callerChannel) {
           if (input.callerChannel.surface !== targetRow.surface || input.callerChannel.clientSessionId !== targetRow.clientSessionId) {
             throw new Error(`无权在非目标持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 路由多义事件至 ${targetRow.id}`)
@@ -5004,7 +5291,11 @@ export class Domain {
         if (!this.policy.revalidate(targetCore.mandate)) {
           throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 的 Mandate 授权已失效`)
         }
-        const answerText = input.reply?.trim() || `已确认路由至 ${targetRow.id}`
+        const needsExternalApproval = (ambig.external || !ambig.human) && targetRow.accessMode !== 'live_read'
+        if (!this.markEventHandled(eventId, needsExternalApproval ? `ambiguous_quarantined:${targetRow.id}` : `ambiguous_routed:${targetRow.id}`)) {
+          throw new Error(`多义事件 ${eventRef(eventId)} 已由其他路径认领，禁止重复处理`)
+        }
+        const answerText = replyTrim || `已确认路由至 ${targetRow.id}`
         this.store.saveDoc('ambiguous_event', eventId, {
           ...ambig,
           status: 'routed',
@@ -5017,7 +5308,7 @@ export class Domain {
           response: { allow: true, reply: answerText },
           resolvedAt: at,
         })
-        if ((ambig.external || !ambig.human) && targetRow.accessMode !== 'live_read') {
+        if (needsExternalApproval) {
           const attId = key('evt-att', targetRow.id, eventId)
           const existingQueue = this.getPendingExternalInputs(targetRow.id)
           if (!existingQueue.some(item => item.eventId === eventId)) {
@@ -5063,7 +5354,6 @@ export class Domain {
               updatedAt: at,
             })
           }
-          this.markEventHandled(eventId, `ambiguous_quarantined:${targetRow.id}`)
           return targetRow.id
         }
         const activeHandle = this.activeHandle(targetRow)
@@ -5096,7 +5386,7 @@ export class Domain {
           meta: { eventId, ambiguousRoutedTo: targetRow.id },
         }
         this.engine.receive(routedTrigger)
-        if (ambig.human && !targetRow.stopTarget && ['running', 'verifying', 'launching'].includes(targetRow.status)) {
+        if (ambig.human && !targetRow.stopTarget && ['queued', 'launching', 'running', 'waiting', 'paused', 'verifying'].includes(targetRow.status) && !canResume) {
           const version = targetRow.requirementsVersion + 1
           this.appendRequirement(targetRow.id, { version, triggerId: routedTrigger.id, mode: targetRow.accessMode })
           this.store.updateTicketIndex({
@@ -5118,7 +5408,6 @@ export class Domain {
             updatedAt: at,
           })
         }
-        this.markEventHandled(eventId, `ambiguous_routed:${targetRow.id}`)
         return targetRow.id
       }
       const handle = this.activeHandle(row)
@@ -5204,18 +5493,25 @@ export class Domain {
     } catch (error) {
       const freshAtt = this.store.getAttention(input.attentionId)
       if (freshAtt?.status === 'pending' && freshAtt.assignmentId.startsWith('ambiguous-event:')) {
-        const hostRow = this.store.getTicketIndex(freshAtt.ticketId)
-        const targetCandidate = input.targetTicketId ? this.store.getTicketIndex(input.targetTicketId.trim().toUpperCase()) : undefined
-        const notifyRow = targetCandidate ?? hostRow
-        if (notifyRow) {
-          const msg = error instanceof Error ? error.message : String(error)
-          this.store.enqueueOutbox({
-            id: key('ambig-route-err', freshAtt.id, msg, String(this.clockMs())),
-            channel: buildChannelRef({ surface: notifyRow.surface, clientSessionId: notifyRow.clientSessionId }, notifyRow.workspaceDir),
-            kind: 'notice',
-            ticketId: notifyRow.id,
-            text: `[多义事件路由提示] ${msg}（Attention ${freshAtt.id} 仍保留待处理）`,
-          }, true)
+        const ambigEventId = freshAtt.assignmentId.slice('ambiguous-event:'.length)
+        const ambigDoc = this.store.getDoc<AmbiguousEventDoc>('ambiguous_event', ambigEventId)
+        if (ambigDoc && (ambigDoc.status === 'pending' || ambigDoc.status === 'deferred') && !this.isEventHandled(ambigEventId) && !this.isEventRetracted(ambigEventId)) {
+          const hostRow = this.store.getTicketIndex(freshAtt.ticketId)
+          const targetCandidate = input.targetTicketId ? this.store.getTicketIndex(input.targetTicketId.trim().toUpperCase()) : undefined
+          const sameWorkspaceTarget = targetCandidate && (!ambigDoc.workspace || isNoWorkspace(ambigDoc.workspace) || targetCandidate.workspaceDir === ambigDoc.workspace)
+            ? targetCandidate
+            : undefined
+          const notifyRow = sameWorkspaceTarget ?? hostRow
+          if (notifyRow) {
+            const msg = error instanceof Error ? error.message : String(error)
+            this.store.enqueueOutbox({
+              id: key('ambig-route-err', freshAtt.id, msg, String(this.clockMs())),
+              channel: buildChannelRef({ surface: notifyRow.surface, clientSessionId: notifyRow.clientSessionId }, notifyRow.workspaceDir),
+              kind: 'notice',
+              ticketId: notifyRow.id,
+              text: `[多义事件路由提示] ${msg}（Attention ${freshAtt.id} 仍保留待处理）`,
+            }, true)
+          }
         }
       }
       throw error
@@ -5485,7 +5781,7 @@ export class Domain {
           reviewSubmissionError = `复核目标不匹配：预期 ${target.id}，实际 ${String(report.reviewVerdict.targetTicketId ?? '')}`
         } else {
           try {
-            parseReviewVerdict(report.reviewVerdict.verdict)
+            const verdict = parseReviewVerdict(report.reviewVerdict.verdict)
             const reportedVer = report.reviewVerdict.targetRequirementsVersion
             const reportedDigest = typeof report.reviewVerdict.targetArtifactDigest === 'string'
               ? report.reviewVerdict.targetArtifactDigest.trim()
@@ -5495,17 +5791,14 @@ export class Domain {
             } else if (!reportedDigest) {
               reviewSubmissionError = 'Reviewer 复核结论缺少有效的 targetArtifactDigest，禁止自动放行'
             } else {
-              const binding = this.store.getDoc<ReviewBindingDoc>('review_binding_assignment', `${handle.assignmentId}:${handle.generation}`)
-                ?? this.store.getDoc<ReviewBindingDoc>('review_binding', stillVerifying.id)
-              if (binding) {
-                if (binding.targetTicketId !== target.id) {
-                  reviewSubmissionError = `复核绑定目标不一致：快照 ${binding.targetTicketId}，实际 ${target.id}`
-                } else if (reportedVer !== binding.targetRequirementsVersion) {
-                  reviewSubmissionError = `复核声明需求版本 v${reportedVer} 与启动绑定快照 v${binding.targetRequirementsVersion} 不符`
-                } else if (binding.targetArtifactDigest && reportedDigest !== binding.targetArtifactDigest) {
-                  reviewSubmissionError = `复核声明产物摘要 ${reportedDigest} 与启动绑定快照 ${binding.targetArtifactDigest} 不符`
-                }
-              }
+              reviewSubmissionError = this.validateReviewBindingSubmission(
+                stillVerifying,
+                target,
+                verdict,
+                reportedVer,
+                reportedDigest,
+                handle,
+              )
             }
           } catch (err) {
             reviewSubmissionError = err instanceof Error ? err.message : String(err)
@@ -5827,31 +6120,41 @@ export class Domain {
         const verdict = parseReviewVerdict(report.reviewVerdict.verdict)
         const reviewedVersion = report.reviewVerdict.targetRequirementsVersion
         const reviewedDigest = report.reviewVerdict.targetArtifactDigest.trim()
-        const reviewSummary = report.reviewVerdict.summary?.trim() || finalSummary
-        this.saveReviewVerdictRecord(target, {
-          targetTicketId: target.id,
-          reviewerTicketId: fresh.id,
-          reviewerRole: fresh.role,
-          reviewerPool: resolveEffectiveExecutionPool(fresh.poolKey),
-          reviewerAssignmentId: currentHandle.assignmentId,
-          reviewerGeneration: currentHandle.generation,
-          requirementsVersion: reviewedVersion,
-          artifactDigest: reviewedDigest,
+        const bindingError = this.validateReviewBindingSubmission(
+          fresh,
+          target,
           verdict,
-          approved: verdict === 'approved',
-          summary: reviewSummary,
-          at,
-        })
-        if (verdict !== 'approved') {
-          const targetCore = this.coreTicket(target)
-          if (targetCore.channels[0]) {
-            this.store.enqueueOutbox({
-              id: key('review-verdict-notice', target.id, fresh.id, currentHandle.assignmentId, String(currentHandle.generation), verdict),
-              channel: targetCore.channels[0],
-              kind: 'notice',
-              ticketId: target.id,
-              text: `[复核结论:${verdict}] ${fresh.id} 对 ${target.id} 提交复核结论：${bounded(reviewSummary, 220)}`,
-            }, true)
+          reviewedVersion,
+          reviewedDigest,
+          currentHandle,
+        )
+        if (!bindingError) {
+          const reviewSummary = report.reviewVerdict.summary?.trim() || finalSummary
+          this.saveReviewVerdictRecord(target, {
+            targetTicketId: target.id,
+            reviewerTicketId: fresh.id,
+            reviewerRole: fresh.role,
+            reviewerPool: resolveEffectiveExecutionPool(fresh.poolKey),
+            reviewerAssignmentId: currentHandle.assignmentId,
+            reviewerGeneration: currentHandle.generation,
+            requirementsVersion: reviewedVersion,
+            artifactDigest: reviewedDigest,
+            verdict,
+            approved: verdict === 'approved',
+            summary: reviewSummary,
+            at,
+          })
+          if (verdict !== 'approved') {
+            const targetCore = this.coreTicket(target)
+            if (targetCore.channels[0]) {
+              this.store.enqueueOutbox({
+                id: key('review-verdict-notice', target.id, fresh.id, currentHandle.assignmentId, String(currentHandle.generation), verdict),
+                channel: targetCore.channels[0],
+                kind: 'notice',
+                ticketId: target.id,
+                text: `[复核结论:${verdict}] ${fresh.id} 对 ${target.id} 提交复核结论：${bounded(reviewSummary, 220)}`,
+              }, true)
+            }
           }
         }
       }
@@ -5891,6 +6194,11 @@ export class Domain {
       if (!targetMeta.reviewRequired) {
         throw new Error(`工单 ${target.id} 未启用 reviewRequired`)
       }
+      let recordedReviewerAssignmentId: string | null = null
+      let recordedReviewerGeneration: number | undefined
+      if (resolvedVerdict === 'approved' && !input.artifactDigest?.trim()) {
+        throw new Error('recordReviewVerdict 批准结论必须提供非空 artifactDigest')
+      }
       if (input.reviewerTicketId) {
         const reviewer = this.requireTicket(input.reviewerTicketId)
         const reviewerMeta = getTicketMeta(this.store, reviewer.id)
@@ -5901,8 +6209,29 @@ export class Domain {
         if (!isNoWorkspace(target.workspaceDir) && target.workspaceDir !== reviewer.workspaceDir && target.repoCommonDir !== reviewer.repoCommonDir) {
           throw new Error(`Reviewer ${reviewer.id} 与目标 ${target.id} 不属于同一工作区`)
         }
-        const binding = this.store.getDoc<ReviewBindingDoc>('review_binding', reviewer.id)
-        if (binding) {
+        const binding = (reviewer.activeAssignmentId
+          ? this.store.getDoc<ReviewBindingDoc>('review_binding_assignment', `${reviewer.activeAssignmentId}:${reviewer.activeGeneration}`)
+          : undefined)
+          ?? this.store.getDoc<ReviewBindingDoc>('review_binding', reviewer.id)
+        if (resolvedVerdict === 'approved') {
+          if (!binding) {
+            throw new Error(`Reviewer ${reviewer.id} 缺少启动绑定快照，禁止直接批准`)
+          }
+          if (binding.targetTicketId !== target.id) {
+            throw new Error(`Reviewer ${reviewer.id} 绑定目标不一致，拒绝登记`)
+          }
+          if (binding.targetRequirementsVersion !== input.requirementsVersion) {
+            throw new Error(`Reviewer ${reviewer.id} 绑定版本 v${binding.targetRequirementsVersion}，拒绝登记 v${input.requirementsVersion}`)
+          }
+          if (!binding.targetArtifactDigest?.trim()) {
+            throw new Error(`Reviewer ${reviewer.id} 绑定产物摘要为空，禁止直接批准后续产物`)
+          }
+          if (input.artifactDigest!.trim() !== binding.targetArtifactDigest.trim()) {
+            throw new Error(`Reviewer ${reviewer.id} 绑定产物摘要不符，拒绝登记`)
+          }
+          recordedReviewerAssignmentId = binding.reviewerAssignmentId ?? null
+          recordedReviewerGeneration = binding.reviewerGeneration
+        } else if (binding) {
           if (binding.targetRequirementsVersion !== input.requirementsVersion) {
             throw new Error(`Reviewer ${reviewer.id} 绑定版本 v${binding.targetRequirementsVersion}，拒绝登记 v${input.requirementsVersion}`)
           }
@@ -5914,6 +6243,8 @@ export class Domain {
       this.saveReviewVerdictRecord(target, {
         targetTicketId: target.id,
         reviewerTicketId: input.reviewerTicketId ?? null,
+        ...(recordedReviewerAssignmentId ? { reviewerAssignmentId: recordedReviewerAssignmentId } : {}),
+        ...(recordedReviewerGeneration !== undefined ? { reviewerGeneration: recordedReviewerGeneration } : {}),
         requirementsVersion: input.requirementsVersion,
         artifactDigest: input.artifactDigest ?? null,
         verdict: resolvedVerdict,
@@ -6233,6 +6564,7 @@ export class Domain {
         waitReason: null,
         updatedAt: this.now(),
       })
+      this.advanceApprovedExternalInputs(row.id)
       return this.view(this.requireTicket(row.id))
     })
   }
@@ -6268,12 +6600,16 @@ export class Domain {
     generation,
     reason,
     adapters = {},
+    beforeApplyInTx,
+    afterApplyInTx,
   }: {
     readonly ticketId: string
     readonly assignmentId: string
     readonly generation: number
     readonly reason: string
     readonly adapters?: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>
+    readonly beforeApplyInTx?: () => boolean
+    readonly afterApplyInTx?: (recoveredRow: TicketIndexRow) => void
   }): Promise<{ readonly applied: boolean; readonly reason?: string; readonly ticket?: TicketView }> {
     const initial = this.store.getTicketIndex(ticketId)
     if (!initial || initial.activeAssignmentId !== assignmentId || initial.activeGeneration !== generation) {
@@ -6313,6 +6649,9 @@ export class Domain {
       if (!this.canSafelyAutoRecoverRow(fresh, currentHandle) || !currentHandle) {
         return { applied: false, reason: '确认静默期间恢复门禁已失效' }
       }
+      if (beforeApplyInTx && !beforeApplyInTx()) {
+        return { applied: false, reason: '安全自动恢复预算已在事务内耗尽或失效' }
+      }
       this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'interrupted', 'Watchdog 安全自动恢复: ' + reason)
       this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
       this.store.releaseLease(fresh.id, currentHandle.assignmentId)
@@ -6325,7 +6664,9 @@ export class Domain {
         waitReason: 'Watchdog 安全自动恢复: ' + reason,
         updatedAt: this.now(),
       })
-      return { applied: true, ticket: this.view(this.requireTicket(fresh.id)) }
+      const recoveredRow = this.requireTicket(fresh.id)
+      afterApplyInTx?.(recoveredRow)
+      return { applied: true, ticket: this.view(recoveredRow) }
     })
   }
   private async prepareExecution(ctx: LaunchContext, row: TicketIndexRow): Promise<LaunchContext> {
@@ -6738,8 +7079,10 @@ export class Domain {
             } else {
               this.needsReconcile(row.id, reason, handle.assignmentId, handle.generation)
             }
-          } else if (adapter.capabilities && !adapter.capabilities.canSteerInFlight) {
-            const q = await (adapter.probeQuiescenceOnce?.(handle) ?? adapter.confirmQuiescence(handle))
+          } else if (!adapter.capabilities?.canSteerInFlight || adapter.probeQuiescenceOnce) {
+            const q = await (!adapter.capabilities?.canSteerInFlight
+              ? (adapter.probeQuiescenceOnce?.(handle) ?? adapter.confirmQuiescence(handle))
+              : adapter.probeQuiescenceOnce!(handle))
             const current = this.requireTicket(row.id)
             if (current.activeAssignmentId !== handle.assignmentId || current.activeGeneration !== handle.generation
               || current.status !== 'running') return
@@ -8245,7 +8588,7 @@ export class Domain {
         }
       }
 
-      if ((row.status === 'paused' && !opts.hadActiveRun && mig.originalStatus === 'paused') || waitingForThreads(row) || this.hasPendingExternalInputs(row.id)) {
+      if ((row.status === 'paused' && !opts.hadActiveRun && mig.originalStatus === 'paused') || waitingForThreads(row) || this.hasUnapprovedExternalInputs(row.id)) {
         this.store.deleteDoc('takeover_migration', row.id)
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
@@ -8254,6 +8597,9 @@ export class Domain {
           targetSessionId: mig.targetSessionId,
           allowCrossSurface: true,
         })
+        if (!this.hasUnapprovedExternalInputs(row.id)) {
+          this.advanceApprovedExternalInputs(row.id, at)
+        }
         return {
           ticketId: row.id,
           outcome: 'taken_over',
@@ -8352,6 +8698,7 @@ export class Domain {
         waitReason: `已从 ${mig.fromPool} 停稳迁移至 ${mig.targetPool}，等待目标池调度`,
         updatedAt: at,
       })
+      this.advanceApprovedExternalInputs(row.id, at)
       return {
         ticketId: row.id,
         outcome: 'taken_over',

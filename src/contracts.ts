@@ -295,7 +295,7 @@ export interface WorkerInput {
 
 export type WorkerInputIdentityMatch = 'match' | 'incomplete' | 'none'
 
-const ANCHORED_ENVELOPE_RE = /^\[sa-input\s+([^\n\]]+)\]\n\[(follow|event|note|attention_reply)(?:[ \t]+requirementsVersion=\d+)?(?:[ \t]+[^\n\]]*)?\]/
+const ANCHORED_ENVELOPE_RE = /^\[sa-input\s+([^\n\]]+)\]\n\[(follow|event|note|attention_reply)(?:[ \t]+requirementsVersion=\d+)?(?:[ \t]+[^\n\]]*)?\](?: |$)/
 
 function parseSaInputFields(rawParams: string): Record<string, string> {
   const record: Record<string, string> = {}
@@ -326,10 +326,24 @@ function parseAnchoredEnvelopeBlocks(text: string): {
     const match = ANCHORED_ENVELOPE_RE.exec(slice)
     if (match) {
       const record = parseSaInputFields(match[1]!)
+      const parsedLen = record.len !== undefined && /^\d+$/.test(record.len) ? Number(record.len) : null
+      const bodyStart = pos + match[0].length
+      if (parsedLen !== null) {
+        if (bodyStart + parsedLen > text.length) {
+          if (record.id) incompleteHeaders.push(record)
+          else truncatedWithoutId = true
+          break
+        }
+        if (record.id) tags.push(record)
+        const nextPos = bodyStart + parsedLen
+        if (text.slice(nextPos, nextPos + 2) === '\n\n' && text.slice(nextPos + 2).startsWith('[sa-input')) {
+          pos = nextPos + 2
+          continue
+        }
+        break
+      }
       if (record.id) tags.push(record)
-      const nextBoundary = text.indexOf('\n\n[sa-input', pos + match[0].length)
-      pos = nextBoundary >= 0 ? nextBoundary + 2 : -1
-      continue
+      break
     }
     const lineEnd = text.indexOf('\n', pos)
     const firstLine = lineEnd >= 0 ? text.slice(pos, lineEnd) : slice
@@ -337,13 +351,13 @@ function parseAnchoredEnvelopeBlocks(text: string): {
     if (closeBracket >= 0) {
       const fields = parseSaInputFields(firstLine.slice('[sa-input'.length, closeBracket))
       if (fields.id) incompleteHeaders.push(fields)
+      else truncatedWithoutId = true
     } else {
       const fields = parseSaInputFields(firstLine.slice('[sa-input'.length))
       if (fields.id) incompleteHeaders.push(fields)
       else truncatedWithoutId = true
     }
-    const nextBoundary = text.indexOf('\n\n[sa-input', pos + firstLine.length)
-    pos = nextBoundary >= 0 ? nextBoundary + 2 : -1
+    break
   }
   return { tags, incompleteHeaders, truncatedWithoutId }
 }
@@ -357,6 +371,7 @@ export function formatWorkerInputEnvelope(
   const metaParts = [
     `id=${item.id}`,
     `attempt=${item.attemptId}`,
+    `len=${item.text.length}`,
     ...(assignmentId ? [`assignment=${assignmentId}`] : []),
     ...(generation !== undefined ? [`gen=${generation}`] : []),
   ]

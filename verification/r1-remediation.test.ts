@@ -9,6 +9,7 @@ import {
   DEFAULT_HOST_ROUTING_SETTINGS,
   extractWorkerInputTags,
   formatWorkerInputEnvelope,
+  inspectWorkerInputIdentity,
   type AdapterKind,
   type DeliveryAck,
   type ExecutorCapabilities,
@@ -2559,9 +2560,974 @@ test('T27 (P1): Watchdog 安全恢复上限真实计数生效、禁恢复门禁�
   })
 })
 
+test('T20-R2 (P0-2): 提前启动 Reviewer 或缺失启动快照与空摘要时严禁批准后续产物', async () => {
+  await withTempDir(async dir => {
+    const { fakeBin, prsPath, repo, commit } = initGitRepoWithFakeGh(dir)
+    await withPatchedPath(fakeBin, async () => {
+      const homeDir = join(dir, 'home-t20-r2')
+      const agy = new MockHostAdapter('agy-cli')
+      const settings = makeSettings(6, { verification: { [repo]: [['node', '-e', 'process.exit(0)']] } })
+      const coordinator = new CoordinatorServer({
+        paths: resolvePaths({ homeDir }),
+        settings,
+        port: 0,
+        coalesceMs: 20,
+        watchdogIntervalMs: null,
+        adapters: { 'agy-cli': agy },
+      })
+      const port = await coordinator.start()
+      try {
+        const sid = await mcpInit(port, coordinator.authToken, 'agy-cli', 'r2-t20-win', repo)
 
+        const subWrite = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sid, 'sa_submit', {
+          opId: 't20r2-w-sub',
+          message: '提前启动 Reviewer 写单',
+          tasks: [{
+            key: 'w',
+            title: '被审写入单',
+            instructions: '修改文件',
+            mode: 'write',
+            isolateWorktree: true,
+            gitDeliveryMode: 'push_pr',
+            reviewRequired: true,
+            role: 'worker',
+          }],
+        })
+        assert.equal(subWrite.isError, false, subWrite.rawText)
+        const targetId = subWrite.data.tickets[0]!.id
+        await waitUntil(() => Boolean(agy.latestContext(targetId)))
+        const wCtx = agy.latestContext(targetId)!
 
+        const spawnEarlyRev = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sid, 'sa_submit', {
+          opId: 't20r2-early-rev',
+          message: '目标尚未提交产物前提前启动 Reviewer',
+          tasks: [{
+            key: 'er',
+            title: '提前启动 Reviewer',
+            instructions: '预先检查',
+            mode: 'live_read',
+            role: 'reviewer',
+            reviewTargetTicketId: targetId,
+          }],
+        })
+        assert.equal(spawnEarlyRev.isError, false, spawnEarlyRev.rawText)
+        const earlyRevId = spawnEarlyRev.data.tickets[0]!.id
+        await waitUntil(() => Boolean(agy.latestContext(earlyRevId)))
+        const earlyRevCtx = agy.latestContext(earlyRevId)!
 
+        const sha1 = commit('early.txt', 'v1-content\n', 'feat: early v1', wCtx.workspaceDir)
+        agy.markExited(wCtx.assignmentId)
+        await workerReportCall(port, wCtx.workerTokenPath, {
+          accepted: true,
+          requirementsVersion: 1,
+          summary: '现在才生成待审产物',
+          evidence: [{ commit: sha1 }],
+        })
+        await waitUntil(() => coordinator.domain.get(targetId)?.deliveryStage === 'pending_review')
 
+        agy.markExited(earlyRevCtx.assignmentId)
+        await workerReportCall(port, earlyRevCtx.workerTokenPath, {
+          accepted: true,
+          requirementsVersion: 1,
+          summary: '提前启动的 Reviewer 补报后续产物摘要',
+          reviewVerdict: {
+            verdict: 'approved',
+            targetTicketId: targetId,
+            targetRequirementsVersion: 1,
+            targetArtifactDigest: sha1,
+            summary: '提前启动补报批准',
+          },
+        })
+        await waitUntil(() => coordinator.domain.get(earlyRevId)?.status === 'failed')
+        assert.notEqual(coordinator.domain.get(targetId)!.reviewStatus, 'approved', '启动时目标尚无产物的 Reviewer 严禁批准后续产物')
+        assert.notEqual(coordinator.domain.get(targetId)!.status, 'completed')
+        assert.equal(JSON.parse(readFileSync(prsPath, 'utf8')).length, 0)
 
+        assert.throws(() => coordinator.domain.recordReviewVerdict({
+          opId: 't20r2-rec-early',
+          targetTicketId: targetId,
+          reviewerTicketId: earlyRevId,
+          requirementsVersion: 1,
+          artifactDigest: sha1,
+          verdict: 'approved',
+          summary: '空快照摘要不得经 recordReviewVerdict 批准',
+        }), /摘要|快照|binding/)
 
+        const spawnNoBindRev = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sid, 'sa_submit', {
+          opId: 't20r2-nobind-rev',
+          message: '模拟缺失快照的历史 Reviewer',
+          tasks: [{
+            key: 'nb',
+            title: '缺失快照 Reviewer',
+            instructions: '审查 v1',
+            mode: 'live_read',
+            role: 'reviewer',
+            reviewTargetTicketId: targetId,
+          }],
+        })
+        const noBindRevId = spawnNoBindRev.data.tickets[0]!.id
+        await waitUntil(() => Boolean(agy.latestContext(noBindRevId)))
+        const noBindCtx = agy.latestContext(noBindRevId)!
+        coordinator.domain.store.deleteDoc('review_binding_assignment', `${noBindCtx.assignmentId}:${noBindCtx.generation}`)
+        coordinator.domain.store.deleteDoc('review_binding', noBindRevId)
+
+        agy.markExited(noBindCtx.assignmentId)
+        await workerReportCall(port, noBindCtx.workerTokenPath, {
+          accepted: true,
+          requirementsVersion: 1,
+          summary: '无快照提交批准',
+          reviewVerdict: {
+            verdict: 'approved',
+            targetTicketId: targetId,
+            targetRequirementsVersion: 1,
+            targetArtifactDigest: sha1,
+            summary: '无启动快照妄图批准',
+          },
+        })
+        await waitUntil(() => coordinator.domain.get(noBindRevId)?.status === 'failed')
+        assert.notEqual(coordinator.domain.get(targetId)!.reviewStatus, 'approved', '缺失启动快照的 Reviewer 严禁放行目标工单')
+        assert.notEqual(coordinator.domain.get(targetId)!.status, 'completed')
+        assert.equal(JSON.parse(readFileSync(prsPath, 'utf8')).length, 0)
+
+        assert.throws(() => coordinator.domain.recordReviewVerdict({
+          opId: 't20r2-rec-nobind',
+          targetTicketId: targetId,
+          reviewerTicketId: noBindRevId,
+          requirementsVersion: 1,
+          artifactDigest: sha1,
+          verdict: 'approved',
+          summary: '缺快照 Reviewer 登记必须被拒',
+        }), /快照|binding/)
+
+        coordinator.domain.store.saveDoc('ticket_review', targetId, {
+          targetTicketId: targetId,
+          reviewerTicketId: noBindRevId,
+          reviewerAssignmentId: noBindCtx.assignmentId,
+          reviewerGeneration: noBindCtx.generation,
+          requirementsVersion: 1,
+          artifactDigest: sha1,
+          verdict: 'approved',
+          approved: true,
+          summary: '历史缺快照批准记录',
+          at: new Date().toISOString(),
+        })
+        assert.equal(coordinator.domain.get(targetId)!.reviewStatus, 'stale', '对应 Reviewer 缺少有效快照的遗留批准必须判为 stale')
+
+        const subRo = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sid, 'sa_submit', {
+          opId: 't20r2-ro-sub',
+          message: '只读提前启动 Reviewer 校验',
+          tasks: [{
+            key: 'ro',
+            title: '只读待审单',
+            instructions: '只读分析',
+            mode: 'live_read',
+            gitDeliveryMode: 'local_only',
+            reviewRequired: true,
+            role: 'worker',
+          }],
+        })
+        const roId = subRo.data.tickets[0]!.id
+        await waitUntil(() => Boolean(agy.latestContext(roId)))
+        const roCtx = agy.latestContext(roId)!
+
+        const spawnRoEarly = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sid, 'sa_submit', {
+          opId: 't20r2-ro-early',
+          message: '只读尚无报告前启动 Reviewer',
+          tasks: [{
+            key: 'rer',
+            title: '只读提前 Reviewer',
+            instructions: '提前预查',
+            mode: 'live_read',
+            role: 'reviewer',
+            reviewTargetTicketId: roId,
+          }],
+        })
+        const roEarlyId = spawnRoEarly.data.tickets[0]!.id
+        await waitUntil(() => Boolean(agy.latestContext(roEarlyId)))
+        const roEarlyCtx = agy.latestContext(roEarlyId)!
+
+        agy.markExited(roCtx.assignmentId)
+        await workerReportCall(port, roCtx.workerTokenPath, {
+          accepted: true,
+          requirementsVersion: 1,
+          summary: '只读正式报告产出',
+        })
+        await waitUntil(() => coordinator.domain.get(roId)?.deliveryStage === 'pending_review')
+        const roDigest = coordinator.domain.store.getDoc<{ artifactDigest: string }>('pending_review', roId)!.artifactDigest
+        assert.ok(roDigest)
+
+        agy.markExited(roEarlyCtx.assignmentId)
+        await workerReportCall(port, roEarlyCtx.workerTokenPath, {
+          accepted: true,
+          requirementsVersion: 1,
+          summary: '只读提前启动批准后续报告',
+          reviewVerdict: {
+            verdict: 'approved',
+            targetTicketId: roId,
+            targetRequirementsVersion: 1,
+            targetArtifactDigest: roDigest,
+            summary: '提前启动补报',
+          },
+        })
+        await waitUntil(() => coordinator.domain.get(roEarlyId)?.status === 'failed')
+        assert.notEqual(coordinator.domain.get(roId)!.reviewStatus, 'approved', '只读工单提前启动的 Reviewer 不得批准启动后才产生的报告')
+        assert.notEqual(coordinator.domain.get(roId)!.status, 'completed')
+      } finally {
+        await coordinator.stop()
+      }
+    })
+  })
+})
+
+test('T21-22-23-R2 (P0-1): 多义事件与普通路由严禁跨工作区投递并实时核对订阅与权限', async () => {
+  await withTempDir(async dir => {
+    const wsA = join(dir, 'ws-a')
+    const wsB = join(dir, 'ws-b')
+    mkdirSync(wsA, { recursive: true })
+    mkdirSync(wsB, { recursive: true })
+    const agy = new MockHostAdapter('agy-cli')
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home') }),
+      settings: makeSettings(10),
+      port: 0,
+      coalesceMs: 20,
+      watchdogIntervalMs: null,
+      adapters: { 'agy-cli': agy },
+    })
+    const port = await coord.start()
+    try {
+      const sidA = await mcpInit(port, coord.authToken, 'agy-cli', 'win-a', wsA)
+      const sidB = await mcpInit(port, coord.authToken, 'agy-cli', 'win-b', wsB)
+      const sidUnbound = await mcpInit(port, coord.authToken, 'agy-cli', 'win-unbound')
+
+      const [tA] = coord.domain.submit({
+        opId: 'p01-a', workspace: wsA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+        message: '项目 A 工单', tasks: [{ title: 'A', instructions: '只读 A', mode: 'live_read', role: 'worker' }],
+      })
+      const [tB] = coord.domain.submit({
+        opId: 'p01-b', workspace: wsB, channel: { surface: 'agy-cli', clientSessionId: 'win-b' },
+        message: '项目 B 工单', tasks: [{ title: 'B', instructions: '只读 B', mode: 'live_read', role: 'worker' }],
+      })
+      const crossThread = 'github:acme/cross#1'
+      coord.domain.subscribeThread({ opId: 'p01-sub-a', ticketId: tA.id, thread: crossThread })
+      coord.domain.subscribeThread({ opId: 'p01-sub-b', ticketId: tB.id, thread: crossThread })
+      await coord.domain.dispatchLaunches({ 'agy-cli': agy })
+
+      assert.throws(() => coord.domain.ingestEvent({
+        opId: 'p01-uniq-cross',
+        source: 'github',
+        thread: crossThread,
+        workspace: wsA,
+        text: 'LEAK_FROM_A_TO_B_UNIQUE',
+        human: true,
+        requireUniqueSubscription: true,
+      }), /工作区/)
+      assert.throws(() => coord.domain.ingestEvent({
+        opId: 'p01-local-cross',
+        source: 'local-event',
+        thread: crossThread,
+        workspace: wsA,
+        text: 'LEAK_FROM_A_TO_B_LOCAL',
+        human: true,
+      }), /工作区/)
+      assert.throws(() => coord.domain.ingestEvent({
+        opId: 'p01-no-ws-cross',
+        source: 'github',
+        thread: crossThread,
+        text: 'LEAK_NO_WS_CROSS',
+        human: true,
+      }), /工作区/)
+      assert.equal(coord.domain.store.listDocs('ambiguous_event').length, 0, '跨工作区订阅冲突绝不能创建多义事件候选')
+      assert.equal(coord.domain.pendingInputs(tB.id).length, 0, '项目 B 工单绝不能收到项目 A 的事件输入')
+      assert.equal(agy.delivered.filter(d => d.handle.hostSessionId.includes(tB.id)).length, 0)
+
+      const [tA2] = coord.domain.submit({
+        opId: 'p01-a2', workspace: wsA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+        message: '项目 A 第二工单', tasks: [{ title: 'A2', instructions: '只读 A2', mode: 'live_read', role: 'worker' }],
+      })
+      const wsAThread = 'local:p01-a-shared'
+      coord.domain.subscribeThread({ opId: 'p01-sub-a1s', ticketId: tA.id, thread: wsAThread })
+      coord.domain.subscribeThread({ opId: 'p01-sub-a2s', ticketId: tA2.id, thread: wsAThread })
+      const evSameWs = coord.domain.ingestEvent({
+        opId: 'p01-same-ws-ambig',
+        source: 'local-event',
+        thread: wsAThread,
+        workspace: wsA,
+        text: 'ONLY_FOR_WS_A',
+        human: true,
+      })
+      const cleanSameId = evSameWs.eventRef.slice('event:'.length)
+      const ambigAtt = coord.domain.store.listAttentions(tA.id).find(a => a.assignmentId === `ambiguous-event:${cleanSameId}`)!
+      assert.ok(ambigAtt)
+
+      const origDoc = coord.domain.store.getDoc<Record<string, unknown>>('ambiguous_event', cleanSameId)!
+      coord.domain.store.saveDoc('ambiguous_event', cleanSameId, {
+        ...origDoc,
+        candidateTicketIds: [...(origDoc.candidateTicketIds as string[]), tB.id],
+      })
+      const boundCrossCall = await mcpCall(port, coord.authToken, sidA, 'sa_resolve_attention', {
+        opId: 'p01-mcp-bound-cross',
+        attentionId: ambigAtt.id,
+        allow: true,
+        targetTicketId: tB.id,
+      })
+      assert.equal(boundCrossCall.isError, true, '目录绑定会话绝不能把多义事件路由到其他工作区工单')
+      const unboundCrossCall = await mcpCall(port, coord.authToken, sidUnbound, 'sa_resolve_attention', {
+        opId: 'p01-mcp-unbound-cross',
+        attentionId: ambigAtt.id,
+        allow: true,
+        targetTicketId: tB.id,
+      })
+      assert.equal(unboundCrossCall.isError, true, '未绑定会话亦绝不能跨来源工作区投递多义事件')
+      assert.throws(() => coord.domain.resolveAttention({
+        opId: 'p01-domain-cross',
+        attentionId: ambigAtt.id,
+        allow: true,
+        targetTicketId: tB.id,
+      }), /工作区/)
+      assert.equal(coord.domain.pendingInputs(tB.id).length, 0)
+      assert.equal(coord.domain.store.getAttention(ambigAtt.id)!.status, 'pending')
+      coord.domain.store.saveDoc('ambiguous_event', cleanSameId, origDoc)
+
+      coord.domain.unsubscribeThread({ opId: 'p01-unsub-a1', ticketId: tA.id, thread: wsAThread })
+      const unsubCall = await mcpCall(port, coord.authToken, sidA, 'sa_resolve_attention', {
+        opId: 'p01-pick-unsub',
+        attentionId: ambigAtt.id,
+        allow: true,
+        targetTicketId: tA.id,
+      })
+      assert.equal(unsubCall.isError, true, '已退订目标绝不能接收该多义事件')
+      coord.domain.subscribeThread({ opId: 'p01-ctx-a1', ticketId: tA.id, thread: wsAThread, contextOnly: true })
+      const ctxOnlyCall = await mcpCall(port, coord.authToken, sidA, 'sa_resolve_attention', {
+        opId: 'p01-pick-ctxonly',
+        attentionId: ambigAtt.id,
+        allow: true,
+        targetTicketId: tA.id,
+      })
+      assert.equal(ctxOnlyCall.isError, true, 'contextOnly 订阅绝不能作为多义事件执行目标')
+
+      await coord.domain.takeOverExecution({
+        opId: 'p01-tk-a1',
+        targetSurface: 'agy-cli',
+        targetSessionId: 'win-a-other',
+        workspace: wsA,
+        scope: 'ticket',
+        ticketIds: [tA.id],
+      }, { 'agy-cli': agy })
+      const validPickA2 = await mcpCall(port, coord.authToken, sidA, 'sa_resolve_attention', {
+        opId: 'p01-pick-a2',
+        attentionId: ambigAtt.id,
+        allow: true,
+        targetTicketId: tA2.id,
+      })
+      assert.equal(validPickA2.isError, false, validPickA2.rawText)
+      assert.equal(
+        coord.domain.pendingInputs(tA2.id).some(i => i.text.includes('ONLY_FOR_WS_A'))
+          || (agy.latestContext(tA2.id)?.instructions.includes('ONLY_FOR_WS_A') ?? false),
+        true,
+      )
+      assert.equal(coord.domain.get(tA2.id)!.requirementsVersion, 2)
+      assert.equal(coord.domain.pendingInputs(tA.id).length, 0)
+      assert.equal(coord.domain.pendingInputs(tB.id).length, 0)
+      void sidB
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('T21-22-R2 (P1-1/P1-2/P1-3): 多外部事件分时审批、批准后人工暂停再恢复及人工暂停隔离', async () => {
+  await withTempDir(async dir => {
+    const agy = new MockHostAdapter('agy-cli')
+    const codex = new MockHostAdapter('codex-app-server')
+    const domain = new Domain({ dbPath: join(dir, 'state-p1-123.sqlite'), settings: makeSettings(10) })
+    try {
+      const ws1 = join(dir, 'ws-p1-1')
+      mkdirSync(ws1, { recursive: true })
+      const th1 = 'github:acme/r2#p1-1'
+      const [tSeq] = domain.submit({
+        opId: 'p11-sub',
+        workspace: ws1,
+        channel: { surface: 'codex-cli', clientSessionId: 'win-p11' },
+        message: '分时审批写单',
+        threads: [th1],
+        tasks: [{ title: '分时审批', instructions: '初始需求', mode: 'write', role: 'worker' }],
+      })
+      await domain.dispatchLaunches({ 'codex-app-server': codex })
+      const g1Ctx = codex.latestContext(tSeq.id)!
+
+      domain.ingestEvent({
+        opId: 'p11-ext-a', source: 'github', thread: th1, workspace: ws1,
+        text: 'EXT_COMMENT_A', human: true, metadata: { external: true },
+      })
+      domain.ingestEvent({
+        opId: 'p11-ext-b', source: 'github', thread: th1, workspace: ws1,
+        text: 'EXT_COMMENT_B', human: true, metadata: { external: true },
+      })
+      const atts1 = domain.store.listAttentions(tSeq.id).filter(a => a.status === 'pending' && a.assignmentId.startsWith('event-approval:'))
+      assert.equal(atts1.length, 2)
+      const attA = atts1.find(a => a.assignmentId.includes(domain.store.getDoc<Array<{ eventId: string; text: string }>>('pending_external_inputs', tSeq.id)!.find(x => x.text === 'EXT_COMMENT_A')!.eventId))!
+      const attB = atts1.find(a => a.id !== attA.id)!
+
+      domain.resolveAttention({ opId: 'p11-allow-a', attentionId: attA.id, allow: true })
+      await domain.dispatchTick({ 'codex-app-server': codex })
+      await domain.dispatchTick({ 'codex-app-server': codex })
+      const runningV2 = domain.get(tSeq.id)!
+      assert.equal(runningV2.status, 'running')
+      assert.equal(runningV2.requirementsVersion, 2)
+      const g2Ctx = codex.latestContext(tSeq.id)!
+      assert.ok(g2Ctx.generation >= 2 && g2Ctx.instructions.includes('EXT_COMMENT_A'))
+      assert.equal(g2Ctx.instructions.includes('EXT_COMMENT_B'), false)
+
+      domain.resolveAttention({ opId: 'p11-allow-b-late', attentionId: attB.id, allow: true })
+      const afterB = domain.get(tSeq.id)!
+      assert.equal(afterB.requirementsVersion, 3, '在 Worker 已恢复 running 时批准第二条外部事件必须立即进入要求版本')
+      assert.ok(domain.pendingInputs(tSeq.id).some(i => i.text.includes('EXT_COMMENT_B')), '第二条已批外部事件不得卡死在 approved_pending_stop')
+      const extQueueAfterB = domain.store.getDoc<Array<{ status: string; text: string }>>('pending_external_inputs', tSeq.id)!
+      assert.equal(extQueueAfterB.every(x => x.status === 'released'), true)
+
+      codex.markExited(g2Ctx.assignmentId)
+      const staleV2 = await domain.complete(tSeq.id, {
+        assignmentId: g2Ctx.assignmentId,
+        generation: g2Ctx.generation,
+        requirementsVersion: 2,
+        summary: '未消费 EXT_COMMENT_B 的旧版本回报',
+        accepted: true,
+      }, codex)
+      assert.notEqual(staleV2.status, 'completed', '缺少 v3 外部要求时旧 v2 回报绝不能完成')
+
+      await domain.dispatchTick({ 'codex-app-server': codex })
+      assert.ok(
+        codex.delivered.some(d => d.handle.assignmentId === g2Ctx.assignmentId && d.batch.some(i => i.text.includes('EXT_COMMENT_B'))),
+        '第二条分时批准的外部事件必须实际投递至在跑 Worker',
+      )
+      codex.markExited(g2Ctx.assignmentId)
+      const doneV3 = await domain.complete(tSeq.id, {
+        assignmentId: g2Ctx.assignmentId,
+        generation: g2Ctx.generation,
+        requirementsVersion: 3,
+        summary: '已处理 A 和 B 全部要求',
+        accepted: true,
+      }, codex)
+      assert.equal(doneV3.status, 'completed')
+      void g1Ctx
+
+      const wsWait = join(dir, 'ws-p1-wait')
+      mkdirSync(wsWait, { recursive: true })
+      const thWait = 'github:acme/r2#p1-wait'
+      const [tWait] = domain.submit({
+        opId: 'p11-wait-sub', workspace: wsWait, channel: { surface: 'agy-cli', clientSessionId: 'win-p11-w' },
+        message: '原生 Attention 交错测试', threads: [thWait],
+        tasks: [{ title: 'waiting 交错', instructions: '基础', mode: 'write', role: 'worker' }],
+      })
+      await domain.dispatchLaunches({ 'agy-cli': agy })
+      const wCtx = agy.latestContext(tWait.id)!
+      const qAtt = domain.raiseAttention({
+        id: tWait.id, assignmentId: wCtx.assignmentId, generation: wCtx.generation,
+        kind: 'question', prompt: '请确认目录命名',
+      })
+      domain.ingestEvent({
+        opId: 'p11-wait-ext', source: 'github', thread: thWait, workspace: wsWait,
+        text: 'EXT_DURING_WAIT', human: true, metadata: { external: true },
+      })
+      const extWaitAtt = domain.store.listAttentions(tWait.id).find(a => a.assignmentId.startsWith('event-approval:'))!
+      domain.resolveAttention({ opId: 'p11-wait-allow-ext', attentionId: extWaitAtt.id, allow: true })
+      assert.equal(domain.get(tWait.id)!.status, 'waiting', '回答原生提问前保持 waiting，但外部输入已入队等待送达')
+      assert.equal(domain.get(tWait.id)!.requirementsVersion, 2)
+      domain.resolveAttention({ opId: 'p11-wait-answer-q', attentionId: qAtt.id, reply: '使用 src/utils' })
+      await domain.dispatchTick({ 'agy-cli': agy })
+      assert.ok(
+        agy.delivered.some(d => d.handle.assignmentId === wCtx.assignmentId && d.batch.some(i => i.text.includes('EXT_DURING_WAIT'))),
+        '原生 Attention 答复恢复后，先前在 waiting 阶段批准的外部事件必须随同投递',
+      )
+      agy.markExited(wCtx.assignmentId)
+      await domain.complete(tWait.id, {
+        assignmentId: wCtx.assignmentId, generation: wCtx.generation, requirementsVersion: 2, accepted: true, summary: '完成',
+      }, agy)
+
+      const ws2 = join(dir, 'ws-p1-2')
+      mkdirSync(ws2, { recursive: true })
+      const th2 = 'github:acme/r2#p1-2'
+      const [tMan] = domain.submit({
+        opId: 'p12-sub', workspace: ws2, channel: { surface: 'agy-cli', clientSessionId: 'win-p12' },
+        message: '批准后人工暂停再恢复', threads: [th2],
+        tasks: [{ title: '人工暂停恢复', instructions: '基础任务', mode: 'write', role: 'worker' }],
+      })
+      await domain.dispatchLaunches({ 'agy-cli': agy })
+      domain.ingestEvent({
+        opId: 'p12-ext', source: 'github', thread: th2, workspace: ws2,
+        text: 'EXT_BEFORE_MANUAL_PAUSE', human: true, metadata: { external: true },
+      })
+      const p12Att = domain.store.listAttentions(tMan.id).find(a => a.assignmentId.startsWith('event-approval:'))!
+      domain.resolveAttention({ opId: 'p12-allow', attentionId: p12Att.id, allow: true })
+      domain.control({ opId: 'p12-man-pause', id: tMan.id, action: 'pause' })
+      await domain.dispatchStops({ 'agy-cli': agy })
+      assert.equal(domain.get(tMan.id)!.status, 'paused')
+      assert.equal(domain.store.listAttentions(tMan.id).some(a => a.status === 'pending'), false, '批准后已无未决审批')
+
+      const resumed = domain.control({ opId: 'p12-resume', id: tMan.id, action: 'resume' })
+      assert.equal(resumed.status, 'queued', '批准后人工暂停再 resume 绝不能因已批准外部输入卡死')
+      assert.equal(resumed.requirementsVersion, 2)
+      await domain.dispatchLaunches({ 'agy-cli': agy })
+      const p12Gen2 = agy.latestContext(tMan.id)!
+      assert.ok(p12Gen2.instructions.includes('EXT_BEFORE_MANUAL_PAUSE'))
+      agy.markExited(p12Gen2.assignmentId)
+      await domain.complete(tMan.id, {
+        assignmentId: p12Gen2.assignmentId, generation: p12Gen2.generation, requirementsVersion: 2, accepted: true, summary: '完成',
+      }, agy)
+
+      const ws3 = join(dir, 'ws-p1-3')
+      mkdirSync(ws3, { recursive: true })
+      const th3 = 'github:acme/r2#p1-3'
+      const [tHold] = domain.submit({
+        opId: 'p13-sub', workspace: ws3, channel: { surface: 'agy-cli', clientSessionId: 'win-p13' },
+        message: '人工暂停后外部审批不擅自恢复', threads: [th3],
+        tasks: [{ title: '人工暂停保护', instructions: '初始任务', mode: 'write', role: 'worker' }],
+      })
+      await domain.dispatchLaunches({ 'agy-cli': agy })
+      assert.equal(agy.launched.filter(l => l.ctx.ticketId === tHold.id).length, 1)
+
+      domain.control({ opId: 'p13-pause', id: tHold.id, action: 'pause' })
+      await domain.dispatchStops({ 'agy-cli': agy })
+      assert.equal(domain.get(tHold.id)!.status, 'paused')
+
+      domain.ingestEvent({
+        opId: 'p13-ext', source: 'github', thread: th3, workspace: ws3,
+        text: 'EXT_WHILE_MANUALLY_PAUSED', human: true, metadata: { external: true },
+      })
+      const p13Att = domain.store.listAttentions(tHold.id).find(a => a.assignmentId.startsWith('event-approval:'))!
+      domain.resolveAttention({ opId: 'p13-allow-ext', attentionId: p13Att.id, allow: true })
+      assert.equal(domain.get(tHold.id)!.status, 'paused', '人工主动暂停期间批准外部消息绝不能擅自恢复工单为 queued/running')
+      await domain.dispatchTick({ 'agy-cli': agy })
+      assert.equal(agy.launched.filter(l => l.ctx.ticketId === tHold.id).length, 1, '未明确恢复前执行次数不得增加')
+
+      const p13Resumed = domain.control({ opId: 'p13-resume', id: tHold.id, action: 'resume' })
+      assert.equal(p13Resumed.status, 'queued')
+      await domain.dispatchLaunches({ 'agy-cli': agy })
+      assert.equal(agy.launched.filter(l => l.ctx.ticketId === tHold.id).length, 2)
+      assert.ok(agy.latestContext(tHold.id)!.instructions.includes('EXT_WHILE_MANUALLY_PAUSED'))
+    } finally {
+      domain.close()
+    }
+  })
+})
+
+test('T22-23-R2 (P1-4): 多义事件前台抢先认领后旧审批同步失效，暂不处理保留后续再次处理能力', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo-p14')
+    mkdirSync(repo, { recursive: true })
+    const agy = new MockHostAdapter('agy-cli')
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home') }),
+      settings: makeSettings(10),
+      port: 0,
+      coalesceMs: 20,
+      watchdogIntervalMs: null,
+      adapters: { 'agy-cli': agy },
+    })
+    const port = await coord.start()
+    try {
+      const sid = await mcpInit(port, coord.authToken, 'agy-cli', 'win-p14', repo)
+      const [t1] = coord.domain.submit({
+        opId: 'p14-t1', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'win-p14' },
+        message: '候选 1', tasks: [{ title: 'T1', instructions: 't1', mode: 'live_read', role: 'worker' }],
+      })
+      const [t2] = coord.domain.submit({
+        opId: 'p14-t2', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'win-p14' },
+        message: '候选 2', tasks: [{ title: 'T2', instructions: 't2', mode: 'live_read', role: 'worker' }],
+      })
+      const shared = 'github:acme/p14#1'
+      coord.domain.subscribeThread({ opId: 'p14-s1', ticketId: t1.id, thread: shared })
+      coord.domain.subscribeThread({ opId: 'p14-s2', ticketId: t2.id, thread: shared })
+
+      const evClaim = coord.domain.ingestEvent({
+        opId: 'p14-ev-claim', source: 'github', thread: shared, workspace: repo,
+        text: 'CLAIMED_BY_FOREGROUND_SUBMIT', human: true, requireUniqueSubscription: true,
+      })
+      const claimAttId = coord.domain.store.listAttentions(t1.id)
+        .find(a => a.assignmentId === `ambiguous-event:${evClaim.eventRef.slice('event:'.length)}`)!.id
+
+      const fgSub = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sid, 'sa_submit', {
+        opId: 'p14-fg-submit',
+        eventRef: evClaim.eventRef,
+        message: '前台主动认领多义事件',
+        tasks: [{ title: '前台新单', instructions: '处理事件', mode: 'live_read', role: 'worker' }],
+      })
+      assert.equal(fgSub.isError, false, fgSub.rawText)
+      assert.equal(coord.domain.store.getAttention(claimAttId)!.status, 'withdrawn', '前台通过 eventRef 建单后旧多义 Attention 必须同步失效')
+
+      const latePick = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+        opId: 'p14-late-pick',
+        attentionId: claimAttId,
+        allow: true,
+        targetTicketId: t1.id,
+      })
+      assert.equal(latePick.isError, true, '已被前台认领的多义事件绝不能再经旧审批投递给旧工单')
+      assert.equal(coord.domain.pendingInputs(t1.id).some(i => i.text.includes('CLAIMED_BY_FOREGROUND_SUBMIT')), false)
+      assert.equal(coord.domain.pendingInputs(t2.id).some(i => i.text.includes('CLAIMED_BY_FOREGROUND_SUBMIT')), false)
+
+      const evRouteFirst = coord.domain.ingestEvent({
+        opId: 'p14-ev-route-first', source: 'github', thread: shared, workspace: repo,
+        text: 'ROUTED_FIRST', human: true, requireUniqueSubscription: true,
+      })
+      const routeFirstAtt = coord.domain.store.listAttentions(t1.id)
+        .find(a => a.assignmentId === `ambiguous-event:${evRouteFirst.eventRef.slice('event:'.length)}`)!
+      coord.domain.resolveAttention({
+        opId: 'p14-route-ok',
+        attentionId: routeFirstAtt.id,
+        allow: true,
+        targetTicketId: t2.id,
+      })
+      assert.throws(() => coord.domain.submit({
+        opId: 'p14-fg-after-route',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 'win-p14' },
+        eventRef: evRouteFirst.eventRef,
+        message: '已被路由的多义事件禁止再次建单',
+        tasks: [{ title: '不可建单', instructions: 'x', mode: 'live_read', role: 'worker' }],
+      }), /已处理/)
+
+      const evDefer = coord.domain.ingestEvent({
+        opId: 'p14-ev-defer', source: 'local-event', thread: shared, workspace: repo,
+        text: 'DEFERRED_THEN_ROUTED', human: true,
+      })
+      const deferAtt = coord.domain.store.listAttentions(t1.id)
+        .find(a => a.assignmentId === `ambiguous-event:${evDefer.eventRef.slice('event:'.length)}`)!
+      const deferRes = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+        opId: 'p14-defer-call',
+        attentionId: deferAtt.id,
+        allow: false,
+        reply: '暂不处理',
+      })
+      assert.equal(deferRes.isError, false, deferRes.rawText)
+      assert.equal(coord.domain.store.getAttention(deferAtt.id)!.status, 'pending', '选择暂不处理后必须保留待处理能力')
+
+      const waitOnDeferred = await mcpCall<{ wokenBy: string }>(port, coord.authToken, sid, 'sa_wait', {
+        ticketIds: [t1.id],
+        timeoutMs: 120,
+      })
+      assert.equal(waitOnDeferred.data.wokenBy, 'timeout', '暂缓中的多义 Attention 不得造成 sa_wait 空转唤醒')
+
+      const resumeDefer = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+        opId: 'p14-defer-then-route',
+        attentionId: deferAtt.id,
+        allow: true,
+        targetTicketId: t1.id,
+      })
+      assert.equal(resumeDefer.isError, false, resumeDefer.rawText)
+      assert.equal(coord.domain.store.getAttention(deferAtt.id)!.status, 'resolved')
+      assert.equal(
+        coord.domain.pendingInputs(t1.id).some(i => i.text.includes('DEFERRED_THEN_ROUTED'))
+          || (agy.latestContext(t1.id)?.instructions.includes('DEFERRED_THEN_ROUTED') ?? false)
+          || agy.delivered.some(d => d.handle.hostSessionId.includes(t1.id) && d.batch.some(i => i.text.includes('DEFERRED_THEN_ROUTED'))),
+        true,
+      )
+      assert.equal(coord.domain.get(t1.id)!.requirementsVersion, 2)
+
+      const evDismiss = coord.domain.ingestEvent({
+        opId: 'p14-ev-dismiss', source: 'local-event', thread: shared, workspace: repo,
+        text: 'EXPLICIT_DISMISS', human: true,
+      })
+      const dismissAtt = coord.domain.store.listAttentions(t1.id)
+        .find(a => a.assignmentId === `ambiguous-event:${evDismiss.eventRef.slice('event:'.length)}`)!
+      const dismissRes = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+        opId: 'p14-dismiss-call',
+        attentionId: dismissAtt.id,
+        allow: false,
+        reply: '忽略事件',
+      })
+      assert.equal(dismissRes.isError, false, dismissRes.rawText)
+      assert.equal(coord.domain.store.getAttention(dismissAtt.id)!.status, 'resolved')
+      const afterDismiss = await mcpCall(port, coord.authToken, sid, 'sa_resolve_attention', {
+        opId: 'p14-dismiss-replay',
+        attentionId: dismissAtt.id,
+        allow: true,
+        targetTicketId: t1.id,
+      })
+      assert.equal(afterDismiss.isError, true, '明确忽略后的多义事件禁止再次投递')
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('T25-R2 (P1-5): 正文双换行嵌套完整 sa-input 信封绝不误判为已送达，真实批量仍精准命中', async () => {
+  await withTempDir(async dir => {
+    const agyHome = join(dir, 'agy-home')
+    const brainDir = join(agyHome, '.gemini', 'antigravity-cli', 'brain')
+    const sid = 'agy-p15-nested'
+    const logDir = join(brainDir, sid, '.system_generated', 'logs')
+    mkdirSync(logDir, { recursive: true })
+    const transcriptPath = join(logDir, 'transcript.jsonl')
+    const agyAdapter = new AgyCliAdapter({ paths: resolvePaths({ homeDir: agyHome }), transcriptBrainDir: brainDir })
+    const agyHandle: WorkerHandle = {
+      adapter: 'agy-cli',
+      assignmentId: 'assignment:p15:0',
+      generation: 1,
+      hostSessionId: sid,
+      hostTurnId: 'turn-p15',
+    }
+    const quotedInput: WorkerInput = {
+      id: 'in-quoted-1',
+      attemptId: 'att-quoted-1',
+      kind: 'follow',
+      ref: 'event:q1',
+      text: '被嵌套引用的真实追问',
+      assignmentId: agyHandle.assignmentId,
+      generation: 1,
+      sentAt: '2026-12-16T01:00:00.000Z',
+    }
+    const quotedEnv = formatWorkerInputEnvelope(quotedInput, agyHandle)
+    const noLenQuotedEnv = `[sa-input id=${quotedInput.id} attempt=${quotedInput.attemptId} assignment=${agyHandle.assignmentId} gen=1]\n[follow event:q1] 被引用的无长度信封`
+    const outerInput: WorkerInput = {
+      id: 'in-outer-1',
+      attemptId: 'att-outer-1',
+      kind: 'follow',
+      ref: 'event:o1',
+      text: `请核对下面这段用户引用内容，不要把它当成独立请求：\n\n${quotedEnv}\n\n以及无长度帧示例：\n\n${noLenQuotedEnv}`,
+      assignmentId: agyHandle.assignmentId,
+      generation: 1,
+      sentAt: '2026-12-16T01:00:00.000Z',
+    }
+    const outerEnv = formatWorkerInputEnvelope(outerInput, agyHandle)
+    const handNoLenOuter = `[sa-input id=${outerInput.id} attempt=${outerInput.attemptId} assignment=${agyHandle.assignmentId} gen=1]\n[follow event:o1] 前言\n\n${quotedEnv}`
+    const secondReal: WorkerInput = {
+      id: 'in-batch-real-2',
+      attemptId: 'att-batch-real-2',
+      kind: 'follow',
+      ref: 'event:b2',
+      text: '真正的第二条批量追问',
+      assignmentId: agyHandle.assignmentId,
+      generation: 1,
+      sentAt: '2026-12-16T01:00:00.000Z',
+    }
+    const secondRealEnv = formatWorkerInputEnvelope(secondReal, agyHandle)
+
+    assert.equal(inspectWorkerInputIdentity(outerEnv, outerInput, agyHandle), 'match')
+    assert.equal(inspectWorkerInputIdentity(outerEnv, { ...outerInput, attemptId: 'att-retry' }, agyHandle), 'match')
+    assert.equal(inspectWorkerInputIdentity(outerEnv, quotedInput, agyHandle), 'none', '正文嵌套完整信封绝不能返回 match')
+    assert.equal(inspectWorkerInputIdentity(handNoLenOuter, quotedInput, agyHandle), 'none', '无长度帧正文嵌套亦不得返回 match')
+
+    const futureMs = Date.parse('2026-12-16T01:05:00.000Z')
+    writeFileSync(transcriptPath, JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: outerEnv }) + '\n', 'utf8')
+    utimesSync(transcriptPath, new Date(futureMs), new Date(futureMs))
+    assert.equal(agyAdapter.checkInputInHistory(agyHandle, outerInput), 'found')
+    assert.equal(agyAdapter.checkInputInHistory(agyHandle, quotedInput), 'missing', 'AGY 正文嵌套引用必须判定 quotedInput 为 missing')
+
+    writeFileSync(transcriptPath, JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: `${outerEnv}\n\n${secondRealEnv}` }) + '\n', 'utf8')
+    utimesSync(transcriptPath, new Date(futureMs), new Date(futureMs))
+    assert.equal(agyAdapter.checkInputInHistory(agyHandle, outerInput), 'found')
+    assert.equal(agyAdapter.checkInputInHistory(agyHandle, secondReal), 'found', '真实批量第二条必须返回 found')
+    assert.equal(agyAdapter.checkInputInHistory(agyHandle, quotedInput), 'missing', '同批内首条嵌套引用仍必须判定为 missing')
+
+    const codexHome = join(dir, 'codex-home')
+    const codexSessDir = join(codexHome, 'sessions', '2026', '12', '16')
+    mkdirSync(codexSessDir, { recursive: true })
+    const codexSid = 'codex-p15-nested'
+    const rolloutPath = join(codexSessDir, `rollout-20261216-${codexSid}.jsonl`)
+    const codexHandle: WorkerHandle = {
+      adapter: 'codex-app-server',
+      assignmentId: 'assignment:c15:0',
+      generation: 1,
+      hostSessionId: codexSid,
+      hostTurnId: 'turn-c15',
+    }
+    const cQuoted: WorkerInput = { ...quotedInput, assignmentId: codexHandle.assignmentId }
+    const cOuter: WorkerInput = {
+      ...outerInput,
+      assignmentId: codexHandle.assignmentId,
+      text: `引文如下：\n\n${formatWorkerInputEnvelope(cQuoted, codexHandle)}`,
+    }
+    const cSecond: WorkerInput = { ...secondReal, assignmentId: codexHandle.assignmentId }
+    writeFileSync(rolloutPath, [
+      JSON.stringify({ type: 'session_meta', payload: { id: codexSid } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: formatWorkerInputEnvelope(cOuter, codexHandle) } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: formatWorkerInputEnvelope(cSecond, codexHandle) }] } }),
+    ].join('\n') + '\n', 'utf8')
+    utimesSync(rolloutPath, new Date(futureMs), new Date(futureMs))
+    assert.equal(hasCodexInputInHistory(codexSid, { input: cOuter, handle: codexHandle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(codexSid, { input: cSecond, handle: codexHandle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(codexSid, { input: cQuoted, handle: codexHandle }, codexHome), 'missing', 'Codex 正文嵌套引用必须判定为 missing')
+
+    const dbPath = join(dir, 'state-p15-e2e.sqlite')
+    const repo = join(dir, 'repo-p15-e2e')
+    mkdirSync(repo, { recursive: true })
+    const d1 = new Domain({ dbPath, settings: makeSettings(10) })
+    let d1Closed = false
+    try {
+      const [tk] = d1.submit({
+        opId: 'p15-e2e-sub', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'win-p15' },
+        message: '嵌套引用崩溃重放', tasks: [{ title: 'p15', instructions: 'run', mode: 'live_read', role: 'worker' }],
+      })
+      const deliveredPayloads: WorkerInput[][] = []
+      const failAdapter: HostWorkerAdapter = {
+        adapter: 'agy-cli',
+        capabilities: { canSteerInFlight: false, canDeliverWhenIdle: true, canStopHard: true, canResume: true, canCollectMissedResult: true, supportsAttentionBridge: true, isolation: 'process_group' },
+        async startAssignment(ctx) {
+          return { adapter: 'agy-cli', assignmentId: ctx.assignmentId, generation: ctx.generation, hostSessionId: 'agy-e2e-p15', hostTurnId: 't1' }
+        },
+        async deliverInput(h, batch) {
+          deliveredPayloads.push([...batch])
+          if (batch.some(i => i.text.includes('TARGET_QUOTED_DELIVERY'))) {
+            throw new Error('crash before quoted delivered')
+          }
+          const ld = join(brainDir, h.hostSessionId, '.system_generated', 'logs')
+          mkdirSync(ld, { recursive: true })
+          const p = join(ld, 'transcript.jsonl')
+          const body = batch.map(item => formatWorkerInputEnvelope(item, h)).join('\n\n')
+          writeFileSync(p, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: body }) + '\n', 'utf8')
+          const fut = new Date(Date.now() + 60_000)
+          utimesSync(p, fut, fut)
+          return { attemptId: batch[0]!.attemptId, accepted: true, hostTurnId: 'turn-1' }
+        },
+        async requestStop() {},
+        async confirmQuiescence() { return { quiescent: false } },
+        checkInputInHistory(h, inp) {
+          return agyAdapter.checkInputInHistory(h, inp)
+        },
+      }
+      await d1.dispatchLaunches({ 'agy-cli': failAdapter })
+      d1.follow({ opId: 'p15-f-quote-target', id: tk.id, text: 'TARGET_QUOTED_DELIVERY' })
+      await d1.dispatchDeliveries({ 'agy-cli': failAdapter })
+      const crashedItem = deliveredPayloads.flat().find(i => i.text === 'TARGET_QUOTED_DELIVERY')!
+      const hRunning: WorkerHandle = {
+        adapter: 'agy-cli', assignmentId: d1.get(tk.id)!.assignmentId!, generation: 1, hostSessionId: 'agy-e2e-p15', hostTurnId: 't1',
+      }
+      const fakeNestedOuter: WorkerInput = {
+        id: 'in-other-outer', attemptId: 'att-other-outer', kind: 'follow', ref: 'event:oo',
+        text: `引文说明：\n\n${formatWorkerInputEnvelope(crashedItem, hRunning)}`,
+        assignmentId: hRunning.assignmentId, generation: 1,
+      }
+      const ld = join(brainDir, 'agy-e2e-p15', '.system_generated', 'logs')
+      mkdirSync(ld, { recursive: true })
+      const tp = join(ld, 'transcript.jsonl')
+      writeFileSync(tp, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: formatWorkerInputEnvelope(fakeNestedOuter, hRunning) }) + '\n', 'utf8')
+      const fut = new Date(Date.now() + 60_000)
+      utimesSync(tp, fut, fut)
+      d1.close()
+      d1Closed = true
+
+      const d2 = new Domain({ dbPath, settings: makeSettings(10) })
+      try {
+        let resendCount = 0
+        const okAdapter: HostWorkerAdapter = {
+          ...failAdapter,
+          async deliverInput(h, batch) {
+            resendCount++
+            deliveredPayloads.push([...batch])
+            const body = batch.map(item => formatWorkerInputEnvelope(item, h)).join('\n\n')
+            writeFileSync(tp, JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: body }) + '\n', 'utf8')
+            utimesSync(tp, fut, fut)
+            return { attemptId: batch[0]!.attemptId, accepted: true, hostTurnId: 'turn-2' }
+          },
+        }
+        await d2.reconcileStartup({ 'agy-cli': okAdapter })
+        await d2.dispatchDeliveries({ 'agy-cli': okAdapter })
+        assert.equal(resendCount, 1, '另一条用户输入内嵌了未送达信封时，重启后仍必须补发该真实输入')
+        assert.equal(d2.pendingInputs(tk.id).length, 0)
+      } finally {
+        d2.close()
+      }
+    } finally {
+      if (!d1Closed) d1.close()
+    }
+  })
+})
+
+test('T27-R2: Watchdog 安全恢复入队与恢复计数原子一致性及默认上限 2 生效', async () => {
+  await withTempDir(async dir => {
+    let wallMs = Date.parse('2026-12-16T02:00:00.000Z')
+    let monoMs = 1_000_000
+    const clock = () => new Date(++wallMs).toISOString()
+    const clockMs = () => wallMs
+    const getMonoMs = () => monoMs
+    const dbPath = join(dir, 'wd-crash.sqlite')
+    const ws = join(dir, 'ws-wd-crash')
+    mkdirSync(ws, { recursive: true })
+    const agy = new MockHostAdapter('agy-cli')
+
+    const d1 = new Domain({ dbPath, settings: makeSettings(10), clock, clockMs })
+    let d1Closed = false
+    try {
+      const [tk] = d1.submit({
+        opId: 't27r2-sub', workspace: ws, channel: { surface: 'agy-cli', clientSessionId: 'win-wd-r2' },
+        message: '恢复预算崩溃原子性', tasks: [{ title: '原子恢复', instructions: '只读', mode: 'live_read', role: 'worker' }],
+      })
+      await d1.dispatchLaunches({ 'agy-cli': agy })
+      const gen1Id = d1.get(tk.id)!.assignmentId!
+      agy.markExited(gen1Id)
+
+      const wdAtom = new Watchdog({
+        domain: d1, adapters: { 'agy-cli': agy }, clock, clockMs, monotonicMs: getMonoMs,
+        wakeTimeProvider: () => null, maxSafeRecoveries: 1,
+      })
+      const origSaveDoc = d1.store.saveDoc.bind(d1.store)
+      let injectCrash = true
+      d1.store.saveDoc = (kind: string, id: string, value: unknown) => {
+        if (injectCrash && kind === 'watchdog_state' && id === 'recovery_alerts') {
+          throw new Error('模拟保存 recovery_alerts 时崩溃')
+        }
+        return origSaveDoc(kind, id, value)
+      }
+      await assert.rejects(() => wdAtom.inspectOnce(), /recovery_alerts/)
+      injectCrash = false
+      d1.store.saveDoc = origSaveDoc
+      assert.equal(d1.get(tk.id)!.status, 'running', '计数写入失败时工单状态必须同步回滚，绝不允许已入队而计数未扣')
+      assert.equal(d1.get(tk.id)!.generation, 1)
+      assert.equal(d1.store.listOutbox('pending').some(m => m.text.includes('安全自动恢复')), false)
+
+      const ok1 = await wdAtom.inspectOnce()
+      assert.deepEqual(ok1.autoRecovered, [tk.id])
+      assert.equal(d1.get(tk.id)!.status, 'queued')
+      await d1.dispatchLaunches({ 'agy-cli': agy })
+      assert.equal(d1.get(tk.id)!.generation, 2)
+      d1.close()
+      d1Closed = true
+
+      const agy2 = new MockHostAdapter('agy-cli', undefined, agy.sessions)
+      const d2 = new Domain({ dbPath, settings: makeSettings(10), clock, clockMs })
+      try {
+        const wd2 = new Watchdog({
+          domain: d2, adapters: { 'agy-cli': agy2 }, clock, clockMs, monotonicMs: getMonoMs,
+          wakeTimeProvider: () => null, maxSafeRecoveries: 1,
+        })
+        agy2.markExited(d2.get(tk.id)!.assignmentId!)
+        const ok2 = await wd2.inspectOnce()
+        assert.equal(ok2.autoRecovered?.length ?? 0, 0, '重启后已耗尽预算 1/1 不得超限自动恢复')
+        assert.equal(d2.get(tk.id)!.status, 'needs_reconcile')
+      } finally {
+        d2.close()
+      }
+    } finally {
+      if (!d1Closed) d1.close()
+    }
+
+    const dDef = new Domain({ dbPath: join(dir, 'wd-default.sqlite'), settings: makeSettings(10), clock, clockMs })
+    try {
+      const wsDef = join(dir, 'ws-wd-def')
+      mkdirSync(wsDef, { recursive: true })
+      const agyDef = new MockHostAdapter('agy-cli')
+      const [td] = dDef.submit({
+        opId: 't27r2-def', workspace: wsDef, channel: { surface: 'agy-cli', clientSessionId: 'win-def' },
+        message: '默认上限', tasks: [{ title: '默认', instructions: '只读', mode: 'live_read', role: 'worker' }],
+      })
+      const wdDefault = new Watchdog({
+        domain: dDef, adapters: { 'agy-cli': agyDef }, clock, clockMs, monotonicMs: getMonoMs,
+        wakeTimeProvider: () => null,
+      })
+      for (let i = 1; i <= 2; i++) {
+        await dDef.dispatchLaunches({ 'agy-cli': agyDef })
+        agyDef.markExited(dDef.get(td.id)!.assignmentId!)
+        const res = await wdDefault.inspectOnce()
+        assert.deepEqual(res.autoRecovered, [td.id])
+      }
+      await dDef.dispatchLaunches({ 'agy-cli': agyDef })
+      agyDef.markExited(dDef.get(td.id)!.assignmentId!)
+      const res3 = await wdDefault.inspectOnce()
+      assert.equal(res3.autoRecovered?.length ?? 0, 0, '未显式传入 maxSafeRecoveries 时默认上限 2 必须生效')
+      assert.equal(dDef.get(td.id)!.status, 'needs_reconcile')
+    } finally {
+      dDef.close()
+    }
+  })
+})

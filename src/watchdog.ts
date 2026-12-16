@@ -845,32 +845,40 @@ export class Watchdog {
           generation: handle.generation,
           reason: detected.reason,
           adapters: this.adapters,
+          beforeApplyInTx: () => {
+            const liveAlerts = this.getAlertMap()
+            const livePrev = liveAlerts[row.id]
+            const liveUsed = livePrev?.autoRecoveries ?? livePrev?.count ?? 0
+            return this.maxSafeRecoveries > 0 && liveUsed < this.maxSafeRecoveries
+          },
+          afterApplyInTx: latestRow => {
+            const alerts = this.getAlertMap()
+            const prev = alerts[row.id]
+            const nextCount = (prev?.autoRecoveries ?? prev?.count ?? 0) + 1
+            alerts[row.id] = {
+              fingerprint,
+              assignmentId: handle.assignmentId,
+              generation: handle.generation,
+              count: nextCount,
+              autoRecoveries: nextCount,
+              exhausted: false,
+              alertedAt: checkedAt,
+            }
+            this.saveAlertMap(alerts)
+            this.domain.store.enqueueOutbox({
+              id: key('watchdog-autorecover', row.id, handle.assignmentId, String(handle.generation)),
+              channel: {
+                source: 'local:' + latestRow.surface,
+                thread: latestRow.clientSessionId,
+                address: { surface: latestRow.surface, clientSessionId: latestRow.clientSessionId, workspace: latestRow.workspaceDir },
+              },
+              kind: 'notice',
+              ticketId: row.id,
+              text: `[Watchdog 安全自动恢复 (${nextCount}/${this.maxSafeRecoveries})] ${row.id} 异常 ${detected.anomaly}: ${detected.reason}，原执行已静默，已安全重新入队等待第 ${handle.generation + 1} 代执行`,
+            }, true)
+          },
         })
         if (autoRes.applied) {
-          const nextCount = usedAutoRecoveries + 1
-          const latestRow = this.domain.store.getTicketIndex(row.id) ?? row
-          const alerts = this.getAlertMap()
-          alerts[row.id] = {
-            fingerprint,
-            assignmentId: handle.assignmentId,
-            generation: handle.generation,
-            count: nextCount,
-            autoRecoveries: nextCount,
-            exhausted: false,
-            alertedAt: checkedAt,
-          }
-          this.saveAlertMap(alerts)
-          this.domain.store.enqueueOutbox({
-            id: key('watchdog-autorecover', row.id, handle.assignmentId, String(handle.generation)),
-            channel: {
-              source: 'local:' + latestRow.surface,
-              thread: latestRow.clientSessionId,
-              address: { surface: latestRow.surface, clientSessionId: latestRow.clientSessionId, workspace: latestRow.workspaceDir },
-            },
-            kind: 'notice',
-            ticketId: row.id,
-            text: `[Watchdog 安全自动恢复 (${nextCount}/${this.maxSafeRecoveries})] ${row.id} 异常 ${detected.anomaly}: ${detected.reason}，原执行已静默，已安全重新入队等待第 ${handle.generation + 1} 代执行`,
-          }, true)
           autoRecovered.push(row.id)
           recovered.push(row.id)
           reconciled.push({
@@ -888,14 +896,47 @@ export class Watchdog {
         }
       }
 
-      const current = this.domain.store.getTicketIndex(row.id)
-      const changed = current?.status !== row.status || current.updatedAt !== row.updatedAt
-        || current.activeAssignmentId !== handle.assignmentId || current.activeGeneration !== handle.generation
-      const cas = changed ? { applied: false, ticket: this.domain.get(row.id) } : this.requestReconcile({
-        ticketId: row.id,
-        assignmentId: handle.assignmentId,
-        generation: handle.generation,
-        reason: detected.reason,
+      const cas = this.domain.store.atomic(() => {
+        const current = this.domain.store.getTicketIndex(row.id)
+        const changed = current?.status !== row.status || current.updatedAt !== row.updatedAt
+          || current.activeAssignmentId !== handle.assignmentId || current.activeGeneration !== handle.generation
+        const res = changed ? { applied: false, ticket: this.domain.get(row.id) } : this.requestReconcile({
+          ticketId: row.id,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          reason: detected.reason,
+        })
+        if (res.applied) {
+          const alerts = this.getAlertMap()
+          const prev = alerts[row.id]
+          const prevAuto = prev?.autoRecoveries ?? prev?.count ?? 0
+          const latestRow = this.domain.store.getTicketIndex(row.id) ?? row
+          const hitLimit = this.maxSafeRecoveries > 0 && prevAuto >= this.maxSafeRecoveries
+          if (hitLimit && !prev?.exhausted) {
+            this.domain.store.enqueueOutbox({
+              id: key('watchdog-limit', row.id, handle.assignmentId, String(handle.generation)),
+              channel: {
+                source: 'local:' + latestRow.surface,
+                thread: latestRow.clientSessionId,
+                address: { surface: latestRow.surface, clientSessionId: latestRow.clientSessionId, workspace: latestRow.workspaceDir },
+              },
+              kind: 'notice',
+              ticketId: row.id,
+              text: `[Watchdog 安全恢复已达上限 (${prevAuto}/${this.maxSafeRecoveries})] ${row.id} 异常 ${detected.anomaly}: ${detected.reason}，请人工核查现场后通过 reconcile 或 sa_control 重试或取消`,
+            }, true)
+          }
+          alerts[row.id] = {
+            fingerprint,
+            assignmentId: handle.assignmentId,
+            generation: handle.generation,
+            count: (prev?.count ?? 0) + 1,
+            autoRecoveries: prevAuto,
+            exhausted: Boolean(prev?.exhausted) || hitLimit,
+            alertedAt: checkedAt,
+          }
+          this.saveAlertMap(alerts)
+        }
+        return res
       })
       reconciled.push({
         ticketId: row.id,
@@ -907,37 +948,6 @@ export class Watchdog {
         applied: cas.applied,
         statusAfter: cas.ticket?.status ?? null,
       })
-
-      if (cas.applied) {
-        const alerts = this.getAlertMap()
-        const prev = alerts[row.id]
-        const prevAuto = prev?.autoRecoveries ?? prev?.count ?? 0
-        const latestRow = this.domain.store.getTicketIndex(row.id) ?? row
-        const hitLimit = this.maxSafeRecoveries > 0 && prevAuto >= this.maxSafeRecoveries
-        if (hitLimit && !prev?.exhausted) {
-          this.domain.store.enqueueOutbox({
-            id: key('watchdog-limit', row.id, handle.assignmentId, String(handle.generation)),
-            channel: {
-              source: 'local:' + latestRow.surface,
-              thread: latestRow.clientSessionId,
-              address: { surface: latestRow.surface, clientSessionId: latestRow.clientSessionId, workspace: latestRow.workspaceDir },
-            },
-            kind: 'notice',
-            ticketId: row.id,
-            text: `[Watchdog 安全恢复已达上限 (${prevAuto}/${this.maxSafeRecoveries})] ${row.id} 异常 ${detected.anomaly}: ${detected.reason}，请人工核查现场后通过 reconcile 或 sa_control 重试或取消`,
-          }, true)
-        }
-        alerts[row.id] = {
-          fingerprint,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          count: (prev?.count ?? 0) + 1,
-          autoRecoveries: prevAuto,
-          exhausted: Boolean(prev?.exhausted) || hitLimit,
-          alertedAt: checkedAt,
-        }
-        this.saveAlertMap(alerts)
-      }
 
       if (cas.applied && row.role !== 'watchdog') {
         const currentPool = this.domain.store.getTicketIndex(row.id)?.poolKey ?? row.poolKey
