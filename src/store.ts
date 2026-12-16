@@ -541,8 +541,9 @@ export class Store implements Repositories {
   }) {
     return this.atomic(() => {
       const ticket = this.getTicketIndex(input.ticketId)
-      if (!ticket || !input.targetSessionId.trim() || this.isKnownWorkerHostSessionId(input.targetSessionId)) {
-        throw new Error('前台入口、会话或目录不匹配')
+      const targetSessionId = input.targetSessionId.trim()
+      if (!ticket || !targetSessionId || this.isKnownWorkerHostSessionId(targetSessionId)) {
+        throw new Error('前台入口或目标会话无效')
       }
       if (!input.allowCrossSurface && ticket.surface !== input.targetSurface) {
         throw new Error('未授权跨入口接管')
@@ -560,12 +561,12 @@ export class Store implements Repositories {
         workspace: ticket.workspaceDir,
       }).filter(item => item.ticketId === ticket.coreId || item.ticketId === ticket.id)
       this.db.prepare('UPDATE sa_ticket_index SET surface=?, pool_key=?, client_session_id=?, updated_at=? WHERE id=?')
-        .run(input.targetSurface, input.targetPool, input.targetSessionId, this.now(), ticket.id)
+        .run(input.targetSurface, input.targetPool, targetSessionId, this.now(), ticket.id)
       this.saveDoc('foreground_revision', ticket.id, next)
       this.saveDoc('foreground_change', ticket.id + ':' + next, {
         at: this.now(),
         from: ticket.clientSessionId,
-        to: input.targetSessionId,
+        to: targetSessionId,
         fromSurface: ticket.surface,
         surface: input.targetSurface,
         fromPool: ticket.poolKey,
@@ -578,14 +579,14 @@ export class Store implements Repositories {
         const channel = {
           ...item.channel,
           source: toSource,
-          thread: input.targetSessionId,
+          thread: targetSessionId,
           address: {
             ...item.channel.address,
             surface: input.targetSurface,
-            clientSessionId: input.targetSessionId,
+            clientSessionId: targetSessionId,
           },
         }
-        update.run(toSource, input.targetSessionId, JSON.stringify(channel), this.now(), item.id)
+        update.run(toSource, targetSessionId, JSON.stringify(channel), this.now(), item.id)
       }
       return { revision: next, moved: pending.map(item => item.id) }
     })

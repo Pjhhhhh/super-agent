@@ -236,7 +236,6 @@ test('W5-16 项目决定跨入口召回与来源溯源、冲突保留差异、�
       await waitUntil(() => Boolean(agy.latestContext(tid)))
       const ctx1 = agy.latestContext(tid)!
 
-      // 1. AGY App 记录项目决定(project)、候选(propose)、以及私有会话(session)
       const recProj = await mcpCall(port, coordinator.authToken, sidApp, 'sa_memory', {
         action: 'record',
         scope: 'project',
@@ -268,7 +267,6 @@ test('W5-16 项目决定跨入口召回与来源溯源、冲突保留差异、�
       })
       assert.equal(recPriv.isError, false)
 
-      // 2. Codex CLI 跨入口查询同一项目决定：可见项目决定且保留来源入口与 ticket，不可见候选和私有会话
       const recallCodex = await mcpCall<{
         items: Array<{
           topic: string
@@ -294,14 +292,12 @@ test('W5-16 项目决定跨入口召回与来源溯源、冲突保留差异、�
       })
       assert.equal(recallPrivCodex.data.items.length, 0, '其他入口绝不能读取原会话私有决定')
 
-      // 其他工作区完全不可见
       const recallOtherWs = await mcpCall<{ items: unknown[] }>(port, coordinator.authToken, sidOtherWs, 'sa_memory', {
         action: 'recall',
         scope: 'project',
       })
       assert.equal(recallOtherWs.data.items.length, 0)
 
-      // 3. Codex 跨入口更正项目决定 -> recall 保留 conflictDiff 供人工核对
       const corrCodex = await mcpCall(port, coordinator.authToken, sidCodex, 'sa_memory', {
         action: 'correct',
         scope: 'project',
@@ -329,10 +325,8 @@ test('W5-16 项目决定跨入口召回与来源溯源、冲突保留差异、�
       assert.equal(recallAfter.data.items[0]!.conflictDiff?.previousText, '必须先通过 typecheck && verify:isolated')
       assert.equal(recallAfter.data.items[0]!.conflictDiff?.currentSurface, 'codex-cli')
 
-      // Worker 提示词绝不能注入无关私聊/项目私有笔记
       assert.equal(ctx1.instructions.includes('PRIVATE-SESSION-SECRET-NOTE'), false)
 
-      // 4. Worker 完成后通过 sa_read checkpoint:<id> 恢复完整工单事实；跨目录被拒
       agy.markExited(ctx1.assignmentId)
       await workerReportCall(port, ctx1.workerTokenPath, {
         accepted: true,
@@ -352,7 +346,6 @@ test('W5-16 项目决定跨入口召回与来源溯源、冲突保留差异、�
       const crossWsCk = await mcpCall(port, coordinator.authToken, sidOtherWs, 'sa_read', { ref: `checkpoint:${tid}` })
       assert.equal(crossWsCk.isError, true, '其他项目禁止读取工单 checkpoint 事实')
 
-      // 5. callDecisionMemory direct: revoke 后不再进入默认召回
       const revoked = callDecisionMemory(coordinator.domain, { workspace: ws1, channel: { surface: 'codex-cli', clientSessionId: 'codex-mem-win' } }, {
         action: 'revoke',
         scope: 'project',
@@ -385,11 +378,9 @@ test('W5-17 前台离线按事件驱动唯一逻辑 Router：确定性零调用�
     const adapters = { 'agy-cli': agyAdapter, 'codex-app-server': codexAdapter, 'agy-app': appAdapter }
 
     try {
-      // 1. 无事件期间零模型调用
       await domain.dispatchTick(adapters)
       assert.equal(agyAdapter.launched.length + codexAdapter.launched.length + appAdapter.launched.length, 0)
 
-      // 2. 唯一订阅确定性事件直接 Fast Path 续办（零 Router LLM 调用），并加锁 event_handled
       const [worker] = domain.submit({
         opId: 'r17-worker',
         workspace: ws,
@@ -418,7 +409,6 @@ test('W5-17 前台离线按事件驱动唯一逻辑 Router：确定性零调用�
       assert.equal(fastEvt.route, 'fast_path_direct')
       const cleanEvtId = fastEvt.eventRef.slice('event:'.length)
       assert.equal(domain.isEventHandled(cleanEvtId), true)
-      // 已在 Fast Path 处理的事件不得再被前台重复建单
       assert.throws(() => domain.submit({
         opId: 'r17-dup-submit',
         workspace: ws,
@@ -429,7 +419,6 @@ test('W5-17 前台离线按事件驱动唯一逻辑 Router：确定性零调用�
       }), /已交给订阅工单|已处理/)
       assert.equal(agyAdapter.launched.length + codexAdapter.launched.length + appAdapter.launched.length, launchedBeforeFast)
 
-      // 3. 离线外部写入事件无人类授权 (needsApproval)：生成可恢复 AttentionRecord，重开后可处理
       const unauthEvt = domain.ingestEvent({
         opId: 'r17-ext-unauth',
         source: 'github',
@@ -444,7 +433,6 @@ test('W5-17 前台离线按事件驱动唯一逻辑 Router：确定性零调用�
       assert.equal(domain.get(worker.id)!.status, 'paused')
       const pendingExtAtt = domain.store.getPendingAttentionForTicket(worker.id)
       assert.ok(pendingExtAtt, '无授权外部事件应创建持久化可恢复 Attention')
-      // 重开新会话也能审批恢复该事件并完成续跑释放写租约
       domain.resolveAttention({ opId: 'r17-ext-allow', attentionId: pendingExtAtt!.id, allow: true })
       assert.equal(domain.get(worker.id)!.status, 'queued')
       await domain.dispatchTick(adapters)
@@ -461,7 +449,6 @@ test('W5-17 前台离线按事件驱动唯一逻辑 Router：确定性零调用�
       }, codexAdapter)
       assert.equal(domain.get(worker.id)!.status, 'completed')
 
-      // 4. 离线 Slow Path 事件（defaultSurface='agy-app'，但真实执行必须进 agy-cli 池，绝不进 agy-app！）
       const slowEvt = domain.ingestEvent({
         opId: 'r17-offline-slow',
         source: 'github',
@@ -480,7 +467,6 @@ test('W5-17 前台离线按事件驱动唯一逻辑 Router：确定性零调用�
       assert.equal(routerTicket!.mode, 'live_read')
       const rCtx = agyAdapter.latestContext(routerTicket!.id)!
       assert.ok(rCtx)
-      // 模拟 Router 在评估阶段失败/限流退回 -> 原事件应回队列保留，不标记 event_handled
       agyAdapter.markExited(rCtx.assignmentId)
       await domain.complete(routerTicket!.id, {
         assignmentId: rCtx.assignmentId,
@@ -493,7 +479,6 @@ test('W5-17 前台离线按事件驱动唯一逻辑 Router：确定性零调用�
       assert.equal(domain.isEventHandled(slowEvtId), false, '评估未完成时不应错误标记事件已处理')
       assert.ok((domain.store.getDoc<string[]>('pending_events', ws) ?? []).includes(slowEvtId), '失败/429 后应保留待处理事件队列')
 
-      // 5. 第二次评估完成 ignore -> 标记 event_handled，并阻止之后前台重复领取
       const slowEvt2 = domain.ingestEvent({
         opId: 'r17-offline-slow-2',
         source: 'github',
@@ -531,7 +516,6 @@ test('W5-17 前台离线按事件驱动唯一逻辑 Router：确定性零调用�
         '离线已处理的事件绝不能在回归前台后重复投递待评估通知',
       )
 
-      // 6. 运行中的写工单收到外部 Thread 事件必须触发 pause_requested + event-approval 且不得未审直投
       const extThreadRun = 'github:acme/app#1701'
       const [runWrite] = domain.submit({
         opId: 'r17-run-write',
@@ -591,10 +575,6 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
     })
 
     try {
-      // T-01: 长任务定期上报 checkpoint 保持活跃（不应因总耗时超过 hardTimeout 被误杀）
-      // T-02: 待复核 pending_review（verifying 状态）-> 必须豁免
-      // T-03: 失联 unknown（write 写工单）-> host_unreachable 且保留租约
-      // T-04: 漏报已有完整结果 -> 走 verifyMissedResult 自动完工，不标孤儿
       mkdirSync(join(ws, 'sub-root'), { recursive: true })
       const [tLong, tReviewWait, tMissed] = domain.submit({
         opId: 'w18-sub',
@@ -607,7 +587,6 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
           { key: 'miss', title: '漏报单', instructions: '已完成但漏调 report', mode: 'live_read', role: 'worker' },
         ],
       })
-      // 分 workspace 避免写锁互斥阻塞 tUnkReal 启动
       const wsUnk = join(dir, 'ws-unk')
       mkdirSync(wsUnk, { recursive: true })
       const [tUnkReal] = domain.submit({
@@ -638,7 +617,6 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
         evidence: [{ recovered: true }],
       })
 
-      // 推进超过 hardTimeout (60s)，但在第 50s 时 tLong 上报进度；tUnkReal 设 unknown
       clock.advanceMs(50_000)
       const vLong = domain.get(tLong.id)!
       domain.progress(tLong.id, {
@@ -649,7 +627,7 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
       const vUnk = domain.get(tUnkReal.id)!
       adapter.setUnknown(vUnk.assignmentId!, 'SSH 隧道中断，无法确认写进程是否退出')
 
-      clock.advanceMs(25_000) // total 75s from start (>60s), but only 25s since tLong checkpoint!
+      clock.advanceMs(25_000)
       const report = await watchdog.inspectOnce()
 
       assert.ok(report.exemptedNormalWait?.includes(tReviewWait.id), 'pending_review 必须被 Watchdog 豁免')
@@ -663,11 +641,9 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
       assert.ok(diagPools.includes('agy-cli'), '来自 agy-app 的诊断必须在 agy-cli 池执行')
       assert.equal(diagPools.includes('agy-app' as PoolKey), false)
 
-      // IndependentWatchdog 也能准确区分 pending_review
       const indExplain = await new IndependentWatchdog(paths, { now: clock.nowMs }).explainTicket(tReviewWait.id)
       assert.equal(indExplain.signal, 'pending_review')
 
-      // 有限安全恢复与去重告警 + 恢复后通知当前持有者
       const wsCap = join(dir, 'ws-cap')
       mkdirSync(wsCap, { recursive: true })
       const [tCap] = domain.submit({
@@ -677,7 +653,6 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
         message: '有限重试工单',
         tasks: [{ title: '有限重试', instructions: '任务', mode: 'live_read', role: 'worker' }],
       })
-      // 先跨窗转持有权给 codex-cli 再观察故障恢复与限额
       await domain.dispatchTick({ 'agy-cli': adapter })
       const cap1 = domain.get(tCap.id)!
       adapter.markExited(cap1.assignmentId!)
@@ -704,7 +679,6 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
       const cap2 = domain.get(tCap.id)!
       codex2.markExited(cap2.assignmentId!)
       await watchdog2.inspectOnce()
-      // 手动 retry 一次触发第 2 次异常（超出 maxSafeRecoveries=1）
       await domain.reconcile({ opId: 'w18-r1', id: tCap.id, action: 'retry', adapters: { 'codex-app-server': codex2 } })
       await domain.dispatchTick({ 'codex-app-server': codex2 })
       const cap3 = domain.get(tCap.id)!
@@ -824,7 +798,6 @@ test('W5-19 三入口全流程隔离验收：十单并发控制、五单双向�
       const sidAgyCli = await mcpInit(port, coordinator.authToken, 'agy-cli', 'cli-tri', repoMain)
       const sidCodexCli = await mcpInit(port, coordinator.authToken, 'codex-cli', 'codex-tri', repoMain)
 
-      // 1. 三端十单并发（4 App + 3 AGY CLI + 3 Codex CLI）
       const tenIds: string[] = []
       const submitTri = async (sid: string, prefix: string, n: number) => {
         const res = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sid, 'sa_submit', {
@@ -847,7 +820,6 @@ test('W5-19 三入口全流程隔离验收：十单并发控制、五单双向�
       assert.equal(tenIds.length, 10)
       await waitUntil(() => tenIds.every(id => coordinator.domain.get(id)?.status === 'running'))
 
-      // 改第 3 单、停第 6 单、查第 8 单，确认其余工单零影响
       const t3 = tenIds[2]!
       const t6 = tenIds[5]!
       const t8 = tenIds[7]!
@@ -859,7 +831,6 @@ test('W5-19 三入口全流程隔离验收：十单并发控制、五单双向�
       assert.equal(st8.isError, false)
       assert.equal(st8.data.tickets.find(t => t.id === t8)?.requirementsVersion, 1)
 
-      // 同池将第 3 单从 AGY App 接管到 AGY CLI，再跨池转给 Codex 并运行第 2 代
       const toAgy = await mcpCall<{ summary: { takenOver: number } }>(port, coordinator.authToken, sidAgyCli, 'sa_takeover', {
         opId: 't19-t3-app2cli',
         scope: 'ticket',
@@ -876,7 +847,6 @@ test('W5-19 三入口全流程隔离验收：十单并发控制、五单双向�
       assert.equal(toCodex.data.summary.takenOver, 1)
       await waitUntil(() => Boolean(codex.latestContext(t3) && codex.latestContext(t3)!.generation >= 2))
 
-      // 2. 多仓 Gitea 与无目录沙盒隔离
       const sidGitea = await mcpInit(port, coordinator.authToken, 'codex-cli', 'gt-win', repoOther)
       const subGt = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sidGitea, 'sa_submit', {
         opId: 't19-gt',
@@ -902,7 +872,6 @@ test('W5-19 三入口全流程隔离验收：十单并发控制、五单双向�
       }
       assert.ok(giteaRequests.some(r => r.url.includes('/pulls')))
 
-      // sa:no-workspace 仅允许 agy-cli，Codex 拒绝创建且阻止跨池接管无目录单
       const sidNoWs = await mcpInit(port, coordinator.authToken, 'agy-cli', 'nows-win', 'sa:no-workspace')
       const subNoWs = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coordinator.authToken, sidNoWs, 'sa_submit', {
         opId: 't19-nows',

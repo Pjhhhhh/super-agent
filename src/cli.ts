@@ -15,6 +15,7 @@ import {
   parseAutoRouteMode,
   parseExecutionPoolKey,
   parsePoolKey,
+  parseOptionalReasoningEffort,
   parseTakeoverReviewConflictDecision,
   poolSupportsNoWorkspace,
   resolveDefaultExecutionPool,
@@ -1090,10 +1091,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (scope !== undefined && scope !== 'ticket' && scope !== 'project' && scope !== 'pool') {
       throw new Error(`接管范围 --scope 无效：${scope}`)
     }
+    let ticketIds: string[] | undefined
     const rawTicketsFlag = parsed.flags.get('--tickets')
-    const ticketIds = rawTicketsFlag !== undefined
-      ? (rawTicketsFlag.trim() === '' ? [] : rawTicketsFlag.split(',').map(v => v.trim()))
-      : undefined
+    if (rawTicketsFlag !== undefined) {
+      ticketIds = rawTicketsFlag.trim() === '' ? [] : rawTicketsFlag.split(',').map(v => v.trim())
+    }
     if (command === 'trial') {
       if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
     } else {
@@ -1109,11 +1111,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const allowAllWorkspaces = parsed.booleans.has('--allow-all-workspaces')
     const newModel = parsed.flags.get('--new-model')?.trim()
     const rawNewEffort = parsed.flags.get('--new-effort')
-    const newReasoningEffort = rawNewEffort?.trim() || undefined
-    if (rawNewEffort !== undefined && (!newReasoningEffort || !['low', 'medium', 'high', 'xhigh', 'max'].includes(newReasoningEffort))) {
+    const newReasoningEffort = parseOptionalReasoningEffort(rawNewEffort, '--new-effort')
+    if (rawNewEffort !== undefined && newReasoningEffort === undefined) {
       throw new Error(`--new-effort 无效: ${rawNewEffort}`)
     }
-    const crossSystem = parsed.booleans.has('--cross-system') || Boolean(scope || sourcePool || newModel || ticketIds)
+    const crossSystem = parsed.booleans.has('--cross-system')
+      || Boolean(scope || sourcePool || newModel || newReasoningEffort || ticketIds)
     const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
     const preauthId = parsed.flags.get('--preauth')?.trim()
     const reportRef = parsed.flags.get('--report')
@@ -1188,14 +1191,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const model = parsed.flags.get('--model')?.trim() || undefined
     const rawEffort = parsed.flags.get('--effort')
-    const effortRaw = rawEffort?.trim()
-    if (rawEffort !== undefined && (!effortRaw || !['low', 'medium', 'high', 'xhigh', 'max'].includes(effortRaw))) {
+    const reasoningEffort = parseOptionalReasoningEffort(rawEffort, '--effort')
+    if (rawEffort !== undefined && reasoningEffort === undefined) {
       throw new Error(`--effort 无效: ${rawEffort}`)
     }
-    const reasoningEffort: ReasoningEffort | undefined =
-      effortRaw === 'low' || effortRaw === 'medium' || effortRaw === 'high' || effortRaw === 'xhigh' || effortRaw === 'max'
-        ? effortRaw
-        : undefined
     const clientSessionId = parsed.flags.get('--session') ?? `cli-${process.pid}`
     const task: TaskInput = {
       title,

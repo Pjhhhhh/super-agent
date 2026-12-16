@@ -139,7 +139,7 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
     humanPriority: typeof raw?.humanPriority === 'number' && Number.isFinite(raw.humanPriority) ? Math.max(0, Math.trunc(raw.humanPriority)) : 0,
     originSurface: isSurfaceKey(raw?.originSurface) ? raw.originSurface : null,
     reviewRequired: raw?.reviewRequired === true,
-    reviewTargetTicketId: parseOptionalText(raw?.reviewTargetTicketId),
+    reviewTargetTicketId: parseOptionalText(raw?.reviewTargetTicketId)?.toUpperCase() ?? null,
     explicitPool: raw?.explicitPool === 'agy-cli' || raw?.explicitPool === 'codex-cli' ? raw.explicitPool : null,
     explicitOldPoolReauthorizedAt: parseOptionalText(raw?.explicitOldPoolReauthorizedAt),
     previousModelLock: raw?.previousModelLock && (raw.previousModelLock.poolKey === 'agy-cli' || raw.previousModelLock.poolKey === 'codex-cli')

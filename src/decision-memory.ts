@@ -189,9 +189,13 @@ export function callDecisionMemory(
   const memoryScope: 'session' | 'project' = rawScope
   const owner = principalId === undefined
     ? ['session', channel.clientSessionId] : ['principal', field(principalId, 'principalId', 512)]
-  const scopeKey = memoryScope === 'project'
-    ? key('memory_project', principalId === undefined ? workspace : JSON.stringify([workspace, field(principalId, 'principalId', 512)]))
-    : key('memory', JSON.stringify([workspace, channel.surface, ...owner]))
+  let scopeKey: string
+  if (memoryScope === 'project') {
+    const projectSeed = principalId === undefined ? workspace : JSON.stringify([workspace, field(principalId, 'principalId', 512)])
+    scopeKey = key('memory_project', projectSeed)
+  } else {
+    scopeKey = key('memory', JSON.stringify([workspace, channel.surface, ...owner]))
+  }
   const head = 'memory:' + scopeKey
   const now = new Date(nowMs).toISOString()
   const { action } = args

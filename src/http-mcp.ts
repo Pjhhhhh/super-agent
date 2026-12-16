@@ -19,12 +19,14 @@ import {
   isNoWorkspace,
   isPoolKey,
   isSameTokenUsage,
+  NO_WORKSPACE_SCOPE,
   parseAccessMode,
   parseAgentRole,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
   parseExecutionPoolKey,
   parseGitDeliveryMode,
+  parseOptionalReasoningEffort,
   parsePoolKey,
   parseReviewVerdict,
   parseTakeoverReviewConflictDecision,
@@ -623,21 +625,19 @@ function truncateText(value: string, maxChars: number): string {
 }
 
 function parseOptionalEffort(value: unknown): ReasoningEffort | undefined {
-  if (value === undefined || value === null) return undefined
-  if (typeof value === 'string') {
-    const trimmed = value.trim()
-    if (!trimmed) return undefined
-    if (trimmed === 'low' || trimmed === 'medium' || trimmed === 'high' || trimmed === 'xhigh' || trimmed === 'max') {
-      return trimmed
-    }
-  }
-  throw new Error(`reasoningEffort 无效: ${String(value)}`)
+  return parseOptionalReasoningEffort(value)
 }
 
 function parseOptionalModel(value: unknown, field = 'newModel'): string | undefined {
   if (value === undefined || value === null) return undefined
   if (typeof value === 'string' && value.trim()) return value.trim()
   throw new Error(`${field} 必须为非空字符串`)
+}
+
+function parseOptionalNonNegativeInt(value: unknown, field = 'foregroundRevision'): number | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
+  throw new Error(`${field} 必须为非负整数`)
 }
 
 function compactTicketForRouter(ticket: TicketSummaryView) {
@@ -730,13 +730,17 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     const threads = Array.isArray(obj.threads)
       ? obj.threads.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
       : undefined
-    const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined
+    const model = parseOptionalModel(obj.model, 'model')
     const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
     const reasoningEffort = parseOptionalEffort(obj.reasoningEffort)
     const account = typeof obj.account === 'string' && obj.account.trim() ? obj.account.trim() : undefined
-    const reviewTargetTicketId = typeof obj.reviewTargetTicketId === 'string' && obj.reviewTargetTicketId.trim()
-      ? obj.reviewTargetTicketId.trim().toUpperCase()
-      : undefined
+    let reviewTargetTicketId: string | undefined
+    if (obj.reviewTargetTicketId !== undefined && obj.reviewTargetTicketId !== null) {
+      if (typeof obj.reviewTargetTicketId !== 'string' || !/^T-\d+$/i.test(obj.reviewTargetTicketId.trim())) {
+        throw new Error('reviewTargetTicketId 必须为合法工单编号')
+      }
+      reviewTargetTicketId = obj.reviewTargetTicketId.trim().toUpperCase()
+    }
     return {
       ...(typeof obj.key === 'string' ? { key: obj.key } : {}),
       title: String(obj.title ?? ''),
@@ -873,20 +877,20 @@ export class CoordinatorServer {
             && (ctx.gitDeliveryMode !== 'auto_merge_authorized' || existingResult.merged)) {
           return { passed: true, summary: existingResult.summary, evidence: [...(checked.evidence ?? []), existingResult] }
         }
-        if (this.domain.store.getDoc('forge_requested', deliveryKey)) {
-          const reconciled = await forge.reconcileExistingDelivery({
-            workspaceDir: ctx.workspaceDir,
-            gitDeliveryMode: ctx.gitDeliveryMode,
-            expectedCommit: checked.verifiedCommit,
-          })
-          if (reconciled.found && reconciled.result) {
-            this.domain.store.saveDoc('forge_result', deliveryKey, reconciled.result)
-            return { passed: true, summary: reconciled.result.summary, evidence: [...(checked.evidence ?? []), reconciled.result] }
-          }
-          const reason = reconciled.reason ?? '远端交付状态未确认，需人工核对后决定'
-          return { passed: false, needsReconcile: true, summary: reason, missing: [reason] }
-        }
         try {
+          if (this.domain.store.getDoc('forge_requested', deliveryKey)) {
+            const reconciled = await forge.reconcileExistingDelivery({
+              workspaceDir: ctx.workspaceDir,
+              gitDeliveryMode: ctx.gitDeliveryMode,
+              expectedCommit: checked.verifiedCommit,
+            })
+            if (reconciled.found && reconciled.result) {
+              this.domain.store.saveDoc('forge_result', deliveryKey, reconciled.result)
+              return { passed: true, summary: reconciled.result.summary, evidence: [...(checked.evidence ?? []), reconciled.result] }
+            }
+            const reason = reconciled.reason ?? '远端交付状态未确认，需人工核对后决定'
+            return { passed: false, needsReconcile: true, summary: reason, missing: [reason] }
+          }
           const result = await forge.deliver({ workspaceDir: ctx.workspaceDir, title: ticket.title,
             gitDeliveryMode: ctx.gitDeliveryMode, body: ctx.summary, expectedCommit: checked.verifiedCommit,
             beforeMutation: () => {
@@ -1616,13 +1620,25 @@ export class CoordinatorServer {
       t.status === 'pause_requested' || t.status === 'cancel_requested' || (t.status === 'needs_reconcile' && t.stopTarget === 'cancelled'))) {
       runs.push(this.scheduleControls())
     }
+    for (const runPromise of this.collectReadyParentVerifications()) {
+      runs.push(runPromise)
+    }
+    if (!runs.length) return { scheduled: true as const }
+    return Promise.race([
+      Promise.allSettled(runs).then(() => ({ scheduled: true as const })),
+      new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true }))),
+    ])
+  }
+
+  private collectReadyParentVerifications(): Array<Promise<TicketView | undefined>> {
+    const verifications: Array<Promise<TicketView | undefined>> = []
     for (const parentId of this.domain.listReadyWaitingParents()) {
       const parentRow = this.domain.store.getTicketIndex(parentId)
       const parentHandle = parentRow ? this.domain.store.getWorkerHandle(parentRow.activeAssignmentId) : undefined
       if (!parentRow || parentRow.status !== 'verifying' || !parentHandle || parentHandle.generation !== parentRow.activeGeneration) {
         continue
       }
-      runs.push(this.verifyResult(
+      verifications.push(this.verifyResult(
         parentRow.id,
         parentHandle.assignmentId,
         parentHandle.generation,
@@ -1630,11 +1646,7 @@ export class CoordinatorServer {
         () => this.domain.resumeVerification(parentRow.id, this.adapters),
       ))
     }
-    if (!runs.length) return { scheduled: true as const }
-    return Promise.race([
-      Promise.allSettled(runs).then(() => ({ scheduled: true as const })),
-      new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true }))),
-    ])
+    return verifications
   }
 
   async runDispatchTick(): Promise<DispatchSummary> {
@@ -1652,20 +1664,7 @@ export class CoordinatorServer {
       this.domain.dispatchDeliveries(this.adapters),
     ])
     const controls = await this.domain.dispatchStops(this.adapters)
-    for (const parentId of this.domain.listReadyWaitingParents()) {
-      const parentRow = this.domain.store.getTicketIndex(parentId)
-      const parentHandle = parentRow ? this.domain.store.getWorkerHandle(parentRow.activeAssignmentId) : undefined
-      if (!parentRow || parentRow.status !== 'verifying' || !parentHandle || parentHandle.generation !== parentRow.activeGeneration) {
-        continue
-      }
-      await this.verifyResult(
-        parentRow.id,
-        parentHandle.assignmentId,
-        parentHandle.generation,
-        'verifying',
-        () => this.domain.resumeVerification(parentRow.id, this.adapters),
-      )
-    }
+    await Promise.all(this.collectReadyParentVerifications())
     const summary: DispatchSummary = {
       launched: poolResults.flatMap(r => r.launched),
       delivered: deliveries.delivered,
@@ -2671,10 +2670,16 @@ export class CoordinatorServer {
           throw new Error('allowAllWorkspaces 必须为布尔值')
         }
         const singleTicket = ticketIds?.length === 1 ? this.domain.store.getTicketIndex(ticketIds[0]!) : undefined
+        const newModel = parseOptionalModel(body.newModel)
+        const newReasoningEffort = parseOptionalEffort(body.newReasoningEffort)
+        const lockNewModel = typeof body.lockNewModel === 'boolean' ? body.lockNewModel : undefined
+        const expectedRevision = parseOptionalNonNegativeInt(body.foregroundRevision)
         const isCrossTakeover = body.crossSystem === true
           || scope !== undefined
           || body.sourcePool !== undefined
-          || body.newModel !== undefined
+          || newModel !== undefined
+          || newReasoningEffort !== undefined
+          || lockNewModel !== undefined
           || body.allowAllWorkspaces === true
           || (ticketIds !== undefined && ticketIds.length !== 1)
           || (singleTicket !== undefined && surface !== singleTicket.surface)
@@ -2692,11 +2697,10 @@ export class CoordinatorServer {
             ...(ticketIds !== undefined ? { ticketIds } : {}),
             ...(body.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(body.sourcePool, 'sourcePool') } : {}),
             ...(body.allowAllWorkspaces === true ? { allowAllWorkspaces: true } : {}),
-            ...(body.foregroundRevision !== undefined ? { expectedRevision: body.foregroundRevision as number } : {}),
-            ...(parseOptionalModel(body.newModel) !== undefined ? { newModel: parseOptionalModel(body.newModel) } : {}),
-            ...(parseOptionalEffort(body.newReasoningEffort) !== undefined
-              ? { newReasoningEffort: parseOptionalEffort(body.newReasoningEffort) }
-              : {}),
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            ...(newModel !== undefined ? { newModel } : {}),
+            ...(newReasoningEffort !== undefined ? { newReasoningEffort } : {}),
+            ...(lockNewModel !== undefined ? { lockNewModel } : {}),
           }, this.adapters)
           this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
           this.drainOutbox()
@@ -3417,16 +3421,23 @@ export class CoordinatorServer {
         }
       }
       if (refStr === 'outbox:pending') {
-        const wsScope = session.workspaceBound && session.defaultWorkspace
-          ? session.defaultWorkspace
-          : session.defaultWorkspace ?? 'sa:no-workspace'
-        const pending = session.channel
-          ? this.domain.store.pendingOutbox({
-              source: 'local:' + session.channel.surface,
-              thread: session.channel.clientSessionId,
-              workspace: wsScope,
-            })
-          : this.domain.store.listOutbox('pending')
+        const wsScope = session.defaultWorkspace ?? NO_WORKSPACE_SCOPE
+        let pending
+        if (session.channel) {
+          pending = this.domain.store.pendingOutbox({
+            source: 'local:' + session.channel.surface,
+            thread: session.channel.clientSessionId,
+            workspace: wsScope,
+          })
+        } else {
+          const allPending = this.domain.store.listOutbox('pending')
+          pending = session.workspaceBound && session.defaultWorkspace
+            ? allPending.filter(rec => {
+                const ws = rec.channel.address.workspace
+                return Boolean(ws && this.domain.normalizeWorkspaceScope(ws) === session.defaultWorkspace)
+              })
+            : allPending
+        }
         const items = pending.map(item => serializeOutboxItem(item))
         const payload = { ref: refStr, items, nextOffset: null }
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
@@ -3492,6 +3503,9 @@ export class CoordinatorServer {
         }
         workspace = session.defaultWorkspace
       }
+      const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
+      const newModel = parseOptionalModel(args.newModel)
+      const newReasoningEffort = parseOptionalEffort(args.newReasoningEffort)
       const batch = await this.domain.takeOverExecution({
         opId,
         targetSurface: ch.surface,
@@ -3501,11 +3515,9 @@ export class CoordinatorServer {
         ...(ticketIds !== undefined ? { ticketIds } : {}),
         ...(args.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(args.sourcePool, 'sourcePool') } : {}),
         ...(args.allowAllWorkspaces === true ? { allowAllWorkspaces: true } : {}),
-        ...(args.foregroundRevision !== undefined ? { expectedRevision: args.foregroundRevision as number } : {}),
-        ...(parseOptionalModel(args.newModel) !== undefined ? { newModel: parseOptionalModel(args.newModel) } : {}),
-        ...(parseOptionalEffort(args.newReasoningEffort) !== undefined
-          ? { newReasoningEffort: parseOptionalEffort(args.newReasoningEffort) }
-          : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        ...(newModel !== undefined ? { newModel } : {}),
+        ...(newReasoningEffort !== undefined ? { newReasoningEffort } : {}),
         ...(typeof args.lockNewModel === 'boolean' ? { lockNewModel: args.lockNewModel } : {}),
       }, this.adapters)
       this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
@@ -3519,6 +3531,15 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_spawn_subtask') {
+      const childModel = parseOptionalModel(args.model, 'model')
+      const childEffort = parseOptionalEffort(args.reasoningEffort)
+      let reviewTargetTicketId: string | undefined
+      if (args.reviewTargetTicketId !== undefined && args.reviewTargetTicketId !== null) {
+        if (typeof args.reviewTargetTicketId !== 'string' || !/^T-\d+$/i.test(args.reviewTargetTicketId.trim())) {
+          throw new Error('reviewTargetTicketId 必须为合法工单编号')
+        }
+        reviewTargetTicketId = args.reviewTargetTicketId.trim().toUpperCase()
+      }
       const child = this.domain.spawnChildTicket({
         opId: typeof args.opId === 'string' && args.opId.trim() ? args.opId.trim() : randomUUID(),
         parentTicketId: String(args.parentTicketId ?? '').trim().toUpperCase(),
@@ -3533,12 +3554,11 @@ export class CoordinatorServer {
         ...(typeof args.budgetTokens === 'number' ? { budgetTokens: args.budgetTokens } : {}),
         ...(args.complexity === 'simple' || args.complexity === 'standard' || args.complexity === 'complex'
           ? { complexity: args.complexity } : {}),
-        ...(typeof args.model === 'string' && args.model.trim() ? { model: args.model.trim() } : {}),
-        ...(parseOptionalEffort(args.reasoningEffort) !== undefined ? { reasoningEffort: parseOptionalEffort(args.reasoningEffort) } : {}),
+        ...(childModel !== undefined ? { model: childModel } : {}),
+        ...(childEffort !== undefined ? { reasoningEffort: childEffort } : {}),
         ...(typeof args.modelLocked === 'boolean' ? { modelLocked: args.modelLocked } : {}),
         ...(typeof args.reviewRequired === 'boolean' ? { reviewRequired: args.reviewRequired } : {}),
-        ...(typeof args.reviewTargetTicketId === 'string' && args.reviewTargetTicketId.trim()
-          ? { reviewTargetTicketId: args.reviewTargetTicketId.trim().toUpperCase() } : {}),
+        ...(reviewTargetTicketId !== undefined ? { reviewTargetTicketId } : {}),
         ...(args.targetPool !== undefined ? { targetPool: parseExecutionPoolKey(args.targetPool, 'targetPool') } : {}),
       })
       void this.scheduleDispatch()
@@ -3632,6 +3652,7 @@ export class CoordinatorServer {
       const decision = args.decision !== undefined
         ? parseTakeoverReviewConflictDecision(args.decision)
         : undefined
+      const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
       const resolved = this.domain.resolveAttention({
         native: !!respond,
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
@@ -3641,7 +3662,7 @@ export class CoordinatorServer {
         ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
         ...(decision !== undefined ? { decision } : {}),
         ...(ch ? { callerChannel: ch } : {}),
-        ...(typeof args.foregroundRevision === 'number' ? { expectedRevision: args.foregroundRevision } : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       })
       respond?.({allow:args.allow === true, ...(typeof args.reply === 'string' ? {reply:args.reply} : {})})
       const dispatch = await this.scheduleDispatch()
@@ -3806,11 +3827,17 @@ export class CoordinatorServer {
           if (rv.summary !== undefined && typeof rv.summary !== 'string') {
             throw new Error('reviewVerdict.summary 必须为字符串')
           }
+          let artifactDigestField: { targetArtifactDigest?: string | null } = {}
+          if (typeof rv.targetArtifactDigest === 'string') {
+            artifactDigestField = { targetArtifactDigest: rv.targetArtifactDigest.trim() }
+          } else if (rv.targetArtifactDigest === null) {
+            artifactDigestField = { targetArtifactDigest: null }
+          }
           reviewVerdict = {
             verdict,
             targetTicketId: rawTargetId,
             ...(typeof rv.targetRequirementsVersion === 'number' ? { targetRequirementsVersion: rv.targetRequirementsVersion } : {}),
-            ...(typeof rv.targetArtifactDigest === 'string' ? { targetArtifactDigest: rv.targetArtifactDigest.trim() } : rv.targetArtifactDigest === null ? { targetArtifactDigest: null } : {}),
+            ...artifactDigestField,
             ...(typeof rv.summary === 'string' ? { summary: rv.summary } : {}),
           }
         }

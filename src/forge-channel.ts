@@ -651,7 +651,9 @@ export class ForgeChannel {
         const match = Array.isArray(items)
           ? items.find(
               item =>
-                typeof item.number === 'number'
+                item !== null
+                && typeof item === 'object'
+                && typeof item.number === 'number'
                 && item.isCrossRepository === false
                 && item.headRefName === branchName
                 && item.baseRefName === baseBranch,
@@ -690,7 +692,9 @@ export class ForgeChannel {
       const match = Array.isArray(items)
         ? items.find(
             item =>
-              typeof item.number === 'number'
+              item !== null
+              && typeof item === 'object'
+              && typeof item.number === 'number'
               && String(item.head?.repo?.full_name ?? '').toLowerCase() === repo.toLowerCase()
               && item.head?.ref === branchName
               && item.base?.ref === baseBranch,
@@ -702,7 +706,7 @@ export class ForgeChannel {
         prNumber: match.number,
         ...(match.html_url ? { prUrl: match.html_url } : {}),
         ...(match.head?.sha ? { headSha: match.head.sha } : {}),
-        merged: match.merged === true || match.state === 'closed',
+        merged: match.merged === true,
       }
     } catch (error) {
       return { state: 'uncertain', reason: error instanceof Error ? error.message : String(error) }
@@ -768,6 +772,23 @@ export class ForgeChannel {
     }
   }
 
+  private async tryRecoverExistingPr(
+    target: Extract<ForgeTarget, { kind: 'github' | 'gitea' }>,
+    workspaceDir: string,
+    branchName: string,
+    baseBranch: string,
+    expectedCommit?: string,
+  ): Promise<{ readonly prNumber: number; readonly prUrl?: string } | null> {
+    const existing = await this.findExistingPr(target, workspaceDir, branchName, baseBranch)
+    if (existing.state === 'found' && (!expectedCommit || existing.headSha === expectedCommit)) {
+      return {
+        prNumber: existing.prNumber,
+        ...(existing.prUrl !== undefined ? { prUrl: existing.prUrl } : {}),
+      }
+    }
+    return null
+  }
+
   private async deliverGitHub(
     target: Extract<ForgeTarget, { kind: 'github' }>,
     workspaceDir: string,
@@ -797,10 +818,10 @@ export class ForgeChannel {
     if (!createRes.ok) {
       const errText = createRes.stderr.trim() || createRes.stdout.trim()
       if (/already exists/i.test(errText)) {
-        const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
-        if (existing.state === 'found' && (!input.expectedCommit || existing.headSha === input.expectedCommit)) {
-          prNumber = existing.prNumber
-          prUrl = existing.prUrl
+        const recovered = await this.tryRecoverExistingPr(target, workspaceDir, input.branchName, input.baseBranch, input.expectedCommit)
+        if (recovered) {
+          prNumber = recovered.prNumber
+          prUrl = recovered.prUrl
         }
       }
       if (!prNumber) {
@@ -916,10 +937,10 @@ export class ForgeChannel {
     } else {
       const teaErr = teaCreateRes.stderr.trim() || teaCreateRes.stdout.trim()
       if (/already exists/i.test(teaErr)) {
-        const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
-        if (existing.state === 'found' && (!input.expectedCommit || existing.headSha === input.expectedCommit)) {
-          prNumber = existing.prNumber
-          prUrl = existing.prUrl
+        const recovered = await this.tryRecoverExistingPr(target, workspaceDir, input.branchName, input.baseBranch, input.expectedCommit)
+        if (recovered) {
+          prNumber = recovered.prNumber
+          prUrl = recovered.prUrl
         }
       }
       if (!prNumber) {
@@ -936,10 +957,10 @@ export class ForgeChannel {
           const teaMsg = teaErr || String(teaCreateRes.code)
           const restMsg = restError instanceof Error ? restError.message : String(restError)
           if (/409|already exists/i.test(restMsg)) {
-            const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
-            if (existing.state === 'found' && (!input.expectedCommit || existing.headSha === input.expectedCommit)) {
-              prNumber = existing.prNumber
-              prUrl = existing.prUrl
+            const recovered = await this.tryRecoverExistingPr(target, workspaceDir, input.branchName, input.baseBranch, input.expectedCommit)
+            if (recovered) {
+              prNumber = recovered.prNumber
+              prUrl = recovered.prUrl
             }
           }
           if (!prNumber) {

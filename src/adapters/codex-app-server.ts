@@ -196,13 +196,25 @@ interface PendingRpc {
   readonly timer: ReturnType<typeof setTimeout>
 }
 
+function errorToMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (typeof error === 'string') return error
+  if (error === undefined || error === null) return ''
+  try {
+    const serialized = JSON.stringify(error)
+    return typeof serialized === 'string' ? serialized : String(error)
+  } catch {
+    return String(error)
+  }
+}
+
 export function classifyCodexError(error: unknown): {
   readonly category: CodexErrorCategory
   readonly retryable: boolean
   readonly triggersQuotaCooldown: boolean
   readonly message: string
 } {
-  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : JSON.stringify(error ?? '')
+  const message = errorToMessage(error)
   const lower = message.toLowerCase()
   const status = typeof error === 'object' && error !== null && 'status' in error
     ? Number((error as { status: unknown }).status)
@@ -1165,7 +1177,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
     if (method === 'turn/completed') {
       const turn = asRecord(params.turn)
-      const turnId = typeof turn.id === 'string' ? turn.id : (typeof params.turnId === 'string' ? params.turnId : session.activeTurnId)
+      const turnId = this.extractNotificationTurnId(params) ?? session.activeTurnId
       if (!turnId || session.activeTurnId !== turnId) return
       if (session.settledTurnIds.has(turnId)) return
       session.settledTurnIds.add(turnId)

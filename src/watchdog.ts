@@ -71,6 +71,15 @@ export interface DiagnosticCircuitBreakerState {
   readonly fingerprintCounts: Readonly<Record<string, number>>
 }
 
+interface WatchdogRecoveryAlertEntry {
+  fingerprint: string
+  assignmentId: string
+  generation: number
+  count: number
+  exhausted: boolean
+  alertedAt: string
+}
+
 export interface WatchdogDiagnosisContext {
   readonly ticketId: string
   readonly assignmentId: string
@@ -563,25 +572,11 @@ export class Watchdog {
     return false
   }
 
-  private getAlertMap(): Record<string, {
-    fingerprint: string
-    assignmentId: string
-    generation: number
-    count: number
-    exhausted: boolean
-    alertedAt: string
-  }> {
+  private getAlertMap(): Record<string, WatchdogRecoveryAlertEntry> {
     return this.domain.store.getDoc(WATCHDOG_STATE_KIND, RECOVERY_ALERTS_DOC_ID) ?? {}
   }
 
-  private saveAlertMap(map: Record<string, {
-    fingerprint: string
-    assignmentId: string
-    generation: number
-    count: number
-    exhausted: boolean
-    alertedAt: string
-  }>): void {
+  private saveAlertMap(map: Record<string, WatchdogRecoveryAlertEntry>): void {
     this.domain.store.saveDoc(WATCHDOG_STATE_KIND, RECOVERY_ALERTS_DOC_ID, map)
   }
 
@@ -747,27 +742,37 @@ export class Watchdog {
       const { row, handle } = candidates[idx]!
       const adapter = this.adapters[handle.adapter]
       if ((detected.anomaly === 'orphan_quiescent' || detected.anomaly === 'orphan_handle_ended') && adapter?.collectMissedResult) {
-        const missed = await adapter.collectMissedResult(toWorkerHandle(handle), {
-          ticketId: row.id,
-          accessMode: row.accessMode,
-          gitDeliveryMode: row.gitDeliveryMode,
-          workspaceDir: row.workspaceDir,
-        })
-        if (missed && missed.assignmentId === handle.assignmentId && missed.generation === handle.generation) {
-          let missedVerifyError: string | null = null
-          const afterMissed = await this.domain.verifyMissedResult(row.id, {
-            assignmentId: missed.assignmentId,
-            generation: missed.generation,
-            requirementsVersion: missed.requirementsVersion,
-            threadId: missed.threadId,
-            turnId: missed.turnId ?? null,
-            summary: missed.summary,
-            accepted: missed.accepted,
-            evidence: missed.evidence,
-          }, this.adapters).catch(err => {
-            missedVerifyError = err instanceof Error ? err.message : String(err)
-            return null
+        let missed: Awaited<ReturnType<NonNullable<typeof adapter.collectMissedResult>>> = null
+        let missedCollectError: string | null = null
+        try {
+          missed = await adapter.collectMissedResult(toWorkerHandle(handle), {
+            ticketId: row.id,
+            accessMode: row.accessMode,
+            gitDeliveryMode: row.gitDeliveryMode,
+            workspaceDir: row.workspaceDir,
           })
+        } catch (err) {
+          missedCollectError = err instanceof Error ? err.message : String(err)
+        }
+        if (missedCollectError) {
+          detected.reason = `${detected.reason}（漏报探测异常: ${missedCollectError}）`
+        } else if (missed && missed.assignmentId === handle.assignmentId && missed.generation === handle.generation) {
+          let afterMissed = null
+          let missedVerifyError: string | null = null
+          try {
+            afterMissed = await this.domain.verifyMissedResult(row.id, {
+              assignmentId: missed.assignmentId,
+              generation: missed.generation,
+              requirementsVersion: missed.requirementsVersion,
+              threadId: missed.threadId,
+              turnId: missed.turnId ?? null,
+              summary: missed.summary,
+              accepted: missed.accepted,
+              evidence: missed.evidence,
+            }, this.adapters)
+          } catch (err) {
+            missedVerifyError = err instanceof Error ? err.message : String(err)
+          }
           if (afterMissed && afterMissed.status !== 'running') {
             if (afterMissed.status !== 'needs_reconcile') {
               recovered.push(row.id)

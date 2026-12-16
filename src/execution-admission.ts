@@ -176,11 +176,15 @@ function formatCooldownDenied(requestedModel: string | null, cooldown: Admission
 } {
   const known = cooldown.retryAtKnown !== false
   const retryAt = known ? cooldown.retryAt : null
-  const detail = prefix
-    ? `${prefix} (${cooldown.reason})`
-    : known
-      ? `模型 ${requestedModel ?? 'default'} 处于配额冷却中，恢复时间 ${cooldown.retryAt}`
-      : `模型 ${requestedModel ?? 'default'} 处于配额冷却中（宿主未返回具体重试时间，暂缓派发）`
+  const modelLabel = requestedModel ?? 'default'
+  let detail: string
+  if (prefix) {
+    detail = `${prefix} (${cooldown.reason})`
+  } else if (known) {
+    detail = `模型 ${modelLabel} 处于配额冷却中，恢复时间 ${cooldown.retryAt}`
+  } else {
+    detail = `模型 ${modelLabel} 处于配额冷却中（宿主未返回具体重试时间，暂缓派发）`
+  }
   return {
     admitted: false,
     requestedModel,

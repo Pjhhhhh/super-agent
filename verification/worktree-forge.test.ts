@@ -537,6 +537,7 @@ process.exit(1);
 
 test('5. Gitea (tea shim + ~/.config/tea/config.yml / GITEA_TOKEN 回退本地环回 REST 服务)', async () => {
   await withTempDir(async dir => {
+    let closedUnmergedPrHeadSha = ''
     const restRequests: Array<{
       method: string
       url: string
@@ -556,6 +557,26 @@ test('5. Gitea (tea shim + ~/.config/tea/config.yml / GITEA_TOKEN 回退本地�
           auth: req.headers.authorization,
           body,
         })
+
+        if (req.method === 'GET' && req.url === '/api/v1/repos/team/service/pulls?state=all') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify([
+            null,
+            {
+              number: 109,
+              html_url: `http://127.0.0.1:${port}/team/service/pulls/109`,
+              state: 'closed',
+              merged: false,
+              head: {
+                ref: 'feat/gitea-flow',
+                sha: closedUnmergedPrHeadSha,
+                repo: { full_name: 'team/service' },
+              },
+              base: { ref: 'main' },
+            },
+          ]))
+          return
+        }
 
         if (req.method === 'POST' && req.url === '/api/v1/repos/team/service/pulls') {
           const nextNum = 100 + restRequests.filter(item => item.url.endsWith('/pulls')).length
@@ -597,6 +618,7 @@ test('5. Gitea (tea shim + ~/.config/tea/config.yml / GITEA_TOKEN 回退本地�
       writeFileSync(join(repoDir, 'gitea.txt'), 'ok\n', 'utf8')
       git(['add', 'gitea.txt'], repoDir)
       git(['commit', '-m', 'feat: gitea change'], repoDir)
+      closedUnmergedPrHeadSha = git(['rev-parse', 'HEAD'], repoDir)
 
       const teaConfigPath = join(dir, 'tea-config.yml')
       const teaYaml = `
@@ -822,6 +844,23 @@ process.exit(1);
       assert.equal(mismatchedBaseRes.via, 'gitea-rest')
       assert.ok(mismatchedBaseRes.prUrl?.startsWith(giteaBaseUrl))
       assert.equal(restRequests[restRequests.length - 1]!.auth, 'token cfg-token-xyz')
+
+      const reconciledPushPr = await restFromConfigChannel.reconcileExistingDelivery({
+        workspaceDir: repoDir,
+        gitDeliveryMode: 'push_pr',
+        expectedCommit: closedUnmergedPrHeadSha,
+      })
+      assert.equal(reconciledPushPr.found, true)
+      assert.equal(reconciledPushPr.result?.prNumber, 109)
+      assert.equal(reconciledPushPr.result?.merged, false)
+      assert.equal(reconciledPushPr.result?.status, 'pr_created')
+
+      const reconciledAutoMerge = await restFromConfigChannel.reconcileExistingDelivery({
+        workspaceDir: repoDir,
+        gitDeliveryMode: 'auto_merge_authorized',
+        expectedCommit: closedUnmergedPrHeadSha,
+      })
+      assert.notEqual(reconciledAutoMerge.result?.merged, true, 'closed 且未合并的 PR 绝不能误报 merged: true')
     } finally {
       await new Promise<void>(resolveClose => server.close(() => resolveClose()))
     }

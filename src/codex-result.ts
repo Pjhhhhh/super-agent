@@ -6,7 +6,45 @@ import type { Domain, ReportInput } from './domain.ts'
 import { extractWorkerInputTags, matchesWorkerInputIdentity, type WorkerHandle, type WorkerInput } from './contracts.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 
-export type CodexAnswerPhase = 'final_answer' | 'partial_answer' | 'unphased' | 'commentary_only'
+export type CodexAnswerPhase = 'final_answer' | 'partial_answer' | 'unphased'
+
+function extractEventMsgText(payload: Record<string, unknown>): string {
+  if (typeof payload.message === 'string') return payload.message
+  if (typeof payload.text === 'string') return payload.text
+  return ''
+}
+
+function openVerifiedRolloutTail(threadId: string, home: string): {
+  readonly fd: number
+  readonly size: number
+  readonly mtimeMs: number
+  readonly read: (at: number, length: number) => string
+} | null {
+  const path = resolveCodexRolloutPath({ threadId, codexHomeDir: home })
+  if (!path) return null
+  let fd: number | undefined
+  try {
+    const sessionRoot = realpathSync(join(home, 'sessions'))
+    if (!realpathSync(path).startsWith(sessionRoot + sep)) return null
+    fd = openSync(path, 'r')
+    const stat = fstatSync(fd)
+    const activeFd = fd
+    return {
+      fd: activeFd,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      read: (at: number, length: number) => {
+        const bytes = Buffer.alloc(length)
+        return bytes.toString('utf8', 0, readSync(activeFd, bytes, 0, length, at))
+      },
+    }
+  } catch {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch {}
+    }
+    return null
+  }
+}
 
 export interface CodexAnswerResult {
   readonly phase: CodexAnswerPhase
@@ -85,17 +123,11 @@ export function readCodexAnswer(
   turnId: string,
   home = process.env.CODEX_HOME || join(homedir(), '.codex'),
 ): CodexAnswerResult | null {
-  const path = resolveCodexRolloutPath({ threadId, codexHomeDir: home })
-  if (!path || !turnId) return null
-  const sessionRoot = realpathSync(join(home, 'sessions'))
-  if (!realpathSync(path).startsWith(sessionRoot + sep)) return null
-  const fd = openSync(path, 'r')
+  if (!turnId) return null
+  const opened = openVerifiedRolloutTail(threadId, home)
+  if (!opened) return null
+  const { fd, size, read } = opened
   try {
-    const { size } = fstatSync(fd)
-    const read = (at: number, length: number) => {
-      const bytes = Buffer.alloc(length)
-      return bytes.toString('utf8', 0, readSync(fd, bytes, 0, length, at))
-    }
     const first = JSON.parse(read(0, Math.min(size, 512 * 1024)).split('\n', 1)[0]!)
     if (first.type !== 'session_meta' || first.payload?.id !== threadId) return null
     const start = Math.max(0, size - 1024 * 1024)
@@ -126,7 +158,7 @@ export function readCodexAnswer(
           continue
         }
         if (p.type === 'agent_message' && (!p.turn_id || p.turn_id === turnId) && currentTurnId === turnId) {
-          const txt = typeof p.message === 'string' ? p.message : typeof p.text === 'string' ? p.text : ''
+          const txt = extractEventMsgText(p)
           const phase = typeof p.phase === 'string' ? p.phase : null
           if (txt.trim()) messages.push({ phase, text: txt })
         }
@@ -155,21 +187,11 @@ export function readCodexAnswer(
 }
 
 export function readCodexFinal(threadId: string, turnId: string, home = process.env.CODEX_HOME || join(homedir(), '.codex')) {
-  const path = resolveCodexRolloutPath({ threadId, codexHomeDir: home })
-  if (!path || !turnId) return null
+  if (!turnId) return null
+  const opened = openVerifiedRolloutTail(threadId, home)
+  if (!opened) return null
+  const { fd, size, read } = opened
   try {
-    const sessionRoot = realpathSync(join(home, 'sessions'))
-    if (!realpathSync(path).startsWith(sessionRoot + sep)) return null
-  } catch {
-    return null
-  }
-  const fd = openSync(path, 'r')
-  try {
-    const { size } = fstatSync(fd)
-    const read = (at: number, length: number) => {
-      const bytes = Buffer.alloc(length)
-      return bytes.toString('utf8', 0, readSync(fd, bytes, 0, length, at))
-    }
     const first = JSON.parse(read(0, Math.min(size, 512 * 1024)).split('\n', 1)[0]!)
     if (first.type !== 'session_meta' || first.payload?.id !== threadId) return null
     const start = Math.max(0, size - 1024 * 1024)
@@ -207,22 +229,13 @@ export function hasCodexInputInHistory(
   const handleQuery = typeof query === 'string' ? undefined : query.handle
   const needle = (typeof query === 'string' ? query : query.input.text).trim()
   if (!needle && !inputQuery) return 'unknown'
-  const path = resolveCodexRolloutPath({ threadId, codexHomeDir: home })
-  if (!path) return 'unknown'
+  const opened = openVerifiedRolloutTail(threadId, home)
+  if (!opened) return 'unknown'
+  const { fd, size, mtimeMs, read } = opened
   try {
-    const sessionRoot = realpathSync(join(home, 'sessions'))
-    if (!realpathSync(path).startsWith(sessionRoot + sep)) return 'unknown'
-  } catch {
-    return 'unknown'
-  }
-  const fd = openSync(path, 'r')
-  try {
-    const stat = fstatSync(fd)
-    const size = stat.size
     const start = Math.max(0, size - 1024 * 1024)
     const truncated = start > 0
-    const bytes = Buffer.alloc(size - start)
-    const raw = bytes.toString('utf8', 0, readSync(fd, bytes, 0, size - start, start))
+    const raw = read(start, size - start)
     const lines = raw.split('\n')
     if (truncated) lines.shift()
     let corruptedLines = 0
@@ -243,7 +256,7 @@ export function hasCodexInputInHistory(
       if (event.type === 'response_item' && p.role === 'user') {
         text = extractMessageText(p.content)
       } else if (event.type === 'event_msg' && p.type === 'user_message') {
-        text = typeof p.message === 'string' ? p.message : typeof p.text === 'string' ? p.text : ''
+        text = extractEventMsgText(p)
       }
       if (text === null) continue
       if (inputQuery) {
@@ -258,7 +271,7 @@ export function hasCodexInputInHistory(
     if (truncated || corruptedLines > 0) return 'unknown'
     if (inputQuery?.sentAt) {
       const sentMs = Date.parse(inputQuery.sentAt)
-      if (Number.isFinite(sentMs) && stat.mtimeMs + 50 < sentMs) return 'unknown'
+      if (Number.isFinite(sentMs) && mtimeMs + 50 < sentMs) return 'unknown'
     }
     if (sawUntaggedSameText) return 'unknown'
     return 'missing'

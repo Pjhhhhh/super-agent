@@ -15,7 +15,6 @@ import {
   aggregateTokenUsage,
   DEFAULT_AUTO_ROUTE_POLICY,
   DEFAULT_HOST_ROUTING_SETTINGS,
-  EXECUTION_POOL_KEYS,
   executionPoolSupportsNoWorkspace,
   isNoWorkspace,
   isSameTokenUsage,
@@ -30,7 +29,6 @@ import {
   parsePoolKey,
   parseReviewVerdict,
   parseTakeoverReviewConflictDecision,
-  poolSupportsNoWorkspace,
   resolveDefaultExecutionPool,
   resolveEffectiveExecutionPool,
   type AccessMode,
@@ -53,7 +51,6 @@ import {
   type GitDeliveryMode,
   type HostRoutingSettings,
   type HostWorkerAdapter,
-  type InputDeliveryState,
   type InputDeliveryView,
   type LandingGateCheck,
   type LandingGateContext,
@@ -74,7 +71,6 @@ import {
   type SurfaceKey,
   type TakeoverBatchResult,
   type TakeoverItemResult,
-  type TakeoverMigrationState,
   type TakeoverReviewConflictDecision,
   type TakeoverScope,
   type TaskInput,
@@ -177,6 +173,9 @@ interface TakeoverOpDoc {
   readonly opId: string
   readonly fingerprint: string
   readonly status: 'in_progress' | 'completed' | 'failed'
+  readonly targetSurface?: SurfaceKey
+  readonly targetPool?: ExecutionPoolKey
+  readonly targetSessionId?: string
   readonly orderedNodeIds?: readonly string[]
   readonly resolvedItems?: Readonly<Record<string, TakeoverItemResult>>
   readonly result?: TakeoverBatchResult
@@ -298,7 +297,6 @@ const SLOT_HOLDING_STATUSES = new Set<TicketStatus>([
   'cancel_requested',
 ])
 const waitingForThreads = (row: TicketIndexRow) => row.status === 'waiting' && row.activeAssignmentId === null
-const holdsSlot = (row: TicketIndexRow) => SLOT_HOLDING_STATUSES.has(row.status) && !waitingForThreads(row)
 
 const TERMINAL_STATUSES = new Set<TicketStatus>(['cancelled', 'completed', 'failed'])
 const STOP_REQUESTED_STATUSES = new Set<TicketStatus>(['pause_requested', 'cancel_requested'])
@@ -981,7 +979,8 @@ export class Domain {
     if (review.reviewerTicketId) {
       const reviewer = this.store.getTicketIndex(review.reviewerTicketId)
       const reviewerMeta = reviewer ? getTicketMeta(this.store, reviewer.id) : undefined
-      if (!reviewer || reviewer.role !== 'reviewer' || reviewerMeta?.reviewTargetTicketId !== row.id) {
+      const reviewerTarget = reviewerMeta?.reviewTargetTicketId?.trim().toUpperCase() ?? null
+      if (!reviewer || reviewer.role !== 'reviewer' || reviewerTarget !== row.id) {
         return {
           reviewRequired: true,
           reviewStatus: 'pending_review',
@@ -1152,14 +1151,15 @@ export class Domain {
     this.store.saveDoc('verification_result', ticketId, finding)
   }
 
-  private view(row: TicketIndexRow): TicketView {
-    const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-    const attention = this.store.getPendingAttentionForTicket(row.id)
-    const blocked = row.status === 'queued' ? this.blockedReason(row) : null
-    const workspaceWriter = row.status === 'queued' && row.accessMode !== 'live_read' && !isNoWorkspace(row.workspaceDir)
-      ? this.store.listLeases(row.workspaceDir).find(lease => lease.ticketId !== row.id)?.ticketId ?? null
-      : null
-    const instructions = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
+  private buildTicketSummaryView(params: {
+    readonly row: TicketIndexRow
+    readonly handle: WorkerHandleRow | undefined
+    readonly attention: AttentionRecord | undefined
+    readonly blocked: string | null
+    readonly workspaceWriter: string | null
+    readonly tokenUsage: TokenUsageSummary | null
+  }): TicketSummaryView {
+    const { row, handle, attention, blocked, workspaceWriter, tokenUsage } = params
     const status: TicketStatus = blocked ? 'waiting' : row.status
     const assignmentView = handle ? this.toAssignmentView(handle) : null
     const ticketAdmission = !assignmentView && row.status === 'queued'
@@ -1167,24 +1167,47 @@ export class Domain {
       : undefined
     const meta = getTicketMeta(this.store, row.id)
     const rateLimit = this.rateLimit(row)
-    const rateLimitRetryKnown = rateLimit
-      ? (this.store.getDoc<{ retryAtKnown?: boolean }>('admission_cooldown', buildAdmissionKey(
-          this.settings.pools[resolveEffectiveExecutionPool(row.poolKey)].adapter,
-          this.ticketAccount(row),
-          rateLimit.source.model,
-        ))?.retryAtKnown ?? true)
-      : undefined
+    let rateLimitRetryKnown: boolean | undefined
+    if (rateLimit) {
+      rateLimitRetryKnown = this.store.getDoc<{ retryAtKnown?: boolean }>('admission_cooldown', buildAdmissionKey(
+        this.settings.pools[resolveEffectiveExecutionPool(row.poolKey)].adapter,
+        this.ticketAccount(row),
+        rateLimit.source.model,
+      ))?.retryAtKnown ?? true
+    }
     const resolvedRetryAtKnown = assignmentView?.retryAtKnown ?? ticketAdmission?.retryAtKnown ?? rateLimitRetryKnown
-    const resolvedRetryAt = resolvedRetryAtKnown === false
-      ? null
-      : (assignmentView?.retryAt ?? ticketAdmission?.retryAt ?? (rateLimit?.retryAtMs ? new Date(rateLimit.retryAtMs).toISOString() : undefined))
-    const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
+    let resolvedRetryAt: string | null | undefined
+    if (resolvedRetryAtKnown === false) {
+      resolvedRetryAt = null
+    } else if (assignmentView?.retryAt !== undefined && assignmentView.retryAt !== null) {
+      resolvedRetryAt = assignmentView.retryAt
+    } else if (ticketAdmission?.retryAt !== undefined && ticketAdmission.retryAt !== null) {
+      resolvedRetryAt = ticketAdmission.retryAt
+    } else if (rateLimit?.retryAtMs) {
+      resolvedRetryAt = new Date(rateLimit.retryAtMs).toISOString()
+    }
+    let resolvedRequestedModel: string | null | undefined
+    if (assignmentView?.requestedModel !== undefined) {
+      resolvedRequestedModel = assignmentView.requestedModel
+    } else if (ticketAdmission?.requestedModel !== undefined) {
+      resolvedRequestedModel = ticketAdmission.requestedModel
+    } else if (meta.specifiedModel) {
+      resolvedRequestedModel = meta.specifiedModel
+    }
     let clientSessionId = row.clientSessionId
     if (clientSessionId === 'default') {
       const coreTicket = this.store.tickets.get(row.coreId)
       const coreThread = coreTicket?.channels?.[0]?.thread?.trim()
       if (coreThread) clientSessionId = coreThread
     }
+    const childIds = listChildTicketIds(this.store, row.id)
+    const verification = this.store.getDoc<VerificationFinding>('verification_result', row.id)
+    const rev = this.evaluateReviewState(row)
+    const retainedServices = this.getRetainedServices(row.id)
+    const inputDeliveries = this.publicInputDeliveries(row.id)
+    let waitReason = row.waitReason
+    if (blocked !== null) waitReason = blocked
+    else if (workspaceWriter) waitReason = `等待 ${workspaceWriter} 释放工作区租约`
     return {
       id: row.id,
       coreId: row.coreId,
@@ -1196,7 +1219,6 @@ export class Domain {
       workspace: row.workspaceDir,
       isolateWorktree: row.isolateWorktree,
       title: row.title,
-      instructions,
       mode: row.accessMode,
       role: row.role,
       gitDeliveryMode: row.gitDeliveryMode,
@@ -1211,11 +1233,7 @@ export class Domain {
         : {}),
       ...(meta.modelLocked ? { modelLocked: true } : {}),
       ...(meta.account ? { account: meta.account } : {}),
-      ...(assignmentView?.requestedModel !== undefined
-        ? { requestedModel: assignmentView.requestedModel }
-        : ticketAdmission?.requestedModel !== undefined
-          ? { requestedModel: ticketAdmission.requestedModel }
-          : meta.specifiedModel ? { requestedModel: meta.specifiedModel } : {}),
+      ...(resolvedRequestedModel !== undefined ? { requestedModel: resolvedRequestedModel } : {}),
       ...(assignmentView?.selectedModel !== undefined ? { selectedModel: assignmentView.selectedModel } : {}),
       ...(assignmentView?.confirmedModel !== undefined ? { confirmedModel: assignmentView.confirmedModel } : {}),
       ...(assignmentView?.modelConfirmed !== undefined ? { modelConfirmed: assignmentView.modelConfirmed } : {}),
@@ -1234,35 +1252,25 @@ export class Domain {
       threadId: handle?.hostSessionId ?? null,
       turnId: handle?.hostTurnId ?? null,
       summary: row.summary,
-      waitReason: blocked ?? (workspaceWriter ? `等待 ${workspaceWriter} 释放工作区租约` : row.waitReason),
+      waitReason,
       queueReason: row.status === 'queued' ? this.explainQueueReason(row) : null,
-      priority: meta.priority,
-      parentTicketId: getParentTicketId(this.store, row.id),
-      childTicketIds: listChildTicketIds(this.store, row.id),
-      ...(listChildTicketIds(this.store, row.id).length > 0 ? { childBlockers: this.evaluateChildBlockers(row.id).blockers } : {}),
-      ...(this.store.getDoc<VerificationFinding>('verification_result', row.id)
-        ? { verification: this.store.getDoc<VerificationFinding>('verification_result', row.id) }
-        : {}),
-      ...(() => {
-        const rev = this.evaluateReviewState(row)
-        return {
-          ...(rev.reviewRequired ? {
-            reviewRequired: true,
-            reviewStatus: rev.reviewStatus,
-            reviewVerdict: rev.reviewVerdict,
-            reviewerTicketId: rev.reviewerTicketId,
-            reviewedRequirementsVersion: rev.reviewedRequirementsVersion,
-            reviewedArtifactDigest: rev.reviewedArtifactDigest,
-          } : {}),
-          deliveryStage: this.computeDeliveryStage(row, rev.reviewStatus),
-        }
-      })(),
+      ...(childIds.length > 0 ? { childBlockers: this.evaluateChildBlockers(row.id).blockers } : {}),
+      ...(verification ? { verification } : {}),
+      ...(rev.reviewRequired ? {
+        reviewRequired: true,
+        reviewStatus: rev.reviewStatus,
+        reviewVerdict: rev.reviewVerdict,
+        reviewerTicketId: rev.reviewerTicketId,
+        reviewedRequirementsVersion: rev.reviewedRequirementsVersion,
+        reviewedArtifactDigest: rev.reviewedArtifactDigest,
+      } : {}),
+      deliveryStage: this.computeDeliveryStage(row, rev.reviewStatus),
       dependencies: row.dependencies,
       checkpointAt: row.checkpointAt,
       stopTarget: row.stopTarget,
       stopState: this.computeStopState(row),
-      ...(this.getRetainedServices(row.id).length > 0 ? { retainedServices: this.getRetainedServices(row.id) } : {}),
-      ...(this.publicInputDeliveries(row.id).length > 0 ? { inputDeliveries: this.publicInputDeliveries(row.id) } : {}),
+      ...(retainedServices.length > 0 ? { retainedServices } : {}),
+      ...(inputDeliveries.length > 0 ? { inputDeliveries } : {}),
       ...(meta.explicitPool ? { explicitPool: meta.explicitPool } : {}),
       ...(this.isMigrationFrozen(row.id) ? { migrationFrozen: true } : {}),
       tokenUsage,
@@ -1276,6 +1284,28 @@ export class Domain {
         report: row.latestReportId ? reportRef(row.latestReportId) : null,
         attention: attention ? attentionRef(attention.id) : null,
       },
+    }
+  }
+
+  private view(row: TicketIndexRow): TicketView {
+    const handle = this.store.getWorkerHandle(row.activeAssignmentId)
+    const attention = this.store.getPendingAttentionForTicket(row.id)
+    const blocked = row.status === 'queued' ? this.blockedReason(row) : null
+    const workspaceWriter = row.status === 'queued' && row.accessMode !== 'live_read' && !isNoWorkspace(row.workspaceDir)
+      ? this.store.listLeases(row.workspaceDir).find(lease => lease.ticketId !== row.id)?.ticketId ?? null
+      : null
+    const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
+    const instructions = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
+    const meta = getTicketMeta(this.store, row.id)
+    const base = this.buildTicketSummaryView({
+      row, handle, attention, blocked, workspaceWriter, tokenUsage,
+    })
+    return {
+      ...base,
+      instructions,
+      priority: meta.priority,
+      parentTicketId: getParentTicketId(this.store, row.id),
+      childTicketIds: listChildTicketIds(this.store, row.id),
     }
   }
 
@@ -1397,108 +1427,11 @@ export class Domain {
       const workspaceWriter = row.status === 'queued' && row.accessMode !== 'live_read' && !isNoWorkspace(row.workspaceDir)
         ? (leasesByWorkspace.get(row.workspaceDir) ?? []).find(lease => lease.ticketId !== row.id)?.ticketId ?? null
         : null
-      const status: TicketStatus = blocked ? 'waiting' : row.status
-      const assignmentView = handle ? this.toAssignmentView(handle) : null
       const ticketHandles = handlesByTicketId.get(row.id) ?? []
       const tokenUsage = aggregateTokenUsage(ticketHandles.map(item => item.tokenUsage))
-      let clientSessionId = row.clientSessionId
-      if (clientSessionId === 'default') {
-        const coreTicket = this.store.tickets.get(row.coreId)
-        const coreThread = coreTicket?.channels?.[0]?.thread?.trim()
-        if (coreThread) clientSessionId = coreThread
-      }
-      const meta = getTicketMeta(this.store, row.id)
-      const ticketAdmission = !assignmentView && row.status === 'queued'
-        ? this.store.getDoc<{ requestedModel?: string | null; retryAt?: string | null; retryAtKnown?: boolean }>('ticket_admission', row.id)
-        : undefined
-      const base: TicketSummaryView = {
-        id: row.id,
-        coreId: row.coreId,
-        surface: row.surface,
-        originSurface: meta.originSurface ?? row.surface,
-        poolKey: row.poolKey,
-        clientSessionId,
-        repoCommonDir: row.repoCommonDir,
-        workspace: row.workspaceDir,
-        isolateWorktree: row.isolateWorktree,
-        title: row.title,
-        mode: row.accessMode,
-        role: row.role,
-        gitDeliveryMode: row.gitDeliveryMode,
-        status,
-        holdsSlot: this.ticketHoldsSlot(row),
-        requirementsVersion: row.requirementsVersion,
-        executionRequirementsVersion: handle?.requirementsVersion ?? null,
-        rateLimit: this.rateLimit(row),
-        ...(meta.specifiedModel ? { specifiedModel: meta.specifiedModel } : {}),
-        ...(meta.specifiedReasoningEffort ? { specifiedReasoningEffort: meta.specifiedReasoningEffort } : {}),
-        ...(meta.modelLocked ? { modelLocked: true } : {}),
-        ...(meta.account ? { account: meta.account } : {}),
-        ...(assignmentView?.requestedModel !== undefined
-          ? { requestedModel: assignmentView.requestedModel }
-          : ticketAdmission?.requestedModel !== undefined
-            ? { requestedModel: ticketAdmission.requestedModel }
-            : meta.specifiedModel ? { requestedModel: meta.specifiedModel } : {}),
-        ...(assignmentView?.selectedModel !== undefined ? { selectedModel: assignmentView.selectedModel } : {}),
-        ...(assignmentView?.confirmedModel !== undefined ? { confirmedModel: assignmentView.confirmedModel } : {}),
-        ...(assignmentView?.modelConfirmed !== undefined ? { modelConfirmed: assignmentView.modelConfirmed } : {}),
-        ...(assignmentView?.modelMismatch !== undefined ? { modelMismatch: assignmentView.modelMismatch } : {}),
-        ...(assignmentView?.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: assignmentView.requestedReasoningEffort } : {}),
-        ...(assignmentView?.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: assignmentView.confirmedReasoningEffort } : {}),
-        ...(assignmentView?.reasoningConfirmed !== undefined ? { reasoningConfirmed: assignmentView.reasoningConfirmed } : {}),
-        ...(assignmentView?.reasoningMismatch !== undefined ? { reasoningMismatch: assignmentView.reasoningMismatch } : {}),
-        ...(assignmentView?.modelWarning !== undefined ? { modelWarning: assignmentView.modelWarning } : {}),
-        ...(assignmentView?.retryAt !== undefined
-          ? { retryAt: assignmentView.retryAt }
-          : ticketAdmission?.retryAt !== undefined ? { retryAt: ticketAdmission.retryAt } : {}),
-        ...(assignmentView?.retryAtKnown !== undefined
-          ? { retryAtKnown: assignmentView.retryAtKnown }
-          : ticketAdmission?.retryAtKnown !== undefined ? { retryAtKnown: ticketAdmission.retryAtKnown } : {}),
-        assignmentId: row.activeAssignmentId,
-        generation: row.activeGeneration,
-        threadId: handle?.hostSessionId ?? null,
-        turnId: handle?.hostTurnId ?? null,
-        summary: row.summary,
-        waitReason: blocked ?? (workspaceWriter ? `等待 ${workspaceWriter} 释放工作区租约` : row.waitReason),
-        queueReason: row.status === 'queued' ? this.explainQueueReason(row) : null,
-        ...(listChildTicketIds(this.store, row.id).length > 0 ? { childBlockers: this.evaluateChildBlockers(row.id).blockers } : {}),
-        ...(this.store.getDoc<VerificationFinding>('verification_result', row.id)
-          ? { verification: this.store.getDoc<VerificationFinding>('verification_result', row.id) }
-          : {}),
-        ...(() => {
-          const rev = this.evaluateReviewState(row)
-          return {
-            ...(rev.reviewRequired ? {
-              reviewRequired: true,
-              reviewStatus: rev.reviewStatus,
-              reviewVerdict: rev.reviewVerdict,
-              reviewerTicketId: rev.reviewerTicketId,
-              reviewedRequirementsVersion: rev.reviewedRequirementsVersion,
-              reviewedArtifactDigest: rev.reviewedArtifactDigest,
-            } : {}),
-            deliveryStage: this.computeDeliveryStage(row, rev.reviewStatus),
-          }
-        })(),
-        dependencies: row.dependencies,
-        checkpointAt: row.checkpointAt,
-        stopTarget: row.stopTarget,
-        stopState: this.computeStopState(row),
-        ...(this.getRetainedServices(row.id).length > 0 ? { retainedServices: this.getRetainedServices(row.id) } : {}),
-        ...(this.publicInputDeliveries(row.id).length > 0 ? { inputDeliveries: this.publicInputDeliveries(row.id) } : {}),
-        ...(meta.explicitPool ? { explicitPool: meta.explicitPool } : {}),
-        ...(this.isMigrationFrozen(row.id) ? { migrationFrozen: true } : {}),
-        tokenUsage,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-        ref: ticketRef(row.id),
-        refs: {
-          event: eventRef(row.eventId),
-          thread: `thread:${row.threadKey}`,
-          assignment: assignmentView?.ref ?? null,
-          report: row.latestReportId ? reportRef(row.latestReportId) : null,
-          attention: attention ? attentionRef(attention.id) : null,
-        },
-      }
+      const base = this.buildTicketSummaryView({
+        row, handle, attention, blocked, workspaceWriter, tokenUsage,
+      })
       if (!includeInstructions) return base
       const instructions = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
       return { ...base, instructions }
@@ -1973,7 +1906,9 @@ export class Domain {
         ...(modelLocked ? { modelLocked: true } : {}),
         ...(account !== null ? { account } : {}),
         ...(entry.task.reviewRequired === true ? { reviewRequired: true } : {}),
-        ...(entry.task.reviewTargetTicketId?.trim() ? { reviewTargetTicketId: entry.task.reviewTargetTicketId.trim() } : {}),
+        ...(entry.task.reviewTargetTicketId?.trim()
+          ? { reviewTargetTicketId: entry.task.reviewTargetTicketId.trim().toUpperCase() }
+          : {}),
         ...(entry.task.targetPool !== undefined ? { explicitPool: parseExecutionPoolKey(entry.task.targetPool, 'targetPool') } : {}),
       })
       this.appendRequirement(id, { version: 1, triggerId: trigger.id, mode: entry.accessMode })
@@ -2180,9 +2115,12 @@ export class Domain {
     }
     const accessMode = parseAccessMode(input.mode ?? parentRow.accessMode)
     const role = parseAgentRole(input.role ?? (accessMode === 'live_read' ? 'reviewer' : 'worker'))
-    const gitDeliveryMode = input.gitDeliveryMode === undefined
-      ? (accessMode === 'write' ? parentRow.gitDeliveryMode : 'local_only')
-      : parseGitDeliveryMode(input.gitDeliveryMode)
+    let gitDeliveryMode: GitDeliveryMode
+    if (input.gitDeliveryMode !== undefined) {
+      gitDeliveryMode = parseGitDeliveryMode(input.gitDeliveryMode)
+    } else {
+      gitDeliveryMode = accessMode === 'write' ? parentRow.gitDeliveryMode : 'local_only'
+    }
     const workspace = input.workspace ? this.normalizeWorkspace(input.workspace) : parentRow.workspaceDir
     const parentMeta = getTicketMeta(this.store, parentRow.id)
     const priority = input.priority !== undefined ? normalizePriority(input.priority) : parentMeta.priority
@@ -2238,7 +2176,9 @@ export class Domain {
           ...(inheritedLocked ? { modelLocked: true } : {}),
           ...(inheritedAccount ? { account: inheritedAccount } : {}),
           ...(input.reviewRequired === true ? { reviewRequired: true } : {}),
-          ...(input.reviewTargetTicketId?.trim() ? { reviewTargetTicketId: input.reviewTargetTicketId.trim() } : {}),
+          ...(input.reviewTargetTicketId?.trim()
+            ? { reviewTargetTicketId: input.reviewTargetTicketId.trim().toUpperCase() }
+            : {}),
           ...(input.threads ? { threads: input.threads } : {}),
         }],
       })
@@ -2276,14 +2216,22 @@ export class Domain {
       : roles.worker
     const meta = getTicketMeta(this.store, row.id)
     const locked = meta.modelLocked === true
+    let providerField: { provider: string } | Record<string, never> = {}
+    if (meta.specifiedProvider !== undefined && meta.specifiedProvider !== null) {
+      providerField = { provider: meta.specifiedProvider }
+    } else if (poolBase.provider !== undefined) {
+      providerField = { provider: poolBase.provider }
+    }
+    let effortField: { reasoningEffort: ReasoningEffort } | Record<string, never> = {}
+    if (meta.specifiedReasoningEffort !== undefined && meta.specifiedReasoningEffort !== null) {
+      effortField = { reasoningEffort: meta.specifiedReasoningEffort }
+    } else if (poolBase.reasoningEffort !== undefined) {
+      effortField = { reasoningEffort: poolBase.reasoningEffort }
+    }
     const baseModel: RoleModel = {
       model: meta.specifiedModel ?? poolBase.model,
-      ...(meta.specifiedProvider !== undefined && meta.specifiedProvider !== null
-        ? { provider: meta.specifiedProvider }
-        : poolBase.provider !== undefined ? { provider: poolBase.provider } : {}),
-      ...(meta.specifiedReasoningEffort !== undefined && meta.specifiedReasoningEffort !== null
-        ? { reasoningEffort: meta.specifiedReasoningEffort }
-        : poolBase.reasoningEffort !== undefined ? { reasoningEffort: poolBase.reasoningEffort } : {}),
+      ...providerField,
+      ...effortField,
       ...(!locked && poolBase.fallbacks ? { fallbacks: poolBase.fallbacks } : {}),
     }
     const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
@@ -2741,11 +2689,14 @@ export class Domain {
       .filter((item): item is TakeoverItemResult => item !== undefined)
     if (!items.length) return
     const first = items[0]!
+    const targetSurface = op.targetSurface ?? first.toSurface
+    const targetPool = op.targetPool ?? resolveEffectiveExecutionPool(targetSurface)
+    const targetSessionId = op.targetSessionId ?? this.requireTicket(first.ticketId).clientSessionId
     const batchResult: TakeoverBatchResult = {
       opId: op.opId,
-      targetSurface: first.toSurface,
-      targetPool: resolveEffectiveExecutionPool(first.toPool),
-      targetSessionId: this.requireTicket(first.ticketId).clientSessionId,
+      targetSurface,
+      targetPool,
+      targetSessionId,
       items,
       summary: {
         takenOver: items.filter(i => i.outcome === 'taken_over').length,
@@ -2769,6 +2720,23 @@ export class Domain {
       touchedOps.add(mig.opId)
       const current = this.store.getTicketIndex(entry.id)
       if (!current || TERMINAL_STATUSES.has(current.status)) {
+        if (current) {
+          const curMeta = getTicketMeta(this.store, current.id)
+          this.recordTakeoverItem(mig.opId, current.id, {
+            ticketId: current.id,
+            outcome: 'skipped',
+            migrationState: 'skipped',
+            reason: `工单已处于终态 (${current.status})，保留既有成果`,
+            originSurface: curMeta.originSurface ?? current.surface,
+            fromSurface: current.surface,
+            toSurface: current.surface,
+            fromPool: mig.fromPool,
+            toPool: mig.fromPool,
+            foregroundRevision: this.store.foregroundRevision(current.id),
+            movedOutboxCount: 0,
+            movedOutboxIds: [],
+          })
+        }
         this.store.deleteDoc('takeover_migration', entry.id)
         continue
       }
@@ -2790,6 +2758,23 @@ export class Domain {
           handle: barrier.handle,
         })
         this.recordTakeoverItem(mig.opId, current.id, item)
+      } else {
+        const latestRow = this.requireTicket(current.id)
+        const curMeta = getTicketMeta(this.store, latestRow.id)
+        this.recordTakeoverItem(mig.opId, current.id, {
+          ticketId: latestRow.id,
+          outcome: 'blocked',
+          migrationState: 'needs_reconcile',
+          reason: barrier.failureReason,
+          originSurface: curMeta.originSurface ?? latestRow.surface,
+          fromSurface: latestRow.surface,
+          toSurface: latestRow.surface,
+          fromPool: mig.fromPool,
+          toPool: mig.fromPool,
+          foregroundRevision: this.store.foregroundRevision(latestRow.id),
+          movedOutboxCount: 0,
+          movedOutboxIds: [],
+        })
       }
       reconciled.push(current.id)
     }
@@ -2970,15 +2955,7 @@ export class Domain {
     })
   }
 
-  pendingInputs(id: string): WorkerInput[] {
-    const row = this.requireTicket(id)
-    if (
-      STOP_REQUESTED_STATUSES.has(row.status)
-      || TERMINAL_STATUSES.has(row.status)
-      || ['paused', 'needs_reconcile', 'verifying'].includes(row.status)
-    ) {
-      return []
-    }
+  private buildCorePendingWorkerInputs(row: TicketIndexRow, activeGeneration: number): WorkerInput[] {
     const core = this.coreTicket(row)
     const versions = new Map(this.getRequirementHistory(row.id).map(item => [item.triggerId, item.version]))
     const inputs: WorkerInput[] = []
@@ -2990,12 +2967,17 @@ export class Domain {
         const requirementsVersion = versions.get(trigger.id)
         const text = this.triggerText(trigger)
         const ref = typeof trigger.meta.eventId === 'string' ? eventRef(trigger.meta.eventId) : `trigger:${trigger.id}`
-        const kind: WorkerInput['kind'] = trigger.meta.attentionReply === true
-          ? 'attention_reply'
-          : (requirementsVersion ? 'follow' : 'event')
+        let kind: WorkerInput['kind']
+        if (trigger.meta.attentionReply === true) {
+          kind = 'attention_reply'
+        } else if (requirementsVersion) {
+          kind = 'follow'
+        } else {
+          kind = 'event'
+        }
         inputs.push({
           id: input.id,
-          attemptId: key('attempt', row.id, input.id, String(row.activeGeneration)),
+          attemptId: key('attempt', row.id, input.id, String(activeGeneration)),
           text,
           kind,
           ref,
@@ -3007,7 +2989,7 @@ export class Domain {
           : `恢复工单执行，请结合补充消息 ${eventRef(this.store.triggers.get(input.triggerId)?.meta.eventId as string ?? input.triggerId)} 继续。`
         inputs.push({
           id: input.id,
-          attemptId: key('attempt', row.id, input.id, String(row.activeGeneration)),
+          attemptId: key('attempt', row.id, input.id, String(activeGeneration)),
           text,
           kind: 'note',
           ref: `input:${row.id}:${input.id}`,
@@ -3015,6 +2997,18 @@ export class Domain {
       }
     }
     return inputs
+  }
+
+  pendingInputs(id: string): WorkerInput[] {
+    const row = this.requireTicket(id)
+    if (
+      STOP_REQUESTED_STATUSES.has(row.status)
+      || TERMINAL_STATUSES.has(row.status)
+      || ['paused', 'needs_reconcile', 'verifying'].includes(row.status)
+    ) {
+      return []
+    }
+    return this.buildCorePendingWorkerInputs(row, row.activeGeneration)
   }
 
   markInputsDelivered(
@@ -3715,31 +3709,7 @@ export class Domain {
           } else if (needsActiveApproval && !row.stopTarget && ['running', 'verifying', 'launching'].includes(row.status)) {
             const nextVersion = human ? row.requirementsVersion + 1 : row.requirementsVersion
             if (human) this.appendRequirement(row.id, { version: nextVersion, triggerId: trigger.id, mode: row.accessMode })
-            const targetChannel = buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir)
-            this.store.enqueueOutbox({
-              id: key('reauth-event', row.id, eventId),
-              channel: targetChannel,
-              kind: 'notice',
-              ticketId: row.id,
-              text: `[事件需重评授权] ${row.id} 收到外部线程输入 (${normalizedThreadKey})，已暂停等待人工确认后恢复`,
-            }, true)
-            if (!this.store.getPendingAttentionForTicket(row.id)) {
-              this.store.saveAttention({
-                id: key('evt-att', row.id, eventId),
-                coreAttentionId: null,
-                ticketId: row.id,
-                assignmentId: `event-approval:${eventId}`,
-                generation: row.activeGeneration,
-                kind: 'approval',
-                prompt: `[${row.id} | event_approval | ws=${row.workspaceDir}] 外部事件 ${eventRef(eventId)} (${normalizedThreadKey}) 请求恢复写入工单，请确认是否授权继续`,
-                options: ['批准恢复并带入事件', '暂保持暂停'],
-                status: 'pending',
-                response: null,
-                createdAt: at,
-                resolvedAt: null,
-                expiresAt: null,
-              })
-            }
+            this.emitExternalEventApproval(row, eventId, normalizedThreadKey, at)
             this.store.updateTicketIndex({
               ...row,
               status: row.status === 'launching' ? 'launching' : 'pause_requested',
@@ -3754,31 +3724,7 @@ export class Domain {
             if (human) this.appendRequirement(row.id, { version: nextVersion, triggerId: trigger.id, mode: row.accessMode })
             if (!needsApproval) this.ensurePendingAssignmentForResume(core, '订阅 Thread 收到新事件自动唤醒')
             if (needsApproval) {
-              const targetChannel = buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir)
-              this.store.enqueueOutbox({
-                id: key('reauth-event', row.id, eventId),
-                channel: targetChannel,
-                kind: 'notice',
-                ticketId: row.id,
-                text: `[事件需重评授权] ${row.id} 收到外部线程输入 (${normalizedThreadKey})，已暂停等待人工确认后恢复`,
-              }, true)
-              if (!this.store.getPendingAttentionForTicket(row.id)) {
-                this.store.saveAttention({
-                  id: key('evt-att', row.id, eventId),
-                  coreAttentionId: null,
-                  ticketId: row.id,
-                  assignmentId: `event-approval:${eventId}`,
-                  generation: row.activeGeneration,
-                  kind: 'approval',
-                  prompt: `[${row.id} | event_approval | ws=${row.workspaceDir}] 外部事件 ${eventRef(eventId)} (${normalizedThreadKey}) 请求恢复写入工单，请确认是否授权继续`,
-                  options: ['批准恢复并带入事件', '暂保持暂停'],
-                  status: 'pending',
-                  response: null,
-                  createdAt: at,
-                  resolvedAt: null,
-                  expiresAt: null,
-                })
-              }
+              this.emitExternalEventApproval(row, eventId, normalizedThreadKey, at)
             }
             this.store.updateTicketIndex({
               ...row,
@@ -3896,7 +3842,7 @@ export class Domain {
             return ticketId
           }
           this.store.deleteDoc('takeover_migration', row.id)
-      this.store.releaseLease(row.id)
+          this.store.releaseLease(row.id)
           if (row.activeAssignmentId) this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
         }
         if (activeHandle) {
@@ -3913,7 +3859,7 @@ export class Domain {
           this.finishAssessment(row, '')
           this.engine.stopTicket(row.coreId, '用户取消')
           this.store.deleteDoc('takeover_migration', row.id)
-      this.store.releaseLease(row.id)
+          this.store.releaseLease(row.id)
         }
         this.store.updateTicketIndex({
           ...row,
@@ -3995,11 +3941,12 @@ export class Domain {
         return this.view(row)
       }
       const baseReason = event.message.trim() || '宿主异步执行失败'
-      const reason = event.stopReason && !baseReason.includes(event.stopReason)
-        ? `${baseReason} (stopReason=${event.stopReason})`
-        : event.errorCategory && !baseReason.includes(event.errorCategory)
-          ? `${baseReason} [${event.errorCategory}]`
-          : baseReason
+      let reason = baseReason
+      if (event.stopReason && !baseReason.includes(event.stopReason)) {
+        reason = `${baseReason} (stopReason=${event.stopReason})`
+      } else if (event.errorCategory && !baseReason.includes(event.errorCategory)) {
+        reason = `${baseReason} [${event.errorCategory}]`
+      }
       if (event.kind === 'exit' && row.accessMode !== 'write' && !row.stopTarget) {
         this.confirmInterrupted(row.id, event.assignmentId, event.generation, reason)
         return this.view(this.requireTicket(row.id))
@@ -4112,6 +4059,69 @@ export class Domain {
         updatedAt: this.now(),
       })
       return this.view(this.requireTicket(row.id))
+    })
+  }
+
+  private emitExternalEventApproval(
+    row: TicketIndexRow,
+    eventId: string,
+    normalizedThreadKey: string,
+    at: string,
+  ): void {
+    const targetChannel = buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir)
+    this.store.enqueueOutbox({
+      id: key('reauth-event', row.id, eventId),
+      channel: targetChannel,
+      kind: 'notice',
+      ticketId: row.id,
+      text: `[事件需重评授权] ${row.id} 收到外部线程输入 (${normalizedThreadKey})，已暂停等待人工确认后恢复`,
+    }, true)
+    if (!this.store.getPendingAttentionForTicket(row.id)) {
+      this.store.saveAttention({
+        id: key('evt-att', row.id, eventId),
+        coreAttentionId: null,
+        ticketId: row.id,
+        assignmentId: `event-approval:${eventId}`,
+        generation: row.activeGeneration,
+        kind: 'approval',
+        prompt: `[${row.id} | event_approval | ws=${row.workspaceDir}] 外部事件 ${eventRef(eventId)} (${normalizedThreadKey}) 请求恢复写入工单，请确认是否授权继续`,
+        options: ['批准恢复并带入事件', '暂保持暂停'],
+        status: 'pending',
+        response: null,
+        createdAt: at,
+        resolvedAt: null,
+        expiresAt: null,
+      })
+    }
+  }
+
+  private parkForActiveChildren(
+    fresh: TicketIndexRow,
+    handle: WorkerHandleRow,
+    reportSource: VerificationFinding['source'],
+    activeBlockers: readonly ChildBlockerView[],
+  ): void {
+    const ids = activeBlockers.map(c => `${c.id}(${c.reason})`).join('、')
+    this.store.saveDoc('parent_join', fresh.id, {
+      assignmentId: handle.assignmentId,
+      generation: handle.generation,
+      childIds: listChildTicketIds(this.store, fresh.id),
+      workspaceDir: handle.workspaceDir,
+      workspaceProtected: fresh.accessMode !== 'live_read',
+      at: this.now(),
+    })
+    this.store.releaseLease(fresh.id, handle.assignmentId)
+    this.saveVerificationFinding(fresh.id, {
+      passed: false,
+      source: reportSource,
+      satisfied: [],
+      missing: activeBlockers.map(b => `${b.id}: ${b.reason}`),
+      at: this.now(),
+    })
+    this.store.updateTicketIndex({
+      ...fresh,
+      waitReason: `等待子工单全部结束: ${ids}`,
+      updatedAt: this.now(),
     })
   }
 
@@ -4674,31 +4684,10 @@ export class Domain {
     const reportSource = this.store.getDoc<'report' | 'missed_recovery' | 'resume_verification'>('report_source', handle.assignmentId) ?? 'report'
     const childCheck = this.evaluateChildBlockers(stillVerifying.id)
     if (childCheck.activeBlockers.length > 0) {
-      const ids = childCheck.activeBlockers.map(c => `${c.id}(${c.reason})`).join('、')
       this.store.atomic(() => {
         const fresh = this.requireTicket(stillVerifying.id)
         if (fresh.status !== 'verifying' || fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation) return
-        this.store.saveDoc('parent_join', fresh.id, {
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          childIds: listChildTicketIds(this.store, fresh.id),
-          workspaceDir: handle.workspaceDir,
-          workspaceProtected: fresh.accessMode !== 'live_read',
-          at: this.now(),
-        })
-        this.store.releaseLease(fresh.id, handle.assignmentId)
-        this.saveVerificationFinding(fresh.id, {
-          passed: false,
-          source: reportSource,
-          satisfied: [],
-          missing: childCheck.activeBlockers.map(b => `${b.id}: ${b.reason}`),
-          at: this.now(),
-        })
-        this.store.updateTicketIndex({
-          ...fresh,
-          waitReason: `等待子工单全部结束: ${ids}`,
-          updatedAt: this.now(),
-        })
+        this.parkForActiveChildren(fresh, handle, reportSource, childCheck.activeBlockers)
       })
       return this.view(this.requireTicket(stillVerifying.id))
     }
@@ -4736,8 +4725,12 @@ export class Domain {
     let reviewSubmissionError: string | null = null
     if (report.accepted) {
       if (ticketMeta.reviewTargetTicketId) {
-        const target = this.store.getTicketIndex(ticketMeta.reviewTargetTicketId)
+        const normalizedMetaTarget = ticketMeta.reviewTargetTicketId.trim().toUpperCase()
+        const target = this.store.getTicketIndex(normalizedMetaTarget)
         const targetMeta = target ? getTicketMeta(this.store, target.id) : undefined
+        const reportedTargetId = typeof report.reviewVerdict?.targetTicketId === 'string'
+          ? report.reviewVerdict.targetTicketId.trim().toUpperCase()
+          : null
         if (stillVerifying.role !== 'reviewer') {
           reviewSubmissionError = `工单 ${stillVerifying.id} 角色为 ${stillVerifying.role}，无权提交复核结论`
         } else if (!target || !targetMeta?.reviewRequired) {
@@ -4746,10 +4739,14 @@ export class Domain {
           reviewSubmissionError = `Reviewer ${stillVerifying.id} 与目标 ${target.id} 工作区范围不一致`
         } else if (!report.reviewVerdict) {
           reviewSubmissionError = 'Reviewer 报告缺少结构化 reviewVerdict（必须明确 approved / changes_requested / rejected / inconclusive）'
-        } else if (report.reviewVerdict.targetTicketId.toUpperCase() !== target.id) {
-          reviewSubmissionError = `复核目标不匹配：预期 ${target.id}，实际 ${report.reviewVerdict.targetTicketId}`
+        } else if (reportedTargetId !== target.id) {
+          reviewSubmissionError = `复核目标不匹配：预期 ${target.id}，实际 ${String(report.reviewVerdict.targetTicketId ?? '')}`
         } else {
-          parseReviewVerdict(report.reviewVerdict.verdict)
+          try {
+            parseReviewVerdict(report.reviewVerdict.verdict)
+          } catch (err) {
+            reviewSubmissionError = err instanceof Error ? err.message : String(err)
+          }
         }
       } else if (report.reviewVerdict) {
         reviewSubmissionError = `工单 ${stillVerifying.id} 未绑定 reviewTargetTicketId，禁止提交未经授权的 reviewVerdict`
@@ -4825,11 +4822,12 @@ export class Domain {
         })
       }
       if (rev.reviewStatus !== 'approved') {
-        const waitText = rev.reviewStatus === 'stale'
-          ? '产物或需求版本已变化，旧复核结论已失效，等待重新复核'
-          : rev.reviewStatus === 'inconclusive'
-            ? '复核结论为无法确定，需补充证据并重新复核后才可交付'
-            : '已通过本地验收，等待针对当前版本的复核通过'
+        let waitText = '已通过本地验收，等待针对当前版本的复核通过'
+        if (rev.reviewStatus === 'stale') {
+          waitText = '产物或需求版本已变化，旧复核结论已失效，等待重新复核'
+        } else if (rev.reviewStatus === 'inconclusive') {
+          waitText = '复核结论为无法确定，需补充证据并重新复核后才可交付'
+        }
         this.store.atomic(() => {
           const fresh = this.requireTicket(stillVerifying.id)
           if (fresh.status !== 'verifying' || fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation) return
@@ -4873,11 +4871,16 @@ export class Domain {
       }
       this.store.deleteDoc('pending_review', stillVerifying.id)
     }
-    const gate: LandingGateResult = !report.accepted
-      ? { passed: false, summary: '执行方自行报告结果待回修', evidence: [] }
-      : reviewSubmissionError
-        ? { passed: false, summary: reviewSubmissionError, missing: [reviewSubmissionError], evidence: [] }
-        : trial ? await this.verifyTrial(stillVerifying, ctx, trial) : await this.landingGate(ctx)
+    let gate: LandingGateResult
+    if (!report.accepted) {
+      gate = { passed: false, summary: '执行方自行报告结果待回修', evidence: [] }
+    } else if (reviewSubmissionError) {
+      gate = { passed: false, summary: reviewSubmissionError, missing: [reviewSubmissionError], evidence: [] }
+    } else if (trial) {
+      gate = await this.verifyTrial(stillVerifying, ctx, trial)
+    } else {
+      gate = await this.landingGate(ctx)
+    }
 
     return this.store.atomic(() => {
       const fresh = this.requireTicket(stillVerifying.id)
@@ -4900,28 +4903,7 @@ export class Domain {
       }
       const recheckChildren = this.evaluateChildBlockers(fresh.id)
       if (recheckChildren.activeBlockers.length > 0) {
-        const ids = recheckChildren.activeBlockers.map(c => `${c.id}(${c.reason})`).join('、')
-        this.store.saveDoc('parent_join', fresh.id, {
-          assignmentId: currentHandle.assignmentId,
-          generation: currentHandle.generation,
-          childIds: listChildTicketIds(this.store, fresh.id),
-          workspaceDir: currentHandle.workspaceDir,
-          workspaceProtected: fresh.accessMode !== 'live_read',
-          at,
-        })
-        this.store.releaseLease(fresh.id, currentHandle.assignmentId)
-        this.saveVerificationFinding(fresh.id, {
-          passed: false,
-          source: reportSource,
-          satisfied: [],
-          missing: recheckChildren.activeBlockers.map(b => `${b.id}: ${b.reason}`),
-          at,
-        })
-        this.store.updateTicketIndex({
-          ...fresh,
-          waitReason: `等待子工单全部结束: ${ids}`,
-          updatedAt: at,
-        })
+        this.parkForActiveChildren(fresh, currentHandle, reportSource, recheckChildren.activeBlockers)
         return this.view(this.requireTicket(fresh.id))
       }
       if (recheckChildren.terminalBlockers.length > 0 && (this.coreTicket(fresh).follows?.length ?? 0) === 0) {
@@ -5126,11 +5108,14 @@ export class Domain {
     if (!Number.isSafeInteger(input.requirementsVersion) || input.requirementsVersion < 1) {
       throw new Error('复核绑定的需求版本必须为正整数')
     }
-    const resolvedVerdict: ReviewVerdict = input.verdict !== undefined
-      ? parseReviewVerdict(input.verdict)
-      : typeof input.approved === 'boolean'
-        ? (input.approved ? 'approved' : 'rejected')
-        : (() => { throw new Error('recordReviewVerdict 需要提供 verdict 或 approved') })()
+    let resolvedVerdict: ReviewVerdict
+    if (input.verdict !== undefined) {
+      resolvedVerdict = parseReviewVerdict(input.verdict)
+    } else if (typeof input.approved === 'boolean') {
+      resolvedVerdict = input.approved ? 'approved' : 'rejected'
+    } else {
+      throw new Error('recordReviewVerdict 需要提供 verdict 或 approved')
+    }
     if (input.verdict !== undefined && input.approved !== undefined && (resolvedVerdict === 'approved') !== input.approved) {
       throw new Error('verdict 与 approved 布尔值冲突')
     }
@@ -5143,7 +5128,8 @@ export class Domain {
       if (input.reviewerTicketId) {
         const reviewer = this.requireTicket(input.reviewerTicketId)
         const reviewerMeta = getTicketMeta(this.store, reviewer.id)
-        if (reviewer.role !== 'reviewer' || reviewerMeta.reviewTargetTicketId !== target.id) {
+        const reviewerTarget = reviewerMeta.reviewTargetTicketId?.trim().toUpperCase() ?? null
+        if (reviewer.role !== 'reviewer' || reviewerTarget !== target.id) {
           throw new Error(`工单 ${reviewer.id} 无权对 ${target.id} 出具复核结论`)
         }
         if (!isNoWorkspace(target.workspaceDir) && target.workspaceDir !== reviewer.workspaceDir && target.repoCommonDir !== reviewer.repoCommonDir) {
@@ -5238,11 +5224,12 @@ export class Domain {
       return false
     }) as Record<string, unknown> | undefined
     if (report.accepted === false || incompleteEv) {
-      const reason = typeof incompleteEv?.stopReason === 'string'
-        ? `执行未正常结束 (${incompleteEv.stopReason})，残留内容不可直接判为完成`
-        : typeof incompleteEv?.phase === 'string'
-          ? `仅捕获到半截输出 (${incompleteEv.phase})，缺少完整最终回答`
-          : '漏报候选未获接受或结果不完整，需人工核对'
+      let reason = '漏报候选未获接受或结果不完整，需人工核对'
+      if (typeof incompleteEv?.stopReason === 'string' && incompleteEv.stopReason.trim()) {
+        reason = `执行未正常结束 (${incompleteEv.stopReason.trim()})，残留内容不可直接判为完成`
+      } else if (typeof incompleteEv?.phase === 'string' && incompleteEv.phase.trim()) {
+        reason = `仅捕获到半截输出 (${incompleteEv.phase.trim()})，缺少完整最终回答`
+      }
       this.saveVerificationFinding(id, {
         passed: false,
         source: 'missed_recovery',
@@ -5439,8 +5426,7 @@ export class Domain {
         }
         this.finishAssessment(row, '')
         this.engine.stopTicket(row.coreId, currentHandle ? '人工核对后取消' : '人工核实无残留执行后取消')
-        this.store.deleteDoc('takeover_migration', row.id)
-      this.store.releaseLease(row.id)
+        this.store.releaseLease(row.id)
         this.store.updateTicketIndex({
           ...row,
           status: 'cancelled',
@@ -5652,42 +5638,11 @@ export class Domain {
     const uncertain = deliveries.filter(d => Boolean(d.inFlightAttemptId))
     if (uncertain.length === 0) return false
     const adapter = adapters[handle.adapter]
-    const core = this.coreTicket(row)
-    const versions = new Map(this.getRequirementHistory(row.id).map(item => [item.triggerId, item.version]))
-    const candidateInputs: WorkerInput[] = []
-    for (const input of core.inputs) {
-      if (!core.undelivered.includes(input.id)) continue
-      if (input.kind === 'trigger') {
-        const trigger = this.store.triggers.get(input.triggerId)
-        if (!trigger) continue
-        const requirementsVersion = versions.get(trigger.id)
-        const text = this.triggerText(trigger)
-        const ref = typeof trigger.meta.eventId === 'string' ? eventRef(trigger.meta.eventId) : `trigger:${trigger.id}`
-        candidateInputs.push({
-          id: input.id,
-          attemptId: key('attempt', row.id, input.id, String(handle.generation)),
-          kind: trigger.meta.attentionReply === true ? 'attention_reply' : (requirementsVersion ? 'follow' : 'event'),
-          ref,
-          text,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          ...(requirementsVersion !== undefined ? { requirementsVersion } : {}),
-        })
-      } else if (input.kind === 'text' || input.kind === 'resumed') {
-        const text = input.kind === 'text'
-          ? input.text
-          : `恢复工单执行，请结合补充消息 ${eventRef(this.store.triggers.get(input.triggerId)?.meta.eventId as string ?? input.triggerId)} 继续。`
-        candidateInputs.push({
-          id: input.id,
-          attemptId: key('attempt', row.id, input.id, String(handle.generation)),
-          kind: 'note',
-          ref: `input:${row.id}:${input.id}`,
-          text,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-        })
-      }
-    }
+    const candidateInputs = this.buildCorePendingWorkerInputs(row, handle.generation).map(item => ({
+      ...item,
+      assignmentId: handle.assignmentId,
+      generation: handle.generation,
+    }))
     const workerHandle: WorkerHandle = {
       adapter: handle.adapter,
       assignmentId: handle.assignmentId,
@@ -5721,7 +5676,12 @@ export class Domain {
         changed = true
         continue
       }
-      const probe = await adapter.checkInputInHistory(workerHandle, inputItem)
+      let probe: 'found' | 'missing' | 'unknown'
+      try {
+        probe = await adapter.checkInputInHistory(workerHandle, inputItem)
+      } catch {
+        probe = 'unknown'
+      }
       if (probe === 'found') {
         nextDeliveries[i] = { ...rec, state: 'in_history', inFlightAttemptId: null, updatedAt: this.now() }
         foundIds.push(rec.inputId)
@@ -5737,17 +5697,24 @@ export class Domain {
         changed = true
       }
     }
-    if (changed) this.saveStoredInputDeliveries(row.id, nextDeliveries)
-    if (!needsHuman && canResumeRunning && row.status === 'needs_reconcile') {
-      this.store.outbox.withdraw(key('reconcile-alert', row.id, handle.assignmentId, String(handle.generation)))
-      this.store.updateTicketIndex({ ...row, status: 'running', waitReason: null, updatedAt: this.now() })
-    }
-    if (foundIds.length > 0) {
-      this.markInputsDelivered(row.id, handle.assignmentId, handle.generation, foundIds, handle.hostTurnId ?? undefined)
-    }
-    if (needsHuman) {
-      this.needsReconcile(row.id, '断连重启后未能确认追加输入是否进入宿主历史，禁止盲目重发', handle.assignmentId, handle.generation)
-    }
+    this.store.atomic(() => {
+      const fresh = this.store.getTicketIndex(row.id)
+      if (!fresh || fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation) {
+        changed = false
+        return
+      }
+      if (changed) this.saveStoredInputDeliveries(fresh.id, nextDeliveries)
+      if (!needsHuman && canResumeRunning && fresh.status === 'needs_reconcile') {
+        this.store.outbox.withdraw(key('reconcile-alert', fresh.id, handle.assignmentId, String(handle.generation)))
+        this.store.updateTicketIndex({ ...fresh, status: 'running', waitReason: null, updatedAt: this.now() })
+      }
+      if (foundIds.length > 0) {
+        this.markInputsDelivered(fresh.id, handle.assignmentId, handle.generation, foundIds, handle.hostTurnId ?? undefined)
+      }
+      if (needsHuman) {
+        this.needsReconcile(fresh.id, '断连重启后未能确认追加输入是否进入宿主历史，禁止盲目重发', handle.assignmentId, handle.generation)
+      }
+    })
     return changed
   }
 
@@ -5826,14 +5793,17 @@ export class Domain {
           sentAt: sendAt,
           hostTurnId: handle.hostTurnId ?? null,
         }))
-        const ack = await adapter.deliverInput({
-          adapter: handle.adapter,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          hostSessionId: handle.hostSessionId,
-          hostTurnId: handle.hostTurnId,
-          pgid: handle.pgid,
-        }, enrichedBatch).catch(error => {
+        let ack: Awaited<ReturnType<HostWorkerAdapter['deliverInput']>>
+        try {
+          ack = await adapter.deliverInput({
+            adapter: handle.adapter,
+            assignmentId: handle.assignmentId,
+            generation: handle.generation,
+            hostSessionId: handle.hostSessionId,
+            hostTurnId: handle.hostTurnId,
+            pgid: handle.pgid,
+          }, enrichedBatch)
+        } catch (error) {
           const current = this.requireTicket(row.id)
           if (current.status === 'running' && current.activeAssignmentId === handle.assignmentId
             && current.activeGeneration === handle.generation) {
@@ -5850,9 +5820,8 @@ export class Domain {
             this.needsReconcile(row.id, reason, handle.assignmentId, handle.generation)
             errors.push({ ticketId: row.id, message: limit ? reason : String(error) })
           }
-          return null
-        })
-        if (!ack) return
+          return
+        }
         const after = this.requireTicket(row.id)
         if (after.status !== 'running' || after.activeAssignmentId !== handle.assignmentId ||
             after.activeGeneration !== handle.generation) return
@@ -6336,6 +6305,17 @@ export class Domain {
       throw new Error('ticketIds 必须为工单编号数组')
     }
 
+    const validatePoolTakeoverScope = () => {
+      if (!input.sourcePool) throw new Error('按执行池接管必须指定 sourcePool')
+      parseExecutionPoolKey(input.sourcePool, 'sourcePool')
+      if (!normalizedWorkspace && input.allowAllWorkspaces !== true) {
+        throw new Error('按执行池接管必须指定 workspace 范围或显式授权 allowAllWorkspaces')
+      }
+      if (normalizedWorkspace && input.allowAllWorkspaces === true) {
+        throw new Error('按执行池接管不能同时指定 workspace 与 allowAllWorkspaces')
+      }
+    }
+
     let scope: TakeoverScope
     if (input.scope !== undefined) {
       scope = input.scope
@@ -6352,14 +6332,7 @@ export class Domain {
         if (!normalizedWorkspace) throw new Error('按项目接管必须指定合法 workspace')
       } else {
         if (input.ticketIds !== undefined) throw new Error('按执行池接管禁止同时指定 ticketIds')
-        if (!input.sourcePool) throw new Error('按执行池接管必须指定 sourcePool')
-        parseExecutionPoolKey(input.sourcePool, 'sourcePool')
-        if (!normalizedWorkspace && input.allowAllWorkspaces !== true) {
-          throw new Error('按执行池接管必须指定 workspace 范围或显式授权 allowAllWorkspaces')
-        }
-        if (normalizedWorkspace && input.allowAllWorkspaces === true) {
-          throw new Error('按执行池接管不能同时指定 workspace 与 allowAllWorkspaces')
-        }
+        validatePoolTakeoverScope()
       }
     } else {
       if (input.ticketIds !== undefined && input.sourcePool !== undefined) {
@@ -6370,13 +6343,7 @@ export class Domain {
         if (input.ticketIds.length === 0) throw new Error('按工单接管必须提供非空 ticketIds')
         scope = 'ticket'
       } else if (input.sourcePool !== undefined) {
-        parseExecutionPoolKey(input.sourcePool, 'sourcePool')
-        if (!normalizedWorkspace && input.allowAllWorkspaces !== true) {
-          throw new Error('按执行池接管必须指定 workspace 范围或显式授权 allowAllWorkspaces')
-        }
-        if (normalizedWorkspace && input.allowAllWorkspaces === true) {
-          throw new Error('按执行池接管不能同时指定 workspace 与 allowAllWorkspaces')
-        }
+        validatePoolTakeoverScope()
         scope = 'pool'
       } else if (normalizedWorkspace) {
         if (input.allowAllWorkspaces === true) throw new Error('按项目接管禁止指定 allowAllWorkspaces')
@@ -6662,6 +6629,9 @@ export class Domain {
         opId: params.opId,
         fingerprint: params.fingerprint,
         status: 'in_progress',
+        targetSurface: params.targetSurface,
+        targetPool: params.targetPool,
+        targetSessionId: params.targetSessionId,
         orderedNodeIds,
         resolvedItems: priorResolved,
         createdAt: params.existingCreatedAt ?? at,
@@ -6862,6 +6832,9 @@ export class Domain {
           opId: params.opId,
           fingerprint: params.fingerprint,
           status: 'failed',
+          targetSurface: params.targetSurface,
+          targetPool: params.targetPool,
+          targetSessionId: params.targetSessionId,
           ...(opDoc?.orderedNodeIds ? { orderedNodeIds: opDoc.orderedNodeIds } : {}),
           ...(opDoc?.resolvedItems ? { resolvedItems: opDoc.resolvedItems } : {}),
           error: errMsg,
@@ -6894,6 +6867,9 @@ export class Domain {
       opId: params.opId,
       fingerprint: params.fingerprint,
       status: 'completed',
+      targetSurface: params.targetSurface,
+      targetPool: params.targetPool,
+      targetSessionId: params.targetSessionId,
       orderedNodeIds,
       resolvedItems: Object.fromEntries(resultById),
       result: batchResult,
@@ -6959,11 +6935,12 @@ export class Domain {
       ?? row.waitReason
       ?? null
     const worktreeDoc = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
-    const dirtyHint = worktreeDoc?.worktreePath
-      ? `工作树路径: ${worktreeDoc.worktreePath} (分支: ${worktreeDoc.branchName})`
-      : row.accessMode === 'write'
-        ? `工作区目录: ${row.workspaceDir}`
-        : null
+    let dirtyHint: string | null = null
+    if (worktreeDoc?.worktreePath) {
+      dirtyHint = `工作树路径: ${worktreeDoc.worktreePath} (分支: ${worktreeDoc.branchName})`
+    } else if (row.accessMode === 'write') {
+      dirtyHint = `工作区目录: ${row.workspaceDir}`
+    }
     this.store.saveDoc('migration_checkpoint', row.id, {
       ...meta,
       summary,
@@ -7017,16 +6994,42 @@ export class Domain {
       pgid: h.pgid,
     })
 
+    const safeProbeQuiescence = async (
+      adapter: HostWorkerAdapter,
+      ref: WorkerHandle,
+    ): Promise<QuiescenceState> => {
+      try {
+        return await adapter.confirmQuiescence(ref)
+      } catch (err) {
+        return { quiescent: false, unknown: true, reason: err instanceof Error ? err.message : String(err) }
+      }
+    }
+
+    const safeRequestStop = async (
+      adapter: HostWorkerAdapter,
+      ref: WorkerHandle,
+    ): Promise<string | null> => {
+      try {
+        await adapter.requestStop(ref, reasonLabel)
+        return null
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err)
+      }
+    }
+
     if (row.status === 'needs_reconcile') {
+      let extraStopDetail = ''
       if (unendedHandle && adapters[unendedHandle.adapter]) {
         const ref = handleRefOf(unendedHandle)
-        await adapters[unendedHandle.adapter]!.requestStop(ref, reasonLabel).catch(() => {})
-        await adapters[unendedHandle.adapter]!.confirmQuiescence(ref).catch(() => {})
+        const stopErr = await safeRequestStop(adapters[unendedHandle.adapter]!, ref)
+        const probe = await safeProbeQuiescence(adapters[unendedHandle.adapter]!, ref)
+        if (stopErr) extraStopDetail = `（停止尝试失败: ${stopErr}）`
+        else if (probe.reason) extraStopDetail = `（当前执行状态: ${probe.reason}）`
       }
       this.store.deleteDoc('takeover_migration', row.id)
       return {
         stopped: false,
-        failureReason: row.waitReason ?? '工单处于待人工核对状态，迁移前须先确认旧执行停稳并保留租约',
+        failureReason: `${row.waitReason ?? '工单处于待人工核对状态，迁移前须先确认旧执行停稳并保留租约'}${extraStopDetail}`,
       }
     }
 
@@ -7074,15 +7077,15 @@ export class Domain {
           return { stopped: false, failureReason: `迁移前缺少执行端 ${unendedHandle.adapter}，无法确认静默` }
         }
         const ref = handleRefOf(unendedHandle)
-        let q = await oldAdapter.confirmQuiescence(ref).catch(err => ({ quiescent: false, unknown: true, reason: String(err) }))
+        let q = await safeProbeQuiescence(oldAdapter, ref)
         if (!q.quiescent && !q.unknown) {
-          const stopErr = await oldAdapter.requestStop(ref, reasonLabel).then(() => null, err => String(err))
+          const stopErr = await safeRequestStop(oldAdapter, ref)
           if (stopErr) {
             this.needsReconcile(row.id, `迁移停止旧执行失败: ${stopErr}`, unendedHandle.assignmentId, unendedHandle.generation)
             this.store.deleteDoc('takeover_migration', row.id)
             return { stopped: false, failureReason: `迁移停止旧执行失败: ${stopErr}` }
           }
-          q = await oldAdapter.confirmQuiescence(ref).catch(err => ({ quiescent: false, unknown: true, reason: String(err) }))
+          q = await safeProbeQuiescence(oldAdapter, ref)
         }
         if (q.unknown || !q.quiescent) {
           const blockReason = q.reason ?? '迁移前旧执行停稳未确认，已保留租约等待核对'
@@ -7140,7 +7143,7 @@ export class Domain {
     }
 
     const ref = handleRefOf(unendedHandle)
-    const stopErr = await oldAdapter.requestStop(ref, reasonLabel).then(() => null, err => String(err))
+    const stopErr = await safeRequestStop(oldAdapter, ref)
     if (stopErr) {
       const reason = `迁移停止旧执行失败: ${stopErr}`
       this.needsReconcile(row.id, reason, unendedHandle.assignmentId, unendedHandle.generation)
@@ -7148,11 +7151,7 @@ export class Domain {
       return { stopped: false, failureReason: reason }
     }
 
-    const q = await oldAdapter.confirmQuiescence(ref).catch(err => ({
-      quiescent: false,
-      unknown: true,
-      reason: String(err),
-    }))
+    const q = await safeProbeQuiescence(oldAdapter, ref)
     if (q.unknown || !q.quiescent) {
       const reason = q.reason ?? '迁移前旧执行停稳未确认，已保留租约等待核对'
       this.needsReconcile(row.id, reason, unendedHandle.assignmentId, unendedHandle.generation)

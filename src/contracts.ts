@@ -383,10 +383,6 @@ export interface MissedResultCandidate {
   readonly evidence?: readonly unknown[]
 }
 
-/**
- * HostWorkerAdapter 异步事件。状态所有权在 Domain：旧 ticket / assignment / generation 不得改变新代次。
- * rate_limit 走退避；exit 表示进程已退出；timeout 与 error 表示结果不明或执行失败。
- */
 export type TakeoverScope = 'ticket' | 'project' | 'pool'
 export type TakeoverItemOutcome = 'taken_over' | 'blocked' | 'skipped'
 export type TakeoverMigrationState =
@@ -457,6 +453,10 @@ export interface InputDeliveryView {
   readonly updatedAt: string
 }
 
+/**
+ * HostWorkerAdapter 异步事件。状态所有权在 Domain：旧 ticket / assignment / generation 不得改变新代次。
+ * rate_limit 走退避；exit 表示进程已退出；timeout 与 error 表示结果不明或执行失败。
+ */
 export interface WorkerAsyncEvent {
   readonly ticketId: string
   readonly assignmentId: string
@@ -520,6 +520,18 @@ export function parseReviewVerdict(value: unknown): ReviewVerdict {
     return value
   }
   throw new Error('复核结论 verdict 无效：仅支持 approved | changes_requested | rejected | inconclusive')
+}
+
+export function parseOptionalReasoningEffort(value: unknown, field = 'reasoningEffort'): ReasoningEffort | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return undefined
+    if (trimmed === 'low' || trimmed === 'medium' || trimmed === 'high' || trimmed === 'xhigh' || trimmed === 'max') {
+      return trimmed
+    }
+  }
+  throw new Error(`${field} 无效: ${String(value)}`)
 }
 
 export interface VerificationFinding {

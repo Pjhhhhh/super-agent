@@ -37,14 +37,9 @@ export interface AgyAppAdapterOptions {
   readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   readonly transcriptBrainDir?: string
   readonly autoArchive?: boolean
-  /**
-   * 仅当调用方已用真实 ConversationService 证明同会话可追加时设置。
-   * 未设置时 deliverInput 明确拒绝，不把 CreateConversation 或归档标签当成投递。
-   */
   readonly followMethod?: AgyAppFollowMethod
 }
 
-/** 已核实可向同一 conversation 追加用户文本的 Connect 方法。 */
 export type AgyAppFollowMethod = 'SendUserMessage'
 
 const PROVEN_FOLLOW_METHODS = new Set<AgyAppFollowMethod>(['SendUserMessage'])
@@ -79,22 +74,6 @@ function pickNonEmptyString(...candidates: readonly unknown[]): string | undefin
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
   return value as Record<string, unknown>
-}
-
-function isFollowAccepted(body: Record<string, unknown>, conversationId: string): boolean {
-  if (body.code !== undefined || body.error !== undefined) return false
-  const conversation = asRecord(body.conversation)
-  const message = asRecord(body.message)
-  const returnedId = pickNonEmptyString(
-    body.conversationId,
-    conversation.id,
-    message.conversationId,
-    body.id,
-  )
-  if (returnedId && returnedId !== conversationId) return false
-  const messageId = pickNonEmptyString(body.messageId, message.id, body.userMessageId)
-  const accepted = body.accepted === true || body.ok === true
-  return accepted || messageId !== undefined || returnedId === conversationId
 }
 
 function makeRateLimitError(message: string): Error & { status: number } {
@@ -164,7 +143,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
       : undefined
     this.capabilities = {
       canSteerInFlight: false,
-      canDeliverWhenIdle: Boolean(this.followMethod),
+      canDeliverWhenIdle: false,
       canStopHard: false,
       canResume: false,
       canCollectMissedResult: false,
@@ -340,17 +319,6 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     }
 
     return { status: response.status, notFound: false, body: parsed }
-  }
-
-  private resolveProjectId(ctx: LaunchContext, endpoint: AgyAppEndpoint): string | undefined {
-    if (isNoWorkspace(ctx.workspaceDir) || !endpoint.projects) return undefined
-    const direct = endpoint.projects[ctx.workspaceDir]?.trim()
-    if (direct) return direct
-    if (ctx.workspaceDir === ctx.repoCommonDir) {
-      const common = endpoint.projects[ctx.repoCommonDir]?.trim()
-      if (common) return common
-    }
-    return undefined
   }
 
   async startAssignment(_ctx: LaunchContext, _roleModel: RoleModel): Promise<WorkerHandle> {

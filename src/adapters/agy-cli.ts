@@ -923,9 +923,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
         const resRec = asRecord(result)
-        const rawStop = typeof resRec.stopReason === 'string'
-          ? resRec.stopReason.trim()
-          : (typeof resRec.stop_reason === 'string' ? resRec.stop_reason.trim() : '')
+        const rawStop = firstNonEmptyString(resRec.stopReason, resRec.stop_reason)
         const stopReason = rawStop || 'end_turn'
         session.lastStopReason = stopReason
         if (session.quotaWarning) {
@@ -1110,7 +1108,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       }
       session.sessionId = sessionId
       const modelsObj = asRecord(created.models)
-      const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) ?? null
+      const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
       const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel, { currentModelId })
       this.sessions.set(ctx.assignmentId, session)
       this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
@@ -1247,16 +1245,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     return this.inspectGroup(handle, true)
   }
 
+  private resolveTranscriptPath(hostSessionId: string): string | null {
+    const sid = hostSessionId.trim()
+    if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
+      return null
+    }
+    const transcriptPath = join(this.transcriptBrainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
+    return existsSync(transcriptPath) ? transcriptPath : null
+  }
+
   checkInputInHistory(
     handle: WorkerHandle,
     input: WorkerInput,
   ): 'found' | 'missing' | 'unknown' {
-    const sid = handle.hostSessionId.trim()
-    if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
-      return 'unknown'
-    }
-    const transcriptPath = join(this.transcriptBrainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
-    if (!existsSync(transcriptPath)) return 'unknown'
+    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId)
+    if (!transcriptPath) return 'unknown'
     let raw = ''
     let mtimeMs = 0
     try {
@@ -1317,12 +1320,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (active && !active.exited && active.promptInFlight) {
       return null
     }
-    const sid = handle.hostSessionId.trim()
-    if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
-      return null
-    }
-    const transcriptPath = join(this.transcriptBrainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
-    if (!existsSync(transcriptPath)) return null
+    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId)
+    if (!transcriptPath) return null
     let raw = ''
     try {
       raw = readFileSync(transcriptPath, 'utf8')
