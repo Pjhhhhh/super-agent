@@ -61,17 +61,17 @@ _Avoid_: 作业轮次、Run
 _Avoid_: 进度回执、结果包
 
 **Attention**:
-当 **Worker** 提出需要人类拍板的问题或原生安全审批请求时，挂载在 **Ticket** 上等待答复的阻塞项。
+当 **Worker** 提出需要人类拍板的问题、原生安全审批请求，或跨体系接管触发旧体系显式复核冲突（`takeover_review_conflict`：`reassign` / `keep_original` / `keep_paused`）时，挂载在 **Ticket** 上等待答复的阻塞项。
 _Avoid_: 人工干预项、弹窗审批
 
 **Outbox**:
-按 **Channel** 排队并防抖合并或即时投递外部输出（`acknowledgement` / `reply` / `notice`）的待发账本，由 `OutboxRelay` 统一负责 SSE 推流、同批合并、Heartbeat 顺风车去重与桌面提示。
+按 **Channel** 排队并防抖合并或即时投递外部输出（`acknowledgement` / `reply` / `notice`）的待发账本，由 `OutboxRelay` 与 `DeliveryLedger` 统一负责 SSE 推流、同批合并、Heartbeat 顺风车去重、6 级投递证据校验与桌面提示；超过 6 条合并消息时保留 `outbox:pending` 与 `outbox:<id>` 供按需召回全文。
 _Avoid_: 消息回执、回调队列
 
 ### 角色与工作区隔离
 
 **Router**:
-面向当前工作目录或无目录会话（`sa:no-workspace`）的只读主会话（`Main Session`），仅在生效 **Policy** 为 `auto-route`（或显式调用协调入口）时承担 **Eval** 研判、稳定拆单、决定并发度，派单后默认全双工异步立即返回，并在用户下次发话时汇总 **Outbox** 回投；其自身协调 Token 开销与后台隔离 **Worker** 执行开销分账核算。
+面向当前工作目录或无目录会话（`sa:no-workspace`）的只读主会话（`Main Session`），支持 `agy-app`、`agy-cli`、`codex-cli` 三前台入口（`SurfaceKey`）。仅在生效 **Policy** 为 `auto-route`（或显式调用协调入口）时承担 **Eval** 研判、稳定拆单、决定并发度，派单后默认全双工异步立即返回，并在用户下次发话时汇总 **Outbox** 回投；其自身协调 Token 开销与后台隔离 **Worker** 执行开销分账核算。
 _Avoid_: 前台助手、ControlSurface
 
 **Coordinator**:
@@ -79,7 +79,7 @@ _Avoid_: 前台助手、ControlSurface
 _Avoid_: OrchestratorLedger、总控网关
 
 **Executor**:
-遵循内核抽象端口（`start` / `deliver` / `stop`）、具体拉起并管理后台运行实例的执行端口实现。
+遵循内核抽象端口（`start` / `deliver` / `stop` / `checkInputInHistory`）、具体拉起并管理后台运行实例的执行端口实现，当前由 `agy-cli` 与 `codex-cli` 双后台执行池（`ExecutionPoolKey`）承接新任务与主动接管迁移（`agy-app` 仅保留存量在途单退场只读查停与静默确认）。
 _Avoid_: WorkerRuntime、执行驱动
 
 **Worker**:
@@ -87,11 +87,11 @@ _Avoid_: WorkerRuntime、执行驱动
 _Avoid_: 子代理容器、执行器
 
 **Watchdog**:
-独立运行的只读巡检角色，在正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，仅在真实停滞或连续失败时发起诊断并向 **Coordinator** 请求恢复。
+独立运行的只读巡检角色，在正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，自动识别长任务 `checkpoint` 活跃、`pending_review` 豁免与 `host_unreachable`，仅在真实停滞或连续失败时发起有限安全恢复（`maxSafeRecoveries`）或诊断。
 _Avoid_: HealthWatchdog、心跳定时器
 
 **Access Mode**:
-授予当前 **Assignment** 的目标目录访问级别，分为实时只读（`live_read`）、独占检查（`exclusive_exec`）与写入（`write`）。对于不绑定本地目录的无目录会话（`sa:no-workspace`），访问级别恒锁定为 `live_read`，不分配物理目录租约。
+授予当前 **Assignment** 的目标目录访问级别，分为实时只读（`live_read`）、独占检查（`exclusive_exec`）与写入（`write`）。对于不绑定本地目录的无目录会话（`sa:no-workspace`），访问级别恒锁定为 `live_read`，仅由 `agy-cli` 执行池承接，不分配物理目录租约。
 _Avoid_: 目录锁、读写标志
 
 **Quiescence**:

@@ -19,6 +19,7 @@ export interface AdmissionCooldownRecord {
   readonly reason: string
   readonly retryAt: string
   readonly retryAtMs: number
+  readonly retryAtKnown: boolean
   readonly hitCount: number
   readonly updatedAt: string
 }
@@ -117,6 +118,7 @@ export function recordAdmissionFailure(
   const parsedMs = input.retryAfterMs && input.retryAfterMs > 0
     ? input.retryAfterMs
     : parseRetryAfterMs(input.message)
+  const retryAtKnown = parsedMs !== null
   const backoffMs = parsedMs ?? Math.min(
     MAX_DEFAULT_BACKOFF_MS,
     Math.max(1_000, input.defaultBackoffMs) * (2 ** Math.min(hitCount - 1, 6)),
@@ -131,6 +133,7 @@ export function recordAdmissionFailure(
     reason: input.message.trim().slice(0, 240) || input.failureClass,
     retryAt: new Date(retryAtMs).toISOString(),
     retryAtMs,
+    retryAtKnown,
     hitCount,
     updatedAt: new Date(input.nowMs).toISOString(),
   }
@@ -147,11 +150,13 @@ export type DispatchAdmissionResult =
       readonly degraded: boolean
       readonly degradeReason: string | null
       readonly retryAt: string | null
+      readonly retryAtKnown?: boolean
     }
   | {
       readonly admitted: false
       readonly requestedModel: string | null
-      readonly retryAt: string
+      readonly retryAt: string | null
+      readonly retryAtKnown: boolean
       readonly retryAtMs: number
       readonly reason: string
     }
@@ -161,6 +166,35 @@ function isSameProviderFamily(primary: RoleModel, fallback: RoleModel): boolean 
   return primary.provider.trim().toLowerCase() === fallback.provider.trim().toLowerCase()
 }
 
+function formatCooldownDenied(requestedModel: string | null, cooldown: AdmissionCooldownRecord, prefix?: string): {
+  readonly admitted: false
+  readonly requestedModel: string | null
+  readonly retryAt: string | null
+  readonly retryAtKnown: boolean
+  readonly retryAtMs: number
+  readonly reason: string
+} {
+  const known = cooldown.retryAtKnown !== false
+  const retryAt = known ? cooldown.retryAt : null
+  const modelLabel = requestedModel ?? 'default'
+  let detail: string
+  if (prefix) {
+    detail = `${prefix} (${cooldown.reason})`
+  } else if (known) {
+    detail = `模型 ${modelLabel} 处于配额冷却中，恢复时间 ${cooldown.retryAt}`
+  } else {
+    detail = `模型 ${modelLabel} 处于配额冷却中（宿主未返回具体重试时间，暂缓派发）`
+  }
+  return {
+    admitted: false,
+    requestedModel,
+    retryAt,
+    retryAtKnown: known,
+    retryAtMs: cooldown.retryAtMs,
+    reason: detail,
+  }
+}
+
 export function selectModelForDispatch(
   store: Store,
   input: {
@@ -168,6 +202,7 @@ export function selectModelForDispatch(
     readonly adapter: string
     readonly account?: string | null
     readonly roleModel: RoleModel
+    readonly locked?: boolean
     readonly nowMs: number
     readonly commit?: boolean
   },
@@ -199,6 +234,16 @@ export function selectModelForDispatch(
     }
   }
 
+  if (input.locked) {
+    return formatCooldownDenied(
+      requestedModel,
+      primaryCooldown,
+      primaryCooldown.retryAtKnown !== false
+        ? `锁定模型 ${requestedModel} 处于配额冷却中，禁止降级，恢复时间 ${primaryCooldown.retryAt}`
+        : `锁定模型 ${requestedModel} 处于配额冷却中，禁止降级（宿主未返回具体重试时间）`,
+    )
+  }
+
   const priorDegradation = store.getDoc<TicketDegradationRecord>(DEGRADATION_DOC_KIND, input.ticketId)
   if (priorDegradation) {
     const fbKey = buildAdmissionKey(input.adapter, input.account, priorDegradation.selectedModel)
@@ -213,17 +258,12 @@ export function selectModelForDispatch(
           roleModel: matched,
           degraded: true,
           degradeReason: priorDegradation.reason,
-          retryAt: primaryCooldown.retryAt,
+          retryAt: primaryCooldown.retryAtKnown !== false ? primaryCooldown.retryAt : null,
+          retryAtKnown: primaryCooldown.retryAtKnown !== false,
         }
       }
     }
-    return {
-      admitted: false,
-      requestedModel,
-      retryAt: (fbCooldown ?? primaryCooldown).retryAt,
-      retryAtMs: (fbCooldown ?? primaryCooldown).retryAtMs,
-      reason: `主模型与备用模型均处于配额冷却 (${(fbCooldown ?? primaryCooldown).reason})`,
-    }
+    return formatCooldownDenied(requestedModel, fbCooldown ?? primaryCooldown, '主模型与备用模型均处于配额冷却')
   }
 
   for (const fb of input.roleModel.fallbacks ?? []) {
@@ -249,15 +289,10 @@ export function selectModelForDispatch(
       roleModel: fb,
       degraded: true,
       degradeReason,
-      retryAt: primaryCooldown.retryAt,
+      retryAt: primaryCooldown.retryAtKnown !== false ? primaryCooldown.retryAt : null,
+      retryAtKnown: primaryCooldown.retryAtKnown !== false,
     }
   }
 
-  return {
-    admitted: false,
-    requestedModel,
-    retryAt: primaryCooldown.retryAt,
-    retryAtMs: primaryCooldown.retryAtMs,
-    reason: `模型 ${requestedModel ?? 'default'} 处于配额冷却中，恢复时间 ${primaryCooldown.retryAt}`,
-  }
+  return formatCooldownDenied(requestedModel, primaryCooldown)
 }

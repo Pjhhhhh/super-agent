@@ -12,6 +12,7 @@ export const decisionMemoryTool = {
     type: 'object', required: ['action'], additionalProperties: false,
     properties: {
       action: { type: 'string', enum: ['record', 'correct', 'revoke', 'propose', 'confirm', 'forget', 'recall', 'history'] },
+      scope: { type: 'string', enum: ['session', 'project'], description: '作用域：session 为当前会话私有；project 为同工作区跨入口共享' },
       topic: { type: 'string', maxLength: 120 },
       opId: { type: 'string', maxLength: 160 },
       sourceRef: { type: 'string', description: '当前会话有权访问的 ticket、assignment 或 report 引用' },
@@ -37,10 +38,22 @@ interface MemoryScope {
   principalId?: string
 }
 
+interface ConflictDiff {
+  readonly previousRevision: number
+  readonly previousSurface: ChannelContext['surface'] | null
+  readonly previousText: string | null
+  readonly currentRevision: number
+  readonly currentSurface: ChannelContext['surface'] | null
+  readonly currentText: string | null
+}
+
 interface Revision {
   topic: string
   revision: number
   action: 'record' | 'correct' | 'revoke' | 'propose' | 'confirm' | 'forget'
+  scope?: 'session' | 'project'
+  authorSurface?: ChannelContext['surface']
+  authorSessionId?: string
   category?: MemoryCategory
   confidence?: number
   status?: 'candidate' | 'confirmed' | 'forgotten'
@@ -48,6 +61,7 @@ interface Revision {
   at: string
   expiresAt: string | null
   source: ReturnType<typeof resolveSource>
+  conflictDiff?: ConflictDiff
 }
 
 function field(value: unknown, name: string, max: number) {
@@ -57,9 +71,16 @@ function field(value: unknown, name: string, max: number) {
   return value.trim()
 }
 
-function resolveSource(domain: Domain, workspace: string, channel: ChannelContext, ref: string) {
+function resolveSource(
+  domain: Domain,
+  workspace: string,
+  channel: ChannelContext,
+  ref: string,
+  memoryScope: 'session' | 'project' = 'session',
+) {
   const denied = '找不到当前会话可用的来源引用'
-  if (!domain.canReadReference(ref, workspace, channel)) throw new Error(denied)
+  if (memoryScope === 'session' && !domain.canReadReference(ref, workspace, channel)) throw new Error(denied)
+  if (memoryScope === 'project' && !domain.canReadReference(ref, workspace)) throw new Error(denied)
   const { store } = domain
   const report = ref.startsWith('report:')
     ? store.getDoc<{ assignmentId: string, requirementsVersion: number }>('report', ref.slice('report:'.length))
@@ -67,7 +88,8 @@ function resolveSource(domain: Domain, workspace: string, channel: ChannelContex
   const handle = store.getWorkerHandle(report?.assignmentId ?? (ref.startsWith('assignment:') ? ref.slice('assignment:'.length) : null))
   const ticketId = handle?.ticketId ?? (/^ticket:T-\d+$/.test(ref) ? ref.slice('ticket:'.length) : undefined)
   const row = ticketId && store.getTicketIndex(ticketId)
-  if (!row || row.clientSessionId !== channel.clientSessionId) throw new Error(denied)
+  if (!row || row.workspaceDir !== workspace) throw new Error(denied)
+  if (memoryScope === 'session' && row.clientSessionId !== channel.clientSessionId) throw new Error(denied)
   const version = report?.requirementsVersion ?? handle?.requirementsVersion ?? row.requirementsVersion
   const trigger = store.getDoc<{version: number, triggerId: string}[]>('req', row.id)?.find(r => r.version === version)
   return {
@@ -88,8 +110,9 @@ function expiry(value: unknown) {
 }
 
 function readRevisions(
-  domain: Domain, head: string, history: string | null, now: string, topic: string | null, args: Record<string, unknown>,
+  domain: Domain, scopeKey: string, head: string, history: string | null, now: string, topic: string | null, args: Record<string, unknown>,
   visible: (item: Revision) => boolean,
+  memoryScope: 'session' | 'project',
 ) {
   const offset = args.offset === undefined ? 0 : args.offset
   const limit = args.limit === undefined ? 5 : args.limit
@@ -122,7 +145,30 @@ function readRevisions(
       history && current?.revision !== entry.revision ? 'superseded' :
       entry.expiresAt && entry.expiresAt <= now ? 'expired' :
       entry.status === 'candidate' ? 'candidate' : 'active'
-    return { ...entry, state }
+    let conflictDiff: ConflictDiff | undefined
+    if (!history && memoryScope === 'project' && state === 'active' && entry.revision > 1) {
+      const topicHistory = 'memory_revision:' + key(scopeKey, entry.topic)
+      const histRows = domain.db.prepare('SELECT value FROM sa_aggregate WHERE kind=? ORDER BY CAST(id AS INTEGER) DESC')
+        .all(topicHistory)
+      for (const hRow of histRows) {
+        const prev = JSON.parse(String(hRow.value)) as Revision
+        if (prev.revision >= entry.revision) continue
+        if (prev.text && prev.text !== entry.text && (
+          prev.authorSurface !== entry.authorSurface || prev.authorSessionId !== entry.authorSessionId
+        )) {
+          conflictDiff = {
+            previousRevision: prev.revision,
+            previousSurface: prev.authorSurface ?? null,
+            previousText: prev.text,
+            currentRevision: entry.revision,
+            currentSurface: entry.authorSurface ?? null,
+            currentText: entry.text,
+          }
+          break
+        }
+      }
+    }
+    return { ...entry, ...(conflictDiff ? { conflictDiff } : {}), state }
   })
   return { items, nextOffset: rows.length > limit ? offset + limit : null }
 }
@@ -136,9 +182,20 @@ export function callDecisionMemory(
     throw new Error('长期决定需要绑定会话和实际工作目录')
   }
   const workspace = realpathSync(scope.workspace)
+  const rawScope = args.scope === undefined ? 'session' : args.scope
+  if (rawScope !== 'session' && rawScope !== 'project') {
+    throw new Error(`无效的长期决定作用域：${String(rawScope)}`)
+  }
+  const memoryScope: 'session' | 'project' = rawScope
   const owner = principalId === undefined
     ? ['session', channel.clientSessionId] : ['principal', field(principalId, 'principalId', 512)]
-  const scopeKey = key('memory', JSON.stringify([workspace, channel.surface, ...owner]))
+  let scopeKey: string
+  if (memoryScope === 'project') {
+    const projectSeed = principalId === undefined ? workspace : JSON.stringify([workspace, field(principalId, 'principalId', 512)])
+    scopeKey = key('memory_project', projectSeed)
+  } else {
+    scopeKey = key('memory', JSON.stringify([workspace, channel.surface, ...owner]))
+  }
   const head = 'memory:' + scopeKey
   const now = new Date(nowMs).toISOString()
   const { action } = args
@@ -147,11 +204,13 @@ export function callDecisionMemory(
   }
   const topic = action === 'recall' && args.topic === undefined ? null : field(args.topic, 'topic', 120).normalize('NFC')
   const history = 'memory_revision:' + key(scopeKey, topic ?? '')
-  const visible = (entry: Revision) => domain.canReadReference(entry.source.ref, workspace, channel)
+  const visible = (entry: Revision) => memoryScope === 'project'
+    ? domain.canReadReference(entry.source.ref, workspace)
+    : domain.canReadReference(entry.source.ref, workspace, channel)
   const { store } = domain
   const structuredContent = store.atomic(() => {
     if (action === 'history' || action === 'recall') {
-      return readRevisions(domain, head, action === 'history' ? history : null, now, topic, args, visible)
+      return readRevisions(domain, scopeKey, head, action === 'history' ? history : null, now, topic, args, visible, memoryScope)
     }
     const allowedWrite = ['record', 'correct', 'revoke', 'propose', 'confirm', 'forget'] as const
     if (!topic || !allowedWrite.includes(action as typeof allowedWrite[number])) {
@@ -170,7 +229,7 @@ export function callDecisionMemory(
     const opId = field(args.opId, 'opId', 160)
     const rawRef = field(args.sourceRef, 'sourceRef', 220)
     const sourceRef = /^T-\d+$/i.test(rawRef) ? 'ticket:' + rawRef.toUpperCase() : rawRef
-    const source = resolveSource(domain, workspace, channel, sourceRef)
+    const source = resolveSource(domain, workspace, channel, sourceRef, memoryScope)
     if ((action === 'revoke' || action === 'forget') && (args.text !== undefined || args.expiresAt !== undefined)) {
       throw new Error('撤回或遗忘不应携带正文或有效期')
     }
@@ -180,7 +239,7 @@ export function callDecisionMemory(
         ? undefined
         : field(args.text, 'text', 1000)
     const until = args.expiresAt === undefined ? undefined : expiry(args.expiresAt)
-    const intent = key('memory-op', JSON.stringify([action, topic, sourceRef, text, until, category, confidence, args.expectedRevision]))
+    const intent = key('memory-op', JSON.stringify([memoryScope, action, topic, sourceRef, text, until, category, confidence, args.expectedRevision]))
     const operations = 'memory_op:' + scopeKey
     const previous = store.getDoc<{intent: string, revision: number}>(operations, opId)
     if (previous) {
@@ -210,6 +269,9 @@ export function callDecisionMemory(
       action: action as Revision['action'],
       topic,
       revision,
+      scope: memoryScope,
+      authorSurface: channel.surface,
+      authorSessionId: channel.clientSessionId,
       source,
       text: resolvedText,
       at: now,

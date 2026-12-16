@@ -1,10 +1,13 @@
 /** @author Pjh */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
 import {
+  extractWorkerInputTags,
+  formatWorkerInputEnvelope,
   isNoWorkspace,
+  matchesWorkerInputIdentity,
   parseTokenUsage,
   type AccessMode,
   type AttentionKind,
@@ -15,6 +18,7 @@ import {
   type LaunchContext,
   type MissedResultCandidate,
   type QuiescenceState,
+  type ReasoningEffort,
   type RoleModel,
   type TokenUsageSummary,
   type WorkerAsyncEvent,
@@ -67,6 +71,7 @@ export interface AgyCliAdapterOptions {
   readonly homeEnvDir?: string
   readonly transcriptBrainDir?: string
   readonly handshakeTimeoutMs?: number
+  readonly cancelGraceMs?: number
   readonly stopGraceMs?: number
   readonly idleKeepAliveMs?: number
   readonly isTicketVerifying?: (assignmentId: string) => boolean
@@ -104,6 +109,9 @@ interface ManagedAgyCliSession {
   confirmedModel: string | null
   modelConfirmed: boolean
   reasoningApplied: boolean
+  lastStopReason: string | null
+  lastExitCode: number | null
+  lastSignal: NodeJS.Signals | null
   idleTimer?: ReturnType<typeof setTimeout>
 }
 
@@ -339,6 +347,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private readonly agyBin: string
   private readonly baseArgs: readonly string[]
   private readonly handshakeTimeoutMs: number
+  private readonly cancelGraceMs: number
   private readonly stopGraceMs: number
   private readonly idleKeepAliveMs: number
   private readonly effectiveHome: string
@@ -355,6 +364,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_AGY_CLI_ARGS]
     validateRelativeDirFlags(this.baseArgs)
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
+    this.cancelGraceMs = options.cancelGraceMs ?? 300
     this.stopGraceMs = options.stopGraceMs ?? 4_000
     this.idleKeepAliveMs = options.idleKeepAliveMs ?? 90_000
     this.effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
@@ -407,7 +417,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     session: ManagedAgyCliSession,
     kind: WorkerAsyncEvent['kind'],
     message: string,
-    extra?: { readonly retryAfterMs?: number | null; readonly model?: string | null },
+    extra?: { readonly retryAfterMs?: number | null; readonly model?: string | null; readonly stopReason?: string | null },
   ): void {
     if (this.verifyingCheck?.(session.ctx.assignmentId) === true) return
     const event: WorkerAsyncEvent = {
@@ -418,6 +428,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       message,
       ...(extra?.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}),
       ...(extra?.model !== undefined ? { model: extra.model } : {}),
+      ...(extra?.stopReason !== undefined ? { stopReason: extra.stopReason } : {}),
     }
     if (this.onAsyncEvent) {
       this.onAsyncEvent(event)
@@ -720,14 +731,27 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
+  private parseEffort(value: string | undefined): ReasoningEffort | null {
+    if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') {
+      return value
+    }
+    return null
+  }
+
   private async tryApplyRoleModel(
     session: ManagedAgyCliSession,
     sessionId: string,
     roleModel: RoleModel,
+    newSessionMeta?: { readonly currentModelId?: string | null },
   ): Promise<{
     readonly requestedModel: string | null
     readonly confirmedModel: string | null
     readonly modelConfirmed: boolean
+    readonly modelMismatch: boolean
+    readonly requestedReasoningEffort: ReasoningEffort | null
+    readonly confirmedReasoningEffort: ReasoningEffort | null
+    readonly reasoningConfirmed: boolean
+    readonly reasoningMismatch: boolean
     readonly reasoningApplied: boolean
     readonly warning?: string
   }> {
@@ -736,23 +760,38 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       : null
     let confirmedModel: string | null = null
     let modelConfirmed = false
+    let modelMismatch = false
+    const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
+    let confirmedReasoningEffort: ReasoningEffort | null = null
+    let reasoningConfirmed = !requestedReasoningEffort
+    let reasoningMismatch = false
     let reasoningApplied = !roleModel.reasoningEffort
     const warnings: string[] = []
 
-    if (modelId) {
-      const checkResponseMatch = (raw: unknown): boolean => {
-        const res = asRecord(raw)
-        const returned = firstNonEmptyString(res.modelId, res.model)
-        return !returned || returned === modelId
+    const applyModelResponse = (raw: unknown, methodName: string): void => {
+      const res = asRecord(raw)
+      const returned = firstNonEmptyString(res.modelId, res.model)
+      if (!returned) {
+        confirmedModel = null
+        modelConfirmed = false
+        modelMismatch = false
+        return
       }
+      confirmedModel = returned
+      if (returned === modelId) {
+        modelConfirmed = true
+        modelMismatch = false
+      } else {
+        modelConfirmed = false
+        modelMismatch = true
+        warnings.push(`${methodName} 返回模型 ${returned} 与请求 ${modelId} 不一致`)
+      }
+    }
+
+    if (modelId) {
       try {
         const raw = await this.sendRequest(session, 'session/set_model', { sessionId, modelId }, this.handshakeTimeoutMs)
-        if (checkResponseMatch(raw)) {
-          confirmedModel = modelId
-          modelConfirmed = true
-        } else {
-          warnings.push(`session/set_model 返回模型与请求 ${modelId} 不一致`)
-        }
+        applyModelResponse(raw, 'session/set_model')
       } catch (error) {
         if ((error as { status?: number }).status === 429) throw error
         try {
@@ -762,14 +801,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
             { sessionId, configId: 'model', value: modelId },
             this.handshakeTimeoutMs,
           )
-          if (checkResponseMatch(raw)) {
-            confirmedModel = modelId
-            modelConfirmed = true
-          } else {
-            warnings.push(`session/set_config_option(model) 返回模型与请求 ${modelId} 不一致`)
-          }
+          applyModelResponse(raw, 'session/set_config_option(model)')
         } catch (fallbackError) {
           if ((fallbackError as { status?: number }).status === 429) throw fallbackError
+          if (newSessionMeta?.currentModelId && newSessionMeta.currentModelId !== modelId) {
+            confirmedModel = newSessionMeta.currentModelId
+            modelMismatch = true
+          }
           warnings.push(`模型设置被拒绝: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`)
         }
       }
@@ -777,16 +815,36 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (roleModel.reasoningEffort) {
       const mapped = roleModel.reasoningEffort === 'max' ? 'xhigh' : roleModel.reasoningEffort
       try {
-        await this.sendRequest(
+        const raw = await this.sendRequest(
           session,
           'session/set_config_option',
           { sessionId, configId: 'thought_level', value: mapped },
           this.handshakeTimeoutMs,
         )
-        reasoningApplied = true
+        const res = asRecord(raw)
+        const returnedEffort = firstNonEmptyString(res.value, res.thoughtLevel, res.effort)
+        if (returnedEffort) {
+          confirmedReasoningEffort = this.parseEffort(returnedEffort)
+          if (returnedEffort === mapped || returnedEffort === roleModel.reasoningEffort) {
+            reasoningConfirmed = true
+            reasoningMismatch = false
+            reasoningApplied = true
+          } else {
+            reasoningConfirmed = false
+            reasoningMismatch = true
+            reasoningApplied = false
+            warnings.push(`推理档位返回 ${returnedEffort} 与请求 ${mapped} 不一致`)
+          }
+        } else {
+          confirmedReasoningEffort = null
+          reasoningConfirmed = false
+          reasoningMismatch = false
+          reasoningApplied = true
+        }
       } catch (error) {
         if ((error as { status?: number }).status === 429) throw error
         reasoningApplied = false
+        reasoningConfirmed = false
         warnings.push(`推理档位 ${mapped} 设置失败: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
@@ -798,6 +856,11 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       requestedModel: modelId,
       confirmedModel,
       modelConfirmed,
+      modelMismatch,
+      requestedReasoningEffort,
+      confirmedReasoningEffort,
+      reasoningConfirmed,
+      reasoningMismatch,
       reasoningApplied,
       ...(warnings.length ? { warning: warnings.join('; ') } : {}),
     }
@@ -859,17 +922,36 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         this.reportUsagePayload(session, result)
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
+        const resRec = asRecord(result)
+        const rawStop = firstNonEmptyString(resRec.stopReason, resRec.stop_reason)
+        const stopReason = rawStop || 'end_turn'
+        session.lastStopReason = stopReason
         if (session.quotaWarning) {
           if (!session.quotaReported) {
             session.quotaReported = true
             this.publishAsync(session, 'rate_limit', session.quotaWarning, {
               retryAfterMs: parseRetryAfterFromText(session.quotaWarning),
               model: session.confirmedModel ?? session.requestedModel,
+              stopReason,
             })
           }
           return
         }
+        if (stopReason !== 'end_turn') {
+          const msg = stopReason === 'cancelled'
+            ? 'AGY CLI 执行已取消 (stopReason=cancelled)'
+            : `AGY CLI 未正常结束 (stopReason=${stopReason})`
+          this.publishAsync(session, 'error', msg, {
+            model: session.confirmedModel ?? session.requestedModel,
+            stopReason,
+          })
+          return
+        }
         this.armIdleTimer(session)
+        this.publishAsync(session, 'idle', 'AGY CLI 当前轮已空闲', {
+          model: session.confirmedModel ?? session.requestedModel,
+          stopReason,
+        })
       }
     }).catch((error: unknown) => {
       if (session.turnSeq !== turnToken) return
@@ -955,6 +1037,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       confirmedModel: null,
       modelConfirmed: false,
       reasoningApplied: !roleModel.reasoningEffort,
+      lastStopReason: null,
+      lastExitCode: null,
+      lastSignal: null,
     }
 
     const rejectPendingOnExit = (reason: string) => {
@@ -978,6 +1063,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       this.clearIdleTimer(session)
       session.exited = true
       session.promptInFlight = false
+      session.lastExitCode = code
+      session.lastSignal = signal
       if (session.sessionId) {
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
       }
@@ -1020,7 +1107,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         throw new Error('agy acp session/new 未返回有效的 sessionId')
       }
       session.sessionId = sessionId
-      const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel)
+      const modelsObj = asRecord(created.models)
+      const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
+      const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel, { currentModelId })
       this.sessions.set(ctx.assignmentId, session)
       this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
 
@@ -1034,6 +1123,12 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         requestedModel: modelApply.requestedModel,
         confirmedModel: modelApply.confirmedModel,
         modelConfirmed: modelApply.modelConfirmed,
+        modelMismatch: modelApply.modelMismatch,
+        requestedReasoningEffort: modelApply.requestedReasoningEffort,
+        confirmedReasoningEffort: modelApply.confirmedReasoningEffort,
+        reasoningConfirmed: modelApply.reasoningConfirmed,
+        reasoningMismatch: modelApply.reasoningMismatch,
+        ...(modelApply.warning ? { modelWarning: modelApply.warning } : {}),
       }
     } catch (error) {
       this.sessions.delete(ctx.assignmentId)
@@ -1063,10 +1158,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (!stdin || stdin.destroyed || stdin.writableEnded) {
       return { attemptId, accepted: false, reason: 'AGY CLI 会话标准输入已关闭' }
     }
-    const mergedText = batch.map(item => {
-      const version = item.requirementsVersion === undefined ? '' : ' requirementsVersion=' + item.requirementsVersion
-      return `[${item.kind}${version} ${item.ref}] ${item.text}`
-    }).join('\n\n')
+    const mergedText = batch.map(item => formatWorkerInputEnvelope(item, handle)).join('\n\n')
     const nextTurnNum = session.turnSeq + 1
     this.startAsyncPrompt(session, mergedText)
     return {
@@ -1081,21 +1173,28 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (session) this.clearIdleTimer(session)
     if (session && !session.exited) {
       this.sendNotification(session, 'session/cancel', { sessionId: handle.hostSessionId })
+      const cancelDeadline = Date.now() + this.cancelGraceMs
+      while (Date.now() < cancelDeadline && !session.exited && session.promptInFlight) {
+        await sleep(25)
+      }
       try { session.child.stdin?.end() } catch {}
     }
 
     const pgid = handle.pgid
     if (pgid && pgid > 1 && Number.isSafeInteger(pgid)) {
-      try { process.kill(-pgid, 'SIGTERM') } catch {}
-      const deadline = Date.now() + this.stopGraceMs
-      while (Date.now() < deadline && isPgidAlive(pgid)) {
-        await sleep(25)
-      }
-      if (isPgidAlive(pgid)) {
-        try { process.kill(-pgid, 'SIGKILL') } catch {}
-        const killDeadline = Date.now() + 300
-        while (Date.now() < killDeadline && isPgidAlive(pgid)) {
-          await sleep(20)
+      const sameOwner = !session || (session.pgid === pgid && session.ctx.generation === handle.generation && session.sessionId === handle.hostSessionId)
+      if (sameOwner) {
+        try { process.kill(-pgid, 'SIGTERM') } catch {}
+        const deadline = Date.now() + this.stopGraceMs
+        while (Date.now() < deadline && isPgidAlive(pgid)) {
+          await sleep(25)
+        }
+        if (isPgidAlive(pgid)) {
+          try { process.kill(-pgid, 'SIGKILL') } catch {}
+          const killDeadline = Date.now() + 300
+          while (Date.now() < killDeadline && isPgidAlive(pgid)) {
+            await sleep(20)
+          }
         }
       }
     }
@@ -1146,24 +1245,83 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     return this.inspectGroup(handle, true)
   }
 
+  private resolveTranscriptPath(hostSessionId: string): string | null {
+    const sid = hostSessionId.trim()
+    if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
+      return null
+    }
+    const transcriptPath = join(this.transcriptBrainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
+    return existsSync(transcriptPath) ? transcriptPath : null
+  }
+
+  checkInputInHistory(
+    handle: WorkerHandle,
+    input: WorkerInput,
+  ): 'found' | 'missing' | 'unknown' {
+    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId)
+    if (!transcriptPath) return 'unknown'
+    let raw = ''
+    let mtimeMs = 0
+    try {
+      const stat = statSync(transcriptPath)
+      mtimeMs = stat.mtimeMs
+      raw = readFileSync(transcriptPath, 'utf8')
+    } catch {
+      return 'unknown'
+    }
+    const needle = input.text.trim()
+    if (!needle && !input.id) return 'unknown'
+    const collectStrings = (value: unknown, depth = 0): string[] => {
+      if (depth > 6 || value === null || value === undefined) return []
+      if (typeof value === 'string') return [value]
+      if (Array.isArray(value)) return value.flatMap(item => collectStrings(item, depth + 1))
+      if (typeof value === 'object') {
+        return Object.values(value as Record<string, unknown>).flatMap(v => collectStrings(v, depth + 1))
+      }
+      return []
+    }
+    let corruptedLines = 0
+    let sawUntaggedSameText = false
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        corruptedLines++
+        continue
+      }
+      const lineText = collectStrings(parsed).join('\n')
+      if (!lineText) continue
+      if (matchesWorkerInputIdentity(lineText, input, handle)) return 'found'
+      if (extractWorkerInputTags(lineText).length === 0 && needle && lineText.includes(needle)) {
+        sawUntaggedSameText = true
+      }
+    }
+    if (corruptedLines > 0) return 'unknown'
+    if (input.sentAt) {
+      const sentMs = Date.parse(input.sentAt)
+      if (Number.isFinite(sentMs) && mtimeMs + 50 < sentMs) return 'unknown'
+    }
+    if (sawUntaggedSameText) return 'unknown'
+    return 'missing'
+  }
+
   collectMissedResult(
     handle: WorkerHandle,
-    context: {
+    _context: {
       readonly ticketId: string
       readonly accessMode: AccessMode
       readonly gitDeliveryMode: GitDeliveryMode
       readonly workspaceDir: string
     },
   ): MissedResultCandidate | null {
-    if (context.accessMode !== 'live_read' || context.gitDeliveryMode !== 'local_only') {
+    const active = this.sessions.get(handle.assignmentId)
+    if (active && !active.exited && active.promptInFlight) {
       return null
     }
-    const sid = handle.hostSessionId.trim()
-    if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
-      return null
-    }
-    const transcriptPath = join(this.transcriptBrainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
-    if (!existsSync(transcriptPath)) return null
+    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId)
+    if (!transcriptPath) return null
     let raw = ''
     try {
       raw = readFileSync(transcriptPath, 'utf8')
@@ -1172,6 +1330,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
     const lines = raw.split('\n')
     let lastReply = ''
+    let transcriptStopReason: string | null = null
     for (const line of lines) {
       const trimmed = line.trim()
       if (!trimmed) continue
@@ -1181,6 +1340,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       } catch {
         continue
       }
+      const rawStop = firstNonEmptyString(row.stopReason, row.stop_reason, asRecord(row.result).stopReason)
+      if (rawStop) transcriptStopReason = rawStop
       const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
       const rowSource = typeof row.source === 'string' ? row.source.toUpperCase() : ''
       if (rowType !== 'PLANNER_RESPONSE' && rowSource !== 'MODEL') continue
@@ -1188,7 +1349,30 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       if (text) lastReply = text
     }
     if (!lastReply) return null
+    const stopReason = active?.lastStopReason ?? transcriptStopReason
+    const exitCode = active?.exited ? active.lastExitCode : null
+    const incompleteByStop = Boolean(stopReason && stopReason !== 'end_turn')
+    const incompleteByExit = Boolean(exitCode !== null && exitCode !== 0 && stopReason !== 'end_turn')
     const requirementsVersion = handle.requirementsVersion ?? 1
+    if (incompleteByStop || incompleteByExit) {
+      return {
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        requirementsVersion,
+        threadId: handle.hostSessionId,
+        turnId: handle.hostTurnId ?? null,
+        summary: lastReply,
+        accepted: false,
+        evidence: [{
+          source: 'agy.transcript.planner_response',
+          threadId: handle.hostSessionId,
+          incomplete: true,
+          ...(stopReason ? { stopReason } : {}),
+          ...(exitCode !== null ? { exitCode } : {}),
+          recovered: true,
+        }],
+      }
+    }
     return {
       assignmentId: handle.assignmentId,
       generation: handle.generation,
@@ -1197,7 +1381,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       turnId: handle.hostTurnId ?? null,
       summary: lastReply,
       accepted: true,
-      evidence: [{ source: 'agy.transcript.planner_response', threadId: handle.hostSessionId }],
+      evidence: [{ source: 'agy.transcript.planner_response', threadId: handle.hostSessionId, recovered: true }],
     }
   }
 
@@ -1256,6 +1440,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       confirmedModel: handle.confirmedModel ?? null,
       modelConfirmed: handle.modelConfirmed ?? false,
       reasoningApplied: true,
+      lastStopReason: null,
+      lastExitCode: null,
+      lastSignal: null,
     }
     const cleanup = () => {
       try { child.stdin?.end() } catch {}

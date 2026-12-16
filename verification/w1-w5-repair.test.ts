@@ -385,11 +385,11 @@ rl.on('line', async line => {
     { ticketId: 'T-M', accessMode: 'live_read', gitDeliveryMode: 'local_only', workspaceDir: work },
   )
   assert.equal(recovered?.summary, 'recovered read-only answer')
-  const blockedWrite = agyCli.collectMissedResult(
+  const recoveredWrite = agyCli.collectMissedResult(
     { adapter: 'agy-cli', assignmentId: 'a-m', generation: 1, hostSessionId: 'sess-missed-1', requirementsVersion: 1 },
     { ticketId: 'T-M', accessMode: 'write', gitDeliveryMode: 'local_only', workspaceDir: work },
   )
-  assert.equal(blockedWrite, null)
+  assert.equal(recoveredWrite?.summary, 'recovered read-only answer')
 
   const agyApp = new AgyAppAdapter({
     paths,
@@ -403,7 +403,7 @@ rl.on('line', async line => {
     opId: 'w3-app-w', workspace: work, channel: { surface: 'agy-app', clientSessionId: 's-app' },
     message: 'write task', tasks: [{ title: 'w', instructions: 'w', mode: 'write', role: 'worker' }],
   })
-  await domain.dispatchTick({ 'agy-app': agyApp })
+  domain.start(wt!.id, { hostSessionId: 'conv-w3-1', adapter: 'agy-app' })
   domain.follow({ opId: 'w3-app-f', id: wt!.id, text: '追加写入要求' })
   await domain.dispatchTick({ 'agy-app': agyApp })
   assert.equal(domain.get(wt!.id)?.status, 'needs_reconcile')

@@ -1,5 +1,14 @@
 /** @author Pjh */
-import { isNoWorkspace, type AccessMode, type GitDeliveryMode, type TicketStatus } from './contracts.ts'
+import {
+  isNoWorkspace,
+  isSurfaceKey,
+  type AccessMode,
+  type ExecutionPoolKey,
+  type GitDeliveryMode,
+  type ReasoningEffort,
+  type SurfaceKey,
+  type TicketStatus,
+} from './contracts.ts'
 import { isPathInsideOrSame } from './paths.ts'
 import type { Store, TicketIndexRow } from './store.ts'
 
@@ -7,6 +16,23 @@ export interface TicketSchedulingMeta {
   readonly priority: number
   readonly budgetTokens?: number | null
   readonly complexity?: 'simple' | 'standard' | 'complex' | null
+  readonly specifiedModel?: string | null
+  readonly specifiedProvider?: string | null
+  readonly specifiedReasoningEffort?: ReasoningEffort | null
+  readonly modelLocked?: boolean
+  readonly account?: string | null
+  readonly humanPriority?: number
+  readonly originSurface?: SurfaceKey | null
+  readonly reviewRequired?: boolean
+  readonly reviewTargetTicketId?: string | null
+  readonly explicitPool?: ExecutionPoolKey | null
+  readonly explicitOldPoolReauthorizedAt?: string | null
+  readonly previousModelLock?: {
+    readonly poolKey: ExecutionPoolKey
+    readonly model?: string | null
+    readonly reasoningEffort?: ReasoningEffort | null
+    readonly replacedAt: string
+  } | null
 }
 
 const ACCESS_MODE_RANK: Readonly<Record<AccessMode, number>> = {
@@ -88,6 +114,16 @@ export function linkChildTicket(store: Store, parentId: string, childId: string)
   store.saveDoc('subtask_parent', childId, parentId)
 }
 
+function parseEffort(value: unknown): ReasoningEffort | null {
+  return value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max'
+    ? value
+    : null
+}
+
+function parseOptionalText(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
 export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingMeta {
   const raw = store.getDoc<Partial<TicketSchedulingMeta>>('ticket_meta', ticketId)
   return {
@@ -95,6 +131,25 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
     budgetTokens: typeof raw?.budgetTokens === 'number' && Number.isFinite(raw.budgetTokens) ? Math.trunc(raw.budgetTokens) : null,
     complexity: raw?.complexity === 'simple' || raw?.complexity === 'standard' || raw?.complexity === 'complex'
       ? raw.complexity : null,
+    specifiedModel: parseOptionalText(raw?.specifiedModel),
+    specifiedProvider: parseOptionalText(raw?.specifiedProvider),
+    specifiedReasoningEffort: parseEffort(raw?.specifiedReasoningEffort),
+    modelLocked: raw?.modelLocked === true,
+    account: parseOptionalText(raw?.account),
+    humanPriority: typeof raw?.humanPriority === 'number' && Number.isFinite(raw.humanPriority) ? Math.max(0, Math.trunc(raw.humanPriority)) : 0,
+    originSurface: isSurfaceKey(raw?.originSurface) ? raw.originSurface : null,
+    reviewRequired: raw?.reviewRequired === true,
+    reviewTargetTicketId: parseOptionalText(raw?.reviewTargetTicketId)?.toUpperCase() ?? null,
+    explicitPool: raw?.explicitPool === 'agy-cli' || raw?.explicitPool === 'codex-cli' ? raw.explicitPool : null,
+    explicitOldPoolReauthorizedAt: parseOptionalText(raw?.explicitOldPoolReauthorizedAt),
+    previousModelLock: raw?.previousModelLock && (raw.previousModelLock.poolKey === 'agy-cli' || raw.previousModelLock.poolKey === 'codex-cli')
+      ? {
+          poolKey: raw.previousModelLock.poolKey,
+          model: parseOptionalText(raw.previousModelLock.model),
+          reasoningEffort: parseEffort(raw.previousModelLock.reasoningEffort),
+          replacedAt: parseOptionalText(raw.previousModelLock.replacedAt) ?? '',
+        }
+      : null,
   }
 }
 
@@ -104,7 +159,71 @@ export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<Tic
     priority: meta.priority !== undefined ? normalizePriority(meta.priority) : current.priority,
     budgetTokens: meta.budgetTokens !== undefined ? meta.budgetTokens : current.budgetTokens,
     complexity: meta.complexity !== undefined ? meta.complexity : current.complexity,
+    specifiedModel: meta.specifiedModel !== undefined ? meta.specifiedModel : current.specifiedModel,
+    specifiedProvider: meta.specifiedProvider !== undefined ? meta.specifiedProvider : current.specifiedProvider,
+    specifiedReasoningEffort: meta.specifiedReasoningEffort !== undefined ? meta.specifiedReasoningEffort : current.specifiedReasoningEffort,
+    modelLocked: meta.modelLocked !== undefined ? meta.modelLocked : current.modelLocked,
+    account: meta.account !== undefined ? meta.account : current.account,
+    humanPriority: meta.humanPriority !== undefined ? meta.humanPriority : current.humanPriority,
+    originSurface: meta.originSurface !== undefined ? meta.originSurface : current.originSurface,
+    reviewRequired: meta.reviewRequired !== undefined ? meta.reviewRequired : current.reviewRequired,
+    reviewTargetTicketId: meta.reviewTargetTicketId !== undefined ? meta.reviewTargetTicketId : current.reviewTargetTicketId,
+    explicitPool: meta.explicitPool !== undefined ? meta.explicitPool : current.explicitPool,
+    explicitOldPoolReauthorizedAt: meta.explicitOldPoolReauthorizedAt !== undefined
+      ? meta.explicitOldPoolReauthorizedAt
+      : current.explicitOldPoolReauthorizedAt,
+    previousModelLock: meta.previousModelLock !== undefined ? meta.previousModelLock : current.previousModelLock,
   })
+}
+
+export function isDescendantOf(store: Store, candidateId: string, ancestorId: string): boolean {
+  let cursor: string | null = candidateId
+  for (let i = 0; i < 32 && cursor; i++) {
+    const parent = getParentTicketId(store, cursor)
+    if (!parent) return false
+    if (parent === ancestorId) return true
+    cursor = parent
+  }
+  return false
+}
+
+export function assertNoDependencyCycle(
+  store: Store,
+  ticketId: string,
+  candidateDeps: readonly string[],
+  candidateParentId?: string | null,
+): void {
+  const adj = new Map<string, Set<string>>()
+  const addEdge = (from: string, to: string) => {
+    if (from === to) throw new Error('检测到循环依赖，禁止建立父子或依赖闭环')
+    let next = adj.get(from)
+    if (!next) {
+      next = new Set<string>()
+      adj.set(from, next)
+    }
+    next.add(to)
+  }
+  for (const row of store.listTicketIndices()) {
+    for (const dep of row.dependencies) addEdge(row.id, dep)
+    const parent = getParentTicketId(store, row.id)
+    if (parent) addEdge(parent, row.id)
+  }
+  for (const dep of candidateDeps) addEdge(ticketId, dep)
+  if (candidateParentId) addEdge(candidateParentId, ticketId)
+  const visited = new Set<string>()
+  const stack: string[] = [ticketId]
+  while (stack.length > 0) {
+    const node = stack.pop()!
+    const neighbors = adj.get(node)
+    if (!neighbors) continue
+    for (const next of neighbors) {
+      if (next === ticketId) throw new Error('检测到循环依赖，禁止建立父子或依赖闭环')
+      if (!visited.has(next)) {
+        visited.add(next)
+        stack.push(next)
+      }
+    }
+  }
 }
 
 export function listActiveChildren(store: Store, parentId: string): TicketIndexRow[] {

@@ -153,7 +153,7 @@ test('T05-1. 控制面防会话锁死、无目录入口边界校验与 CLI --no-
         message: 'codex 不支持无目录',
         tasks: [{ title: 'CodexNoWs', instructions: 'x', mode: 'live_read', role: 'worker' }],
       })
-      assert.ok(codexRejected.json.error?.message.includes('仅支持 agy-app 与 agy-cli'))
+      assert.match(codexRejected.json.error?.message ?? '', /仅支持 AGY CLI 只读执行/)
 
       const cliAfterReject = await mcpCall(port, coordinator.authToken, sid2, 'sa_submit', {
         opId: 'cli-no-ws-after-reject',
@@ -647,7 +647,13 @@ test('T05-4. AgyAppAdapter 环回 Mock Connect 服务、防 SSRF、隔离 worktr
         instructions: 'ssrf check',
         workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
         workerTokenPath: '/tmp/t',
-      }, { model: null }), /本机环回地址/)
+      }, { model: null }), /退出后台执行池/)
+      await assert.rejects(() => evilAdapter.requestStop({
+        adapter: 'agy-app',
+        assignmentId: 'a-evil',
+        generation: 1,
+        hostSessionId: 'conv-evil',
+      }, 'ssrf check'), /本机环回地址/)
 
       saveAgyAppEndpointInfo(paths.agyAppEndpointPath, {
         address: mockAddress,
@@ -662,187 +668,67 @@ test('T05-4. AgyAppAdapter 环回 Mock Connect 服务、防 SSRF、隔离 worktr
         quiescenceTimeoutMs: 5_000,
       })
 
-      const coordinator = new CoordinatorServer({
-        paths,
-        settings: DEFAULT_HOST_ROUTING_SETTINGS,
-        adapters: { 'agy-app': agyAppAdapter },
-        watchdogIntervalMs: null,
-      })
-      const port = await coordinator.start()
-
-      try {
-        coordinator.domain.submit({
-          opId: 'app-no-ws-1',
-          workspace: NO_WORKSPACE_SCOPE,
-          message: '无目录桌面工单',
-          channel: { surface: 'agy-app', clientSessionId: 'tab-1' },
-          tasks: [{ title: 'NoWsApp', instructions: '只读调研主题', mode: 'live_read', role: 'worker' }],
-        })
-        await coordinator.runDispatchTick()
-
-        const createNoWs = capturedRequests.find(r => r.path.endsWith('/CreateConversation'))!
-        assert.equal(createNoWs.headers['connect-protocol-version'], '1')
-        assert.equal(createNoWs.headers['x-antigravity-csrf-token'], 'mock-csrf-token')
-        assert.equal('projectId' in createNoWs.body, false, '无目录会话严禁传 projectId')
-        assert.equal('environmentId' in createNoWs.body, false, '无目录会话严禁传 environmentId')
-        assert.equal('model' in createNoWs.body, false, 'roleModel.model === null 时必须省略 model')
-        assert.deepEqual(createNoWs.body.tags, ['super-agent', 'no-workspace'])
-        const noWsPrompt = (createNoWs.body.prompt as { text: string }[])[0]!.text
-        assert.ok(noWsPrompt.includes('sa:no-workspace'))
-
-        const t1 = coordinator.domain.get('T-01')!
-        const t1TokenPath = coordinator.domain.workerTokenPathFor(t1.id, t1.assignmentId!, t1.generation)
-        const t1Token = readFileSync(t1TokenPath, 'utf8').trim()
-        const t1ConvId = t1.threadId!
-
-        const archiveNoWs = capturedRequests.find(
-          r => r.path.endsWith('/UpdateConversation') && r.body.conversationId === t1ConvId,
-        )
-        assert.deepEqual(archiveNoWs?.body, {
-          conversationId: t1ConvId,
-          annotations: { archived: true },
-        }, '默认 autoArchive: true 应在 CreateConversation 后自动归档隐藏后台 Worker')
-
-        assert.equal(runStates.get(t1ConvId), 'RUN_STATE_RUNNING')
-        const reportRes = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t1Token}` },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 42,
-            method: 'tools/call',
-            params: { name: 'sa_worker_report', arguments: { summary: '桌面端因果防死锁交付', accepted: true } },
-          }),
-        })
-        assert.equal(reportRes.status, 200)
-        const reportJson = await reportRes.json() as { result?: { structuredContent?: { status: string } } }
-        assert.equal(reportJson.result?.structuredContent?.status, 'verifying', '真实运行中桌面端应先刷 HTTP 200 verifying 解除阻塞')
-
-        setTimeout(() => {
-          runStates.set(t1ConvId, 'RUN_STATE_IDLE')
-        }, 100)
-
-        await coordinator.waitForPendingVerifications()
-        assert.equal(coordinator.domain.get('T-01')?.status, 'completed')
-        assert.equal(existsSync(t1TokenPath), false, '后台静默完成后必须吊销 Worker 令牌')
-
-        const wtHandle = await agyAppAdapter.startAssignment({
-          ticketId: 'T-WT',
-          assignmentId: 'a-wt',
-          generation: 1,
-          launchAttemptId: 'l-wt',
-          role: 'worker',
-          accessMode: 'write',
-          repoCommonDir: realpathSync(mainRepo),
-          workspaceDir: realpathSync(worktreeRepo),
-          instructions: '在隔离 worktree 修改',
-          workerMcpUrl: coordinator.workerMcpUrl,
-          workerTokenPath: '/tmp/unused',
-        }, { model: 'pro' })
-        const createWt = capturedRequests.filter(r => r.path.endsWith('/CreateConversation')).at(-1)!
-        assert.equal('projectId' in createWt.body, false, '隔离 worktree 严禁误传主仓 projectId')
-        assert.equal(createWt.body.model, 'pro')
-        assert.ok((createWt.body.prompt as { text: string }[])[0]!.text.includes(realpathSync(worktreeRepo)))
-
-        const unmappedDir = join(dir, 'unmapped-dir')
-        mkdirSync(unmappedDir, { recursive: true })
-        await agyAppAdapter.startAssignment({
-          ticketId: 'T-UNMAP',
-          assignmentId: 'a-unmap',
-          generation: 1,
-          launchAttemptId: 'l-unmap',
-          role: 'worker',
-          accessMode: 'live_read',
-          repoCommonDir: realpathSync(unmappedDir),
-          workspaceDir: realpathSync(unmappedDir),
-          instructions: '无 projectId 映射目录',
-          workerMcpUrl: coordinator.workerMcpUrl,
-          workerTokenPath: '/tmp/unused',
-        }, { model: null })
-        const createUnmapped = capturedRequests.filter(r => r.path.endsWith('/CreateConversation')).at(-1)!
-        assert.equal('projectId' in createUnmapped.body, false)
-        assert.ok((createUnmapped.body.prompt as { text: string }[])[0]!.text.includes(realpathSync(unmappedDir)))
-
-        const mainHandle = await agyAppAdapter.startAssignment({
-          ticketId: 'T-MAIN',
-          assignmentId: 'a-main',
-          generation: 1,
-          launchAttemptId: 'l-main',
-          role: 'worker',
-          accessMode: 'write',
-          repoCommonDir: realpathSync(mainRepo),
-          workspaceDir: realpathSync(mainRepo),
-          instructions: '主仓命中 projectId',
-          workerMcpUrl: coordinator.workerMcpUrl,
-          workerTokenPath: '/tmp/unused',
-        }, { model: null })
-        const createMain = capturedRequests.filter(r => r.path.endsWith('/CreateConversation')).at(-1)!
-        assert.equal(createMain.body.projectId, 'proj-main-123')
-
-        const deliverAck = await agyAppAdapter.deliverInput(mainHandle, [{
-          id: 'in-1',
-          attemptId: 'att-1',
-          kind: 'follow',
-          text: '追加要求',
-          ref: 'event:e1',
-        }])
-        assert.equal(deliverAck.accepted, false)
-        assert.equal(deliverAck.unavailable, true)
-        assert.match(deliverAck.reason ?? '', /未证实/)
-
-        await agyAppAdapter.requestStop(wtHandle, 'user pause')
-        const stopUpdateReq = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).at(-1)!
-        assert.deepEqual(stopUpdateReq.body, {
-          conversationId: wtHandle.hostSessionId,
-          annotations: { tags: ['super-agent', 'stop-requested'], archived: true },
-        })
-        assert.equal(capturedRequests.some(r => r.path.endsWith('/DeleteConversation')), false)
-
-        const noArchiveAdapter = new AgyAppAdapter({
-          paths,
-          autoArchive: false,
-          quiescencePollMs: 30,
-          quiescenceTimeoutMs: 5_000,
-        })
-        const beforeNoArchiveUpdates = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).length
-        const noArchiveHandle = await noArchiveAdapter.startAssignment({
-          ticketId: 'T-NOARC',
-          assignmentId: 'a-noarc',
-          generation: 1,
-          launchAttemptId: 'l-noarc',
-          role: 'worker',
-          accessMode: 'live_read',
-          repoCommonDir: NO_WORKSPACE_SCOPE,
-          workspaceDir: NO_WORKSPACE_SCOPE,
-          instructions: '验证关闭自动归档',
-          workerMcpUrl: coordinator.workerMcpUrl,
-          workerTokenPath: '/tmp/unused',
-        }, { model: null })
-        assert.equal(
-          capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).length,
-          beforeNoArchiveUpdates,
-          'autoArchive: false 时不应发出 UpdateConversation(archived: true)',
-        )
-        await noArchiveAdapter.requestStop(noArchiveHandle, 'stop no-archive')
-        const noArchiveStopReq = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).at(-1)!
-        assert.deepEqual(noArchiveStopReq.body, {
-          conversationId: noArchiveHandle.hostSessionId,
-          annotations: { tags: ['super-agent', 'stop-requested'] },
-        })
-
-        const missingQuiescence = await agyAppAdapter.probeQuiescenceOnce({
-          adapter: 'agy-app',
-          assignmentId: 'a-404',
-          generation: 1,
-          hostSessionId: 'conv-missing-404',
-          hostTurnId: null,
-          pgid: null,
-        })
-        assert.equal(missingQuiescence.quiescent, false)
-        assert.match(missingQuiescence.reason ?? '', /404/)
-      } finally {
-        await coordinator.stop()
+      const legacyHandle: WorkerHandle = {
+        adapter: 'agy-app',
+        assignmentId: 'a-legacy',
+        generation: 1,
+        hostSessionId: 'conv-legacy-1',
+        hostTurnId: null,
+        pgid: null,
       }
+      runStates.set('conv-legacy-1', 'RUN_STATE_RUNNING')
+      const deliverAck = await agyAppAdapter.deliverInput(legacyHandle, [{
+        id: 'in-1',
+        attemptId: 'att-1',
+        kind: 'follow',
+        text: '追加要求',
+        ref: 'event:e1',
+      }])
+      assert.equal(deliverAck.accepted, false)
+      assert.equal(deliverAck.unavailable, true)
+      assert.match(deliverAck.reason ?? '', /退出后台执行池/)
+
+      await agyAppAdapter.requestStop(legacyHandle, 'user pause')
+      const stopUpdateReq = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).at(-1)!
+      assert.deepEqual(stopUpdateReq.body, {
+        conversationId: legacyHandle.hostSessionId,
+        annotations: { tags: ['super-agent', 'stop-requested'], archived: true },
+      })
+      assert.equal(capturedRequests.some(r => r.path.endsWith('/DeleteConversation')), false)
+
+      setTimeout(() => {
+        runStates.set('conv-legacy-1', 'RUN_STATE_IDLE')
+      }, 60)
+      const quiesced = await agyAppAdapter.confirmQuiescence(legacyHandle)
+      assert.equal(quiesced.quiescent, true)
+
+      const noArchiveAdapter = new AgyAppAdapter({
+        paths,
+        autoArchive: false,
+        quiescencePollMs: 30,
+        quiescenceTimeoutMs: 5_000,
+      })
+      await noArchiveAdapter.requestStop({
+        ...legacyHandle,
+        assignmentId: 'a-noarc',
+        hostSessionId: 'conv-noarc',
+      }, 'stop no-archive')
+      const noArchiveStopReq = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).at(-1)!
+      assert.deepEqual(noArchiveStopReq.body, {
+        conversationId: 'conv-noarc',
+        annotations: { tags: ['super-agent', 'stop-requested'] },
+      })
+
+      const missingQuiescence = await agyAppAdapter.probeQuiescenceOnce({
+        adapter: 'agy-app',
+        assignmentId: 'a-404',
+        generation: 1,
+        hostSessionId: 'conv-missing-404',
+        hostTurnId: null,
+        pgid: null,
+      })
+      assert.equal(missingQuiescence.quiescent, false)
+      assert.match(missingQuiescence.reason ?? '', /404/)
     } finally {
       await new Promise<void>(resolveClose => mockServer.close(() => resolveClose()))
     }
@@ -1501,27 +1387,10 @@ test('AGY 缺进程组、错误会话或会话不可达时保留待核对状态'
   })
 })
 
-test('W3 agy-app：能力已证实时投递同一对话，响应不匹配则明确拒绝', async () => {
-  const calls: { path: string; body: Record<string, unknown> }[] = []
+test('W3 agy-app：退出后台执行池后拒绝启动和追加输入', async () => {
   const adapter = new AgyAppAdapter({
     endpoint: { address: '127.0.0.1:9', csrfToken: 'csrf' },
     followMethod: 'SendUserMessage',
-    fetchImpl: async (input, init) => {
-      const url = String(input)
-      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-      calls.push({ path: url, body })
-      if (url.endsWith('/SendUserMessage') && body.conversationId === 'conv-ok') {
-        return new Response(JSON.stringify({
-          conversationId: 'conv-ok', messageId: 'msg-2', accepted: true,
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
-      }
-      if (url.endsWith('/SendUserMessage')) {
-        return new Response(JSON.stringify({ conversationId: 'conv-other', accepted: true }), {
-          status: 200, headers: { 'Content-Type': 'application/json' },
-        })
-      }
-      return new Response(JSON.stringify({ code: 'not_found' }), { status: 404 })
-    },
   })
   const base: WorkerHandle = {
     adapter: 'agy-app', assignmentId: 'asgn-follow', generation: 2,
@@ -1531,15 +1400,10 @@ test('W3 agy-app：能力已证实时投递同一对话，响应不匹配则明�
     id: 'in-w3', attemptId: 'att-w3', kind: 'follow' as const, text: '继续', ref: 'event:e2',
     requirementsVersion: 2,
   }]
-  const accepted = await adapter.deliverInput(base, batch)
-  assert.equal(accepted.accepted, true)
-  assert.equal(accepted.hostTurnId, 'msg-2')
-  assert.equal(calls.at(-1)?.body.conversationId, 'conv-ok')
-  assert.match(String(calls.at(-1)?.body.text), /requirementsVersion=2/)
-  const mismatched = await adapter.deliverInput({ ...base, hostSessionId: 'conv-wrong' }, batch)
-  assert.equal(mismatched.accepted, false)
-  assert.equal(mismatched.unavailable, true)
-  assert.match(mismatched.reason ?? '', /未确认/)
+  const rejected = await adapter.deliverInput(base, batch)
+  assert.equal(rejected.accepted, false)
+  assert.equal(rejected.unavailable, true)
+  assert.match(rejected.reason ?? '', /退出后台执行池/)
 })
 
 test('worker-report 在环回端点保留上报版本，拒绝零版本', () => withTempDir(async dir => {

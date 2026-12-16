@@ -7,18 +7,24 @@ import { fileURLToPath } from 'node:url'
 import {
   NO_WORKSPACE_SCOPE,
   POOL_KEYS,
+  executionPoolSupportsNoWorkspace,
   isNoWorkspace,
   parseAccessMode,
   parseAgentRole,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
+  parseExecutionPoolKey,
   parsePoolKey,
+  parseOptionalReasoningEffort,
+  parseTakeoverReviewConflictDecision,
   poolSupportsNoWorkspace,
+  resolveDefaultExecutionPool,
   resolveSurfaceAutoRoute,
   type AutoRouteDecisionMode,
   type AutoRouteMode,
   type AutoRoutePolicy,
   type PoolKey,
+  type ReasoningEffort,
   type TaskInput,
 } from './contracts.ts'
 import { Domain } from './domain.ts'
@@ -90,6 +96,8 @@ const BOOLEAN_FLAGS = new Set([
   '--reset',
   '--bot',
   '--context',
+  '--cross-system',
+  '--allow-all-workspaces',
   '--help',
   '-h',
 ])
@@ -141,12 +149,20 @@ const VALUE_FLAGS = new Set([
   '--explain',
   '--to-home',
   '--scope',
+  '--tickets',
+  '--source-pool',
+  '--target-pool',
+  '--model',
+  '--effort',
+  '--new-model',
+  '--new-effort',
   '--expires',
   '--max-trials',
   '--sources',
   '--id',
   '--answer',
   '--progress',
+  '--decision',
 ])
 
 function parseCliArgs(args: readonly string[]): ParsedCliArgs {
@@ -1070,9 +1086,37 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
     const clientSessionId = parsed.flags.get('--session')?.trim()
     const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
-    const id = parsed.positionals[0]
-    if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
-    const foregroundRevision = parseIntFlag(parsed.flags.get('--revision') ?? '', '--revision', { min: 0 })
+    const id = parsed.positionals[0]?.trim()
+    const scope = parsed.flags.get('--scope')?.trim()
+    if (scope !== undefined && scope !== 'ticket' && scope !== 'project' && scope !== 'pool') {
+      throw new Error(`接管范围 --scope 无效：${scope}`)
+    }
+    let ticketIds: string[] | undefined
+    const rawTicketsFlag = parsed.flags.get('--tickets')
+    if (rawTicketsFlag !== undefined) {
+      ticketIds = rawTicketsFlag.trim() === '' ? [] : rawTicketsFlag.split(',').map(v => v.trim())
+    }
+    if (command === 'trial') {
+      if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
+    } else {
+      if (!clientSessionId) throw new Error('请指定 --session')
+      if (scope !== 'project' && scope !== 'pool' && !id && ticketIds === undefined) {
+        throw new Error('请指定工单或 --tickets')
+      }
+    }
+    const foregroundRevision = parsed.flags.get('--revision') !== undefined
+      ? parseIntFlag(parsed.flags.get('--revision') ?? '', '--revision', { min: 0 })
+      : undefined
+    const sourcePool = parsed.flags.get('--source-pool')?.trim()
+    const allowAllWorkspaces = parsed.booleans.has('--allow-all-workspaces')
+    const newModel = parsed.flags.get('--new-model')?.trim()
+    const rawNewEffort = parsed.flags.get('--new-effort')
+    const newReasoningEffort = parseOptionalReasoningEffort(rawNewEffort, '--new-effort')
+    if (rawNewEffort !== undefined && newReasoningEffort === undefined) {
+      throw new Error(`--new-effort 无效: ${rawNewEffort}`)
+    }
+    const crossSystem = parsed.booleans.has('--cross-system')
+      || Boolean(scope || sourcePool || newModel || newReasoningEffort || ticketIds)
     const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
     const preauthId = parsed.flags.get('--preauth')?.trim()
     const reportRef = parsed.flags.get('--report')
@@ -1083,8 +1127,21 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const result = await fetch(`http://127.0.0.1:${conn.port}/router/foreground`, {
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conn.authToken },
-      body: JSON.stringify({ id, surface, workspace, clientSessionId, foregroundRevision,
-        action: command, authorized, ...(preauthId ? { preauthId } : {}), reportRef, instructions, opId: randomUUID() }),
+      body: JSON.stringify({
+        ...(id ? { id } : {}),
+        ...(ticketIds !== undefined ? { ticketIds } : {}),
+        surface, workspace, clientSessionId,
+        ...(foregroundRevision !== undefined ? { foregroundRevision } : {}),
+        action: command, authorized,
+        ...(preauthId ? { preauthId } : {}),
+        ...(crossSystem ? { crossSystem: true } : {}),
+        ...(scope ? { scope } : {}),
+        ...(sourcePool ? { sourcePool } : {}),
+        ...(allowAllWorkspaces ? { allowAllWorkspaces: true } : {}),
+        ...(newModel ? { newModel } : {}),
+        ...(newReasoningEffort ? { newReasoningEffort } : {}),
+        reportRef, instructions, opId: randomUUID(),
+      }),
     })
     const data = await result.json() as { error?: string }
     if (!result.ok) throw new Error(data.error ?? '前台操作失败')
@@ -1126,8 +1183,17 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const surfaceRaw = parsed.flags.get('--surface')
     const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
     const surface: PoolKey = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : settings.defaultSurface
-    if (isNoWs && !poolSupportsNoWorkspace(surface)) {
-      throw new Error(`无目录会话仅支持 agy-app 或 agy-cli；当前 surface 为 ${surface}，请显式指定 --surface agy-app 或 --surface agy-cli`)
+    const targetPoolRaw = parsed.flags.get('--target-pool')
+    const targetPool = targetPoolRaw !== undefined ? parseExecutionPoolKey(targetPoolRaw, '--target-pool') : undefined
+    const effectivePool = targetPool ?? resolveDefaultExecutionPool(surface)
+    if (isNoWs && !executionPoolSupportsNoWorkspace(effectivePool)) {
+      throw new Error(`无目录会话仅支持 AGY CLI 只读执行；当前目标池为 ${effectivePool}（Codex CLI 不支持无目录工单）`)
+    }
+    const model = parsed.flags.get('--model')?.trim() || undefined
+    const rawEffort = parsed.flags.get('--effort')
+    const reasoningEffort = parseOptionalReasoningEffort(rawEffort, '--effort')
+    if (rawEffort !== undefined && reasoningEffort === undefined) {
+      throw new Error(`--effort 无效: ${rawEffort}`)
     }
     const clientSessionId = parsed.flags.get('--session') ?? `cli-${process.pid}`
     const task: TaskInput = {
@@ -1135,6 +1201,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       instructions: message,
       mode,
       role,
+      ...(targetPool !== undefined ? { targetPool } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     }
     const result = await callRouterMcpTool(
       conn,
@@ -1280,12 +1349,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const deny = parsed.booleans.has('--deny')
     if (allow && deny) throw new Error('--allow 与 --deny 不能同时使用')
     const reply = parsed.flags.get('--reply')
+    const decisionRaw = parsed.flags.get('--decision')
+    const decision = decisionRaw !== undefined ? parseTakeoverReviewConflictDecision(decisionRaw) : undefined
     const result = await callRouterMcpTool(conn, 'sa_resolve_attention', {
       ...foreground(),
       opId: randomUUID(),
       attentionId,
       ...(allow || deny ? { allow } : {}),
       ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
+      ...(decision !== undefined ? { decision } : {}),
       ...(reply !== undefined ? { reply } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
@@ -1313,9 +1385,13 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const formatTicketLine = (t: any) => {
       const id = String(t?.id ?? '')
       const status = String(t?.status ?? '')
+      const stage = typeof t?.deliveryStage === 'string'
+        && (t.deliveryStage === 'pending_review' || t.deliveryStage === 'pending_delivery' || t.deliveryStage === 'needs_reconcile')
+        ? `/${t.deliveryStage}`
+        : ''
       const ws = String(t?.workspace ?? '')
       const summary = String(t?.summary ?? t?.waitReason ?? t?.title ?? '').replace(/\s+/g, ' ').slice(0, 160)
-      return `[Super Agent Wakeup] ${id} (${status}) [${ws}]: ${summary}`
+      return `[Super Agent Wakeup] ${id} (${status}${stage}) [${ws}]: ${summary}`
     }
     const formatAttentionLine = (a: any) => {
       const id = String(a?.id ?? '')

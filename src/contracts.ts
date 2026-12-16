@@ -5,6 +5,53 @@ import type { ReplyStatus } from '../vendor/deepseek/core/ports.ts'
 export const POOL_KEYS = ['agy-app', 'agy-cli', 'codex-cli'] as const
 export type PoolKey = (typeof POOL_KEYS)[number]
 
+export const SURFACE_KEYS = ['agy-app', 'agy-cli', 'codex-cli'] as const
+export type SurfaceKey = (typeof SURFACE_KEYS)[number]
+
+export const EXECUTION_POOL_KEYS = ['agy-cli', 'codex-cli'] as const
+export type ExecutionPoolKey = (typeof EXECUTION_POOL_KEYS)[number]
+
+export const DEFAULT_SURFACE_TO_EXECUTION_POOL: Readonly<Record<SurfaceKey, ExecutionPoolKey>> = {
+  'agy-app': 'agy-cli',
+  'agy-cli': 'agy-cli',
+  'codex-cli': 'codex-cli',
+}
+
+export function isSurfaceKey(value: unknown): value is SurfaceKey {
+  return value === 'agy-app' || value === 'agy-cli' || value === 'codex-cli'
+}
+
+export function parseSurfaceKey(value: unknown, field = 'surface'): SurfaceKey {
+  if (!isSurfaceKey(value)) throw new Error(`${field} 无效：必须为 ${SURFACE_KEYS.join(' | ')}`)
+  return value
+}
+
+export function isExecutionPoolKey(value: unknown): value is ExecutionPoolKey {
+  return value === 'agy-cli' || value === 'codex-cli'
+}
+
+export function parseExecutionPoolKey(value: unknown, field = 'targetPool'): ExecutionPoolKey {
+  if (value === 'agy-app') {
+    throw new Error('AGY App 已退出后台执行池，禁止指定 agy-app；仅支持 agy-cli | codex-cli')
+  }
+  if (!isExecutionPoolKey(value)) {
+    throw new Error(`${field} 无效：必须为 ${EXECUTION_POOL_KEYS.join(' | ')}`)
+  }
+  return value
+}
+
+export function resolveDefaultExecutionPool(surface: SurfaceKey): ExecutionPoolKey {
+  return DEFAULT_SURFACE_TO_EXECUTION_POOL[surface]
+}
+
+export function resolveEffectiveExecutionPool(poolKey: PoolKey): ExecutionPoolKey {
+  return poolKey === 'agy-app' ? 'agy-cli' : poolKey
+}
+
+export function executionPoolSupportsNoWorkspace(pool: ExecutionPoolKey): boolean {
+  return pool === 'agy-cli'
+}
+
 export const NO_WORKSPACE_SCOPE = 'sa:no-workspace' as const
 export type NoWorkspaceScope = typeof NO_WORKSPACE_SCOPE
 
@@ -43,7 +90,7 @@ export type TicketStatus =
   | 'needs_reconcile'
 
 export type AssignmentStatus = 'launching' | 'running' | 'waiting' | 'stopped' | 'completed' | 'failed' | 'interrupted'
-export type AttentionKind = 'question' | 'approval'
+export type AttentionKind = 'question' | 'approval' | 'takeover_review_conflict'
 export type AttentionStatus = 'pending' | 'resolved' | 'expired' | 'withdrawn'
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
@@ -88,6 +135,7 @@ export type RateLimitEvidenceProvider = (context: RateLimitContext) => unknown
 export interface SurfacePoolConfig {
   readonly maxWorkers: number
   readonly adapter: Exclude<AdapterKind, 'memory'>
+  readonly account?: string
   readonly roles: {
     readonly router: RoleModel
     readonly worker: RoleModel
@@ -153,7 +201,7 @@ export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {
   pools: {
     'agy-app': {
       maxWorkers: 8,
-      adapter: 'agy-app',
+      adapter: 'agy-cli',
       roles: { router: DEFAULT_ROLE_MODEL, worker: DEFAULT_ROLE_MODEL, watchdog: DEFAULT_ROLE_MODEL },
     },
     'agy-cli': {
@@ -188,6 +236,13 @@ export interface TaskInput {
   readonly priority?: number
   readonly budgetTokens?: number
   readonly complexity?: 'simple' | 'standard' | 'complex'
+  readonly model?: string | null
+  readonly provider?: string
+  readonly reasoningEffort?: ReasoningEffort
+  readonly modelLocked?: boolean
+  readonly account?: string
+  readonly reviewRequired?: boolean
+  readonly reviewTargetTicketId?: string
 }
 
 export interface LaunchContext {
@@ -216,6 +271,13 @@ export interface WorkerHandle {
   readonly requestedModel?: string | null
   readonly confirmedModel?: string | null
   readonly modelConfirmed?: boolean
+  readonly modelMismatch?: boolean
+  readonly requestedReasoningEffort?: ReasoningEffort | null
+  readonly confirmedReasoningEffort?: ReasoningEffort | null
+  readonly reasoningConfirmed?: boolean
+  readonly reasoningMismatch?: boolean
+  readonly modelWarning?: string | null
+  readonly account?: string | null
 }
 
 export interface WorkerInput {
@@ -225,6 +287,63 @@ export interface WorkerInput {
   readonly text: string
   readonly ref: string
   readonly requirementsVersion?: number
+  readonly assignmentId?: string
+  readonly generation?: number
+  readonly sentAt?: string
+  readonly hostTurnId?: string | null
+}
+
+const SA_INPUT_TAG_RE = /\[sa-input\s+([^\]]+)\]/g
+
+export function formatWorkerInputEnvelope(
+  item: WorkerInput,
+  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
+): string {
+  const assignmentId = item.assignmentId ?? handle?.assignmentId ?? ''
+  const generation = item.generation ?? handle?.generation
+  const metaParts = [
+    `id=${item.id}`,
+    `attempt=${item.attemptId}`,
+    ...(assignmentId ? [`assignment=${assignmentId}`] : []),
+    ...(generation !== undefined ? [`gen=${generation}`] : []),
+  ]
+  const versionTag = item.requirementsVersion !== undefined ? ` requirementsVersion=${item.requirementsVersion}` : ''
+  return `[sa-input ${metaParts.join(' ')}]\n[${item.kind}${versionTag} ${item.ref}] ${item.text}`
+}
+
+export function extractWorkerInputTags(text: string): ReadonlyArray<Readonly<Record<string, string>>> {
+  const tags: Record<string, string>[] = []
+  SA_INPUT_TAG_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = SA_INPUT_TAG_RE.exec(text)) !== null) {
+    const record: Record<string, string> = {}
+    for (const token of match[1]!.trim().split(/\s+/)) {
+      const eq = token.indexOf('=')
+      if (eq <= 0) continue
+      const k = token.slice(0, eq).trim()
+      const v = token.slice(eq + 1).trim()
+      if (k && v) record[k] = v
+    }
+    if (record.id) tags.push(record)
+  }
+  return tags
+}
+
+export function matchesWorkerInputIdentity(
+  text: string,
+  input: WorkerInput,
+  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
+): boolean {
+  const expectedAssignment = input.assignmentId ?? handle?.assignmentId
+  const expectedGen = input.generation ?? handle?.generation
+  for (const tag of extractWorkerInputTags(text)) {
+    if (tag.id !== input.id) continue
+    if (tag.assignment && expectedAssignment && tag.assignment !== expectedAssignment) continue
+    if (tag.gen && expectedGen !== undefined && Number(tag.gen) !== expectedGen) continue
+    if (tag.attempt === input.attemptId) return true
+    if (!tag.attempt || (expectedAssignment && tag.assignment === expectedAssignment)) return true
+  }
+  return false
 }
 
 export interface DeliveryAck {
@@ -264,6 +383,76 @@ export interface MissedResultCandidate {
   readonly evidence?: readonly unknown[]
 }
 
+export type TakeoverScope = 'ticket' | 'project' | 'pool'
+export type TakeoverItemOutcome = 'taken_over' | 'blocked' | 'skipped'
+export type TakeoverMigrationState =
+  | 'kept_execution'
+  | 'stopped_queued'
+  | 'waiting_approval'
+  | 'needs_reconcile'
+  | 'preserved_state'
+  | 'skipped'
+export type TakeoverReviewConflictDecision = 'reassign' | 'keep_original' | 'keep_paused'
+
+export function parseTakeoverReviewConflictDecision(value: unknown): TakeoverReviewConflictDecision {
+  if (value === 'reassign' || value === 'keep_original' || value === 'keep_paused') return value
+  throw new Error(`复核冲突审批决定无效：${String(value)}`)
+}
+
+export interface TakeoverItemResult {
+  readonly ticketId: string
+  readonly outcome: TakeoverItemOutcome
+  readonly migrationState?: TakeoverMigrationState
+  readonly reason: string
+  readonly originSurface: SurfaceKey
+  readonly fromSurface: PoolKey
+  readonly toSurface: PoolKey
+  readonly fromPool: ExecutionPoolKey
+  readonly toPool: ExecutionPoolKey
+  readonly foregroundRevision: number
+  readonly movedOutboxCount: number
+  readonly movedOutboxIds?: readonly string[]
+  readonly keptExecution?: boolean
+  readonly attentionId?: string | null
+}
+
+export interface TakeoverBatchResult {
+  readonly opId: string
+  readonly targetSurface: SurfaceKey
+  readonly targetPool: ExecutionPoolKey
+  readonly targetSessionId: string
+  readonly items: readonly TakeoverItemResult[]
+  readonly summary: {
+    readonly takenOver: number
+    readonly blocked: number
+    readonly skipped: number
+  }
+}
+
+export type StopState = 'none' | 'stop_requested' | 'stopped' | 'unknown'
+export type CodexErrorCategory = 'rate_limit' | 'context_exhausted' | 'steer_unavailable' | 'sandbox_denied' | 'network_error' | 'unknown'
+export type InputDeliveryState = 'queued' | 'host_accepted' | 'in_history' | 'unknown'
+
+export interface RetainedServiceRecord {
+  readonly id: string
+  readonly label: string
+  readonly command?: string | null
+  readonly pid?: number | null
+  readonly url?: string | null
+  readonly recordedAt: string
+}
+
+export interface InputDeliveryView {
+  readonly inputId: string
+  readonly attemptId: string
+  readonly kind: string
+  readonly textPreview: string
+  readonly state: InputDeliveryState
+  readonly attempts: number
+  readonly hostTurnId?: string | null
+  readonly updatedAt: string
+}
+
 /**
  * HostWorkerAdapter 异步事件。状态所有权在 Domain：旧 ticket / assignment / generation 不得改变新代次。
  * rate_limit 走退避；exit 表示进程已退出；timeout 与 error 表示结果不明或执行失败。
@@ -272,11 +461,13 @@ export interface WorkerAsyncEvent {
   readonly ticketId: string
   readonly assignmentId: string
   readonly generation: number
-  readonly kind: 'rate_limit' | 'error' | 'exit' | 'timeout'
+  readonly kind: 'rate_limit' | 'error' | 'exit' | 'timeout' | 'idle'
   readonly message: string
   readonly retryAfterMs?: number | null
   readonly model?: string | null
   readonly account?: string | null
+  readonly stopReason?: string | null
+  readonly errorCategory?: CodexErrorCategory
 }
 
 export interface HostWorkerAdapter {
@@ -287,6 +478,10 @@ export interface HostWorkerAdapter {
   requestStop(handle: WorkerHandle, reason: string): Promise<void>
   probeQuiescenceOnce?(handle: WorkerHandle): Promise<QuiescenceState>
   confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState>
+  checkInputInHistory?(
+    handle: WorkerHandle,
+    input: WorkerInput,
+  ): Promise<'found' | 'missing' | 'unknown'> | 'found' | 'missing' | 'unknown'
   collectMissedResult?(
     handle: WorkerHandle,
     context: {
@@ -301,6 +496,59 @@ export interface HostWorkerAdapter {
   setAsyncEventCallback?(cb: (event: WorkerAsyncEvent) => void): void
 }
 
+export type DeliveryStage = 'working' | 'verified' | 'pending_review' | 'pending_delivery' | 'delivered' | 'needs_reconcile'
+export type ReviewVerdict = 'approved' | 'changes_requested' | 'rejected' | 'inconclusive'
+export type ReviewStatus =
+  | 'not_required'
+  | 'pending_review'
+  | 'approved'
+  | 'changes_requested'
+  | 'rejected'
+  | 'inconclusive'
+  | 'stale'
+
+export interface ReviewReportPayload {
+  readonly verdict: ReviewVerdict
+  readonly targetTicketId: string
+  readonly targetRequirementsVersion?: number
+  readonly targetArtifactDigest?: string | null
+  readonly summary?: string
+}
+
+export function parseReviewVerdict(value: unknown): ReviewVerdict {
+  if (value === 'approved' || value === 'changes_requested' || value === 'rejected' || value === 'inconclusive') {
+    return value
+  }
+  throw new Error('复核结论 verdict 无效：仅支持 approved | changes_requested | rejected | inconclusive')
+}
+
+export function parseOptionalReasoningEffort(value: unknown, field = 'reasoningEffort'): ReasoningEffort | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return undefined
+    if (trimmed === 'low' || trimmed === 'medium' || trimmed === 'high' || trimmed === 'xhigh' || trimmed === 'max') {
+      return trimmed
+    }
+  }
+  throw new Error(`${field} 无效: ${String(value)}`)
+}
+
+export interface VerificationFinding {
+  readonly passed: boolean
+  readonly source: 'report' | 'missed_recovery' | 'resume_verification'
+  readonly satisfied: readonly string[]
+  readonly missing: readonly string[]
+  readonly at: string
+}
+
+export interface ChildBlockerView {
+  readonly id: string
+  readonly title: string
+  readonly status: TicketStatus
+  readonly reason: string
+}
+
 export interface LandingGateContext {
   readonly requirementsVersion?: number
   readonly ticketId: string
@@ -312,6 +560,7 @@ export interface LandingGateContext {
   readonly workspaceDir: string
   readonly summary: string
   readonly evidence: readonly unknown[]
+  readonly skipRemoteDelivery?: boolean
 }
 
 export interface LandingGateResult {
@@ -319,6 +568,9 @@ export interface LandingGateResult {
   readonly passed: boolean
   readonly summary?: string
   readonly evidence?: readonly unknown[]
+  readonly needsReconcile?: boolean
+  readonly satisfied?: readonly string[]
+  readonly missing?: readonly string[]
 }
 
 export type LandingGateCheck = (ctx: LandingGateContext) => Promise<LandingGateResult> | LandingGateResult
@@ -416,6 +668,7 @@ export interface TicketSummaryView {
   readonly id: string
   readonly coreId: string
   readonly surface: PoolKey
+  readonly originSurface?: SurfaceKey
   readonly poolKey: PoolKey
   readonly clientSessionId: string
   readonly repoCommonDir: string
@@ -437,19 +690,44 @@ export interface TicketSummaryView {
   readonly waitReason: string | null
   readonly rateLimit?: AssignmentRateLimit
   readonly queueReason?: string | null
+  readonly specifiedModel?: string | null
+  readonly specifiedReasoningEffort?: ReasoningEffort | null
+  readonly modelLocked?: boolean
   readonly requestedModel?: string | null
   readonly selectedModel?: string | null
   readonly confirmedModel?: string | null
   readonly modelConfirmed?: boolean
+  readonly modelMismatch?: boolean
+  readonly requestedReasoningEffort?: ReasoningEffort | null
+  readonly confirmedReasoningEffort?: ReasoningEffort | null
+  readonly reasoningConfirmed?: boolean
+  readonly reasoningMismatch?: boolean
+  readonly modelWarning?: string | null
   readonly degraded?: boolean
   readonly degradeReason?: string | null
   readonly retryAt?: string | null
+  readonly retryAtKnown?: boolean
+  readonly account?: string | null
   readonly priority?: number
   readonly parentTicketId?: string | null
   readonly childTicketIds?: readonly string[]
+  readonly childBlockers?: readonly ChildBlockerView[]
+  readonly verification?: VerificationFinding | null
+  readonly reviewRequired?: boolean
+  readonly reviewStatus?: ReviewStatus
+  readonly reviewVerdict?: ReviewVerdict | null
+  readonly reviewerTicketId?: string | null
+  readonly reviewedRequirementsVersion?: number | null
+  readonly reviewedArtifactDigest?: string | null
+  readonly deliveryStage?: DeliveryStage
   readonly dependencies: readonly string[]
   readonly checkpointAt: string | null
   readonly stopTarget: 'paused' | 'cancelled' | 'queued' | null
+  readonly stopState?: StopState
+  readonly retainedServices?: readonly RetainedServiceRecord[]
+  readonly inputDeliveries?: readonly InputDeliveryView[]
+  readonly explicitPool?: ExecutionPoolKey | null
+  readonly migrationFrozen?: boolean
   readonly tokenUsage: TokenUsageSummary | null
   readonly createdAt: string
   readonly updatedAt: string
@@ -481,13 +759,24 @@ export interface AssignmentView {
   readonly workspace: string
   readonly status: AssignmentStatus
   readonly rateLimit?: AssignmentRateLimit
+  readonly specifiedModel?: string | null
+  readonly specifiedReasoningEffort?: ReasoningEffort | null
+  readonly modelLocked?: boolean
   readonly requestedModel?: string | null
   readonly selectedModel?: string | null
   readonly confirmedModel?: string | null
   readonly modelConfirmed?: boolean
+  readonly modelMismatch?: boolean
+  readonly requestedReasoningEffort?: ReasoningEffort | null
+  readonly confirmedReasoningEffort?: ReasoningEffort | null
+  readonly reasoningConfirmed?: boolean
+  readonly reasoningMismatch?: boolean
+  readonly modelWarning?: string | null
   readonly degraded?: boolean
   readonly degradeReason?: string | null
   readonly retryAt?: string | null
+  readonly retryAtKnown?: boolean
+  readonly account?: string | null
   readonly dependencyReports: Readonly<Record<string, string>>
   readonly tokenUsage: TokenUsageSummary | null
   readonly startedAt: string

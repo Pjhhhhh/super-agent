@@ -88,6 +88,7 @@ export interface PrepareWriteRequest {
   ticketId: string
   generation: number
   isolate: boolean
+  requireCleanBase?: boolean
   existing?: AllocatedWorktree
   otherWrites: {workspaceDir:string, repoCommonDir:string}[]
 }

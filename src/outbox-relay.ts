@@ -26,6 +26,7 @@ export interface HeartbeatOutboxItem {
   readonly kind: OutboxRecord['kind']
   readonly ticketId: string | null
   readonly ticketIds?: readonly string[]
+  readonly itemRefs?: readonly { readonly id: string; readonly ticketId: string | null; readonly kind: OutboxRecord['kind'] }[]
   readonly text: string
 }
 
@@ -124,6 +125,15 @@ export class OutboxRelay {
     for (const [ackId, attempt] of this.attempts) {
       if (attempt.ids.some(id => transferred.has(id))) this.release(ackId, 'transferred')
     }
+    for (const [channelKey, bucket] of this.debounceIds) {
+      for (const id of ids) bucket.delete(id)
+      if (bucket.size === 0) {
+        const timer = this.debounceTimers.get(channelKey)
+        if (timer) clearTimeout(timer)
+        this.debounceTimers.delete(channelKey)
+        this.debounceIds.delete(channelKey)
+      }
+    }
   }
 
   private confirm(
@@ -175,22 +185,24 @@ export class OutboxRelay {
     } else if (proofOrLegacyStages) {
       rawStages = proofOrLegacyStages as Record<string, unknown>
     }
-    if (!proof && rawStages) {
-      assertNoStageEscalation({ kind: 'sse_ack' }, rawStages)
+    if (rawStages) {
+      assertNoStageEscalation(proof ?? { kind: 'sse_ack' }, rawStages)
+    }
+    for (const id of ackIds) {
+      if (this.attempts.has(id)) continue
+      const priorAck = this.options.store.getDoc<{ source: string; thread: string; workspace: string }>('outbox_ack', id)
+      if (priorAck && (
+        priorAck.source !== expectedSource
+        || priorAck.thread !== clientSessionId
+        || priorAck.workspace !== expectedWorkspace
+      )) {
+        throw new Error('禁止跨工作区或跨会话重放 Outbox 确认凭据')
+      }
     }
     let count = 0
     for (const id of ackIds) {
       const attempt = this.attempts.get(id)
-      if (!attempt) {
-        ackOutboxBatchWithIsolation(
-          this.options.store,
-          { source: expectedSource, thread: clientSessionId, workspace, ids: [] },
-          id,
-          proof ?? { kind: 'sse_ack' },
-          rawStages ? { rawStages } : undefined,
-        )
-        continue
-      }
+      if (!attempt) continue
       const scope = attempt.scope
       if (scope.source !== expectedSource || scope.thread !== clientSessionId || scope.workspace !== expectedWorkspace) {
         continue
@@ -364,16 +376,21 @@ export class OutboxRelay {
         text: truncateText(item.text, 260),
       }))
     }
-    const ticketIds = [...new Set(items.flatMap(m =>
-      m.ticketId ? [idByCoreId.get(m.ticketId) ?? m.ticketId] : []))]
+    const itemRefs = items.map(m => ({
+      id: m.id,
+      ticketId: m.ticketId ? (idByCoreId.get(m.ticketId) ?? m.ticketId) : null,
+      kind: m.kind,
+    }))
+    const ticketIds = [...new Set(itemRefs.flatMap(r => (r.ticketId ? [r.ticketId] : [])))]
     return [{
       id: items.at(-1)!.id,
       ackId,
       ids: items.map(m => m.id),
       ticketIds,
+      itemRefs,
       kind: 'reply',
       ticketId: null,
-      text: truncateText(formatCoalescedOutboxText(items, idByCoreId), 420),
+      text: truncateText(formatCoalescedOutboxText(items, idByCoreId), 360) + ' (可用 sa_read outbox:<id> 逐项找回原文)',
     }]
   }
 

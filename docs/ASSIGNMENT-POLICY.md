@@ -33,7 +33,10 @@
 - **输入与审批**。每次追加保存 Input、目标版本和投递尝试编号。每次人工答复绑定 Attention、原生请求编号、连接代次和过期条件。执行代次、要求版本、连接代次和前台接管代次分别判断。
 - **环境与产物**。保存逻辑项目目录、真实仓库、实际 worktree、基线提交、依赖报告及验收配置版本。回执只引用获准证据，不携带凭据。无目录会话使用 `sa:no-workspace`，只允许 `live_read` 与 `local_only`，不分配物理目录租约。
 
-以上约束已落地为 `contracts.ts` 的 `ExecutorCapabilities`、`DeliveryAck.unavailable`、`WorkerAsyncEvent`，以及 `DeliveryLedger`（6 级 `DeliveryProof` 与逐条 `SAVEPOINT` 审计）、`ExecutionAdmission`（按 `(adapter, account, model)` 键持久冷却与单次降级）、`escalateFollow` 与 `trackLifecycle` 契约。缺失自适应历史证据的行仍按未知处理，不得推断已静默或已送达。
+以上约束已落地为 `contracts.ts` 的 `SurfaceKey` / `ExecutionPoolKey`（`agy-app` 退出后台执行并默认映射 `agy-cli`）、`ExecutorCapabilities`、`DeliveryAck.unavailable`、`WorkerAsyncEvent`（含 `idle` / `stopReason` / `errorCategory`）、`checkInputInHistory`（`[sa-input]` 信封三态核对 `found | missing | unknown`）、`ReviewVerdict` / `TakeoverScope`、`DeliveryLedger`（6 级 `DeliveryProof` 与逐条 `SAVEPOINT` 审计）、`ExecutionAdmission`（按 `(adapter, account, model)` 键持久冷却与单次降级）、`escalateFollow` 与 `trackLifecycle` 契约。缺失自适应历史证据的行仍按未知处理，不得推断已静默或已送达。
+
+- **三入口双执行池与跨体系接管**：`AgyAppAdapter` 禁止启动新单与追加输入，仅保留历史在途单退场静默确认；`sa_takeover` / `takeover` 同池换窗保留健康执行，跨体系迁移须经统一停止屏障与静默确认后方可在目标池重派；`waiting` 未知静默、适配器缺失或停机失败均转 `needs_reconcile` 保锁，`cancel_requested`/`pause_requested` 迁移后不复活；父单 `foregroundRevision` 过期或停机失败阻断后代迁移；若旧体系存在显式独立复核，触发 `takeover_review_conflict`（`reassign | keep_original | keep_paused`）审批，未决前禁止普通 `resume` 绕过。
+- **结构化复核与离线事件守卫**：开启 `reviewRequired` 时，独立 `reviewer` 须提交绑定 `requirementsVersion` 与包含 `worktree` 提交在内的 `verifiedCommit` 的结构化 `reviewVerdict: 'approved'`；`changes_requested` / `rejected` / `inconclusive` 或 `follow` 返修置 `stale` 均阻断交付。离线外部写入事件无人工授权时生成 `needsApproval` 审批，运行中写单收到外部 Thread 事件触发 `pause_requested` + `event-approval` 守卫。
 
 ## 2. 执行生命周期
 

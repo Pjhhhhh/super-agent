@@ -7,9 +7,11 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import {
+  formatWorkerInputEnvelope,
   parseTokenUsage,
   type AccessMode,
   type AttentionKind,
+  type CodexErrorCategory,
   type DeliveryAck,
   type ExecutorCapabilities,
   type GitDeliveryMode,
@@ -17,12 +19,14 @@ import {
   type LaunchContext,
   type MissedResultCandidate,
   type QuiescenceState,
+  type ReasoningEffort,
   type RoleModel,
   type TokenUsageSummary,
+  type WorkerAsyncEvent,
   type WorkerHandle,
   type WorkerInput,
 } from '../contracts.ts'
-import { readCodexFinal } from '../codex-result.ts'
+import { classifyCodexMessages, hasCodexInputInHistory, readCodexAnswer } from '../codex-result.ts'
 import { resolvePaths } from '../paths.ts'
 import {
   buildSeatbeltProfile,
@@ -192,6 +196,88 @@ interface PendingRpc {
   readonly timer: ReturnType<typeof setTimeout>
 }
 
+function errorToMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (typeof error === 'string') return error
+  if (error === undefined || error === null) return ''
+  try {
+    const serialized = JSON.stringify(error)
+    return typeof serialized === 'string' ? serialized : String(error)
+  } catch {
+    return String(error)
+  }
+}
+
+export function classifyCodexError(error: unknown): {
+  readonly category: CodexErrorCategory
+  readonly retryable: boolean
+  readonly triggersQuotaCooldown: boolean
+  readonly message: string
+} {
+  const message = errorToMessage(error)
+  const lower = message.toLowerCase()
+  const status = typeof error === 'object' && error !== null && 'status' in error
+    ? Number((error as { status: unknown }).status)
+    : undefined
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code: unknown }).code).toLowerCase()
+    : ''
+  if (
+    status === 429
+    || lower.includes('rate_limit')
+    || lower.includes('rate limit')
+    || lower.includes('usage_limit')
+    || lower.includes('usage limit')
+    || lower.includes('too many requests')
+    || lower.includes('quota exceeded')
+  ) {
+    return { category: 'rate_limit', retryable: true, triggersQuotaCooldown: true, message }
+  }
+  if (
+    lower.includes('context_length_exceeded')
+    || lower.includes('maximum context length')
+    || lower.includes('context window')
+    || lower.includes('token limit exceeded')
+  ) {
+    return { category: 'context_exhausted', retryable: false, triggersQuotaCooldown: false, message }
+  }
+  if (
+    lower.includes('cannot steer')
+    || (lower.includes('steer') && (
+      lower.includes('unavailable')
+      || lower.includes('not supported')
+      || lower.includes('no active turn')
+      || lower.includes('invalid turn')
+    ))
+  ) {
+    return { category: 'steer_unavailable', retryable: true, triggersQuotaCooldown: false, message }
+  }
+  if (
+    lower.includes('sandbox')
+    || lower.includes('permission denied')
+    || lower.includes('operation not permitted')
+    || lower.includes('seatbelt')
+  ) {
+    return { category: 'sandbox_denied', retryable: false, triggersQuotaCooldown: false, message }
+  }
+  if (
+    code === 'econnrefused'
+    || code === 'econnreset'
+    || code === 'etimedout'
+    || code === 'enotfound'
+    || lower.includes('econnrefused')
+    || lower.includes('econnreset')
+    || lower.includes('etimedout')
+    || lower.includes('enotfound')
+    || lower.includes('fetch failed')
+    || lower.includes('socket hang up')
+    || lower.includes('network')
+  ) {
+    return { category: 'network_error', retryable: true, triggersQuotaCooldown: false, message }
+  }
+  return { category: 'unknown', retryable: false, triggersQuotaCooldown: false, message }
+}
+
 interface ActiveSession {
   readonly ctx: LaunchContext
   readonly threadId: string
@@ -201,6 +287,11 @@ interface ActiveSession {
   turnActive: boolean
   stopped: boolean
   threadStatus: CodexThreadStatus['type']
+  readonly earlyTurnEvents: Map<string, Array<{ method: string; params: Record<string, unknown> }>>
+  readonly settledTurnIds: Set<string>
+  readonly turnMessages: Map<string, Array<{ phase?: string | null; text: string }>>
+  readonly turnCompletedStatus: Map<string, { status: string; error?: string; category?: CodexErrorCategory }>
+  lastErrorCategory?: CodexErrorCategory
 }
 
 interface PendingApprovalEntry {
@@ -477,15 +568,15 @@ function buildWorkerDeveloperInstructions(
   ].join('\n')
 }
 
-function formatWorkerInputBatch(batch: readonly WorkerInput[]): CodexUserInputText[] {
-  return batch.map(item => {
-    const versionTag = item.requirementsVersion !== undefined ? ` requirementsVersion=${item.requirementsVersion}` : ''
-    return {
-      type: 'text',
-      text: `[${item.kind}${versionTag} ${item.ref}]\n${item.text}`,
-      text_elements: [],
-    }
-  })
+function formatWorkerInputBatch(
+  batch: readonly WorkerInput[],
+  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
+): CodexUserInputText[] {
+  return batch.map(item => ({
+    type: 'text',
+    text: formatWorkerInputEnvelope(item, handle),
+    text_elements: [],
+  }))
 }
 
 function extractApprovalSummary(
@@ -671,6 +762,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   private attentionBridge?: CodexAttentionBridge
   private readonly onNotification?: (notification: CodexServerNotification) => void
   private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
+  private onAsyncEvent?: (event: WorkerAsyncEvent) => void
   private readonly processScanner?: (assignmentId: string) => readonly number[]
 
   private managedProcess: ChildProcess | null = null
@@ -1017,27 +1109,132 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
   }
 
+  setAsyncEventCallback(cb: (event: WorkerAsyncEvent) => void): void {
+    this.onAsyncEvent = cb
+  }
+
+  private extractNotificationTurnId(params: Record<string, unknown>): string | null {
+    const turn = asRecord(params.turn)
+    if (typeof turn.id === 'string' && turn.id.trim()) return turn.id.trim()
+    if (typeof params.turnId === 'string' && params.turnId.trim()) return params.turnId.trim()
+    const item = asRecord(params.item)
+    if (typeof item.turnId === 'string' && item.turnId.trim()) return item.turnId.trim()
+    if (typeof item.turn_id === 'string' && item.turn_id.trim()) return item.turn_id.trim()
+    return null
+  }
+
+  private replayEarlyTurnEvents(session: ActiveSession, threadId: string, turnId: string): void {
+    const queued = session.earlyTurnEvents.get(turnId)
+    if (!queued?.length) return
+    session.earlyTurnEvents.delete(turnId)
+    for (const evt of queued) {
+      this.applyTurnNotification(session, session.ctx.assignmentId, threadId, evt.method, evt.params)
+    }
+  }
+
+  private applyTurnNotification(
+    session: ActiveSession,
+    assignmentId: string,
+    threadId: string,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    if (method === 'turn/started') {
+      const turn = asRecord(params.turn)
+      if (typeof turn.id === 'string') {
+        if (session.activeTurnId !== turn.id) this.withdrawApprovals(threadId)
+        session.activeTurnId = turn.id
+      }
+      session.turnActive = true
+      session.threadStatus = 'active'
+      return
+    }
+    if (method === 'item/completed') {
+      const item = asRecord(params.item)
+      const turnId = this.extractNotificationTurnId(params) ?? session.activeTurnId
+      if (!turnId) return
+      const itemType = String(item.type ?? '')
+      if (itemType === 'agentMessage' || itemType === 'agent_message' || (itemType === 'message' && item.role === 'assistant')) {
+        const phase = typeof item.phase === 'string' ? item.phase : null
+        let text = ''
+        if (typeof item.text === 'string') text = item.text.trim()
+        else if (Array.isArray(item.content)) {
+          text = item.content
+            .map(c => (typeof c === 'object' && c !== null && typeof (c as { text?: unknown }).text === 'string'
+              ? String((c as { text: string }).text).trim()
+              : ''))
+            .filter(Boolean)
+            .join('\n')
+            .trim()
+        }
+        if (text) {
+          const list = session.turnMessages.get(turnId) ?? []
+          list.push({ phase, text })
+          session.turnMessages.set(turnId, list)
+        }
+      }
+      return
+    }
+    if (method === 'turn/completed') {
+      const turn = asRecord(params.turn)
+      const turnId = this.extractNotificationTurnId(params) ?? session.activeTurnId
+      if (!turnId || session.activeTurnId !== turnId) return
+      if (session.settledTurnIds.has(turnId)) return
+      session.settledTurnIds.add(turnId)
+      this.withdrawApprovals(threadId, turnId)
+      session.turnActive = false
+      session.threadStatus = 'idle'
+      const status = typeof turn.status === 'string' ? turn.status : 'completed'
+      if (status === 'failed' || turn.error !== undefined) {
+        const classified = classifyCodexError(turn.error ?? status)
+        session.lastErrorCategory = classified.category
+        session.turnCompletedStatus.set(turnId, { status, error: classified.message, category: classified.category })
+        this.onAsyncEvent?.({
+          ticketId: session.ctx.ticketId,
+          assignmentId,
+          generation: session.ctx.generation,
+          kind: classified.triggersQuotaCooldown ? 'rate_limit' : 'error',
+          message: classified.message,
+          errorCategory: classified.category,
+          model: null,
+        })
+      } else {
+        session.turnCompletedStatus.set(turnId, { status })
+        if (status === 'completed') {
+          this.onAsyncEvent?.({
+            ticketId: session.ctx.ticketId,
+            assignmentId,
+            generation: session.ctx.generation,
+            kind: 'idle',
+            message: 'Codex turn/completed',
+            model: null,
+          })
+        }
+      }
+    }
+  }
+
   private handleServerNotification(method: string, params: Record<string, unknown>): void {
     const threadId = typeof params.threadId === 'string' ? params.threadId : null
     if (threadId) {
       const assignmentId = this.assignmentByThread.get(threadId)
       const session = assignmentId ? this.sessionsByAssignment.get(assignmentId) : undefined
       if (session) {
-        if (method === 'turn/started') {
-          const turn = asRecord(params.turn)
-          if (typeof turn.id === 'string') {
-            if (session.activeTurnId !== turn.id) this.withdrawApprovals(threadId)
-            session.activeTurnId = turn.id
+        const eventTurnId = this.extractNotificationTurnId(params)
+        if (
+          eventTurnId
+          && (method === 'turn/started' || method === 'item/completed' || method === 'turn/completed')
+          && session.activeTurnId !== eventTurnId
+        ) {
+          if (!session.settledTurnIds.has(eventTurnId)) {
+            const list = session.earlyTurnEvents.get(eventTurnId) ?? []
+            if (list.length < 200) {
+              list.push({ method, params })
+              session.earlyTurnEvents.set(eventTurnId, list)
+            }
           }
-          session.turnActive = true
-          session.threadStatus = 'active'
-        } else if (method === 'turn/completed') {
-          const turn = asRecord(params.turn)
-          if (typeof turn.id === 'string' && session.activeTurnId === turn.id) {
-            this.withdrawApprovals(threadId, turn.id)
-            session.turnActive = false
-            session.threadStatus = 'idle'
-          }
+        } else if (method === 'turn/started' || method === 'item/completed' || method === 'turn/completed') {
+          this.applyTurnNotification(session, assignmentId!, threadId, method, params)
         } else if (method === 'thread/status/changed') {
           const statusObj = asRecord(params.status)
           const statusType = statusObj.type
@@ -1339,6 +1536,10 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       turnActive: false,
       stopped: false,
       threadStatus: 'idle',
+      earlyTurnEvents: new Map(),
+      settledTurnIds: new Set(),
+      turnMessages: new Map(),
+      turnCompletedStatus: new Map(),
     }
     this.sessionsByAssignment.set(ctx.assignmentId, session)
     this.assignmentByThread.set(threadId, ctx.assignmentId)
@@ -1365,6 +1566,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       session.activeTurnId = turnId
       session.turnActive = turnObj.status !== 'completed' && turnObj.status !== 'interrupted' && turnObj.status !== 'failed'
       session.threadStatus = session.turnActive ? 'active' : 'idle'
+      this.replayEarlyTurnEvents(session, threadId, turnId)
 
       return {
         adapter: this.adapter,
@@ -1372,6 +1574,39 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         generation: ctx.generation,
         hostSessionId: threadId,
         hostTurnId: turnId,
+        ...(() => {
+          const threadResp = asRecord(rawThreadStart)
+          const turnResp = asRecord(rawTurnStart)
+          const pickStr = (...vals: readonly unknown[]) => {
+            for (const v of vals) if (typeof v === 'string' && v.trim()) return v.trim()
+            return null
+          }
+          const parseEffort = (v: string | null): ReasoningEffort | null => (
+            v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max' ? v : null
+          )
+          const requestedModel = roleModel.model?.trim() || null
+          const confirmedModel = pickStr(turnObj.model, turnResp.model, threadObj.model, threadResp.model)
+          const modelConfirmed = Boolean(requestedModel && confirmedModel === requestedModel)
+          const modelMismatch = Boolean(requestedModel && confirmedModel && confirmedModel !== requestedModel)
+          const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
+          const confirmedReasoningEffort = parseEffort(pickStr(turnObj.effort, turnResp.effort, turnObj.reasoningEffort, turnResp.reasoningEffort))
+          const reasoningConfirmed = Boolean(requestedReasoningEffort && confirmedReasoningEffort === requestedReasoningEffort)
+          const reasoningMismatch = Boolean(requestedReasoningEffort && confirmedReasoningEffort && confirmedReasoningEffort !== requestedReasoningEffort)
+          const warnings: string[] = []
+          if (modelMismatch) warnings.push(`Codex 实证模型 ${confirmedModel} 与请求 ${requestedModel} 不一致`)
+          if (reasoningMismatch) warnings.push(`Codex 实证档位 ${confirmedReasoningEffort} 与请求 ${requestedReasoningEffort} 不一致`)
+          return {
+            requestedModel,
+            confirmedModel,
+            modelConfirmed,
+            modelMismatch,
+            requestedReasoningEffort,
+            confirmedReasoningEffort,
+            reasoningConfirmed,
+            reasoningMismatch,
+            ...(warnings.length ? { modelWarning: warnings.join('; ') } : {}),
+          }
+        })(),
       }
     } catch (error) {
       session.stopped = true
@@ -1392,7 +1627,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
 
     await this.ensureConnected()
-    const input = formatWorkerInputBatch(batch)
+    const input = formatWorkerInputBatch(batch, handle)
     const expectedTurnId = session?.activeTurnId ?? handle.hostTurnId ?? null
 
     if (!expectedTurnId || session?.stopped) return {attemptId, accepted:false}
@@ -1413,10 +1648,15 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         }
         return { attemptId, accepted: true, hostTurnId: turnId }
       } catch (error) {
-        const errStatus = typeof error === 'object' && error !== null && 'status' in error
-          ? Number((error as { status: unknown }).status)
-          : undefined
-        if (errStatus === 429 || !(error instanceof Error && 'code' in error && typeof error.code === 'number')) {
+        const classified = classifyCodexError(error)
+        if (session) session.lastErrorCategory = classified.category
+        if (classified.triggersQuotaCooldown) {
+          throw error
+        }
+        if (classified.category === 'steer_unavailable') {
+          return { attemptId, accepted: false, unavailable: false, reason: classified.message }
+        }
+        if (!(error instanceof Error && 'code' in error && typeof error.code === 'number')) {
           throw error
         }
       }
@@ -1436,6 +1676,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       session.activeTurnId = turnId
       session.turnActive = turnObj.status !== 'completed' && turnObj.status !== 'interrupted' && turnObj.status !== 'failed'
       session.threadStatus = session.turnActive ? 'active' : 'idle'
+      this.replayEarlyTurnEvents(session, handle.hostSessionId, turnId)
     }
     return { attemptId, accepted: Boolean(turnId), ...(turnId ? { hostTurnId: turnId } : {}) }
   }
@@ -1611,30 +1852,70 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
   }
 
+  checkInputInHistory(
+    handle: WorkerHandle,
+    input: WorkerInput,
+  ): 'found' | 'missing' | 'unknown' {
+    return hasCodexInputInHistory(handle.hostSessionId, { input, handle }, this.codexHome)
+  }
+
   collectMissedResult(
     handle: WorkerHandle,
-    context: {
+    _context: {
       readonly ticketId: string
       readonly accessMode: AccessMode
       readonly gitDeliveryMode: GitDeliveryMode
       readonly workspaceDir: string
     },
   ): MissedResultCandidate | null {
-    if (context.accessMode !== 'live_read' || context.gitDeliveryMode !== 'local_only' || !handle.hostTurnId) {
+    if (!handle.hostTurnId) {
       return null
     }
-    const summary = readCodexFinal(handle.hostSessionId, handle.hostTurnId, this.codexHome)
-    if (!summary) return null
+    const session = this.sessionsByAssignment.get(handle.assignmentId)
+    const memMsgs = session?.turnMessages.get(handle.hostTurnId)
+    const memDone = session?.turnCompletedStatus.get(handle.hostTurnId)
+    const memAnswer = memMsgs?.length
+      ? classifyCodexMessages(memMsgs, null, memDone?.status === 'completed')
+      : null
+    const answer = (memAnswer && memAnswer.complete ? memAnswer : null)
+      ?? readCodexAnswer(handle.hostSessionId, handle.hostTurnId, this.codexHome)
+      ?? memAnswer
+    if (!answer) return null
     const requirementsVersion = handle.requirementsVersion ?? 1
+    if (!answer.complete) {
+      return {
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        requirementsVersion,
+        threadId: handle.hostSessionId,
+        turnId: handle.hostTurnId,
+        summary: answer.text,
+        accepted: false,
+        evidence: [{
+          source: answer.source,
+          phase: answer.phase,
+          incomplete: true,
+          threadId: handle.hostSessionId,
+          turnId: handle.hostTurnId,
+          recovered: true,
+        }],
+      }
+    }
     return {
       assignmentId: handle.assignmentId,
       generation: handle.generation,
       requirementsVersion,
       threadId: handle.hostSessionId,
       turnId: handle.hostTurnId,
-      summary,
+      summary: answer.text,
       accepted: true,
-      evidence: [{ source: 'codex.task_complete', threadId: handle.hostSessionId, turnId: handle.hostTurnId }],
+      evidence: [{
+        source: answer.source,
+        phase: answer.phase,
+        threadId: handle.hostSessionId,
+        turnId: handle.hostTurnId,
+        recovered: true,
+      }],
     }
   }
 }

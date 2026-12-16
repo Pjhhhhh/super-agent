@@ -2,7 +2,7 @@
 
 ## 本机离线复验
 
-**三端保持直通（`passthrough`）。** 2026-12-14 UTC，`docs/sync-code-docs-and-diagram` 分支在隔离环境中完成全量复验。Node.js v24.14.0，SQLite 3.51.2。类型检查通过，`npm run verify:isolated` 221/221 通过（含 `live-defects-fix.test.ts`、`w1-w5-repair.test.ts` 与 `repo-invariants.test.ts`），单独运行的离线原生协议测试 2/2 通过（`Antigravity ACP Server 1.5.30` 与 `codex app-server`）。测试无真实账号、外发或付费操作。原设计按下列行为核验，完整标准保留在第 4 节。
+**三端保持直通（`passthrough`）。** 2026-12-16 UTC，`feat/sa-w1-decouple` 分支在隔离环境中完成全量复验。Node.js v24.14.0，SQLite 3.51.2。类型检查通过，`npm run verify:isolated` 248/248 通过（含 `w1-decouple.test.ts`、`w2-verification.test.ts`、`w3-execution.test.ts`、`w4-interactive.test.ts`、`w5-continuity-and-acceptance.test.ts`、`w1-w4-audit-e2e.test.ts` 与 `repo-invariants.test.ts`），单独运行的离线原生协议测试 2/2 通过（`Antigravity ACP Server 1.5.31` 与 `codex app-server`）。测试无真实账号、外发或付费操作。原设计按下列行为核验，完整标准保留在第 4 节。
 
 ### 原生回复与前台控制
 
@@ -187,9 +187,9 @@ P0 表示未通过前不能扩大正式执行范围。P1 仍属于完整本机�
 
 | 宿主 | 当前能力 | 必须观察 |
 |---|---|---|
-| Codex CLI | Hook 可在下一次发话时取回结果。受控 Codex app-server 的同线程回报和重启恢复已在离线环境验证。Coordinator 经 `attentionBridge` 转答原生请求，断线后请求过期。 | 用户不发话时是否能主动起轮。`turn/steer`、审批、取消、重启和旧报告归属是否准确。 |
-| AGY CLI | Hook 提示执行一次 `await-outbox`。ACP 权限请求有只读判定。 | 监听是否真的唤醒原会话。取消传播、连接代次和原生审批是否可追溯。 |
-| AGY App | 追加失败时会请求停止并等待静默。404 只表示无法确认，不表示已停止。 | 归档不被当作停止。活动轮、后台命令和写者全部退出后才允许换代。 |
+| Codex CLI | Hook 可在下一次发话时取回结果。受控 Codex app-server 的同线程回报、重启恢复、`[sa-input]` 信封日志核对与统一停止屏障已在隔离环境验证。Coordinator 经 `attentionBridge` 转答原生请求，断线后请求过期。 | 用户不发话时是否能主动起轮。`turn/steer`、审批、取消、重启和旧报告归属是否准确。 |
+| AGY CLI | 作为 `agy-cli` 执行池同时承接 `agy-app` 与 `agy-cli` 前台入口及 `sa:no-workspace`；Hook 提示执行一次 `await-outbox`。ACP 权限请求有只读判定与敏感路径 fail-closed，支持 `[sa-input]` 信封核对与跨体系接管迁移。 | 监听是否真的唤醒原会话。取消传播、连接代次和原生审批是否可追溯。 |
+| AGY App | 已退出后台执行池，作为平等前台入口默认映射至 `agy-cli` 执行池；历史存量在途单仅保留只读查停与静默确认，不支持启动或追加。 | 原生界面显示与跨体系接管至 Codex 后的用户可见回执。 |
 | VPS AGY | 资料中有 `startTurn`、独立插件调用和 SSH 接管设计。实施清单仍列为未验。 | 网页和 SSH 的前台持有者、忙时停单、审批转答、断线重收和账号隔离。云端联调后置。 |
 
 在 [Codex 协议测试](../verification/codex-adapter.test.ts)中，T-10 的重放让报告先于宿主静默到达，工单先进入 `verifying`，随后只完成一次。T-11 的重放提供缺回调的终态记录，原轮活跃时不放行，静默后连续巡检只产生一份结果。[可靠性测试](../verification/reliability.test.ts)还覆盖同轮追加、错误轮次、后续活动和回调与巡检重叠。自动补收只适用于 `live_read` 且 `local_only` 的 Codex 工单。

@@ -11,7 +11,7 @@ import { scanAndRedactSecrets } from './privacy-guard.ts'
 import {
   isNoWorkspace,
   type AccessMode, type AdapterKind, type AgentRole, type AssignmentStatus, type AttentionKind, type AttentionRecord,
-  type AttentionStatus, type GitDeliveryMode, type LeaseRecord, type OutboxRecord, type PoolKey,
+  type AttentionStatus, type ExecutionPoolKey, type GitDeliveryMode, type LeaseRecord, type OutboxRecord, type PoolKey,
   type TicketStatus, type TokenUsageSummary,
 } from './contracts.ts'
 
@@ -426,6 +426,15 @@ export class Store implements Repositories {
     `).run(kind, id, JSON.stringify(value))
   }
 
+  deleteDoc(kind: string, id: string): void {
+    this.db.prepare('DELETE FROM sa_aggregate WHERE kind=? AND id=?').run(kind, id)
+  }
+
+  listDocs<T>(kind: string): { id: string; value: T }[] {
+    return this.db.prepare('SELECT id, value FROM sa_aggregate WHERE kind=?').all(kind)
+      .map(row => ({ id: String(row.id), value: parseJson<T>(String(row.value)) }))
+  }
+
   private values<T>(sql: string, ...args: SQLInputValue[]): T[] {
     return this.db.prepare(sql).all(...args).map(row => parseJson<T>(String(row.value)))
   }
@@ -522,6 +531,67 @@ export class Store implements Repositories {
     })
   }
 
+  transferTicketForeground(input: {
+    readonly ticketId: string
+    readonly targetSurface: PoolKey
+    readonly targetPool: ExecutionPoolKey
+    readonly targetSessionId: string
+    readonly expectedRevision?: number
+    readonly allowCrossSurface?: boolean
+  }) {
+    return this.atomic(() => {
+      const ticket = this.getTicketIndex(input.ticketId)
+      const targetSessionId = input.targetSessionId.trim()
+      if (!ticket || !targetSessionId || this.isKnownWorkerHostSessionId(targetSessionId)) {
+        throw new Error('前台入口或目标会话无效')
+      }
+      if (!input.allowCrossSurface && ticket.surface !== input.targetSurface) {
+        throw new Error('未授权跨入口接管')
+      }
+      const revision = this.foregroundRevision(ticket.id)
+      if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
+        throw new Error('前台已变化，请重新核对接管版本')
+      }
+      const next = revision + 1
+      const fromSource = 'local:' + ticket.surface
+      const toSource = 'local:' + input.targetSurface
+      const pending = this.pendingOutbox({
+        source: fromSource,
+        thread: ticket.clientSessionId,
+        workspace: ticket.workspaceDir,
+      }).filter(item => item.ticketId === ticket.coreId || item.ticketId === ticket.id)
+      this.db.prepare('UPDATE sa_ticket_index SET surface=?, pool_key=?, client_session_id=?, updated_at=? WHERE id=?')
+        .run(input.targetSurface, input.targetPool, targetSessionId, this.now(), ticket.id)
+      this.saveDoc('foreground_revision', ticket.id, next)
+      this.saveDoc('foreground_change', ticket.id + ':' + next, {
+        at: this.now(),
+        from: ticket.clientSessionId,
+        to: targetSessionId,
+        fromSurface: ticket.surface,
+        surface: input.targetSurface,
+        fromPool: ticket.poolKey,
+        poolKey: input.targetPool,
+        workspace: ticket.workspaceDir,
+      })
+      const update = this.db.prepare(`UPDATE sa_outbox SET channel_source=?, channel_thread=?, channel_json=?, updated_at=?
+        WHERE id=? AND status='pending'`)
+      for (const item of pending) {
+        const channel = {
+          ...item.channel,
+          source: toSource,
+          thread: targetSessionId,
+          address: {
+            ...item.channel.address,
+            surface: input.targetSurface,
+            clientSessionId: targetSessionId,
+          },
+        }
+        update.run(toSource, targetSessionId, JSON.stringify(channel), this.now(), item.id)
+      }
+      return { revision: next, moved: pending.map(item => item.id) }
+    })
+  }
+
   enqueueOutbox(message: OutboundMessage, immediate: boolean): void {
     const existing = this.db.prepare('SELECT immediate, status FROM sa_outbox WHERE id=?').get(message.id)
     if (existing) {
@@ -534,9 +604,13 @@ export class Store implements Repositories {
     const original = message.channel
     const normalizedWorkspace = original.address.workspace ? outboxWorkspace(original.address.workspace) : undefined
     const ticket = message.ticketId && original.source.startsWith('local:') ? this.getTicketIndex(message.ticketId) : undefined
-    const channel = ticket && ticket.surface === original.address.surface &&
-        this.foregroundRevision(ticket.id) > 0 && normalizedWorkspace === ticket.workspaceDir
-      ? { ...original, thread: ticket.clientSessionId, address: { ...original.address, clientSessionId: ticket.clientSessionId } }
+    const channel = ticket && this.foregroundRevision(ticket.id) > 0 && normalizedWorkspace === ticket.workspaceDir
+      ? {
+          ...original,
+          source: 'local:' + ticket.surface,
+          thread: ticket.clientSessionId,
+          address: { ...original.address, surface: ticket.surface, clientSessionId: ticket.clientSessionId },
+        }
       : original
     const workspace = channel.address.workspace
     const target = channel.source.startsWith('local:') && workspace
@@ -612,6 +686,11 @@ export class Store implements Repositories {
       }
       return pending.map(item => ({ ...item, status: 'sent', updatedAt: at }))
     })
+  }
+
+  getOutboxById(id: string): OutboxRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM sa_outbox WHERE id=?').get(id)
+    return row ? toOutboxRecord(row) : undefined
   }
 
   listOutbox(status?: ReplyStatus): OutboxRecord[] {

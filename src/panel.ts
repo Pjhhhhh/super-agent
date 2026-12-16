@@ -1251,7 +1251,7 @@ const PANEL_SCRIPT = String.raw`
     const poolUsageSummary = data.workerPoolTokenUsage !== undefined ? data.workerPoolTokenUsage : data.totalTokenUsage;
     const box = h('section', { className: 'section', 'data-role': 'pools' },
       h('div', { className: 'section-head' },
-        h('h2', { text: '三端 Worker 并发池' }, h('span', { className: 'count-pill', text: String(pools.length) })),
+        h('h2', { text: '双执行池占用（AGY CLI / Codex CLI）' }, h('span', { className: 'count-pill', text: String(pools.length) })),
         h('span', { className: 'ticket-meta', text: 'Worker 池汇总: ' + formatTokenUsageText(poolUsageSummary) })));
 
     if (pools.length === 0) {
@@ -1287,7 +1287,7 @@ const PANEL_SCRIPT = String.raw`
           h('span', { className: 'pool-name', text: pool.poolKey }),
           h('span', {
             className: 'pool-meta',
-            text: '排队 ' + pool.queuedCount + (pool.rateLimited ? ' · 限流退避中' : '') + ' · Token: ' + formatTokenUsageText(pool.tokenUsage)
+            text: '排队 ' + pool.queuedCount + (pool.rateLimited ? ' · 冷却中（宿主余额未知）' : '') + (pool.legacyDrainingCount > 0 ? ' · 旧App退场 ' + pool.legacyDrainingCount : '') + ' · Token: ' + formatTokenUsageText(pool.tokenUsage)
           }))),
       h('div', { className: 'pool-right' },
         h('div', { className: 'bar-track pool-track' },
@@ -1298,7 +1298,7 @@ const PANEL_SCRIPT = String.raw`
             'data-active': active > 0 ? 'true' : 'false',
             style: 'width:' + pct + '%'
           })),
-        h('span', { className: 'pool-slots', text: '运行 ' + active + '/' + maxW }),
+        h('span', { className: 'pool-slots', text: '本地占用 ' + active + '/' + maxW + '（非余额）' }),
         h('span', { className: 'pool-arrow', text: '›' })));
 
       row.addEventListener('click', activatePool);
@@ -1392,14 +1392,19 @@ const PANEL_SCRIPT = String.raw`
         h('strong', { text: item.ticketId }),
         h('span', { className: 'badge', 'data-status': 'waiting', text: item.kind }),
         h('span', { text: item.prompt })));
-    const row = h('div', { className: 'row' },
-      button('允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary' }),
-      button('拒绝', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false }); }, { className: 'compact danger' }),
-      reply,
-      button('回复', 'reply', function () {
-        if (!reply.value) return;
-        mutate('sa_resolve_attention', { attentionId: item.id, reply: reply.value });
-      }, { className: 'compact' }));
+    const row = item.kind === 'takeover_review_conflict'
+      ? h('div', { className: 'row' },
+          button('授权改派到新体系', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'reassign' }); }, { className: 'compact primary' }),
+          button('保留原体系复核', 'reply', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'keep_original' }); }, { className: 'compact' }),
+          button('暂保持暂停', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false, decision: 'keep_paused' }); }, { className: 'compact danger' }))
+      : h('div', { className: 'row' },
+          button('允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary' }),
+          button('拒绝', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false }); }, { className: 'compact danger' }),
+          reply,
+          button('回复', 'reply', function () {
+            if (!reply.value) return;
+            mutate('sa_resolve_attention', { attentionId: item.id, reply: reply.value });
+          }, { className: 'compact' }));
     box.append(row);
     return box;
   }
@@ -1431,6 +1436,36 @@ const PANEL_SCRIPT = String.raw`
     }
     box.append(h('div', { className: 'ticket-meta', 'data-role': 'token-usage', text: 'Token 用量: ' + formatTokenUsageText(ticket.tokenUsage) }));
     if (ticket.waitReason) box.append(h('div', { className: 'ticket-meta', text: '等待原因: ' + ticket.waitReason }));
+    if (ticket.deliveryStage && ticket.deliveryStage !== 'working') {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'delivery-stage', text: '交付阶段: ' + ticket.deliveryStage }));
+    }
+    if (ticket.reviewStatus && ticket.reviewStatus !== 'not_required') {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'review-status', text: '复核状态: ' + ticket.reviewStatus }));
+    }
+    if (ticket.verification && ticket.verification.missing && ticket.verification.missing.length) {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'verification-missing', text: '验收缺口: ' + ticket.verification.missing.join('; ') }));
+    }
+    if (ticket.childBlockers && ticket.childBlockers.length) {
+      const blockerText = ticket.childBlockers.map(function (b) { return b.id + '(' + b.status + '): ' + b.reason; }).join('; ');
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'child-blockers', text: '阻塞子工单: ' + blockerText }));
+    }
+    if (ticket.stopState && ticket.stopState !== 'none') {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'stop-state', text: '停止状态: ' + ticket.stopState }));
+    }
+    if (ticket.retainedServices && ticket.retainedServices.length) {
+      const svcText = ticket.retainedServices.map(function (s) { return s.label + (s.pid ? '(pid=' + s.pid + ')' : ''); }).join(', ');
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'retained-services', text: '保留服务: ' + svcText }));
+    }
+    if (ticket.inputDeliveries && ticket.inputDeliveries.length) {
+      const inputText = ticket.inputDeliveries.map(function (d) { return d.kind + ':' + d.state; }).join(', ');
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'input-deliveries', text: '输入投递: ' + inputText }));
+    }
+    if (ticket.originSurface && ticket.originSurface !== ticket.surface) {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'origin-surface', text: '原入口: ' + ticket.originSurface + ' → 当前: ' + ticket.surface + ' (执行池: ' + ticket.poolKey + ')' }));
+    }
+    if (ticket.migrationFrozen) {
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'migration-frozen', text: '体系迁移冻结中，禁止旧代派生' }));
+    }
 
     const takeover = takeoverCommand(ticket.poolKey, ticket.threadId);
     if (takeover) {

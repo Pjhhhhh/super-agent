@@ -37,14 +37,9 @@ export interface AgyAppAdapterOptions {
   readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   readonly transcriptBrainDir?: string
   readonly autoArchive?: boolean
-  /**
-   * 仅当调用方已用真实 ConversationService 证明同会话可追加时设置。
-   * 未设置时 deliverInput 明确拒绝，不把 CreateConversation 或归档标签当成投递。
-   */
   readonly followMethod?: AgyAppFollowMethod
 }
 
-/** 已核实可向同一 conversation 追加用户文本的 Connect 方法。 */
 export type AgyAppFollowMethod = 'SendUserMessage'
 
 const PROVEN_FOLLOW_METHODS = new Set<AgyAppFollowMethod>(['SendUserMessage'])
@@ -79,22 +74,6 @@ function pickNonEmptyString(...candidates: readonly unknown[]): string | undefin
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
   return value as Record<string, unknown>
-}
-
-function isFollowAccepted(body: Record<string, unknown>, conversationId: string): boolean {
-  if (body.code !== undefined || body.error !== undefined) return false
-  const conversation = asRecord(body.conversation)
-  const message = asRecord(body.message)
-  const returnedId = pickNonEmptyString(
-    body.conversationId,
-    conversation.id,
-    message.conversationId,
-    body.id,
-  )
-  if (returnedId && returnedId !== conversationId) return false
-  const messageId = pickNonEmptyString(body.messageId, message.id, body.userMessageId)
-  const accepted = body.accepted === true || body.ok === true
-  return accepted || messageId !== undefined || returnedId === conversationId
 }
 
 function makeRateLimitError(message: string): Error & { status: number } {
@@ -164,7 +143,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
       : undefined
     this.capabilities = {
       canSteerInFlight: false,
-      canDeliverWhenIdle: Boolean(this.followMethod),
+      canDeliverWhenIdle: false,
       canStopHard: false,
       canResume: false,
       canCollectMissedResult: false,
@@ -342,98 +321,18 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     return { status: response.status, notFound: false, body: parsed }
   }
 
-  private resolveProjectId(ctx: LaunchContext, endpoint: AgyAppEndpoint): string | undefined {
-    if (isNoWorkspace(ctx.workspaceDir) || !endpoint.projects) return undefined
-    const direct = endpoint.projects[ctx.workspaceDir]?.trim()
-    if (direct) return direct
-    if (ctx.workspaceDir === ctx.repoCommonDir) {
-      const common = endpoint.projects[ctx.repoCommonDir]?.trim()
-      if (common) return common
-    }
-    return undefined
+  async startAssignment(_ctx: LaunchContext, _roleModel: RoleModel): Promise<WorkerHandle> {
+    throw new Error('AGY App 已退出后台执行池，禁止启动新的 App Worker；历史在途单仅支持查询、停止与静默确认')
   }
 
-  async startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle> {
-    const { endpoint } = this.resolveEndpoint()
-    const noWorkspace = isNoWorkspace(ctx.workspaceDir)
-    const projectId = this.resolveProjectId(ctx, endpoint)
-    const model = typeof roleModel.model === 'string' && roleModel.model.trim()
-      ? roleModel.model.trim()
-      : undefined
-
-    const requestBody: Record<string, unknown> = {
-      title: `[Super Agent] ${ctx.ticketId} (g${ctx.generation})`,
-      tags: noWorkspace ? ['super-agent', 'no-workspace'] : ['super-agent'],
-      prompt: [{ text: buildAgyAppWorkerPrompt(ctx) }],
-      ...(!noWorkspace && projectId !== undefined ? { projectId } : {}),
-      ...(model !== undefined ? { model } : {}),
-    }
-
-    const result = await this.callConversationService('CreateConversation', requestBody)
-    const conversation = asRecord(result.body.conversation)
-    const conversationId = pickNonEmptyString(conversation.id, result.body.id) ?? ''
-
-    if (!conversationId) {
-      throw new Error('Antigravity CreateConversation 未返回有效的 conversation.id')
-    }
-
-    if (this.autoArchive) {
-      await this.callConversationService('UpdateConversation', {
-        conversationId,
-        annotations: { archived: true },
-      }).catch(() => {})
-    }
-
-    const confirmedModel = pickNonEmptyString(conversation.model, result.body.model) ?? null
-    return {
-      adapter: this.adapter,
-      assignmentId: ctx.assignmentId,
-      generation: ctx.generation,
-      hostSessionId: conversationId,
-      hostTurnId: null,
-      pgid: null,
-      requestedModel: model ?? null,
-      confirmedModel,
-      modelConfirmed: Boolean(model && confirmedModel === model),
-    }
-  }
-
-  async deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
+  async deliverInput(_handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
     const attemptId = batch[0]?.attemptId ?? 'noop'
-    if (!handle.hostSessionId.trim() || handle.generation < 1) {
-      return { attemptId, accepted: false, unavailable: true, reason: '桌面会话标识与当前 Assignment 不匹配' }
+    return {
+      attemptId,
+      accepted: false,
+      unavailable: true,
+      reason: 'AGY App 已退出后台执行池，不支持向旧会话追加输入',
     }
-    if (!this.followMethod) {
-      return {
-        attemptId,
-        accepted: false,
-        unavailable: true,
-        reason: 'AGY App 未声明或未证实可靠的原会话追加 RPC',
-      }
-    }
-    const text = batch.map(item => {
-      const version = item.requirementsVersion === undefined ? '' : ` requirementsVersion=${item.requirementsVersion}`
-      return `[${item.kind}${version} ${item.ref}] ${item.text}`
-    }).join('\n\n')
-    if (!text.trim()) {
-      return { attemptId, accepted: false, unavailable: true, reason: '追加输入为空' }
-    }
-    const result = await this.callConversationService(this.followMethod, {
-      conversationId: handle.hostSessionId,
-      text,
-      prompt: [{ text }],
-    })
-    if (result.notFound || !isFollowAccepted(result.body, handle.hostSessionId)) {
-      return {
-        attemptId,
-        accepted: false,
-        unavailable: true,
-        reason: 'ConversationService 未确认同一对话已接收追加输入',
-      }
-    }
-    const message = asRecord(result.body.message)
-    const hostTurnId = pickNonEmptyString(result.body.messageId, message.id, result.body.userMessageId)
-    return { attemptId, accepted: true, ...(hostTurnId ? { hostTurnId } : {}) }
   }
 
   async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {
