@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type LeaseRecord } from '../src/contracts.ts'
-import { ForgeChannel, parseTeaConfigYaml } from '../src/forge-channel.ts'
+import { ForgeChannel, parseTeaConfigYaml, resolveDefaultTeaConfigPath } from '../src/forge-channel.ts'
 import { ensurePaths, resolvePaths } from '../src/paths.ts'
 import {
   createWorkspaceLandingGate,
@@ -864,5 +864,28 @@ process.exit(1);
     } finally {
       await new Promise<void>(resolveClose => server.close(() => resolveClose()))
     }
+  })
+})
+
+test('6. resolveDefaultTeaConfigPath 兼容 macOS 默认 tea 配置路径并保持 XDG/.config 优先', async () => {
+  await withTempDir(async dir => {
+    const xdgDir = join(dir, 'xdg')
+    const xdgConfig = join(xdgDir, 'tea', 'config.yml')
+    const dotConfig = join(dir, '.config', 'tea', 'config.yml')
+    const macConfig = join(dir, 'Library', 'Application Support', 'tea', 'config.yml')
+
+    assert.equal(resolveDefaultTeaConfigPath(dir, {}), dotConfig)
+
+    mkdirSync(join(dir, 'Library', 'Application Support', 'tea'), { recursive: true })
+    writeFileSync(macConfig, 'logins: []\n', 'utf8')
+    assert.equal(resolveDefaultTeaConfigPath(dir, {}), macConfig)
+
+    mkdirSync(join(dir, '.config', 'tea'), { recursive: true })
+    writeFileSync(dotConfig, 'logins: []\n', 'utf8')
+    assert.equal(resolveDefaultTeaConfigPath(dir, {}), dotConfig)
+
+    mkdirSync(join(xdgDir, 'tea'), { recursive: true })
+    writeFileSync(xdgConfig, 'logins: []\n', 'utf8')
+    assert.equal(resolveDefaultTeaConfigPath(dir, { XDG_CONFIG_HOME: xdgDir }), xdgConfig)
   })
 })
