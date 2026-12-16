@@ -293,7 +293,60 @@ export interface WorkerInput {
   readonly hostTurnId?: string | null
 }
 
-const SA_INPUT_TAG_RE = /\[sa-input\s+([^\]]+)\]/g
+export type WorkerInputIdentityMatch = 'match' | 'incomplete' | 'none'
+
+const ANCHORED_ENVELOPE_RE = /^\[sa-input\s+([^\n\]]+)\]\n\[(follow|event|note|attention_reply)(?:[ \t]+requirementsVersion=\d+)?(?:[ \t]+[^\n\]]*)?\]/
+
+function parseSaInputFields(rawParams: string): Record<string, string> {
+  const record: Record<string, string> = {}
+  for (const token of rawParams.trim().split(/\s+/)) {
+    const eq = token.indexOf('=')
+    if (eq <= 0) continue
+    const k = token.slice(0, eq).trim()
+    const v = token.slice(eq + 1).trim()
+    if (k && v) record[k] = v
+  }
+  return record
+}
+
+function parseAnchoredEnvelopeBlocks(text: string): {
+  readonly tags: ReadonlyArray<Readonly<Record<string, string>>>
+  readonly incompleteHeaders: ReadonlyArray<Readonly<Record<string, string>>>
+  readonly truncatedWithoutId: boolean
+} {
+  if (!text.startsWith('[sa-input')) {
+    return { tags: [], incompleteHeaders: [], truncatedWithoutId: false }
+  }
+  const tags: Record<string, string>[] = []
+  const incompleteHeaders: Record<string, string>[] = []
+  let truncatedWithoutId = false
+  let pos = 0
+  while (pos >= 0 && pos < text.length) {
+    const slice = text.slice(pos)
+    const match = ANCHORED_ENVELOPE_RE.exec(slice)
+    if (match) {
+      const record = parseSaInputFields(match[1]!)
+      if (record.id) tags.push(record)
+      const nextBoundary = text.indexOf('\n\n[sa-input', pos + match[0].length)
+      pos = nextBoundary >= 0 ? nextBoundary + 2 : -1
+      continue
+    }
+    const lineEnd = text.indexOf('\n', pos)
+    const firstLine = lineEnd >= 0 ? text.slice(pos, lineEnd) : slice
+    const closeBracket = firstLine.indexOf(']')
+    if (closeBracket >= 0) {
+      const fields = parseSaInputFields(firstLine.slice('[sa-input'.length, closeBracket))
+      if (fields.id) incompleteHeaders.push(fields)
+    } else {
+      const fields = parseSaInputFields(firstLine.slice('[sa-input'.length))
+      if (fields.id) incompleteHeaders.push(fields)
+      else truncatedWithoutId = true
+    }
+    const nextBoundary = text.indexOf('\n\n[sa-input', pos + firstLine.length)
+    pos = nextBoundary >= 0 ? nextBoundary + 2 : -1
+  }
+  return { tags, incompleteHeaders, truncatedWithoutId }
+}
 
 export function formatWorkerInputEnvelope(
   item: WorkerInput,
@@ -312,21 +365,57 @@ export function formatWorkerInputEnvelope(
 }
 
 export function extractWorkerInputTags(text: string): ReadonlyArray<Readonly<Record<string, string>>> {
-  const tags: Record<string, string>[] = []
-  SA_INPUT_TAG_RE.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = SA_INPUT_TAG_RE.exec(text)) !== null) {
-    const record: Record<string, string> = {}
-    for (const token of match[1]!.trim().split(/\s+/)) {
-      const eq = token.indexOf('=')
-      if (eq <= 0) continue
-      const k = token.slice(0, eq).trim()
-      const v = token.slice(eq + 1).trim()
-      if (k && v) record[k] = v
+  return parseAnchoredEnvelopeBlocks(text).tags
+}
+
+function isSameAssignmentAndGeneration(
+  tag: Readonly<Record<string, string>>,
+  expectedAssignment: string | undefined,
+  expectedGen: number | undefined,
+): 'match' | 'mismatch' | 'incomplete' {
+  const hasValidAssignment = typeof tag.assignment === 'string' && tag.assignment.length > 0
+  const hasValidGen = typeof tag.gen === 'string' && /^\d+$/.test(tag.gen) && Number.isSafeInteger(Number(tag.gen))
+  if (hasValidAssignment && expectedAssignment && tag.assignment !== expectedAssignment) return 'mismatch'
+  if (hasValidGen && expectedGen !== undefined && Number(tag.gen) !== expectedGen) return 'mismatch'
+  if (!hasValidAssignment || !hasValidGen) return 'incomplete'
+  return 'match'
+}
+
+export function inspectWorkerInputIdentity(
+  text: string,
+  input: WorkerInput,
+  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
+): WorkerInputIdentityMatch {
+  const parsed = parseAnchoredEnvelopeBlocks(text)
+  const expectedAssignment = input.assignmentId ?? handle?.assignmentId
+  const expectedGen = input.generation ?? handle?.generation
+  let sawMatch = false
+  let sawIncomplete = parsed.truncatedWithoutId
+
+  for (const tag of parsed.tags) {
+    if (tag.id !== input.id) continue
+    const binding = isSameAssignmentAndGeneration(tag, expectedAssignment, expectedGen)
+    if (binding === 'mismatch') continue
+    if (binding === 'incomplete') {
+      sawIncomplete = true
+      continue
     }
-    if (record.id) tags.push(record)
+    if (typeof tag.attempt !== 'string' || tag.attempt.length === 0) {
+      sawIncomplete = true
+      continue
+    }
+    sawMatch = true
   }
-  return tags
+
+  for (const incomplete of parsed.incompleteHeaders) {
+    if (incomplete.id !== input.id) continue
+    const binding = isSameAssignmentAndGeneration(incomplete, expectedAssignment, expectedGen)
+    if (binding === 'mismatch') continue
+    sawIncomplete = true
+  }
+
+  if (sawIncomplete) return 'incomplete'
+  return sawMatch ? 'match' : 'none'
 }
 
 export function matchesWorkerInputIdentity(
@@ -334,16 +423,7 @@ export function matchesWorkerInputIdentity(
   input: WorkerInput,
   handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
 ): boolean {
-  const expectedAssignment = input.assignmentId ?? handle?.assignmentId
-  const expectedGen = input.generation ?? handle?.generation
-  for (const tag of extractWorkerInputTags(text)) {
-    if (tag.id !== input.id) continue
-    if (tag.assignment && expectedAssignment && tag.assignment !== expectedAssignment) continue
-    if (tag.gen && expectedGen !== undefined && Number(tag.gen) !== expectedGen) continue
-    if (tag.attempt === input.attemptId) return true
-    if (!tag.attempt || (expectedAssignment && tag.assignment === expectedAssignment)) return true
-  }
-  return false
+  return inspectWorkerInputIdentity(text, input, handle) === 'match'
 }
 
 export interface DeliveryAck {

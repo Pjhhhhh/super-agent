@@ -153,6 +153,10 @@ function readRevisions(
       for (const hRow of histRows) {
         const prev = JSON.parse(String(hRow.value)) as Revision
         if (prev.revision >= entry.revision) continue
+        if (prev.action === 'forget' || prev.action === 'revoke') break
+        if (!visible(prev)) continue
+        if (prev.status === 'candidate') continue
+        if (prev.expiresAt && prev.expiresAt <= now) continue
         if (prev.text && prev.text !== entry.text && (
           prev.authorSurface !== entry.authorSurface || prev.authorSessionId !== entry.authorSessionId
         )) {

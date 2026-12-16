@@ -576,7 +576,7 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
         clientSessionId: 'p7-router',
         threads: ['github:demo/repo#42'],
         message: '处理 PR #42',
-        tasks: [{ title: 'PR #42', instructions: 'fix PR', mode: 'write', role: 'worker' }],
+        tasks: [{ title: 'PR #42', instructions: 'fix PR', mode: 'live_read', role: 'worker' }],
       })
       const ticketId = subRes.result.structuredContent.tickets[0].id as string
       await coordinator.runDispatchTick()

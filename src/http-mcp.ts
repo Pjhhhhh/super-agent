@@ -381,6 +381,7 @@ const ROUTER_TOOLS = [
         allow: { type: 'boolean' },
         scope: { type: 'string', enum: ['once'] },
         decision: { type: 'string', enum: ['reassign', 'keep_original', 'keep_paused'] },
+        targetTicketId: { type: 'string', description: '多义事件路由时显式指定接手工单编号' },
         reply: { type: 'string' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
@@ -1774,12 +1775,17 @@ export class CoordinatorServer {
       if (!this.stopped) {
         this.syncLegacyAgyAppDrainAdapter()
         this.drainOutbox()
+        if (report.autoRecovered?.length) {
+          void this.scheduleDispatch()
+        }
         const applied = report.reconciled.some(entry => entry.applied)
+        const hasAutoRecovered = Boolean(report.autoRecovered?.length)
         this.notifyChange('watchdog.tick', {
           checkedAt: report.checkedAt,
           inspectedCount: report.inspectedCount,
           reconciledCount: report.reconciled.length,
-          ...(applied && this.eventStream.clientCount > 0 ? { tickets: this.domain.listSummaries({ all: true }) } : {}),
+          ...(hasAutoRecovered ? { autoRecovered: report.autoRecovered } : {}),
+          ...((applied || hasAutoRecovered) && this.eventStream.clientCount > 0 ? { tickets: this.domain.listSummaries({ all: true }) } : {}),
         })
         if (applied) {
           this.notifyChange('watchdog.reconciled', report)
@@ -2657,11 +2663,21 @@ export class CoordinatorServer {
       const body = asObj(await readJsonBody(req))
       const surface = parsePoolKey(body.surface, 'surface')
       const clientSessionId = typeof body.clientSessionId === 'string' ? body.clientSessionId.trim() : ''
-      if (!clientSessionId || typeof body.workspace !== 'string' || !body.workspace.trim() ||
-          this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) {
+      if (!clientSessionId || this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) {
         throw new Error('缺少有效前台会话或目录')
       }
-      const workspace = this.domain.normalizeWorkspaceScope(body.workspace)
+      if (body.workspace !== undefined && body.workspace !== null && (typeof body.workspace !== 'string' || !body.workspace.trim())) {
+        throw new Error('接管工作区不能为空')
+      }
+      if (body.callerWorkspace !== undefined && body.callerWorkspace !== null && (typeof body.callerWorkspace !== 'string' || !body.callerWorkspace.trim())) {
+        throw new Error('调用方工作区不能为空')
+      }
+      const explicitWorkspace = typeof body.workspace === 'string' && body.workspace.trim()
+        ? this.domain.normalizeWorkspaceScope(body.workspace)
+        : undefined
+      const callerWorkspace = typeof body.callerWorkspace === 'string' && body.callerWorkspace.trim()
+        ? this.domain.normalizeWorkspaceScope(body.callerWorkspace)
+        : undefined
 
       if (body.action === 'takeover') {
         const scope = this.parseTakeoverScope(body.scope)
@@ -2684,7 +2700,11 @@ export class CoordinatorServer {
           || (ticketIds !== undefined && ticketIds.length !== 1)
           || (singleTicket !== undefined && surface !== singleTicket.surface)
         if (isCrossTakeover) {
-          if (singleTicket && singleTicket.workspaceDir !== workspace) {
+          if (body.allowAllWorkspaces !== true && scope !== 'ticket' && !explicitWorkspace && !callerWorkspace) {
+            throw new Error('缺少有效前台会话或目录')
+          }
+          const filterWorkspace = explicitWorkspace ?? (body.allowAllWorkspaces === true || scope === 'ticket' ? undefined : callerWorkspace)
+          if (singleTicket && filterWorkspace && singleTicket.workspaceDir !== filterWorkspace) {
             throw new Error('前台与工单范围不匹配')
           }
           const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId.trim() : randomUUID()
@@ -2692,7 +2712,7 @@ export class CoordinatorServer {
             opId,
             targetSurface: surface,
             targetSessionId: clientSessionId,
-            workspace,
+            ...(filterWorkspace ? { workspace: filterWorkspace } : {}),
             ...(scope !== undefined ? { scope } : {}),
             ...(ticketIds !== undefined ? { ticketIds } : {}),
             ...(body.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(body.sourcePool, 'sourcePool') } : {}),
@@ -2708,6 +2728,8 @@ export class CoordinatorServer {
           this.notifyChange('ticket.controlled', { takeover: batch })
           return sendJson(res, 200, batch)
         }
+        const workspace = explicitWorkspace ?? callerWorkspace
+        if (!workspace) throw new Error('缺少有效前台会话或目录')
         const id = ticketIds?.[0] ?? ''
         if (!/^T-\d+$/.test(id)) throw new Error('缺少有效工单编号')
         const ticket = this.domain.store.getTicketIndex(id)
@@ -2744,6 +2766,8 @@ export class CoordinatorServer {
         })
       }
 
+      const workspace = explicitWorkspace ?? callerWorkspace
+      if (!workspace) throw new Error('缺少有效前台会话或目录')
       const id = String(body.id ?? '').toUpperCase()
       if (!/^T-\d+$/.test(id)) throw new Error('缺少有效前台、工单或目录')
       const ticket = this.domain.store.getTicketIndex(id)
@@ -3491,17 +3515,20 @@ export class CoordinatorServer {
       if (args.workspace !== undefined && args.workspace !== null && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
         throw new Error('工作目录 不能为空')
       }
-      let workspace = typeof args.workspace === 'string' && args.workspace.trim()
+      const explicitWorkspace = typeof args.workspace === 'string' && args.workspace.trim()
         ? args.workspace.trim()
-        : session.defaultWorkspace
+        : undefined
+      let workspace: string | undefined
       if (session.workspaceBound && session.defaultWorkspace) {
         if (args.allowAllWorkspaces === true) {
           throw new Error('当前工作区绑定会话禁止跨全工作区接管')
         }
-        if (workspace && this.domain.normalizeWorkspaceScope(workspace) !== session.defaultWorkspace) {
+        if (explicitWorkspace && this.domain.normalizeWorkspaceScope(explicitWorkspace) !== session.defaultWorkspace) {
           throw new Error('目标工作区与当前会话绑定目录不一致')
         }
         workspace = session.defaultWorkspace
+      } else {
+        workspace = explicitWorkspace ?? (args.allowAllWorkspaces === true || scope === 'ticket' ? undefined : session.defaultWorkspace)
       }
       const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
       const newModel = parseOptionalModel(args.newModel)
@@ -3653,6 +3680,9 @@ export class CoordinatorServer {
         ? parseTakeoverReviewConflictDecision(args.decision)
         : undefined
       const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
+      const targetTicketId = typeof args.targetTicketId === 'string' && args.targetTicketId.trim()
+        ? args.targetTicketId.trim().toUpperCase()
+        : undefined
       const resolved = this.domain.resolveAttention({
         native: !!respond,
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
@@ -3661,6 +3691,7 @@ export class CoordinatorServer {
         ...(args.scope === 'once' ? { scope: 'once' as const } : {}),
         ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
         ...(decision !== undefined ? { decision } : {}),
+        ...(targetTicketId !== undefined ? { targetTicketId } : {}),
         ...(ch ? { callerChannel: ch } : {}),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       })

@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import type { Domain, ReportInput } from './domain.ts'
-import { extractWorkerInputTags, matchesWorkerInputIdentity, type WorkerHandle, type WorkerInput } from './contracts.ts'
+import { extractWorkerInputTags, inspectWorkerInputIdentity, type WorkerHandle, type WorkerInput } from './contracts.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 
 export type CodexAnswerPhase = 'final_answer' | 'partial_answer' | 'unphased'
@@ -112,6 +112,7 @@ function extractMessageText(content: unknown): string {
   for (const item of content) {
     if (typeof item === 'object' && item !== null) {
       const rec = item as Record<string, unknown>
+      if (rec.type !== undefined && rec.type !== 'input_text' && rec.type !== 'text' && rec.type !== 'output_text') continue
       if (typeof rec.text === 'string' && rec.text.trim()) parts.push(rec.text.trim())
     }
   }
@@ -240,6 +241,8 @@ export function hasCodexInputInHistory(
     if (truncated) lines.shift()
     let corruptedLines = 0
     let sawUntaggedSameText = false
+    let sawIncomplete = false
+    let matchedCount = 0
     for (const line of lines) {
       if (!line.trim()) continue
       let event: Record<string, unknown>
@@ -253,21 +256,25 @@ export function hasCodexInputInHistory(
         ? event.payload
         : {}) as Record<string, unknown>
       let text: string | null = null
-      if (event.type === 'response_item' && p.role === 'user') {
+      if (event.type === 'response_item' && p.role === 'user' && (p.type === undefined || p.type === 'message')) {
         text = extractMessageText(p.content)
       } else if (event.type === 'event_msg' && p.type === 'user_message') {
         text = extractEventMsgText(p)
       }
       if (text === null) continue
       if (inputQuery) {
-        if (matchesWorkerInputIdentity(text, inputQuery, handleQuery)) return 'found'
-        if (extractWorkerInputTags(text).length === 0 && needle && text.includes(needle)) {
+        const matchState = inspectWorkerInputIdentity(text, inputQuery, handleQuery)
+        if (matchState === 'incomplete') sawIncomplete = true
+        else if (matchState === 'match') matchedCount++
+        else if (extractWorkerInputTags(text).length === 0 && needle && text.includes(needle)) {
           sawUntaggedSameText = true
         }
       } else if (text.includes(needle)) {
         return 'found'
       }
     }
+    if (sawIncomplete) return 'unknown'
+    if (matchedCount > 0) return 'found'
     if (truncated || corruptedLines > 0) return 'unknown'
     if (inputQuery?.sentAt) {
       const sentMs = Date.parse(inputQuery.sentAt)

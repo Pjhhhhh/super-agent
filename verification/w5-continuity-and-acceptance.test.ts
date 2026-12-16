@@ -678,18 +678,22 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
       await domain.dispatchTick({ 'codex-app-server': codex2 })
       const cap2 = domain.get(tCap.id)!
       codex2.markExited(cap2.assignmentId!)
-      await watchdog2.inspectOnce()
-      await domain.reconcile({ opId: 'w18-r1', id: tCap.id, action: 'retry', adapters: { 'codex-app-server': codex2 } })
+      const firstWatch = await watchdog2.inspectOnce()
+      assert.deepEqual(firstWatch.autoRecovered, [tCap.id], '预算内第 1 次安全孤儿应触发真实自动恢复并重新入队')
+      assert.equal(domain.get(tCap.id)!.status, 'queued')
       await domain.dispatchTick({ 'codex-app-server': codex2 })
       const cap3 = domain.get(tCap.id)!
+      assert.equal(cap3.generation, cap2.generation + 1)
       codex2.markExited(cap3.assignmentId!)
-      await watchdog2.inspectOnce()
+      const secondWatch = await watchdog2.inspectOnce()
+      assert.equal(secondWatch.autoRecovered?.length ?? 0, 0, '超出上限 1 后第 2 次必须停止自动恢复')
+      assert.equal(domain.get(tCap.id)!.status, 'needs_reconcile')
       const alertsForHolder = domain.store.pendingOutbox({
         source: 'local:codex-cli',
         thread: 'cap-cur',
         workspace: wsCap,
       })
-      assert.ok(alertsForHolder.some(m => m.text.includes('上限') || m.text.includes('恢复')), '超限告警必须精准投向当前持有者')
+      assert.ok(alertsForHolder.some(m => m.text.includes('上限') && m.text.includes('1/1')), '超限告警必须包含 1/1 计数并精准投向当前持有者')
     } finally {
       domain.close()
     }

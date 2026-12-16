@@ -1085,7 +1085,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'takeover' || command === 'trial') {
     const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
     const clientSessionId = parsed.flags.get('--session')?.trim()
-    const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
+    const explicitWorkspaceFlag = parsed.flags.get('--workspace')
+    if (explicitWorkspaceFlag !== undefined && !explicitWorkspaceFlag.trim()) {
+      throw new Error('接管工作区 --workspace 不能为空')
+    }
+    const callerWorkspace = realpathSync(explicitWorkspaceFlag ?? process.cwd())
+    const explicitWorkspace = explicitWorkspaceFlag !== undefined ? realpathSync(explicitWorkspaceFlag) : undefined
     const id = parsed.positionals[0]?.trim()
     const scope = parsed.flags.get('--scope')?.trim()
     if (scope !== undefined && scope !== 'ticket' && scope !== 'project' && scope !== 'pool') {
@@ -1116,7 +1121,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       throw new Error(`--new-effort 无效: ${rawNewEffort}`)
     }
     const crossSystem = parsed.booleans.has('--cross-system')
-      || Boolean(scope || sourcePool || newModel || newReasoningEffort || ticketIds)
+      || Boolean(scope || sourcePool || newModel || newReasoningEffort || ticketIds !== undefined || allowAllWorkspaces)
     const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
     const preauthId = parsed.flags.get('--preauth')?.trim()
     const reportRef = parsed.flags.get('--report')
@@ -1124,13 +1129,19 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (command === 'trial' && ((!authorized && !preauthId) || !instructions?.trim() || !reportRef)) {
       throw new Error('试修需要明确指定 --allow 或 --preauth，并附带 --report 与 --text')
     }
+    const takeoverWorkspaceField = command === 'takeover'
+      ? (explicitWorkspace !== undefined ? { workspace: explicitWorkspace } : (!allowAllWorkspaces && scope !== 'ticket') ? { workspace: callerWorkspace } : {})
+      : { workspace: callerWorkspace }
     const result = await fetch(`http://127.0.0.1:${conn.port}/router/foreground`, {
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conn.authToken },
       body: JSON.stringify({
         ...(id ? { id } : {}),
         ...(ticketIds !== undefined ? { ticketIds } : {}),
-        surface, workspace, clientSessionId,
+        surface,
+        callerWorkspace,
+        ...takeoverWorkspaceField,
+        clientSessionId,
         ...(foregroundRevision !== undefined ? { foregroundRevision } : {}),
         action: command, authorized,
         ...(preauthId ? { preauthId } : {}),

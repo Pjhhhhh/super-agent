@@ -1,13 +1,13 @@
 /** @author Pjh */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
 import {
   extractWorkerInputTags,
   formatWorkerInputEnvelope,
+  inspectWorkerInputIdentity,
   isNoWorkspace,
-  matchesWorkerInputIdentity,
   parseTokenUsage,
   type AccessMode,
   type AttentionKind,
@@ -1260,29 +1260,74 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   ): 'found' | 'missing' | 'unknown' {
     const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId)
     if (!transcriptPath) return 'unknown'
+    const extractTextField = (value: unknown): string | null => {
+      if (typeof value === 'string') return value
+      if (Array.isArray(value)) {
+        const parts: string[] = []
+        for (const item of value) {
+          if (typeof item === 'string') parts.push(item)
+          else if (typeof item === 'object' && item !== null) {
+            const rec = item as Record<string, unknown>
+            if (typeof rec.text === 'string') parts.push(rec.text)
+          }
+        }
+        return parts.join('\n')
+      }
+      if (typeof value === 'object' && value !== null) {
+        const rec = value as Record<string, unknown>
+        if (typeof rec.text === 'string') return rec.text
+      }
+      return null
+    }
+    const extractTrustedAgyUserInput = (parsed: unknown): { readonly text: string | null; readonly truncated: boolean } | null => {
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+      const obj = parsed as Record<string, unknown>
+      const rawType = typeof obj.type === 'string' ? obj.type.toUpperCase() : ''
+      const isTruncated = obj.truncated === true
+        || (Array.isArray(obj.truncated_fields) && obj.truncated_fields.some(f => String(f).toLowerCase() === 'content'))
+      if (rawType) {
+        if (rawType !== 'USER_INPUT') return null
+        if (isTruncated) return { text: null, truncated: true }
+        return { text: extractTextField(obj.content), truncated: false }
+      }
+      if (obj.role === 'user') {
+        if (isTruncated) return { text: null, truncated: true }
+        const text = extractTextField(obj.text) ?? extractTextField(obj.content)
+        return { text, truncated: false }
+      }
+      return null
+    }
+    let fd: number | undefined
     let raw = ''
     let mtimeMs = 0
+    let truncated = false
     try {
-      const stat = statSync(transcriptPath)
+      fd = openSync(transcriptPath, 'r')
+      const stat = fstatSync(fd)
+      const size = stat.size
       mtimeMs = stat.mtimeMs
-      raw = readFileSync(transcriptPath, 'utf8')
+      const start = Math.max(0, size - 1024 * 1024)
+      truncated = start > 0
+      const len = size - start
+      const bytes = Buffer.alloc(len)
+      raw = bytes.toString('utf8', 0, readSync(fd, bytes, 0, len, start))
     } catch {
       return 'unknown'
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd) } catch {}
+      }
     }
     const needle = input.text.trim()
     if (!needle && !input.id) return 'unknown'
-    const collectStrings = (value: unknown, depth = 0): string[] => {
-      if (depth > 6 || value === null || value === undefined) return []
-      if (typeof value === 'string') return [value]
-      if (Array.isArray(value)) return value.flatMap(item => collectStrings(item, depth + 1))
-      if (typeof value === 'object') {
-        return Object.values(value as Record<string, unknown>).flatMap(v => collectStrings(v, depth + 1))
-      }
-      return []
-    }
+    const lines = raw.split('\n')
+    if (truncated) lines.shift()
     let corruptedLines = 0
     let sawUntaggedSameText = false
-    for (const line of raw.split('\n')) {
+    let sawIncomplete = false
+    let sawTruncatedUserInput = false
+    let matchedCount = 0
+    for (const line of lines) {
       if (!line.trim()) continue
       let parsed: unknown
       try {
@@ -1291,14 +1336,24 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         corruptedLines++
         continue
       }
-      const lineText = collectStrings(parsed).join('\n')
+      const entry = extractTrustedAgyUserInput(parsed)
+      if (!entry) continue
+      if (entry.truncated) {
+        sawTruncatedUserInput = true
+        continue
+      }
+      const lineText = entry.text
       if (!lineText) continue
-      if (matchesWorkerInputIdentity(lineText, input, handle)) return 'found'
-      if (extractWorkerInputTags(lineText).length === 0 && needle && lineText.includes(needle)) {
+      const matchState = inspectWorkerInputIdentity(lineText, input, handle)
+      if (matchState === 'incomplete') sawIncomplete = true
+      else if (matchState === 'match') matchedCount++
+      else if (extractWorkerInputTags(lineText).length === 0 && needle && lineText.includes(needle)) {
         sawUntaggedSameText = true
       }
     }
-    if (corruptedLines > 0) return 'unknown'
+    if (sawIncomplete) return 'unknown'
+    if (matchedCount > 0) return 'found'
+    if (truncated || sawTruncatedUserInput || corruptedLines > 0) return 'unknown'
     if (input.sentAt) {
       const sentMs = Date.parse(input.sentAt)
       if (Number.isFinite(sentMs) && mtimeMs + 50 < sentMs) return 'unknown'

@@ -88,7 +88,7 @@ test('A/04 失去执行端无法证明静默', async t=>{
   assert.equal(d.store.listLeases().length,1)
 })
 
-test('B/05 订阅评论和追问不恢复暂停的写入，明确恢复后方能启动', async t=>{
+test('B/05 订阅评论和追问不恢复暂停的写入，外部审批阻断直接恢复，拒收后明确恢复仅带入合法要求', async t=>{
   const {d,a,go,one,submit,control,workspace}=scenario(t)
   const thread='github:org/app#4'
   submit([task('fix','write',{gitDeliveryMode:'push_pr'})],[thread])
@@ -102,9 +102,16 @@ test('B/05 订阅评论和追问不恢复暂停的写入，明确恢复后方能
   await go()
   assert.equal(a.spawnCount,1)
   assert.ok(d.read(receipt.eventRef))
+  assert.throws(()=>control('resume'),/外部输入|审批|Attention/)
+  const extAtt=d.store.getPendingAttentionForTicket('T-01')!
+  assert.ok(extAtt)
+  d.resolveAttention({opId:'deny-ext',attentionId:extAtt.id,allow:false})
   control('resume')
   await go()
   assert.equal(a.spawnCount,2)
+  const gen2Ctx=a.inspectSession(one().assignmentId!)!.ctx
+  assert.ok(gen2Ctx.instructions.includes('only after resume'))
+  assert.equal(gen2Ctx.instructions.includes('review'),false)
 })
 
 test('B/06 追加同轮输入后只接收显式对应新要求的报告', async t=>{
