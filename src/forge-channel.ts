@@ -296,6 +296,19 @@ function extractPrFromText(text: string): { readonly prUrl?: string; readonly pr
   return {}
 }
 
+export function resolveDefaultTeaConfigPath(
+  homeDir = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const xdg = env.XDG_CONFIG_HOME?.trim()
+  const candidates = [
+    ...(xdg ? [join(xdg, 'tea', 'config.yml')] : []),
+    join(homeDir, '.config', 'tea', 'config.yml'),
+    join(homeDir, 'Library', 'Application Support', 'tea', 'config.yml'),
+  ]
+  return candidates.find(candidate => existsSync(candidate)) ?? join(homeDir, '.config', 'tea', 'config.yml')
+}
+
 export class ForgeChannel {
   private readonly settings: HostRoutingSettings
   private readonly workspaceManager: WorkspaceManager
@@ -318,7 +331,7 @@ export class ForgeChannel {
     this.gitBin = options.gitBin ?? 'git'
     this.ghBin = options.ghBin ?? 'gh'
     this.teaBin = options.teaBin ?? 'tea'
-    this.teaConfigPath = options.teaConfigPath ?? join(homedir(), '.config', 'tea', 'config.yml')
+    this.teaConfigPath = options.teaConfigPath ?? resolveDefaultTeaConfigPath(homedir(), options.env ?? process.env)
     this.env = buildChildEnv(options.env)
     this.fetchImpl = options.fetchImpl ?? fetch
     this.githubHosts = new Set(['github.com', ...(options.githubHosts ?? []).map(host => host.toLowerCase())])
