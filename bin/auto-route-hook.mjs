@@ -159,25 +159,23 @@ function extractWorkspaces(host, input) {
   if (host === 'agy') {
     if (Array.isArray(input.workspacePaths)) {
       const seen = new Set()
-      const valid = []
+      const physical = []
       for (const item of input.workspacePaths) {
         if (typeof item !== 'string' || !item.trim()) continue
-        const normalized = item.trim() === NO_WORKSPACE ? NO_WORKSPACE : norm(item.trim())
+        const trimmed = item.trim()
+        if (trimmed === NO_WORKSPACE) continue
+        const normalized = norm(trimmed)
         if (!seen.has(normalized)) {
           seen.add(normalized)
-          valid.push(normalized)
+          physical.push(normalized)
         }
       }
-      return valid.length === 0 ? [NO_WORKSPACE] : valid
+      return physical.length === 0 ? [NO_WORKSPACE] : physical
     }
     return [NO_WORKSPACE]
   }
   const c = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : process.cwd()
   return [norm(c)]
-}
-
-function extractWorkspace(host, input) {
-  return extractWorkspaces(host, input)[0] ?? NO_WORKSPACE
 }
 
 function readTranscriptHead(transcriptPath) {
@@ -855,7 +853,7 @@ async function runHook() {
         bucket.add(item.ackId)
       }
       if (acksByWorkspace.size > 0) {
-        confirmOutbox = () => Promise.all(
+        confirmOutbox = () => Promise.allSettled(
           [...acksByWorkspace.entries()].map(([targetWs, ackSet]) => postCoordinator(daemon, '/router/heartbeat', {
             surface, clientSessionId: sessionId, workspace: targetWs, ackOutbox: [...ackSet],
           }, 800)),

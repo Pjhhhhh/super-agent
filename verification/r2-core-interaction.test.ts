@@ -438,6 +438,33 @@ test('R2-1 (T28): 完整表达链路按工作目标沟通、安全标题归一�
       assert.equal(submitRes.textJson!.tickets[0]!.workspace, realWs, '内部 MCP JSON 必须保留精确 workspace')
       assert.equal(submitRes.textJson!.tickets[0]!.foregroundRevision, 0, '内部 MCP JSON 必须保留 foregroundRevision')
 
+      const ctrlAndSecretSub = await mcpCall<{ tickets: Array<{ id: string; title: string }> }>(
+        port, coord.authToken, sid, 'sa_submit', {
+          opId: 'r2-t28-sub-edge',
+          message: '边界清洗验证',
+          tasks: [
+            {
+              title: '\u0007\u0000\u001b',
+              instructions: '核对配置含 {"password": "jsonSecret99"} 与 token=tokSecret77 及 https://alice:urlPass88@example.com/api',
+              mode: 'live_read',
+            },
+            {
+              title: '🚀'.repeat(85),
+              instructions: '验证 Emoji 截断不破坏代理对',
+              mode: 'live_read',
+            },
+          ],
+        },
+      )
+      assert.equal(ctrlAndSecretSub.isError, false, ctrlAndSecretSub.rawText)
+      const [tCtrl, tEmoji] = ctrlAndSecretSub.data.tickets
+      assert.ok(tCtrl!.title.length > 0 && tCtrl!.title.includes('核对配置'), `纯控制字符标题须安全回退正文: ${tCtrl!.title}`)
+      assert.equal(tCtrl!.title.includes('jsonSecret99'), false, 'JSON 引号 password 必须脱敏')
+      assert.equal(tCtrl!.title.includes('tokSecret77'), false, 'token= 值必须脱敏')
+      assert.equal(tCtrl!.title.includes('urlPass88'), false, 'URL 内嵌凭据必须脱敏')
+      assert.equal(Array.from(tEmoji!.title).length, 80, '超长 Emoji 标题应按码点截断至 80')
+      assert.equal(tEmoji!.title.isWellFormed(), true, 'Emoji 截断不得产生孤立 UTF-16 代理项')
+
       const readT1 = await mcpCall<{ items: Array<{ text?: string }> }>(port, coord.authToken, sid, 'sa_read', { ref: `ticket:${t1!.id}` })
       assert.equal(readT1.isError, false)
       assert.ok(JSON.stringify(readT1.data).includes('T-99'), '不得全局替换用户正文中的 T-99 引用')
@@ -810,6 +837,9 @@ test('R2-2 (T30): 单窗并发两项工作、普通交流不干扰、定向追�
       assert.equal(afterAckHb.deliveredOutbox.length, 0, '已消费 Outbox 不再重复回投')
       assert.equal(afterAckHb.recentTerminalTickets.length, 3, 'recentTerminalTickets 有界为最近 3 条')
       assert.equal(afterAckHb.recentTerminalTicketsTruncated, true, '超过 3 条终态须标明截断')
+      const cancelledRecent = afterAckHb.recentTerminalTickets.find(t => t.id === idCancel)
+      assert.ok(cancelledRecent && cancelledRecent.status === 'cancelled', 'recentTerminalTickets 须覆盖 cancelled 终态')
+      assert.ok(typeof cancelledRecent.summary === 'string' && cancelledRecent.summary.length > 0, 'cancelled 终态须回退保留可读摘要而非 null')
       assert.equal(
         afterAckHb.recentTerminalTickets.every(t =>
           t.workspace === realWs
@@ -987,7 +1017,7 @@ test('R2-3 (T31): 桌面通知替身验证派单零弹窗、重试与内部诊�
       const subFailed = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sid, 'sa_submit', {
         opId: 'r2-31-fail',
         message: '验证失败通知',
-        tasks: [{ title: '同步账单对账任务', instructions: '验证失败通知标题', mode: 'live_read' }],
+        tasks: [{ title: '同步账单对账核查', instructions: '验证失败通知标题', mode: 'live_read' }],
       })
       const subRec = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sid, 'sa_submit', {
         opId: 'r2-31-rec',
@@ -1004,7 +1034,7 @@ test('R2-3 (T31): 桌面通知替身验证派单零弹窗、重试与内部诊�
         requirementsVersion: fView.requirementsVersion,
       })
       assert.equal(notifications.length, 4, 'failed 终态应触发 1 次桌面通知')
-      assert.ok(notifications[3]!.subtitle.includes('同步账单对账任务') && !notifications[3]!.subtitle.includes(fView.id))
+      assert.ok(notifications[3]!.subtitle.includes('同步账单对账核查') && !notifications[3]!.subtitle.includes(fView.id))
 
       const rView = coord.domain.get(subRec.data.tickets[0]!.id)!
       agy.markExited(rView.assignmentId!)
@@ -1017,6 +1047,29 @@ test('R2-3 (T31): 桌面通知替身验证派单零弹窗、重试与内部诊�
       assert.equal(coord.domain.get(rView.id)!.status, 'needs_reconcile')
       assert.equal(notifications.length, 5, 'needs_reconcile 应触发 1 次桌面通知')
       assert.ok(notifications[4]!.subtitle.includes('发布镜像归档核查') && !notifications[4]!.subtitle.includes(rView.id))
+
+      const subReviewLock = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sid, 'sa_submit', {
+        opId: 'r2-31-rev-lock',
+        message: '验证复核改派冲突通知',
+        tasks: [{ title: '审校安全策略清单', instructions: '独立复核安全策略', mode: 'live_read', role: 'reviewer', targetPool: 'agy-cli' }],
+      })
+      await coord.runDispatchTick()
+      const revId = subReviewLock.data.tickets[0]!.id
+      const sidCodex = await mcpInit(port, coord.authToken, {
+        'x-super-agent-surface': 'codex-cli',
+        'x-super-agent-client-session': 'win-codex-tk',
+        'x-super-agent-workspace': realWs,
+      })
+      const conflictTk = await mcpCall<{ summary: { blocked: number } }>(port, coord.authToken, sidCodex, 'sa_takeover', {
+        opId: 'r2-31-conflict-tk',
+        scope: 'ticket',
+        ticketIds: [revId],
+        foregroundRevision: 0,
+      })
+      assert.equal(conflictTk.isError, false)
+      assert.equal(conflictTk.data.summary.blocked, 1)
+      assert.equal(notifications.length, 6, '跨体系接管复核冲突产生的 Attention 须触发桌面通知')
+      assert.ok(notifications[5]!.subtitle.includes('审校安全策略清单') && notifications[5]!.subtitle.includes('待确认改派'))
 
       const pendingOutbox = coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-t31', workspace: realWs })
       assert.ok(pendingOutbox.some(o => o.text.includes('8/8 单测通过')), '低打扰策略绝不能删除或提前 ACK 真实 Outbox 证据')
@@ -1040,7 +1093,7 @@ test('R2-3 (T31): 桌面通知替身验证派单零弹窗、重试与内部诊�
         agy.markExited(mv.assignmentId!)
         const mTok = readFileSync(coord.domain.workerTokenPathFor(mv.id, mv.assignmentId!, mv.generation), 'utf8').trim()
         await workerCall(port, mTok, 'sa_worker_report', { summary: 'done', accepted: true, requirementsVersion: mv.requirementsVersion })
-        assert.equal(notifications.length, 5, 'SA_DISABLE_NOTIFICATIONS=1 开关必须生效')
+        assert.equal(notifications.length, 6, 'SA_DISABLE_NOTIFICATIONS=1 开关必须生效')
       } finally {
         if (prevEnv === undefined) delete process.env.SA_DISABLE_NOTIFICATIONS
         else process.env.SA_DISABLE_NOTIFICATIONS = prevEnv
@@ -1208,6 +1261,34 @@ test('R2-4 (T13 + T30 + R1.5): 桥接目录绑定拒绝跨目录、同窗获权�
       assert.equal(rootHb.activeTickets.length, 0, '根目录 / 不授权整棵文件系统')
       assert.equal(rootHb.deliveredOutbox.length, 0)
 
+      const mixedPhysHbRes = await fetch(`http://127.0.0.1:${port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({
+          surface: 'agy-cli',
+          clientSessionId: 'win-multi',
+          workspace: realA,
+          workspaces: [realA, NO_WORKSPACE_SCOPE],
+          status: 'active',
+        }),
+      })
+      const mixedPhysHb = await mixedPhysHbRes.json() as { activeTickets: Array<{ id: string }> }
+      assert.equal(mixedPhysHb.activeTickets.some(t => t.id === tNoWs), false, '物理心跳混传 sa:no-workspace 不得拉出无目录工单')
+
+      const mixedNoWsHbRes = await fetch(`http://127.0.0.1:${port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({
+          surface: 'agy-cli',
+          clientSessionId: 'win-multi',
+          workspace: NO_WORKSPACE_SCOPE,
+          workspaces: [NO_WORKSPACE_SCOPE, realA, realB],
+          status: 'active',
+        }),
+      })
+      const mixedNoWsHb = await mixedNoWsHbRes.json() as { activeTickets: Array<{ id: string }> }
+      assert.equal(mixedNoWsHb.activeTickets.some(t => t.id === tA || t.id === tB), false, '无目录心跳混传物理目录不得拉出物理工单')
+
       const multiHookActive = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
@@ -1265,8 +1346,28 @@ test('R2-4 (T13 + T30 + R1.5): 桥接目录绑定拒绝跨目录、同窗获权�
         const tok = readFileSync(coord.domain.workerTokenPathFor(tid, v.assignmentId!, v.generation), 'utf8').trim()
         await workerCall(port, tok, 'sa_worker_report', { summary, accepted: true, requirementsVersion: v.requirementsVersion })
       }
+      await runHookSubprocess(
+        ['--host', 'agy', '--event', 'Stop', '--home', homeDir],
+        { conversationId: 'win-multi', workspacePaths: [realA, realB] },
+      )
+      const awaitBothDone = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-multi', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '8'],
+        { cwd: realA, env: cliEnv, encoding: 'utf8' },
+      )
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 2; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
       await completeOne(tA, '项目 A 性能核查完成：P99 42ms')
+      await new Promise(r => setTimeout(r, 120))
+      assert.equal(
+        coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-multi', workspace: realA }).length,
+        1,
+        '多目录并发等待时，首单 A 完结不得被 await-outbox 提前静默 ACK 吞掉回执',
+      )
       await completeOne(tB, '项目 B 鉴权核查完成：已兼容 Cookie')
+      const { stdout: bothWakeup } = await awaitBothDone
+      assert.ok(bothWakeup.includes(tA) && bothWakeup.includes(tB), `await-outbox 须等 A、B 全部完成后再唤醒: ${bothWakeup}`)
       await completeOne(tC, '目录 C 绝密成果 BODY_SECRET_C')
       await completeOne(tBOther, '他窗 B 绝密成果 BODY_SECRET_B_OTHER')
 
@@ -1502,6 +1603,55 @@ test('R2-4 (T13 + T30 + R1.5): 桥接目录绑定拒绝跨目录、同窗获权�
         0,
         '断连补收并 ACK 后 Outbox 须清零',
       )
+
+      const tIdleBusy = await cliSubmit('win-idle-busy', realB, '验证多目录忙态延后推送', '检查副目录忙态控制')
+      await coord.runDispatchTick()
+      await fetch(`http://127.0.0.1:${port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({ surface: 'agy-cli', clientSessionId: 'win-idle-busy', workspace: realA, workspaces: [realA, realB], status: 'active' }),
+      })
+      const sidIdleB = await mcpInit(port, coord.authToken, {
+        'x-super-agent-surface': 'agy-cli',
+        'x-super-agent-client-session': 'win-idle-busy',
+        'x-super-agent-workspace': realB,
+        'x-super-agent-outbox-ack': '1',
+        'x-super-agent-inbox': 'idle',
+      })
+      const idleAbort = new AbortController()
+      const idleSseRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${coord.authToken}`, 'Mcp-Session-Id': sidIdleB, Accept: 'text/event-stream' },
+        signal: idleAbort.signal,
+      })
+      assert.equal(idleSseRes.status, 200)
+      const idleReader = idleSseRes.body!.getReader()
+      let idleBuf = ''
+      const pumpIdle = (async () => {
+        const dec = new TextDecoder()
+        try {
+          for (;;) {
+            const next = await idleReader.read()
+            if (next.done) break
+            idleBuf += dec.decode(next.value, { stream: true })
+          }
+        } catch {}
+      })()
+      await completeOne(tIdleBusy, '副目录非紧急完结回执')
+      await new Promise(r => setTimeout(r, 120))
+      assert.equal(idleBuf.includes('副目录非紧急完结回执'), false, '主目录 A 活跃时副目录 B 的 whenIdle 订阅不得提前推送非紧急回执')
+      await fetch(`http://127.0.0.1:${port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({ surface: 'agy-cli', clientSessionId: 'win-idle-busy', workspace: realA, workspaces: [realA, realB], status: 'idle' }),
+      })
+      for (let i = 0; i < 40 && !idleBuf.includes('副目录非紧急完结回执'); i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      assert.ok(idleBuf.includes('副目录非紧急完结回执'), '主窗切回 idle 后副目录 B 的 whenIdle 订阅须及时推送回执')
+      idleAbort.abort()
+      await idleReader.cancel().catch(() => {})
+      await pumpIdle
     } finally {
       await coord.stop()
     }

@@ -1,7 +1,7 @@
 /** @author Pjh */
 import { execFile } from 'node:child_process'
 import type { ServerResponse } from 'node:http'
-import type { ChannelContext, OutboxRecord, PoolKey } from './contracts.ts'
+import { isNoWorkspace, type ChannelContext, type OutboxRecord, type PoolKey } from './contracts.ts'
 import { outboxWorkspace, type OutboxScope, type Store } from './store.ts'
 import { recordDeliveryAttempt, recordDeliveryAttemptFailure } from './delivery-audit.ts'
 import {
@@ -238,7 +238,9 @@ export class OutboxRelay {
     const resolveMessages = (session: RelaySessionLike): OutboxRecord[] => {
       const router = session.whenIdle && session.channel
         ? this.options.store.getRouterSession(session.channel.surface, session.channel.clientSessionId) : undefined
-      const busy = router !== undefined && outboxWorkspace(router.workspaceDir) === scope.workspace && router.status === 'active'
+      const busy = router !== undefined
+        && router.status === 'active'
+        && isNoWorkspace(router.workspaceDir) === isNoWorkspace(scope.workspace)
       return busy ? pending.filter(item => item.immediate) : pending
     }
     const buildData = (session: RelaySessionLike, messages: readonly OutboxRecord[]) => ({

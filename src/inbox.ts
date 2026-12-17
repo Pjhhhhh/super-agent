@@ -22,7 +22,7 @@ interface Options extends ChannelContext {
   once: boolean
   signal: AbortSignal
   connect: () => Connection | null
-  display: (items: Receipt[]) => Promise<DeliveryProof | void>
+  display: (items: Receipt[]) => Promise<DeliveryProof | null | void>
 }
 
 async function* deliveries(response: Response): AsyncGenerator<Delivery> {
@@ -78,7 +78,9 @@ async function subscribe(
       const items = delivery.items.filter(item => !displayed.has(item.id))
       let proof: DeliveryProof | undefined
       if (items.length) {
-        proof = (await options.display(items)) ?? undefined
+        const displayResult = await options.display(items)
+        if (displayResult === null) continue
+        proof = displayResult ?? undefined
         for (const item of items) displayed.add(item.id)
       }
       const deliveryProof: DeliveryProof = proof ?? { kind: 'stdout_sink', at: new Date().toISOString() }

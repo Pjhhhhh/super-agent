@@ -40,7 +40,6 @@ import {
   saveAutoRoutePolicyFile,
   type DaemonBuildInfo,
 } from './paths.ts'
-import { normalizeWorkTitle } from './privacy-guard.ts'
 import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { SourcePoller } from './source-poller.ts'
@@ -1194,7 +1193,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const isNoWs = noWorkspace || (rawWorkspace !== undefined && isNoWorkspace(rawWorkspace.trim()))
     const workspace = isNoWs ? NO_WORKSPACE_SCOPE : (rawWorkspace ?? process.cwd())
     const message = parsed.flags.get('--message') ?? ''
-    const title = normalizeWorkTitle(parsed.flags.get('--title'), message)
+    const title = parsed.flags.get('--title') ?? ''
     const modeRaw = parsed.flags.get('--mode')
     const mode = parseAccessMode(modeRaw ?? (isNoWs ? 'live_read' : 'write'))
     if (isNoWs && mode !== 'live_read') {
@@ -1453,10 +1452,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       : explicitWorkspace
         ? normalizeWs(explicitWorkspace)
         : null
+    let excludeNoWorkspace = false
     const matchesScope = (item: any): boolean => {
       if (sessionId && item?.clientSessionId !== sessionId) return false
       if (surface && item?.surface !== surface) return false
       if (explicitScopeWorkspace && item?.workspace !== explicitScopeWorkspace) return false
+      if (excludeNoWorkspace && isNoWorkspace(String(item?.workspace ?? ''))) return false
       return !ticketSet?.size || ticketSet.has(String(item?.id ?? '').toUpperCase())
     }
     const watched = new Set<string>(ticketSet ?? [])
@@ -1478,6 +1479,14 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const before = await callRouterMcpTool(conn, 'sa_status', {
       ...(surface ? { surface } : {}), all: true,
     }) as { tickets?: any[]; attentions?: any[] }
+    if (!explicitScopeWorkspace && !ticketSet?.size) {
+      const initialScope = (before.tickets ?? []).filter(matchesScope)
+      const activeInitial = initialScope.filter(t => !terminalStatuses.has(t.status))
+      const domainBasis = activeInitial.length ? activeInitial : initialScope
+      if (domainBasis.some(t => !isNoWorkspace(String(t?.workspace ?? '')))) {
+        excludeNoWorkspace = true
+      }
+    }
     const ready = observe(before.tickets ?? [], before.attentions ?? [])
     if (ready) {
       process.stdout.write(ready + '\n')
@@ -1487,9 +1496,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const inferredWorkspaces = explicitScopeWorkspace
       ? [explicitScopeWorkspace]
       : (() => {
+          const scopedTickets = (before.tickets ?? []).filter(matchesScope)
+          const sourceTickets = watched.size > 0
+            ? scopedTickets.filter(t => watched.has(String(t?.id ?? '').toUpperCase()))
+            : scopedTickets
           const unique = [...new Set(
-            (before.tickets ?? [])
-              .filter(matchesScope)
+            sourceTickets
               .map(t => (typeof t?.workspace === 'string' && t.workspace.trim() ? t.workspace.trim() : ''))
               .filter(Boolean),
           )]
@@ -1501,7 +1513,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const controller = new AbortController()
     let outputLine: string | undefined
     const timer = setTimeout(() => {
-      outputLine = '[Super Agent Wakeup] timeout'
+      if (outputLine === undefined) outputLine = '[Super Agent Wakeup] timeout'
       controller.abort()
     }, timeoutSec * 1000)
 
@@ -1514,9 +1526,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         signal: controller.signal,
         connect: () => conn,
         display: async items => {
+          if (outputLine !== undefined) return null
           const latest = await callRouterMcpTool(conn, 'sa_status', {
             ...(surface ? { surface } : {}), all: true,
           }) as { tickets?: any[]; attentions?: any[] }
+          if (outputLine !== undefined) return null
           const result = observe(latest.tickets ?? [], latest.attentions ?? [])
           if (result) {
             outputLine = result
@@ -1528,11 +1542,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
               controller.abort()
             }
           }
-          return { kind: 'stdout_sink', at: new Date().toISOString() }
+          return null
         },
       })))
     } finally {
       clearTimeout(timer)
+      controller.abort()
     }
     if (outputLine) {
       process.stdout.write(`${outputLine}\n`)

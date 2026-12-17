@@ -62,7 +62,7 @@ import {
 import { Domain, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
 import { OutboxRelay, type DesktopNotificationEvent, type HeartbeatOutboxItem } from './outbox-relay.ts'
-import { normalizeWorkTitle, sanitizeCompactSummary } from './privacy-guard.ts'
+import { sanitizeCompactSummary } from './privacy-guard.ts'
 import { renderPanelHtml } from './panel.ts'
 import { SourcePoller, type SourcePollFetcher, type SourcePollerReport } from './source-poller.ts'
 import {
@@ -752,7 +752,7 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     }
     return {
       ...(typeof obj.key === 'string' ? { key: obj.key } : {}),
-      title: normalizeWorkTitle(typeof obj.title === 'string' ? obj.title : '', typeof obj.instructions === 'string' ? obj.instructions : ''),
+      title: typeof obj.title === 'string' ? obj.title : '',
       instructions: String(obj.instructions ?? ''),
       mode,
       role,
@@ -1075,6 +1075,14 @@ export class CoordinatorServer {
     this.notifyOnce(dedupeKey, 'Super Agent 需要你决定', subtitle, body)
   }
 
+  private notifyPendingAttentions(ticketIds?: Iterable<string>): void {
+    const filter = ticketIds ? new Set(ticketIds) : undefined
+    for (const att of this.domain.store.listPendingAttentions()) {
+      if (filter && !filter.has(att.ticketId)) continue
+      this.notifyAttentionDesktop(att, this.domain.get(att.ticketId))
+    }
+  }
+
   private bindAgyCliVerifyingCheck(adapter: HostWorkerAdapter): void {
     if (adapter instanceof CodexAppServerAdapter && !adapter.hasExplicitAttentionBridge()) {
       adapter.setAttentionBridge(request => this.requestCodexAttention(request))
@@ -1171,7 +1179,11 @@ export class CoordinatorServer {
           message: event.message + '；无法确认整个执行进程组已静默：' + (quiescence.reason ?? '状态未知'),
         }
     const updated = this.domain.observeWorkerEvent(observed)
-    if (updated) this.notifyChange('ticket.controlled', { ticket: updated })
+    if (updated) {
+      this.drainOutbox()
+      this.notifyChange('ticket.controlled', { ticket: updated })
+      this.notifyTerminalDesktop(updated)
+    }
   }
 
   private async finishObservedRateLimit(
@@ -1202,7 +1214,10 @@ export class CoordinatorServer {
     }))
     if (this.stopped) return
     this.domain.finishRateLimit(limit, q, info.message)
-    this.notifyChange('ticket.controlled', { ticket: this.domain.get(info.ticketId) })
+    const afterRateLimit = this.domain.get(info.ticketId)
+    this.drainOutbox()
+    this.notifyChange('ticket.controlled', { ticket: afterRateLimit })
+    if (afterRateLimit) this.notifyTerminalDesktop(afterRateLimit)
   }
 
   private async handleAdapterAsyncError(adapter: HostWorkerAdapter, info: AgyCliAsyncError): Promise<void> {
@@ -1219,7 +1234,11 @@ export class CoordinatorServer {
       kind: 'error',
       message: info.message,
     })
-    if (updated) this.notifyChange('ticket.controlled', { ticket: updated })
+    if (updated) {
+      this.drainOutbox()
+      this.notifyChange('ticket.controlled', { ticket: updated })
+      this.notifyTerminalDesktop(updated)
+    }
   }
 
   registerAdapter(kind: AdapterKind, adapter: HostWorkerAdapter): void {
@@ -1836,6 +1855,11 @@ export class CoordinatorServer {
           ...((applied || hasAutoRecovered) && this.eventStream.clientCount > 0 ? { tickets: this.domain.listSummaries({ all: true }) } : {}),
         })
         if (applied) {
+          for (const entry of report.reconciled) {
+            if (!entry.applied) continue
+            const view = this.domain.get(entry.ticketId)
+            if (view) this.notifyTerminalDesktop(view)
+          }
           this.notifyChange('watchdog.reconciled', report)
         }
       }
@@ -2928,6 +2952,7 @@ export class CoordinatorServer {
           }, this.adapters)
           this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
           this.drainOutbox()
+          this.notifyPendingAttentions(batch.items.map(item => item.ticketId))
           void this.scheduleDispatch()
           this.notifyChange('ticket.controlled', { takeover: batch })
           return sendJson(res, 200, batch)
@@ -3056,18 +3081,24 @@ export class CoordinatorServer {
     const normalizeHeartbeatWorkspace = (raw: string): string => {
       const trimmed = raw.trim()
       if (!trimmed || isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
-      const abs = resolvePath(trimmed)
-      return existsSync(abs) ? realpathSync(abs) : abs
+      try {
+        return this.domain.normalizeWorkspaceScope(trimmed)
+      } catch {
+        return resolvePath(trimmed)
+      }
     }
     const rawWorkspace = typeof obj.workspace === 'string' && obj.workspace.trim()
       ? obj.workspace.trim()
       : NO_WORKSPACE_SCOPE
     const workspace = normalizeHeartbeatWorkspace(rawWorkspace)
+    const primaryIsNoWorkspace = isNoWorkspace(workspace)
     const candidateWorkspaces: string[] = [workspace]
-    if (Array.isArray(obj.workspaces)) {
+    if (!primaryIsNoWorkspace && Array.isArray(obj.workspaces)) {
       for (const item of obj.workspaces) {
+        if (candidateWorkspaces.length >= 16) break
         if (typeof item !== 'string' || !item.trim()) continue
         const normalized = normalizeHeartbeatWorkspace(item)
+        if (isNoWorkspace(normalized)) continue
         if (!candidateWorkspaces.includes(normalized)) candidateWorkspaces.push(normalized)
       }
     }
@@ -3172,15 +3203,18 @@ export class CoordinatorServer {
       })
     const recentTerminalTickets = allTerminalSessionTickets
       .slice(0, 3)
-      .map(t => ({
-        id: t.id,
-        title: t.title,
-        status: t.status,
-        workspace: t.workspace,
-        foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
-        summary: t.summary ? sanitizeCompactSummary(t.summary, 160) : null,
-        updatedAt: t.updatedAt,
-      }))
+      .map(t => {
+        const rawSummary = t.summary ?? t.waitReason ?? (t.status === 'cancelled' ? '已取消' : null)
+        return {
+          id: t.id,
+          title: t.title,
+          status: t.status,
+          workspace: t.workspace,
+          foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
+          summary: rawSummary ? sanitizeCompactSummary(rawSummary, 160) : null,
+          updatedAt: t.updatedAt,
+        }
+      })
     const recentTerminalTicketsTruncated = allTerminalSessionTickets.length > 3
 
     const authorizedSessionWorkspaces = [
@@ -3228,9 +3262,9 @@ export class CoordinatorServer {
     }
     const deliveredOutbox: HeartbeatOutboxItem[] = status === 'active'
       ? (() => {
-          const allSummaryRows = this.domain.listSummaries({ all: true, includeArchived: true })
-          const idByCoreId = new Map(allSummaryRows.map(t => [t.coreId, t.id]))
-          const titleByTicketId = new Map(allSummaryRows.map(t => [t.id, t.title]))
+          const allIndexRows = this.domain.store.listTicketIndices()
+          const idByCoreId = new Map(allIndexRows.map(t => [t.coreId, t.id]))
+          const titleByTicketId = new Map(allIndexRows.map(t => [t.id, t.title]))
           const deliveryMode = obj.requireOutboxAck === true ? 'explicit' : res
           const collected: HeartbeatOutboxItem[] = []
           for (const ws of authorizedSessionWorkspaces) {
@@ -3339,6 +3373,7 @@ export class CoordinatorServer {
       } else if (result.route === 'slow_path_router') {
         this.drainOutbox()
       }
+      this.notifyPendingAttentions(result.fanoutTicketIds.length ? result.fanoutTicketIds : undefined)
       const { eventRef, route, threadKey, fanoutTicketIds } = result
       this.notifyChange('event.ingested', { eventRef, route, threadKey, fanoutTicketIds })
       sendJson(res, 200, result)
@@ -3880,6 +3915,7 @@ export class CoordinatorServer {
       }, this.adapters)
       this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
       this.drainOutbox()
+      this.notifyPendingAttentions(batch.items.map(item => item.ticketId))
       void this.scheduleDispatch()
       this.notifyChange('ticket.controlled', { takeover: batch })
       return {
