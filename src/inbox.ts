@@ -25,23 +25,36 @@ interface Options extends ChannelContext {
   display: (items: Receipt[]) => Promise<DeliveryProof | null | void>
 }
 
-async function* deliveries(response: Response): AsyncGenerator<Delivery> {
+async function* deliveries(response: Response, signal: AbortSignal): AsyncGenerator<Delivery> {
   if (!response.body || !response.ok) throw new Error('无法订阅前台回执 ' + response.status)
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  const onAbort = () => { void reader.cancel().catch(() => {}) }
+  signal.addEventListener('abort', onAbort, { once: true })
   let buffer = ''
-  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
-    buffer += chunk
-    let end: number
-    while ((end = buffer.indexOf('\n\n')) >= 0) {
-      const frame = buffer.slice(0, end)
-      buffer = buffer.slice(end + 2)
-      const data = frame.split('\n').find(line => line.startsWith('data: '))
-      if (!data) continue
-      const message = JSON.parse(data.slice(6))
-      const delivery = message.params?.data
-      if (message.method === 'notifications/message' && delivery?.ackId && Array.isArray(delivery.items)) {
-        yield delivery
+  try {
+    for (;;) {
+      if (signal.aborted) break
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      let end: number
+      while ((end = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, end)
+        buffer = buffer.slice(end + 2)
+        const data = frame.split('\n').find(line => line.startsWith('data: '))
+        if (!data) continue
+        const message = JSON.parse(data.slice(6))
+        const delivery = message.params?.data
+        if (message.method === 'notifications/message' && delivery?.ackId && Array.isArray(delivery.items)) {
+          yield delivery
+        }
       }
     }
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    void reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
 }
 
@@ -74,7 +87,7 @@ async function subscribe(
   const bound = { ...headers, 'Mcp-Session-Id': id }
   try {
     const response = await fetch(base + '/mcp', { headers: bound, signal, redirect: 'error' })
-    for await (const delivery of deliveries(response)) {
+    for await (const delivery of deliveries(response, signal)) {
       const items = delivery.items.filter(item => !displayed.has(item.id))
       let proof: DeliveryProof | undefined
       if (items.length) {
