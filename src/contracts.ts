@@ -293,58 +293,19 @@ export interface WorkerInput {
   readonly hostTurnId?: string | null
 }
 
-const SA_INPUT_TAG_RE = /\[sa-input\s+([^\]]+)\]/g
-
-export function formatWorkerInputEnvelope(
-  item: WorkerInput,
-  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
-): string {
-  const assignmentId = item.assignmentId ?? handle?.assignmentId ?? ''
-  const generation = item.generation ?? handle?.generation
-  const metaParts = [
-    `id=${item.id}`,
-    `attempt=${item.attemptId}`,
-    ...(assignmentId ? [`assignment=${assignmentId}`] : []),
-    ...(generation !== undefined ? [`gen=${generation}`] : []),
-  ]
-  const versionTag = item.requirementsVersion !== undefined ? ` requirementsVersion=${item.requirementsVersion}` : ''
-  return `[sa-input ${metaParts.join(' ')}]\n[${item.kind}${versionTag} ${item.ref}] ${item.text}`
-}
-
-export function extractWorkerInputTags(text: string): ReadonlyArray<Readonly<Record<string, string>>> {
-  const tags: Record<string, string>[] = []
-  SA_INPUT_TAG_RE.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = SA_INPUT_TAG_RE.exec(text)) !== null) {
-    const record: Record<string, string> = {}
-    for (const token of match[1]!.trim().split(/\s+/)) {
-      const eq = token.indexOf('=')
-      if (eq <= 0) continue
-      const k = token.slice(0, eq).trim()
-      const v = token.slice(eq + 1).trim()
-      if (k && v) record[k] = v
-    }
-    if (record.id) tags.push(record)
-  }
-  return tags
-}
-
-export function matchesWorkerInputIdentity(
-  text: string,
-  input: WorkerInput,
-  handle?: Pick<WorkerHandle, 'assignmentId' | 'generation'>,
-): boolean {
-  const expectedAssignment = input.assignmentId ?? handle?.assignmentId
-  const expectedGen = input.generation ?? handle?.generation
-  for (const tag of extractWorkerInputTags(text)) {
-    if (tag.id !== input.id) continue
-    if (tag.assignment && expectedAssignment && tag.assignment !== expectedAssignment) continue
-    if (tag.gen && expectedGen !== undefined && Number(tag.gen) !== expectedGen) continue
-    if (tag.attempt === input.attemptId) return true
-    if (!tag.attempt || (expectedAssignment && tag.assignment === expectedAssignment)) return true
-  }
-  return false
-}
+export {
+  evaluateHostInputHistory,
+  extractWorkerInputTags,
+  formatWorkerInputEnvelope,
+  inspectWorkerInputIdentity,
+  inspectWorkerInputIdentityDetail,
+  matchesWorkerInputIdentity,
+  type HostHistoryEvidence,
+  type InputHistoryVerdict,
+  type WorkerInputIdentityDetail,
+  type WorkerInputIdentityMatch,
+  type WorkerInputIdentityOptions,
+} from './input-evidence.ts'
 
 export interface DeliveryAck {
   readonly attemptId: string
@@ -1069,4 +1030,112 @@ export function computeEffectiveTokens(usage: TokenUsageSummary | null | undefin
     totalTokens: usage.totalTokens,
     cacheHitRate,
   }
+}
+
+export type AmbiguousAttentionAction =
+  | { readonly action: 'route'; readonly targetTicketId: string; readonly reply?: string }
+  | { readonly action: 'defer'; readonly reply?: string }
+  | { readonly action: 'dismiss'; readonly reply?: string }
+
+export interface AmbiguousAttentionActionInput {
+  readonly allow?: unknown
+  readonly defer?: unknown
+  readonly targetTicketId?: unknown
+  readonly reply?: unknown
+}
+
+export function parseAmbiguousAttentionAction(input: AmbiguousAttentionActionInput): AmbiguousAttentionAction {
+  if (input.defer !== undefined && typeof input.defer !== 'boolean') {
+    throw new Error('defer 必须为布尔值')
+  }
+  if (input.allow !== undefined && typeof input.allow !== 'boolean') {
+    throw new Error('allow 必须为布尔值')
+  }
+  if (input.targetTicketId !== undefined && typeof input.targetTicketId !== 'string') {
+    throw new Error('targetTicketId 必须为工单编号字符串')
+  }
+  if (input.reply !== undefined && typeof input.reply !== 'string') {
+    throw new Error('reply 必须为字符串')
+  }
+
+  const rawTarget = typeof input.targetTicketId === 'string' ? input.targetTicketId.trim() : ''
+  if (input.targetTicketId !== undefined && !rawTarget) {
+    throw new Error('targetTicketId 不能为空')
+  }
+  if (rawTarget && !/^T-\d+$/i.test(rawTarget)) {
+    throw new Error(`无效目标工单编号: ${rawTarget}`)
+  }
+  const structuredTarget = rawTarget ? rawTarget.toUpperCase() : undefined
+  const replyTrim = typeof input.reply === 'string' ? input.reply.trim() : ''
+  const deferFlag = input.defer === true
+  const allowFlag = typeof input.allow === 'boolean' ? input.allow : undefined
+
+  if (deferFlag && allowFlag !== undefined) {
+    throw new Error('defer 与 allow 不能同时指定')
+  }
+  if (deferFlag && structuredTarget) {
+    throw new Error('targetTicketId 与 defer 不能同时指定')
+  }
+  if (allowFlag === false && structuredTarget) {
+    throw new Error('targetTicketId 与 allow=false 不能同时指定')
+  }
+
+  const replyDefer = replyTrim === '暂不处理'
+  const replyDismiss = replyTrim === '忽略事件'
+  const exactRouteMatch = /^(?:转入\s*)?(T-\d+)$/i.exec(replyTrim)
+  const replyRouteTarget = exactRouteMatch ? exactRouteMatch[1]!.toUpperCase() : undefined
+  const allReplyTicketIds = [...new Set([...replyTrim.matchAll(/\b(T-\d+)\b/gi)].map(m => m[1]!.toUpperCase()))]
+
+  if (deferFlag) {
+    if (replyDismiss || allReplyTicketIds.length > 0) {
+      throw new Error('暂缓操作不能与忽略事件或目标工单指令混用')
+    }
+    return { action: 'defer', ...(replyTrim ? { reply: replyTrim } : {}) }
+  }
+
+  if (allowFlag === false) {
+    if (replyDefer || allReplyTicketIds.length > 0) {
+      throw new Error('全局忽略操作不能与暂缓或目标工单指令混用')
+    }
+    return { action: 'dismiss', ...(replyTrim ? { reply: replyTrim } : {}) }
+  }
+
+  if (structuredTarget) {
+    if (replyDefer || replyDismiss) {
+      throw new Error(`已指定目标工单 ${structuredTarget}，不能同时指定暂缓或忽略事件`)
+    }
+    if (allReplyTicketIds.some(id => id !== structuredTarget)) {
+      throw new Error(`目标工单冲突：结构化目标为 ${structuredTarget}，但回复包含其他工单 ${allReplyTicketIds.join(', ')}`)
+    }
+    if (/(?:不要|别|并非|取消|拒绝)(?:\s*(?:转入|选择|路由))?\s*T-\d+/i.test(replyTrim)) {
+      throw new Error(`回复指令与目标工单 ${structuredTarget} 矛盾`)
+    }
+    return { action: 'route', targetTicketId: structuredTarget, ...(replyTrim ? { reply: replyTrim } : {}) }
+  }
+
+  if (replyDefer) {
+    if (allowFlag === true) {
+      throw new Error('allow=true 不能用于暂缓多义事件，请改用 defer=true 或省略 allow')
+    }
+    return { action: 'defer', reply: replyTrim }
+  }
+
+  if (replyDismiss) {
+    if (allowFlag === true) {
+      throw new Error('allow=true 不能用于全局忽略多义事件，请改用 allow=false')
+    }
+    return { action: 'dismiss', reply: replyTrim }
+  }
+
+  if (replyRouteTarget) {
+    return { action: 'route', targetTicketId: replyRouteTarget, reply: replyTrim }
+  }
+
+  if (allReplyTicketIds.length > 1) {
+    throw new Error(`多义事件存在多个冲突目标 (${allReplyTicketIds.join(', ')})，请通过 targetTicketId 明确指定唯一工单`)
+  }
+  if (replyTrim) {
+    throw new Error('无法识别的多义事件指令：请明确指定 targetTicketId，或仅回复“T-编号” / “转入 T-编号” / “暂不处理” / “忽略事件”')
+  }
+  throw new Error('多义事件必须明确指定 targetTicketId、defer=true 或 allow=false')
 }

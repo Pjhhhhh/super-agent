@@ -165,9 +165,15 @@ test('外部自动输入不能自行恢复写入，迟到关闭后明确恢复�
   domain.threadClosed({ opId: 'late', thread, outcome: 'merged', at: '2020-01-01T00:00:00Z' })
   domain.unsubscribeThread({ opId: 'drop', thread, ticketId: ticket.id })
   assert.equal(domain.get(ticket.id)?.status, 'paused')
-  assert.equal(domain.get(ticket.id)?.refs.report, null)
   assert.deepEqual((await domain.dispatchTick({ memory: adapter })).launched, [])
-  domain.control({ opId: 'resume', id: ticket.id, action: 'resume' })
+  assert.throws(
+    () => domain.control({ opId: 'resume', id: ticket.id, action: 'resume' }),
+    /未审批的外部输入/,
+  )
+  const att = domain.store.listAttentions(ticket.id).find(a => a.status === 'pending' && a.assignmentId.startsWith('event-approval:'))!
+  assert.ok(att)
+  domain.resolveAttention({ opId: 'approve-ci', attentionId: att.id, allow: true })
+  assert.equal(domain.get(ticket.id)?.refs.report, null)
   assert.deepEqual((await domain.dispatchTick({ memory: adapter })).launched, [ticket.id])
   const next = domain.get(ticket.id)!
   assert.match(adapter.inspectSession(next.assignmentId!)!.ctx.instructions, /外部检查有变/)

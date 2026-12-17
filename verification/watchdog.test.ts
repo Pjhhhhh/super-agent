@@ -200,7 +200,7 @@ test('W2 启动 429 仅豁免原 Assignment，同池另一单仍启动并接受�
   adapter.markExited(orphan.assignmentId!)
   const watchdog = new Watchdog({
     domain, adapters: { memory: adapter }, clock: clock.now, clockMs: clock.wallMs,
-    monotonicMs: clock.monoMs, wakeTimeProvider: () => null, diagnose: () => ({ summary: '核对孤儿' }),
+    monotonicMs: clock.monoMs, wakeTimeProvider: () => null, maxSafeRecoveries: 0, diagnose: () => ({ summary: '核对孤儿' }),
   })
   const checked = await watchdog.inspectOnce()
   assert.deepEqual(checked.exemptedRateLimited, ['T-01'])
@@ -749,6 +749,7 @@ test('12. Watchdog agy-app 60s 静默宽限期防误杀，超时后准确判定 
         clockMs: clock.wallMs,
         monotonicMs: clock.monoMs,
         wakeTimeProvider: () => null,
+        maxSafeRecoveries: 0,
       })
 
       clock.advanceAwake(30_000)

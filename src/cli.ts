@@ -83,6 +83,7 @@ const BOOLEAN_FLAGS = new Set([
   '--include-archived',
   '--allow',
   '--deny',
+  '--defer',
   '--accepted',
   '--rejected',
   '--dirty',
@@ -130,6 +131,7 @@ const VALUE_FLAGS = new Set([
   '--evidence',
   '--requirements-version',
   '--ticket',
+  '--target',
   '--timeout',
   '--source',
   '--revision',
@@ -269,6 +271,7 @@ async function callRouterMcpTool(
   toolArgs: Record<string, unknown>,
   surface?: PoolKey,
   clientSessionId?: string,
+  workspace?: string,
 ): Promise<unknown> {
   const url = `http://127.0.0.1:${conn.port}/mcp`
   const initHeaders: Record<string, string> = {
@@ -276,6 +279,7 @@ async function callRouterMcpTool(
     Authorization: `Bearer ${conn.authToken}`,
     ...(surface ? { 'x-super-agent-surface': surface } : {}),
     ...(clientSessionId ? { 'x-super-agent-client-session': clientSessionId } : {}),
+    ...(workspace ? { 'x-super-agent-workspace-encoded': encodeURIComponent(workspace) } : {}),
   }
   const initRes = await fetch(url, {
     method: 'POST',
@@ -486,7 +490,7 @@ function usage(): string {
     '  pause <ticketId>                暂停工单',
     '  cancel <ticketId>               取消工单',
     '  resume <ticketId>               恢复暂停/失败工单',
-    '  approve <attentionId> [--allow|--deny] [--reply R]',
+    '  approve <attentionId> [--allow|--deny|--defer] [--target T-01] [--reply R]',
     '  event --source S --thread source:id --text T [--workspace W] [--bot] [--actor A]',
     '  poll-sources [--once]           轮询外部 GitHub / Gitea 评论事件源',
     '  subscribe <ticketId> --thread source:id [--context]',
@@ -1085,7 +1089,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'takeover' || command === 'trial') {
     const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
     const clientSessionId = parsed.flags.get('--session')?.trim()
-    const workspace = realpathSync(parsed.flags.get('--workspace') ?? process.cwd())
+    const explicitWorkspaceFlag = parsed.flags.get('--workspace')
+    if (explicitWorkspaceFlag !== undefined && !explicitWorkspaceFlag.trim()) {
+      throw new Error('接管工作区 --workspace 不能为空')
+    }
+    const callerWorkspace = realpathSync(explicitWorkspaceFlag ?? process.cwd())
+    const explicitWorkspace = explicitWorkspaceFlag !== undefined ? realpathSync(explicitWorkspaceFlag) : undefined
     const id = parsed.positionals[0]?.trim()
     const scope = parsed.flags.get('--scope')?.trim()
     if (scope !== undefined && scope !== 'ticket' && scope !== 'project' && scope !== 'pool') {
@@ -1116,7 +1125,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       throw new Error(`--new-effort 无效: ${rawNewEffort}`)
     }
     const crossSystem = parsed.booleans.has('--cross-system')
-      || Boolean(scope || sourcePool || newModel || newReasoningEffort || ticketIds)
+      || Boolean(scope || sourcePool || newModel || newReasoningEffort || ticketIds !== undefined || allowAllWorkspaces)
     const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
     const preauthId = parsed.flags.get('--preauth')?.trim()
     const reportRef = parsed.flags.get('--report')
@@ -1124,13 +1133,19 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (command === 'trial' && ((!authorized && !preauthId) || !instructions?.trim() || !reportRef)) {
       throw new Error('试修需要明确指定 --allow 或 --preauth，并附带 --report 与 --text')
     }
+    const takeoverWorkspaceField = command === 'takeover'
+      ? (explicitWorkspace !== undefined ? { workspace: explicitWorkspace } : (!allowAllWorkspaces && scope !== 'ticket') ? { workspace: callerWorkspace } : {})
+      : { workspace: callerWorkspace }
     const result = await fetch(`http://127.0.0.1:${conn.port}/router/foreground`, {
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conn.authToken },
       body: JSON.stringify({
         ...(id ? { id } : {}),
         ...(ticketIds !== undefined ? { ticketIds } : {}),
-        surface, workspace, clientSessionId,
+        surface,
+        callerWorkspace,
+        ...takeoverWorkspaceField,
+        clientSessionId,
         ...(foregroundRevision !== undefined ? { foregroundRevision } : {}),
         action: command, authorized,
         ...(preauthId ? { preauthId } : {}),
@@ -1150,12 +1165,17 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   const foreground = () => {
+    const surface = parsed.flags.get('--surface')
     const session = parsed.flags.get('--session')
     const revision = parsed.flags.get('--revision')
-    if (session === undefined && revision === undefined) return {}
-    if (!session?.trim()) throw new Error('需要提供 --session')
+    if (surface === undefined && session === undefined && revision === undefined) return {}
+    if (!session?.trim()) {
+      throw new Error(surface !== undefined
+        ? '指定 --surface 时必须同时提供 --session 以明确当前操作窗口'
+        : '需要提供 --session')
+    }
     return {
-      surface: parsePoolKey(parsed.flags.get('--surface'), 'surface'),
+      surface: parsePoolKey(surface, 'surface'),
       clientSessionId: session.trim(),
       foregroundRevision: parseIntFlag(revision ?? '0', '--revision', { min: 0 }),
     }
@@ -1347,19 +1367,43 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (!attentionId) throw new Error('approve 需要提供 <attentionId>')
     const allow = parsed.booleans.has('--allow')
     const deny = parsed.booleans.has('--deny')
-    if (allow && deny) throw new Error('--allow 与 --deny 不能同时使用')
+    const defer = parsed.booleans.has('--defer')
+    if ([allow, deny, defer].filter(Boolean).length > 1) {
+      throw new Error('--allow、--deny 与 --defer 不能同时使用')
+    }
+    const rawTarget = parsed.flags.get('--target')
+    const targetTrim = rawTarget?.trim()
+    if (rawTarget !== undefined && !targetTrim) {
+      throw new Error('--target 不能为空')
+    }
+    if (targetTrim !== undefined) {
+      if (!/^T-\d+$/i.test(targetTrim)) throw new Error(`无效 --target 工单编号: ${targetTrim}`)
+      if (deny || defer) throw new Error('--target 不能与 --deny 或 --defer 同时使用')
+    }
+    const targetTicketId = targetTrim ? targetTrim.toUpperCase() : undefined
     const reply = parsed.flags.get('--reply')
     const decisionRaw = parsed.flags.get('--decision')
     const decision = decisionRaw !== undefined ? parseTakeoverReviewConflictDecision(decisionRaw) : undefined
-    const result = await callRouterMcpTool(conn, 'sa_resolve_attention', {
-      ...foreground(),
-      opId: randomUUID(),
-      attentionId,
-      ...(allow || deny ? { allow } : {}),
-      ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
-      ...(decision !== undefined ? { decision } : {}),
-      ...(reply !== undefined ? { reply } : {}),
-    })
+    const fg = foreground()
+    const approveWorkspace = parsed.flags.get('--workspace')?.trim() || undefined
+    const result = await callRouterMcpTool(
+      conn,
+      'sa_resolve_attention',
+      {
+        ...fg,
+        opId: randomUUID(),
+        attentionId,
+        ...(allow ? { allow: true } : deny ? { allow: false } : {}),
+        ...(defer ? { defer: true } : {}),
+        ...(targetTicketId !== undefined ? { targetTicketId } : {}),
+        ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
+        ...(decision !== undefined ? { decision } : {}),
+        ...(reply !== undefined ? { reply } : {}),
+      },
+      fg.surface,
+      fg.clientSessionId,
+      approveWorkspace,
+    )
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
   }

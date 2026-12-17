@@ -22,6 +22,7 @@ import {
   NO_WORKSPACE_SCOPE,
   parseAccessMode,
   parseAgentRole,
+  parseAmbiguousAttentionAction,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
   parseExecutionPoolKey,
@@ -58,7 +59,7 @@ import {
   type WorkerAsyncEvent,
   type WorkerHandle,
 } from './contracts.ts'
-import { Domain, type DispatchSummary, type ReportInput } from './domain.ts'
+import { Domain, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
 import { OutboxRelay } from './outbox-relay.ts'
 import { renderPanelHtml } from './panel.ts'
@@ -95,6 +96,8 @@ interface JsonRpcRequest {
 interface RouterSession {
   readonly id: string
   readonly multiplexed: boolean
+  readonly explicitClientSession: boolean
+  readonly boundSurface?: PoolKey
   readonly requireOutboxAck?: boolean
   readonly workspaceBound: boolean
   readonly whenIdle?: boolean
@@ -379,8 +382,10 @@ const ROUTER_TOOLS = [
         foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
         attentionId: { type: 'string' },
         allow: { type: 'boolean' },
+        defer: { type: 'boolean', description: '仅用于多义事件：暂缓处理并保留待办' },
         scope: { type: 'string', enum: ['once'] },
         decision: { type: 'string', enum: ['reassign', 'keep_original', 'keep_paused'] },
+        targetTicketId: { type: 'string', description: '多义事件路由时显式指定接手工单编号' },
         reply: { type: 'string' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
@@ -1774,12 +1779,17 @@ export class CoordinatorServer {
       if (!this.stopped) {
         this.syncLegacyAgyAppDrainAdapter()
         this.drainOutbox()
+        if (report.autoRecovered?.length) {
+          void this.scheduleDispatch()
+        }
         const applied = report.reconciled.some(entry => entry.applied)
+        const hasAutoRecovered = Boolean(report.autoRecovered?.length)
         this.notifyChange('watchdog.tick', {
           checkedAt: report.checkedAt,
           inspectedCount: report.inspectedCount,
           reconciledCount: report.reconciled.length,
-          ...(applied && this.eventStream.clientCount > 0 ? { tickets: this.domain.listSummaries({ all: true }) } : {}),
+          ...(hasAutoRecovered ? { autoRecovered: report.autoRecovered } : {}),
+          ...((applied || hasAutoRecovered) && this.eventStream.clientCount > 0 ? { tickets: this.domain.listSummaries({ all: true }) } : {}),
         })
         if (applied) {
           this.notifyChange('watchdog.reconciled', report)
@@ -2052,6 +2062,8 @@ export class CoordinatorServer {
       let boundChannel: ChannelContext | undefined
       let pendingClientSessionId: string | undefined
       let multiplexed = headerMultiplexed
+      let explicitClientSession = false
+      let boundSurface: PoolKey | undefined
       if (headerSurface !== undefined) {
         let surface: PoolKey
         try {
@@ -2060,8 +2072,10 @@ export class CoordinatorServer {
           sendJson(res, 400, rpcErr(rpcReq.id, -32602, error instanceof Error ? error.message : String(error)))
           return
         }
+        boundSurface = surface
         if (typeof headerClientId === 'string' && headerClientId.trim() && !headerMultiplexed) {
           boundChannel = { surface, clientSessionId: headerClientId.trim() }
+          explicitClientSession = true
           multiplexed = false
         } else {
           boundChannel = { surface, clientSessionId: sessionId }
@@ -2078,6 +2092,8 @@ export class CoordinatorServer {
       this.sessions.set(sessionId, {
         id: sessionId,
         multiplexed,
+        explicitClientSession,
+        ...(boundSurface !== undefined ? { boundSurface } : {}),
         requireOutboxAck: req.headers['x-super-agent-outbox-ack'] === '1',
         workspaceBound: Boolean(headerWorkspace),
         whenIdle: req.headers['x-super-agent-inbox'] === 'idle',
@@ -2444,14 +2460,26 @@ export class CoordinatorServer {
     })
     const ticketById = new Map(tickets.map(ticket => [ticket.id, ticket]))
     const revisions = this.domain.store.foregroundRevisions()
-    const seenAttentionTicketIds = new Set<string>()
+    const seenAttentionIds = new Set<string>()
+    const seenAmbigEvents = new Set<string>()
     const attentions: Array<Record<string, unknown>> = []
     for (const pending of this.domain.store.listPendingAttentions()) {
-      if (seenAttentionTicketIds.has(pending.ticketId)) continue
-      seenAttentionTicketIds.add(pending.ticketId)
-      const ticket = ticketById.get(pending.ticketId)
-      if (!ticket) continue
-      attentions.push({ ...pending, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace })
+      const projected = this.projectAttentionForView(pending, {
+        ticketById,
+        revisions,
+        normalizedWorkspace,
+        sessionChannel,
+        all,
+      })
+      if (!projected) continue
+      if (pending.assignmentId.startsWith('ambiguous-event:')) {
+        if (seenAmbigEvents.has(pending.assignmentId)) continue
+        seenAmbigEvents.add(pending.assignmentId)
+      } else {
+        if (seenAttentionIds.has(pending.id)) continue
+        seenAttentionIds.add(pending.id)
+      }
+      attentions.push(projected)
     }
     const pools = this.buildPools(allTickets)
     const routerData = this.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace: normalizedWorkspace })
@@ -2478,6 +2506,113 @@ export class CoordinatorServer {
           (!sessionChannel || item.channel.thread === sessionChannel.clientSessionId) &&
           (!normalizedWorkspace || item.channel.address.workspace === normalizedWorkspace))),
     }
+  }
+
+  private projectAttentionForView(
+    att: ReturnType<Domain['store']['listPendingAttentions']>[number],
+    opts: {
+      readonly ticketById: ReadonlyMap<string, TicketSummaryView>
+      readonly revisions: ReadonlyMap<string, number>
+      readonly normalizedWorkspace: string | undefined
+      readonly sessionChannel: ChannelContext | undefined
+      readonly all: boolean
+    },
+  ): Record<string, unknown> | null {
+    if (!att.assignmentId.startsWith('ambiguous-event:')) {
+      const ticket = opts.ticketById.get(att.ticketId)
+      if (!ticket) return null
+      return { ...att, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace }
+    }
+    const eventId = att.assignmentId.slice('ambiguous-event:'.length)
+    const ambig = this.domain.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
+    if (
+      !ambig
+      || (ambig.status !== 'pending' && ambig.status !== 'deferred')
+      || this.domain.isEventRetracted(eventId)
+      || this.domain.isEventHandled(eventId)
+    ) {
+      return null
+    }
+    if (
+      opts.normalizedWorkspace !== undefined
+      && ambig.workspace
+      && !isNoWorkspace(ambig.workspace)
+      && ambig.workspace !== opts.normalizedWorkspace
+    ) {
+      return null
+    }
+    const liveRows = this.domain.getAmbiguousLiveCandidates(ambig)
+    const visibleRows = liveRows.filter(r => {
+      if (!opts.ticketById.has(r.id)) return false
+      if (opts.all) return true
+      const scope = opts.normalizedWorkspace ?? r.workspaceDir
+      return this.domain.canReadReference(r.id, scope, opts.sessionChannel)
+    })
+    if (visibleRows.length === 0) return null
+    const lead = opts.ticketById.get(visibleRows[0]!.id)!
+    const ambiguousCandidates = visibleRows.map(r => {
+      const view = opts.ticketById.get(r.id)!
+      return {
+        ticketId: r.id,
+        title: view.title,
+        status: view.status,
+        surface: r.surface,
+        clientSessionId: r.clientSessionId,
+        poolKey: view.poolKey,
+        foregroundRevision: opts.revisions.get(r.id) ?? 0,
+        ...(opts.sessionChannel
+          ? { heldByCaller: r.surface === opts.sessionChannel.surface && r.clientSessionId === opts.sessionChannel.clientSessionId }
+          : {}),
+      }
+    })
+    const redacted = visibleRows.length < liveRows.length || liveRows.length < ambig.candidateTicketIds.length
+    const options = [...visibleRows.map(r => `转入 ${r.id}`), '暂不处理', '忽略事件']
+    const prompt = redacted
+      ? `[多义事件待澄清] event:${eventId} (${ambig.threadKey}) 涉及当前有权候选工单 (${visibleRows.map(r => r.id).join(', ')})，请确认目标工单或暂缓/忽略`
+      : att.prompt
+    return {
+      ...att,
+      ticketId: lead.id,
+      poolKey: lead.poolKey,
+      surface: lead.surface,
+      workspace: lead.workspace,
+      prompt,
+      options,
+      ambiguous: true,
+      ambiguousEventId: eventId,
+      ambiguousCandidates,
+    }
+  }
+
+  private collectHeartbeatAttentions(
+    tickets: readonly TicketSummaryView[],
+    workspace: string,
+    sessionChannel?: ChannelContext,
+  ): Array<{ readonly id: string; readonly ticketId: string; readonly kind: string; readonly prompt: string }> {
+    const ticketById = new Map(tickets.map(t => [t.id, t]))
+    const revisions = this.domain.store.foregroundRevisions()
+    const seenIds = new Set<string>()
+    const result: Array<{ readonly id: string; readonly ticketId: string; readonly kind: string; readonly prompt: string }> = []
+    for (const pending of this.domain.store.listPendingAttentions()) {
+      const projected = this.projectAttentionForView(pending, {
+        ticketById,
+        revisions,
+        normalizedWorkspace: workspace,
+        sessionChannel,
+        all: false,
+      })
+      if (!projected) continue
+      const keyId = pending.assignmentId.startsWith('ambiguous-event:') ? pending.assignmentId : pending.id
+      if (seenIds.has(keyId)) continue
+      seenIds.add(keyId)
+      result.push({
+        id: String(projected.id),
+        ticketId: String(projected.ticketId),
+        kind: String(projected.kind),
+        prompt: String(projected.prompt),
+      })
+    }
+    return result
   }
 
   private buildPools(allTickets: readonly TicketSummaryView[] = this.domain.listSummaries({ all: true })) {
@@ -2530,15 +2665,42 @@ export class CoordinatorServer {
     })
 
 
+    const targetById = new Map(targets.map(t => [t.id, t]))
     const ticketById = new Map(allTickets.map(t => [t.id, t]))
-    const pendingByTicketId = new Map<string, ReturnType<typeof this.domain.store.listPendingAttentions>[number]>()
+    const revisions = this.domain.store.foregroundRevisions()
+    const waitChannel: ChannelContext | undefined = reg.surface && reg.clientSessionId
+      ? { surface: reg.surface, clientSessionId: reg.clientSessionId }
+      : undefined
+    const seenWaitAttIds = new Set<string>()
+    const seenWaitAmbig = new Set<string>()
+    const pendingAttentions: Array<Record<string, unknown>> = []
     for (const att of this.domain.store.listPendingAttentions()) {
-      if (!pendingByTicketId.has(att.ticketId)) pendingByTicketId.set(att.ticketId, att)
+      if (att.assignmentId.startsWith('ambiguous-event:')) {
+        if (seenWaitAmbig.has(att.assignmentId)) continue
+        const resp = att.response as { deferred?: boolean; deferredChannels?: readonly string[] } | null
+        const waitChanKey = waitChannel ? `${waitChannel.surface}:${waitChannel.clientSessionId}` : null
+        const isDeferredForWaiter = Array.isArray(resp?.deferredChannels)
+          ? (resp.deferredChannels.includes('*') || (waitChanKey ? resp.deferredChannels.includes(waitChanKey) : resp?.deferred === true))
+          : resp?.deferred === true
+        if (isDeferredForWaiter) continue
+        const projected = this.projectAttentionForView(att, {
+          ticketById: targetById,
+          revisions,
+          normalizedWorkspace: reg.workspace,
+          sessionChannel: waitChannel,
+          all: !reg.surface && !reg.workspace,
+        })
+        if (!projected) continue
+        seenWaitAmbig.add(att.assignmentId)
+        pendingAttentions.push(projected)
+        continue
+      }
+      if (seenWaitAttIds.has(att.id)) continue
+      const targetTicket = targetById.get(att.ticketId)
+      if (!targetTicket) continue
+      seenWaitAttIds.add(att.id)
+      pendingAttentions.push({ ...att, poolKey: targetTicket.poolKey, surface: targetTicket.surface, workspace: targetTicket.workspace })
     }
-    const pendingAttentions = targets.flatMap(t => {
-      const pending = pendingByTicketId.get(t.id)
-      return pending ? [{ ...pending, poolKey: t.poolKey, surface: t.surface, workspace: t.workspace }] : []
-    })
     const remainingActiveIds = targets.filter(t => !terminalOrPaused.has(t.status)).map(t => t.id)
     const outbox = this.recentOutbox(allTickets).filter(
       item => item.ticketId ? targets.some(t => t.id === item.ticketId) :
@@ -2657,11 +2819,21 @@ export class CoordinatorServer {
       const body = asObj(await readJsonBody(req))
       const surface = parsePoolKey(body.surface, 'surface')
       const clientSessionId = typeof body.clientSessionId === 'string' ? body.clientSessionId.trim() : ''
-      if (!clientSessionId || typeof body.workspace !== 'string' || !body.workspace.trim() ||
-          this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) {
+      if (!clientSessionId || this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) {
         throw new Error('缺少有效前台会话或目录')
       }
-      const workspace = this.domain.normalizeWorkspaceScope(body.workspace)
+      if (body.workspace !== undefined && body.workspace !== null && (typeof body.workspace !== 'string' || !body.workspace.trim())) {
+        throw new Error('接管工作区不能为空')
+      }
+      if (body.callerWorkspace !== undefined && body.callerWorkspace !== null && (typeof body.callerWorkspace !== 'string' || !body.callerWorkspace.trim())) {
+        throw new Error('调用方工作区不能为空')
+      }
+      const explicitWorkspace = typeof body.workspace === 'string' && body.workspace.trim()
+        ? this.domain.normalizeWorkspaceScope(body.workspace)
+        : undefined
+      const callerWorkspace = typeof body.callerWorkspace === 'string' && body.callerWorkspace.trim()
+        ? this.domain.normalizeWorkspaceScope(body.callerWorkspace)
+        : undefined
 
       if (body.action === 'takeover') {
         const scope = this.parseTakeoverScope(body.scope)
@@ -2684,7 +2856,11 @@ export class CoordinatorServer {
           || (ticketIds !== undefined && ticketIds.length !== 1)
           || (singleTicket !== undefined && surface !== singleTicket.surface)
         if (isCrossTakeover) {
-          if (singleTicket && singleTicket.workspaceDir !== workspace) {
+          if (body.allowAllWorkspaces !== true && scope !== 'ticket' && !explicitWorkspace && !callerWorkspace) {
+            throw new Error('缺少有效前台会话或目录')
+          }
+          const filterWorkspace = explicitWorkspace ?? (body.allowAllWorkspaces === true || scope === 'ticket' ? undefined : callerWorkspace)
+          if (singleTicket && filterWorkspace && singleTicket.workspaceDir !== filterWorkspace) {
             throw new Error('前台与工单范围不匹配')
           }
           const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId.trim() : randomUUID()
@@ -2692,7 +2868,7 @@ export class CoordinatorServer {
             opId,
             targetSurface: surface,
             targetSessionId: clientSessionId,
-            workspace,
+            ...(filterWorkspace ? { workspace: filterWorkspace } : {}),
             ...(scope !== undefined ? { scope } : {}),
             ...(ticketIds !== undefined ? { ticketIds } : {}),
             ...(body.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(body.sourcePool, 'sourcePool') } : {}),
@@ -2708,6 +2884,8 @@ export class CoordinatorServer {
           this.notifyChange('ticket.controlled', { takeover: batch })
           return sendJson(res, 200, batch)
         }
+        const workspace = explicitWorkspace ?? callerWorkspace
+        if (!workspace) throw new Error('缺少有效前台会话或目录')
         const id = ticketIds?.[0] ?? ''
         if (!/^T-\d+$/.test(id)) throw new Error('缺少有效工单编号')
         const ticket = this.domain.store.getTicketIndex(id)
@@ -2744,6 +2922,8 @@ export class CoordinatorServer {
         })
       }
 
+      const workspace = explicitWorkspace ?? callerWorkspace
+      if (!workspace) throw new Error('缺少有效前台会话或目录')
       const id = String(body.id ?? '').toUpperCase()
       if (!/^T-\d+$/.test(id)) throw new Error('缺少有效前台、工单或目录')
       const ticket = this.domain.store.getTicketIndex(id)
@@ -2902,10 +3082,7 @@ export class CoordinatorServer {
       .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
       .slice(-6)
       .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode, foregroundRevision: this.domain.store.foregroundRevision(t.id) }))
-    const pendingAttentions = sessionTickets.flatMap(t => {
-      const pending = this.domain.store.getPendingAttentionForTicket(t.id)
-      return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
-    })
+    const pendingAttentions = this.collectHeartbeatAttentions(sessionTickets, workspace, { surface, clientSessionId })
     const rolloverTickets = !isNoWorkspace(workspace)
       ? allSurfaceTickets.filter(t =>
           t.workspace === workspace
@@ -2916,10 +3093,7 @@ export class CoordinatorServer {
     const workspaceActiveTickets = rolloverTickets
       .slice(-6)
       .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode, foregroundRevision: this.domain.store.foregroundRevision(t.id) }))
-    const workspacePendingAttentions = rolloverTickets.flatMap(t => {
-      const pending = this.domain.store.getPendingAttentionForTicket(t.id)
-      return pending ? [{ id: pending.id, ticketId: t.id, kind: pending.kind, prompt: pending.prompt }] : []
-    })
+    const workspacePendingAttentions = this.collectHeartbeatAttentions(rolloverTickets, workspace)
     if (status === 'active') this.domain.claimEvents(workspace, {surface,clientSessionId})
     if (status === 'idle') {
       const normalizedWorkspace = outboxWorkspace(workspace)
@@ -3108,6 +3282,38 @@ export class CoordinatorServer {
     return isSurfaceOnlyFilter ? undefined : channel
   }
 
+  private resolveAmbiguousCallerIdentity(
+    session: RouterSession,
+    args: Record<string, unknown>,
+  ): { readonly channel: ChannelContext; readonly workspace?: string } {
+    const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
+    const workspace = session.workspaceBound && session.defaultWorkspace ? session.defaultWorkspace : undefined
+    if (session.multiplexed) {
+      if (session.boundSurface !== undefined && requestedSurface !== undefined && requestedSurface !== session.boundSurface) {
+        throw new Error(`会话已绑定 ${session.boundSurface}，禁止伪造切换至 ${requestedSurface}`)
+      }
+      const surface = requestedSurface ?? session.boundSurface
+      if (!surface) {
+        throw new Error('多路复用会话处理多义事件时必须显式提供 surface 与 clientSessionId')
+      }
+      if (!requestedClient) {
+        throw new Error('多路复用会话处理多义事件时必须显式提供 clientSessionId，禁止使用合成会话 ID')
+      }
+      return {
+        channel: { surface, clientSessionId: requestedClient },
+        ...(workspace !== undefined ? { workspace } : {}),
+      }
+    }
+    if (!session.explicitClientSession || !session.channel) {
+      throw new Error('处理多义事件必须使用已明确绑定 surface 与 clientSessionId 的前台会话，拒绝未绑定或仅 surface 会话')
+    }
+    this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
+    return {
+      channel: session.channel,
+      ...(workspace !== undefined ? { workspace } : {}),
+    }
+  }
+
   private async executeRouterTool(session: RouterSession, params: Record<string, unknown>, req?: IncomingMessage) {
     const name = typeof params.name === 'string' ? params.name : ''
     const args = asObj(params.arguments)
@@ -3117,17 +3323,24 @@ export class CoordinatorServer {
       throw new Error('工作目录 不能为空')
     }
     if (['sa_control', 'sa_follow', 'sa_subscribe', 'sa_resolve_attention', 'sa_spawn_subtask'].includes(name)) {
-      const channel = this.resolveSessionChannel(session, args)
-      const rawId = name === 'sa_resolve_attention'
-        ? this.domain.store.getAttention(String(args.attentionId ?? ''))?.ticketId
-        : String((name === 'sa_subscribe' ? args.ticketId : name === 'sa_spawn_subtask' ? args.parentTicketId : args.id) ?? '').trim()
-      const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
-      if (session.workspaceBound && session.defaultWorkspace && (!id || !this.domain.canReadReference(id, session.defaultWorkspace, channel))) {
-        throw new Error('目标不属于当前工作区')
+      const resolveAtt = name === 'sa_resolve_attention'
+        ? this.domain.store.getAttention(String(args.attentionId ?? ''))
+        : undefined
+      if (resolveAtt?.assignmentId.startsWith('ambiguous-event:')) {
+        this.resolveAmbiguousCallerIdentity(session, args)
+      } else {
+        const channel = this.resolveSessionChannel(session, args)
+        const holder = this.resolveBoundForegroundHolder(session, channel)
+        const rawId = name === 'sa_resolve_attention'
+          ? resolveAtt?.ticketId
+          : String((name === 'sa_subscribe' ? args.ticketId : name === 'sa_spawn_subtask' ? args.parentTicketId : args.id) ?? '').trim()
+        const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
+        if (session.workspaceBound && session.defaultWorkspace && (!id || !this.domain.canReadReference(id, session.defaultWorkspace, channel))) {
+          throw new Error('目标不属于当前工作区')
+        }
+        if (id) this.checkForeground(id, holder, args.foregroundRevision)
+        else if (channel && name === 'sa_subscribe') throw new Error('前台退订必须指定工单')
       }
-      const holder = this.resolveBoundForegroundHolder(session, channel)
-      if (id) this.checkForeground(id, holder, args.foregroundRevision)
-      else if (channel && name === 'sa_subscribe') throw new Error('前台退订必须指定工单')
     }
 
     if (name === decisionMemoryTool.name) {
@@ -3491,17 +3704,20 @@ export class CoordinatorServer {
       if (args.workspace !== undefined && args.workspace !== null && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
         throw new Error('工作目录 不能为空')
       }
-      let workspace = typeof args.workspace === 'string' && args.workspace.trim()
+      const explicitWorkspace = typeof args.workspace === 'string' && args.workspace.trim()
         ? args.workspace.trim()
-        : session.defaultWorkspace
+        : undefined
+      let workspace: string | undefined
       if (session.workspaceBound && session.defaultWorkspace) {
         if (args.allowAllWorkspaces === true) {
           throw new Error('当前工作区绑定会话禁止跨全工作区接管')
         }
-        if (workspace && this.domain.normalizeWorkspaceScope(workspace) !== session.defaultWorkspace) {
+        if (explicitWorkspace && this.domain.normalizeWorkspaceScope(explicitWorkspace) !== session.defaultWorkspace) {
           throw new Error('目标工作区与当前会话绑定目录不一致')
         }
         workspace = session.defaultWorkspace
+      } else {
+        workspace = explicitWorkspace ?? (args.allowAllWorkspaces === true || scope === 'ticket' ? undefined : session.defaultWorkspace)
       }
       const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
       const newModel = parseOptionalModel(args.newModel)
@@ -3641,27 +3857,40 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_resolve_attention') {
-      const ch = this.resolveSessionChannel(session, args)
       const attentionId = String(args.attentionId ?? '')
+      const resolveAtt = this.domain.store.getAttention(attentionId)
+      const isAmbiguous = resolveAtt?.assignmentId.startsWith('ambiguous-event:') ?? false
+      const ambigCaller = isAmbiguous ? this.resolveAmbiguousCallerIdentity(session, args) : undefined
+      const ch = isAmbiguous ? ambigCaller!.channel : this.resolveSessionChannel(session, args)
+      const holder = isAmbiguous ? ambigCaller!.channel : this.resolveBoundForegroundHolder(session, ch)
       const respond = this.nativeRequests.get(attentionId)
       if (!respond && this.domain.store.getDoc('native_request',attentionId)
           && this.domain.store.getAttention(attentionId)?.status === 'pending') {
         this.domain.expireAttention(attentionId)
         throw new Error('原生审批请求已失效')
       }
+      if (args.defer !== undefined && typeof args.defer !== 'boolean') {
+        throw new Error('defer 必须为布尔值')
+      }
       const decision = args.decision !== undefined
         ? parseTakeoverReviewConflictDecision(args.decision)
         : undefined
       const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
+      const targetTicketId = typeof args.targetTicketId === 'string' && args.targetTicketId.trim()
+        ? args.targetTicketId.trim().toUpperCase()
+        : undefined
       const resolved = this.domain.resolveAttention({
         native: !!respond,
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         attentionId,
         ...(typeof args.allow === 'boolean' ? { allow: args.allow } : {}),
+        ...(typeof args.defer === 'boolean' ? { defer: args.defer } : {}),
         ...(args.scope === 'once' ? { scope: 'once' as const } : {}),
         ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
         ...(decision !== undefined ? { decision } : {}),
-        ...(ch ? { callerChannel: ch } : {}),
+        ...(targetTicketId !== undefined ? { targetTicketId } : {}),
+        ...(holder ? { callerChannel: holder } : {}),
+        ...(ambigCaller?.workspace !== undefined ? { callerWorkspace: ambigCaller.workspace } : {}),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       })
       respond?.({allow:args.allow === true, ...(typeof args.reply === 'string' ? {reply:args.reply} : {})})

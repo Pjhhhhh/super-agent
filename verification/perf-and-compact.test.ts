@@ -576,7 +576,7 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
         clientSessionId: 'p7-router',
         threads: ['github:demo/repo#42'],
         message: '处理 PR #42',
-        tasks: [{ title: 'PR #42', instructions: 'fix PR', mode: 'write', role: 'worker' }],
+        tasks: [{ title: 'PR #42', instructions: 'fix PR', mode: 'live_read', role: 'worker' }],
       })
       const ticketId = subRes.result.structuredContent.tickets[0].id as string
       await coordinator.runDispatchTick()
@@ -656,6 +656,125 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
       const ctx = JSON.parse(hookFast.stdout).hookSpecificOutput?.additionalContext ?? ''
       assert.ok(ctx.includes('Fast Path 直通') && ctx.includes(ticketId))
       assert.ok((adapter.inspectSession(runningTicket.assignmentId!)?.deliveredInputs ?? []).some(d => d.text.includes('请加一段单元测试')))
+
+      const curLive = coordinator.domain.get(ticketId)!
+      adapter.markExited(curLive.assignmentId!)
+      await coordinator.domain.complete(ticketId, {
+        assignmentId: curLive.assignmentId!,
+        generation: curLive.generation,
+        requirementsVersion: curLive.requirementsVersion,
+        accepted: true,
+        summary: '只读示例完成，释放工作区以便写入测试',
+      }, adapter)
+
+      const writeSubRes = await callRouter(5, 'sa_submit', {
+        opId: 'p7-sub-write',
+        workspace,
+        surface: 'codex-cli',
+        clientSessionId: 'p7-router',
+        threads: ['github:demo/repo#43'],
+        message: '处理写入 PR #43',
+        tasks: [{ title: 'PR #43 Write', instructions: 'modify PR #43', mode: 'write', role: 'worker' }],
+      })
+      const writeTicketId = writeSubRes.result.structuredContent.tickets[0].id as string
+      await coordinator.runDispatchTick()
+      const writeRunning = coordinator.domain.get(writeTicketId)!
+      assert.equal(writeRunning.status, 'running')
+      assert.ok(writeRunning.assignmentId)
+
+      const writeExtRes = await fetch(`http://127.0.0.1:${coordinator.port}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({
+          opId: 'p7-write-ext-1',
+          source: 'github',
+          thread: 'github:demo/repo#43',
+          workspace,
+          text: '外部评论请求改写函数签名',
+          human: true,
+        }),
+      })
+      const writeExtJson = (await writeExtRes.json()) as { route: string; fanoutTicketIds: string[] }
+      assert.equal(writeExtJson.route, 'fast_path_direct')
+      assert.deepEqual(writeExtJson.fanoutTicketIds, [writeTicketId])
+      const { stdout: cliWriteOut } = await execFile(
+        CLI_BIN,
+        ['event', '--home', homeDir, '--source', 'github', '--thread', 'github:demo/repo#43', '--workspace', workspace, '--text', 'CLI 第二条写入外部评论'],
+        { encoding: 'utf8' },
+      )
+      assert.equal(JSON.parse(cliWriteOut).route, 'fast_path_direct')
+      assert.equal(
+        (adapter.inspectSession(writeRunning.assignmentId!)?.deliveredInputs ?? []).some(d => d.text.includes('外部评论请求改写函数签名')),
+        false,
+        '未审批外部事件绝不能直通写单 Worker',
+      )
+      const writePendingAtts = coordinator.domain.store.listAttentions(writeTicketId)
+        .filter(a => a.status === 'pending' && a.assignmentId.startsWith('event-approval:'))
+      assert.equal(writePendingAtts.length, 2)
+      const writeAtt1 = writePendingAtts[0]!
+      const writeAtt2 = writePendingAtts[1]!
+
+      const approveWrite1 = await callRouter(6, 'sa_resolve_attention', {
+        opId: 'p7-write-allow-1',
+        surface: 'codex-cli',
+        clientSessionId: 'p7-router',
+        attentionId: writeAtt1.id,
+        allow: true,
+        foregroundRevision: coordinator.domain.store.foregroundRevision(writeTicketId),
+      })
+      assert.ok(['pause_requested', 'queued', 'launching', 'running'].includes(approveWrite1.result.structuredContent.ticket.status))
+      await coordinator.runDispatchTick()
+      await coordinator.runDispatchTick()
+      const writeGen2 = coordinator.domain.get(writeTicketId)!
+      assert.equal(writeGen2.status, 'running')
+      assert.ok(adapter.inspectSession(writeGen2.assignmentId!)?.ctx.instructions.includes('外部评论请求改写函数签名'))
+      assert.equal(adapter.inspectSession(writeGen2.assignmentId!)?.ctx.instructions.includes('CLI 第二条写入外部评论'), false)
+
+      await callRouter(7, 'sa_resolve_attention', {
+        opId: 'p7-write-allow-2',
+        surface: 'codex-cli',
+        clientSessionId: 'p7-router',
+        attentionId: writeAtt2.id,
+        allow: true,
+        foregroundRevision: coordinator.domain.store.foregroundRevision(writeTicketId),
+      })
+      await coordinator.runDispatchTick()
+      assert.ok(
+        (adapter.inspectSession(writeGen2.assignmentId!)?.deliveredInputs ?? []).some(d => d.text.includes('CLI 第二条写入外部评论')),
+        '运行中批准的第二条外部事件必须送达写单 Worker',
+      )
+
+      const writeDynSub = await callRouter(8, 'sa_subscribe', {
+        opId: 'p7-write-dyn-sub',
+        surface: 'codex-cli',
+        clientSessionId: 'p7-router',
+        action: 'subscribe',
+        ticketId: writeTicketId,
+        thread: 'topic:write-ctx',
+        contextOnly: true,
+      })
+      assert.equal(writeDynSub.result.structuredContent.threadKey, 'topic:write-ctx')
+      const writeDynUnsub = await callRouter(9, 'sa_subscribe', {
+        opId: 'p7-write-dyn-unsub',
+        surface: 'codex-cli',
+        clientSessionId: 'p7-router',
+        action: 'unsubscribe',
+        ticketId: writeTicketId,
+        thread: 'topic:write-ctx',
+      })
+      assert.equal(writeDynUnsub.result.structuredContent.unsubscribed, true)
+
+      const hookWrite = await runHookInput(
+        ['--host', 'codex', '--event', 'UserPromptSubmit', '--home', homeDir],
+        {
+          session_id: 'p7-router',
+          prompt: `/t ${writeTicketId} 本地补充要求：补充类型检查`,
+          cwd: workspace,
+        },
+      )
+      assert.equal(hookWrite.code, 0)
+      await coordinator.runDispatchTick()
+      assert.ok((adapter.inspectSession(writeGen2.assignmentId!)?.deliveredInputs ?? []).some(d => d.text.includes('本地补充要求：补充类型检查')))
     } finally {
       await coordinator.stop()
     }
