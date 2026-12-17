@@ -40,6 +40,7 @@ import {
   saveAutoRoutePolicyFile,
   type DaemonBuildInfo,
 } from './paths.ts'
+import { normalizeWorkTitle } from './privacy-guard.ts'
 import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { SourcePoller } from './source-poller.ts'
@@ -1193,7 +1194,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const isNoWs = noWorkspace || (rawWorkspace !== undefined && isNoWorkspace(rawWorkspace.trim()))
     const workspace = isNoWs ? NO_WORKSPACE_SCOPE : (rawWorkspace ?? process.cwd())
     const message = parsed.flags.get('--message') ?? ''
-    const title = parsed.flags.get('--title') ?? message.slice(0, 48)
+    const title = normalizeWorkTitle(parsed.flags.get('--title'), message)
     const modeRaw = parsed.flags.get('--mode')
     const mode = parseAccessMode(modeRaw ?? (isNoWs ? 'live_read' : 'write'))
     if (isNoWs && mode !== 'live_read') {
@@ -1483,9 +1484,17 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return
     }
 
-    const inferredWorkspace = explicitScopeWorkspace
-      ?? (before.tickets ?? []).find(matchesScope)?.workspace
-      ?? normalizeWs(process.cwd())
+    const inferredWorkspaces = explicitScopeWorkspace
+      ? [explicitScopeWorkspace]
+      : (() => {
+          const unique = [...new Set(
+            (before.tickets ?? [])
+              .filter(matchesScope)
+              .map(t => (typeof t?.workspace === 'string' && t.workspace.trim() ? t.workspace.trim() : ''))
+              .filter(Boolean),
+          )]
+          return unique.length > 0 ? unique : [normalizeWs(process.cwd())]
+        })()
     const effectiveSurface: PoolKey = surface ?? 'codex-cli'
     const effectiveSessionId = sessionId || 'default'
 
@@ -1497,10 +1506,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }, timeoutSec * 1000)
 
     try {
-      await listenInbox({
+      await Promise.all(inferredWorkspaces.map(listenWorkspace => listenInbox({
         surface: effectiveSurface,
         clientSessionId: effectiveSessionId,
-        workspace: inferredWorkspace,
+        workspace: listenWorkspace,
         once: false,
         signal: controller.signal,
         connect: () => conn,
@@ -1521,7 +1530,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           }
           return { kind: 'stdout_sink', at: new Date().toISOString() }
         },
-      })
+      })))
     } finally {
       clearTimeout(timer)
     }

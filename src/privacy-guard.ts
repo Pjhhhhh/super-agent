@@ -42,3 +42,48 @@ export function assertNoSecrets(input: string, label: string, extraPatterns: rea
     throw new Error(`${label} 检测到敏感凭据或令牌（共 ${result.matchCount} 处），已阻止写入`)
   }
 }
+
+const INLINE_SECRET_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi,
+  /\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)/gi,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+]
+
+function redactDisplayText(input: string): string {
+  let text = scanAndRedactSecrets(input).redacted
+  for (const pattern of INLINE_SECRET_PATTERNS) {
+    const regex = new RegExp(pattern.source, pattern.flags)
+    text = text.replace(regex, '[REDACTED_SECRET]')
+  }
+  return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+}
+
+function collapseSpaces(input: string): string {
+  return input.replace(/\s+/g, ' ').trim()
+}
+
+export function sanitizeCompactSummary(input: string, maxChars = 160): string {
+  const cleaned = collapseSpaces(redactDisplayText(input))
+  if (!cleaned) return ''
+  return cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(1, maxChars - 1))}…` : cleaned
+}
+
+export function normalizeWorkTitle(rawTitle: string | undefined, fallbackText?: string): string {
+  const explicitRaw = typeof rawTitle === 'string' ? rawTitle : ''
+  if (explicitRaw.trim()) {
+    const cleaned = collapseSpaces(redactDisplayText(explicitRaw))
+    if (cleaned.length <= 80) return cleaned
+    const firstClause = cleaned.split(/[。！？；;\n]/)[0]?.trim() ?? ''
+    if (firstClause.length >= 10 && firstClause.length <= 80) return firstClause
+    return `${cleaned.slice(0, 79)}…`
+  }
+  const fallbackRaw = typeof fallbackText === 'string' ? fallbackText : ''
+  if (!fallbackRaw.trim()) return ''
+  const redacted = redactDisplayText(fallbackRaw)
+  const firstLine = redacted.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? ''
+  const stripped = firstLine.replace(/^(?:请帮我|请你|请|帮我|帮忙|麻烦帮我|麻烦)\s*/, '')
+  const clause = stripped.split(/[。！？；;]/)[0]?.trim() ?? stripped
+  const normalized = collapseSpaces(clause || stripped || firstLine)
+  if (!normalized) return ''
+  return normalized.length > 48 ? `${normalized.slice(0, 47)}…` : normalized
+}

@@ -19,6 +19,12 @@ export interface RelaySessionLike {
   readonly sseClients: Set<ServerResponse>
 }
 
+export interface DesktopNotificationEvent {
+  readonly title: string
+  readonly subtitle: string
+  readonly message: string
+}
+
 export interface HeartbeatOutboxItem {
   readonly id: string
   readonly ackId: string
@@ -26,6 +32,8 @@ export interface HeartbeatOutboxItem {
   readonly kind: OutboxRecord['kind']
   readonly ticketId: string | null
   readonly ticketIds?: readonly string[]
+  readonly title?: string | null
+  readonly workspace?: string
   readonly itemRefs?: readonly { readonly id: string; readonly ticketId: string | null; readonly kind: OutboxRecord['kind'] }[]
   readonly text: string
 }
@@ -67,6 +75,7 @@ export class OutboxRelay {
     readonly coalesceMs: number
     readonly listSessions: () => Iterable<RelaySessionLike>
     readonly notificationsEnabled: boolean
+    readonly desktopNotifier?: (event: DesktopNotificationEvent) => void
     readonly ackTimeoutMs?: number
   }) {
     this.ackTimeoutMs = options.ackTimeoutMs ?? 30_000
@@ -234,11 +243,17 @@ export class OutboxRelay {
     }
     const buildData = (session: RelaySessionLike, messages: readonly OutboxRecord[]) => ({
       text: formatCoalescedOutboxText(messages),
-      items: messages.map(m => ({
-        id: m.id, kind: m.kind,
-        ticketId: session.whenIdle && m.ticketId ? this.options.store.getTicketIndex(m.ticketId)?.id ?? m.ticketId : m.ticketId ?? null,
-        text: m.text,
-      })),
+      items: messages.map(m => {
+        const ticketRow = m.ticketId ? this.options.store.getTicketIndex(m.ticketId) : undefined
+        return {
+          id: m.id,
+          kind: m.kind,
+          ticketId: session.whenIdle && m.ticketId ? ticketRow?.id ?? m.ticketId : m.ticketId ?? null,
+          title: ticketRow?.title ?? null,
+          workspace: m.channel.address.workspace ?? scope.workspace,
+          text: m.text,
+        }
+      }),
     })
     const targets: Array<{ session: RelaySessionLike; client: ServerResponse; messages: OutboxRecord[] }> = []
     for (const session of [...sessions].reverse()) {
@@ -356,11 +371,32 @@ export class OutboxRelay {
     idByCoreId: ReadonlyMap<string, string>,
     workspace: string,
     delivery: 'explicit' | ServerResponse = 'explicit',
+    options?: {
+      readonly allowedTicketIds?: ReadonlySet<string>
+      readonly requireOwnedTicket?: boolean
+      readonly titleByTicketId?: ReadonlyMap<string, string>
+    },
   ): HeartbeatOutboxItem[] {
     if (!workspace) return []
-    const scope = { source: 'local:' + surface, thread: clientSessionId, workspace: outboxWorkspace(workspace) }
+    const normalizedWorkspace = outboxWorkspace(workspace)
+    const scope = { source: 'local:' + surface, thread: clientSessionId, workspace: normalizedWorkspace }
     this.clearChannelDebounce(scope)
-    const items = this.pending(scope)
+    let items = this.pending(scope)
+    if (options?.allowedTicketIds) {
+      items = items.filter(item => {
+        if (!item.ticketId) return !options.requireOwnedTicket
+        const publicId = idByCoreId.get(item.ticketId) ?? item.ticketId
+        if (options.allowedTicketIds!.has(item.ticketId) || options.allowedTicketIds!.has(publicId)) {
+          return true
+        }
+        if (options.requireOwnedTicket) return false
+        const ticketRow = this.options.store.getTicketIndex(item.ticketId) ?? this.options.store.getTicketIndex(publicId)
+        if (!ticketRow) return true
+        return ticketRow.surface === surface
+          && ticketRow.clientSessionId === clientSessionId
+          && outboxWorkspace(ticketRow.workspaceDir) === normalizedWorkspace
+      })
+    }
     if (!items.length) return []
     const ackId = this.reserve(scope, items, this.ackTimeoutMs, 'heartbeat')
     if (delivery !== 'explicit') {
@@ -368,13 +404,19 @@ export class OutboxRelay {
       delivery.once('close', () => this.release(ackId, 'stream_closed'))
     }
     if (items.length <= MAX_INLINE_HEARTBEAT_ITEMS) {
-      return items.map(item => ({
-        id: item.id,
-        ackId,
-        kind: item.kind,
-        ticketId: item.ticketId ? (idByCoreId.get(item.ticketId) ?? item.ticketId) : null,
-        text: truncateText(item.text, 260),
-      }))
+      return items.map(item => {
+        const ticketId = item.ticketId ? (idByCoreId.get(item.ticketId) ?? item.ticketId) : null
+        const title = ticketId ? (options?.titleByTicketId?.get(ticketId) ?? this.options.store.getTicketIndex(ticketId)?.title ?? null) : null
+        return {
+          id: item.id,
+          ackId,
+          kind: item.kind,
+          ticketId,
+          ...(title ? { title } : {}),
+          workspace: normalizedWorkspace,
+          text: truncateText(item.text, 260),
+        }
+      })
     }
     const itemRefs = items.map(m => ({
       id: m.id,
@@ -387,6 +429,7 @@ export class OutboxRelay {
       ackId,
       ids: items.map(m => m.id),
       ticketIds,
+      workspace: normalizedWorkspace,
       itemRefs,
       kind: 'reply',
       ticketId: null,
@@ -425,8 +468,14 @@ export class OutboxRelay {
 
   notifyDesktop(title: string, subtitle: string, message: string): void {
     if (!this.options.notificationsEnabled) return
-    if (process.platform !== 'darwin') return
     if (process.env.SA_DISABLE_NOTIFICATIONS === '1') return
+    if (this.options.desktopNotifier) {
+      try {
+        this.options.desktopNotifier({ title, subtitle, message })
+      } catch {}
+      return
+    }
+    if (process.platform !== 'darwin') return
     try {
       execFile(
         'osascript',

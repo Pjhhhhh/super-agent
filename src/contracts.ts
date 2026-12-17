@@ -632,6 +632,7 @@ export interface TicketSummaryView {
   readonly originSurface?: SurfaceKey
   readonly poolKey: PoolKey
   readonly clientSessionId: string
+  readonly foregroundRevision?: number
   readonly repoCommonDir: string
   readonly workspace: string
   readonly isolateWorktree: boolean

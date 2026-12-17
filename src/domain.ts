@@ -102,7 +102,7 @@ import {
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
 import { selectRoleModel } from './model-router.ts'
-import { scanAndRedactSecrets } from './privacy-guard.ts'
+import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
 import {
   buildAdmissionKey,
   getActiveCooldown,
@@ -1415,8 +1415,9 @@ export class Domain {
     readonly blocked: string | null
     readonly workspaceWriter: string | null
     readonly tokenUsage: TokenUsageSummary | null
+    readonly foregroundRevision: number
   }): TicketSummaryView {
-    const { row, handle, attention, blocked, workspaceWriter, tokenUsage } = params
+    const { row, handle, attention, blocked, workspaceWriter, tokenUsage, foregroundRevision } = params
     const status: TicketStatus = blocked ? 'waiting' : row.status
     const assignmentView = handle ? this.toAssignmentView(handle) : null
     const ticketAdmission = !assignmentView && row.status === 'queued'
@@ -1472,6 +1473,7 @@ export class Domain {
       originSurface: meta.originSurface ?? row.surface,
       poolKey: row.poolKey,
       clientSessionId,
+      foregroundRevision,
       repoCommonDir: row.repoCommonDir,
       workspace: row.workspaceDir,
       isolateWorktree: row.isolateWorktree,
@@ -1556,6 +1558,7 @@ export class Domain {
     const meta = getTicketMeta(this.store, row.id)
     const base = this.buildTicketSummaryView({
       row, handle, attention, blocked, workspaceWriter, tokenUsage,
+      foregroundRevision: this.store.foregroundRevision(row.id),
     })
     return {
       ...base,
@@ -1676,6 +1679,7 @@ export class Domain {
     }
     const rowById = new Map<string, TicketIndexRow | undefined>()
     for (const r of rows) rowById.set(r.id, r)
+    const revisions = this.store.foregroundRevisions()
 
     return rows.map(row => {
       const handle = row.activeAssignmentId ? handleByAssignmentId.get(row.activeAssignmentId) : undefined
@@ -1688,6 +1692,7 @@ export class Domain {
       const tokenUsage = aggregateTokenUsage(ticketHandles.map(item => item.tokenUsage))
       const base = this.buildTicketSummaryView({
         row, handle, attention, blocked, workspaceWriter, tokenUsage,
+        foregroundRevision: revisions.get(row.id) ?? 0,
       })
       if (!includeInstructions) return base
       const instructions = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
@@ -1999,8 +2004,9 @@ export class Domain {
     const aliases = new Map<string, string>()
     const noWorkspace = isNoWorkspace(workspaceDir)
     const parsedTasks = tasks.map((task, index) => {
-      requiredText(task.title, '工单标题')
       requiredText(task.instructions, '工单要求')
+      const normalizedTitle = normalizeWorkTitle(task.title, task.instructions)
+      requiredText(normalizedTitle, '工单标题')
       const accessMode = parseAccessMode(task.mode)
       const requestedRole = parseAgentRole(task.role)
       const role: AgentRole = precheck ? 'reviewer' : requestedRole
@@ -2043,6 +2049,7 @@ export class Domain {
       }
       const rawDependencies: string[] = deps ? [...deps] : []
       return {
+        normalizedTitle,
         task,
         accessMode,
         role,
@@ -2110,7 +2117,7 @@ export class Domain {
       const decision = this.engine.decide(assessment?.triggerId ?? trigger.id, {
         ...(assessment ? {evalId: assessment.evalId} : {}),
         kind: 'accept',
-        title: entry.task.title,
+        title: entry.normalizedTitle,
         scope: entry.accessMode,
         reason: human ? '用户明确派工' : precheck ? '本机事件预查' : '后台事件评估',
         ...(!human ? { rules: ['local-precheck'] } : {}),
@@ -2128,7 +2135,7 @@ export class Domain {
         repoCommonDir,
         workspaceDir,
         isolateWorktree: entry.isolateWorktree,
-        title: entry.task.title,
+        title: entry.normalizedTitle,
         role: entry.role,
         accessMode: entry.accessMode,
         gitDeliveryMode: entry.gitDeliveryMode,
@@ -2374,8 +2381,9 @@ export class Domain {
   }): TicketView {
     requiredText(input.opId, '操作编号')
     requiredText(input.parentTicketId, '父工单编号')
-    requiredText(input.title, '子工单标题')
     requiredText(input.instructions, '子工单要求')
+    const normalizedTitle = normalizeWorkTitle(input.title, input.instructions)
+    requiredText(normalizedTitle, '子工单标题')
     const parentRow = this.requireTicket(input.parentTicketId)
     if (this.isMigrationFrozen(parentRow.id)) {
       throw new Error(`工单 ${parentRow.id} 正在执行体系迁移中，冻结期间禁止旧代派生子工单`)
@@ -2426,7 +2434,7 @@ export class Domain {
         eventId,
         origin: { kind: 'user' },
         tasks: [{
-          title: input.title,
+          title: normalizedTitle,
           instructions: input.instructions,
           mode: accessMode,
           role,
