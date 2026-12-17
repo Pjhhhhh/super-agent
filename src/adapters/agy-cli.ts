@@ -4,9 +4,7 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
 import {
-  extractWorkerInputTags,
   formatWorkerInputEnvelope,
-  inspectWorkerInputIdentityDetail,
   isNoWorkspace,
   parseTokenUsage,
   type AccessMode,
@@ -25,6 +23,7 @@ import {
   type WorkerHandle,
   type WorkerInput,
 } from '../contracts.ts'
+import { evaluateHostInputHistory } from '../input-evidence.ts'
 import type { SuperAgentPaths } from '../paths.ts'
 import { readAgyTranscriptUsage } from './agy-transcript.ts'
 
@@ -1318,16 +1317,11 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         try { closeSync(fd) } catch {}
       }
     }
-    const needle = input.text.trim()
-    if (!needle && !input.id) return 'unknown'
     const lines = raw.split('\n')
     if (truncated) lines.shift()
     let corruptedLines = 0
-    let sawUntaggedSameText = false
-    let sawCorrupted = false
-    let sawLegacyAmbiguous = false
     let sawTruncatedUserInput = false
-    let matchedCount = 0
+    const blocks: string[] = []
     for (const line of lines) {
       if (!line.trim()) continue
       let parsed: unknown
@@ -1344,26 +1338,20 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         continue
       }
       for (const block of entry.blocks) {
-        if (!block) continue
-        const detail = inspectWorkerInputIdentityDetail(block, input, handle, { frameDelimiters: ['\n\n'] })
-        if (detail === 'corrupted') sawCorrupted = true
-        else if (detail === 'legacy_ambiguous') sawLegacyAmbiguous = true
-        else if (detail === 'match') matchedCount++
-        else if (extractWorkerInputTags(block).length === 0 && needle && block.includes(needle)) {
-          sawUntaggedSameText = true
-        }
+        if (block) blocks.push(block)
       }
     }
-    if (sawCorrupted) return 'unknown'
-    if (matchedCount > 0) return 'found'
-    if (sawLegacyAmbiguous) return 'unknown'
-    if (truncated || sawTruncatedUserInput || corruptedLines > 0) return 'unknown'
-    if (input.sentAt) {
-      const sentMs = Date.parse(input.sentAt)
-      if (Number.isFinite(sentMs) && mtimeMs + 50 < sentMs) return 'unknown'
-    }
-    if (sawUntaggedSameText) return 'unknown'
-    return 'missing'
+    return evaluateHostInputHistory(
+      {
+        blocks,
+        frameDelimiters: ['\n\n'],
+        truncated: truncated || sawTruncatedUserInput,
+        corruptedLines,
+        historyMtimeMs: mtimeMs,
+      },
+      input,
+      handle,
+    )
   }
 
   collectMissedResult(

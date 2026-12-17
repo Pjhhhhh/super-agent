@@ -8,6 +8,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import {
   DEFAULT_HOST_ROUTING_SETTINGS,
+  evaluateHostInputHistory,
   extractWorkerInputTags,
   formatWorkerInputEnvelope,
   inspectWorkerInputIdentity,
@@ -2886,7 +2887,14 @@ test('T21-22-23-R2 (P0-1): 多义事件与普通路由严禁跨工作区投递�
         attentionId: ambigAtt.id,
         allow: true,
         targetTicketId: tB.id,
+        callerChannel: { surface: 'agy-cli', clientSessionId: 'win-a' },
       }), /工作区/)
+      assert.throws(() => coord.domain.resolveAttention({
+        opId: 'p01-domain-missing-caller',
+        attentionId: ambigAtt.id,
+        allow: true,
+        targetTicketId: tA.id,
+      }), /窗口身份/)
       assert.equal(coord.domain.pendingInputs(tB.id).length, 0)
       assert.equal(coord.domain.store.getAttention(ambigAtt.id)!.status, 'pending')
       coord.domain.store.saveDoc('ambiguous_event', cleanSameId, origDoc)
@@ -3179,6 +3187,7 @@ test('T22-23-R2 (P1-4): 多义事件前台抢先认领后旧审批同步失效�
         attentionId: routeFirstAtt.id,
         allow: true,
         targetTicketId: t2.id,
+        callerChannel: { surface: 'agy-cli', clientSessionId: 'win-p14' },
       })
       assert.throws(() => coord.domain.submit({
         opId: 'p14-fg-after-route',
@@ -4740,6 +4749,1007 @@ test('T22-R3-3: 面板候选按钮与分持/版本感知 mutate + 真实 CLI app
       panel.root.byAttr('data-attention-id', attDismissPanel.id)[0]!.byAttr('data-action', 'dismiss')[0]!.fire('click')
       await panel.settle()
       assert.equal(coord.domain.store.getAttention(attDismissPanel.id)!.status, 'resolved')
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('T25-R4-1: 复现并验证 Astra 四类截断/失步场景在丢 ACK 后连续两次重启恢复的逐条状态与零误重发', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo-t25-r4')
+    mkdirSync(repo, { recursive: true })
+    const dbPath = join(dir, 'state-t25-r4.sqlite')
+    const agyHome = join(dir, 'agy-home')
+    const brainDir = join(agyHome, '.gemini', 'antigravity-cli', 'brain')
+    mkdirSync(brainDir, { recursive: true })
+    const agyAdapter = new AgyCliAdapter({ paths: resolvePaths({ homeDir: agyHome }), transcriptBrainDir: brainDir })
+
+    const writeTicketLog = (sid: string, content: string) => {
+      const logDir = join(brainDir, sid, '.system_generated', 'logs')
+      mkdirSync(logDir, { recursive: true })
+      const p = join(logDir, 'transcript.jsonl')
+      writeFileSync(p, JSON.stringify({ step_index: 1, type: 'USER_INPUT', content }) + '\n', 'utf8')
+      const fut = new Date(Date.now() + 60_000)
+      utimesSync(p, fut, fut)
+    }
+
+    const formatLegacyEnvelope = (item: WorkerInput, h: WorkerHandle) =>
+      `[sa-input id=${item.id} attempt=${item.attemptId} assignment=${item.assignmentId ?? h.assignmentId} gen=${item.generation ?? h.generation}]\n[${item.kind} ${item.ref}] ${item.text}`
+
+    const sends: Record<string, WorkerInput[][]> = {}
+    const capturedFirstBatch: Record<string, WorkerInput[]> = {}
+    const makeAdapter = (
+      mode: 'launch' | 'crash' | 'resume',
+      corruptor?: (sid: string, h: WorkerHandle, batch: readonly WorkerInput[]) => string | null,
+    ): HostWorkerAdapter => ({
+      adapter: 'agy-cli',
+      async startAssignment(ctx) {
+        return {
+          adapter: 'agy-cli',
+          assignmentId: ctx.assignmentId,
+          generation: ctx.generation,
+          hostSessionId: `agy-r4-${ctx.ticketId}`,
+          hostTurnId: 'turn-init',
+        }
+      },
+      async deliverInput(h, batch) {
+        const sid = h.hostSessionId
+        if (!sends[sid]) sends[sid] = []
+        sends[sid]!.push(batch.map(item => ({ ...item })))
+        if (mode === 'crash') {
+          capturedFirstBatch[sid] = batch.map(item => ({ ...item }))
+          const content = corruptor ? corruptor(sid, h, batch) : null
+          if (content !== null) writeTicketLog(sid, content)
+          throw new Error('simulated crash before ack')
+        }
+        const body = batch.map(item => formatWorkerInputEnvelope(item, h)).join('\n\n')
+        writeTicketLog(sid, body)
+        return { attemptId: batch[0]!.attemptId, accepted: true, hostTurnId: 'turn-ok' }
+      },
+      async requestStop() {},
+      async confirmQuiescence() { return { quiescent: false } },
+      checkInputInHistory(h, inp) {
+        return agyAdapter.checkInputInHistory(h, inp)
+      },
+    })
+
+    const d1 = new Domain({ dbPath, settings: makeSettings(10) })
+    let d1Closed = false
+    const ids: Record<string, string> = {}
+    const origAttempts: Record<string, string[]> = {}
+    try {
+      for (const keyName of ['sceneA', 'sceneB', 'sceneC', 'sceneD1', 'sceneD2', 'controlMissing']) {
+        const [tk] = d1.submit({
+          opId: `r4-sub-${keyName}`,
+          workspace: repo,
+          channel: { surface: 'agy-cli', clientSessionId: 'win-r4' },
+          message: `场景 ${keyName}`,
+          tasks: [{ title: keyName, instructions: 'read', mode: 'live_read', role: 'worker' }],
+        })
+        ids[keyName] = tk.id
+      }
+      await d1.dispatchLaunches({ 'agy-cli': makeAdapter('launch') })
+
+      d1.follow({ opId: 'r4-a-1', id: ids.sceneA!, text: 'SCENE_A_FIRST' })
+      d1.follow({ opId: 'r4-a-2', id: ids.sceneA!, text: 'SCENE_A_SECOND' })
+      d1.follow({ opId: 'r4-b-1', id: ids.sceneB!, text: 'SCENE_B_FIRST' })
+      d1.follow({ opId: 'r4-b-2', id: ids.sceneB!, text: 'SCENE_B_SECOND' })
+      d1.follow({ opId: 'r4-c-1', id: ids.sceneC!, text: 'SCENE_C_FIRST' })
+      d1.follow({ opId: 'r4-c-2', id: ids.sceneC!, text: 'SCENE_C_SECOND' })
+      d1.follow({ opId: 'r4-d1-1', id: ids.sceneD1!, text: 'SCENE_D1_FIRST' })
+      d1.follow({ opId: 'r4-d1-2', id: ids.sceneD1!, text: 'SCENE_D1_MID' })
+      d1.follow({ opId: 'r4-d1-3', id: ids.sceneD1!, text: 'SCENE_D1_THIRD' })
+      d1.follow({ opId: 'r4-d2-1', id: ids.sceneD2!, text: 'SCENE_D2_FIRST' })
+      d1.follow({ opId: 'r4-d2-2', id: ids.sceneD2!, text: 'SCENE_D2_MID' })
+      d1.follow({ opId: 'r4-d2-3', id: ids.sceneD2!, text: 'SCENE_D2_THIRD' })
+      d1.follow({ opId: 'r4-m-1', id: ids.controlMissing!, text: 'CONTROL_MISSING_ONE' })
+
+      const crashAdapter = makeAdapter('crash', (sid, h, batch) => {
+        if (sid === `agy-r4-${ids.sceneA}`) {
+          const env1 = formatWorkerInputEnvelope(batch[0]!, h)
+          const cutId = batch[1]!.id.slice(0, Math.max(2, batch[1]!.id.length - 4))
+          return `${env1}\n\n[sa-input id=${cutId}`
+        }
+        if (sid === `agy-r4-${ids.sceneB}`) {
+          const env1 = formatWorkerInputEnvelope(batch[0]!, h)
+          const b2 = batch[1]!
+          const assign = b2.assignmentId ?? h.assignmentId
+          const cutAssign = assign.slice(0, Math.max(4, assign.length - 4))
+          return `${env1}\n\n[sa-input id=${b2.id} attempt=${b2.attemptId} len=${b2.text.length} assignment=${cutAssign}`
+        }
+        if (sid === `agy-r4-${ids.sceneC}`) {
+          return `${formatLegacyEnvelope(batch[0]!, h)}\n\n[sa-inp`
+        }
+        if (sid === `agy-r4-${ids.sceneD1}`) {
+          const env1 = formatWorkerInputEnvelope(batch[0]!, h)
+          const env2Bad = formatWorkerInputEnvelope(batch[1]!, h).replace(/len=\d+/, 'len=20')
+          const env3 = formatWorkerInputEnvelope(batch[2]!, h)
+          return `${env1}\n\n${env2Bad}\n\n${env3}`
+        }
+        if (sid === `agy-r4-${ids.sceneD2}`) {
+          const env1 = formatWorkerInputEnvelope(batch[0]!, h)
+          const env2 = formatWorkerInputEnvelope(batch[1]!, h)
+          return `${env1}\n\n${env2}\n\n[sa-inp`
+        }
+        if (sid === `agy-r4-${ids.controlMissing}`) {
+          const unrelated: WorkerInput = {
+            id: 'in-unrelated-legacy',
+            attemptId: 'att-unrelated',
+            kind: 'follow',
+            ref: 'event:unrel',
+            text: '无关旧历史记录',
+            assignmentId: h.assignmentId,
+            generation: h.generation,
+          }
+          return formatLegacyEnvelope(unrelated, h)
+        }
+        return null
+      })
+
+      const readStoredDeliveries = (dom: Domain, tid: string) =>
+        dom.store.getDoc<Array<{ inputId: string; state: string; inFlightAttemptId?: string | null }>>('input_delivery', tid) ?? []
+
+      await d1.dispatchDeliveries({ 'agy-cli': crashAdapter })
+      for (const [k, tid] of Object.entries(ids)) {
+        const deliveries = readStoredDeliveries(d1, tid)
+        origAttempts[k] = deliveries.map(d => d.inFlightAttemptId ?? '')
+        assert.equal(origAttempts[k]!.length > 0 && origAttempts[k]!.every(Boolean), true, `${k} 崩溃前每条都应有 inFlightAttemptId`)
+      }
+      d1.close()
+      d1Closed = true
+
+      for (const round of [1, 2] as const) {
+        const dNext = new Domain({ dbPath, settings: makeSettings(10) })
+        const freshAgy = new AgyCliAdapter({ paths: resolvePaths({ homeDir: agyHome }), transcriptBrainDir: brainDir })
+        try {
+          const checkWithFresh = (keyName: string) => {
+            const tid = ids[keyName]!
+            const sid = `agy-r4-${tid}`
+            const row = dNext.get(tid)!
+            const h: WorkerHandle = {
+              adapter: 'agy-cli',
+              assignmentId: row.assignmentId!,
+              generation: row.generation,
+              hostSessionId: sid,
+              hostTurnId: 'turn-init',
+            }
+            return capturedFirstBatch[sid]!.map(inp => freshAgy.checkInputInHistory(h, inp))
+          }
+          if (round === 1) {
+            assert.deepEqual(checkWithFresh('sceneA'), ['found', 'unknown'], '场景 A 历史判定应为 found/unknown')
+            assert.deepEqual(checkWithFresh('sceneB'), ['found', 'unknown'], '场景 B 历史判定应为 found/unknown')
+            assert.deepEqual(checkWithFresh('sceneC'), ['unknown', 'unknown'], '场景 C 旧无 len 后截断前缀应为 unknown/unknown')
+            assert.deepEqual(checkWithFresh('sceneD1'), ['found', 'unknown', 'unknown'], '场景 D1 中间 len=20 失步应为 found/unknown/unknown')
+            assert.deepEqual(checkWithFresh('sceneD2'), ['found', 'found', 'unknown'], '场景 D2 末帧截断前缀应为 found/found/unknown')
+            assert.deepEqual(checkWithFresh('controlMissing'), ['missing'], '对照组可靠缺失应为 missing')
+          }
+
+          const resumeAdapter: HostWorkerAdapter = {
+            ...makeAdapter('resume'),
+            checkInputInHistory(h, inp) {
+              return freshAgy.checkInputInHistory(h, inp)
+            },
+          }
+          await dNext.reconcileStartup({ 'agy-cli': resumeAdapter })
+          await dNext.dispatchDeliveries({ 'agy-cli': resumeAdapter })
+
+          for (const [keyName, expectedStates, expectedAttempts] of [
+            ['sceneA', ['in_history', 'unknown'], [null, origAttempts.sceneA![1]!]],
+            ['sceneB', ['in_history', 'unknown'], [null, origAttempts.sceneB![1]!]],
+            ['sceneC', ['unknown', 'unknown'], [origAttempts.sceneC![0]!, origAttempts.sceneC![1]!]],
+            ['sceneD1', ['in_history', 'unknown', 'unknown'], [null, origAttempts.sceneD1![1]!, origAttempts.sceneD1![2]!]],
+            ['sceneD2', ['in_history', 'in_history', 'unknown'], [null, null, origAttempts.sceneD2![2]!]],
+          ] as const) {
+            const tid = ids[keyName]!
+            const sid = `agy-r4-${tid}`
+            const view = dNext.get(tid)!
+            const ledger = readStoredDeliveries(dNext, tid)
+            assert.equal(sends[sid]!.length, 1, `第 ${round} 轮 ${keyName} 绝不能重复发送`)
+            assert.equal(view.status, 'needs_reconcile', `第 ${round} 轮 ${keyName} 必须保持 needs_reconcile`)
+            assert.deepEqual(
+              ledger.map(d => d.state),
+              expectedStates,
+              `第 ${round} 轮 ${keyName} 逐条投递状态不符`,
+            )
+            assert.deepEqual(
+              ledger.map(d => d.inFlightAttemptId ?? null),
+              expectedAttempts,
+              `第 ${round} 轮 ${keyName} 逐条 inFlightAttemptId 不得误清除`,
+            )
+          }
+
+          const ctrlSid = `agy-r4-${ids.controlMissing}`
+          const ctrlView = dNext.get(ids.controlMissing!)!
+          const ctrlLedger = readStoredDeliveries(dNext, ids.controlMissing!)
+          assert.equal(sends[ctrlSid]!.length, 2, `第 ${round} 轮对照组可靠 missing 应累计仅补发一次（共 2 次）`)
+          assert.deepEqual(ctrlLedger.map(d => d.state), ['host_accepted'])
+          assert.deepEqual(ctrlLedger.map(d => d.inFlightAttemptId ?? null), [null])
+          assert.equal(ctrlView.status, 'running')
+        } finally {
+          dNext.close()
+        }
+      }
+    } finally {
+      if (!d1Closed) d1.close()
+    }
+  })
+})
+
+test('T25-R4-2: 生成式属性测试遍历单/双/三帧新旧混合的 UTF-8 字节与解码字符全部截断点及长度扰动', async () => {
+  await withTempDir(async dir => {
+    const handle: WorkerHandle = {
+      adapter: 'agy-cli',
+      assignmentId: 'assignment:prop25:0',
+      generation: 1,
+      hostSessionId: 'agy-prop-25',
+      hostTurnId: 'turn-prop',
+    }
+    const mkInput = (id: string, text: string, extra?: Partial<WorkerInput>): WorkerInput => ({
+      id,
+      attemptId: `att-${id}`,
+      kind: 'follow',
+      ref: `event:${id}`,
+      text,
+      assignmentId: handle.assignmentId,
+      generation: 1,
+      sentAt: '2026-12-16T00:00:00.000Z',
+      ...extra,
+    })
+    const legacyFmt = (item: WorkerInput) =>
+      `[sa-input id=${item.id} attempt=${item.attemptId} assignment=${item.assignmentId ?? handle.assignmentId} gen=${item.generation ?? handle.generation}]\n[${item.kind} ${item.ref}] ${item.text}`
+
+    const quotedChild = mkInput('in-nested-quoted', '正文内被引用🚀')
+    const quotedChildEnv = formatWorkerInputEnvelope(quotedChild, handle)
+    const f0 = mkInput('in-prop-01', '中文首帧🚀\n含换行')
+    const f1 = mkInput('in-prop-02', `引用如下：\n\n${quotedChildEnv}`)
+    const f2 = mkInput('in-len-03', '末帧🎯确认')
+    const unrelated = mkInput('in-prop-unrelated', '完全无关的新追问')
+    const wrongGen = mkInput('in-prop-01', f0.text, { generation: 2 })
+    const gen10 = mkInput('in-prop-01', f0.text, { generation: 10 })
+    const wrongAssign = mkInput('in-prop-01', f0.text, { assignmentId: 'assignment:other99:0' })
+    const retry0 = mkInput('in-prop-01', f0.text, { attemptId: 'att-retry-99' })
+    const empty0 = mkInput('in-empty-0', '')
+    const nonEmpty1 = mkInput('in-nonempty-1', '非空🚀')
+
+    assert.ok(formatWorkerInputEnvelope(f0, handle).includes(`len=${f0.text.length}`), 'len 必须沿用 JS 字符串长度')
+    assert.ok(Buffer.byteLength(f0.text, 'utf8') > f0.text.length, '测试样本需保证 UTF-8 字节长大于 JS 字符串长度')
+
+    const endsBrokenUtf = (s: string) => {
+      if (!s) return false
+      if (s.endsWith('\uFFFD')) return true
+      const c = s.charCodeAt(s.length - 1)
+      return c >= 0xd800 && c <= 0xdbff
+    }
+
+    const combos: ReadonlyArray<{
+      readonly label: string
+      readonly items: readonly WorkerInput[]
+      readonly formats: readonly ('new' | 'legacy')[]
+      readonly delim: '\n\n' | '\n'
+      readonly delimiters: readonly ('\n\n' | '\n')[]
+    }> = [
+      { label: '1-new-agy', items: [f0], formats: ['new'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '1-legacy-agy', items: [f0], formats: ['legacy'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '1-nested-new-agy', items: [f1], formats: ['new'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '2-new-new-agy', items: [f0, f1], formats: ['new', 'new'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '2-empty-new-agy', items: [empty0, nonEmpty1], formats: ['new', 'new'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '2-legacy-legacy-agy', items: [f0, f2], formats: ['legacy', 'legacy'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '2-new-legacy-agy', items: [f0, f2], formats: ['new', 'legacy'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '2-legacy-new-agy', items: [f0, f2], formats: ['legacy', 'new'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '2-new-new-codex-nl', items: [f0, f2], formats: ['new', 'new'], delim: '\n', delimiters: ['\n\n', '\n'] },
+      { label: '3-new-new-new-agy', items: [f0, f1, f2], formats: ['new', 'new', 'new'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '3-legacy-legacy-legacy-agy', items: [f0, f1, f2], formats: ['legacy', 'legacy', 'legacy'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '3-new-legacy-new-agy', items: [f0, f1, f2], formats: ['new', 'legacy', 'new'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '3-legacy-new-legacy-agy', items: [f0, f1, f2], formats: ['legacy', 'new', 'legacy'], delim: '\n\n', delimiters: ['\n\n'] },
+      { label: '3-new-new-legacy-codex', items: [f0, f1, f2], formats: ['new', 'new', 'legacy'], delim: '\n', delimiters: ['\n\n', '\n'] },
+    ]
+
+    let totalEvaluations = 0
+    for (const combo of combos) {
+      const rawFrames = combo.items.map((item, idx) => (
+        combo.formats[idx] === 'new' ? formatWorkerInputEnvelope(item, handle) : legacyFmt(item)
+      ))
+      const full = rawFrames.join(combo.delim)
+      const layouts: Array<{ start: number; end: number; bodyStart: number; raw: string; fmt: 'new' | 'legacy'; item: WorkerInput }> = []
+      let cursor = 0
+      for (let k = 0; k < rawFrames.length; k += 1) {
+        const raw = rawFrames[k]!
+        const line1End = raw.indexOf('\n')
+        const line2EndBracket = raw.indexOf('] ', line1End + 1)
+        layouts.push({
+          start: cursor,
+          end: cursor + raw.length,
+          bodyStart: cursor + line2EndBracket + 2,
+          raw,
+          fmt: combo.formats[k]!,
+          item: combo.items[k]!,
+        })
+        cursor += raw.length + combo.delim.length
+      }
+
+      const verifyCut = (obs: string, mode: string, cutPoint: number) => {
+        const evalOne = (inp: WorkerInput) => evaluateHostInputHistory(
+          { blocks: obs ? [obs] : [], frameDelimiters: combo.delimiters },
+          inp,
+          handle,
+        )
+        const brokenEnd = endsBrokenUtf(obs)
+        const intactNew = new Set<number>()
+        for (let k = 0; k < layouts.length; k += 1) {
+          const lay = layouts[k]!
+          if (lay.fmt !== 'new') break
+          if (obs.length < lay.end || obs.slice(lay.start, lay.end) !== lay.raw) break
+          const rem = obs.slice(lay.end)
+          const boundaryTarget = `${combo.delim}[sa-input`
+          const validBoundary = rem === ''
+            || rem.startsWith(boundaryTarget)
+            || (rem.length < boundaryTarget.length && boundaryTarget.startsWith(rem))
+          if (!validBoundary) break
+          intactNew.add(k)
+        }
+
+        const firstLegacyIdx = combo.formats.indexOf('legacy')
+        for (let k = 0; k < layouts.length; k += 1) {
+          const lay = layouts[k]!
+          const verdict = evalOne(lay.item)
+          totalEvaluations += 1
+          const ctx = `${combo.label} ${mode}@${cutPoint} frame#${k}`
+
+          if (obs === '') {
+            assert.equal(verdict, 'missing', `${ctx}: 空块应为 missing`)
+            continue
+          }
+          if (obs === full) {
+            if (firstLegacyIdx === -1 || k <= firstLegacyIdx) {
+              assert.equal(verdict, 'found', `${ctx}: 完整帧应为 found`)
+            } else {
+              assert.equal(verdict, 'unknown', `${ctx}: 首个旧无 len 帧之后应保守 unknown`)
+            }
+            continue
+          }
+          if (intactNew.has(k)) {
+            assert.equal(verdict, 'found', `${ctx}: 完整带 len 前帧不得被后续截断破坏`)
+            continue
+          }
+          const exactPresent = obs.length >= lay.end && obs.slice(lay.start, lay.end) === lay.raw
+          if (!exactPresent) {
+            assert.notEqual(verdict, 'found', `${ctx}: 未完整落盘帧绝不能判 found`)
+          }
+          if (obs.length > 0 && obs.length < '[sa-input'.length) {
+            assert.equal(verdict, 'unknown', `${ctx}: 段首残缺 [sa-input 前缀必须 unknown`)
+            continue
+          }
+          if (obs.length > lay.start && obs.length < lay.bodyStart) {
+            assert.equal(verdict, 'unknown', `${ctx}: 帧头或二行信封截断必须 unknown`)
+          }
+          if (obs.length >= lay.bodyStart && obs.length < lay.end) {
+            assert.equal(verdict, 'unknown', `${ctx}: 帧正文截断必须 unknown`)
+          }
+          if (obs.length === lay.end && !exactPresent) {
+            assert.equal(verdict, 'unknown', `${ctx}: 末尾 UTF-8 破损字节碰撞同长时必须 unknown`)
+          }
+          const exactCutAtPrevEnd = layouts.findIndex(
+            (prev, idx) => idx < k && obs.length === prev.end && obs === full.slice(0, prev.end),
+          )
+          if (exactCutAtPrevEnd >= 0 && (firstLegacyIdx === -1 || exactCutAtPrevEnd <= firstLegacyIdx) && !brokenEnd) {
+            assert.equal(verdict, 'missing', `${ctx}: 合法完整前帧单独存在不能证明还有下一帧`)
+            continue
+          }
+          const prevLay = k > 0 ? layouts[k - 1]! : null
+          const cutInPrevDelimOrPrefix = prevLay !== null
+            && obs.length > prevLay.end
+            && obs.length <= lay.start + '[sa-input'.length
+          if (cutInPrevDelimOrPrefix) {
+            assert.equal(verdict, 'unknown', `${ctx}: 前帧分隔符或 [sa-input 前缀截断必须 unknown`)
+          }
+          const cutInsideAnyEarlierNew = layouts.some(
+            (earlier, idx) => idx < k
+              && earlier.fmt === 'new'
+              && obs.length > earlier.start
+              && (obs.length < earlier.end || (obs.length === earlier.end && obs.slice(earlier.start, earlier.end) !== earlier.raw)),
+          )
+          if (cutInsideAnyEarlierNew) {
+            assert.equal(verdict, 'unknown', `${ctx}: 前置带 len 帧截断时后续帧必须 unknown`)
+          }
+          const cutInsideAnyEarlierHeader = layouts.some(
+            (earlier, idx) => idx < k && obs.length > earlier.start && obs.length < earlier.bodyStart,
+          )
+          if (cutInsideAnyEarlierHeader) {
+            assert.equal(verdict, 'unknown', `${ctx}: 前置帧头/二行截断时后续帧必须 unknown`)
+          }
+        }
+
+        if (obs === full) {
+          assert.equal(evalOne(unrelated), 'missing', `${combo.label}: 完整批不得锁住无关新输入`)
+          assert.equal(evalOne(wrongGen), 'missing', `${combo.label}: 明确异代应为 missing`)
+          assert.equal(evalOne(wrongAssign), 'missing', `${combo.label}: 明确异 assignment 应为 missing`)
+          if (combo.items[0]!.id === f0.id) {
+            assert.equal(evalOne(retry0), 'found', `${combo.label}: 合法重试应去重命中 found`)
+          }
+          const f1Idx = combo.items.findIndex(item => item.id === f1.id)
+          if (f1Idx >= 0) {
+            const expectedQuoted = (firstLegacyIdx === -1 || f1Idx < firstLegacyIdx) ? 'missing' : 'unknown'
+            assert.equal(evalOne(quotedChild), expectedQuoted, `${combo.label}: 正文嵌套引用判定不符`)
+          }
+        }
+      }
+
+      const utf8Bytes = Buffer.from(full, 'utf8')
+      for (let b = 0; b <= utf8Bytes.length; b += 1) {
+        verifyCut(utf8Bytes.subarray(0, b).toString('utf8'), 'utf8', b)
+      }
+      for (let c = 0; c <= full.length; c += 1) {
+        verifyCut(full.slice(0, c), 'char', c)
+      }
+    }
+    assert.ok(totalEvaluations > 10_000, `生成式截断断言总量应超过 10000，实际=${totalEvaluations}`)
+
+    const e0 = formatWorkerInputEnvelope(f0, handle)
+    const e1 = formatWorkerInputEnvelope(f1, handle)
+    const e2 = formatWorkerInputEnvelope(f2, handle)
+    for (const mutatedLen of ['0', '1', String(f1.text.length - 1), String(f1.text.length + 1), '20', '9999', '', '-1', 'abc', '1.5', '99999999999999999999']) {
+      const badE1 = e1.replace(/len=\d+/, `len=${mutatedLen}`)
+      const agyBlock = `${e0}\n\n${badE1}\n\n${e2}`
+      assert.equal(evaluateHostInputHistory({ blocks: [agyBlock], frameDelimiters: ['\n\n'] }, f0, handle), 'found')
+      assert.equal(evaluateHostInputHistory({ blocks: [agyBlock], frameDelimiters: ['\n\n'] }, f1, handle), 'unknown', `AGY len=${mutatedLen} 扰动中帧应 unknown`)
+      assert.equal(evaluateHostInputHistory({ blocks: [agyBlock], frameDelimiters: ['\n\n'] }, f2, handle), 'unknown', `AGY len=${mutatedLen} 扰动后帧应 unknown`)
+
+      const codexBlock = `${e0}\n\n${badE1}\n\n${e2}`
+      assert.equal(evaluateHostInputHistory({ blocks: [codexBlock], frameDelimiters: ['\n\n', '\n'] }, f0, handle), 'found')
+      assert.equal(evaluateHostInputHistory({ blocks: [codexBlock], frameDelimiters: ['\n\n', '\n'] }, f1, handle), 'unknown', `Codex len=${mutatedLen} 扰动中帧应 unknown`)
+      if (mutatedLen !== String(f1.text.length + 1)) {
+        assert.equal(evaluateHostInputHistory({ blocks: [codexBlock], frameDelimiters: ['\n\n', '\n'] }, f2, handle), 'unknown', `Codex len=${mutatedLen} 扰动后帧应 unknown`)
+      }
+    }
+
+    const unclosedFieldCases: ReadonlyArray<{
+      readonly label: string
+      readonly raw: string
+      readonly target: WorkerInput
+      readonly expected: 'unknown' | 'missing'
+    }> = [
+      { label: 'id-prefix-match', raw: `[sa-input id=in-prop-`, target: f0, expected: 'unknown' },
+      { label: 'attempt-prefix-match', raw: `[sa-input id=${f0.id} attempt=att-in`, target: f0, expected: 'unknown' },
+      { label: 'attempt-prefix-retry', raw: `[sa-input id=${f0.id} attempt=att-in`, target: retry0, expected: 'unknown' },
+      { label: 'assignment-prefix-match', raw: `[sa-input id=${f0.id} attempt=${f0.attemptId} len=3 assignment=assignment:prop`, target: f0, expected: 'unknown' },
+      { label: 'assignment-prefix-mismatch', raw: `[sa-input id=${f0.id} attempt=${f0.attemptId} len=3 assignment=assignment:prop`, target: wrongAssign, expected: 'missing' },
+      { label: 'gen-prefix-1-vs-1', raw: `[sa-input id=${f0.id} attempt=${f0.attemptId} len=3 assignment=${handle.assignmentId} gen=1`, target: f0, expected: 'unknown' },
+      { label: 'gen-prefix-1-vs-10', raw: `[sa-input id=${f0.id} attempt=${f0.attemptId} len=3 assignment=${handle.assignmentId} gen=1`, target: gen10, expected: 'unknown' },
+      { label: 'gen-prefix-1-vs-2', raw: `[sa-input id=${f0.id} attempt=${f0.attemptId} len=3 assignment=${handle.assignmentId} gen=1`, target: wrongGen, expected: 'missing' },
+    ]
+    for (const c of unclosedFieldCases) {
+      assert.equal(
+        evaluateHostInputHistory({ blocks: [c.raw], frameDelimiters: ['\n\n'] }, c.target, handle),
+        c.expected,
+        `未闭合头字段 ${c.label} 判定不符`,
+      )
+    }
+
+    const agyHome = join(dir, 'agy-home')
+    const brainDir = join(agyHome, '.gemini', 'antigravity-cli', 'brain')
+    const agyLogDir = join(brainDir, handle.hostSessionId, '.system_generated', 'logs')
+    mkdirSync(agyLogDir, { recursive: true })
+    const agyPath = join(agyLogDir, 'transcript.jsonl')
+    const agyAdapter = new AgyCliAdapter({ paths: resolvePaths({ homeDir: agyHome }), transcriptBrainDir: brainDir })
+    const midUtf8Cut = Buffer.from(e0, 'utf8').subarray(0, Buffer.byteLength(e0, 'utf8') - 1).toString('utf8')
+    writeFileSync(agyPath, JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: midUtf8Cut }) + '\n', 'utf8')
+    const fut = new Date(Date.now() + 60_000)
+    utimesSync(agyPath, fut, fut)
+    assert.equal(agyAdapter.checkInputInHistory(handle, f0), 'unknown', 'AGY 真实文件读取末尾 UTF-8 截断必须返回 unknown')
+
+    const codexHome = join(dir, 'codex-home')
+    const codexSessDir = join(codexHome, 'sessions', '2026', '12', '17')
+    mkdirSync(codexSessDir, { recursive: true })
+    const codexSid = 'codex-prop-dual'
+    const rolloutPath = join(codexSessDir, `rollout-20261217-${codexSid}.jsonl`)
+    const codexHandle: WorkerHandle = { ...handle, adapter: 'codex-app-server', hostSessionId: codexSid }
+    writeFileSync(rolloutPath, [
+      JSON.stringify({ type: 'session_meta', payload: { id: codexSid } }),
+      JSON.stringify({
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            { type: 'input_text', text: formatWorkerInputEnvelope(f0, codexHandle) },
+            { type: 'input_text', text: formatWorkerInputEnvelope(f1, codexHandle) },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'user_message',
+          message: `${formatWorkerInputEnvelope(f0, codexHandle)}\n${formatWorkerInputEnvelope(f1, codexHandle)}\n[sa-inp`,
+        },
+      }),
+    ].join('\n') + '\n', 'utf8')
+    utimesSync(rolloutPath, fut, fut)
+    assert.equal(hasCodexInputInHistory(codexSid, { input: f0, handle: codexHandle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(codexSid, { input: f1, handle: codexHandle }, codexHome), 'found')
+    assert.equal(hasCodexInputInHistory(codexSid, { input: f2, handle: codexHandle }, codexHome), 'unknown', 'Codex 双日志末帧截断前缀必须保守 unknown')
+    assert.equal(hasCodexInputInHistory(codexSid, { input: quotedChild, handle: codexHandle }, codexHome), 'unknown', 'Codex 双日志存在同代截断流边界时无法排除后续帧')
+
+    const quoteTruncatedPrefixInput = mkInput('in-quote-trunc-prefix', '用户汇报：日志末尾只剩\n\n[sa-inp 和 [sa-input id=in-prop-')
+    const quoteTruncatedPrefixEnv = formatWorkerInputEnvelope(quoteTruncatedPrefixInput, handle)
+    assert.equal(
+      evaluateHostInputHistory({ blocks: [quoteTruncatedPrefixEnv], frameDelimiters: ['\n\n'] }, quoteTruncatedPrefixInput, handle),
+      'found',
+      '合法带 len 正文内含残缺 [sa-inp 前缀时本帧应正常 found',
+    )
+    assert.equal(
+      evaluateHostInputHistory({ blocks: [quoteTruncatedPrefixEnv], frameDelimiters: ['\n\n'] }, f0, handle),
+      'missing',
+      '合法带 len 正文内含残缺 [sa-inp 前缀绝不重扫污染其他 Input',
+    )
+  })
+})
+
+test('T25-R4-3: Codex 真实 rollout 读取 + 临时 SQLite 丢 ACK 连续两次重启恢复逐条状态与零误重发', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo-codex-r4')
+    mkdirSync(repo, { recursive: true })
+    const dbPath = join(dir, 'state-codex-r4.sqlite')
+    const codexHome = join(dir, 'codex-home')
+    const sessDir = join(codexHome, 'sessions', '2026', '12', '17')
+    mkdirSync(sessDir, { recursive: true })
+
+    const writeRollout = (sid: string, rows: unknown[]) => {
+      const p = join(sessDir, `rollout-20261217-${sid}.jsonl`)
+      writeFileSync(p, rows.map(r => JSON.stringify(r)).join('\n') + '\n', 'utf8')
+      const fut = new Date(Date.now() + 60_000)
+      utimesSync(p, fut, fut)
+    }
+
+    const sends: Record<string, WorkerInput[][]> = {}
+    const makeCodexAdapter = (
+      mode: 'launch' | 'crash' | 'resume',
+      writer?: (sid: string, h: WorkerHandle, batch: readonly WorkerInput[]) => void,
+    ): HostWorkerAdapter => ({
+      adapter: 'codex-app-server',
+      async startAssignment(ctx) {
+        return {
+          adapter: 'codex-app-server',
+          assignmentId: ctx.assignmentId,
+          generation: ctx.generation,
+          hostSessionId: `codex-r4-${ctx.ticketId}`,
+          hostTurnId: 'turn-c0',
+        }
+      },
+      async deliverInput(h, batch) {
+        const sid = h.hostSessionId
+        if (!sends[sid]) sends[sid] = []
+        sends[sid]!.push(batch.map(i => ({ ...i })))
+        if (mode === 'crash') {
+          writer?.(sid, h, batch)
+          throw new Error('simulated codex crash before ack')
+        }
+        writeRollout(sid, [
+          { type: 'session_meta', payload: { id: sid } },
+          {
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'user',
+              content: batch.map(item => ({ type: 'input_text', text: formatWorkerInputEnvelope(item, h) })),
+            },
+          },
+        ])
+        return { attemptId: batch[0]!.attemptId, accepted: true, hostTurnId: 'turn-c1' }
+      },
+      async requestStop() {},
+      async confirmQuiescence() { return { quiescent: false } },
+      checkInputInHistory(h, inp) {
+        return hasCodexInputInHistory(h.hostSessionId, { input: inp, handle: h }, codexHome)
+      },
+    })
+
+    const d1 = new Domain({ dbPath, settings: makeSettings(10) })
+    let d1Closed = false
+    let tTruncId = ''
+    let tCompleteId = ''
+    let tMissId = ''
+    let origTruncAttempts: string[] = []
+    try {
+      const [tTrunc] = d1.submit({
+        opId: 'c4-sub-trunc', workspace: repo, channel: { surface: 'codex-cli', clientSessionId: 'win-c4' },
+        message: 'Codex 截断恢复', tasks: [{ title: 'c-trunc', instructions: 'r', mode: 'live_read', role: 'worker' }],
+      })
+      const [tComplete] = d1.submit({
+        opId: 'c4-sub-ok', workspace: repo, channel: { surface: 'codex-cli', clientSessionId: 'win-c4' },
+        message: 'Codex 完整双日志', tasks: [{ title: 'c-ok', instructions: 'r', mode: 'live_read', role: 'worker' }],
+      })
+      const [tMiss] = d1.submit({
+        opId: 'c4-sub-miss', workspace: repo, channel: { surface: 'codex-cli', clientSessionId: 'win-c4' },
+        message: 'Codex 可靠缺失', tasks: [{ title: 'c-miss', instructions: 'r', mode: 'live_read', role: 'worker' }],
+      })
+      tTruncId = tTrunc.id
+      tCompleteId = tComplete.id
+      tMissId = tMiss.id
+
+      await d1.dispatchLaunches({ 'codex-app-server': makeCodexAdapter('launch') })
+      d1.follow({ opId: 'c4-t-1', id: tTruncId, text: '中文第一条🚀' })
+      d1.follow({ opId: 'c4-t-2', id: tTruncId, text: '中文第二条🎯' })
+      d1.follow({ opId: 'c4-t-3', id: tTruncId, text: '中文第三条✅' })
+      d1.follow({ opId: 'c4-ok-1', id: tCompleteId, text: '完整双日志首条🚀' })
+      d1.follow({ opId: 'c4-ok-2', id: tCompleteId, text: '完整双日志次条✅' })
+      d1.follow({ opId: 'c4-m-1', id: tMissId, text: '真正缺失追问' })
+
+      await d1.dispatchDeliveries({
+        'codex-app-server': makeCodexAdapter('crash', (sid, h, batch) => {
+          if (sid === `codex-r4-${tTruncId}`) {
+            const e1 = formatWorkerInputEnvelope(batch[0]!, h)
+            const e2Bad = formatWorkerInputEnvelope(batch[1]!, h).replace(/len=\d+/, 'len=20')
+            const e3 = formatWorkerInputEnvelope(batch[2]!, h)
+            writeRollout(sid, [
+              { type: 'session_meta', payload: { id: sid } },
+              { type: 'event_msg', payload: { type: 'user_message', message: `${e1}\n${e2Bad}\n${e3}` } },
+            ])
+          } else if (sid === `codex-r4-${tCompleteId}`) {
+            const e1 = formatWorkerInputEnvelope(batch[0]!, h)
+            const e2 = formatWorkerInputEnvelope(batch[1]!, h)
+            writeRollout(sid, [
+              { type: 'session_meta', payload: { id: sid } },
+              {
+                type: 'response_item',
+                payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: e1 }, { type: 'input_text', text: e2 }] },
+              },
+              { type: 'event_msg', payload: { type: 'user_message', message: `${e1}\n${e2}` } },
+            ])
+          } else if (sid === `codex-r4-${tMissId}`) {
+            writeRollout(sid, [{ type: 'session_meta', payload: { id: sid } }])
+          }
+        }),
+      })
+      origTruncAttempts = (d1.store.getDoc<Array<{ inFlightAttemptId?: string | null }>>('input_delivery', tTruncId) ?? [])
+        .map(d => d.inFlightAttemptId ?? '')
+      assert.equal(origTruncAttempts.length, 3)
+      assert.equal(origTruncAttempts.every(Boolean), true)
+      d1.close()
+      d1Closed = true
+
+      for (const round of [1, 2] as const) {
+        const dNext = new Domain({ dbPath, settings: makeSettings(10) })
+        try {
+          const resumeAdapter = makeCodexAdapter('resume')
+          await dNext.reconcileStartup({ 'codex-app-server': resumeAdapter })
+          await dNext.dispatchDeliveries({ 'codex-app-server': resumeAdapter })
+
+          const truncLedger = dNext.store.getDoc<Array<{ state: string; inFlightAttemptId?: string | null }>>('input_delivery', tTruncId) ?? []
+          assert.equal(sends[`codex-r4-${tTruncId}`]!.length, 1, `Codex 第 ${round} 轮长度失步绝不能重发`)
+          assert.equal(dNext.get(tTruncId)!.status, 'needs_reconcile')
+          assert.deepEqual(truncLedger.map(d => d.state), ['in_history', 'unknown', 'unknown'])
+          assert.deepEqual(truncLedger.map(d => d.inFlightAttemptId ?? null), [null, origTruncAttempts[1]!, origTruncAttempts[2]!])
+
+          const okLedger = dNext.store.getDoc<Array<{ state: string; inFlightAttemptId?: string | null }>>('input_delivery', tCompleteId) ?? []
+          assert.equal(sends[`codex-r4-${tCompleteId}`]!.length, 1, `Codex 第 ${round} 轮完整双日志零重发`)
+          assert.equal(dNext.get(tCompleteId)!.status, 'running')
+          assert.deepEqual(okLedger.map(d => d.state), ['in_history', 'in_history'])
+
+          const missLedger = dNext.store.getDoc<Array<{ state: string; inFlightAttemptId?: string | null }>>('input_delivery', tMissId) ?? []
+          assert.equal(sends[`codex-r4-${tMissId}`]!.length, 2, `Codex 第 ${round} 轮可靠 missing 仅补发一次`)
+          assert.equal(dNext.get(tMissId)!.status, 'running')
+          assert.deepEqual(missLedger.map(d => d.state), ['host_accepted'])
+        } finally {
+          dNext.close()
+        }
+      }
+    } finally {
+      if (!d1Closed) d1.close()
+    }
+  })
+})
+
+test('T22-R4-1 (P0): 多义事件显式调用窗口身份在 HTTP/MCP、CLI、Panel 与 Domain 事务内全链路强制校验且版本 0 不免检', async () => {
+  await withTempDir(async dir => {
+    const wsA = join(dir, 'ws-t22-r4-a')
+    const wsB = join(dir, 'ws-t22-r4-b')
+    const homeDir = join(dir, 'home-t22-r4')
+    mkdirSync(wsA, { recursive: true })
+    mkdirSync(wsB, { recursive: true })
+    const agy = new MockHostAdapter('agy-cli')
+    const codex = new MockHostAdapter('codex-app-server')
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir }),
+      settings: makeSettings(10),
+      port: 0,
+      coalesceMs: 20,
+      watchdogIntervalMs: null,
+      adapters: { 'agy-cli': agy, 'codex-app-server': codex },
+    })
+    const port = await coord.start()
+
+    const initRawSession = async (headers: Record<string, string>) => {
+      const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${coord.authToken}`,
+          ...headers,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      assert.equal(res.status, 200)
+      const sid = res.headers.get('mcp-session-id')
+      assert.ok(sid)
+      return sid
+    }
+
+    try {
+      const [tA] = coord.domain.submit({
+        opId: 'r4-t22-ta', workspace: wsA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+        message: '零版本候选 A', tasks: [{ title: '候选A', instructions: 'a', mode: 'live_read', role: 'worker' }],
+      })
+      const [tB] = coord.domain.submit({
+        opId: 'r4-t22-tb', workspace: wsA, channel: { surface: 'codex-cli', clientSessionId: 'win-b' },
+        message: '零版本候选 B', tasks: [{ title: '候选B', instructions: 'b', mode: 'live_read', role: 'worker' }],
+      })
+      const [tAll1] = coord.domain.submit({
+        opId: 'r4-t22-all1', workspace: wsA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+        message: '同窗全持 1', tasks: [{ title: '全持1', instructions: '1', mode: 'live_read', role: 'worker' }],
+      })
+      const [tAll2] = coord.domain.submit({
+        opId: 'r4-t22-all2', workspace: wsA, channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+        message: '同窗全持 2', tasks: [{ title: '全持2', instructions: '2', mode: 'live_read', role: 'worker' }],
+      })
+      const splitThread = 'local:r4-t22-split'
+      const allHeldThread = 'local:r4-t22-allheld'
+      coord.domain.subscribeThread({ opId: 'r4-s-ta', ticketId: tA.id, thread: splitThread })
+      coord.domain.subscribeThread({ opId: 'r4-s-tb', ticketId: tB.id, thread: splitThread })
+      coord.domain.subscribeThread({ opId: 'r4-s-all1', ticketId: tAll1.id, thread: allHeldThread })
+      coord.domain.subscribeThread({ opId: 'r4-s-all2', ticketId: tAll2.id, thread: allHeldThread })
+      await coord.runDispatchTick()
+
+      assert.equal(coord.domain.store.foregroundRevision(tA.id), 0)
+      assert.equal(coord.domain.store.foregroundRevision(tB.id), 0)
+      assert.equal(coord.domain.store.foregroundRevision(tAll1.id), 0)
+      assert.equal(coord.domain.store.foregroundRevision(tAll2.id), 0)
+
+      const evSplit = coord.domain.ingestEvent({
+        opId: 'r4-ev-split', source: 'local-event', thread: splitThread, workspace: wsA,
+        text: 'ZERO_REV_SPLIT_PAYLOAD', human: true,
+      })
+      const evSplitId = evSplit.eventRef.slice('event:'.length)
+      const splitAtt = coord.domain.store.listAttentions(tA.id).find(a => a.assignmentId === `ambiguous-event:${evSplitId}`)!
+      assert.ok(splitAtt)
+
+      const sidUnbound = await initRawSession({})
+      const sidSurfaceOnlyNoWs = await initRawSession({ 'x-super-agent-surface': 'agy-cli' })
+      const sidSurfaceOnlyWithWs = await initRawSession({ 'x-super-agent-surface': 'agy-cli', 'x-super-agent-workspace': wsA })
+      const sidClientOnly = await initRawSession({ 'x-super-agent-client-session': 'win-a' })
+      const sidMux = await initRawSession({ 'x-super-agent-multiplexed': '1', 'x-super-agent-surface': 'agy-cli', 'x-super-agent-workspace': wsA })
+      const sidBoundA = await mcpInit(port, coord.authToken, 'agy-cli', 'win-a', wsA)
+      const sidBoundStranger = await mcpInit(port, coord.authToken, 'agy-cli', 'win-stranger', wsA)
+      const sidBoundWrongWs = await mcpInit(port, coord.authToken, 'agy-cli', 'win-a', wsB)
+
+      const assertSplitUntouched = (label: string) => {
+        const freshAtt = coord.domain.store.getAttention(splitAtt.id)!
+        const freshDoc = coord.domain.store.getDoc<{ status: string }>('ambiguous_event', evSplitId)!
+        assert.equal(freshAtt.status, 'pending', `${label}: Attention 必须保持 pending`)
+        assert.equal(freshDoc.status, 'pending', `${label}: ambiguous_event 必须保持 pending`)
+        assert.equal(coord.domain.isEventHandled(evSplitId), false, `${label}: 禁止误认领事件`)
+        assert.equal(
+          ((freshAtt.response as { deferredChannels?: string[] } | null)?.deferredChannels ?? []).includes('*'),
+          false,
+          `${label}: 禁止写入 '*' 全局暂缓`,
+        )
+        assert.equal(coord.domain.pendingInputs(tA.id).some(i => i.text.includes('ZERO_REV_SPLIT_PAYLOAD')), false, `${label}: 不得向 tA 投递`)
+        assert.equal(coord.domain.pendingInputs(tB.id).some(i => i.text.includes('ZERO_REV_SPLIT_PAYLOAD')), false, `${label}: 不得向 tB 投递`)
+      }
+
+      const rejectCases: ReadonlyArray<{ readonly label: string; readonly sid: string; readonly args: Record<string, unknown> }> = [
+        { label: 'unbound-route', sid: sidUnbound, args: { allow: true, targetTicketId: tA.id } },
+        { label: 'unbound-spoof-route', sid: sidUnbound, args: { allow: true, targetTicketId: tA.id, surface: 'agy-cli', clientSessionId: 'win-a' } },
+        { label: 'unbound-defer', sid: sidUnbound, args: { defer: true } },
+        { label: 'unbound-dismiss', sid: sidUnbound, args: { allow: false } },
+        { label: 'surface-only-nows-route', sid: sidSurfaceOnlyNoWs, args: { allow: true, targetTicketId: tA.id } },
+        { label: 'surface-only-nows-defer', sid: sidSurfaceOnlyNoWs, args: { defer: true } },
+        { label: 'surface-only-nows-dismiss', sid: sidSurfaceOnlyNoWs, args: { allow: false } },
+        { label: 'surface-only-ws-route', sid: sidSurfaceOnlyWithWs, args: { allow: true, targetTicketId: tA.id } },
+        { label: 'surface-only-ws-defer', sid: sidSurfaceOnlyWithWs, args: { defer: true } },
+        { label: 'surface-only-ws-dismiss', sid: sidSurfaceOnlyWithWs, args: { allow: false } },
+        { label: 'client-only-route', sid: sidClientOnly, args: { allow: true, targetTicketId: tA.id } },
+        { label: 'mux-missing-client-route', sid: sidMux, args: { allow: true, targetTicketId: tA.id } },
+        { label: 'mux-missing-client-defer', sid: sidMux, args: { defer: true } },
+        { label: 'mux-missing-client-dismiss', sid: sidMux, args: { allow: false } },
+        { label: 'mux-conflict-surface', sid: sidMux, args: { allow: true, targetTicketId: tB.id, surface: 'codex-cli', clientSessionId: 'win-b' } },
+        { label: 'mux-stranger-client', sid: sidMux, args: { allow: true, targetTicketId: tA.id, clientSessionId: 'win-stranger' } },
+        { label: 'boundA-conflict-surface', sid: sidBoundA, args: { allow: true, targetTicketId: tB.id, surface: 'codex-cli', clientSessionId: 'win-b' } },
+        { label: 'boundA-conflict-client', sid: sidBoundA, args: { allow: true, targetTicketId: tB.id, clientSessionId: 'win-b' } },
+        { label: 'boundA-route-foreign-rev0', sid: sidBoundA, args: { allow: true, targetTicketId: tB.id } },
+        { label: 'boundA-dismiss-split-rev0', sid: sidBoundA, args: { allow: false } },
+        { label: 'stranger-route-rev0', sid: sidBoundStranger, args: { allow: true, targetTicketId: tA.id } },
+        { label: 'stranger-defer-rev0', sid: sidBoundStranger, args: { defer: true } },
+        { label: 'stranger-dismiss-rev0', sid: sidBoundStranger, args: { allow: false } },
+        { label: 'wrong-ws-route', sid: sidBoundWrongWs, args: { allow: true, targetTicketId: tA.id } },
+        { label: 'wrong-ws-defer', sid: sidBoundWrongWs, args: { defer: true } },
+        { label: 'wrong-ws-dismiss', sid: sidBoundWrongWs, args: { allow: false } },
+      ]
+
+      for (let i = 0; i < rejectCases.length; i += 1) {
+        const c = rejectCases[i]!
+        const res = await mcpCall(port, coord.authToken, c.sid, 'sa_resolve_attention', {
+          opId: `r4-rej-${i}-${c.label}`,
+          attentionId: splitAtt.id,
+          ...c.args,
+        })
+        assert.equal(res.isError, true, `必须拒绝 ${c.label}，实际成功: ${res.rawText}`)
+        if (c.label.startsWith('wrong-ws-')) {
+          assert.match(res.rawText, /工作区/, `${c.label} 须在事务内先报工作区错误`)
+        }
+        assertSplitUntouched(c.label)
+      }
+
+      await mcpCall(port, coord.authToken, sidUnbound, 'sa_status', { surface: 'agy-cli' })
+      const unboundAfterPollute = await mcpCall(port, coord.authToken, sidUnbound, 'sa_resolve_attention', {
+        opId: 'r4-unbound-after-status',
+        attentionId: splitAtt.id,
+        allow: true,
+        targetTicketId: tA.id,
+      })
+      assert.equal(unboundAfterPollute.isError, true, '未绑定会话调用 sa_status 后仍不得获得多义事件处理权')
+      assertSplitUntouched('unbound-after-status')
+
+      for (const [label, params] of [
+        ['direct-missing-caller-route', { allow: true, targetTicketId: tA.id }],
+        ['direct-missing-caller-defer', { defer: true }],
+        ['direct-missing-caller-dismiss', { allow: false }],
+      ] as const) {
+        assert.throws(
+          () => coord.domain.resolveAttention({ opId: `r4-${label}`, attentionId: splitAtt.id, ...params }),
+          /窗口身份|surface|clientSessionId/,
+          `${label} 直接调用 Domain 缺身份必须拒绝`,
+        )
+        assertSplitUntouched(label)
+      }
+
+      const execFileAsync = promisify(execFile)
+      const cliBin = resolve('bin/super-agent.mjs')
+      const cliEnv = { ...process.env, HOME: join(dir, 'cli-r4-home') }
+      mkdirSync(cliEnv.HOME, { recursive: true })
+      const runApprove = (args: string[]) => execFileAsync(process.execPath, [cliBin, 'approve', ...args, '--home', homeDir], {
+        cwd: wsA,
+        env: cliEnv,
+        encoding: 'utf8',
+      })
+
+      await assert.rejects(
+        () => runApprove([splitAtt.id, '--allow', '--target', tA.id, '--surface', 'agy-cli']),
+        /--session/,
+        'CLI 显式传 --surface 却缺 --session 必须报错，不得静默退化',
+      )
+      assertSplitUntouched('cli-surface-without-session')
+
+      await assert.rejects(
+        () => runApprove([splitAtt.id, '--allow', '--target', tA.id]),
+        'CLI 无身份参数操作多义事件必须被拒绝',
+      )
+      assertSplitUntouched('cli-no-identity')
+
+      const cliDeferOk = await runApprove([
+        splitAtt.id, '--defer', '--surface', 'agy-cli', '--session', 'win-a', '--revision', '0',
+      ])
+      assert.ok(cliDeferOk.stdout.includes(tA.id))
+      assert.equal(coord.domain.store.getAttention(splitAtt.id)!.status, 'pending')
+      assert.deepEqual(
+        (coord.domain.store.getAttention(splitAtt.id)!.response as { deferredChannels?: string[] })?.deferredChannels,
+        ['agy-cli:win-a'],
+      )
+
+      await assert.rejects(
+        () => runApprove([splitAtt.id, '--deny', '--surface', 'agy-cli', '--session', 'win-a', '--revision', '0']),
+        'CLI 零版本分持单方面 --deny 必须被拒绝',
+      )
+      assert.equal(coord.domain.store.getAttention(splitAtt.id)!.status, 'pending')
+
+      const muxRouteOk = await mcpCall(port, coord.authToken, sidMux, 'sa_resolve_attention', {
+        opId: 'r4-mux-route-ok',
+        attentionId: splitAtt.id,
+        allow: true,
+        targetTicketId: tA.id,
+        clientSessionId: 'win-a',
+      })
+      assert.equal(muxRouteOk.isError, false, `multiplexed 显式传真实持有者应成功: ${muxRouteOk.rawText}`)
+      assert.equal(coord.domain.store.getAttention(splitAtt.id)!.status, 'resolved')
+
+      const evAll = coord.domain.ingestEvent({
+        opId: 'r4-ev-all', source: 'local-event', thread: allHeldThread, workspace: wsA,
+        text: 'ZERO_REV_ALL_HELD', human: true,
+      })
+      const evAllId = evAll.eventRef.slice('event:'.length)
+      const allAtt = coord.domain.store.listAttentions(tAll1.id).find(a => a.assignmentId === `ambiguous-event:${evAllId}`)!
+      assert.ok(allAtt)
+
+      coord.domain.store.saveDoc('takeover_migration', tAll1.id, {
+        ticketId: tAll1.id,
+        opId: 'r4-freeze-test',
+        frozen: true,
+        phase: 'stopping',
+        startedAt: new Date().toISOString(),
+      })
+      const frozenRoute = await mcpCall(port, coord.authToken, sidBoundA, 'sa_resolve_attention', {
+        opId: 'r4-frozen-route',
+        attentionId: allAtt.id,
+        allow: true,
+        targetTicketId: tAll1.id,
+      })
+      assert.equal(frozenRoute.isError, true, '迁移冻结期间必须拒绝路由到冻结候选')
+      const frozenDismiss = await mcpCall(port, coord.authToken, sidBoundA, 'sa_resolve_attention', {
+        opId: 'r4-frozen-dismiss',
+        attentionId: allAtt.id,
+        allow: false,
+      })
+      assert.equal(frozenDismiss.isError, true, '迁移冻结期间必须拒绝全局忽略')
+      assert.equal(coord.domain.store.getAttention(allAtt.id)!.status, 'pending')
+      coord.domain.store.deleteDoc('takeover_migration', tAll1.id)
+
+      const allDismissOk = await mcpCall(port, coord.authToken, sidBoundA, 'sa_resolve_attention', {
+        opId: 'r4-all-dismiss-rev0',
+        attentionId: allAtt.id,
+        allow: false,
+      })
+      assert.equal(allDismissOk.isError, false, `零版本全部持有者应可全局忽略: ${allDismissOk.rawText}`)
+      assert.equal(coord.domain.store.getAttention(allAtt.id)!.status, 'resolved')
+
+      await coord.domain.takeOverExecution({
+        opId: 'r4-tk-bump-rev',
+        targetSurface: 'agy-cli',
+        targetSessionId: 'win-a-v2',
+        workspace: wsA,
+        scope: 'ticket',
+        ticketIds: [tAll1.id],
+      }, { 'agy-cli': agy })
+      const evPanel = coord.domain.ingestEvent({
+        opId: 'r4-ev-panel', source: 'local-event', thread: allHeldThread, workspace: wsA,
+        text: 'PANEL_IDENTITY_CHECK', human: true,
+      })
+      const evPanelId = evPanel.eventRef.slice('event:'.length)
+      const panelAtt = coord.domain.store.listAttentions(tAll1.id).find(a => a.assignmentId === `ambiguous-event:${evPanelId}`)!
+      assert.ok(panelAtt)
+
+      const sidBoundAV2 = await mcpInit(port, coord.authToken, 'agy-cli', 'win-a-v2', wsA)
+      const staleRevCall = await mcpCall(port, coord.authToken, sidBoundAV2, 'sa_resolve_attention', {
+        opId: 'r4-stale-rev',
+        attentionId: panelAtt.id,
+        allow: true,
+        targetTicketId: tAll1.id,
+        foregroundRevision: 0,
+      })
+      assert.equal(staleRevCall.isError, true, '过期 foregroundRevision 必须拒绝')
+      assert.equal(coord.domain.store.getAttention(panelAtt.id)!.status, 'pending')
+
+      const sidUnboundPanel = await initRawSession({})
+      const unboundPanel = await mountR3Panel(port, coord.authToken, sidUnboundPanel)
+      const unboundAmbigDom = unboundPanel.root.byAttr('data-attention-id', panelAtt.id)[0]
+      if (unboundAmbigDom) {
+        unboundAmbigDom.byAttr('data-action', 'dismiss')[0]!.fire('click')
+        await unboundPanel.settle()
+      }
+      assert.equal(coord.domain.store.getAttention(panelAtt.id)!.status, 'pending', '未绑定面板绝不能处理多义事件')
+
+      const ordAtt = coord.domain.raiseAttention({
+        id: tAll2.id,
+        assignmentId: coord.domain.get(tAll2.id)!.assignmentId!,
+        generation: coord.domain.get(tAll2.id)!.generation,
+        kind: 'approval',
+        prompt: '普通单工单零版本审批兼容性验证',
+      })
+      assert.equal(coord.domain.store.foregroundRevision(tAll2.id), 0)
+      unboundPanel.root.byAttr('data-action', 'refresh')[0]!.fire('click')
+      await unboundPanel.settle()
+      const ordDom = unboundPanel.root.byAttr('data-attention-id', ordAtt.id)[0]!
+      assert.ok(ordDom, '未绑定面板应展示普通单工单零版本审批')
+      ordDom.byAttr('data-action', 'allow')[0]!.fire('click')
+      await unboundPanel.settle()
+      assert.equal(coord.domain.store.getAttention(ordAtt.id)!.status, 'resolved', '普通单工单版本 0 合法面板审批必须保持兼容')
+
+      const boundPanel = await mountR3Panel(port, coord.authToken, sidBoundAV2)
+      const boundAmbigDom = boundPanel.root.byAttr('data-attention-id', panelAtt.id)[0]!
+      assert.ok(boundAmbigDom)
+      boundAmbigDom.byAttr('data-target-ticket', tAll1.id)[0]!.fire('click')
+      await boundPanel.settle()
+      assert.equal(coord.domain.store.getAttention(panelAtt.id)!.status, 'resolved', '已绑定持有者面板应可正常路由多义事件')
     } finally {
       await coord.stop()
     }

@@ -18,6 +18,7 @@ import {
   executionPoolSupportsNoWorkspace,
   isNoWorkspace,
   isSameTokenUsage,
+  isSurfaceKey,
   NO_WORKSPACE_SCOPE,
   parseAccessMode,
   parseAgentRole,
@@ -5004,6 +5005,7 @@ export class Domain {
     decision?: TakeoverReviewConflictDecision
     targetTicketId?: string
     callerChannel?: ChannelContext
+    callerWorkspace?: string
     expectedRevision?: number
   }): TicketView {
     const attention = this.store.getAttention(input.attentionId)
@@ -5032,6 +5034,32 @@ export class Domain {
         ) {
           throw new Error(`多义事件 ${eventRef(eventId)} 已处理或已失效`)
         }
+        if (
+          !input.callerChannel
+          || !isSurfaceKey(input.callerChannel.surface)
+          || typeof input.callerChannel.clientSessionId !== 'string'
+          || !input.callerChannel.clientSessionId.trim()
+        ) {
+          throw new Error('处理多义事件必须提供明确的调用窗口身份（surface 与 clientSessionId）')
+        }
+        const caller: ChannelContext = {
+          surface: input.callerChannel.surface,
+          clientSessionId: input.callerChannel.clientSessionId.trim(),
+        }
+        const callerWs = input.callerWorkspace !== undefined
+          ? this.normalizeWorkspaceScope(input.callerWorkspace)
+          : undefined
+        if (callerWs !== undefined) {
+          if (ambig.workspace && !isNoWorkspace(ambig.workspace) && ambig.workspace !== callerWs) {
+            throw new Error('目标不属于当前工作区')
+          }
+          if (ambig.workspaceExplicit && ambig.workspace && ambig.workspace !== callerWs) {
+            throw new Error('目标不属于当前工作区')
+          }
+          if (ambig.workspace && isNoWorkspace(ambig.workspace) && !isNoWorkspace(callerWs)) {
+            throw new Error('目标不属于当前工作区')
+          }
+        }
         const parsed = parseAmbiguousAttentionAction({
           allow: input.allow,
           defer: input.defer,
@@ -5040,16 +5068,21 @@ export class Domain {
         })
         const liveCandidates = this.getAmbiguousLiveCandidates(ambig)
         const matchesCaller = (candidate: TicketIndexRow) => (
-          !input.callerChannel
-          || (candidate.surface === input.callerChannel.surface && candidate.clientSessionId === input.callerChannel.clientSessionId)
+          candidate.surface === caller.surface && candidate.clientSessionId === caller.clientSessionId
         )
         if (parsed.action === 'defer') {
           if (liveCandidates.length === 0) {
             throw new Error(`多义事件 ${eventRef(eventId)} 当前已无活跃候选工单，请刷新后重试`)
           }
-          const heldCandidates = liveCandidates.filter(matchesCaller)
-          if (input.callerChannel && heldCandidates.length === 0) {
-            throw new Error(`无权在非持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 暂缓多义事件`)
+          if (callerWs !== undefined && liveCandidates.every(candidate => candidate.workspaceDir !== callerWs)) {
+            throw new Error('目标不属于当前工作区')
+          }
+          const scopedCandidates = callerWs !== undefined
+            ? liveCandidates.filter(candidate => candidate.workspaceDir === callerWs)
+            : liveCandidates
+          const heldCandidates = scopedCandidates.filter(matchesCaller)
+          if (heldCandidates.length === 0) {
+            throw new Error(`无权在非持有窗口 (${caller.surface}:${caller.clientSessionId}) 暂缓多义事件`)
           }
           const unfrozenHeld = heldCandidates.filter(candidate => !this.isMigrationFrozen(candidate.id))
           if (unfrozenHeld.length === 0) {
@@ -5060,12 +5093,12 @@ export class Domain {
             if (!heldRevs.includes(input.expectedRevision)) {
               throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，所持候选当前版本 ${heldRevs.join(', ')}），请刷新后重试`)
             }
-          } else if (input.callerChannel && heldRevs.every(rev => rev > 0)) {
+          } else if (heldRevs.every(rev => rev > 0)) {
             throw new Error(`所持候选前台版本已更新（当前 ${heldRevs.join(', ')}），请提供 foregroundRevision 后重试`)
           }
           const prevResp = (current.response ?? {}) as { deferredChannels?: readonly string[] }
           const nextChannels = new Set<string>(Array.isArray(prevResp.deferredChannels) ? prevResp.deferredChannels : [])
-          nextChannels.add(input.callerChannel ? `${input.callerChannel.surface}:${input.callerChannel.clientSessionId}` : '*')
+          nextChannels.add(`${caller.surface}:${caller.clientSessionId}`)
           const deferReply = parsed.reply ?? '暂不处理'
           this.store.saveDoc('ambiguous_event', eventId, {
             ...ambig,
@@ -5088,24 +5121,24 @@ export class Domain {
           if (liveCandidates.length === 0) {
             throw new Error(`多义事件 ${eventRef(eventId)} 当前已无未终态活跃候选工单，禁止全局忽略`)
           }
+          if (callerWs !== undefined && liveCandidates.some(candidate => candidate.workspaceDir !== callerWs)) {
+            throw new Error('目标不属于当前工作区')
+          }
           const frozenCandidate = liveCandidates.find(candidate => this.isMigrationFrozen(candidate.id))
           if (frozenCandidate) {
             throw new Error(`多义事件全局忽略失败：候选工单 ${frozenCandidate.id} 正在执行体系迁移`)
           }
-          if (input.callerChannel) {
-            const caller = input.callerChannel
-            const foreign = liveCandidates.filter(candidate => !matchesCaller(candidate))
-            if (foreign.length > 0) {
-              const owned = liveCandidates.filter(matchesCaller)
-              const ownedHint = owned.length > 0 ? `转入本窗候选 (${owned.map(r => r.id).join(', ')})、` : ''
-              throw new Error(`多义事件尚有其他窗口持有的活跃候选，拒绝在 (${caller.surface}:${caller.clientSessionId}) 单方面全局忽略；可选择${ownedHint}暂缓(defer=true)，或先接管其他活跃候选后再忽略`)
-            }
+          const foreign = liveCandidates.filter(candidate => !matchesCaller(candidate))
+          if (foreign.length > 0) {
+            const owned = liveCandidates.filter(matchesCaller)
+            const ownedHint = owned.length > 0 ? `转入本窗候选 (${owned.map(r => r.id).join(', ')})、` : ''
+            throw new Error(`多义事件尚有其他窗口持有的活跃候选，拒绝在 (${caller.surface}:${caller.clientSessionId}) 单方面全局忽略；可选择${ownedHint}暂缓(defer=true)，或先接管其他活跃候选后再忽略`)
           }
           const requiredRev = Math.max(...liveCandidates.map(candidate => this.store.foregroundRevision(candidate.id)))
           if (input.expectedRevision !== undefined && input.expectedRevision !== requiredRev) {
             throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，当前 ${requiredRev}），请刷新后重试`)
           }
-          if (input.expectedRevision === undefined && input.callerChannel && requiredRev > 0) {
+          if (input.expectedRevision === undefined && requiredRev > 0) {
             throw new Error(`前台版本已更新（当前 ${requiredRev}），请提供 foregroundRevision 后重试`)
           }
           if (!this.markEventHandled(eventId, 'ambiguous_dismissed')) {
@@ -5133,6 +5166,14 @@ export class Domain {
         if (!targetRow) {
           throw new Error(`多义事件路由失败：目标工单 ${selectedId} 不存在`)
         }
+        const defaultCandidate = this.store.getTicketIndex(ambig.defaultTicketId)
+        if (
+          (callerWs !== undefined && targetRow.workspaceDir !== callerWs)
+          || (ambig.workspace && !isNoWorkspace(ambig.workspace) && targetRow.workspaceDir !== ambig.workspace)
+          || (defaultCandidate && targetRow.workspaceDir !== defaultCandidate.workspaceDir)
+        ) {
+          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 工作区与当前或事件来源工作区不符`)
+        }
         if (TERMINAL_STATUSES.has(targetRow.status) || targetRow.stopTarget === 'cancelled') {
           throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 当前状态为 ${targetRow.status}，请改选其他有效候选工单`)
         }
@@ -5143,27 +5184,18 @@ export class Domain {
         if (this.trialFor(targetRow.id)) {
           throw new Error(`多义事件路由失败：试修工单 ${targetRow.id} 不能接收多义事件`)
         }
-        const defaultCandidate = this.store.getTicketIndex(ambig.defaultTicketId)
-        if (
-          (ambig.workspace && !isNoWorkspace(ambig.workspace) && targetRow.workspaceDir !== ambig.workspace)
-          || (defaultCandidate && targetRow.workspaceDir !== defaultCandidate.workspaceDir)
-        ) {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 工作区与事件来源工作区不符`)
-        }
         const liveThread = this.store.threads.get(ambig.threadKey)
         if (!liveThread || !liveThread.subscriptions.includes(targetRow.coreId) || (liveThread.context ?? []).includes(targetRow.coreId)) {
           throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 当前未持有 ${ambig.threadKey} 的有效非上下文订阅`)
         }
-        if (input.callerChannel) {
-          if (input.callerChannel.surface !== targetRow.surface || input.callerChannel.clientSessionId !== targetRow.clientSessionId) {
-            throw new Error(`无权在非目标持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 路由多义事件至 ${targetRow.id}`)
-          }
+        if (!matchesCaller(targetRow)) {
+          throw new Error(`无权在非目标持有窗口 (${caller.surface}:${caller.clientSessionId}) 路由多义事件至 ${targetRow.id}`)
         }
         const targetRev = this.store.foregroundRevision(targetRow.id)
         if (input.expectedRevision !== undefined && input.expectedRevision !== targetRev) {
           throw new Error(`目标工单 ${targetRow.id} 前台版本已过期（预期 ${input.expectedRevision}，当前 ${targetRev}），请刷新后重试`)
         }
-        if (input.expectedRevision === undefined && input.callerChannel && targetRev > 0) {
+        if (input.expectedRevision === undefined && targetRev > 0) {
           throw new Error(`目标工单 ${targetRow.id} 前台版本已更新（当前 ${targetRev}），请提供 foregroundRevision 后重试`)
         }
         const targetCore = this.coreTicket(targetRow)
@@ -5580,11 +5612,13 @@ export class Domain {
           const callerHeldRow = input.callerChannel
             ? liveRows.find(r => r.surface === input.callerChannel!.surface && r.clientSessionId === input.callerChannel!.clientSessionId)
             : undefined
-          const targetCandidate = input.targetTicketId
-            ? sameWorkspaceRow(this.store.getTicketIndex(input.targetTicketId.trim().toUpperCase()))
-            : undefined
           const hostRow = sameWorkspaceRow(this.store.getTicketIndex(freshAtt.ticketId))
-          const notifyRow = callerHeldRow ?? (targetCandidate && liveRows.some(r => r.id === targetCandidate.id) ? targetCandidate : undefined) ?? liveRows[0] ?? hostRow
+          const hostOwnedByCaller = input.callerChannel && hostRow
+            && hostRow.surface === input.callerChannel.surface
+            && hostRow.clientSessionId === input.callerChannel.clientSessionId
+            ? hostRow
+            : undefined
+          const notifyRow = callerHeldRow ?? (liveRows.length === 0 ? hostOwnedByCaller : undefined)
           if (notifyRow) {
             const msg = error instanceof Error ? error.message : String(error)
             this.store.enqueueOutbox({

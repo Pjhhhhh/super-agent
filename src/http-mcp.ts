@@ -96,6 +96,8 @@ interface JsonRpcRequest {
 interface RouterSession {
   readonly id: string
   readonly multiplexed: boolean
+  readonly explicitClientSession: boolean
+  readonly boundSurface?: PoolKey
   readonly requireOutboxAck?: boolean
   readonly workspaceBound: boolean
   readonly whenIdle?: boolean
@@ -2060,6 +2062,8 @@ export class CoordinatorServer {
       let boundChannel: ChannelContext | undefined
       let pendingClientSessionId: string | undefined
       let multiplexed = headerMultiplexed
+      let explicitClientSession = false
+      let boundSurface: PoolKey | undefined
       if (headerSurface !== undefined) {
         let surface: PoolKey
         try {
@@ -2068,8 +2072,10 @@ export class CoordinatorServer {
           sendJson(res, 400, rpcErr(rpcReq.id, -32602, error instanceof Error ? error.message : String(error)))
           return
         }
+        boundSurface = surface
         if (typeof headerClientId === 'string' && headerClientId.trim() && !headerMultiplexed) {
           boundChannel = { surface, clientSessionId: headerClientId.trim() }
+          explicitClientSession = true
           multiplexed = false
         } else {
           boundChannel = { surface, clientSessionId: sessionId }
@@ -2086,6 +2092,8 @@ export class CoordinatorServer {
       this.sessions.set(sessionId, {
         id: sessionId,
         multiplexed,
+        explicitClientSession,
+        ...(boundSurface !== undefined ? { boundSurface } : {}),
         requireOutboxAck: req.headers['x-super-agent-outbox-ack'] === '1',
         workspaceBound: Boolean(headerWorkspace),
         whenIdle: req.headers['x-super-agent-inbox'] === 'idle',
@@ -3274,6 +3282,38 @@ export class CoordinatorServer {
     return isSurfaceOnlyFilter ? undefined : channel
   }
 
+  private resolveAmbiguousCallerIdentity(
+    session: RouterSession,
+    args: Record<string, unknown>,
+  ): { readonly channel: ChannelContext; readonly workspace?: string } {
+    const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
+    const workspace = session.workspaceBound && session.defaultWorkspace ? session.defaultWorkspace : undefined
+    if (session.multiplexed) {
+      if (session.boundSurface !== undefined && requestedSurface !== undefined && requestedSurface !== session.boundSurface) {
+        throw new Error(`会话已绑定 ${session.boundSurface}，禁止伪造切换至 ${requestedSurface}`)
+      }
+      const surface = requestedSurface ?? session.boundSurface
+      if (!surface) {
+        throw new Error('多路复用会话处理多义事件时必须显式提供 surface 与 clientSessionId')
+      }
+      if (!requestedClient) {
+        throw new Error('多路复用会话处理多义事件时必须显式提供 clientSessionId，禁止使用合成会话 ID')
+      }
+      return {
+        channel: { surface, clientSessionId: requestedClient },
+        ...(workspace !== undefined ? { workspace } : {}),
+      }
+    }
+    if (!session.explicitClientSession || !session.channel) {
+      throw new Error('处理多义事件必须使用已明确绑定 surface 与 clientSessionId 的前台会话，拒绝未绑定或仅 surface 会话')
+    }
+    this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
+    return {
+      channel: session.channel,
+      ...(workspace !== undefined ? { workspace } : {}),
+    }
+  }
+
   private async executeRouterTool(session: RouterSession, params: Record<string, unknown>, req?: IncomingMessage) {
     const name = typeof params.name === 'string' ? params.name : ''
     const args = asObj(params.arguments)
@@ -3283,43 +3323,14 @@ export class CoordinatorServer {
       throw new Error('工作目录 不能为空')
     }
     if (['sa_control', 'sa_follow', 'sa_subscribe', 'sa_resolve_attention', 'sa_spawn_subtask'].includes(name)) {
-      const channel = this.resolveSessionChannel(session, args)
-      const holder = this.resolveBoundForegroundHolder(session, channel)
       const resolveAtt = name === 'sa_resolve_attention'
         ? this.domain.store.getAttention(String(args.attentionId ?? ''))
         : undefined
       if (resolveAtt?.assignmentId.startsWith('ambiguous-event:')) {
-        const eventId = resolveAtt.assignmentId.slice('ambiguous-event:'.length)
-        const ambig = this.domain.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
-        if (session.workspaceBound && session.defaultWorkspace) {
-          if (ambig?.workspace && !isNoWorkspace(ambig.workspace) && ambig.workspace !== session.defaultWorkspace) {
-            throw new Error('目标不属于当前工作区')
-          }
-          if (ambig?.workspaceExplicit && ambig.workspace && ambig.workspace !== session.defaultWorkspace) {
-            throw new Error('目标不属于当前工作区')
-          }
-        }
-        let parsedRouteTarget: string | undefined
-        try {
-          const parsed = parseAmbiguousAttentionAction({
-            allow: args.allow,
-            defer: args.defer,
-            targetTicketId: args.targetTicketId,
-            reply: args.reply,
-          })
-          if (parsed.action === 'route') parsedRouteTarget = parsed.targetTicketId
-        } catch {}
-        if (parsedRouteTarget && session.workspaceBound && session.defaultWorkspace
-            && !this.domain.canReadReference(parsedRouteTarget, session.defaultWorkspace, channel)) {
-          throw new Error('目标不属于当前工作区')
-        }
-        if (!holder && ambig) {
-          const liveRows = this.domain.getAmbiguousLiveCandidates(ambig)
-          if (args.foregroundRevision !== undefined || liveRows.some(r => this.domain.store.foregroundRevision(r.id) > 0)) {
-            throw new Error('前台版本已变化，请核对当前持有者')
-          }
-        }
+        this.resolveAmbiguousCallerIdentity(session, args)
       } else {
+        const channel = this.resolveSessionChannel(session, args)
+        const holder = this.resolveBoundForegroundHolder(session, channel)
         const rawId = name === 'sa_resolve_attention'
           ? resolveAtt?.ticketId
           : String((name === 'sa_subscribe' ? args.ticketId : name === 'sa_spawn_subtask' ? args.parentTicketId : args.id) ?? '').trim()
@@ -3846,9 +3857,12 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_resolve_attention') {
-      const ch = this.resolveSessionChannel(session, args)
-      const holder = this.resolveBoundForegroundHolder(session, ch)
       const attentionId = String(args.attentionId ?? '')
+      const resolveAtt = this.domain.store.getAttention(attentionId)
+      const isAmbiguous = resolveAtt?.assignmentId.startsWith('ambiguous-event:') ?? false
+      const ambigCaller = isAmbiguous ? this.resolveAmbiguousCallerIdentity(session, args) : undefined
+      const ch = isAmbiguous ? ambigCaller!.channel : this.resolveSessionChannel(session, args)
+      const holder = isAmbiguous ? ambigCaller!.channel : this.resolveBoundForegroundHolder(session, ch)
       const respond = this.nativeRequests.get(attentionId)
       if (!respond && this.domain.store.getDoc('native_request',attentionId)
           && this.domain.store.getAttention(attentionId)?.status === 'pending') {
@@ -3876,6 +3890,7 @@ export class CoordinatorServer {
         ...(decision !== undefined ? { decision } : {}),
         ...(targetTicketId !== undefined ? { targetTicketId } : {}),
         ...(holder ? { callerChannel: holder } : {}),
+        ...(ambigCaller?.workspace !== undefined ? { callerWorkspace: ambigCaller.workspace } : {}),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       })
       respond?.({allow:args.allow === true, ...(typeof args.reply === 'string' ? {reply:args.reply} : {})})

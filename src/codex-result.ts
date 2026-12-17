@@ -3,7 +3,8 @@ import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import type { Domain, ReportInput } from './domain.ts'
-import { extractWorkerInputTags, inspectWorkerInputIdentityDetail, type WorkerHandle, type WorkerInput } from './contracts.ts'
+import type { WorkerHandle, WorkerInput } from './contracts.ts'
+import { evaluateHostInputHistory } from './input-evidence.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 
 export type CodexAnswerPhase = 'final_answer' | 'partial_answer' | 'unphased'
@@ -254,10 +255,7 @@ export function hasCodexInputInHistory(
     const lines = raw.split('\n')
     if (truncated) lines.shift()
     let corruptedLines = 0
-    let sawUntaggedSameText = false
-    let sawCorrupted = false
-    let sawLegacyAmbiguous = false
-    let matchedCount = 0
+    const blocks: string[] = []
     for (const line of lines) {
       if (!line.trim()) continue
       let event: Record<string, unknown>
@@ -274,35 +272,32 @@ export function hasCodexInputInHistory(
       if (event.type === 'response_item' && p.role === 'user' && (p.type === undefined || p.type === 'message')) {
         texts = extractRawUserMessageBlocks(p.content)
       } else if (event.type === 'event_msg' && p.type === 'user_message') {
-        const raw = extractEventMsgText(p)
-        if (raw) texts = [raw]
+        const rawMsg = extractEventMsgText(p)
+        if (rawMsg) texts = [rawMsg]
       }
       if (texts.length === 0) continue
       if (inputQuery) {
-        let sawUntaggedCandidate = false
         for (const text of texts) {
-          const detail = inspectWorkerInputIdentityDetail(text, inputQuery, handleQuery, { frameDelimiters: ['\n\n', '\n'] })
-          if (detail === 'corrupted') sawCorrupted = true
-          else if (detail === 'legacy_ambiguous') sawLegacyAmbiguous = true
-          else if (detail === 'match') matchedCount++
-          else if (extractWorkerInputTags(text).length === 0 && needle && text.includes(needle)) {
-            sawUntaggedCandidate = true
-          }
+          if (text) blocks.push(text)
         }
-        if (sawUntaggedCandidate) sawUntaggedSameText = true
       } else if (texts.some(text => text.includes(needle))) {
         return 'found'
       }
     }
-    if (sawCorrupted) return 'unknown'
-    if (matchedCount > 0) return 'found'
-    if (sawLegacyAmbiguous) return 'unknown'
-    if (truncated || corruptedLines > 0) return 'unknown'
-    if (inputQuery?.sentAt) {
-      const sentMs = Date.parse(inputQuery.sentAt)
-      if (Number.isFinite(sentMs) && mtimeMs + 50 < sentMs) return 'unknown'
+    if (inputQuery) {
+      return evaluateHostInputHistory(
+        {
+          blocks,
+          frameDelimiters: ['\n\n', '\n'],
+          truncated,
+          corruptedLines,
+          historyMtimeMs: mtimeMs,
+        },
+        inputQuery,
+        handleQuery,
+      )
     }
-    if (sawUntaggedSameText) return 'unknown'
+    if (truncated || corruptedLines > 0) return 'unknown'
     return 'missing'
   } catch {
     return 'unknown'

@@ -271,6 +271,7 @@ async function callRouterMcpTool(
   toolArgs: Record<string, unknown>,
   surface?: PoolKey,
   clientSessionId?: string,
+  workspace?: string,
 ): Promise<unknown> {
   const url = `http://127.0.0.1:${conn.port}/mcp`
   const initHeaders: Record<string, string> = {
@@ -278,6 +279,7 @@ async function callRouterMcpTool(
     Authorization: `Bearer ${conn.authToken}`,
     ...(surface ? { 'x-super-agent-surface': surface } : {}),
     ...(clientSessionId ? { 'x-super-agent-client-session': clientSessionId } : {}),
+    ...(workspace ? { 'x-super-agent-workspace-encoded': encodeURIComponent(workspace) } : {}),
   }
   const initRes = await fetch(url, {
     method: 'POST',
@@ -1163,12 +1165,17 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   const foreground = () => {
+    const surface = parsed.flags.get('--surface')
     const session = parsed.flags.get('--session')
     const revision = parsed.flags.get('--revision')
-    if (session === undefined && revision === undefined) return {}
-    if (!session?.trim()) throw new Error('需要提供 --session')
+    if (surface === undefined && session === undefined && revision === undefined) return {}
+    if (!session?.trim()) {
+      throw new Error(surface !== undefined
+        ? '指定 --surface 时必须同时提供 --session 以明确当前操作窗口'
+        : '需要提供 --session')
+    }
     return {
-      surface: parsePoolKey(parsed.flags.get('--surface'), 'surface'),
+      surface: parsePoolKey(surface, 'surface'),
       clientSessionId: session.trim(),
       foregroundRevision: parseIntFlag(revision ?? '0', '--revision', { min: 0 }),
     }
@@ -1378,6 +1385,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const decisionRaw = parsed.flags.get('--decision')
     const decision = decisionRaw !== undefined ? parseTakeoverReviewConflictDecision(decisionRaw) : undefined
     const fg = foreground()
+    const approveWorkspace = parsed.flags.get('--workspace')?.trim() || undefined
     const result = await callRouterMcpTool(
       conn,
       'sa_resolve_attention',
@@ -1394,6 +1402,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       },
       fg.surface,
       fg.clientSessionId,
+      approveWorkspace,
     )
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
