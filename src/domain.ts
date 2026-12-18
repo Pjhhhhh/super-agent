@@ -408,16 +408,6 @@ function rateLimitReason(limit: AssignmentRateLimit, detail: string): string {
 }
 
 const bounded = (text: string, length = 360): string => text.length > length ? `${text.slice(0, length)}…` : text
-
-function isProcessGroupAlive(pgid: number | null | undefined): boolean {
-  if (!pgid || !Number.isSafeInteger(pgid) || pgid <= 1) return false
-  try {
-    process.kill(-pgid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
 const evidenceList = (value: unknown): unknown[] => value === undefined || value === null
   ? []
   : (Array.isArray(value) ? value : [value])
@@ -6705,6 +6695,13 @@ export class Domain {
     action,
     adapters = {},
     confirmNoActiveExecution = false,
+    adminAuthorized = false,
+    expectedAssignmentId,
+    expectedGeneration,
+    ackDirtyLease = false,
+    expectedChannel,
+    expectedWorkspace,
+    expectedRevision,
     reason,
     actor,
   }: {
@@ -6713,6 +6710,13 @@ export class Domain {
     action: 'retry' | 'cancel'
     adapters?: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>
     confirmNoActiveExecution?: boolean
+    adminAuthorized?: boolean
+    expectedAssignmentId?: string
+    expectedGeneration?: number
+    ackDirtyLease?: boolean
+    expectedChannel?: ChannelContext
+    expectedWorkspace?: string
+    expectedRevision?: number
     reason?: string
     actor?: Partial<ChannelContext>
   }): Promise<TicketView> {
@@ -6720,8 +6724,18 @@ export class Domain {
     const initial = this.requireTicket(id)
     const scope = `reconcile:${initial.id}:${action}`
     const normalizedNote = typeof reason === 'string' && reason.trim() ? bounded(reason.trim(), 300) : null
+    const normalizedExpectedAsgn = expectedAssignmentId?.trim() || null
+    const normalizedExpectedWs = expectedWorkspace ? this.normalizeWorkspaceScope(expectedWorkspace) : null
     const intent = {
       confirmNoActiveExecution: confirmNoActiveExecution === true,
+      adminAuthorized: adminAuthorized === true,
+      expectedAssignmentId: normalizedExpectedAsgn,
+      expectedGeneration: expectedGeneration ?? null,
+      ackDirtyLease: ackDirtyLease === true,
+      expectedSurface: expectedChannel?.surface ?? null,
+      expectedClientSessionId: expectedChannel?.clientSessionId ?? null,
+      expectedWorkspace: normalizedExpectedWs,
+      expectedRevision: expectedRevision ?? null,
       note: normalizedNote,
     }
     const priorOp = this.store.getDoc<{ scope: string; value: TicketView; fingerprint?: string }>('op', opId)
@@ -6736,7 +6750,27 @@ export class Domain {
       throw new Error(`工单 ${initial.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
     }
     if (initial.status !== 'needs_reconcile') throw new Error(`工单 ${initial.id} 当前状态为 ${initial.status}，无需核对`)
+    const initialRevision = this.store.foregroundRevision(initial.id)
+    if (expectedChannel && (expectedChannel.surface !== initial.surface || expectedChannel.clientSessionId !== initial.clientSessionId)) {
+      throw new Error('当前前台不持有该工单，持有者不匹配')
+    }
+    if (normalizedExpectedWs !== null && normalizedExpectedWs !== initial.workspaceDir) {
+      throw new Error('目标工单工作区与指定目录不匹配')
+    }
+    if (expectedRevision !== undefined && expectedRevision !== initialRevision) {
+      throw new Error('前台版本已变化，请核对当前持有者')
+    }
+    if (confirmNoActiveExecution === true && initialRevision > 0 && expectedRevision !== initialRevision) {
+      throw new Error('前台版本已变化，人工核销必须传入当前 foregroundRevision')
+    }
     const handle = this.store.getWorkerHandle(initial.activeAssignmentId)
+    const initialLease = this.store.listLeases().find(l => l.ticketId === initial.id)
+    if (normalizedExpectedAsgn !== null && (!handle || handle.assignmentId !== normalizedExpectedAsgn)) {
+      throw new Error('指定 assignmentId 与工单当前执行句柄不匹配')
+    }
+    if (expectedGeneration !== undefined && ((handle && handle.generation !== expectedGeneration) || initial.activeGeneration !== expectedGeneration)) {
+      throw new Error('指定代次与工单当前执行代次不匹配')
+    }
     if (action === 'retry' && initial.stopTarget === 'cancelled') throw new Error('已撤回执行授权')
     if (action === 'retry' && handle && this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) {
       throw new Error('已发出远端交付请求，需先核对远端结果，禁止直接重试')
@@ -6753,47 +6787,51 @@ export class Domain {
         this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
         throw new Error('缺少外部句柄，无法确认原执行已退出（请核实无残留宿主执行后传入 confirmNoActiveExecution: true）')
       }
+      if (adminAuthorized === true && initialLease?.dirty === true && ackDirtyLease !== true) {
+        const dirtyErr = '当前工单持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销'
+        this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, dirtyErr)
+        throw new Error(dirtyErr)
+      }
       auditMode = 'manual_no_handle'
     } else {
-      if (handle.adapter !== 'memory' && isProcessGroupAlive(handle.pgid)) {
-        probeState = 'active'
-        probeReason = `进程组 ${handle.pgid} 仍存在活跃进程`
+      const adapter = adapters[handle.adapter]
+      if (!adapter) {
+        probeState = 'adapter_missing'
+        probeReason = `缺少执行端 (${handle.adapter})，无法确认静默`
       } else {
-        const adapter = adapters[handle.adapter]
-        if (!adapter) {
-          probeState = 'adapter_missing'
-          probeReason = `缺少执行端 (${handle.adapter})，无法确认静默`
+        let q: QuiescenceState
+        try {
+          q = await adapter.confirmQuiescence({
+            adapter: handle.adapter,
+            assignmentId: handle.assignmentId,
+            generation: handle.generation,
+            hostSessionId: handle.hostSessionId,
+            hostTurnId: handle.hostTurnId,
+            pgid: handle.pgid,
+          }, { allowOfflineHistory: true })
+        } catch (error) {
+          q = {
+            quiescent: false,
+            unknown: true,
+            conflict: true,
+            reason: error instanceof Error ? error.message : String(error),
+          }
+        }
+        if (Array.isArray(q.remainingPids) && q.remainingPids.length > 0) {
+          probeState = 'active'
+          probeReason = q.reason?.trim() || `仍存在残留进程 (${q.remainingPids.join(',')})`
+        } else if (q.conflict === true) {
+          probeState = 'conflict'
+          probeReason = q.reason?.trim() || '静默探测返回不可人工覆盖的冲突状态'
+        } else if (q.quiescent === true && q.unknown !== true) {
+          probeState = 'quiescent'
+          probeReason = q.reason?.trim() || '执行端已确认静默'
+        } else if (q.unknown === true) {
+          probeState = 'unknown'
+          probeReason = q.reason?.trim() || '执行端无法确认静默状态'
         } else {
-          let q: QuiescenceState
-          try {
-            q = await adapter.confirmQuiescence({
-              adapter: handle.adapter,
-              assignmentId: handle.assignmentId,
-              generation: handle.generation,
-              hostSessionId: handle.hostSessionId,
-              hostTurnId: handle.hostTurnId,
-              pgid: handle.pgid,
-            })
-          } catch (error) {
-            q = {
-              quiescent: false,
-              unknown: true,
-              reason: error instanceof Error ? error.message : String(error),
-            }
-          }
-          if (Array.isArray(q.remainingPids) && q.remainingPids.length > 0) {
-            probeState = 'active'
-            probeReason = q.reason?.trim() || `仍存在残留进程 (${q.remainingPids.join(',')})`
-          } else if (q.quiescent === true && q.unknown !== true) {
-            probeState = 'quiescent'
-            probeReason = q.reason?.trim() || '执行端已确认静默'
-          } else if (q.unknown === true) {
-            probeState = 'unknown'
-            probeReason = q.reason?.trim() || '执行端无法确认静默状态'
-          } else {
-            probeState = 'active'
-            probeReason = q.reason?.trim() || '执行端确认仍在运行'
-          }
+          probeState = 'active'
+          probeReason = q.reason?.trim() || '执行端确认仍在运行'
         }
       }
 
@@ -6801,14 +6839,45 @@ export class Domain {
         this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
         throw new Error(`工单 ${initial.id} 仍未静默（已确认存在活跃执行：${probeReason}），即使传入 confirmNoActiveExecution 也禁止强制核销或释放租约`)
       }
+      if (probeState === 'conflict') {
+        this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
+        throw new Error(`工单 ${initial.id} 存在不可人工覆盖的静默冲突（${probeReason}），禁止核销或释放租约`)
+      }
       if (probeState === 'unknown' || probeState === 'adapter_missing') {
         if (action === 'retry') {
           this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
-          throw new Error(`工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止自动重试；如已人工核实无残留执行，请使用 cancel 配合 confirmNoActiveExecution: true 执行受控核销`)
+          throw new Error(`工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止自动重试；如已人工核实无残留执行，请通过独立管理员 CLI 使用 cancel 配合 --confirm-no-active-execution 执行受控核销`)
         }
         if (confirmNoActiveExecution !== true) {
           this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
-          throw new Error(`工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止恢复释放；如已人工核实无残留宿主执行，请传入 confirmNoActiveExecution: true 执行受控取消核销`)
+          throw new Error(`工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止恢复释放；如已人工核实无残留宿主执行，请通过独立管理员 CLI 传入 --confirm-no-active-execution --assignment ${handle.assignmentId} 执行受控取消核销`)
+        }
+        if (adminAuthorized !== true) {
+          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
+          throw new Error(`工单 ${initial.id} 有外部句柄的未知执行禁止通过普通 Router MCP 核销，请使用独立管理员 CLI（super-agent cancel ${initial.id} --confirm-no-active-execution --assignment ${handle.assignmentId}）`)
+        }
+        if (initial.stopTarget !== 'cancelled') {
+          const stopErr = `工单 ${initial.id} 人工核销已有未知句柄前必须先发起取消意图（stopTarget 须为 cancelled）`
+          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, stopErr)
+          throw new Error(stopErr)
+        }
+        if (this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) {
+          const forgeErr = `工单 ${initial.id} 已发出远端交付请求（forge_requested），须先核对远端结果，禁止人工核销`
+          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, forgeErr)
+          throw new Error(forgeErr)
+        }
+        if (normalizedExpectedAsgn !== handle.assignmentId) {
+          throw new Error(`工单 ${initial.id} 人工核销有句柄工单必须通过 --assignment 明确绑定当前 assignmentId (${handle.assignmentId})`)
+        }
+        if (initialLease && (initialLease.assignmentId !== handle.assignmentId || initialLease.generation !== handle.generation)) {
+          const leaseErr = `工单 ${initial.id} 租约归属与当前执行句柄不一致，拒绝释放`
+          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, leaseErr)
+          throw new Error(leaseErr)
+        }
+        if (initialLease?.dirty === true && ackDirtyLease !== true) {
+          const dirtyErr = `工单 ${initial.id} 当前持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销`
+          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, dirtyErr)
+          throw new Error(dirtyErr)
         }
         auditMode = 'manual_unknown_handle'
       } else {
@@ -6821,9 +6890,28 @@ export class Domain {
       if (this.isMigrationFrozen(row.id)) {
         throw new Error(`工单 ${row.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
       }
-      if (row.status !== 'needs_reconcile' || row.activeAssignmentId !== initial.activeAssignmentId
-        || row.activeGeneration !== initial.activeGeneration || row.stopTarget !== initial.stopTarget
-        || row.requirementsVersion !== initial.requirementsVersion) throw new Error('核对期间工单已变更')
+      if (row.status !== 'needs_reconcile') {
+        throw new Error('核对期间工单状态已变更')
+      }
+      if (
+        row.surface !== initial.surface
+        || row.clientSessionId !== initial.clientSessionId
+        || row.workspaceDir !== initial.workspaceDir
+        || this.store.foregroundRevision(row.id) !== initialRevision
+      ) {
+        throw new Error('核对期间工单持有者、工作区或前台版本已变更')
+      }
+      if (
+        row.activeAssignmentId !== initial.activeAssignmentId
+        || row.activeGeneration !== initial.activeGeneration
+        || row.stopTarget !== initial.stopTarget
+        || row.requirementsVersion !== initial.requirementsVersion
+      ) {
+        throw new Error('核对期间工单已变更')
+      }
+      if (auditMode === 'manual_unknown_handle' && row.stopTarget !== 'cancelled') {
+        throw new Error('人工核销已有未知句柄前必须先发起取消意图（stopTarget 须为 cancelled）')
+      }
       const currentHandle = this.store.getWorkerHandle(row.activeAssignmentId)
       if (Boolean(currentHandle) !== Boolean(handle)) {
         throw new Error('核对期间执行句柄状态已变更')
@@ -6835,17 +6923,49 @@ export class Domain {
         || currentHandle.hostSessionId !== handle.hostSessionId
         || currentHandle.hostTurnId !== handle.hostTurnId
         || currentHandle.pgid !== handle.pgid
+        || currentHandle.status !== handle.status
       )) {
         throw new Error('核对期间执行句柄已变更')
       }
-      if (currentHandle && currentHandle.adapter !== 'memory' && isProcessGroupAlive(currentHandle.pgid)) {
-        throw new Error(`工单 ${row.id} 仍未静默（已确认存在活跃执行：进程组 ${currentHandle.pgid} 仍存在活跃进程），禁止释放租约`)
+      if (auditMode === 'manual_unknown_handle') {
+        if (!currentHandle || currentHandle.assignmentId !== normalizedExpectedAsgn) {
+          throw new Error('核对期间执行句柄已变更')
+        }
+        if (this.store.getDoc('forge_requested', currentHandle.assignmentId + ':' + currentHandle.generation)) {
+          throw new Error('核对期间出现远端交付请求（forge_requested），禁止人工核销')
+        }
       }
       if (!currentHandle && confirmNoActiveExecution !== true) {
         throw new Error('缺少外部句柄，无法确认原执行已退出')
       }
+      const currentLease = this.store.listLeases().find(l => l.ticketId === row.id)
+      if (Boolean(currentLease) !== Boolean(initialLease)) {
+        throw new Error('核对期间租约状态已变更')
+      }
+      if (currentLease && initialLease && (
+        currentLease.assignmentId !== initialLease.assignmentId
+        || currentLease.generation !== initialLease.generation
+        || currentLease.mode !== initialLease.mode
+        || currentLease.dirty !== initialLease.dirty
+        || currentLease.workspaceDir !== initialLease.workspaceDir
+      )) {
+        throw new Error('核对期间租约状态或归属已变更')
+      }
+      if (currentHandle && currentLease && (
+        currentLease.assignmentId !== currentHandle.assignmentId
+        || currentLease.generation !== currentHandle.generation
+      )) {
+        throw new Error('租约归属与当前执行句柄不一致，拒绝释放')
+      }
+      if (currentLease?.dirty === true && (auditMode === 'manual_unknown_handle' || adminAuthorized === true) && ackDirtyLease !== true) {
+        throw new Error('当前工单持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销')
+      }
       const nowAt = this.now()
-      const lease = this.store.listLeases().find(l => l.ticketId === row.id)
+      const handleFinalStatus: 'stopped' | 'interrupted' | null = currentHandle
+        ? (action === 'cancel'
+            ? (auditMode === 'manual_unknown_handle' ? 'interrupted' : 'stopped')
+            : 'interrupted')
+        : null
       const auditRecord: ReconcileAuditRecord = {
         id: key('reconcile-audit', row.id, opId),
         opId,
@@ -6857,8 +6977,11 @@ export class Domain {
         adapter: currentHandle?.adapter ?? null,
         hostSessionId: currentHandle?.hostSessionId ?? null,
         hostTurnId: currentHandle?.hostTurnId ?? null,
-        leaseMode: lease?.mode ?? null,
-        leaseDirty: lease?.dirty ?? false,
+        leaseMode: currentLease?.mode ?? null,
+        leaseDirty: currentLease?.dirty ?? false,
+        ackDirtyLease: ackDirtyLease === true,
+        adminAuthorized: adminAuthorized === true,
+        handleFinalStatus,
         probeState,
         probeReason,
         confirmNoActiveExecution: confirmNoActiveExecution === true,
@@ -6887,7 +7010,7 @@ export class Domain {
           this.control({ opId: key('cascade', opId, child.id, 'cancel'), id: child.id, action: 'cancel' })
         }
         if (currentHandle) {
-          this.store.saveWorkerHandle({ ...currentHandle, status: 'stopped', endedAt: nowAt })
+          this.store.saveWorkerHandle({ ...currentHandle, status: handleFinalStatus!, endedAt: nowAt })
           this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
         } else if (row.activeAssignmentId) {
           this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
@@ -6896,10 +7019,18 @@ export class Domain {
         const stopReason = auditMode === 'quiescent_verified'
           ? '人工核对后取消'
           : auditMode === 'manual_unknown_handle'
-            ? '人工核实无残留执行后核销取消'
+            ? '管理员核实无残留执行后核销取消'
             : '人工核实无残留执行后取消'
         this.engine.stopTicket(row.coreId, stopReason)
-        this.store.releaseLease(row.id)
+        if (currentHandle) {
+          this.store.releaseLease(row.id, currentHandle.assignmentId)
+        } else if (currentLease) {
+          this.store.releaseLease(row.id, currentLease.assignmentId)
+        } else if (row.activeAssignmentId) {
+          this.store.releaseLease(row.id, row.activeAssignmentId)
+        } else {
+          this.store.releaseLease(row.id)
+        }
         this.store.updateTicketIndex({
           ...row,
           status: 'cancelled',
@@ -6921,7 +7052,15 @@ export class Domain {
         this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核实无残留执行后重试')
       }
       this.store.deleteDoc('takeover_migration', row.id)
-      this.store.releaseLease(row.id)
+      if (currentHandle) {
+        this.store.releaseLease(row.id, currentHandle.assignmentId)
+      } else if (currentLease) {
+        this.store.releaseLease(row.id, currentLease.assignmentId)
+      } else if (row.activeAssignmentId) {
+        this.store.releaseLease(row.id, row.activeAssignmentId)
+      } else {
+        this.store.releaseLease(row.id)
+      }
       this.store.updateTicketIndex({
         ...row,
         status: 'queued',

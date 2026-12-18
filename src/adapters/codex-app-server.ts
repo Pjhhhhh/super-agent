@@ -18,6 +18,7 @@ import {
   type HostWorkerAdapter,
   type LaunchContext,
   type MissedResultCandidate,
+  type QuiescenceProbeOptions,
   type QuiescenceState,
   type ReasoningEffort,
   type RoleModel,
@@ -171,6 +172,7 @@ export interface CodexAppServerAdapterOptions {
   readonly codexSocketPath?: string
   readonly superAgentHome?: string
   readonly authTokenPath?: string
+  readonly adminTokenPath?: string
   readonly seatbeltProfileDir?: string
   readonly codexBin?: string
   readonly codexHome?: string
@@ -746,6 +748,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   readonly codexSocketPath: string
   readonly superAgentHome: string
   readonly authTokenPath: string
+  readonly adminTokenPath: string
   private readonly seatbeltProfileDir: string
   private readonly codexBin: string
   private readonly codexHome?: string
@@ -784,6 +787,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     })
     this.superAgentHome = resolvedPaths.homeDir
     this.authTokenPath = options.authTokenPath?.trim() || resolvedPaths.authTokenPath
+    this.adminTokenPath = options.adminTokenPath?.trim() || resolvedPaths.adminTokenPath
     this.codexSocketPath = options.codexSocketPath?.trim() || resolvedPaths.codexSockPath
     const socketBytes = Buffer.byteLength(this.codexSocketPath, 'utf8')
     if (socketBytes >= MAX_UNIX_SOCKET_BYTES) {
@@ -1442,13 +1446,20 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       filesystem[canonicalizeSandboxPath(join(this.superAgentHome, sensitiveName), sensitiveName)] = 'none'
     }
     filesystem[seatbeltProfile.authTokenPath] = 'none'
+    if (seatbeltProfile.adminTokenPath) {
+      filesystem[seatbeltProfile.adminTokenPath] = 'none'
+    }
     for (const dirName of ['leases', 'logs', 'seatbelt']) {
       filesystem[canonicalizeSandboxPath(join(this.superAgentHome, dirName), dirName)] = 'read'
     }
-    for (const dirName of ['worker-claims', 'worker-tokens']) {
+    for (const dirName of ['admin', 'backups', 'worker-claims', 'worker-tokens']) {
       filesystem[canonicalizeSandboxPath(join(this.superAgentHome, dirName), dirName)] = 'none'
     }
-    if (seatbeltProfile.workerTokenPath && seatbeltProfile.workerTokenPath !== seatbeltProfile.authTokenPath) {
+    if (
+      seatbeltProfile.workerTokenPath
+      && seatbeltProfile.workerTokenPath !== seatbeltProfile.authTokenPath
+      && seatbeltProfile.workerTokenPath !== seatbeltProfile.adminTokenPath
+    ) {
       filesystem[seatbeltProfile.workerTokenPath] = 'read'
     }
 
@@ -1497,6 +1508,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       repoCommonDir: canonicalRepoCommon,
       superAgentHome: this.superAgentHome,
       authTokenPath: this.authTokenPath,
+      adminTokenPath: this.adminTokenPath,
       workerTokenPath: ctx.workerTokenPath,
     })
     const seatbeltProfilePath = writeSeatbeltProfileFile(
@@ -1758,12 +1770,30 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     await this.terminateAssignmentProcesses(handle.assignmentId)
   }
 
-  private async unknownAfterProcessCheck(handle: WorkerHandle, reason: string): Promise<QuiescenceState> {
-    const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId).catch(() => [])
-    if (remainingPids.length > 0) {
-      return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids }
+  private async scanProcessesChecked(
+    assignmentId: string,
+  ): Promise<{ readonly ok: true; readonly pids: number[] } | { readonly ok: false; readonly reason: string }> {
+    try {
+      return { ok: true, pids: await this.scanAssignmentProcessesAsync(assignmentId) }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      return { ok: false, reason: `进程扫描失败，无法确认无残留子进程 (${detail})` }
     }
-    return { quiescent: false, unknown: true, reason }
+  }
+
+  private async failProbeWithProcessCheck(
+    handle: WorkerHandle,
+    reason: string,
+    conflict: boolean,
+  ): Promise<QuiescenceState> {
+    const scan = await this.scanProcessesChecked(handle.assignmentId)
+    if (!scan.ok) {
+      return { quiescent: false, unknown: true, conflict: true, reason: scan.reason }
+    }
+    if (scan.pids.length > 0) {
+      return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids: scan.pids }
+    }
+    return { quiescent: false, unknown: true, ...(conflict ? { conflict: true } : {}), reason }
   }
 
   private async probeOfflineQuiescence(
@@ -1771,50 +1801,50 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     turnId: string,
     fallbackReason: string,
     expectedSocket: WebSocket | null,
-    session: ActiveSession | undefined,
   ): Promise<QuiescenceState> {
-    const unknown = (reason: string): QuiescenceState => ({ quiescent: false, unknown: true, reason })
-    try {
-      const evidence = readCodexTurnCompletionEvidence(handle.hostSessionId, turnId, this.codexHome)
-      const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId)
-      if (remainingPids.length > 0) {
-        return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids }
-      }
-      if (this.ws !== expectedSocket || (session && session.activeTurnId !== turnId)) {
-        return unknown('Codex 静默探测期间连接或轮次已变化')
-      }
-      if (evidence.kind === 'completed') {
-        if (session) {
-          session.turnActive = false
-          session.threadStatus = 'idle'
-        }
-        return {
-          quiescent: true,
-          remainingPids: [],
-          reason: `Codex 离线 rollout 已确认轮次完结 (${evidence.eventType})`,
-        }
-      }
-      if (evidence.kind === 'incomplete') {
-        return unknown(evidence.reason)
-      }
-      return unknown(`${fallbackReason}（${evidence.reason}）`)
-    } catch {
-      return this.unknownAfterProcessCheck(handle, fallbackReason)
+    const scan = await this.scanProcessesChecked(handle.assignmentId)
+    if (!scan.ok) {
+      return { quiescent: false, unknown: true, conflict: true, reason: scan.reason }
     }
+    if (scan.pids.length > 0) {
+      return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids: scan.pids }
+    }
+    if (this.sessionsByAssignment.has(handle.assignmentId)) {
+      return { quiescent: false, unknown: true, conflict: true, reason: '存在内存执行会话，禁止使用离线转录核对' }
+    }
+    const evidence = readCodexTurnCompletionEvidence(handle.hostSessionId, turnId, this.codexHome)
+    if (this.ws !== expectedSocket || this.sessionsByAssignment.has(handle.assignmentId)) {
+      return { quiescent: false, unknown: true, conflict: true, reason: 'Codex 静默探测期间连接或会话已变化' }
+    }
+    if (evidence.kind === 'completed') {
+      return {
+        quiescent: true,
+        remainingPids: [],
+        reason: `Codex 离线 rollout 已确认轮次完结 (${evidence.eventType})`,
+      }
+    }
+    if (evidence.kind === 'incomplete' || evidence.kind === 'conflict') {
+      return { quiescent: false, unknown: true, conflict: true, reason: evidence.reason }
+    }
+    return { quiescent: false, unknown: true, reason: `${fallbackReason}（${evidence.reason}）` }
   }
 
-  async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
+  async probeQuiescenceOnce(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState> {
+    const allowOffline = options?.allowOfflineHistory === true
     const session = this.sessionsByAssignment.get(handle.assignmentId)
     if (session && (session.ctx.generation !== handle.generation || session.threadId !== handle.hostSessionId)) {
-      return this.unknownAfterProcessCheck(handle, 'Codex 会话与当前执行记录不一致')
+      return this.failProbeWithProcessCheck(handle, 'Codex 会话与当前执行记录不一致', true)
     }
     const turnId = session?.activeTurnId ?? handle.hostTurnId
     if (!turnId || !handle.hostSessionId) {
-      return this.unknownAfterProcessCheck(handle, '缺少 Codex 会话或轮次标识')
+      return this.failProbeWithProcessCheck(handle, '缺少 Codex 会话或轮次标识', false)
     }
     const socket = this.ws
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      return this.probeOfflineQuiescence(handle, turnId, 'Codex 连接不可用，无法确认静默', socket, session)
+      if (allowOffline && !session) {
+        return this.probeOfflineQuiescence(handle, turnId, 'Codex 连接不可用，无法确认静默', socket)
+      }
+      return this.failProbeWithProcessCheck(handle, 'Codex 连接不可用，无法确认静默', false)
     }
     try {
       const rawRead = await this.sendRequest('thread/read', {
@@ -1826,12 +1856,12 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       const turns = Array.isArray(thread.turns) ? thread.turns : []
       const latest = asRecord(turns.at(-1) ?? null)
       if (thread.id !== handle.hostSessionId) {
-        return this.unknownAfterProcessCheck(handle, 'Codex 会话归属不符')
+        return this.failProbeWithProcessCheck(handle, 'Codex 会话归属不符', true)
       }
       const anyInProgress = turns.some(t => asRecord(t).status === 'inProgress')
       const active = status === 'active' || anyInProgress
       if (active) {
-        const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId)
+        const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId).catch(() => [])
         if (session) {
           session.turnActive = true
           session.threadStatus = 'active'
@@ -1839,23 +1869,32 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         return { quiescent: false, reason: 'Codex 执行轮仍处于运行态', remainingPids }
       }
       if (status === 'notLoaded') {
-        if (turns.length > 0 && latest.id !== turnId) {
-          return this.unknownAfterProcessCheck(handle, 'Codex 末轮归属不符')
+        if (session) {
+          return this.failProbeWithProcessCheck(handle, '内存执行会话仍在但宿主报告线程未加载，状态冲突', true)
         }
-        return this.probeOfflineQuiescence(handle, turnId, 'Codex 线程未加载且缺少离线完结证据', socket, session)
+        if (turns.length > 0 && latest.id !== turnId) {
+          return this.failProbeWithProcessCheck(handle, 'Codex 末轮归属不符', true)
+        }
+        if (allowOffline) {
+          return this.probeOfflineQuiescence(handle, turnId, 'Codex 线程未加载且缺少离线完结证据', socket)
+        }
+        return this.failProbeWithProcessCheck(handle, 'Codex 线程未加载，无法确认静默', false)
       }
       if (latest.id !== turnId) {
-        return this.unknownAfterProcessCheck(handle, 'Codex 末轮归属不符')
+        return this.failProbeWithProcessCheck(handle, 'Codex 末轮归属不符', true)
       }
       if (status !== 'idle' || !['completed', 'interrupted', 'failed'].includes(String(latest.status))) {
-        return this.unknownAfterProcessCheck(handle, 'Codex 宿主未确认执行轮已结束')
+        return this.failProbeWithProcessCheck(handle, 'Codex 宿主未确认执行轮已结束', true)
       }
-      const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId)
-      if (remainingPids.length > 0) {
-        return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids }
+      const scan = await this.scanProcessesChecked(handle.assignmentId)
+      if (!scan.ok) {
+        return { quiescent: false, unknown: true, conflict: true, reason: scan.reason }
+      }
+      if (scan.pids.length > 0) {
+        return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids: scan.pids }
       }
       if (this.ws !== socket || socket.readyState !== WebSocket.OPEN || (session && session.activeTurnId !== turnId)) {
-        return { quiescent: false, unknown: true, reason: 'Codex 静默探测期间连接或轮次已变化' }
+        return { quiescent: false, unknown: true, conflict: true, reason: 'Codex 静默探测期间连接或轮次已变化' }
       }
       if (session) {
         session.turnActive = false
@@ -1863,19 +1902,19 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       }
       return { quiescent: true, remainingPids: [] }
     } catch {
-      return this.unknownAfterProcessCheck(handle, '无法核对 Codex 轮次或子进程状态')
+      return this.failProbeWithProcessCheck(handle, '无法核对 Codex 轮次或子进程状态', false)
     }
   }
 
-  async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
-    let latest = await this.probeQuiescenceOnce(handle)
+  async confirmQuiescence(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState> {
+    let latest = await this.probeQuiescenceOnce(handle, options)
     if (latest.quiescent || latest.unknown || !this.verifyingCheck?.(handle.assignmentId) || this.quiescenceTimeoutMs <= 0) {
       return latest
     }
     const deadline = Date.now() + this.quiescenceTimeoutMs
     while (!latest.quiescent && !latest.unknown && Date.now() < deadline) {
       await sleep(Math.min(this.quiescencePollMs, Math.max(10, deadline - Date.now())))
-      latest = await this.probeQuiescenceOnce(handle)
+      latest = await this.probeQuiescenceOnce(handle, options)
     }
     return latest
   }

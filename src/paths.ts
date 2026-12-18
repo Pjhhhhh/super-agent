@@ -16,6 +16,9 @@ export interface SuperAgentPaths {
   readonly homeDir: string
   readonly dbPath: string
   readonly authTokenPath: string
+  readonly adminDir: string
+  readonly adminTokenPath: string
+  readonly backupsDir: string
   readonly daemonInfoPath: string
   readonly agyAppEndpointPath: string
   readonly autoRoutePolicyPath: string
@@ -80,6 +83,9 @@ export function resolvePaths({
     homeDir: home,
     dbPath: join(home, 'state.sqlite'),
     authTokenPath: join(home, 'auth.token'),
+    adminDir: join(home, 'admin'),
+    adminTokenPath: join(home, 'admin', 'admin.token'),
+    backupsDir: join(home, 'backups'),
     daemonInfoPath: join(home, 'daemon.json'),
     agyAppEndpointPath: join(home, 'agy-app-endpoint.json'),
     autoRoutePolicyPath: join(home, 'auto-route-policy.json'),
@@ -99,6 +105,7 @@ export function resolvePaths({
 export function ensurePaths(paths: SuperAgentPaths): void {
   for (const dir of [
     paths.homeDir,
+    paths.adminDir,
     paths.workerClaimsDir,
     paths.workerTokenDir,
     paths.leaseDir,
@@ -252,6 +259,32 @@ export function loadOrCreateAuthToken(authTokenPath: string): string {
   mkdirSync(dirname(authTokenPath), { recursive: true, mode: 0o700 })
   writeFileSync(authTokenPath, `${token}\n`, { mode: 0o600 })
   chmodSync(authTokenPath, 0o600)
+  return token
+}
+
+export function loadOrCreateAdminToken(adminTokenPath: string, disallowToken?: string): string {
+  try {
+    const existing = readFileSync(adminTokenPath, 'utf8').trim()
+    if (existing.length >= 32 && (!disallowToken || existing !== disallowToken)) {
+      chmodSync(dirname(adminTokenPath), 0o700)
+      chmodSync(adminTokenPath, 0o600)
+      return existing
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  let token = randomBytes(32).toString('hex')
+  while (disallowToken && token === disallowToken) {
+    token = randomBytes(32).toString('hex')
+  }
+  const dir = dirname(adminTokenPath)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  chmodSync(dir, 0o700)
+  const tmpPath = `${adminTokenPath}.${process.pid}.${randomUUID()}.tmp`
+  writeFileSync(tmpPath, `${token}\n`, { mode: 0o600 })
+  chmodSync(tmpPath, 0o600)
+  renameSync(tmpPath, adminTokenPath)
+  chmodSync(adminTokenPath, 0o600)
   return token
 }
 

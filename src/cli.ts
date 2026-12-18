@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { connect } from 'node:net'
-import { basename, dirname, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   NO_WORKSPACE_SCOPE,
@@ -100,6 +100,7 @@ const BOOLEAN_FLAGS = new Set([
   '--cross-system',
   '--allow-all-workspaces',
   '--confirm-no-active-execution',
+  '--ack-dirty-lease',
   '--help',
   '-h',
 ])
@@ -166,6 +167,8 @@ const VALUE_FLAGS = new Set([
   '--answer',
   '--progress',
   '--decision',
+  '--assignment',
+  '--generation',
 ])
 
 function parseCliArgs(args: readonly string[]): ParsedCliArgs {
@@ -264,6 +267,30 @@ function loadDaemonConnection(homeOverride?: string): DaemonConnection | null {
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) return null
   const authToken = readFileSync(paths.authTokenPath, 'utf8').trim()
   return authToken ? { port, authToken } : null
+}
+
+function loadAdminConnection(homeOverride?: string): { readonly port: number; readonly adminToken: string } {
+  const paths = resolvePaths({ homeDir: homeOverride })
+  if (!existsSync(paths.daemonInfoPath)) {
+    throw new Error('Coordinator daemon.json 不存在，无法连接独立管理通道')
+  }
+  const info = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8')) as { pid?: unknown; port?: unknown }
+  const pid = typeof info.pid === 'number' ? info.pid : Number(info.pid)
+  if (!isPidAlive(pid)) {
+    throw new Error('Coordinator 未运行，无法连接独立管理通道')
+  }
+  const port = typeof info.port === 'number' ? info.port : Number(info.port)
+  if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
+    throw new Error('daemon.json 中的 port 无效')
+  }
+  if (!existsSync(paths.adminTokenPath)) {
+    throw new Error(`独立管理凭证不存在或无权访问: ${paths.adminTokenPath}`)
+  }
+  const adminToken = readFileSync(paths.adminTokenPath, 'utf8').trim()
+  if (adminToken.length < 32) {
+    throw new Error('独立管理凭证无效')
+  }
+  return { port, adminToken }
 }
 
 async function callRouterMcpTool(
@@ -382,7 +409,19 @@ function decorateTickets(result: unknown): unknown {
 function normalizeWatchWorkspace(raw: string): string {
   const trimmed = raw.trim()
   if (isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
-  try { return realpathSync(trimmed) } catch { return resolve(trimmed) }
+  const abs = resolve(trimmed)
+  try { return realpathSync(abs) } catch {}
+  const trailing: string[] = []
+  let current = abs
+  while (true) {
+    const parent = dirname(current)
+    if (parent === current) return abs
+    trailing.unshift(basename(current))
+    current = parent
+    if (existsSync(current)) {
+      try { return join(realpathSync(current), ...trailing) } catch { return abs }
+    }
+  }
 }
 
 function resolveWorkerMcpUrl(rawUrl?: string, homeOverride?: string): string {
@@ -493,8 +532,8 @@ function usage(): string {
     '  submit [--workspace D | --no-workspace] --message M [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S]',
     '  follow <ticketId> --text T [--mode write|live_read|exclusive_exec]',
     '  pause <ticketId>                暂停工单',
-    '  cancel <ticketId> [--confirm-no-active-execution --surface S --session C [--revision N] [--workspace D | --no-workspace] [--reason R]]  取消工单或人工核销 needs_reconcile',
-    '  resume <ticketId> [--confirm-no-active-execution --surface S --session C [--revision N] [--workspace D | --no-workspace] [--reason R]]  恢复暂停/失败或无句柄 needs_reconcile 工单',
+    '  cancel <ticketId> [--confirm-no-active-execution --assignment A [--ack-dirty-lease] [--surface S --session C] [--revision N] [--workspace D | --no-workspace] [--reason R]]  取消工单或管理员核销 needs_reconcile',
+    '  resume <ticketId>               恢复暂停/失败工单',
     '  approve <attentionId> [--allow|--deny|--defer] [--target T-01] [--reply R]',
     '  event --source S --thread source:id --text T [--workspace W] [--bot] [--actor A]',
     '  poll-sources [--once]           轮询外部 GitHub / Gitea 评论事件源',
@@ -1088,6 +1127,92 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     return
   }
 
+  if (command === 'pause' || command === 'cancel' || command === 'resume') {
+    const id = parsed.positionals[0]
+    if (!id) throw new Error(`${command} 需要提供 <ticketId>`)
+    const confirmNoActiveExecution = parsed.booleans.has('--confirm-no-active-execution')
+    const ackDirtyLease = parsed.booleans.has('--ack-dirty-lease')
+    const rawAssignment = parsed.flags.get('--assignment')
+    const rawGeneration = parsed.flags.get('--generation')
+    const rawReason = parsed.flags.get('--reason')
+    const hasManualWriteOffFlag = confirmNoActiveExecution
+      || ackDirtyLease
+      || rawAssignment !== undefined
+      || rawGeneration !== undefined
+      || rawReason !== undefined
+    if ((command === 'pause' || command === 'resume') && hasManualWriteOffFlag) {
+      throw new Error(`${command} 不支持人工核销参数（--confirm-no-active-execution / --assignment / --ack-dirty-lease / --generation / --reason）`)
+    }
+    if (!confirmNoActiveExecution && hasManualWriteOffFlag) {
+      throw new Error('--assignment / --ack-dirty-lease / --generation / --reason 仅可配合 --confirm-no-active-execution 使用')
+    }
+    if (confirmNoActiveExecution) {
+      const assignmentId = rawAssignment?.trim()
+      if (rawAssignment !== undefined && !assignmentId) {
+        throw new Error('--assignment 不能为空')
+      }
+      const generation = rawGeneration !== undefined
+        ? parseIntFlag(rawGeneration, '--generation', { min: 1 })
+        : undefined
+      const reason = rawReason?.trim()
+      if (rawReason !== undefined && !reason) {
+        throw new Error('--reason 不能为空')
+      }
+      const noWorkspace = parsed.booleans.has('--no-workspace')
+      const rawWorkspace = parsed.flags.get('--workspace')
+      if (noWorkspace && rawWorkspace !== undefined) {
+        throw new Error('--no-workspace 与 --workspace 不能同时指定')
+      }
+      if (rawWorkspace !== undefined && !rawWorkspace.trim()) {
+        throw new Error('工作目录 不能为空')
+      }
+      const controlWorkspace = noWorkspace
+        ? NO_WORKSPACE_SCOPE
+        : (rawWorkspace !== undefined ? normalizeWatchWorkspace(rawWorkspace) : undefined)
+      const surfaceRaw = parsed.flags.get('--surface')
+      const sessionRaw = parsed.flags.get('--session')
+      const revisionRaw = parsed.flags.get('--revision')
+      if ((surfaceRaw !== undefined) !== (sessionRaw !== undefined)) {
+        throw new Error('--surface 与 --session 必须同时提供或同时省略')
+      }
+      const surface = surfaceRaw !== undefined ? parsePoolKey(surfaceRaw, 'surface') : undefined
+      const clientSessionId = sessionRaw !== undefined ? sessionRaw.trim() : undefined
+      if (sessionRaw !== undefined && !clientSessionId) {
+        throw new Error('--session 不能为空')
+      }
+      const foregroundRevision = revisionRaw !== undefined
+        ? parseIntFlag(revisionRaw, '--revision', { min: 0 })
+        : undefined
+      const adminConn = loadAdminConnection(homeOverride)
+      const res = await fetch(`http://127.0.0.1:${adminConn.port}/admin/reconcile-cancel`, {
+        method: 'POST',
+        redirect: 'error',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminConn.adminToken}`,
+        },
+        body: JSON.stringify({
+          opId: randomUUID(),
+          id,
+          confirmNoActiveExecution: true,
+          ...(assignmentId !== undefined ? { assignmentId } : {}),
+          ...(generation !== undefined ? { generation } : {}),
+          ...(ackDirtyLease ? { ackDirtyLease: true } : {}),
+          ...(surface !== undefined && clientSessionId !== undefined ? { surface, clientSessionId } : {}),
+          ...(foregroundRevision !== undefined ? { foregroundRevision } : {}),
+          ...(controlWorkspace !== undefined ? { workspace: controlWorkspace } : {}),
+          ...(reason !== undefined ? { reason } : {}),
+        }),
+      })
+      const body = await res.json().catch(() => ({})) as { error?: string }
+      if (!res.ok) {
+        throw new Error(typeof body.error === 'string' && body.error ? body.error : `管理员核销失败 (HTTP ${res.status})`)
+      }
+      process.stdout.write(`${JSON.stringify(body, null, 2)}\n`)
+      return
+    }
+  }
+
   const conn = loadDaemonConnection(homeOverride)
   if (!conn) throw new Error('Coordinator 守护进程未运行，请先执行 super-agent daemon')
 
@@ -1362,18 +1487,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'pause' || command === 'cancel' || command === 'resume') {
     const id = parsed.positionals[0]
     if (!id) throw new Error(`${command} 需要提供 <ticketId>`)
-    const confirmNoActiveExecution = parsed.booleans.has('--confirm-no-active-execution')
-    const rawReason = parsed.flags.get('--reason')
-    const reason = rawReason?.trim()
-    if (rawReason !== undefined && !reason) {
-      throw new Error('--reason 不能为空')
-    }
-    if (confirmNoActiveExecution && command === 'pause') {
-      throw new Error('pause 不支持 --confirm-no-active-execution')
-    }
-    if (reason !== undefined && !confirmNoActiveExecution) {
-      throw new Error('--reason 仅可配合 --confirm-no-active-execution 使用')
-    }
     const noWorkspace = parsed.booleans.has('--no-workspace')
     const rawWorkspace = parsed.flags.get('--workspace')
     if (noWorkspace && rawWorkspace !== undefined) {
@@ -1386,9 +1499,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ? NO_WORKSPACE_SCOPE
       : (rawWorkspace !== undefined ? normalizeWatchWorkspace(rawWorkspace) : undefined)
     const fg = foreground()
-    if (confirmNoActiveExecution && (!fg.surface || !fg.clientSessionId)) {
-      throw new Error('使用 --confirm-no-active-execution 时必须提供 --surface 与 --session 以核验持有权并写入核销审计')
-    }
     const result = await callRouterMcpTool(
       conn,
       'sa_control',
@@ -1397,8 +1507,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         opId: randomUUID(),
         id,
         action: command,
-        ...(confirmNoActiveExecution ? { confirmNoActiveExecution: true } : {}),
-        ...(reason !== undefined ? { reason } : {}),
       },
       fg.surface,
       fg.clientSessionId,

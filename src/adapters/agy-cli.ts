@@ -492,6 +492,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
     const protectedPaths = [
       this.options.paths.authTokenPath,
+      this.options.paths.adminDir,
+      this.options.paths.adminTokenPath,
+      this.options.paths.backupsDir,
       this.options.paths.dbPath,
       this.options.paths.daemonInfoPath,
       this.options.paths.autoRoutePolicyPath,
@@ -505,7 +508,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         if (sanitized.includes(variant)) return true
       }
     }
-    if (/(?:^|[\\/\s"'])(?:auth\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json)(?:$|[\\/\s"'])/i.test(sanitized)) {
+    if (/(?:^|[\\/\s"'])(?:auth\.token|admin\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json)(?:$|[\\/\s"'])/i.test(sanitized)) {
       return true
     }
     return false
@@ -1203,12 +1206,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private async inspectGroup(handle: WorkerHandle, waitForUsage: boolean): Promise<QuiescenceState> {
     const pgid = handle.pgid
     const session = this.sessions.get(handle.assignmentId)
-    if (!pgid || pgid <= 1 || !Number.isSafeInteger(pgid) || (session && (session.pgid !== pgid
-        || session.ctx.generation !== handle.generation || session.sessionId !== handle.hostSessionId))) {
-      return {quiescent:false, unknown:true, reason:'缺少有效的 AGY 执行进程组或会话归属不符'}
+    if (session && (session.pgid !== pgid
+        || session.ctx.generation !== handle.generation || session.sessionId !== handle.hostSessionId)) {
+      if (session.pgid && session.pgid > 1 && Number.isSafeInteger(session.pgid) && isPgidAlive(session.pgid)) {
+        return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(session.pgid) }
+      }
+      if (pgid && pgid > 1 && Number.isSafeInteger(pgid) && isPgidAlive(pgid)) {
+        return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(pgid) }
+      }
+      return { quiescent: false, unknown: true, conflict: true, reason: 'AGY 执行进程组或会话归属不符' }
+    }
+    if (!pgid || pgid <= 1 || !Number.isSafeInteger(pgid)) {
+      return { quiescent: false, unknown: true, reason: '缺少有效的 AGY 执行进程组' }
     }
     if (isPgidAlive(pgid)) {
-      return {quiescent:false, reason:'进程组仍存在未退出的子进程', remainingPids:listPgidPids(pgid)}
+      return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(pgid) }
     }
     if (!this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId) && waitForUsage) {
       await sleep(150)

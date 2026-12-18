@@ -368,11 +368,13 @@ test('P5. 显式开启 auto-route、目录自动继承、schedule 拦截、PostT
       assert.equal(denyJson.decision, 'deny')
       assert.ok(String(denyJson.reason).includes('schedule'))
 
+      const trustedNodeQuoted = `'${resolve(process.execPath).replaceAll("'", "'\\''")}'`
+      const trustedCliQuoted = `'${realpathSync(CLI_BIN).replaceAll("'", "'\\''")}'`
       const allowAwait = await runHookInput(
         ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
         {
           conversationId: 'conv-p5-1',
-          toolCall: { name: 'run_command', args: { CommandLine: `super-agent await-outbox --session conv-p5-1 --surface agy-app --home ${homeDir}` } },
+          toolCall: { name: 'run_command', args: { CommandLine: `${trustedNodeQuoted} ${trustedCliQuoted} await-outbox --session conv-p5-1 --surface agy-app --home '${homeDir.replaceAll("'", "'\\''")}'` } },
           workspacePaths: [workspace],
         },
       )
