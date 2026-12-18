@@ -331,6 +331,47 @@ export interface DispatchHandle {
   readonly roleModel: RoleModel
 }
 
+export type ReconcileErrorCode =
+  | 'active_execution'
+  | 'quiescence_conflict'
+  | 'quiescence_unconfirmed'
+  | 'no_handle'
+  | 'state_drift'
+  | 'precondition_failed'
+
+export class ReconcileError extends Error {
+  readonly code: ReconcileErrorCode
+  readonly probeState: ReconcileProbeState | null
+  constructor(code: ReconcileErrorCode, probeState: ReconcileProbeState | null, message: string) {
+    super(message)
+    this.name = 'ReconcileError'
+    this.code = code
+    this.probeState = probeState
+  }
+}
+
+export interface ControlExpectedState {
+  readonly surface?: PoolKey
+  readonly clientSessionId?: string
+  readonly workspaceDir?: string
+  readonly foregroundRevision?: number
+  readonly activeAssignmentId?: string | null
+  readonly activeGeneration?: number
+  readonly status?: TicketStatus
+}
+
+interface ReconcileSnapshot {
+  readonly ticketId: string
+  readonly surface: PoolKey
+  readonly clientSessionId: string
+  readonly workspaceDir: string
+  readonly foregroundRevision: number
+  readonly activeAssignmentId: string | null
+  readonly activeGeneration: number
+  readonly stopTarget: TicketIndexRow['stopTarget']
+  readonly requirementsVersion: number
+}
+
 export interface DispatchSummary {
   readonly launched: readonly string[]
   readonly delivered: readonly string[]
@@ -4351,13 +4392,31 @@ export class Domain {
     }, {workspace:resolvedWorkspace, text:input.text, actor:input.actorId, human:input.human})
   }
 
-  control({ opId, id, action }: { opId: string; id: string; action: ControlAction }): TicketView {
+  control({ opId, id, action, expectedState }: {
+    opId: string
+    id: string
+    action: ControlAction
+    expectedState?: ControlExpectedState
+  }): TicketView {
     const initial = this.requireTicket(id)
     const ticketId = initial.id
     this.operation(opId, `control:${ticketId}:${action}`, () => {
       const row = this.requireTicket(ticketId)
       if (this.isMigrationFrozen(row.id)) {
         throw new Error(`工单 ${row.id} 正在执行体系迁移中，冻结期间禁止执行控制操作`)
+      }
+      if (expectedState) {
+        if (
+          (expectedState.surface !== undefined && row.surface !== expectedState.surface)
+          || (expectedState.clientSessionId !== undefined && row.clientSessionId !== expectedState.clientSessionId)
+          || (expectedState.workspaceDir !== undefined && row.workspaceDir !== expectedState.workspaceDir)
+          || (expectedState.foregroundRevision !== undefined && this.store.foregroundRevision(row.id) !== expectedState.foregroundRevision)
+          || (expectedState.activeAssignmentId !== undefined && row.activeAssignmentId !== expectedState.activeAssignmentId)
+          || (expectedState.activeGeneration !== undefined && row.activeGeneration !== expectedState.activeGeneration)
+          || (expectedState.status !== undefined && row.status !== expectedState.status)
+        ) {
+          throw new ReconcileError('state_drift', null, '核对期间工单持有者、工作区、前台版本或执行状态已变更')
+        }
       }
       const activeHandle = this.activeHandle(row)
       if (row.status === 'needs_reconcile') {
@@ -6658,29 +6717,83 @@ export class Domain {
     })
   }
 
-  private persistReconcileProbeReason(
-    ticketId: string,
-    expectedAssignmentId: string | null,
-    expectedGeneration: number,
-    reason: string,
-  ): void {
+  private isReconcileSnapshotCurrent(row: TicketIndexRow | undefined, snapshot: ReconcileSnapshot): boolean {
+    if (!row || row.status !== 'needs_reconcile' || this.isMigrationFrozen(row.id)) return false
+    return (
+      row.surface === snapshot.surface
+      && row.clientSessionId === snapshot.clientSessionId
+      && row.workspaceDir === snapshot.workspaceDir
+      && this.store.foregroundRevision(row.id) === snapshot.foregroundRevision
+      && row.activeAssignmentId === snapshot.activeAssignmentId
+      && row.activeGeneration === snapshot.activeGeneration
+      && row.stopTarget === snapshot.stopTarget
+      && row.requirementsVersion === snapshot.requirementsVersion
+    )
+  }
+
+  private persistReconcileProbeReason(snapshot: ReconcileSnapshot, reason: string): boolean {
     const trimmed = bounded(reason.trim(), 500)
-    if (!trimmed) return
-    this.store.atomic(() => {
-      const fresh = this.store.getTicketIndex(ticketId)
-      if (
-        !fresh
-        || fresh.status !== 'needs_reconcile'
-        || fresh.activeAssignmentId !== expectedAssignmentId
-        || fresh.activeGeneration !== expectedGeneration
-      ) return
-      if (fresh.waitReason === trimmed) return
+    return this.store.atomic(() => {
+      const fresh = this.store.getTicketIndex(snapshot.ticketId)
+      if (!this.isReconcileSnapshotCurrent(fresh, snapshot)) return false
+      if (!trimmed || fresh!.waitReason === trimmed) return true
       this.store.updateTicketIndex({
-        ...fresh,
+        ...fresh!,
         waitReason: trimmed,
         updatedAt: this.now(),
       })
+      return true
     })
+  }
+
+  private failReconcileWithSnapshotGuard(
+    snapshot: ReconcileSnapshot,
+    code: ReconcileErrorCode,
+    probeState: ReconcileProbeState | null,
+    persistReason: string,
+    errorMessage: string,
+  ): never {
+    const stillCurrent = this.persistReconcileProbeReason(snapshot, persistReason)
+    if (!stillCurrent) {
+      throw new ReconcileError('state_drift', probeState, '核对期间工单持有者、工作区、前台版本或执行状态已变更')
+    }
+    throw new ReconcileError(code, probeState, errorMessage)
+  }
+
+  private verifyExecutionAndLeaseConsistency(
+    row: TicketIndexRow,
+    handle: WorkerHandleRow | undefined,
+    lease: LeaseRecord | undefined,
+  ): string | null {
+    if (handle && (handle.assignmentId !== row.activeAssignmentId || handle.generation !== row.activeGeneration)) {
+      return `工单 ${row.id} 当前执行句柄与工单活动执行代次不一致，拒绝核销`
+    }
+    if (lease) {
+      if (handle && (lease.assignmentId !== handle.assignmentId || lease.generation !== handle.generation)) {
+        return `工单 ${row.id} 租约归属或代次与当前执行句柄不一致，拒绝释放`
+      }
+      if (!handle && row.activeAssignmentId && (lease.assignmentId !== row.activeAssignmentId || lease.generation !== row.activeGeneration)) {
+        return `工单 ${row.id} 无句柄但租约归属或代次与当前活动执行不一致，拒绝释放`
+      }
+      if (!handle && !row.activeAssignmentId && row.activeGeneration > 0 && lease.generation !== row.activeGeneration) {
+        return `工单 ${row.id} 租约代次与工单当前代次不一致，拒绝释放`
+      }
+    }
+    return null
+  }
+
+  private releaseVerifiedLease(
+    row: TicketIndexRow,
+    handle: WorkerHandleRow | undefined,
+    lease: LeaseRecord | undefined,
+  ): void {
+    if (!lease) return
+    const expectedAssignmentId = handle?.assignmentId ?? row.activeAssignmentId
+    if (expectedAssignmentId) {
+      this.store.releaseLease(row.id, expectedAssignmentId)
+    } else {
+      this.store.releaseLease(row.id, lease.assignmentId)
+    }
   }
 
   getReconcileAudit(ticketId: string): readonly ReconcileAuditRecord[] {
@@ -6747,33 +6860,55 @@ export class Domain {
       return priorOp.value
     }
     if (this.isMigrationFrozen(initial.id)) {
-      throw new Error(`工单 ${initial.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
+      throw new ReconcileError('precondition_failed', null, `工单 ${initial.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
     }
-    if (initial.status !== 'needs_reconcile') throw new Error(`工单 ${initial.id} 当前状态为 ${initial.status}，无需核对`)
+    if (initial.status !== 'needs_reconcile') {
+      throw new ReconcileError('precondition_failed', null, `工单 ${initial.id} 当前状态为 ${initial.status}，无需核对`)
+    }
     const initialRevision = this.store.foregroundRevision(initial.id)
+    const snapshot: ReconcileSnapshot = {
+      ticketId: initial.id,
+      surface: initial.surface,
+      clientSessionId: initial.clientSessionId,
+      workspaceDir: initial.workspaceDir,
+      foregroundRevision: initialRevision,
+      activeAssignmentId: initial.activeAssignmentId,
+      activeGeneration: initial.activeGeneration,
+      stopTarget: initial.stopTarget,
+      requirementsVersion: initial.requirementsVersion,
+    }
     if (expectedChannel && (expectedChannel.surface !== initial.surface || expectedChannel.clientSessionId !== initial.clientSessionId)) {
-      throw new Error('当前前台不持有该工单，持有者不匹配')
+      throw new ReconcileError('precondition_failed', null, '当前前台不持有该工单，持有者不匹配')
     }
     if (normalizedExpectedWs !== null && normalizedExpectedWs !== initial.workspaceDir) {
-      throw new Error('目标工单工作区与指定目录不匹配')
+      throw new ReconcileError('precondition_failed', null, '目标工单工作区与指定目录不匹配')
     }
     if (expectedRevision !== undefined && expectedRevision !== initialRevision) {
-      throw new Error('前台版本已变化，请核对当前持有者')
+      throw new ReconcileError('precondition_failed', null, '前台版本已变化，请核对当前持有者')
     }
     if (confirmNoActiveExecution === true && initialRevision > 0 && expectedRevision !== initialRevision) {
-      throw new Error('前台版本已变化，人工核销必须传入当前 foregroundRevision')
+      throw new ReconcileError('precondition_failed', null, '前台版本已变化，人工核销必须传入当前 foregroundRevision')
     }
     const handle = this.store.getWorkerHandle(initial.activeAssignmentId)
     const initialLease = this.store.listLeases().find(l => l.ticketId === initial.id)
+    if (confirmNoActiveExecution === true && adminAuthorized === true && handle && normalizedExpectedAsgn !== handle.assignmentId) {
+      throw new ReconcileError('precondition_failed', null, `工单 ${initial.id} 人工核销有句柄工单必须通过 --assignment 明确绑定当前 assignmentId (${handle.assignmentId})`)
+    }
     if (normalizedExpectedAsgn !== null && (!handle || handle.assignmentId !== normalizedExpectedAsgn)) {
-      throw new Error('指定 assignmentId 与工单当前执行句柄不匹配')
+      throw new ReconcileError('precondition_failed', null, '指定 assignmentId 与工单当前执行句柄不匹配')
     }
     if (expectedGeneration !== undefined && ((handle && handle.generation !== expectedGeneration) || initial.activeGeneration !== expectedGeneration)) {
-      throw new Error('指定代次与工单当前执行代次不匹配')
+      throw new ReconcileError('precondition_failed', null, '指定代次与工单当前执行代次不匹配')
     }
-    if (action === 'retry' && initial.stopTarget === 'cancelled') throw new Error('已撤回执行授权')
+    const initialConsistencyErr = this.verifyExecutionAndLeaseConsistency(initial, handle, initialLease)
+    if (initialConsistencyErr) {
+      this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', null, initialConsistencyErr, initialConsistencyErr)
+    }
+    if (action === 'retry' && initial.stopTarget === 'cancelled') {
+      throw new ReconcileError('precondition_failed', null, '已撤回执行授权')
+    }
     if (action === 'retry' && handle && this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) {
-      throw new Error('已发出远端交付请求，需先核对远端结果，禁止直接重试')
+      throw new ReconcileError('precondition_failed', null, '已发出远端交付请求，需先核对远端结果，禁止直接重试')
     }
 
     let probeState: ReconcileProbeState
@@ -6784,13 +6919,17 @@ export class Domain {
       probeState = 'no_handle'
       probeReason = '缺少外部句柄，无法确认原执行已退出'
       if (confirmNoActiveExecution !== true) {
-        this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
-        throw new Error('缺少外部句柄，无法确认原执行已退出（请核实无残留宿主执行后传入 confirmNoActiveExecution: true）')
+        this.failReconcileWithSnapshotGuard(
+          snapshot,
+          'no_handle',
+          probeState,
+          probeReason,
+          '缺少外部句柄，无法确认原执行已退出（请核实无残留宿主执行后传入 confirmNoActiveExecution: true）',
+        )
       }
       if (adminAuthorized === true && initialLease?.dirty === true && ackDirtyLease !== true) {
         const dirtyErr = '当前工单持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销'
-        this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, dirtyErr)
-        throw new Error(dirtyErr)
+        this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, dirtyErr, dirtyErr)
       }
       auditMode = 'manual_no_handle'
     } else {
@@ -6836,48 +6975,66 @@ export class Domain {
       }
 
       if (probeState === 'active') {
-        this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
-        throw new Error(`工单 ${initial.id} 仍未静默（已确认存在活跃执行：${probeReason}），即使传入 confirmNoActiveExecution 也禁止强制核销或释放租约`)
+        this.failReconcileWithSnapshotGuard(
+          snapshot,
+          'active_execution',
+          probeState,
+          probeReason,
+          `工单 ${initial.id} 仍未静默（已确认存在活跃执行：${probeReason}），即使传入 confirmNoActiveExecution 也禁止强制核销或释放租约`,
+        )
       }
       if (probeState === 'conflict') {
-        this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
-        throw new Error(`工单 ${initial.id} 存在不可人工覆盖的静默冲突（${probeReason}），禁止核销或释放租约`)
+        this.failReconcileWithSnapshotGuard(
+          snapshot,
+          'quiescence_conflict',
+          probeState,
+          probeReason,
+          `工单 ${initial.id} 存在不可人工覆盖的静默冲突（${probeReason}），禁止核销或释放租约`,
+        )
       }
       if (probeState === 'unknown' || probeState === 'adapter_missing') {
         if (action === 'retry') {
-          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
-          throw new Error(`工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止自动重试；如已人工核实无残留执行，请通过独立管理员 CLI 使用 cancel 配合 --confirm-no-active-execution 执行受控核销`)
+          this.failReconcileWithSnapshotGuard(
+            snapshot,
+            'quiescence_unconfirmed',
+            probeState,
+            probeReason,
+            `工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止自动重试；如已人工核实无残留执行，请通过独立管理员 CLI 使用 cancel 配合 --confirm-no-active-execution 执行受控核销`,
+          )
         }
         if (confirmNoActiveExecution !== true) {
-          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
-          throw new Error(`工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止恢复释放；如已人工核实无残留宿主执行，请通过独立管理员 CLI 传入 --confirm-no-active-execution --assignment ${handle.assignmentId} 执行受控取消核销`)
+          this.failReconcileWithSnapshotGuard(
+            snapshot,
+            'quiescence_unconfirmed',
+            probeState,
+            probeReason,
+            `工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止恢复释放；如已人工核实无残留宿主执行，请通过独立管理员 CLI 传入 --confirm-no-active-execution --assignment ${handle.assignmentId} 执行受控取消核销`,
+          )
         }
         if (adminAuthorized !== true) {
-          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
-          throw new Error(`工单 ${initial.id} 有外部句柄的未知执行禁止通过普通 Router MCP 核销，请使用独立管理员 CLI（super-agent cancel ${initial.id} --confirm-no-active-execution --assignment ${handle.assignmentId}）`)
+          this.failReconcileWithSnapshotGuard(
+            snapshot,
+            'precondition_failed',
+            probeState,
+            probeReason,
+            `工单 ${initial.id} 有外部句柄的未知执行禁止通过普通 Router MCP 核销，请使用独立管理员 CLI（super-agent cancel ${initial.id} --confirm-no-active-execution --assignment ${handle.assignmentId}）`,
+          )
         }
         if (initial.stopTarget !== 'cancelled') {
           const stopErr = `工单 ${initial.id} 人工核销已有未知句柄前必须先发起取消意图（stopTarget 须为 cancelled）`
-          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, stopErr)
-          throw new Error(stopErr)
+          this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, stopErr, stopErr)
         }
         if (this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) {
           const forgeErr = `工单 ${initial.id} 已发出远端交付请求（forge_requested），须先核对远端结果，禁止人工核销`
-          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, forgeErr)
-          throw new Error(forgeErr)
+          this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, forgeErr, forgeErr)
         }
         if (normalizedExpectedAsgn !== handle.assignmentId) {
-          throw new Error(`工单 ${initial.id} 人工核销有句柄工单必须通过 --assignment 明确绑定当前 assignmentId (${handle.assignmentId})`)
-        }
-        if (initialLease && (initialLease.assignmentId !== handle.assignmentId || initialLease.generation !== handle.generation)) {
-          const leaseErr = `工单 ${initial.id} 租约归属与当前执行句柄不一致，拒绝释放`
-          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, leaseErr)
-          throw new Error(leaseErr)
+          const asgnErr = `工单 ${initial.id} 人工核销有句柄工单必须通过 --assignment 明确绑定当前 assignmentId (${handle.assignmentId})`
+          this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, asgnErr, asgnErr)
         }
         if (initialLease?.dirty === true && ackDirtyLease !== true) {
           const dirtyErr = `工单 ${initial.id} 当前持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销`
-          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, dirtyErr)
-          throw new Error(dirtyErr)
+          this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, dirtyErr, dirtyErr)
         }
         auditMode = 'manual_unknown_handle'
       } else {
@@ -6888,10 +7045,10 @@ export class Domain {
     return this.operation(opId, scope, () => {
       const row = this.requireTicket(initial.id)
       if (this.isMigrationFrozen(row.id)) {
-        throw new Error(`工单 ${row.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
+        throw new ReconcileError('state_drift', probeState, `工单 ${row.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
       }
       if (row.status !== 'needs_reconcile') {
-        throw new Error('核对期间工单状态已变更')
+        throw new ReconcileError('state_drift', probeState, '核对期间工单状态已变更')
       }
       if (
         row.surface !== initial.surface
@@ -6899,7 +7056,7 @@ export class Domain {
         || row.workspaceDir !== initial.workspaceDir
         || this.store.foregroundRevision(row.id) !== initialRevision
       ) {
-        throw new Error('核对期间工单持有者、工作区或前台版本已变更')
+        throw new ReconcileError('state_drift', probeState, '核对期间工单持有者、工作区或前台版本已变更')
       }
       if (
         row.activeAssignmentId !== initial.activeAssignmentId
@@ -6907,14 +7064,14 @@ export class Domain {
         || row.stopTarget !== initial.stopTarget
         || row.requirementsVersion !== initial.requirementsVersion
       ) {
-        throw new Error('核对期间工单已变更')
+        throw new ReconcileError('state_drift', probeState, '核对期间工单已变更')
       }
       if (auditMode === 'manual_unknown_handle' && row.stopTarget !== 'cancelled') {
-        throw new Error('人工核销已有未知句柄前必须先发起取消意图（stopTarget 须为 cancelled）')
+        throw new ReconcileError('precondition_failed', probeState, '人工核销已有未知句柄前必须先发起取消意图（stopTarget 须为 cancelled）')
       }
       const currentHandle = this.store.getWorkerHandle(row.activeAssignmentId)
       if (Boolean(currentHandle) !== Boolean(handle)) {
-        throw new Error('核对期间执行句柄状态已变更')
+        throw new ReconcileError('state_drift', probeState, '核对期间执行句柄状态已变更')
       }
       if (currentHandle && handle && (
         currentHandle.assignmentId !== handle.assignmentId
@@ -6925,22 +7082,22 @@ export class Domain {
         || currentHandle.pgid !== handle.pgid
         || currentHandle.status !== handle.status
       )) {
-        throw new Error('核对期间执行句柄已变更')
+        throw new ReconcileError('state_drift', probeState, '核对期间执行句柄已变更')
       }
       if (auditMode === 'manual_unknown_handle') {
         if (!currentHandle || currentHandle.assignmentId !== normalizedExpectedAsgn) {
-          throw new Error('核对期间执行句柄已变更')
+          throw new ReconcileError('state_drift', probeState, '核对期间执行句柄已变更')
         }
         if (this.store.getDoc('forge_requested', currentHandle.assignmentId + ':' + currentHandle.generation)) {
-          throw new Error('核对期间出现远端交付请求（forge_requested），禁止人工核销')
+          throw new ReconcileError('precondition_failed', probeState, '核对期间出现远端交付请求（forge_requested），禁止人工核销')
         }
       }
       if (!currentHandle && confirmNoActiveExecution !== true) {
-        throw new Error('缺少外部句柄，无法确认原执行已退出')
+        throw new ReconcileError('no_handle', probeState, '缺少外部句柄，无法确认原执行已退出')
       }
       const currentLease = this.store.listLeases().find(l => l.ticketId === row.id)
       if (Boolean(currentLease) !== Boolean(initialLease)) {
-        throw new Error('核对期间租约状态已变更')
+        throw new ReconcileError('state_drift', probeState, '核对期间租约状态已变更')
       }
       if (currentLease && initialLease && (
         currentLease.assignmentId !== initialLease.assignmentId
@@ -6949,16 +7106,14 @@ export class Domain {
         || currentLease.dirty !== initialLease.dirty
         || currentLease.workspaceDir !== initialLease.workspaceDir
       )) {
-        throw new Error('核对期间租约状态或归属已变更')
+        throw new ReconcileError('state_drift', probeState, '核对期间租约状态或归属已变更')
       }
-      if (currentHandle && currentLease && (
-        currentLease.assignmentId !== currentHandle.assignmentId
-        || currentLease.generation !== currentHandle.generation
-      )) {
-        throw new Error('租约归属与当前执行句柄不一致，拒绝释放')
+      const consistencyErr = this.verifyExecutionAndLeaseConsistency(row, currentHandle, currentLease)
+      if (consistencyErr) {
+        throw new ReconcileError('precondition_failed', probeState, consistencyErr)
       }
       if (currentLease?.dirty === true && (auditMode === 'manual_unknown_handle' || adminAuthorized === true) && ackDirtyLease !== true) {
-        throw new Error('当前工单持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销')
+        throw new ReconcileError('precondition_failed', probeState, '当前工单持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销')
       }
       const nowAt = this.now()
       const handleFinalStatus: 'stopped' | 'interrupted' | null = currentHandle
@@ -7022,15 +7177,7 @@ export class Domain {
             ? '管理员核实无残留执行后核销取消'
             : '人工核实无残留执行后取消'
         this.engine.stopTicket(row.coreId, stopReason)
-        if (currentHandle) {
-          this.store.releaseLease(row.id, currentHandle.assignmentId)
-        } else if (currentLease) {
-          this.store.releaseLease(row.id, currentLease.assignmentId)
-        } else if (row.activeAssignmentId) {
-          this.store.releaseLease(row.id, row.activeAssignmentId)
-        } else {
-          this.store.releaseLease(row.id)
-        }
+        this.releaseVerifiedLease(row, currentHandle, currentLease)
         this.store.updateTicketIndex({
           ...row,
           status: 'cancelled',
@@ -7052,15 +7199,7 @@ export class Domain {
         this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核实无残留执行后重试')
       }
       this.store.deleteDoc('takeover_migration', row.id)
-      if (currentHandle) {
-        this.store.releaseLease(row.id, currentHandle.assignmentId)
-      } else if (currentLease) {
-        this.store.releaseLease(row.id, currentLease.assignmentId)
-      } else if (row.activeAssignmentId) {
-        this.store.releaseLease(row.id, row.activeAssignmentId)
-      } else {
-        this.store.releaseLease(row.id)
-      }
+      this.releaseVerifiedLease(row, currentHandle, currentLease)
       this.store.updateTicketIndex({
         ...row,
         status: 'queued',
@@ -7646,6 +7785,17 @@ export class Domain {
       const id = handle.assignmentId
       const previous = this.stopping.get(id)
       if (previous) return previous
+      const stopSnapshot: ReconcileSnapshot = {
+        ticketId: row.id,
+        surface: row.surface,
+        clientSessionId: row.clientSessionId,
+        workspaceDir: row.workspaceDir,
+        foregroundRevision: this.store.foregroundRevision(row.id),
+        activeAssignmentId: id,
+        activeGeneration: handle.generation,
+        stopTarget: row.stopTarget,
+        requirementsVersion: row.requirementsVersion,
+      }
       const stop = async () => {
         const adapter = adapters[handle.adapter]
         if (!adapter) throw new Error('停止时无法连接执行端')
@@ -7673,7 +7823,7 @@ export class Domain {
           this.needsReconcile(row.id, message, id, handle.generation)
           errors.push({ticketId:row.id, message})
         } else if (latest.status === 'needs_reconcile') {
-          this.persistReconcileProbeReason(row.id, id, handle.generation, message)
+          this.persistReconcileProbeReason(stopSnapshot, message)
           errors.push({ticketId:row.id, message})
         }
       }).finally(()=>this.stopping.delete(id))

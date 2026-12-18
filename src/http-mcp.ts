@@ -59,7 +59,7 @@ import {
   type WorkerAsyncEvent,
   type WorkerHandle,
 } from './contracts.ts'
-import { Domain, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
+import { Domain, ReconcileError, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
 import { OutboxRelay, type DesktopNotificationEvent, type HeartbeatOutboxItem } from './outbox-relay.ts'
 import { sanitizeCompactSummary } from './privacy-guard.ts'
@@ -2051,6 +2051,10 @@ export class CoordinatorServer {
   }
 
   private async handleAdminReconcileCancel(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.headers.origin !== undefined) {
+      sendJson(res, 403, { error: '管理员核销端点禁止携带 Origin 头的浏览器或面板跨源请求' })
+      return
+    }
     if (req.method !== 'POST') {
       sendJson(res, 405, { error: '管理员核销端点仅接受 POST' })
       return
@@ -2127,7 +2131,7 @@ export class CoordinatorServer {
       const isReplay = Boolean(priorOp && expectedScope && priorOp.scope === expectedScope)
       if (!existing) throw new Error('工单不存在')
       if (existing.status !== 'needs_reconcile' && !isReplay) {
-        throw new Error(`工单 ${existing.id} 当前状态为 ${existing.status}，仅 needs_reconcile 状态允许使用 confirmNoActiveExecution`)
+        throw new ReconcileError('precondition_failed', null, `工单 ${existing.id} 当前状态为 ${existing.status}，仅 needs_reconcile 状态允许使用 confirmNoActiveExecution`)
       }
 
       const controlled = await this.domain.reconcile({
@@ -2153,8 +2157,7 @@ export class CoordinatorServer {
       sendJson(res, 200, { ticket: compactTicketForRouter(ticket), dispatch, audit })
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
-      const isConflict = /活跃|冲突|变更|租约|forge_requested|stopTarget|仅 needs_reconcile|冻结/.test(msg)
-      sendJson(res, isConflict ? 409 : 400, { error: msg })
+      sendJson(res, error instanceof ReconcileError ? 409 : 400, { error: msg })
     }
   }
 
@@ -4246,6 +4249,9 @@ export class CoordinatorServer {
             ...(actorChannel ? { actor: actorChannel } : {}),
           })
         } else {
+          const preRow = this.domain.store.getTicketIndex(ticketId)
+          const preRevision = preRow ? this.domain.store.foregroundRevision(preRow.id) : 0
+          const boundHolder = this.resolveBoundForegroundHolder(session, actorChannel)
           try {
             controlled = await this.domain.reconcile({
               opId,
@@ -4255,16 +4261,33 @@ export class CoordinatorServer {
               confirmNoActiveExecution: false,
               adminAuthorized: false,
               ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+              ...(boundHolder ? { expectedChannel: boundHolder } : {}),
+              ...(session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
               ...(actorChannel ? { actor: actorChannel } : {}),
             })
           } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error)
-            const currentStopTarget = this.domain.store.getTicketIndex(ticketId)?.stopTarget ?? null
             if (
-              msg.includes('已确认存在活跃执行')
-              || ((msg.includes('外部执行状态不可确认') || msg.includes('存在不可人工覆盖的静默冲突')) && currentStopTarget !== 'cancelled')
+              preRow
+              && error instanceof ReconcileError
+              && (
+                error.code === 'active_execution'
+                || ((error.code === 'quiescence_unconfirmed' || error.code === 'quiescence_conflict') && preRow.stopTarget !== 'cancelled')
+              )
             ) {
-              this.domain.control({ opId: `${opId}:cancel-intent`, id: ticketId, action: 'cancel' })
+              this.domain.control({
+                opId: `${opId}:cancel-intent`,
+                id: ticketId,
+                action: 'cancel',
+                expectedState: {
+                  surface: preRow.surface,
+                  clientSessionId: preRow.clientSessionId,
+                  workspaceDir: preRow.workspaceDir,
+                  foregroundRevision: preRevision,
+                  activeAssignmentId: preRow.activeAssignmentId,
+                  activeGeneration: preRow.activeGeneration,
+                  status: 'needs_reconcile',
+                },
+              })
               await this.scheduleControls()
               controlled = this.domain.get(ticketId)!
             } else {

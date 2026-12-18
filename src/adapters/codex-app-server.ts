@@ -291,6 +291,7 @@ interface ActiveSession {
   threadStatus: CodexThreadStatus['type']
   readonly earlyTurnEvents: Map<string, Array<{ method: string; params: Record<string, unknown> }>>
   readonly settledTurnIds: Set<string>
+  readonly rolledOverTurnIds: Set<string>
   readonly turnMessages: Map<string, Array<{ phase?: string | null; text: string }>>
   readonly turnCompletedStatus: Map<string, { status: string; error?: string; category?: CodexErrorCategory }>
   lastErrorCategory?: CodexErrorCategory
@@ -1550,6 +1551,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       threadStatus: 'idle',
       earlyTurnEvents: new Map(),
       settledTurnIds: new Set(),
+      rolledOverTurnIds: new Set(),
       turnMessages: new Map(),
       turnCompletedStatus: new Map(),
     }
@@ -1685,6 +1687,9 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     const turnObj = asRecord(asRecord(rawTurnStart).turn)
     const turnId = typeof turnObj.id === 'string' ? turnObj.id : undefined
     if (session && turnId) {
+      if (expectedTurnId && expectedTurnId !== turnId) {
+        session.rolledOverTurnIds.add(expectedTurnId)
+      }
       session.activeTurnId = turnId
       session.turnActive = turnObj.status !== 'completed' && turnObj.status !== 'interrupted' && turnObj.status !== 'failed'
       session.threadStatus = session.turnActive ? 'active' : 'idle'
@@ -1835,16 +1840,39 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     if (session && (session.ctx.generation !== handle.generation || session.threadId !== handle.hostSessionId)) {
       return this.failProbeWithProcessCheck(handle, 'Codex 会话与当前执行记录不一致', true)
     }
-    const turnId = session?.activeTurnId ?? handle.hostTurnId
+    const allowRolledOverTurn = Boolean(
+      !allowOffline
+      && session
+      && handle.hostTurnId
+      && session.activeTurnId
+      && session.rolledOverTurnIds.has(handle.hostTurnId),
+    )
+    if (
+      session
+      && handle.hostTurnId
+      && !allowRolledOverTurn
+      && (
+        (session.activeTurnId !== null && session.activeTurnId !== handle.hostTurnId)
+        || (session.turnActive && session.activeTurnId !== handle.hostTurnId)
+      )
+    ) {
+      return this.failProbeWithProcessCheck(handle, 'Codex 内存活动轮次与句柄轮次归属冲突', true)
+    }
+    const turnId = allowRolledOverTurn ? session!.activeTurnId : (handle.hostTurnId ?? session?.activeTurnId ?? null)
     if (!turnId || !handle.hostSessionId) {
       return this.failProbeWithProcessCheck(handle, '缺少 Codex 会话或轮次标识', false)
     }
     const socket = this.ws
+    const hasActiveMemSession = Boolean(session && (session.turnActive || session.threadStatus === 'active'))
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       if (allowOffline && !session) {
         return this.probeOfflineQuiescence(handle, turnId, 'Codex 连接不可用，无法确认静默', socket)
       }
-      return this.failProbeWithProcessCheck(handle, 'Codex 连接不可用，无法确认静默', false)
+      return this.failProbeWithProcessCheck(
+        handle,
+        hasActiveMemSession ? 'Codex 活跃内存会话连接已断开，无法确认静默' : 'Codex 连接不可用，无法确认静默',
+        hasActiveMemSession,
+      )
     }
     try {
       const rawRead = await this.sendRequest('thread/read', {
@@ -1914,14 +1942,18 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       }
       return { quiescent: true, remainingPids: [] }
     } catch {
-      const liveActiveSession = Boolean(
-        session
-        && this.ws === socket
-        && socket.readyState === WebSocket.OPEN
-        && this.sessionsByAssignment.get(handle.assignmentId) === session
-        && session.turnActive,
+      const currentSession = this.sessionsByAssignment.get(handle.assignmentId)
+      const disconnectedDuringProbe = this.ws !== socket || socket.readyState !== WebSocket.OPEN
+      const activeMemConflict = Boolean(
+        (session && (session.turnActive || session.threadStatus === 'active'))
+        || (currentSession && (currentSession.turnActive || currentSession.threadStatus === 'active'))
+        || disconnectedDuringProbe,
       )
-      return this.failProbeWithProcessCheck(handle, '无法核对 Codex 轮次或子进程状态', liveActiveSession)
+      return this.failProbeWithProcessCheck(
+        handle,
+        disconnectedDuringProbe ? 'Codex 核对期间连接中断，无法确认静默' : '无法核对 Codex 轮次或子进程状态',
+        activeMemConflict,
+      )
     }
   }
 

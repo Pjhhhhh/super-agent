@@ -269,7 +269,20 @@ function loadDaemonConnection(homeOverride?: string): DaemonConnection | null {
   return authToken ? { port, authToken } : null
 }
 
+const WORKER_ADMIN_BLOCK_ENV_KEYS = ['SA_WORKER_HOST', 'SA_ASSIGNMENT_ID', 'SA_TICKET_ID', 'CODEX_SANDBOX'] as const
+
+function assertNotWorkerEnvironmentForAdmin(): void {
+  const detected = WORKER_ADMIN_BLOCK_ENV_KEYS.filter(key => {
+    const val = process.env[key]
+    return typeof val === 'string' && val.trim().length > 0
+  })
+  if (detected.length > 0) {
+    throw new Error(`禁止在后台 Worker 执行环境中加载管理员凭证或发起人工核销（检测到标记: ${detected.join(', ')}）`)
+  }
+}
+
 function loadAdminConnection(homeOverride?: string): { readonly port: number; readonly adminToken: string } {
+  assertNotWorkerEnvironmentForAdmin()
   const paths = resolvePaths({ homeDir: homeOverride })
   if (!existsSync(paths.daemonInfoPath)) {
     throw new Error('Coordinator daemon.json 不存在，无法连接独立管理通道')
@@ -532,7 +545,7 @@ function usage(): string {
     '  submit [--workspace D | --no-workspace] --message M [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S]',
     '  follow <ticketId> --text T [--mode write|live_read|exclusive_exec]',
     '  pause <ticketId>                暂停工单',
-    '  cancel <ticketId> [--confirm-no-active-execution --assignment A [--ack-dirty-lease] [--surface S --session C] [--revision N] [--workspace D | --no-workspace] [--reason R]]  取消工单或管理员核销 needs_reconcile',
+    '  cancel <ticketId> [--confirm-no-active-execution --assignment A [--generation N] [--ack-dirty-lease] [--surface S --session C] [--revision N] [--workspace D | --no-workspace] [--reason R]]  取消工单或管理员核销 needs_reconcile',
     '  resume <ticketId>               恢复暂停/失败工单',
     '  approve <attentionId> [--allow|--deny|--defer] [--target T-01] [--reply R]',
     '  event --source S --thread source:id --text T [--workspace W] [--bot] [--actor A]',

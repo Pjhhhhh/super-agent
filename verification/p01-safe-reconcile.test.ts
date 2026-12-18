@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile as execFileCb, spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -22,9 +22,11 @@ import {
   type WorkerHandle,
 } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
+import { installHostHooks } from '../src/hooks-config.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { linkChildTicket } from '../src/subtasks.ts'
 
 const execFileAsync = promisify(execFileCb)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -193,6 +195,10 @@ async function runCliSubprocess(
   extraEnv?: Record<string, string | undefined>,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const env: NodeJS.ProcessEnv = { ...process.env, SUPER_AGENT_HOME: homeDir }
+  delete env.SA_WORKER_HOST
+  delete env.SA_ASSIGNMENT_ID
+  delete env.SA_TICKET_ID
+  delete env.CODEX_SANDBOX
   if (extraEnv) {
     for (const [k, v] of Object.entries(extraEnv)) {
       if (v === undefined) delete env[k]
@@ -1772,6 +1778,772 @@ test('P0.1-5 历史工单模拟: T-12 离线完结证据与 T-16/T-17 孤儿目�
       await codexOfflineAdapter.close()
       await agyStub.close()
       rmSync(sockDir, { recursive: true, force: true })
+    }
+  })
+})
+
+test('P0.1-R2-1 接管竞态: 探测期间接管后 active/unknown/conflict/quiescent 四种结果均不得改动新持有者状态', async () => {
+  await withTempDir('sa-p01-r2-race-', async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const outcomes: Array<{ readonly label: string; readonly state: QuiescenceState }> = [
+      { label: 'active', state: { quiescent: false, reason: 'probe-active-after-takeover', remainingPids: [99999] } },
+      { label: 'unknown', state: { quiescent: false, unknown: true, reason: 'probe-unknown-after-takeover' } },
+      { label: 'conflict', state: { quiescent: false, unknown: true, conflict: true, reason: 'probe-conflict-after-takeover' } },
+      { label: 'quiescent', state: { quiescent: true, remainingPids: [], reason: 'probe-quiescent-after-takeover' } },
+    ]
+    let currentGate: ReturnType<typeof Promise.withResolvers<QuiescenceState>> | null = null
+    let currentEntered: ReturnType<typeof Promise.withResolvers<void>> | null = null
+    const gatedAdapter: HostWorkerAdapter = {
+      adapter: 'agy-app',
+      async startAssignment() { throw new Error('unused') },
+      async deliverInput() { return { accepted: false, attemptId: 'unused', reason: 'unused' } },
+      async requestStop() {},
+      async confirmQuiescence() {
+        currentEntered?.resolve()
+        return await currentGate!.promise
+      },
+    }
+    const server = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { 'agy-app': gatedAdapter },
+      watchdogIntervalMs: null,
+    })
+    await server.start()
+    try {
+      const sidOld = await mcpInit(server.port, server.authToken, {
+        'x-super-agent-surface': 'agy-app',
+        'x-super-agent-client-session': 'win-old',
+        'x-super-agent-workspace-encoded': encodeURIComponent(workspace),
+      })
+      const nowIso = new Date().toISOString()
+
+      for (const item of outcomes) {
+        const [parent] = server.domain.submit({
+          opId: `sub-race-${item.label}`,
+          workspace,
+          channel: { surface: 'agy-app', clientSessionId: 'win-old' },
+          message: `race-${item.label}`,
+          tasks: [{ title: `Race ${item.label}`, instructions: 'w', mode: 'write', role: 'worker' }],
+        })
+        const [child] = server.domain.submit({
+          opId: `sub-race-child-${item.label}`,
+          workspace,
+          channel: { surface: 'agy-app', clientSessionId: 'win-old' },
+          message: `race-child-${item.label}`,
+          tasks: [{ title: `Child ${item.label}`, instructions: 'r', mode: 'live_read', role: 'worker' }],
+        })
+        const pRow = server.domain.store.getTicketIndex(parent!.id)!
+        const cRow = server.domain.store.getTicketIndex(child!.id)!
+        const asgn = `asgn-race-${item.label}`
+        server.domain.store.updateTicketIndex({
+          ...pRow,
+          poolKey: 'agy-app',
+          status: 'needs_reconcile',
+          stopTarget: null,
+          waitReason: '原持有者滞留原因',
+          activeAssignmentId: asgn,
+          activeGeneration: 1,
+        })
+        linkChildTicket(server.domain.store, pRow.id, cRow.id)
+        server.domain.store.updateTicketIndex({
+          ...cRow,
+          status: 'queued',
+        })
+        server.domain.store.saveWorkerHandle({
+          assignmentId: asgn,
+          ticketId: pRow.id,
+          generation: 1,
+          adapter: 'agy-app',
+          hostSessionId: `conv-race-${item.label}`,
+          hostTurnId: null,
+          pgid: null,
+          launchAttemptId: `la-race-${item.label}`,
+          requirementsVersion: 1,
+          accessMode: 'write',
+          workspaceDir: workspace,
+          dependencyReports: {},
+          status: 'running',
+          startedAt: nowIso,
+          endedAt: null,
+        })
+        server.domain.store.acquireLease({
+          ticketId: pRow.id,
+          workspaceDir: workspace,
+          repoCommonDir: workspace,
+          assignmentId: asgn,
+          generation: 1,
+          mode: 'write',
+          dirty: true,
+          acquiredAt: nowIso,
+        })
+        const attId = `att-race-${item.label}`
+        server.domain.store.saveAttention({
+          id: attId,
+          coreAttentionId: null,
+          ticketId: pRow.id,
+          assignmentId: asgn,
+          generation: 1,
+          kind: 'approval',
+          prompt: `approve ${item.label}`,
+          options: ['allow', 'deny'],
+          status: 'pending',
+          response: null,
+          createdAt: nowIso,
+          resolvedAt: null,
+          expiresAt: null,
+        })
+
+        currentEntered = Promise.withResolvers<void>()
+        currentGate = Promise.withResolvers<QuiescenceState>()
+        const oldCancelPromise = mcpCallRaw(server.port, server.authToken, sidOld, 'sa_control', {
+          id: pRow.id,
+          action: 'cancel',
+          foregroundRevision: 0,
+        })
+        await currentEntered.promise
+
+        server.domain.store.takeOverTicket(pRow.id, 'agy-app', workspace, 'win-new', 0)
+        const takenRow = server.domain.store.getTicketIndex(pRow.id)!
+        server.domain.store.updateTicketIndex({ ...takenRow, waitReason: '新持有者状态原因' })
+
+        currentGate.resolve(item.state)
+        const oldRes = await oldCancelPromise
+        assert.ok(oldRes.body.error, `${item.label} 场景下探测期间被接管，旧请求必须报错拒绝`)
+
+        const afterParent = server.domain.store.getTicketIndex(pRow.id)!
+        const afterChild = server.domain.store.getTicketIndex(cRow.id)!
+        const afterAtt = server.domain.store.getAttention(attId)!
+        const afterLease = server.domain.store.listLeases().find(l => l.ticketId === pRow.id)
+        assert.equal(afterParent.surface, 'agy-app', `${item.label} 持有者不得被旧请求篡改`)
+        assert.equal(afterParent.clientSessionId, 'win-new', `${item.label} 持有会话不得被旧请求篡改`)
+        assert.equal(afterParent.status, 'needs_reconcile', `${item.label} 状态不得被旧请求改写`)
+        assert.equal(afterParent.waitReason, '新持有者状态原因', `${item.label} waitReason 不得被旧请求覆写`)
+        assert.equal(afterParent.stopTarget, null, `${item.label} stopTarget 不得被旧请求改为 cancelled`)
+        assert.equal(afterChild.status, 'queued', `${item.label} 子单不得被旧请求级联取消`)
+        assert.equal(afterAtt.status, 'pending', `${item.label} Attention 不得被旧请求撤回`)
+        assert.ok(afterLease && afterLease.assignmentId === asgn, `${item.label} 租约不得被旧请求释放`)
+      }
+    } finally {
+      await server.stop()
+    }
+  })
+})
+
+test('P0.1-R2-2 Codex 执行证据: 活跃会话断连、核对断连、轮次冲突与重复终态均安全拒绝', async () => {
+  await withTempDir('sa-p01-r2-codex-', async dir => {
+    const codexHome = join(dir, 'codex-home')
+    const saHome = join(dir, 'sa-home')
+    const workspace = join(dir, 'repo')
+    const sockDir = realpathSync(mkdtempSync('/tmp/sa-r2-cx-'))
+    mkdirSync(codexHome, { recursive: true })
+    mkdirSync(saHome, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    try {
+      const dupRollouts: Array<[string, readonly Record<string, unknown>[]]> = [
+        ['thr-dup-complete-after-user', [
+          { type: 'session_meta', payload: { id: 'thr-dup-complete-after-user' } },
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'user_message', message: 'extra prompt' } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+        ]],
+        ['thr-aborted-after-user', [
+          { type: 'session_meta', payload: { id: 'thr-aborted-after-user' } },
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+          { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'follow' }] } },
+          { type: 'event_msg', payload: { type: 'turn_aborted', turn_id: 'turn-1' } },
+        ]],
+        ['thr-dup-started-after-user', [
+          { type: 'session_meta', payload: { id: 'thr-dup-started-after-user' } },
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'user_message', message: 'retry prompt' } },
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+        ]],
+        ['thr-dup-complete-bare', [
+          { type: 'session_meta', payload: { id: 'thr-dup-complete-bare' } },
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+        ]],
+        ['thr-complete-then-aborted', [
+          { type: 'session_meta', payload: { id: 'thr-complete-then-aborted' } },
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'turn_aborted', turn_id: 'turn-1' } },
+        ]],
+        ['thr-dup-started-bare', [
+          { type: 'session_meta', payload: { id: 'thr-dup-started-bare' } },
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+          { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+        ]],
+      ]
+      for (const [tid, lines] of dupRollouts) {
+        writeRollout(codexHome, tid, lines)
+        const ev = readCodexTurnCompletionEvidence(tid, 'turn-1', codexHome)
+        assert.equal(ev.kind, 'conflict', `${tid} 必须返回 conflict 而非 completed`)
+      }
+
+      const cleanThread = 'thr-clean-historical'
+      writeRollout(codexHome, cleanThread, [
+        { type: 'session_meta', payload: { id: cleanThread } },
+        { type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-ok' } },
+        { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-ok', last_agent_message: 'ok' } },
+      ])
+      assert.equal(readCodexTurnCompletionEvidence(cleanThread, 'turn-ok', codexHome).kind, 'completed')
+
+      const sockPath = join(sockDir, 'codex.sock')
+      let dropOnRead = false
+      const wsClients = new Set<import('ws').WebSocket>()
+      const httpServer = createServer()
+      const wss = new WebSocketServer({ server: httpServer })
+      wss.on('connection', ws => {
+        wsClients.add(ws)
+        ws.on('close', () => wsClients.delete(ws))
+        ws.on('message', raw => {
+          const msg = JSON.parse(String(raw)) as { id?: number; method?: string; params?: Record<string, unknown> }
+          if (msg.id === undefined) return
+          if (msg.method === 'initialize') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex-r2' } }))
+            return
+          }
+          if (msg.method === 'mcpServerStatus/list') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { data: [] } }))
+            return
+          }
+          if (msg.method === 'thread/start') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-live-r2' } } }))
+            return
+          }
+          if (msg.method === 'turn/start') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn-2', status: 'inProgress' } } }))
+            return
+          }
+          if (msg.method === 'thread/read') {
+            if (dropOnRead) {
+              ws.close()
+              return
+            }
+            ws.send(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                thread: {
+                  id: String(msg.params?.threadId ?? ''),
+                  status: { type: 'idle' },
+                  turns: [{ id: 'turn-2', status: 'completed' }],
+                },
+              },
+            }))
+            return
+          }
+          ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }))
+        })
+      })
+      await new Promise<void>(resolveListen => httpServer.listen(sockPath, resolveListen))
+
+      const adapter = new CodexAppServerAdapter({
+        superAgentHome: saHome,
+        codexHome,
+        codexSocketPath: sockPath,
+        autoSpawn: false,
+        discoverConfigMcpServers: false,
+        processScanner: () => [],
+      })
+      const workerTok = join(dir, 'worker.tok')
+      writeFileSync(workerTok, 'tok-r2', 'utf8')
+      try {
+        const started = await adapter.startAssignment({
+          ticketId: 'T-01',
+          assignmentId: 'asgn-live-r2',
+          generation: 1,
+          launchAttemptId: 'la-live-r2',
+          role: 'worker',
+          accessMode: 'live_read',
+          repoCommonDir: workspace,
+          workspaceDir: workspace,
+          instructions: 'read',
+          workerMcpUrl: 'http://127.0.0.1:43123/mcp/worker',
+          workerTokenPath: workerTok,
+        }, { model: null })
+        assert.equal(started.hostTurnId, 'turn-2')
+
+        const mismatchedHandle: WorkerHandle = { ...started, hostTurnId: 'turn-1' }
+        const qMismatch = await adapter.probeQuiescenceOnce(mismatchedHandle, { allowOfflineHistory: true })
+        assert.equal(qMismatch.quiescent, false)
+        assert.equal(qMismatch.conflict, true, '内存活动轮次 turn-2 与持久化句柄 turn-1 冲突时不得用 turn-2 完结证据放行')
+
+        dropOnRead = true
+        const qMidDrop = await adapter.probeQuiescenceOnce(started, { allowOfflineHistory: true })
+        assert.equal(qMidDrop.quiescent, false)
+        assert.equal(qMidDrop.conflict, true, '核对期间连接中断必须返回 conflict 而非可人工覆盖的普通 unknown')
+
+        const qAfterDisconnect = await adapter.probeQuiescenceOnce(started, { allowOfflineHistory: true })
+        assert.equal(qAfterDisconnect.quiescent, false)
+        assert.equal(qAfterDisconnect.conflict, true, '活跃内存会话断连后必须返回 conflict 而非可人工覆盖的普通 unknown')
+
+        const cleanHandle: WorkerHandle = {
+          adapter: 'codex-app-server',
+          assignmentId: 'asgn-clean-old',
+          generation: 1,
+          hostSessionId: cleanThread,
+          hostTurnId: 'turn-ok',
+        }
+        const qDefaultNoOffline = await adapter.probeQuiescenceOnce(cleanHandle)
+        assert.equal(qDefaultNoOffline.quiescent, false)
+        assert.equal(qDefaultNoOffline.unknown, true)
+        const qAllowedOffline = await adapter.probeQuiescenceOnce(cleanHandle, { allowOfflineHistory: true })
+        assert.equal(qAllowedOffline.quiescent, true, '无内存会话的合法历史离线完结证据在显式允许时仍可核验静默')
+      } finally {
+        await adapter.close()
+        for (const ws of wsClients) ws.terminate()
+        await new Promise<void>(resolveClose => wss.close(() => httpServer.close(() => resolveClose())))
+      }
+    } finally {
+      rmSync(sockDir, { recursive: true, force: true })
+    }
+  })
+})
+
+test('P0.1-R2-3 租约与代次: 无句柄同代核销通过、异代租约拒绝误释，有句柄强制校验代次与 --assignment', async () => {
+  await withTempDir('sa-p01-r2-lease-', async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const clock = makeClock()
+    const domain = new Domain({ dbPath: join(dir, 'state.sqlite'), clock: clock.now, clockMs: clock.nowMs })
+    try {
+      const seedNoHandle = (tag: string, rowAsgn: string, rowGen: number, leaseAsgn: string, leaseGen: number) => {
+        const [t] = domain.submit({
+          opId: `sub-${tag}`,
+          workspace,
+          channel: { surface: 'agy-cli', clientSessionId: 'win-lease' },
+          message: tag,
+          tasks: [{ title: tag, instructions: 'w', mode: 'write', role: 'worker' }],
+        })
+        const row = domain.store.getTicketIndex(t!.id)!
+        domain.store.updateTicketIndex({
+          ...row,
+          status: 'needs_reconcile',
+          activeAssignmentId: rowAsgn,
+          activeGeneration: rowGen,
+        })
+        domain.store.acquireLease({
+          ticketId: row.id,
+          workspaceDir: workspace,
+          repoCommonDir: workspace,
+          assignmentId: leaseAsgn,
+          generation: leaseGen,
+          mode: 'write',
+          dirty: false,
+          acquiredAt: clock.now(),
+        })
+        return row.id
+      }
+
+      const badCancelId = seedNoHandle('bad-cancel', 'A', 2, 'B', 1)
+      await assert.rejects(
+        () => domain.reconcile({
+          opId: 'rec-bad-cancel',
+          id: badCancelId,
+          action: 'cancel',
+          confirmNoActiveExecution: true,
+        }),
+        /租约归属|代次/,
+      )
+      assert.equal(domain.get(badCancelId)?.status, 'needs_reconcile')
+      assert.equal(domain.store.listLeases().some(l => l.ticketId === badCancelId && l.assignmentId === 'B' && l.generation === 1), true)
+      assert.equal(domain.getReconcileAudit(badCancelId).length, 0)
+
+      const badRetryId = seedNoHandle('bad-retry', 'A', 2, 'B', 1)
+      await assert.rejects(
+        () => domain.reconcile({
+          opId: 'rec-bad-retry',
+          id: badRetryId,
+          action: 'retry',
+          confirmNoActiveExecution: true,
+        }),
+        /租约归属|代次/,
+      )
+      assert.equal(domain.get(badRetryId)?.status, 'needs_reconcile')
+      assert.equal(domain.store.listLeases().some(l => l.ticketId === badRetryId && l.assignmentId === 'B' && l.generation === 1), true)
+
+      const okCancelId = seedNoHandle('ok-cancel', 'A-ok', 2, 'A-ok', 2)
+      const cancelled = await domain.reconcile({
+        opId: 'rec-ok-cancel',
+        id: okCancelId,
+        action: 'cancel',
+        confirmNoActiveExecution: true,
+      })
+      assert.equal(cancelled.status, 'cancelled')
+      assert.equal(domain.store.listLeases().some(l => l.ticketId === okCancelId), false)
+
+      const okRetryId = seedNoHandle('ok-retry', 'A-retry', 2, 'A-retry', 2)
+      const retried = await domain.reconcile({
+        opId: 'rec-ok-retry',
+        id: okRetryId,
+        action: 'retry',
+        confirmNoActiveExecution: true,
+      })
+      assert.equal(retried.status, 'queued')
+      assert.equal(domain.store.listLeases().some(l => l.ticketId === okRetryId), false)
+
+      const [tGenMismatch] = domain.submit({
+        opId: 'sub-gen-mismatch',
+        workspace,
+        channel: { surface: 'agy-app', clientSessionId: 'win-lease' },
+        message: 'gen-mismatch',
+        tasks: [{ title: 'Gen Mismatch', instructions: 'w', mode: 'write', role: 'worker' }],
+      })
+      const rGm = domain.store.getTicketIndex(tGenMismatch!.id)!
+      domain.store.updateTicketIndex({
+        ...rGm,
+        poolKey: 'agy-app',
+        status: 'needs_reconcile',
+        stopTarget: 'cancelled',
+        activeAssignmentId: 'asgn-gm',
+        activeGeneration: 2,
+      })
+      domain.store.saveWorkerHandle({
+        assignmentId: 'asgn-gm',
+        ticketId: rGm.id,
+        generation: 1,
+        adapter: 'agy-app',
+        hostSessionId: 'conv-gm',
+        hostTurnId: null,
+        pgid: null,
+        launchAttemptId: 'la-gm',
+        requirementsVersion: 1,
+        accessMode: 'write',
+        workspaceDir: workspace,
+        dependencyReports: {},
+        status: 'running',
+        startedAt: clock.now(),
+        endedAt: null,
+      })
+      domain.store.acquireLease({
+        ticketId: rGm.id,
+        workspaceDir: workspace,
+        repoCommonDir: workspace,
+        assignmentId: 'asgn-gm',
+        generation: 1,
+        mode: 'write',
+        dirty: false,
+        acquiredAt: clock.now(),
+      })
+      const quietAdapter: HostWorkerAdapter = {
+        adapter: 'agy-app',
+        async startAssignment() { throw new Error('unused') },
+        async deliverInput() { return { accepted: false, attemptId: 'unused', reason: 'unused' } },
+        async requestStop() {},
+        async confirmQuiescence() { return { quiescent: true, remainingPids: [] } },
+      }
+      await assert.rejects(
+        () => domain.reconcile({
+          opId: 'rec-gen-mismatch-no-flag',
+          id: rGm.id,
+          action: 'cancel',
+          adapters: { 'agy-app': quietAdapter },
+          confirmNoActiveExecution: true,
+          adminAuthorized: true,
+          expectedAssignmentId: 'asgn-gm',
+        }),
+        /代次/,
+      )
+      assert.equal(domain.get(rGm.id)?.status, 'needs_reconcile')
+      assert.equal(domain.store.listLeases().some(l => l.ticketId === rGm.id), true)
+
+      const [tMissingAsgnQuiet] = domain.submit({
+        opId: 'sub-missing-asgn',
+        workspace,
+        channel: { surface: 'agy-app', clientSessionId: 'win-lease' },
+        message: 'missing-asgn',
+        tasks: [{ title: 'Missing Asgn', instructions: 'w', mode: 'write', role: 'worker' }],
+      })
+      const rMa = domain.store.getTicketIndex(tMissingAsgnQuiet!.id)!
+      domain.store.updateTicketIndex({
+        ...rMa,
+        poolKey: 'agy-app',
+        status: 'needs_reconcile',
+        stopTarget: 'cancelled',
+        activeAssignmentId: 'asgn-ma',
+        activeGeneration: 1,
+      })
+      domain.store.saveWorkerHandle({
+        assignmentId: 'asgn-ma',
+        ticketId: rMa.id,
+        generation: 1,
+        adapter: 'agy-app',
+        hostSessionId: 'conv-ma',
+        hostTurnId: null,
+        pgid: null,
+        launchAttemptId: 'la-ma',
+        requirementsVersion: 1,
+        accessMode: 'write',
+        workspaceDir: workspace,
+        dependencyReports: {},
+        status: 'running',
+        startedAt: clock.now(),
+        endedAt: null,
+      })
+      await assert.rejects(
+        () => domain.reconcile({
+          opId: 'rec-missing-asgn-quiet',
+          id: rMa.id,
+          action: 'cancel',
+          adapters: { 'agy-app': quietAdapter },
+          confirmNoActiveExecution: true,
+          adminAuthorized: true,
+        }),
+        /--assignment/,
+      )
+
+      const helpOut = await runCliSubprocess(['--help'], homeDir)
+      assert.equal(helpOut.code, 0)
+      assert.match(helpOut.stdout, /--generation/, 'CLI 帮助必须包含可选参数 --generation')
+    } finally {
+      domain.close()
+    }
+  })
+})
+
+test('P0.1-R2-4 Hook 真实注册: 安装器生成的 AGY/Codex matcher 覆盖读取搜索目录工具且兼顾普通项目读取', async () => {
+  await withTempDir('sa-p01-r2-hooks-', async dir => {
+    const homeDir = join(dir, 'sa-home')
+    const workspace = join(dir, 'project')
+    const agyHooksPath = join(dir, 'agy-hooks.json')
+    const codexHooksPath = join(dir, 'codex-hooks.json')
+    mkdirSync(join(homeDir, 'admin'), { recursive: true })
+    mkdirSync(join(homeDir, 'backups'), { recursive: true })
+    mkdirSync(join(workspace, 'src'), { recursive: true })
+    const adminTokenPath = join(homeDir, 'admin', 'admin.token')
+    const backupFile = join(homeDir, 'backups', 'snap.sqlite')
+    const projectFile = join(workspace, 'src', 'index.ts')
+    writeFileSync(adminTokenPath, 'secret-admin-token-0123456789abcdef', { mode: 0o600 })
+    writeFileSync(backupFile, 'backup-data', 'utf8')
+    writeFileSync(projectFile, 'export const ok = true\n', 'utf8')
+    writeFileSync(join(homeDir, 'auto-route-policy.json'), JSON.stringify({
+      version: 1,
+      defaultMode: 'auto-route',
+      surfaces: { 'agy-app': 'inherit', 'agy-cli': 'inherit', 'codex-cli': 'inherit' },
+      updatedAt: new Date().toISOString(),
+    }), 'utf8')
+
+    installHostHooks({
+      agyHooksPath,
+      codexHooksPath,
+      hookScriptPath: HOOK_BIN,
+    })
+
+    const agyConfig = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as Record<string, { PreToolUse: Array<{ matcher: string }> }>
+    const codexConfig = JSON.parse(readFileSync(codexHooksPath, 'utf8')) as { hooks: { PreToolUse: Array<{ matcher?: string }> } }
+    const agyMatcher = agyConfig['super-agent-auto-route']!.PreToolUse[0]!.matcher
+    const codexMatcher = codexConfig.hooks.PreToolUse[0]!.matcher!
+    const agyRe = new RegExp(`^(?:${agyMatcher})$`)
+    const codexRe = new RegExp(`^(?:${codexMatcher})$`)
+
+    const agyCases: Array<{ tool: string; badArgs: Record<string, unknown>; okArgs: Record<string, unknown> }> = [
+      { tool: 'read_file', badArgs: { Path: adminTokenPath }, okArgs: { Path: projectFile } },
+      { tool: 'view_file', badArgs: { AbsolutePath: adminTokenPath }, okArgs: { AbsolutePath: projectFile } },
+      { tool: 'view_file_outline', badArgs: { AbsolutePath: backupFile }, okArgs: { AbsolutePath: projectFile } },
+      { tool: 'view_code_item', badArgs: { File: adminTokenPath }, okArgs: { File: projectFile } },
+      { tool: 'grep_search', badArgs: { SearchPath: homeDir, Query: 'secret' }, okArgs: { SearchPath: workspace, Query: 'ok' } },
+      { tool: 'find_by_name', badArgs: { SearchDirectory: homeDir }, okArgs: { SearchDirectory: workspace } },
+      { tool: 'list_dir', badArgs: { DirectoryPath: homeDir }, okArgs: { DirectoryPath: workspace } },
+    ]
+    for (const c of agyCases) {
+      assert.equal(agyRe.test(c.tool), true, `AGY PreToolUse matcher 必须命中 ${c.tool}`)
+      const deniedRouter = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+        { conversationId: 'r-agy', workspacePaths: [workspace], toolCall: { name: c.tool, args: c.badArgs } },
+      )
+      assert.equal(JSON.parse(deniedRouter.stdout).decision, 'deny', `AGY Router ${c.tool} 敏感访问必须被拒绝`)
+      const deniedWorker = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+        { conversationId: 'w-agy', workspacePaths: [workspace], toolCall: { name: c.tool, args: c.badArgs } },
+        { SA_WORKER_HOST: '1' },
+      )
+      assert.equal(JSON.parse(deniedWorker.stdout).decision, 'deny', `AGY Worker ${c.tool} 敏感访问必须被拒绝`)
+      const allowedRouter = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+        { conversationId: 'r-agy', workspacePaths: [workspace], toolCall: { name: c.tool, args: c.okArgs } },
+      )
+      assert.equal(JSON.parse(allowedRouter.stdout).decision, 'allow', `AGY Router ${c.tool} 普通项目读取必须放行`)
+    }
+
+    const codexCases: Array<{ tool: string; badArgs: Record<string, unknown>; badCwd?: string; okArgs: Record<string, unknown> }> = [
+      { tool: 'Read', badArgs: { file_path: adminTokenPath }, okArgs: { file_path: projectFile } },
+      { tool: 'Grep', badArgs: { pattern: 'secret', path: homeDir }, okArgs: { pattern: 'ok', path: workspace } },
+      { tool: 'Grep', badArgs: { pattern: 'secret' }, badCwd: homeDir, okArgs: { pattern: 'ok', path: workspace } },
+      { tool: 'Glob', badArgs: { pattern: '**/*', path: homeDir }, okArgs: { pattern: '**/*.ts', path: workspace } },
+      { tool: 'LS', badArgs: { path: homeDir }, okArgs: { path: workspace } },
+      { tool: 'read_file', badArgs: { Path: backupFile }, okArgs: { Path: projectFile } },
+    ]
+    for (const c of codexCases) {
+      assert.equal(codexRe.test(c.tool), true, `Codex PreToolUse matcher 必须命中 ${c.tool}`)
+      const blocked = await runHookSubprocess(
+        ['--host', 'codex', '--event', 'PreToolUse', '--home', homeDir],
+        { session_id: 'r-codex', cwd: c.badCwd ?? workspace, tool_name: c.tool, tool_input: c.badArgs },
+      )
+      assert.equal(JSON.parse(blocked.stdout).decision, 'block', `Codex ${c.tool} 敏感访问必须被拒绝`)
+      const allowed = await runHookSubprocess(
+        ['--host', 'codex', '--event', 'PreToolUse', '--home', homeDir],
+        { session_id: 'r-codex', cwd: workspace, tool_name: c.tool, tool_input: c.okArgs },
+      )
+      assert.equal(JSON.parse(allowed.stdout).decision, undefined, `Codex ${c.tool} 普通项目读取必须放行`)
+    }
+  })
+})
+
+test('P0.1-R2-5 管理通道: Origin 403 拒放、Worker 环境标记拒载管理凭证与普通凭证 401', async () => {
+  await withTempDir('sa-p01-r2-admin-', async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const agyStub = await startMockAgyAppServer({ notFound: true })
+    const allowedPanelOrigin = 'http://127.0.0.1:49999'
+    const server = new CoordinatorServer({
+      paths,
+      port: 0,
+      allowOrigins: [allowedPanelOrigin],
+      adapters: { 'agy-app': new AgyAppAdapter({ endpoint: agyStub.endpoint, quiescenceTimeoutMs: 0 }) },
+      watchdogIntervalMs: null,
+    })
+    await server.start()
+    try {
+      const adminToken = (server as unknown as { adminToken: string }).adminToken
+      const [t] = server.domain.submit({
+        opId: 'sub-admin-ch',
+        workspace,
+        channel: { surface: 'agy-app', clientSessionId: 'win-admin' },
+        message: 'admin-ch',
+        tasks: [{ title: 'Admin Channel', instructions: 'w', mode: 'write', role: 'worker' }],
+      })
+      const row = server.domain.store.getTicketIndex(t!.id)!
+      const nowIso = new Date().toISOString()
+      server.domain.store.updateTicketIndex({
+        ...row,
+        poolKey: 'agy-app',
+        status: 'needs_reconcile',
+        stopTarget: 'cancelled',
+        activeAssignmentId: 'asgn-admin-1',
+        activeGeneration: 1,
+      })
+      server.domain.store.saveWorkerHandle({
+        assignmentId: 'asgn-admin-1',
+        ticketId: row.id,
+        generation: 1,
+        adapter: 'agy-app',
+        hostSessionId: 'conv-admin-404',
+        hostTurnId: null,
+        pgid: null,
+        launchAttemptId: 'la-admin-1',
+        requirementsVersion: 1,
+        accessMode: 'write',
+        workspaceDir: workspace,
+        dependencyReports: {},
+        status: 'running',
+        startedAt: nowIso,
+        endedAt: null,
+      })
+      server.domain.store.acquireLease({
+        ticketId: row.id,
+        workspaceDir: workspace,
+        repoCommonDir: workspace,
+        assignmentId: 'asgn-admin-1',
+        generation: 1,
+        mode: 'write',
+        dirty: false,
+        acquiredAt: nowIso,
+      })
+
+      for (const origin of [
+        allowedPanelOrigin,
+        `http://127.0.0.1:${server.port}`,
+        'https://evil.example',
+        'null',
+        'vscode-webview://panel-test',
+        '',
+      ]) {
+        const res = await fetch(`http://127.0.0.1:${server.port}/admin/reconcile-cancel`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+            Origin: origin,
+          },
+          body: JSON.stringify({
+            id: row.id,
+            confirmNoActiveExecution: true,
+            assignmentId: 'asgn-admin-1',
+          }),
+        })
+        assert.equal(res.status, 403, `携带 Origin=${JSON.stringify(origin)} 调用 /admin/reconcile-cancel 必须返回 403`)
+      }
+
+      const panelRes = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.authToken}`,
+          Origin: allowedPanelOrigin,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      assert.equal(panelRes.status, 200, '正常面板允许 Origin 访问 /mcp 不受影响')
+
+      const authRes = await fetch(`http://127.0.0.1:${server.port}/admin/reconcile-cancel`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.authToken}`,
+        },
+        body: JSON.stringify({
+          id: row.id,
+          confirmNoActiveExecution: true,
+          assignmentId: 'asgn-admin-1',
+        }),
+      })
+      assert.equal(authRes.status, 401, '普通 Router auth.token 调用 /admin/reconcile-cancel 必须返回 401')
+
+      for (const [envKey, envVal] of [
+        ['SA_WORKER_HOST', '1'],
+        ['SA_ASSIGNMENT_ID', 'asgn-admin-1'],
+        ['SA_TICKET_ID', row.id],
+        ['CODEX_SANDBOX', 'seatbelt'],
+      ] as const) {
+        const workerCli = await runCliSubprocess(
+          ['cancel', row.id, '--confirm-no-active-execution', '--assignment', 'asgn-admin-1'],
+          homeDir,
+          workspace,
+          { [envKey]: envVal },
+        )
+        assert.notEqual(workerCli.code, 0, `Worker 环境标记 ${envKey} 下必须拒绝加载管理员凭证`)
+        assert.match(workerCli.stderr, /Worker|执行环境|禁止/)
+        assert.equal(server.domain.get(row.id)?.status, 'needs_reconcile')
+      }
+
+      const okAdminCli = await runCliSubprocess(
+        ['cancel', row.id, '--confirm-no-active-execution', '--assignment', 'asgn-admin-1', '--reason', 'clean admin'],
+        homeDir,
+        workspace,
+      )
+      assert.equal(okAdminCli.code, 0, okAdminCli.stderr)
+      assert.equal(server.domain.get(row.id)?.status, 'cancelled')
+    } finally {
+      await server.stop()
+      await agyStub.close()
     }
   })
 })

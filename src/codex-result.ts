@@ -360,6 +360,8 @@ export function readCodexTurnCompletionEvidence(
     const activeTurnIds = new Set<string>()
     let targetStarted = false
     let targetTerminal: { readonly eventType: 'task_complete' | 'turn_aborted'; readonly at: string | null } | null = null
+    let duplicateTargetLifecycle = false
+    let duplicateLifecycleReason = ''
     let laterTurnStarted = false
     let postTerminalUserInput = false
     let sawOtherTurn = false
@@ -397,9 +399,11 @@ export function readCodexTurnCompletionEvidence(
           }
           activeTurnIds.add(evTurnId)
           if (evTurnId === cleanTurnId) {
+            if (targetStarted || targetTerminal !== null) {
+              duplicateTargetLifecycle = true
+              duplicateLifecycleReason = 'Codex rollout 存在目标轮次的异常重复 task_started 记录'
+            }
             targetStarted = true
-            targetTerminal = null
-            postTerminalUserInput = false
           } else if (targetTerminal !== null) {
             laterTurnStarted = true
           }
@@ -411,8 +415,12 @@ export function readCodexTurnCompletionEvidence(
           }
           activeTurnIds.delete(evTurnId)
           if (evTurnId === cleanTurnId) {
-            targetTerminal = { eventType: evType, at: evAt }
-            postTerminalUserInput = false
+            if (targetTerminal !== null) {
+              duplicateTargetLifecycle = true
+              duplicateLifecycleReason = `Codex rollout 存在目标轮次的重复终态记录 (${targetTerminal.eventType} / ${evType})`
+            } else {
+              targetTerminal = { eventType: evType, at: evAt }
+            }
           } else if (targetTerminal !== null) {
             laterTurnStarted = true
           }
@@ -434,6 +442,12 @@ export function readCodexTurnCompletionEvidence(
     if (!headerChecked) {
       return { kind: 'incomplete', reason: 'Codex rollout 缺少头部会话标识' }
     }
+    if (postTerminalUserInput) {
+      return { kind: 'conflict', reason: 'Codex rollout 在目标轮次完结后出现新的用户输入' }
+    }
+    if (duplicateTargetLifecycle) {
+      return { kind: 'conflict', reason: duplicateLifecycleReason }
+    }
     if (laterTurnStarted) {
       return { kind: 'conflict', reason: 'Codex rollout 存在目标轮次之后的后续轮次，末轮归属不符' }
     }
@@ -442,9 +456,6 @@ export function readCodexTurnCompletionEvidence(
         return { kind: 'incomplete', reason: 'Codex rollout 目标轮次已启动但尚未出现完结记录' }
       }
       return { kind: 'incomplete', reason: 'Codex rollout 存在未完结的活跃轮次' }
-    }
-    if (postTerminalUserInput) {
-      return { kind: 'conflict', reason: 'Codex rollout 在目标轮次完结后出现新的用户输入' }
     }
     if (targetTerminal !== null) {
       return { kind: 'completed', eventType: targetTerminal.eventType, at: targetTerminal.at }

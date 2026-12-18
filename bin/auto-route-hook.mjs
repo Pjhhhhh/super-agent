@@ -683,7 +683,10 @@ function extractSuperAgentSubcommandFromTokens(tokens, idx) {
 
 function extractAllPathArgs(toolName, args) {
   const paths = [...extractWriteTargets(toolName, args)]
-  for (const key of ['AbsolutePath', 'DirectoryPath', 'SearchPath', 'File', 'Directory', 'cwd', 'Cwd', 'target', 'target_file']) {
+  for (const key of [
+    'AbsolutePath', 'DirectoryPath', 'SearchPath', 'SearchDirectory', 'DirPath', 'RootDir',
+    'File', 'FilePath', 'Directory', 'directory', 'cwd', 'Cwd', 'target', 'target_file',
+  ]) {
     if (typeof args[key] === 'string' && args[key].trim()) paths.push(args[key].trim())
   }
   return paths
@@ -752,7 +755,8 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
   }
 
   const isRecursiveSearchTool = /^(?:grep_search|find_by_name|list_dir|Grep|Glob|LS)$/i.test(toolName)
-  for (const rawTarget of extractAllPathArgs(toolName, toolArgs)) {
+  const extractedPathArgs = extractAllPathArgs(toolName, toolArgs)
+  for (const rawTarget of extractedPathArgs) {
     if (hitsProtectedTarget(rawTarget)) {
       return '禁止 Router 或 Worker 访问 Super Agent 独立管理凭证（admin/）或备份目录（backups/）。'
     }
@@ -762,6 +766,9 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
         return '禁止 Router 或 Worker 扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
       }
     }
+  }
+  if (isRecursiveSearchTool && extractedPathArgs.length === 0 && enclosesProtectedDir(baseDirCanon)) {
+    return '禁止 Router 或 Worker 扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
   }
 
   if (SHELL_TOOLS.has(toolName)) {
@@ -944,7 +951,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
                 ) {
                   hasExplicitPatternFlag = true
                 }
-                if (SEARCH_VALUE_FLAGS.has(expandedTok)) {
+                if (SEARCH_VALUE_FLAGS.has(expandedTok) || /^-[A-Za-z]+[ef]$/.test(expandedTok)) {
                   skipNextSearchFlagValue = true
                 }
                 const eqIdx = expandedTok.indexOf('=')
