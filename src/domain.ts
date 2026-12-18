@@ -6772,11 +6772,11 @@ export class Domain {
       if (handle && (lease.assignmentId !== handle.assignmentId || lease.generation !== handle.generation)) {
         return `工单 ${row.id} 租约归属或代次与当前执行句柄不一致，拒绝释放`
       }
+      if (!handle && !row.activeAssignmentId) {
+        return `工单 ${row.id} 缺少可核实的活动执行编号，拒绝释放租约`
+      }
       if (!handle && row.activeAssignmentId && (lease.assignmentId !== row.activeAssignmentId || lease.generation !== row.activeGeneration)) {
         return `工单 ${row.id} 无句柄但租约归属或代次与当前活动执行不一致，拒绝释放`
-      }
-      if (!handle && !row.activeAssignmentId && row.activeGeneration > 0 && lease.generation !== row.activeGeneration) {
-        return `工单 ${row.id} 租约代次与工单当前代次不一致，拒绝释放`
       }
     }
     return null
@@ -6789,11 +6789,10 @@ export class Domain {
   ): void {
     if (!lease) return
     const expectedAssignmentId = handle?.assignmentId ?? row.activeAssignmentId
-    if (expectedAssignmentId) {
-      this.store.releaseLease(row.id, expectedAssignmentId)
-    } else {
-      this.store.releaseLease(row.id, lease.assignmentId)
+    if (!expectedAssignmentId) {
+      throw new ReconcileError('precondition_failed', null, `工单 ${row.id} 缺少可核实的活动执行编号，拒绝释放租约`)
     }
+    this.store.releaseLease(row.id, expectedAssignmentId)
   }
 
   getReconcileAudit(ticketId: string): readonly ReconcileAuditRecord[] {

@@ -2122,7 +2122,7 @@ test('P0.1-R2-3 租约与代次: 无句柄同代核销通过、异代租约拒�
     const clock = makeClock()
     const domain = new Domain({ dbPath: join(dir, 'state.sqlite'), clock: clock.now, clockMs: clock.nowMs })
     try {
-      const seedNoHandle = (tag: string, rowAsgn: string, rowGen: number, leaseAsgn: string, leaseGen: number) => {
+      const seedNoHandle = (tag: string, rowAsgn: string | null, rowGen: number, lease: { assignmentId: string; generation: number } | null) => {
         const [t] = domain.submit({
           opId: `sub-${tag}`,
           workspace,
@@ -2137,20 +2137,22 @@ test('P0.1-R2-3 租约与代次: 无句柄同代核销通过、异代租约拒�
           activeAssignmentId: rowAsgn,
           activeGeneration: rowGen,
         })
-        domain.store.acquireLease({
-          ticketId: row.id,
-          workspaceDir: workspace,
-          repoCommonDir: workspace,
-          assignmentId: leaseAsgn,
-          generation: leaseGen,
-          mode: 'write',
-          dirty: false,
-          acquiredAt: clock.now(),
-        })
+        if (lease) {
+          domain.store.acquireLease({
+            ticketId: row.id,
+            workspaceDir: workspace,
+            repoCommonDir: workspace,
+            assignmentId: lease.assignmentId,
+            generation: lease.generation,
+            mode: 'write',
+            dirty: false,
+            acquiredAt: clock.now(),
+          })
+        }
         return row.id
       }
 
-      const badCancelId = seedNoHandle('bad-cancel', 'A', 2, 'B', 1)
+      const badCancelId = seedNoHandle('bad-cancel', 'A', 2, { assignmentId: 'B', generation: 1 })
       await assert.rejects(
         () => domain.reconcile({
           opId: 'rec-bad-cancel',
@@ -2164,7 +2166,7 @@ test('P0.1-R2-3 租约与代次: 无句柄同代核销通过、异代租约拒�
       assert.equal(domain.store.listLeases().some(l => l.ticketId === badCancelId && l.assignmentId === 'B' && l.generation === 1), true)
       assert.equal(domain.getReconcileAudit(badCancelId).length, 0)
 
-      const badRetryId = seedNoHandle('bad-retry', 'A', 2, 'B', 1)
+      const badRetryId = seedNoHandle('bad-retry', 'A', 2, { assignmentId: 'B', generation: 1 })
       await assert.rejects(
         () => domain.reconcile({
           opId: 'rec-bad-retry',
@@ -2176,8 +2178,79 @@ test('P0.1-R2-3 租约与代次: 无句柄同代核销通过、异代租约拒�
       )
       assert.equal(domain.get(badRetryId)?.status, 'needs_reconcile')
       assert.equal(domain.store.listLeases().some(l => l.ticketId === badRetryId && l.assignmentId === 'B' && l.generation === 1), true)
+      assert.equal(domain.getReconcileAudit(badRetryId).length, 0)
 
-      const okCancelId = seedNoHandle('ok-cancel', 'A-ok', 2, 'A-ok', 2)
+      for (const anomaly of [
+        { tag: 'null-asgn-gen0', rowGen: 0, leaseGen: 3 },
+        { tag: 'null-asgn-gen2', rowGen: 2, leaseGen: 2 },
+      ]) {
+        for (const action of ['cancel', 'retry'] as const) {
+          const tid = seedNoHandle(`${anomaly.tag}-${action}`, null, anomaly.rowGen, { assignmentId: 'B', generation: anomaly.leaseGen })
+          const [child] = domain.submit({
+            opId: `sub-child-${anomaly.tag}-${action}`,
+            workspace,
+            channel: { surface: 'agy-cli', clientSessionId: 'win-lease' },
+            message: `child-${anomaly.tag}-${action}`,
+            tasks: [{ title: `child-${anomaly.tag}-${action}`, instructions: 'r', mode: 'live_read', role: 'worker' }],
+          })
+          linkChildTicket(domain.store, tid, child!.id)
+          const attId = `att-${anomaly.tag}-${action}`
+          domain.store.saveAttention({
+            id: attId,
+            coreAttentionId: null,
+            ticketId: tid,
+            assignmentId: 'B',
+            generation: anomaly.leaseGen,
+            kind: 'approval',
+            prompt: 'keep pending',
+            options: ['allow', 'deny'],
+            status: 'pending',
+            response: null,
+            createdAt: clock.now(),
+            resolvedAt: null,
+            expiresAt: null,
+          })
+          await assert.rejects(
+            () => domain.reconcile({
+              opId: `rec-${anomaly.tag}-${action}`,
+              id: tid,
+              action,
+              confirmNoActiveExecution: true,
+            }),
+            /缺少可核实的活动执行编号/,
+          )
+          assert.equal(domain.get(tid)?.status, 'needs_reconcile')
+          assert.equal(
+            domain.store.listLeases().some(l => l.ticketId === tid && l.assignmentId === 'B' && l.generation === anomaly.leaseGen),
+            true,
+            `${anomaly.tag}/${action} 必须保留原租约`,
+          )
+          assert.equal(domain.getReconcileAudit(tid).length, 0, `${anomaly.tag}/${action} 不得新增核销审计`)
+          assert.equal(domain.runnable().some(r => r.id === tid), false, `${anomaly.tag}/${action} 不得触发重试派发`)
+          assert.equal(domain.get(child!.id)?.status, 'queued', `${anomaly.tag}/${action} 不得级联取消子单`)
+          assert.equal(domain.store.getAttention(attId)?.status, 'pending', `${anomaly.tag}/${action} 不得撤回待决 Attention`)
+        }
+      }
+
+      const noLeaseCancelId = seedNoHandle('no-lease-cancel', null, 0, null)
+      const noLeaseCancelled = await domain.reconcile({
+        opId: 'rec-no-lease-cancel',
+        id: noLeaseCancelId,
+        action: 'cancel',
+        confirmNoActiveExecution: true,
+      })
+      assert.equal(noLeaseCancelled.status, 'cancelled')
+
+      const noLeaseRetryId = seedNoHandle('no-lease-retry', null, 0, null)
+      const noLeaseRetried = await domain.reconcile({
+        opId: 'rec-no-lease-retry',
+        id: noLeaseRetryId,
+        action: 'retry',
+        confirmNoActiveExecution: true,
+      })
+      assert.equal(noLeaseRetried.status, 'queued')
+
+      const okCancelId = seedNoHandle('ok-cancel', 'A-ok', 2, { assignmentId: 'A-ok', generation: 2 })
       const cancelled = await domain.reconcile({
         opId: 'rec-ok-cancel',
         id: okCancelId,
@@ -2187,7 +2260,7 @@ test('P0.1-R2-3 租约与代次: 无句柄同代核销通过、异代租约拒�
       assert.equal(cancelled.status, 'cancelled')
       assert.equal(domain.store.listLeases().some(l => l.ticketId === okCancelId), false)
 
-      const okRetryId = seedNoHandle('ok-retry', 'A-retry', 2, 'A-retry', 2)
+      const okRetryId = seedNoHandle('ok-retry', 'A-retry', 2, { assignmentId: 'A-retry', generation: 2 })
       const retried = await domain.reconcile({
         opId: 'rec-ok-retry',
         id: okRetryId,
