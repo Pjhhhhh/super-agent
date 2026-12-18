@@ -272,6 +272,7 @@ async function callRouterMcpTool(
   surface?: PoolKey,
   clientSessionId?: string,
   workspace?: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const url = `http://127.0.0.1:${conn.port}/mcp`
   const initHeaders: Record<string, string> = {
@@ -284,6 +285,7 @@ async function callRouterMcpTool(
   const initRes = await fetch(url, {
     method: 'POST',
     headers: initHeaders,
+    ...(signal ? { signal } : {}),
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
   })
   if (!initRes.ok) throw new Error(`MCP initialize 失败: HTTP ${initRes.status}`)
@@ -298,6 +300,7 @@ async function callRouterMcpTool(
         Authorization: `Bearer ${conn.authToken}`,
         'Mcp-Session-Id': sessionId,
       },
+      ...(signal ? { signal } : {}),
       body: JSON.stringify({
         jsonrpc: '2.0',
         id: 2,
@@ -1425,42 +1428,76 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const timeoutSec = timeoutRaw !== undefined
       ? parseIntFlag(timeoutRaw, '--timeout', { min: 1, max: 3600 })
       : 600
-    const quiescentStatuses = new Set(['completed', 'failed', 'cancelled', 'needs_reconcile', 'paused'])
-    const formatTicketLine = (t: any) => {
-      const id = String(t?.id ?? '')
-      const status = String(t?.status ?? '')
-      const stage = typeof t?.deliveryStage === 'string'
+    const terminalOrPaused = new Set(['completed', 'failed', 'cancelled', 'needs_reconcile', 'paused'])
+    const effectiveSurface: PoolKey = surface ?? 'codex-cli'
+    const effectiveSessionId = sessionId || 'default'
+    const scopeSurface: PoolKey | undefined = surface ?? (sessionId ? effectiveSurface : undefined)
+    type WaitTicket = {
+      id?: string
+      status?: string
+      deliveryStage?: string
+      workspace?: string
+      surface?: string
+      clientSessionId?: string
+      summary?: string | null
+      waitReason?: string | null
+      title?: string
+    }
+    type WaitCandidate = {
+      ticketId?: string
+      title?: string
+      workspace?: string
+      heldByCaller?: boolean
+    }
+    type WaitAttention = {
+      id?: string
+      ticketId?: string
+      assignmentId?: string
+      prompt?: string
+      workspace?: string
+      ambiguous?: boolean
+      ambiguousEventId?: string
+      ambiguousCandidates?: readonly WaitCandidate[]
+      ticket?: WaitTicket
+      response?: { deferred?: boolean; deferredChannels?: readonly string[] } | null
+    }
+    type PendingOutboxEntry = { id: string; ticketId: string | null; workspace: string }
+
+    const formatTicketLine = (t: WaitTicket) => {
+      const id = String(t.id ?? '')
+      const status = String(t.status ?? '')
+      const stage = typeof t.deliveryStage === 'string'
         && (t.deliveryStage === 'pending_review' || t.deliveryStage === 'pending_delivery' || t.deliveryStage === 'needs_reconcile')
         ? `/${t.deliveryStage}`
         : ''
-      const ws = String(t?.workspace ?? '')
-      const summary = String(t?.summary ?? t?.waitReason ?? t?.title ?? '').replace(/\s+/g, ' ').slice(0, 160)
+      const ws = String(t.workspace ?? '')
+      const summary = String(t.summary ?? t.waitReason ?? t.title ?? '').replace(/\s+/g, ' ').slice(0, 160)
       return `[Super Agent Wakeup] ${id} (${status}${stage}) [${ws}]: ${summary}`
     }
-    const isAmbiguousAttention = (a: any): boolean =>
-      a?.ambiguous === true || String(a?.assignmentId ?? '').startsWith('ambiguous-event:')
-    const waitChanKey = surface && sessionId ? `${surface}:${sessionId}` : null
-    const isDeferredForWaiter = (a: any): boolean => {
-      const resp = a?.response as { deferred?: boolean; deferredChannels?: readonly string[] } | null | undefined
+    const isAmbiguousAttention = (a: WaitAttention): boolean =>
+      a.ambiguous === true || String(a.assignmentId ?? '').startsWith('ambiguous-event:')
+    const waitChanKey = scopeSurface && sessionId ? `${scopeSurface}:${sessionId}` : null
+    const isDeferredForWaiter = (a: WaitAttention): boolean => {
+      const resp = a.response
       if (Array.isArray(resp?.deferredChannels)) {
         return resp.deferredChannels.includes('*')
-          || (waitChanKey ? resp.deferredChannels.includes(waitChanKey) : resp?.deferred === true)
+          || (waitChanKey !== null && resp.deferredChannels.includes(waitChanKey))
       }
       return resp?.deferred === true
     }
-    const formatAttentionLine = (a: any, matchedCandidates?: any[]) => {
-      const id = String(a?.id ?? '')
+    const formatAttentionLine = (a: WaitAttention, matchedCandidates?: readonly WaitCandidate[]) => {
+      const id = String(a.id ?? '')
       if (isAmbiguousAttention(a) && matchedCandidates?.length) {
         const leadId = String(matchedCandidates[0]?.ticketId ?? '')
-        const totalVisible = Array.isArray(a?.ambiguousCandidates) ? a.ambiguousCandidates.length : 0
-        const eventId = String(a?.ambiguousEventId ?? String(a?.assignmentId ?? '').replace(/^ambiguous-event:/, ''))
+        const totalVisible = Array.isArray(a.ambiguousCandidates) ? a.ambiguousCandidates.length : 0
+        const eventId = String(a.ambiguousEventId ?? String(a.assignmentId ?? '').replace(/^ambiguous-event:/, ''))
         const safePrompt = totalVisible > matchedCandidates.length
-          ? `[多义事件待澄清] event:${eventId} 涉及当前有权候选工单 (${matchedCandidates.map((c: any) => String(c.ticketId)).join(', ')})，请确认目标工单或暂缓/忽略`
-          : String(a?.prompt ?? '')
+          ? `[多义事件待澄清] event:${eventId} 涉及当前有权候选工单 (${matchedCandidates.map(c => String(c.ticketId ?? '')).join(', ')})，请确认目标工单或暂缓/忽略`
+          : String(a.prompt ?? '')
         return `[Super Agent Wakeup] ${leadId} (attention:${id}): ${safePrompt.replace(/\s+/g, ' ').slice(0, 160)}`
       }
-      const ticketId = String(a?.ticketId ?? '')
-      const prompt = String(a?.prompt ?? '').replace(/\s+/g, ' ').slice(0, 160)
+      const ticketId = String(a.ticketId ?? '')
+      const prompt = String(a.prompt ?? '').replace(/\s+/g, ' ').slice(0, 160)
       return `[Super Agent Wakeup] ${ticketId} (attention:${id}): ${prompt}`
     }
     const normalizeWs = (raw: string): string => {
@@ -1472,72 +1509,88 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       : explicitWorkspace
         ? normalizeWs(explicitWorkspace)
         : null
-    let excludeNoWorkspace = false
-    const matchesScope = (item: any): boolean => {
-      if (sessionId && item?.clientSessionId !== sessionId) return false
-      if (surface && item?.surface !== surface) return false
-      if (explicitScopeWorkspace && item?.workspace !== explicitScopeWorkspace) return false
-      if (excludeNoWorkspace && isNoWorkspace(String(item?.workspace ?? ''))) return false
-      return !ticketSet?.size || ticketSet.has(String(item?.id ?? '').toUpperCase())
+    let workspaceDomain: 'any' | 'physical' | 'no-workspace' = 'any'
+    const matchesWorkspaceDomain = (ws: string): boolean => {
+      if (workspaceDomain === 'physical') return !isNoWorkspace(ws)
+      if (workspaceDomain === 'no-workspace') return isNoWorkspace(ws)
+      return true
+    }
+    const matchesScope = (item: WaitTicket): boolean => {
+      if (sessionId && item.clientSessionId !== sessionId) return false
+      if (scopeSurface && item.surface !== scopeSurface) return false
+      if (explicitScopeWorkspace && item.workspace !== explicitScopeWorkspace) return false
+      if (!matchesWorkspaceDomain(String(item.workspace ?? ''))) return false
+      return !ticketSet?.size || ticketSet.has(String(item.id ?? '').toUpperCase())
     }
     const watched = new Set<string>(ticketSet ?? [])
-    const matchAttentionCandidates = (a: any, scopeById: Map<string, any>, ids: Set<string>): any[] => {
+    const matchAttentionCandidates = (
+      a: WaitAttention,
+      scopeById: Map<string, WaitTicket>,
+      ids: Set<string>,
+    ): WaitCandidate[] => {
       if (isDeferredForWaiter(a)) return []
       if (isAmbiguousAttention(a)) {
-        const candidates = Array.isArray(a?.ambiguousCandidates) ? a.ambiguousCandidates : []
-        return candidates.filter((c: any) => {
-          const cid = String(c?.ticketId ?? '').toUpperCase()
+        const candidates = Array.isArray(a.ambiguousCandidates) ? a.ambiguousCandidates : []
+        return candidates.filter(c => {
+          const cid = String(c.ticketId ?? '').toUpperCase()
           if (!cid || !scopeById.has(cid)) return false
-          if (sessionId && c?.heldByCaller === false) return false
+          if (sessionId && c.heldByCaller === false) return false
           if (ticketSet?.size && !ids.has(cid)) return false
           return true
         })
       }
-      const tid = String(a?.ticketId ?? '').toUpperCase()
+      const tid = String(a.ticketId ?? '').toUpperCase()
       if (!tid || !ids.has(tid)) return []
       const host = scopeById.get(tid)
       if (!host) return []
-      if (a?.ticket && !matchesScope(a.ticket)) return []
+      if (a.ticket && !matchesScope(a.ticket)) return []
       return [{ ticketId: tid, title: host.title, workspace: host.workspace }]
     }
-    const fetchStatusSnapshot = async () => {
+    const fetchStatusSnapshot = async (signal?: AbortSignal) => {
       const statusArgs = explicitScopeWorkspace
-        ? { ...(surface ? { surface } : {}), workspace: explicitScopeWorkspace }
-        : surface
-          ? { surface }
+        ? { ...(scopeSurface ? { surface: scopeSurface } : {}), workspace: explicitScopeWorkspace }
+        : scopeSurface
+          ? { surface: scopeSurface }
           : { all: true }
       return await callRouterMcpTool(
         conn,
         'sa_status',
         statusArgs,
-        surface,
+        scopeSurface,
         sessionId,
         explicitScopeWorkspace ?? undefined,
-      ) as { tickets?: any[]; attentions?: any[] }
+        signal,
+      ) as { tickets?: WaitTicket[]; attentions?: WaitAttention[] }
     }
-    const fetchPendingOutbox = async (tickets: any[]): Promise<Array<{ id: string; ticketId: string | null; workspace: string }>> => {
-      if (!sessionId && ticketSet?.size) return []
+    const fetchPendingOutbox = async (
+      tickets: readonly WaitTicket[],
+      signal?: AbortSignal,
+    ): Promise<PendingOutboxEntry[]> => {
+      if (ticketSet?.size || !sessionId || !scopeSurface) return []
       const scopeTickets = tickets.filter(matchesScope)
       const queryWorkspaces = explicitScopeWorkspace
         ? [explicitScopeWorkspace]
         : (() => {
             const unique = [...new Set(
               scopeTickets
-                .map(t => (typeof t?.workspace === 'string' && t.workspace.trim() ? t.workspace.trim() : ''))
-                .filter(ws => ws && (!excludeNoWorkspace || !isNoWorkspace(ws))),
+                .map(t => (typeof t.workspace === 'string' && t.workspace.trim() ? t.workspace.trim() : ''))
+                .filter(ws => ws && matchesWorkspaceDomain(ws)),
             )]
-            return unique.length > 0 ? unique : [normalizeWs(process.cwd())]
+            if (unique.length > 0) return unique
+            const fallbackWs = workspaceDomain === 'no-workspace' ? NO_WORKSPACE_SCOPE : normalizeWs(process.cwd())
+            return matchesWorkspaceDomain(fallbackWs) ? [fallbackWs] : []
           })()
-      const batches = await Promise.all(queryWorkspaces.map(async ws => {
+      const settled = await Promise.allSettled(queryWorkspaces.map(async ws => {
         const res = await callRouterMcpTool(
           conn,
           'sa_read',
           { ref: 'outbox:pending' },
-          surface,
+          scopeSurface,
           sessionId,
           ws,
+          signal,
         ) as { items?: Array<{ id?: string; ticketId?: string | null; workspace?: string | null }> }
-        const out: Array<{ id: string; ticketId: string | null; workspace: string }> = []
+        const out: PendingOutboxEntry[] = []
         for (const item of res?.items ?? []) {
           const id = typeof item?.id === 'string' ? item.id : ''
           if (!id) continue
@@ -1547,34 +1600,45 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           const itemWs = typeof item?.workspace === 'string' && item.workspace.trim()
             ? item.workspace.trim()
             : ws
-          if (itemWs !== ws) continue
-          if (excludeNoWorkspace && isNoWorkspace(itemWs)) continue
+          if (itemWs !== ws || !matchesWorkspaceDomain(itemWs)) continue
           out.push({ id, ticketId, workspace: itemWs })
         }
         return out
       }))
-      return batches.flat()
+      const entries: PendingOutboxEntry[] = []
+      for (const r of settled) {
+        if (r.status === 'fulfilled') entries.push(...r.value)
+      }
+      return entries
     }
     const observe = (
-      items: any[],
-      attentions: any[],
-      pendingOutbox: ReadonlyArray<{ id: string; ticketId: string | null; workspace: string }>,
+      items: readonly WaitTicket[],
+      attentions: readonly WaitAttention[],
+      pendingOutbox: readonly PendingOutboxEntry[],
     ): string | undefined => {
       const scope = items.filter(matchesScope)
-      const scopeById = new Map<string, any>(scope.map(t => [String(t.id).toUpperCase(), t]))
+      const scopeById = new Map<string, WaitTicket>(scope.map(t => [String(t.id ?? '').toUpperCase(), t]))
       const pendingTicketIds = new Set<string>()
       for (const entry of pendingOutbox) {
         if (entry.ticketId && scopeById.has(entry.ticketId)) pendingTicketIds.add(entry.ticketId)
       }
       if (!ticketSet?.size) {
+        const hadWatched = watched.size > 0
+        for (const id of [...watched]) {
+          if (!scopeById.has(id)) watched.delete(id)
+        }
         for (const ticket of scope) {
-          const tid = String(ticket.id).toUpperCase()
-          if (!quiescentStatuses.has(ticket.status) || pendingTicketIds.has(tid)) watched.add(tid)
+          const tid = String(ticket.id ?? '').toUpperCase()
+          if (!tid) continue
+          if (!terminalOrPaused.has(String(ticket.status ?? '')) || pendingTicketIds.has(tid)) watched.add(tid)
         }
         for (const a of attentions) {
           if (isDeferredForWaiter(a) || isAmbiguousAttention(a)) continue
-          const tid = String(a?.ticketId ?? '').toUpperCase()
+          const tid = String(a.ticketId ?? '').toUpperCase()
           if (tid && scopeById.has(tid)) watched.add(tid)
+        }
+        if (hadWatched && watched.size === 0 && !attentions.some(a => matchAttentionCandidates(a, scopeById, watched).length > 0)) {
+          return '[Super Agent Wakeup] 已无当前窗口归属的在途工作'
         }
       }
       for (const a of attentions) {
@@ -1582,10 +1646,13 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         if (matched.length > 0) return formatAttentionLine(a, matched)
       }
       if (!watched.size) {
-        for (const ticket of scope) watched.add(String(ticket.id).toUpperCase())
+        for (const ticket of scope) {
+          const tid = String(ticket.id ?? '').toUpperCase()
+          if (tid) watched.add(tid)
+        }
       }
-      const batch = scope.filter(t => watched.has(String(t.id).toUpperCase()))
-      if (batch.length && batch.length === watched.size && batch.every(t => quiescentStatuses.has(t.status))) {
+      const batch = scope.filter(t => watched.has(String(t.id ?? '').toUpperCase()))
+      if (batch.length && batch.length === watched.size && batch.every(t => terminalOrPaused.has(String(t.status ?? '')))) {
         return batch.map(formatTicketLine).join('\n')
       }
       return undefined
@@ -1593,10 +1660,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const before = await fetchStatusSnapshot()
     if (!explicitScopeWorkspace && !ticketSet?.size) {
       const initialScope = (before.tickets ?? []).filter(matchesScope)
-      const activeInitial = initialScope.filter(t => !quiescentStatuses.has(t.status))
+      const activeInitial = initialScope.filter(t => !terminalOrPaused.has(String(t.status ?? '')))
       const domainBasis = activeInitial.length ? activeInitial : initialScope
-      if (domainBasis.some(t => !isNoWorkspace(String(t?.workspace ?? '')))) {
-        excludeNoWorkspace = true
+      if (domainBasis.some(t => !isNoWorkspace(String(t.workspace ?? '')))) {
+        workspaceDomain = 'physical'
+      } else if (domainBasis.length > 0) {
+        workspaceDomain = 'no-workspace'
       }
     }
     const beforePending = await fetchPendingOutbox(before.tickets ?? [])
@@ -1610,33 +1679,25 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ? [explicitScopeWorkspace]
       : (() => {
           const scopedTickets = (before.tickets ?? []).filter(matchesScope)
-          const scopeById = new Map<string, any>(scopedTickets.map(t => [String(t.id).toUpperCase(), t]))
+          const scopeById = new Map<string, WaitTicket>(scopedTickets.map(t => [String(t.id ?? '').toUpperCase(), t]))
           const sourceTickets = watched.size > 0
-            ? scopedTickets.filter(t => watched.has(String(t?.id ?? '').toUpperCase()))
+            ? scopedTickets.filter(t => watched.has(String(t.id ?? '').toUpperCase()))
             : scopedTickets
           const wsSet = new Set<string>()
           const addWs = (raw: unknown) => {
             if (typeof raw !== 'string' || !raw.trim()) return
             const ws = raw.trim()
-            if (excludeNoWorkspace && isNoWorkspace(ws)) return
+            if (!matchesWorkspaceDomain(ws)) return
             wsSet.add(ws)
           }
-          for (const t of sourceTickets) addWs(t?.workspace)
+          for (const t of sourceTickets) addWs(t.workspace)
           for (const entry of beforePending) {
             if (!entry.ticketId || scopeById.has(entry.ticketId)) addWs(entry.workspace)
           }
-          for (const a of before.attentions ?? []) {
-            const matched = matchAttentionCandidates(a, scopeById, watched)
-            for (const c of matched) {
-              const host = scopeById.get(String(c?.ticketId ?? '').toUpperCase())
-              addWs(host?.workspace ?? a?.workspace)
-            }
-          }
           const unique = [...wsSet]
-          return unique.length > 0 ? unique : [normalizeWs(process.cwd())]
+          if (unique.length > 0) return unique
+          return [workspaceDomain === 'no-workspace' ? NO_WORKSPACE_SCOPE : normalizeWs(process.cwd())]
         })()
-    const effectiveSurface: PoolKey = surface ?? 'codex-cli'
-    const effectiveSessionId = sessionId || 'default'
 
     const controller = new AbortController()
     let outputLine: string | undefined
@@ -1655,17 +1716,21 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         connect: () => conn,
         display: async items => {
           if (outputLine !== undefined || controller.signal.aborted) return null
-          const latest = await fetchStatusSnapshot()
+          const latest = await fetchStatusSnapshot(controller.signal)
           if (outputLine !== undefined || controller.signal.aborted) return null
-          const latestPending = await fetchPendingOutbox(latest.tickets ?? [])
+          const latestPending = await fetchPendingOutbox(latest.tickets ?? [], controller.signal)
           if (outputLine !== undefined || controller.signal.aborted) return null
           const result = observe(latest.tickets ?? [], latest.attentions ?? [], latestPending)
           if (result) {
             outputLine = result
             controller.abort()
           } else if (ticketSet?.size && items.some(i => i.ticketId && ticketSet.has(i.ticketId.toUpperCase()))) {
-            const matched = (latest.tickets ?? []).filter(t => ticketSet.has(String(t?.id ?? '').toUpperCase()))
-            if (matched.length) {
+            const matched = (latest.tickets ?? []).filter(t =>
+              matchesScope(t)
+              && ticketSet.has(String(t.id ?? '').toUpperCase())
+              && terminalOrPaused.has(String(t.status ?? '')),
+            )
+            if (matched.length === ticketSet.size) {
               outputLine = matched.map(formatTicketLine).join('\n')
               controller.abort()
             }

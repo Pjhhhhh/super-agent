@@ -3813,7 +3813,7 @@ export class CoordinatorServer {
       }
       if (refStr === 'outbox:pending') {
         const wsScope = session.defaultWorkspace ?? NO_WORKSPACE_SCOPE
-        let pending
+        let pending: OutboxRecord[]
         if (session.channel) {
           pending = this.domain.store.pendingOutbox({
             source: 'local:' + session.channel.surface,
@@ -3827,6 +3827,8 @@ export class CoordinatorServer {
               && row.clientSessionId === session.channel!.clientSessionId
               && row.workspaceDir === wsScope
           })
+        } else if (session.pendingClientSessionId || (session.workspaceBound && session.defaultWorkspace && isNoWorkspace(session.defaultWorkspace))) {
+          pending = []
         } else {
           const allPending = this.domain.store.listOutbox('pending')
           pending = session.workspaceBound && session.defaultWorkspace

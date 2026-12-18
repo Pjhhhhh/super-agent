@@ -1956,6 +1956,63 @@ test('R2-5 (PR45补修): await-outbox 静止暂停语义、活跃与待收并存
       await completeTicket(tSameOther, '全局暂缓兼容后正常完结')
       const legacyDoneOut = await awaitLegacyGlobal
       assert.ok(legacyDoneOut.includes(tSameOther) && legacyDoneOut.includes('completed'))
+
+      const sidSessionOnly = await mcpInit(port, coord.authToken, {
+        'x-super-agent-client-session': 'win-mix',
+        'x-super-agent-workspace': realB,
+      })
+      const sessionOnlyPending = await mcpCall<{ items: unknown[] }>(port, coord.authToken, sidSessionOnly, 'sa_read', { ref: 'outbox:pending' })
+      assert.equal(sessionOnlyPending.isError, false)
+      assert.equal(sessionOnlyPending.data.items.length, 0, '缺 surface 仅带 session 的会话读取 outbox:pending 不得越权跨窗返回')
+
+      const sidNoWsOnly = await mcpInit(port, coord.authToken, {
+        'x-super-agent-workspace': NO_WORKSPACE_SCOPE,
+      })
+      const noWsRead = await mcpCall<{ items: unknown[] }>(port, coord.authToken, sidNoWsOnly, 'sa_read', { ref: 'outbox:pending' })
+      assert.equal(noWsRead.isError, false)
+      assert.equal(noWsRead.data.items.length, 0, '无 channel 的 sa:no-workspace 会话读取 outbox:pending 必须返回空')
+
+      const sidNoWsReal = await mcpInit(port, coord.authToken, {
+        'x-super-agent-surface': 'agy-cli',
+        'x-super-agent-client-session': 'win-nows-iso',
+        'x-super-agent-workspace': NO_WORKSPACE_SCOPE,
+      })
+      const subNoWsIso = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sidNoWsReal, 'sa_submit', {
+        opId: 'r2-5-nows-iso',
+        workspace: NO_WORKSPACE_SCOPE,
+        message: '无目录独立在途工作',
+        tasks: [{ title: '无目录独立分析', instructions: '只读无目录', mode: 'live_read' }],
+      })
+      const tNoWsIso = subNoWsIso.data.tickets[0]!.id
+      const tPhysDoneSameSess = await cliSubmit('agy-cli', 'win-nows-iso', realA, '同会话物理历史待收', '物理待收')
+      await coord.runDispatchTick()
+      await completeTicket(tPhysDoneSameSess, '物理目录回执不得混入无目录监听')
+      const awaitNoWs = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-nows-iso', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realA, env: cliEnv, encoding: 'utf8' },
+      )
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 1; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      await completeTicket(tNoWsIso, '无目录独立分析完成')
+      const { stdout: noWsWakeOut } = await awaitNoWs
+      assert.ok(noWsWakeOut.includes(tNoWsIso) && noWsWakeOut.includes('completed'))
+      assert.equal(noWsWakeOut.includes(tPhysDoneSameSess), false, '活跃全为 sa:no-workspace 时双向隔离不得混入物理目录待收')
+
+      const tExplicit = await cliSubmit('agy-cli', 'win-explicit-tk', realA, '显式编号等待验证', '显式编号')
+      await coord.runDispatchTick()
+      const awaitExplicit = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--ticket', tExplicit, '--session', 'win-explicit-tk', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realA, env: cliEnv, encoding: 'utf8' },
+      )
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 1; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      await completeTicket(tExplicit, '显式编号工作完成')
+      const { stdout: explicitOut } = await awaitExplicit
+      assert.ok(explicitOut.includes(tExplicit) && explicitOut.includes('completed'), `显式 --ticket 等待兼容性须保持: ${explicitOut}`)
     } finally {
       await coord.stop()
     }
