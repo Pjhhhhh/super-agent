@@ -1775,16 +1775,16 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         if (seenImmediateKeys.has(waitKey)) break
         let waitRes: { wokenBy?: string } | undefined
         try {
+          const waitArgs: Record<string, unknown> = {
+            ticketIds: targetIds,
+            timeoutMs: Math.min(120_000, remainingMs),
+            ...(sessionId && scopeSurface ? { surface: scopeSurface, clientSessionId: sessionId } : {}),
+          }
           waitRes = await callRouterMcpTool(
             conn,
             'sa_wait',
-            {
-              ticketIds: targetIds,
-              timeoutMs: Math.min(120_000, remainingMs),
-              ...(scopeSurface ? { surface: scopeSurface } : {}),
-              ...(sessionId ? { clientSessionId: sessionId } : {}),
-            },
-            scopeSurface,
+            waitArgs,
+            sessionId ? scopeSurface : undefined,
             sessionId,
             explicitScopeWorkspace ?? undefined,
             controller.signal,
@@ -1797,12 +1797,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         if (wokenBy === 'daemon_stopping' || wokenBy === 'cancelled') break
         await recheck().catch(() => {})
         if (outputLine !== undefined || controller.signal.aborted) break
-        if (wokenBy === 'blocked' || wokenBy === 'empty' || wokenBy === 'attention') {
+        if (wokenBy !== 'timeout') {
           const nextKey = activeWatchedIds.join(',')
           if (activeWatchedIds.length === 0 || nextKey === waitKey) break
-          seenImmediateKeys.add(waitKey)
-        } else if (wokenBy === 'settled') {
-          if (activeWatchedIds.length === 0 || activeWatchedIds.join(',') === waitKey) break
           seenImmediateKeys.add(waitKey)
         }
       }
