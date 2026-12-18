@@ -1303,6 +1303,11 @@ test('P0.1-3 人工权限隔离: 独立管理凭证、Seatbelt 内核阻断、Wo
         { label: 'rg-homeDir', cmd: `rg . ${shellQuote(homeDir)}` },
         { label: 'grep-r-homeDir', cmd: `grep -r . ${shellQuote(homeDir)}` },
         { label: 'find-homeDir', cmd: `find ${shellQuote(homeDir)}` },
+        { label: 'flagged-grep-in-ancestor', cmd: 'grep -r a', cwd: dir },
+        { label: 'flagged-rg-in-ancestor', cmd: 'rg -n a', cwd: dir },
+        { label: 'flagged-rg-e-in-ancestor', cmd: 'rg -e a', cwd: dir },
+        { label: 'redirect-rg-ancestor', cmd: `rg -u a ${shellQuote(dir)} > /tmp/sa-out.txt` },
+        { label: 'redirect-var-split-home', cmd: `A=home; B=admin; cat < ${shellQuote(dir)}/$A/$B/$B.token` },
         { label: 'leading-glob-in-homeDir', cmd: 'cat [a]dmin/*', cwd: homeDir },
         { label: 'brace-expansion', cmd: `cat ${shellQuote(homeDir)}/{admin,x}/admin.toke{n,x}` },
         { label: 'var-stitch', cmd: 'A=admin; B=token; cat $SUPER_AGENT_HOME/$A/$A.$B' },
@@ -1372,6 +1377,7 @@ test('P0.1-3 人工权限隔离: 独立管理凭证、Seatbelt 内核阻断、Wo
         "cat <<'EOF' > src/admin/index.ts\nexport const ok = 1\nEOF",
         'git diff src/admin/ > /tmp/p.diff',
         `${shellQuote(TRUSTED_NODE_PATH)} ${shellQuote(TRUSTED_CLI_REAL)} worker-progress --token-file ${shellQuote(workerTokenFile)} --ticket T-99 > /tmp/p.out`,
+        `${shellQuote(TRUSTED_NODE_PATH)} ${shellQuote(TRUSTED_CLI_REAL)} worker-attention --token-file ${shellQuote(workerTokenFile)} --kind question --prompt ok`,
       ]) {
         const res = await runHookSubprocess(
           ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],

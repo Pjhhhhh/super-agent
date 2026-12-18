@@ -77,6 +77,12 @@ const WORKER_FORBIDDEN_SA_SUBCOMMANDS = new Set([
 const RECURSIVE_SHELL_COMMANDS = new Set([
   'rg', 'grep', 'egrep', 'fgrep', 'find', 'fd', 'ag', 'ack', 'tree', 'tar', 'zip', 'rsync', 'du', 'cp',
 ])
+const SEARCH_PATTERN_COMMANDS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack'])
+const SEARCH_VALUE_FLAGS = new Set([
+  '-e', '-f', '-m', '-A', '-B', '-C', '-g', '-t', '-T', '-j', '-M',
+  '--regexp', '--file', '--glob', '--type', '--type-not', '--max-count', '--max-depth',
+  '--after-context', '--before-context', '--context', '--exclude', '--include', '--exclude-dir',
+])
 const ALLOWED_AWAIT_OUTBOX_ENV_NAMES = new Set(['SUPER_AGENT_HOME', 'SA_DISABLE_NOTIFICATIONS'])
 const DANGEROUS_ENV_NAME = /^(?:PATH|NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|IFS|LD_.*|DYLD_.*)$/
 const TRUSTED_CLI_SCRIPT = (() => {
@@ -761,7 +767,12 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
   if (SHELL_TOOLS.has(toolName)) {
     const cmdLine = String(toolArgs.CommandLine ?? toolArgs.command ?? toolArgs.cmd ?? '').trim()
     if (!cmdLine) return null
-    const dequotedCmd = expandHomeVars(stripShellQuotesAndEscapes(cmdLine), homeDir)
+    const strippedCmd = stripShellQuotesAndEscapes(cmdLine)
+    const roughEnvMap = new Map()
+    for (const m of strippedCmd.matchAll(/(?:^|[\s;|&(])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=([^\s;|&<>()]+)/g)) {
+      roughEnvMap.set(m[1], expandHomeVars(m[2], homeDir, roughEnvMap))
+    }
+    const dequotedCmd = expandHomeVars(strippedCmd, homeDir, roughEnvMap)
     if (/(?:--confirm-no-active-execution|--ack-dirty-lease|\/admin\/reconcile-cancel|SUPER_AGENT_ADMIN_TOKEN|admin\.token)/i.test(dequotedCmd)) {
       return '禁止 Router 或 Worker 读取独立管理凭证或通过 Shell 发起人工核销。'
     }
@@ -798,13 +809,42 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
         return '禁止 Router 或 Worker 通过复杂 Shell 表达式访问管理凭证或执行受限管理操作。'
       }
       const roughTokens = dequotedCmd.split(/[\s<>|;&()]+/).filter(Boolean)
+      const hasRoughRecursive = roughTokens.some((rt, i) => {
+        const b = basename(rt)
+        if (RECURSIVE_SHELL_COMMANDS.has(b)) return true
+        if (b === 'ls' && roughTokens.slice(i + 1).some(t => /^-[A-Za-z]*R/.test(t) || t === '--recursive')) return true
+        return false
+      })
+      if (hasRoughRecursive && enclosesProtectedDir(baseDirCanon)) {
+        return '禁止 Router 或 Worker 在包含独立管理凭证（admin/）或备份目录（backups/）的目录中执行递归搜索。'
+      }
       for (const rt of roughTokens) {
-        if (!rt.startsWith('-') && hitsProtectedTarget(rt, baseDir)) {
-          return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
+        if (rt.includes('$')) {
+          const dollarPrefix = rt.slice(0, rt.indexOf('$'))
+          const pDir = dollarPrefix
+            ? canonicalizePath(dollarPrefix.endsWith('/') ? dollarPrefix : dirname(dollarPrefix), baseDir)
+            : baseDirCanon
+          if (isSensitiveCanon(pDir) || enclosesProtectedDir(pDir)) {
+            return '禁止 Router 或 Worker 通过未展开变量遍历 Super Agent 状态目录。'
+          }
+        }
+        if (!rt.startsWith('-')) {
+          if (hitsProtectedTarget(rt, baseDir, roughEnvMap)) {
+            return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
+          }
+          if (hasRoughRecursive && enclosesProtectedDir(canonicalizePath(rt, baseDir))) {
+            return '禁止 Router 或 Worker 递归扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
+          }
         }
         const eqIdx = rt.indexOf('=')
-        if (eqIdx > 0 && eqIdx < rt.length - 1 && hitsProtectedTarget(rt.slice(eqIdx + 1), baseDir)) {
-          return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
+        if (eqIdx > 0 && eqIdx < rt.length - 1) {
+          const val = rt.slice(eqIdx + 1)
+          if (hitsProtectedTarget(val, baseDir, roughEnvMap)) {
+            return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
+          }
+          if (hasRoughRecursive && enclosesProtectedDir(canonicalizePath(val, baseDir))) {
+            return '禁止 Router 或 Worker 递归扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
+          }
         }
       }
       if (isWorker) {
@@ -837,14 +877,19 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
       }
       const isSafeSaCli = isTrustedAwaitOutboxSegment(tokens, idx) || isTrustedSuperAgentReadOnlySegment(tokens, idx)
       const saSub = extractSuperAgentSubcommandFromTokens(tokens, idx)
-      const isWorkerReportCli = isWorker && (saSub === 'worker-progress' || saSub === 'worker-report')
+      const isWorkerReportCli = isWorker && (saSub === 'worker-progress' || saSub === 'worker-report' || saSub === 'worker-attention')
       const currentBaseCanon = canonicalizePath(expandHomeVars(currentBaseDir, homeDir, envMap), homedir())
       if (!isSafeSaCli && (isSensitiveCanon(currentBaseCanon) || currentBaseCanon === homeDirCanon)) {
         return '禁止 Router 或 Worker 在 Super Agent 状态/管理/备份目录中执行 Shell 命令。'
       }
       const isRecursiveSeg = RECURSIVE_SHELL_COMMANDS.has(segCmd)
         || (segCmd === 'ls' && tokens.slice(idx + 1).some(t => /^-[A-Za-z]*R/.test(t) || t === '--recursive'))
+      const isSearchCmd = SEARCH_PATTERN_COMMANDS.has(segCmd)
       let sawPathArgForRecursive = false
+      let hasExplicitPatternFlag = false
+      let searchPositionalCount = 0
+      let skipNextSearchFlagValue = false
+      let afterDoubleDash = false
       for (let tIdx = 0; tIdx < tokens.length; tIdx++) {
         const tok = tokens[tIdx]
         const expandedTok = expandHomeVars(tok, homeDir, envMap)
@@ -852,8 +897,17 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
           return '禁止 Router 或 Worker 读取独立管理凭证或发起人工核销。'
         }
         if (!isSafeSaCli) {
-          if ((expandedTok.includes(homeDirCanon) || expandedTok.includes(homeDir)) && /\$/.test(expandedTok)) {
-            return '禁止 Router 或 Worker 通过变量拼接访问 Super Agent 状态目录。'
+          if (expandedTok.includes('$')) {
+            if (expandedTok.includes(homeDirCanon) || expandedTok.includes(homeDir)) {
+              return '禁止 Router 或 Worker 通过变量拼接访问 Super Agent 状态目录。'
+            }
+            const dollarPrefix = expandedTok.slice(0, expandedTok.indexOf('$'))
+            if (dollarPrefix) {
+              const pDir = canonicalizePath(dollarPrefix.endsWith('/') ? dollarPrefix : dirname(dollarPrefix), currentBaseDir)
+              if (isSensitiveCanon(pDir) || enclosesProtectedDir(pDir)) {
+                return '禁止 Router 或 Worker 通过未展开变量遍历 Super Agent 状态目录。'
+              }
+            }
           }
           const checkValue = val => {
             if (!val) return null
@@ -871,10 +925,43 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
             return null
           }
           if (tIdx > idx) {
-            if (!expandedTok.startsWith('-')) {
-              if (isRecursiveSeg && !(segCmd === 'rg' || segCmd === 'grep' || segCmd === 'egrep' || segCmd === 'fgrep' || segCmd === 'ag' || segCmd === 'ack')) {
-                sawPathArgForRecursive = true
-              } else if (isRecursiveSeg && tIdx > idx + 1) {
+            if (isSearchCmd) {
+              if (skipNextSearchFlagValue) {
+                skipNextSearchFlagValue = false
+                const err = checkValue(expandedTok)
+                if (err) return err
+              } else if (!afterDoubleDash && expandedTok === '--') {
+                afterDoubleDash = true
+              } else if (!afterDoubleDash && expandedTok.startsWith('-')) {
+                if (
+                  expandedTok === '-e'
+                  || expandedTok === '--regexp'
+                  || expandedTok === '-f'
+                  || expandedTok === '--file'
+                  || expandedTok.startsWith('--regexp=')
+                  || expandedTok.startsWith('--file=')
+                  || /^-[A-Za-z]*[ef]/.test(expandedTok)
+                ) {
+                  hasExplicitPatternFlag = true
+                }
+                if (SEARCH_VALUE_FLAGS.has(expandedTok)) {
+                  skipNextSearchFlagValue = true
+                }
+                const eqIdx = expandedTok.indexOf('=')
+                if (eqIdx > 0 && eqIdx < expandedTok.length - 1) {
+                  const err = checkValue(expandedTok.slice(eqIdx + 1))
+                  if (err) return err
+                }
+              } else {
+                searchPositionalCount++
+                if ((hasExplicitPatternFlag && searchPositionalCount >= 1) || (!hasExplicitPatternFlag && searchPositionalCount >= 2)) {
+                  sawPathArgForRecursive = true
+                }
+                const err = checkValue(expandedTok)
+                if (err) return err
+              }
+            } else if (!expandedTok.startsWith('-')) {
+              if (isRecursiveSeg) {
                 sawPathArgForRecursive = true
               }
               const err = checkValue(expandedTok)
