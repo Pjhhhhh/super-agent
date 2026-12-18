@@ -348,8 +348,11 @@ test('P5. 显式开启 auto-route、目录自动继承、schedule 拦截、PostT
       const submitJson = (await submitOmitted.json()) as { result: { structuredContent: any } }
       const sc = submitJson.result.structuredContent
       assert.equal(sc.workspace, realWorkspace)
-      assert.ok(String(sc.notice).includes(realWorkspace))
+      assert.equal(sc.tickets[0].workspace, realWorkspace)
+      assert.ok(String(sc.notice).includes('t1'))
+      assert.equal(String(sc.notice).includes(realWorkspace), false)
       const ticketId = sc.tickets[0].id as string
+      assert.equal(String(sc.notice).includes(ticketId), false)
 
       await execFile(CLI_BIN, ['on', '--home', homeDir])
       const denySchedule = await runHookInput(

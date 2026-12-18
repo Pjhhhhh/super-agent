@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { chmodSync, realpathSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import { AgyAppAdapter } from './adapters/agy-app.ts'
 import { AgyCliAdapter, type AgyCliAsyncError } from './adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
@@ -61,7 +61,8 @@ import {
 } from './contracts.ts'
 import { Domain, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
-import { OutboxRelay } from './outbox-relay.ts'
+import { OutboxRelay, type DesktopNotificationEvent, type HeartbeatOutboxItem } from './outbox-relay.ts'
+import { sanitizeCompactSummary } from './privacy-guard.ts'
 import { renderPanelHtml } from './panel.ts'
 import { SourcePoller, type SourcePollFetcher, type SourcePollerReport } from './source-poller.ts'
 import {
@@ -149,6 +150,8 @@ export interface CoordinatorServerOptions {
   readonly watchdogOptions?: CoordinatorWatchdogOptions
   readonly rateLimitEvidence?: RateLimitEvidenceProvider
   readonly sourcePollFetcher?: SourcePollFetcher
+  readonly notificationsEnabled?: boolean
+  readonly desktopNotifier?: (event: DesktopNotificationEvent) => void
 }
 
 const RECENT_OUTBOX_LIMIT = 20
@@ -191,7 +194,7 @@ const ROUTER_TOOLS = [
             required: ['title', 'instructions'],
             properties: {
               key: { type: 'string', description: '可选批内依赖键（供同批其他任务 dependencies 引用）' },
-              title: { type: 'string', description: '简短任务标题' },
+              title: { type: 'string', description: '简短工作目标标题（动作+对象+预期结果，保留用户给定标题，禁止放入敏感正文或整段提示）' },
               instructions: { type: 'string', description: '交给 Worker 的完整执行要求' },
               mode: {
                 type: 'string',
@@ -653,6 +656,7 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     ...(ticket.originSurface !== undefined ? { originSurface: ticket.originSurface } : {}),
     poolKey: ticket.poolKey,
     clientSessionId: ticket.clientSessionId,
+    foregroundRevision: ticket.foregroundRevision ?? 0,
     workspace: ticket.workspace,
     repoCommonDir: ticket.repoCommonDir,
     isolateWorktree: ticket.isolateWorktree,
@@ -748,7 +752,7 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     }
     return {
       ...(typeof obj.key === 'string' ? { key: obj.key } : {}),
-      title: String(obj.title ?? ''),
+      title: typeof obj.title === 'string' ? obj.title : '',
       instructions: String(obj.instructions ?? ''),
       mode,
       role,
@@ -804,6 +808,7 @@ export class CoordinatorServer {
   private readonly deliveryDispatches = new Set<Promise<DispatchSummary>>()
   private readonly pendingVerifications = new Map<string, Promise<TicketView | undefined>>()
   private readonly controlDispatches = new Set<Promise<DispatchSummary>>()
+  private readonly notifiedDesktopKeys = new Set<string>()
   private stopped = false
   private server: Server | null = null
   private boundPort = 0
@@ -953,11 +958,15 @@ export class CoordinatorServer {
       ...options.watchdogOptions,
     })
     this.syncLegacyAgyAppDrainAdapter()
+    const notificationsEnabled = options.notificationsEnabled !== undefined
+      ? options.notificationsEnabled
+      : (options.desktopNotifier !== undefined ? true : this.requestedPort !== 0)
     this.outboxRelay = new OutboxRelay({
       store: this.domain.store,
       coalesceMs: this.coalesceMs,
       listSessions: () => this.sessions.values(),
-      notificationsEnabled: this.requestedPort !== 0,
+      notificationsEnabled,
+      ...(options.desktopNotifier ? { desktopNotifier: options.desktopNotifier } : {}),
     })
     this.sourcePoller = new SourcePoller({
       domain: this.domain,
@@ -1021,8 +1030,57 @@ export class CoordinatorServer {
       })
     })
     this.drainOutbox()
-    this.notifyChange('worker.attention', {...record, ticket:this.domain.get(ticketId)})
+    const attentionTicket = this.domain.get(ticketId)
+    this.notifyChange('worker.attention', {...record, ticket:attentionTicket})
+    this.notifyAttentionDesktop(record, attentionTicket)
     return response
+  }
+
+  private notifyOnce(dedupeKey: string, title: string, subtitle: string, message: string): void {
+    if (this.notifiedDesktopKeys.has(dedupeKey)) return
+    this.notifiedDesktopKeys.add(dedupeKey)
+    if (this.notifiedDesktopKeys.size > 2000) {
+      const oldest = this.notifiedDesktopKeys.values().next().value
+      if (oldest !== undefined) this.notifiedDesktopKeys.delete(oldest)
+    }
+    this.outboxRelay.notifyDesktop(title, subtitle, message)
+  }
+
+  private notifyTerminalDesktop(view: TicketView): void {
+    if (view.status !== 'completed' && view.status !== 'failed' && view.status !== 'needs_reconcile') return
+    if (view.status === 'completed') {
+      if (view.role === 'watchdog' || view.role === 'router') return
+      if (view.parentTicketId && view.role === 'reviewer') return
+    }
+    const dedupeKey = `terminal:${view.id}:${view.status}:${view.assignmentId ?? ''}:${view.generation}:${view.refs.report ?? ''}`
+    const headline = view.status === 'completed'
+      ? 'Super Agent 工作已完成'
+      : view.status === 'failed'
+        ? 'Super Agent 工作失败需关注'
+        : 'Super Agent 工作需人工核对'
+    const subtitle = truncateText(view.title || view.id, 60)
+    const fallback = view.status === 'completed' ? '已完成验收' : view.status === 'failed' ? '执行失败' : '需要人工核对'
+    const body = sanitizeCompactSummary(view.summary ?? view.waitReason ?? fallback, 120) || fallback
+    this.notifyOnce(dedupeKey, headline, subtitle, body)
+  }
+
+  private notifyAttentionDesktop(
+    record: { readonly id: string; readonly ticketId: string; readonly kind: string; readonly prompt: string },
+    ticket?: TicketSummaryView,
+  ): void {
+    const dedupeKey = `attention:${record.id}`
+    const kindLabel = record.kind === 'approval' ? '待审批' : record.kind === 'takeover_review_conflict' ? '待确认改派' : '待答复'
+    const subtitle = `${truncateText(ticket?.title || record.ticketId, 52)} · ${kindLabel}`
+    const body = sanitizeCompactSummary(record.prompt, 120) || '需要你的确认'
+    this.notifyOnce(dedupeKey, 'Super Agent 需要你决定', subtitle, body)
+  }
+
+  private notifyPendingAttentions(ticketIds?: Iterable<string>): void {
+    const filter = ticketIds ? new Set(ticketIds) : undefined
+    for (const att of this.domain.store.listPendingAttentions()) {
+      if (filter && !filter.has(att.ticketId)) continue
+      this.notifyAttentionDesktop(att, this.domain.get(att.ticketId))
+    }
   }
 
   private bindAgyCliVerifyingCheck(adapter: HostWorkerAdapter): void {
@@ -1121,7 +1179,11 @@ export class CoordinatorServer {
           message: event.message + '；无法确认整个执行进程组已静默：' + (quiescence.reason ?? '状态未知'),
         }
     const updated = this.domain.observeWorkerEvent(observed)
-    if (updated) this.notifyChange('ticket.controlled', { ticket: updated })
+    if (updated) {
+      this.drainOutbox()
+      this.notifyChange('ticket.controlled', { ticket: updated })
+      this.notifyTerminalDesktop(updated)
+    }
   }
 
   private async finishObservedRateLimit(
@@ -1152,7 +1214,10 @@ export class CoordinatorServer {
     }))
     if (this.stopped) return
     this.domain.finishRateLimit(limit, q, info.message)
-    this.notifyChange('ticket.controlled', { ticket: this.domain.get(info.ticketId) })
+    const afterRateLimit = this.domain.get(info.ticketId)
+    this.drainOutbox()
+    this.notifyChange('ticket.controlled', { ticket: afterRateLimit })
+    if (afterRateLimit) this.notifyTerminalDesktop(afterRateLimit)
   }
 
   private async handleAdapterAsyncError(adapter: HostWorkerAdapter, info: AgyCliAsyncError): Promise<void> {
@@ -1169,7 +1234,11 @@ export class CoordinatorServer {
       kind: 'error',
       message: info.message,
     })
-    if (updated) this.notifyChange('ticket.controlled', { ticket: updated })
+    if (updated) {
+      this.drainOutbox()
+      this.notifyChange('ticket.controlled', { ticket: updated })
+      this.notifyTerminalDesktop(updated)
+    }
   }
 
   registerAdapter(kind: AdapterKind, adapter: HostWorkerAdapter): void {
@@ -1705,13 +1774,7 @@ export class CoordinatorServer {
         this.syncLegacyAgyAppDrainAdapter()
         this.drainOutbox()
         this.notifyChange('worker.report', view)
-        if (view.status === 'completed' || view.status === 'failed' || view.status === 'needs_reconcile') {
-          this.outboxRelay.notifyDesktop(
-            view.status === 'completed' ? 'Super Agent 工单已完成' : 'Super Agent 工单需关注',
-            view.id + ' · ' + view.status,
-            truncateText(view.summary ?? view.waitReason ?? view.title, 120),
-          )
-        }
+        this.notifyTerminalDesktop(view)
         if (view.status !== 'verifying' || this.domain.listReadyWaitingParents().length > 0) void this.scheduleDispatch()
       }
       return view
@@ -1792,6 +1855,11 @@ export class CoordinatorServer {
           ...((applied || hasAutoRecovered) && this.eventStream.clientCount > 0 ? { tickets: this.domain.listSummaries({ all: true }) } : {}),
         })
         if (applied) {
+          for (const entry of report.reconciled) {
+            if (!entry.applied) continue
+            const view = this.domain.get(entry.ticketId)
+            if (view) this.notifyTerminalDesktop(view)
+          }
           this.notifyChange('watchdog.reconciled', report)
         }
       }
@@ -2521,7 +2589,7 @@ export class CoordinatorServer {
     if (!att.assignmentId.startsWith('ambiguous-event:')) {
       const ticket = opts.ticketById.get(att.ticketId)
       if (!ticket) return null
-      return { ...att, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace }
+      return { ...att, ticketTitle: ticket.title, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace }
     }
     const eventId = att.assignmentId.slice('ambiguous-event:'.length)
     const ambig = this.domain.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
@@ -2573,6 +2641,7 @@ export class CoordinatorServer {
     return {
       ...att,
       ticketId: lead.id,
+      ticketTitle: lead.title,
       poolKey: lead.poolKey,
       surface: lead.surface,
       workspace: lead.workspace,
@@ -2588,11 +2657,11 @@ export class CoordinatorServer {
     tickets: readonly TicketSummaryView[],
     workspace: string,
     sessionChannel?: ChannelContext,
-  ): Array<{ readonly id: string; readonly ticketId: string; readonly kind: string; readonly prompt: string }> {
+  ): Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string }> {
     const ticketById = new Map(tickets.map(t => [t.id, t]))
     const revisions = this.domain.store.foregroundRevisions()
     const seenIds = new Set<string>()
-    const result: Array<{ readonly id: string; readonly ticketId: string; readonly kind: string; readonly prompt: string }> = []
+    const result: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string }> = []
     for (const pending of this.domain.store.listPendingAttentions()) {
       const projected = this.projectAttentionForView(pending, {
         ticketById,
@@ -2605,11 +2674,14 @@ export class CoordinatorServer {
       const keyId = pending.assignmentId.startsWith('ambiguous-event:') ? pending.assignmentId : pending.id
       if (seenIds.has(keyId)) continue
       seenIds.add(keyId)
+      const projectedTicketId = String(projected.ticketId)
       result.push({
         id: String(projected.id),
-        ticketId: String(projected.ticketId),
+        ticketId: projectedTicketId,
+        title: String(projected.ticketTitle ?? ticketById.get(projectedTicketId)?.title ?? projectedTicketId),
         kind: String(projected.kind),
         prompt: String(projected.prompt),
+        workspace: String(projected.workspace ?? workspace),
       })
     }
     return result
@@ -2880,6 +2952,7 @@ export class CoordinatorServer {
           }, this.adapters)
           this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
           this.drainOutbox()
+          this.notifyPendingAttentions(batch.items.map(item => item.ticketId))
           void this.scheduleDispatch()
           this.notifyChange('ticket.controlled', { takeover: batch })
           return sendJson(res, 200, batch)
@@ -3005,11 +3078,31 @@ export class CoordinatorServer {
       return
     }
 
+    const normalizeHeartbeatWorkspace = (raw: string): string => {
+      const trimmed = raw.trim()
+      if (!trimmed || isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
+      try {
+        return this.domain.normalizeWorkspaceScope(trimmed)
+      } catch {
+        return resolvePath(trimmed)
+      }
+    }
     const rawWorkspace = typeof obj.workspace === 'string' && obj.workspace.trim()
       ? obj.workspace.trim()
-      : 'sa:no-workspace'
-    const workspace = isNoWorkspace(rawWorkspace) ? 'sa:no-workspace'
-      : existsSync(rawWorkspace) ? realpathSync(rawWorkspace) : rawWorkspace
+      : NO_WORKSPACE_SCOPE
+    const workspace = normalizeHeartbeatWorkspace(rawWorkspace)
+    const primaryIsNoWorkspace = isNoWorkspace(workspace)
+    const candidateWorkspaces: string[] = [workspace]
+    if (!primaryIsNoWorkspace && Array.isArray(obj.workspaces)) {
+      for (const item of obj.workspaces) {
+        if (candidateWorkspaces.length >= 16) break
+        if (typeof item !== 'string' || !item.trim()) continue
+        const normalized = normalizeHeartbeatWorkspace(item)
+        if (isNoWorkspace(normalized)) continue
+        if (!candidateWorkspaces.includes(normalized)) candidateWorkspaces.push(normalized)
+      }
+    }
+    const candidateSet = new Set(candidateWorkspaces)
     if (Array.isArray(obj.ackOutbox)) {
       const ids = obj.ackOutbox.filter((v): v is string => typeof v === 'string')
       const rawStages = obj.deliveryStages && typeof obj.deliveryStages === 'object'
@@ -3077,12 +3170,67 @@ export class CoordinatorServer {
     const policy = this.domain.getAutoRoutePolicy()
     const resolvedPolicy = resolveSurfaceAutoRoute(policy, surface)
     const allSurfaceTickets = this.domain.listSummaries({ surface })
-    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId && t.workspace === workspace)
-    const activeTickets = sessionTickets
-      .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
+    const allHeldRows = this.domain.store.listTicketIndices({ surface })
+      .filter(row => row.clientSessionId === clientSessionId && candidateSet.has(row.workspaceDir))
+    const heldIdsByWorkspace = new Map<string, Set<string>>()
+    for (const row of allHeldRows) {
+      let bucket = heldIdsByWorkspace.get(row.workspaceDir)
+      if (!bucket) {
+        bucket = new Set<string>()
+        heldIdsByWorkspace.set(row.workspaceDir, bucket)
+      }
+      bucket.add(row.id)
+      bucket.add(row.coreId)
+    }
+    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId && candidateSet.has(t.workspace))
+    const allActiveSessionTickets = sessionTickets.filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
+    const activeTickets = allActiveSessionTickets
       .slice(-6)
-      .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode, foregroundRevision: this.domain.store.foregroundRevision(t.id) }))
-    const pendingAttentions = this.collectHeartbeatAttentions(sessionTickets, workspace, { surface, clientSessionId })
+      .map(t => ({
+        id: t.id,
+        status: t.status,
+        title: t.title,
+        mode: t.mode,
+        workspace: t.workspace,
+        foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
+      }))
+    const activeTicketsTruncated = allActiveSessionTickets.length > 6
+    const allTerminalSessionTickets = sessionTickets
+      .filter(t => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled')
+      .sort((a, b) => {
+        const cmp = b.updatedAt.localeCompare(a.updatedAt)
+        return cmp !== 0 ? cmp : b.id.localeCompare(a.id)
+      })
+    const recentTerminalTickets = allTerminalSessionTickets
+      .slice(0, 3)
+      .map(t => {
+        const rawSummary = t.summary ?? t.waitReason ?? (t.status === 'cancelled' ? '已取消' : null)
+        return {
+          id: t.id,
+          title: t.title,
+          status: t.status,
+          workspace: t.workspace,
+          foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
+          summary: rawSummary ? sanitizeCompactSummary(rawSummary, 160) : null,
+          updatedAt: t.updatedAt,
+        }
+      })
+    const recentTerminalTicketsTruncated = allTerminalSessionTickets.length > 3
+
+    const authorizedSessionWorkspaces = [
+      workspace,
+      ...candidateWorkspaces.filter(ws => ws !== workspace && heldIdsByWorkspace.has(ws)),
+    ]
+    const seenSessionAttIds = new Set<string>()
+    const pendingAttentions: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string }> = []
+    for (const ws of authorizedSessionWorkspaces) {
+      const wsSessionTickets = sessionTickets.filter(t => t.workspace === ws)
+      for (const att of this.collectHeartbeatAttentions(wsSessionTickets, ws, { surface, clientSessionId })) {
+        if (seenSessionAttIds.has(att.id)) continue
+        seenSessionAttIds.add(att.id)
+        pendingAttentions.push(att)
+      }
+    }
     const rolloverTickets = !isNoWorkspace(workspace)
       ? allSurfaceTickets.filter(t =>
           t.workspace === workspace
@@ -3092,23 +3240,51 @@ export class CoordinatorServer {
       : []
     const workspaceActiveTickets = rolloverTickets
       .slice(-6)
-      .map(t => ({ id: t.id, status: t.status, title: t.title, mode: t.mode, foregroundRevision: this.domain.store.foregroundRevision(t.id) }))
+      .map(t => ({
+        id: t.id,
+        status: t.status,
+        title: t.title,
+        mode: t.mode,
+        workspace: t.workspace,
+        foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
+      }))
     const workspacePendingAttentions = this.collectHeartbeatAttentions(rolloverTickets, workspace)
     if (status === 'active') this.domain.claimEvents(workspace, {surface,clientSessionId})
     if (status === 'idle') {
-      const normalizedWorkspace = outboxWorkspace(workspace)
+      const flushWorkspaces = new Set(authorizedSessionWorkspaces.map(ws => outboxWorkspace(ws)))
       for (const session of this.sessions.values()) {
         if (session.whenIdle && session.channel?.surface === surface &&
             session.channel.clientSessionId === clientSessionId &&
-            session.defaultWorkspace && outboxWorkspace(session.defaultWorkspace) === normalizedWorkspace) {
+            session.defaultWorkspace && flushWorkspaces.has(outboxWorkspace(session.defaultWorkspace))) {
           this.outboxRelay.flushPendingForSession(session)
         }
       }
     }
-    const deliveredOutbox = status === 'active'
+    const deliveredOutbox: HeartbeatOutboxItem[] = status === 'active'
       ? (() => {
-          const idByCoreId = new Map(this.domain.listSummaries({ all: true }).map(t => [t.coreId, t.id]))
-          return this.outboxRelay.consumeForHeartbeat(surface, clientSessionId, idByCoreId, workspace, obj.requireOutboxAck === true ? 'explicit' : res)
+          const allIndexRows = this.domain.store.listTicketIndices()
+          const idByCoreId = new Map(allIndexRows.map(t => [t.coreId, t.id]))
+          const titleByTicketId = new Map(allIndexRows.map(t => [t.id, t.title]))
+          const deliveryMode = obj.requireOutboxAck === true ? 'explicit' : res
+          const collected: HeartbeatOutboxItem[] = []
+          for (const ws of authorizedSessionWorkspaces) {
+            const extraWs = ws !== workspace
+            const allowedTicketIds = heldIdsByWorkspace.get(ws) ?? new Set<string>()
+            const batch = this.outboxRelay.consumeForHeartbeat(
+              surface,
+              clientSessionId,
+              idByCoreId,
+              ws,
+              deliveryMode,
+              {
+                allowedTicketIds,
+                requireOwnedTicket: extraWs,
+                titleByTicketId,
+              },
+            )
+            collected.push(...batch)
+          }
+          return collected
         })()
       : []
 
@@ -3124,7 +3300,7 @@ export class CoordinatorServer {
     }
     const workspaceResults = [...unread].map(([key, body], index) => {
       const t = related.get(key)!
-      const ref = {ticketId: t.id, status: t.status, ref: t.ref, foregroundRevision: this.domain.store.foregroundRevision(t.id)}
+      const ref = {ticketId: t.id, status: t.status, ref: t.ref, foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id)}
       return index < unread.size - 6 ? ref : {...ref, title: truncateText(t.title, 60), text: truncateText(body, 120)}
     })
     sendJson(res, 200, {
@@ -3133,6 +3309,9 @@ export class CoordinatorServer {
       policy,
       effectiveMode: resolvedPolicy.effective,
       activeTickets,
+      activeTicketsTruncated,
+      recentTerminalTickets,
+      recentTerminalTicketsTruncated,
       pendingAttentions,
       workspaceActiveTickets,
       workspacePendingAttentions,
@@ -3194,6 +3373,7 @@ export class CoordinatorServer {
       } else if (result.route === 'slow_path_router') {
         this.drainOutbox()
       }
+      this.notifyPendingAttentions(result.fanoutTicketIds.length ? result.fanoutTicketIds : undefined)
       const { eventRef, route, threadKey, fanoutTicketIds } = result
       this.notifyChange('event.ingested', { eventRef, route, threadKey, fanoutTicketIds })
       sendJson(res, 200, result)
@@ -3490,13 +3670,10 @@ export class CoordinatorServer {
       this.notifyChange('ticket.submitted', { tickets, dispatch })
       const compactTickets = tickets.map(compactTicketForRouter)
       const effectiveWorkspace = compactTickets[0]?.workspace ?? resolvedWorkspace ?? 'sa:no-workspace'
-      const ticketSummary = compactTickets.map(t => `${t.id}(${t.title})`).join('、')
-      const notice = `已受理 ${ticketSummary}，执行目录 ${effectiveWorkspace}。已入队，可以继续发话。`
-      this.outboxRelay.notifyDesktop(
-        'Super Agent 已派单',
-        `${compactTickets.map(t => t.id).join(',')} · ${basename(effectiveWorkspace) || effectiveWorkspace}`,
-        `${compactTickets[0]?.title ?? '后台任务'}（已入队，可继续发话）`,
-      )
+      const goalSummary = compactTickets.map(t => `「${t.title}」`).join('、')
+      const notice = compactTickets.length > 1
+        ? `已在后台安排 ${compactTickets.length} 项工作：${goalSummary}，你可以继续交流。`
+        : `已在后台安排工作：${goalSummary}，你可以继续交流。`
       return {
         content: [{ type: 'text', text: JSON.stringify({ workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch }) }],
         structuredContent: { workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch },
@@ -3618,6 +3795,7 @@ export class CoordinatorServer {
           id: rec.id,
           kind: rec.kind,
           ticketId,
+          workspace: rec.channel.address.workspace ?? null,
           text: rec.text,
           status: rec.status,
           createdAt: rec.createdAt,
@@ -3635,13 +3813,22 @@ export class CoordinatorServer {
       }
       if (refStr === 'outbox:pending') {
         const wsScope = session.defaultWorkspace ?? NO_WORKSPACE_SCOPE
-        let pending
+        let pending: OutboxRecord[]
         if (session.channel) {
           pending = this.domain.store.pendingOutbox({
             source: 'local:' + session.channel.surface,
             thread: session.channel.clientSessionId,
             workspace: wsScope,
+          }).filter(rec => {
+            if (!rec.ticketId) return true
+            const row = this.domain.store.getTicketIndex(rec.ticketId)
+            if (!row) return false
+            return row.surface === session.channel!.surface
+              && row.clientSessionId === session.channel!.clientSessionId
+              && row.workspaceDir === wsScope
           })
+        } else if (session.pendingClientSessionId || (session.workspaceBound && session.defaultWorkspace && isNoWorkspace(session.defaultWorkspace))) {
+          pending = []
         } else {
           const allPending = this.domain.store.listOutbox('pending')
           pending = session.workspaceBound && session.defaultWorkspace
@@ -3738,6 +3925,7 @@ export class CoordinatorServer {
       }, this.adapters)
       this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
       this.drainOutbox()
+      this.notifyPendingAttentions(batch.items.map(item => item.ticketId))
       void this.scheduleDispatch()
       this.notifyChange('ticket.controlled', { takeover: batch })
       return {
@@ -4012,12 +4200,9 @@ export class CoordinatorServer {
           ...(typeof args.dirtyWorktree === 'boolean' ? { dirtyWorktree: args.dirtyWorktree } : {}),
         })
         this.drainOutbox()
-        this.notifyChange('worker.attention', { ...record, ticket: this.domain.get(record.ticketId) })
-        this.outboxRelay.notifyDesktop(
-          'Super Agent 需要你确认',
-          `${record.ticketId} · ${record.kind}`,
-          truncateText(record.prompt, 120),
-        )
+        const attentionTicket = this.domain.get(record.ticketId)
+        this.notifyChange('worker.attention', { ...record, ticket: attentionTicket })
+        this.notifyAttentionDesktop(record, attentionTicket)
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(record) }], structuredContent: record }))
         return
       }

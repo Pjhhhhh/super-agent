@@ -1413,9 +1413,12 @@ const PANEL_SCRIPT = String.raw`
       || (typeof item.assignmentId === 'string' && item.assignmentId.indexOf('ambiguous-event:') === 0)
     );
     const reply = h('input', { type: 'text', placeholder: '输入补充答复或审批备注…', 'data-role': 'attention-reply' });
+    const attentionTicket = (state.data.tickets || []).find(function (t) { return t.id === item.ticketId; });
+    const attentionTitle = item.ticketTitle || (attentionTicket && attentionTicket.title) || '';
     const box = h('div', { className: 'attention', 'data-attention-id': item.id },
       h('div', { className: 'row' },
-        h('strong', { text: item.ticketId }),
+        h('strong', { text: attentionTitle || item.ticketId }),
+        attentionTitle ? h('span', { className: 'badge muted', 'data-role': 'ticket-id', text: item.ticketId }) : null,
         h('span', { className: 'badge', 'data-status': 'waiting', text: isAmbiguous ? '多义路由' : item.kind }),
         h('span', { text: item.prompt })));
     let row;
@@ -1467,11 +1470,11 @@ const PANEL_SCRIPT = String.raw`
     });
     const head = h('div', { className: 'row between' },
       h('div', { className: 'row' },
-        h('strong', { text: ticket.id }),
+        h('strong', { className: 'ticket-title', text: ticket.title || ticket.id }),
         h('span', { className: 'badge', 'data-role': 'status', 'data-status': ticket.status, text: ticket.status }),
         h('span', { className: 'badge', text: ticket.surface }),
         workspaceBadge),
-      h('span', { className: 'ticket-title', text: ticket.title }));
+      h('span', { className: 'badge muted', 'data-role': 'ticket-id', text: ticket.id }));
 
     const box = h('div', { className: 'ticket', 'data-ticket-id': ticket.id, 'data-ticket-status': ticket.status }, head);
     if (ticket.refs && ticket.refs.event) {
