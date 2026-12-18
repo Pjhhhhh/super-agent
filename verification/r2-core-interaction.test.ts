@@ -2013,6 +2013,173 @@ test('R2-5 (PR45补修): await-outbox 静止暂停语义、活跃与待收并存
       await completeTicket(tExplicit, '显式编号工作完成')
       const { stdout: explicitOut } = await awaitExplicit
       assert.ok(explicitOut.includes(tExplicit) && explicitOut.includes('completed'), `显式 --ticket 等待兼容性须保持: ${explicitOut}`)
+
+      const sidDonePause = await mcpInit(port, coord.authToken, {
+        'x-super-agent-surface': 'agy-cli',
+        'x-super-agent-client-session': 'win-done-then-pause',
+        'x-super-agent-workspace': realA,
+      })
+      const subDp = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sidDonePause, 'sa_submit', {
+        opId: 'r2-5-done-then-pause',
+        message: '验证完成 B 后再暂停 A',
+        tasks: [
+          { title: '后暂停工作 A', instructions: '运行后暂停 A', mode: 'live_read' },
+          { title: '先完结工作 B', instructions: '先完结 B', mode: 'live_read' },
+        ],
+      })
+      const [tDpA, tDpB] = subDp.data.tickets.map(t => t.id) as [string, string]
+      await coord.runDispatchTick()
+      let dpSettled = false
+      const awaitDp = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-done-then-pause', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realA, env: cliEnv, encoding: 'utf8' },
+      ).then(res => { dpSettled = true; return res.stdout })
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 1; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      await completeTicket(tDpB, 'B 先完成待收成果-DP')
+      await new Promise(r => setTimeout(r, 120))
+      assert.equal(dpSettled, false, '仅 B 完成、A 仍在途时不得提前唤醒')
+      assert.equal(
+        coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-done-then-pause', workspace: realA }).length,
+        1,
+        'A 未停稳前 B 的待收回执不得被提前 ACK',
+      )
+
+      const origRequestStop = agy.requestStop.bind(agy)
+      let releaseStopGate: (() => void) | null = null
+      const stopEntered = new Promise<void>(resolveEntered => {
+        agy.requestStop = async handle => {
+          if (handle.assignmentId === coord.domain.get(tDpA)!.assignmentId) {
+            resolveEntered()
+            await new Promise<void>(r => { releaseStopGate = r })
+          }
+          await origRequestStop(handle)
+        }
+      })
+      try {
+        const pauseDpA = await mcpCall(port, coord.authToken, sidDonePause, 'sa_control', {
+          opId: 'r2-5-dp-pause-a',
+          id: tDpA,
+          action: 'pause',
+          foregroundRevision: 0,
+        })
+        assert.equal(pauseDpA.isError, false, pauseDpA.rawText)
+        await stopEntered
+        assert.equal(coord.domain.get(tDpA)!.status, 'pause_requested', '停止未确认前工单须处于 pause_requested')
+        await new Promise(r => setTimeout(r, 120))
+        assert.equal(dpSettled, false, '停止请求已提交但未停稳前绝不能提前唤醒')
+        releaseStopGate!()
+      } finally {
+        agy.requestStop = origRequestStop
+      }
+      const dpOut = await awaitDp
+      assert.equal(dpOut.includes('timeout'), false, `B 先完成后再暂停 A 必须正常唤醒而非超时: ${dpOut}`)
+      assert.ok(dpOut.includes(tDpB) && dpOut.includes('B 先完成待收成果-DP'), `唤醒输出须包含 B 成果: ${dpOut}`)
+      assert.ok(dpOut.includes(tDpA) && dpOut.includes('paused'), `唤醒输出须标明 A 为 paused: ${dpOut}`)
+      assert.equal(coord.domain.get(tDpA)!.status, 'paused')
+      assert.equal(
+        coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-done-then-pause', workspace: realA }).length,
+        1,
+        '唤醒退出后 B 的待收回执仍须保持 pending，无提前 ACK',
+      )
+      const resumeDpA = await mcpCall(port, coord.authToken, sidDonePause, 'sa_control', {
+        opId: 'r2-5-dp-resume-a',
+        id: tDpA,
+        action: 'resume',
+        foregroundRevision: 0,
+      })
+      assert.equal(resumeDpA.isError, false, resumeDpA.rawText)
+      await coord.runDispatchTick()
+      assert.equal(coord.domain.get(tDpA)!.status, 'running', '暂停后恢复 A 须重新进入正常执行状态')
+
+      const sidDoneCancel = await mcpInit(port, coord.authToken, {
+        'x-super-agent-surface': 'agy-cli',
+        'x-super-agent-client-session': 'win-done-then-cancel',
+        'x-super-agent-workspace': realB,
+      })
+      const subDc = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sidDoneCancel, 'sa_submit', {
+        opId: 'r2-5-done-then-cancel',
+        message: '验证完成 B 后再取消 A',
+        tasks: [
+          { title: '后取消工作 A', instructions: '运行后取消 A', mode: 'live_read' },
+          { title: '先完结工作 B', instructions: '先完结 B', mode: 'live_read' },
+        ],
+      })
+      const [tDcA, tDcB] = subDc.data.tickets.map(t => t.id) as [string, string]
+      await coord.runDispatchTick()
+      let dcSettled = false
+      const awaitDc = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-done-then-cancel', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realB, env: cliEnv, encoding: 'utf8' },
+      ).then(res => { dcSettled = true; return res.stdout })
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 1; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      await completeTicket(tDcB, 'B 先完成待收成果-DC')
+      await new Promise(r => setTimeout(r, 120))
+      assert.equal(dcSettled, false, '仅 B 完成、A 仍在途时不得提前唤醒')
+      const cancelDcA = await mcpCall(port, coord.authToken, sidDoneCancel, 'sa_control', {
+        opId: 'r2-5-dc-cancel-a',
+        id: tDcA,
+        action: 'cancel',
+        foregroundRevision: 0,
+      })
+      assert.equal(cancelDcA.isError, false, cancelDcA.rawText)
+      const dcOut = await awaitDc
+      assert.equal(dcOut.includes('timeout'), false, `B 先完成后再取消 A 必须正常唤醒而非超时: ${dcOut}`)
+      assert.ok(dcOut.includes(tDcB) && dcOut.includes('B 先完成待收成果-DC'), `唤醒输出须包含 B 成果: ${dcOut}`)
+      assert.ok(dcOut.includes(tDcA) && dcOut.includes('cancelled'), `唤醒输出须标明 A 为 cancelled: ${dcOut}`)
+      assert.equal(coord.domain.get(tDcA)!.status, 'cancelled')
+      assert.equal(
+        coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-done-then-cancel', workspace: realB }).length,
+        1,
+        '取消唤醒退出后 B 的待收回执仍须保持 pending，无提前 ACK',
+      )
+
+      const sidRace = await mcpInit(port, coord.authToken, {
+        'x-super-agent-surface': 'agy-cli',
+        'x-super-agent-client-session': 'win-sse-wait-race',
+        'x-super-agent-workspace': realA,
+      })
+      const subRace = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sidRace, 'sa_submit', {
+        opId: 'r2-5-race',
+        message: '验证 SSE 与 sa_wait 同时触发只输出一次且无残留',
+        tasks: [
+          { title: '并发完结工作 R1', instructions: '并发 R1', mode: 'live_read' },
+          { title: '并发完结工作 R2', instructions: '并发 R2', mode: 'live_read' },
+        ],
+      })
+      const [tR1, tR2] = subRace.data.tickets.map(t => t.id) as [string, string]
+      await coord.runDispatchTick()
+      const awaitRace = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-sse-wait-race', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realA, env: cliEnv, encoding: 'utf8' },
+      )
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 1; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      await Promise.all([
+        completeTicket(tR1, '并发成果 R1'),
+        completeTicket(tR2, '并发成果 R2'),
+      ])
+      const { stdout: raceOut } = await awaitRace
+      const raceLines = raceOut.trim().split('\n').filter(Boolean)
+      assert.equal(raceLines.length, 2, `SSE 与 sa_wait 同时触发须严格输出每个工单一次: ${raceOut}`)
+      assert.equal(raceLines.filter(l => l.includes(tR1)).length, 1)
+      assert.equal(raceLines.filter(l => l.includes(tR2)).length, 1)
+      for (let i = 0; i < 40 && coord.eventSubscriberCount > 0; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      assert.equal(coord.eventSubscriberCount, 0, '唤醒退出后不得残留任何 SSE 订阅或等待')
+      assert.equal(
+        coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-sse-wait-race', workspace: realA }).length,
+        2,
+        '并发唤醒退出后两项待收回执均保持 pending，无提前 ACK',
+      )
     } finally {
       await coord.stop()
     }

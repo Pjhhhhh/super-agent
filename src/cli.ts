@@ -329,6 +329,7 @@ async function callRouterMcpTool(
     await fetch(url, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${conn.authToken}`, 'Mcp-Session-Id': sessionId },
+      signal: AbortSignal.timeout(1000),
     }).catch(() => {})
   }
 }
@@ -1523,6 +1524,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return !ticketSet?.size || ticketSet.has(String(item.id ?? '').toUpperCase())
     }
     const watched = new Set<string>(ticketSet ?? [])
+    let activeWatchedIds: string[] = []
     const matchAttentionCandidates = (
       a: WaitAttention,
       scopeById: Map<string, WaitTicket>,
@@ -1653,8 +1655,13 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       }
       const batch = scope.filter(t => watched.has(String(t.id ?? '').toUpperCase()))
       if (batch.length && batch.length === watched.size && batch.every(t => terminalOrPaused.has(String(t.status ?? '')))) {
+        activeWatchedIds = []
         return batch.map(formatTicketLine).join('\n')
       }
+      activeWatchedIds = batch
+        .filter(t => !terminalOrPaused.has(String(t.status ?? '')))
+        .map(t => String(t.id ?? '').toUpperCase())
+        .filter(Boolean)
       return undefined
     }
     const before = await fetchStatusSnapshot()
@@ -1701,43 +1708,123 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
     const controller = new AbortController()
     let outputLine: string | undefined
+    const deadlineMs = Date.now() + timeoutSec * 1000
     const timer = setTimeout(() => {
       if (outputLine === undefined) outputLine = '[Super Agent Wakeup] timeout'
       controller.abort()
     }, timeoutSec * 1000)
 
-    try {
-      await Promise.all(inferredWorkspaces.map(listenWorkspace => listenInbox({
-        surface: effectiveSurface,
-        clientSessionId: effectiveSessionId,
-        workspace: listenWorkspace,
-        once: false,
-        signal: controller.signal,
-        connect: () => conn,
-        display: async items => {
-          if (outputLine !== undefined || controller.signal.aborted) return null
-          const latest = await fetchStatusSnapshot(controller.signal)
-          if (outputLine !== undefined || controller.signal.aborted) return null
-          const latestPending = await fetchPendingOutbox(latest.tickets ?? [], controller.signal)
-          if (outputLine !== undefined || controller.signal.aborted) return null
-          const result = observe(latest.tickets ?? [], latest.attentions ?? [], latestPending)
-          if (result) {
-            outputLine = result
-            controller.abort()
-          } else if (ticketSet?.size && items.some(i => i.ticketId && ticketSet.has(i.ticketId.toUpperCase()))) {
-            const matched = (latest.tickets ?? []).filter(t =>
-              matchesScope(t)
-              && ticketSet.has(String(t.id ?? '').toUpperCase())
-              && terminalOrPaused.has(String(t.status ?? '')),
-            )
-            if (matched.length === ticketSet.size) {
-              outputLine = matched.map(formatTicketLine).join('\n')
-              controller.abort()
-            }
+    let recheckRunning: Promise<void> | null = null
+    let recheckPending = false
+    let pendingTriggerItems: Array<{ ticketId?: string | null }> = []
+    const runRecheckOnce = async (): Promise<void> => {
+      if (outputLine !== undefined || controller.signal.aborted) return
+      const triggerItems = pendingTriggerItems
+      pendingTriggerItems = []
+      const latest = await fetchStatusSnapshot(controller.signal)
+      if (outputLine !== undefined || controller.signal.aborted) return
+      const latestPending = await fetchPendingOutbox(latest.tickets ?? [], controller.signal)
+      if (outputLine !== undefined || controller.signal.aborted) return
+      const result = observe(latest.tickets ?? [], latest.attentions ?? [], latestPending)
+      if (result) {
+        outputLine = result
+        controller.abort()
+        return
+      }
+      if (ticketSet?.size && triggerItems.some(i => i.ticketId && ticketSet.has(i.ticketId.toUpperCase()))) {
+        const matched = (latest.tickets ?? []).filter(t =>
+          matchesScope(t)
+          && ticketSet.has(String(t.id ?? '').toUpperCase())
+          && terminalOrPaused.has(String(t.status ?? '')),
+        )
+        if (matched.length === ticketSet.size) {
+          outputLine = matched.map(formatTicketLine).join('\n')
+          controller.abort()
+        }
+      }
+    }
+    const recheck = (items?: ReadonlyArray<{ ticketId?: string | null }>): Promise<void> => {
+      if (items?.length) pendingTriggerItems.push(...items)
+      recheckPending = true
+      if (recheckRunning) return recheckRunning
+      recheckRunning = (async () => {
+        try {
+          while (recheckPending && outputLine === undefined && !controller.signal.aborted) {
+            recheckPending = false
+            await runRecheckOnce()
           }
-          return null
-        },
-      })))
+        } catch (error) {
+          if (!controller.signal.aborted) throw error
+        } finally {
+          recheckRunning = null
+        }
+      })()
+      return recheckRunning
+    }
+
+    const waitForStatusChanges = async (): Promise<void> => {
+      const seenImmediateKeys = new Set<string>()
+      while (outputLine === undefined && !controller.signal.aborted) {
+        if (recheckRunning) await recheckRunning.catch(() => {})
+        if (outputLine !== undefined || controller.signal.aborted) break
+        const targetIds = [...activeWatchedIds]
+        if (targetIds.length === 0) break
+        const remainingMs = deadlineMs - Date.now()
+        if (remainingMs < 100) break
+        const waitKey = targetIds.join(',')
+        if (seenImmediateKeys.has(waitKey)) break
+        let waitRes: { wokenBy?: string } | undefined
+        try {
+          waitRes = await callRouterMcpTool(
+            conn,
+            'sa_wait',
+            {
+              ticketIds: targetIds,
+              timeoutMs: Math.min(120_000, remainingMs),
+              ...(scopeSurface ? { surface: scopeSurface } : {}),
+              ...(sessionId ? { clientSessionId: sessionId } : {}),
+            },
+            scopeSurface,
+            sessionId,
+            explicitScopeWorkspace ?? undefined,
+            controller.signal,
+          ) as { wokenBy?: string }
+        } catch {
+          break
+        }
+        if (outputLine !== undefined || controller.signal.aborted) break
+        const wokenBy = waitRes?.wokenBy
+        if (wokenBy === 'daemon_stopping' || wokenBy === 'cancelled') break
+        await recheck().catch(() => {})
+        if (outputLine !== undefined || controller.signal.aborted) break
+        if (wokenBy === 'blocked' || wokenBy === 'empty' || wokenBy === 'attention') {
+          const nextKey = activeWatchedIds.join(',')
+          if (activeWatchedIds.length === 0 || nextKey === waitKey) break
+          seenImmediateKeys.add(waitKey)
+        } else if (wokenBy === 'settled') {
+          if (activeWatchedIds.length === 0 || activeWatchedIds.join(',') === waitKey) break
+          seenImmediateKeys.add(waitKey)
+        }
+      }
+    }
+
+    try {
+      await Promise.all([
+        ...inferredWorkspaces.map(listenWorkspace => listenInbox({
+          surface: effectiveSurface,
+          clientSessionId: effectiveSessionId,
+          workspace: listenWorkspace,
+          once: false,
+          signal: controller.signal,
+          connect: () => conn,
+          display: async items => {
+            if (outputLine !== undefined || controller.signal.aborted) return null
+            await recheck(items)
+            return null
+          },
+        })),
+        waitForStatusChanges(),
+      ])
     } finally {
       clearTimeout(timer)
       controller.abort()
