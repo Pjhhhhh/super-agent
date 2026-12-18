@@ -3795,6 +3795,7 @@ export class CoordinatorServer {
           id: rec.id,
           kind: rec.kind,
           ticketId,
+          workspace: rec.channel.address.workspace ?? null,
           text: rec.text,
           status: rec.status,
           createdAt: rec.createdAt,
@@ -3818,6 +3819,13 @@ export class CoordinatorServer {
             source: 'local:' + session.channel.surface,
             thread: session.channel.clientSessionId,
             workspace: wsScope,
+          }).filter(rec => {
+            if (!rec.ticketId) return true
+            const row = this.domain.store.getTicketIndex(rec.ticketId)
+            if (!row) return false
+            return row.surface === session.channel!.surface
+              && row.clientSessionId === session.channel!.clientSessionId
+              && row.workspaceDir === wsScope
           })
         } else {
           const allPending = this.domain.store.listOutbox('pending')

@@ -1425,7 +1425,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const timeoutSec = timeoutRaw !== undefined
       ? parseIntFlag(timeoutRaw, '--timeout', { min: 1, max: 3600 })
       : 600
-    const terminalStatuses = new Set(['completed', 'failed', 'cancelled', 'needs_reconcile'])
+    const quiescentStatuses = new Set(['completed', 'failed', 'cancelled', 'needs_reconcile', 'paused'])
     const formatTicketLine = (t: any) => {
       const id = String(t?.id ?? '')
       const status = String(t?.status ?? '')
@@ -1437,8 +1437,28 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       const summary = String(t?.summary ?? t?.waitReason ?? t?.title ?? '').replace(/\s+/g, ' ').slice(0, 160)
       return `[Super Agent Wakeup] ${id} (${status}${stage}) [${ws}]: ${summary}`
     }
-    const formatAttentionLine = (a: any) => {
+    const isAmbiguousAttention = (a: any): boolean =>
+      a?.ambiguous === true || String(a?.assignmentId ?? '').startsWith('ambiguous-event:')
+    const waitChanKey = surface && sessionId ? `${surface}:${sessionId}` : null
+    const isDeferredForWaiter = (a: any): boolean => {
+      const resp = a?.response as { deferred?: boolean; deferredChannels?: readonly string[] } | null | undefined
+      if (Array.isArray(resp?.deferredChannels)) {
+        return resp.deferredChannels.includes('*')
+          || (waitChanKey ? resp.deferredChannels.includes(waitChanKey) : resp?.deferred === true)
+      }
+      return resp?.deferred === true
+    }
+    const formatAttentionLine = (a: any, matchedCandidates?: any[]) => {
       const id = String(a?.id ?? '')
+      if (isAmbiguousAttention(a) && matchedCandidates?.length) {
+        const leadId = String(matchedCandidates[0]?.ticketId ?? '')
+        const totalVisible = Array.isArray(a?.ambiguousCandidates) ? a.ambiguousCandidates.length : 0
+        const eventId = String(a?.ambiguousEventId ?? String(a?.assignmentId ?? '').replace(/^ambiguous-event:/, ''))
+        const safePrompt = totalVisible > matchedCandidates.length
+          ? `[多义事件待澄清] event:${eventId} 涉及当前有权候选工单 (${matchedCandidates.map((c: any) => String(c.ticketId)).join(', ')})，请确认目标工单或暂缓/忽略`
+          : String(a?.prompt ?? '')
+        return `[Super Agent Wakeup] ${leadId} (attention:${id}): ${safePrompt.replace(/\s+/g, ' ').slice(0, 160)}`
+      }
       const ticketId = String(a?.ticketId ?? '')
       const prompt = String(a?.prompt ?? '').replace(/\s+/g, ' ').slice(0, 160)
       return `[Super Agent Wakeup] ${ticketId} (attention:${id}): ${prompt}`
@@ -1461,33 +1481,126 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return !ticketSet?.size || ticketSet.has(String(item?.id ?? '').toUpperCase())
     }
     const watched = new Set<string>(ticketSet ?? [])
-    const relevantAttention = (a: any, ids: Set<string>) =>
-      ids.has(a?.ticketId) && (!a.ticket || matchesScope(a.ticket))
-    const observe = (items: any[], attentions: any[]): string | undefined => {
+    const matchAttentionCandidates = (a: any, scopeById: Map<string, any>, ids: Set<string>): any[] => {
+      if (isDeferredForWaiter(a)) return []
+      if (isAmbiguousAttention(a)) {
+        const candidates = Array.isArray(a?.ambiguousCandidates) ? a.ambiguousCandidates : []
+        return candidates.filter((c: any) => {
+          const cid = String(c?.ticketId ?? '').toUpperCase()
+          if (!cid || !scopeById.has(cid)) return false
+          if (sessionId && c?.heldByCaller === false) return false
+          if (ticketSet?.size && !ids.has(cid)) return false
+          return true
+        })
+      }
+      const tid = String(a?.ticketId ?? '').toUpperCase()
+      if (!tid || !ids.has(tid)) return []
+      const host = scopeById.get(tid)
+      if (!host) return []
+      if (a?.ticket && !matchesScope(a.ticket)) return []
+      return [{ ticketId: tid, title: host.title, workspace: host.workspace }]
+    }
+    const fetchStatusSnapshot = async () => {
+      const statusArgs = explicitScopeWorkspace
+        ? { ...(surface ? { surface } : {}), workspace: explicitScopeWorkspace }
+        : surface
+          ? { surface }
+          : { all: true }
+      return await callRouterMcpTool(
+        conn,
+        'sa_status',
+        statusArgs,
+        surface,
+        sessionId,
+        explicitScopeWorkspace ?? undefined,
+      ) as { tickets?: any[]; attentions?: any[] }
+    }
+    const fetchPendingOutbox = async (tickets: any[]): Promise<Array<{ id: string; ticketId: string | null; workspace: string }>> => {
+      if (!sessionId && ticketSet?.size) return []
+      const scopeTickets = tickets.filter(matchesScope)
+      const queryWorkspaces = explicitScopeWorkspace
+        ? [explicitScopeWorkspace]
+        : (() => {
+            const unique = [...new Set(
+              scopeTickets
+                .map(t => (typeof t?.workspace === 'string' && t.workspace.trim() ? t.workspace.trim() : ''))
+                .filter(ws => ws && (!excludeNoWorkspace || !isNoWorkspace(ws))),
+            )]
+            return unique.length > 0 ? unique : [normalizeWs(process.cwd())]
+          })()
+      const batches = await Promise.all(queryWorkspaces.map(async ws => {
+        const res = await callRouterMcpTool(
+          conn,
+          'sa_read',
+          { ref: 'outbox:pending' },
+          surface,
+          sessionId,
+          ws,
+        ) as { items?: Array<{ id?: string; ticketId?: string | null; workspace?: string | null }> }
+        const out: Array<{ id: string; ticketId: string | null; workspace: string }> = []
+        for (const item of res?.items ?? []) {
+          const id = typeof item?.id === 'string' ? item.id : ''
+          if (!id) continue
+          const ticketId = typeof item?.ticketId === 'string' && item.ticketId.trim()
+            ? item.ticketId.trim().toUpperCase()
+            : null
+          const itemWs = typeof item?.workspace === 'string' && item.workspace.trim()
+            ? item.workspace.trim()
+            : ws
+          if (itemWs !== ws) continue
+          if (excludeNoWorkspace && isNoWorkspace(itemWs)) continue
+          out.push({ id, ticketId, workspace: itemWs })
+        }
+        return out
+      }))
+      return batches.flat()
+    }
+    const observe = (
+      items: any[],
+      attentions: any[],
+      pendingOutbox: ReadonlyArray<{ id: string; ticketId: string | null; workspace: string }>,
+    ): string | undefined => {
       const scope = items.filter(matchesScope)
-      const active = scope.filter(t => !terminalStatuses.has(t.status))
-      for (const ticket of active) watched.add(ticket.id)
-      if (!watched.size) for (const ticket of scope) watched.add(ticket.id)
-      const attention = attentions.find(a => relevantAttention(a, watched))
-      if (attention) return formatAttentionLine(attention)
-      const batch = scope.filter(t => watched.has(t.id))
-      if (batch.length && batch.length === watched.size && batch.every(t => terminalStatuses.has(t.status))) {
+      const scopeById = new Map<string, any>(scope.map(t => [String(t.id).toUpperCase(), t]))
+      const pendingTicketIds = new Set<string>()
+      for (const entry of pendingOutbox) {
+        if (entry.ticketId && scopeById.has(entry.ticketId)) pendingTicketIds.add(entry.ticketId)
+      }
+      if (!ticketSet?.size) {
+        for (const ticket of scope) {
+          const tid = String(ticket.id).toUpperCase()
+          if (!quiescentStatuses.has(ticket.status) || pendingTicketIds.has(tid)) watched.add(tid)
+        }
+        for (const a of attentions) {
+          if (isDeferredForWaiter(a) || isAmbiguousAttention(a)) continue
+          const tid = String(a?.ticketId ?? '').toUpperCase()
+          if (tid && scopeById.has(tid)) watched.add(tid)
+        }
+      }
+      for (const a of attentions) {
+        const matched = matchAttentionCandidates(a, scopeById, watched)
+        if (matched.length > 0) return formatAttentionLine(a, matched)
+      }
+      if (!watched.size) {
+        for (const ticket of scope) watched.add(String(ticket.id).toUpperCase())
+      }
+      const batch = scope.filter(t => watched.has(String(t.id).toUpperCase()))
+      if (batch.length && batch.length === watched.size && batch.every(t => quiescentStatuses.has(t.status))) {
         return batch.map(formatTicketLine).join('\n')
       }
       return undefined
     }
-    const before = await callRouterMcpTool(conn, 'sa_status', {
-      ...(surface ? { surface } : {}), all: true,
-    }) as { tickets?: any[]; attentions?: any[] }
+    const before = await fetchStatusSnapshot()
     if (!explicitScopeWorkspace && !ticketSet?.size) {
       const initialScope = (before.tickets ?? []).filter(matchesScope)
-      const activeInitial = initialScope.filter(t => !terminalStatuses.has(t.status))
+      const activeInitial = initialScope.filter(t => !quiescentStatuses.has(t.status))
       const domainBasis = activeInitial.length ? activeInitial : initialScope
       if (domainBasis.some(t => !isNoWorkspace(String(t?.workspace ?? '')))) {
         excludeNoWorkspace = true
       }
     }
-    const ready = observe(before.tickets ?? [], before.attentions ?? [])
+    const beforePending = await fetchPendingOutbox(before.tickets ?? [])
+    const ready = observe(before.tickets ?? [], before.attentions ?? [], beforePending)
     if (ready) {
       process.stdout.write(ready + '\n')
       return
@@ -1497,14 +1610,29 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ? [explicitScopeWorkspace]
       : (() => {
           const scopedTickets = (before.tickets ?? []).filter(matchesScope)
+          const scopeById = new Map<string, any>(scopedTickets.map(t => [String(t.id).toUpperCase(), t]))
           const sourceTickets = watched.size > 0
             ? scopedTickets.filter(t => watched.has(String(t?.id ?? '').toUpperCase()))
             : scopedTickets
-          const unique = [...new Set(
-            sourceTickets
-              .map(t => (typeof t?.workspace === 'string' && t.workspace.trim() ? t.workspace.trim() : ''))
-              .filter(Boolean),
-          )]
+          const wsSet = new Set<string>()
+          const addWs = (raw: unknown) => {
+            if (typeof raw !== 'string' || !raw.trim()) return
+            const ws = raw.trim()
+            if (excludeNoWorkspace && isNoWorkspace(ws)) return
+            wsSet.add(ws)
+          }
+          for (const t of sourceTickets) addWs(t?.workspace)
+          for (const entry of beforePending) {
+            if (!entry.ticketId || scopeById.has(entry.ticketId)) addWs(entry.workspace)
+          }
+          for (const a of before.attentions ?? []) {
+            const matched = matchAttentionCandidates(a, scopeById, watched)
+            for (const c of matched) {
+              const host = scopeById.get(String(c?.ticketId ?? '').toUpperCase())
+              addWs(host?.workspace ?? a?.workspace)
+            }
+          }
+          const unique = [...wsSet]
           return unique.length > 0 ? unique : [normalizeWs(process.cwd())]
         })()
     const effectiveSurface: PoolKey = surface ?? 'codex-cli'
@@ -1526,12 +1654,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         signal: controller.signal,
         connect: () => conn,
         display: async items => {
-          if (outputLine !== undefined) return null
-          const latest = await callRouterMcpTool(conn, 'sa_status', {
-            ...(surface ? { surface } : {}), all: true,
-          }) as { tickets?: any[]; attentions?: any[] }
-          if (outputLine !== undefined) return null
-          const result = observe(latest.tickets ?? [], latest.attentions ?? [])
+          if (outputLine !== undefined || controller.signal.aborted) return null
+          const latest = await fetchStatusSnapshot()
+          if (outputLine !== undefined || controller.signal.aborted) return null
+          const latestPending = await fetchPendingOutbox(latest.tickets ?? [])
+          if (outputLine !== undefined || controller.signal.aborted) return null
+          const result = observe(latest.tickets ?? [], latest.attentions ?? [], latestPending)
           if (result) {
             outputLine = result
             controller.abort()

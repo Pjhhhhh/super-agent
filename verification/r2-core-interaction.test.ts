@@ -1657,3 +1657,307 @@ test('R2-4 (T13 + T30 + R1.5): 桥接目录绑定拒绝跨目录、同窗获权�
     }
   })
 })
+
+test('R2-5 (PR45补修): await-outbox 静止暂停语义、活跃与待收并存防漏监听、多义候选唤醒脱敏与分窗/全局暂缓跳过', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const wsA = join(dir, 'proj-r2-5-a')
+    const wsB = join(dir, 'proj-r2-5-b')
+    const wsOther = join(dir, 'proj-r2-5-other')
+    mkdirSync(wsA, { recursive: true })
+    mkdirSync(wsB, { recursive: true })
+    mkdirSync(wsOther, { recursive: true })
+    const realA = realpathSync(wsA)
+    const realB = realpathSync(wsB)
+    const realOther = realpathSync(wsOther)
+    const agy = new R2MockAdapter('agy-cli')
+    const codex = new R2MockAdapter('codex-app-server')
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir }),
+      settings: makeSettings(20),
+      port: 0,
+      coalesceMs: 20,
+      watchdogIntervalMs: null,
+      adapters: { 'agy-cli': agy, 'codex-app-server': codex },
+    })
+    const port = await coord.start()
+    try {
+      const cliEnv = { ...process.env, HOME: join(dir, 'cli-home-r2-5') }
+      mkdirSync(cliEnv.HOME, { recursive: true })
+      const cliSubmit = async (
+        surface: PoolKey,
+        session: string,
+        workspace: string,
+        title: string,
+        message: string,
+      ) => {
+        const { stdout } = await execFileAsync(
+          process.execPath,
+          [CLI_BIN, 'submit', '--home', homeDir, '--surface', surface, '--session', session, '--workspace', workspace, '--mode', 'live_read', '--title', title, '--message', message],
+          { cwd: workspace, env: cliEnv, encoding: 'utf8' },
+        )
+        return (JSON.parse(stdout) as { tickets: Array<{ id: string }> }).tickets[0]!.id
+      }
+      const completeTicket = async (tid: string, summary: string) => {
+        const v = coord.domain.get(tid)!
+        if (v.poolKey === 'codex-cli') codex.markExited(v.assignmentId!)
+        else agy.markExited(v.assignmentId!)
+        const tok = readFileSync(coord.domain.workerTokenPathFor(tid, v.assignmentId!, v.generation), 'utf8').trim()
+        await workerCall(port, tok, 'sa_worker_report', { summary, accepted: true, requirementsVersion: v.requirementsVersion })
+      }
+
+      const tActiveA = await cliSubmit('agy-cli', 'win-mix', realA, '目录 A 在途分析', '分析 A')
+      const tDoneB = await cliSubmit('agy-cli', 'win-mix', realB, '目录 B 先行完结', '核查 B')
+      await coord.runDispatchTick()
+      await completeTicket(tDoneB, 'B 已先完结且待收成果')
+      for (let i = 0; i < 25; i += 1) {
+        coord.domain.store.enqueueOutbox({
+          id: `noise-ob-${i}`,
+          channel: { source: 'local:agy-cli', thread: 'win-noise', address: { surface: 'agy-cli', clientSessionId: 'win-noise', workspace: realOther } },
+          kind: 'reply',
+          text: `无关噪声消息-${i}`,
+        }, false)
+      }
+      assert.equal(coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-mix', workspace: realB }).length, 1)
+
+      let mixSettled = false
+      const awaitMix = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-mix', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '8'],
+        { cwd: realA, env: cliEnv, encoding: 'utf8' },
+      ).then(res => { mixSettled = true; return res.stdout })
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 2; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      assert.ok(coord.eventSubscriberCount >= 2, '活跃 A 与已完结待收 B 所在两个目录均须进入监听范围（不受 20 条 outbox 上限影响）')
+      await new Promise(r => setTimeout(r, 150))
+      assert.equal(mixSettled, false, 'A 仍在执行时不得因 B 已完结而提前唤醒')
+      assert.equal(
+        coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-mix', workspace: realB }).length,
+        1,
+        '监听期间 B 的待收回执绝不能被提前 ACK 消费',
+      )
+      await completeTicket(tActiveA, 'A 后完结成果')
+      const mixOut = await awaitMix
+      assert.ok(mixOut.includes(tActiveA) && mixOut.includes('A 后完结成果'), `唤醒输出须包含 A 成果: ${mixOut}`)
+      assert.ok(mixOut.includes(tDoneB) && mixOut.includes('B 已先完结且待收成果'), `唤醒输出须包含已完结待收 B 成果: ${mixOut}`)
+      assert.equal(
+        coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-mix', workspace: realB }).length,
+        1,
+        '唤醒退出后 B 回执仍保持待收，不伪造已展示/提前 ACK',
+      )
+      assert.equal(
+        coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-mix', workspace: realA }).length,
+        1,
+        '唤醒退出后 A 回执仍保持待收，不伪造已展示/提前 ACK',
+      )
+
+      const sidPauseBefore = await mcpInit(port, coord.authToken, {
+        'x-super-agent-surface': 'agy-cli',
+        'x-super-agent-client-session': 'win-pause-before',
+        'x-super-agent-workspace': realA,
+      })
+      const pSub1 = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sidPauseBefore, 'sa_submit', {
+        opId: 'r2-5-pb',
+        message: '验证先暂停后完结',
+        tasks: [
+          { title: '先行暂停工作 A', instructions: '工作 A', mode: 'live_read' },
+          { title: '后续完结工作 B', instructions: '工作 B', mode: 'live_read' },
+        ],
+      })
+      const [tPbA, tPbB] = pSub1.data.tickets.map(t => t.id) as [string, string]
+      await coord.runDispatchTick()
+      const pausePbA = await mcpCall(port, coord.authToken, sidPauseBefore, 'sa_control', {
+        opId: 'r2-5-pb-pause-a',
+        id: tPbA,
+        action: 'pause',
+        foregroundRevision: 0,
+      })
+      assert.equal(pausePbA.isError, false, pausePbA.rawText)
+      await coord.runDispatchTick()
+      assert.equal(coord.domain.get(tPbA)!.status, 'paused')
+
+      const awaitPb = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-pause-before', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realA, env: cliEnv, encoding: 'utf8' },
+      )
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 1; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      await completeTicket(tPbB, 'B 在 A 暂停后顺利完成')
+      const { stdout: pbOut } = await awaitPb
+      assert.equal(pbOut.includes('timeout'), false, `已暂停的 A 不得阻塞 B 完成唤醒: ${pbOut}`)
+      assert.ok(pbOut.includes(tPbB) && pbOut.includes('completed'), `应正常唤醒并输出 B: ${pbOut}`)
+      assert.equal(coord.domain.get(tPbA)!.status, 'paused')
+
+      const sidPauseDuring = await mcpInit(port, coord.authToken, {
+        'x-super-agent-surface': 'agy-cli',
+        'x-super-agent-client-session': 'win-pause-during',
+        'x-super-agent-workspace': realA,
+      })
+      const pSub2 = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sidPauseDuring, 'sa_submit', {
+        opId: 'r2-5-pd',
+        message: '验证监听中暂停再完结',
+        tasks: [
+          { title: '监听中暂停工作 A', instructions: '工作 A', mode: 'live_read' },
+          { title: '监听中完结工作 B', instructions: '工作 B', mode: 'live_read' },
+        ],
+      })
+      const [tPdA, tPdB] = pSub2.data.tickets.map(t => t.id) as [string, string]
+      await coord.runDispatchTick()
+      const awaitPd = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-pause-during', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realA, env: cliEnv, encoding: 'utf8' },
+      )
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 1; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      const pausePdA = await mcpCall(port, coord.authToken, sidPauseDuring, 'sa_control', {
+        opId: 'r2-5-pd-pause-a',
+        id: tPdA,
+        action: 'pause',
+        foregroundRevision: 0,
+      })
+      assert.equal(pausePdA.isError, false)
+      await coord.runDispatchTick()
+      assert.equal(coord.domain.get(tPdA)!.status, 'paused')
+      await completeTicket(tPdB, '监听中暂停 A 后 B 完成')
+      const { stdout: pdOut } = await awaitPd
+      assert.equal(pdOut.includes('timeout'), false, `监听中暂停 A 后其余工作静止须正常唤醒: ${pdOut}`)
+      assert.ok(pdOut.includes(tPdB) && pdOut.includes('completed') && pdOut.includes(tPdA) && pdOut.includes('paused'), `唤醒输出异常: ${pdOut}`)
+
+      const resumePdA = await mcpCall(port, coord.authToken, sidPauseDuring, 'sa_control', {
+        opId: 'r2-5-pd-resume-a',
+        id: tPdA,
+        action: 'resume',
+        foregroundRevision: 0,
+      })
+      assert.equal(resumePdA.isError, false, resumePdA.rawText)
+      await coord.runDispatchTick()
+      assert.equal(coord.domain.get(tPdA)!.status, 'running', '暂停后必须仍支持正常恢复执行')
+
+      const tCrossOther = await cliSubmit('codex-cli', 'win-codex-lead', realA, '他窗跨入口绝密候选标题', '跨入口首候选')
+      const tCrossMine = await cliSubmit('agy-cli', 'win-agy-second', realA, '本窗获权第二候选', '本窗第二候选')
+      await coord.runDispatchTick()
+      coord.domain.subscribeThread({ opId: 'r2-5-sub-c1', ticketId: tCrossOther, thread: 'local:ambig-cross', trackLifecycle: false })
+      coord.domain.subscribeThread({ opId: 'r2-5-sub-c2', ticketId: tCrossMine, thread: 'local:ambig-cross', trackLifecycle: false })
+      const evCrossRes = await fetch(`http://127.0.0.1:${port}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({
+          opId: 'r2-5-ev-cross',
+          source: 'local-event',
+          thread: 'local:ambig-cross',
+          workspace: realA,
+          actorId: 'user-1',
+          text: '请确认这条多义事件归属',
+          human: true,
+        }),
+      })
+      assert.equal(evCrossRes.status, 200)
+      const { stdout: crossWakeOut } = await execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-agy-second', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realA, env: cliEnv, encoding: 'utf8' },
+      )
+      assert.ok(crossWakeOut.includes(tCrossMine) && crossWakeOut.includes('(attention:'), `跨入口多义首候选属他窗时本窗须正确唤醒: ${crossWakeOut}`)
+      assert.equal(crossWakeOut.includes(tCrossOther), false, `输出绝不得泄露跨入口他窗首候选编号: ${crossWakeOut}`)
+      assert.equal(crossWakeOut.includes('他窗跨入口绝密候选标题'), false, '输出绝不得泄露无权候选标题')
+
+      const tSameOther = await cliSubmit('agy-cli', 'win-same-lead', realB, '同入口他窗首候选标题', '同入口首候选')
+      const tSameMine = await cliSubmit('agy-cli', 'win-same-second', realB, '同入口本窗第二候选', '同入口第二候选')
+      await coord.runDispatchTick()
+      coord.domain.subscribeThread({ opId: 'r2-5-sub-s1', ticketId: tSameOther, thread: 'local:ambig-same', trackLifecycle: false })
+      coord.domain.subscribeThread({ opId: 'r2-5-sub-s2', ticketId: tSameMine, thread: 'local:ambig-same', trackLifecycle: false })
+      const evSameRes = await fetch(`http://127.0.0.1:${port}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({
+          opId: 'r2-5-ev-same',
+          source: 'local-event',
+          thread: 'local:ambig-same',
+          workspace: realB,
+          actorId: 'user-1',
+          text: '同入口分窗多义事件',
+          human: true,
+        }),
+      })
+      assert.equal(evSameRes.status, 200)
+      const { stdout: sameWakeOut } = await execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-same-second', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realB, env: cliEnv, encoding: 'utf8' },
+      )
+      assert.ok(sameWakeOut.includes(tSameMine) && sameWakeOut.includes('(attention:'), `同入口多义首候选属他窗时本窗须正确唤醒: ${sameWakeOut}`)
+      assert.equal(sameWakeOut.includes(tSameOther), false, `输出不得泄露同入口他窗首候选编号: ${sameWakeOut}`)
+
+      const sameAtt = coord.domain.store.listPendingAttentions().find(a => a.assignmentId.startsWith('ambiguous-event:') && a.ticketId === tSameOther)!
+      assert.ok(sameAtt)
+      const sidSameMine = await mcpInit(port, coord.authToken, {
+        'x-super-agent-surface': 'agy-cli',
+        'x-super-agent-client-session': 'win-same-second',
+        'x-super-agent-workspace': realB,
+      })
+      const deferRes = await mcpCall(port, coord.authToken, sidSameMine, 'sa_resolve_attention', {
+        opId: 'r2-5-defer-same',
+        attentionId: sameAtt.id,
+        defer: true,
+        foregroundRevision: 0,
+      })
+      assert.equal(deferRes.isError, false, deferRes.rawText)
+
+      let deferredEarly = false
+      const awaitDeferredMine = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-same-second', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realB, env: cliEnv, encoding: 'utf8' },
+      ).then(res => { deferredEarly = true; return res.stdout })
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 1; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      await new Promise(r => setTimeout(r, 150))
+      assert.equal(deferredEarly, false, '本窗已暂缓的多义 Attention 不得重复唤醒')
+
+      const { stdout: otherStillWakes } = await execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-same-lead', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realB, env: cliEnv, encoding: 'utf8' },
+      )
+      assert.ok(
+        otherStillWakes.includes(tSameOther) && otherStillWakes.includes(`(attention:${sameAtt.id})`) && !otherStillWakes.includes(tSameMine),
+        `本窗暂缓不得影响他窗正常被多义 Attention 唤醒且不泄露本窗候选: ${otherStillWakes}`,
+      )
+
+      await completeTicket(tSameMine, '暂缓多义后本窗工作正常完结')
+      const deferredDoneOut = await awaitDeferredMine
+      assert.ok(
+        deferredDoneOut.includes(tSameMine) && deferredDoneOut.includes('completed') && !deferredDoneOut.includes(`(attention:${sameAtt.id})`),
+        `本窗跳过已暂缓多义后应在自身工作完结时正常唤醒: ${deferredDoneOut}`,
+      )
+
+      const legacyGlobalAtt = coord.domain.store.getAttention(sameAtt.id)!
+      coord.domain.store.saveAttention({
+        ...legacyGlobalAtt,
+        response: { deferred: true },
+      })
+      let legacyEarly = false
+      const awaitLegacyGlobal = execFileAsync(
+        process.execPath,
+        [CLI_BIN, 'await-outbox', '--session', 'win-same-lead', '--surface', 'agy-cli', '--home', homeDir, '--timeout', '6'],
+        { cwd: realB, env: cliEnv, encoding: 'utf8' },
+      ).then(res => { legacyEarly = true; return res.stdout })
+      for (let i = 0; i < 60 && coord.eventSubscriberCount < 1; i += 1) {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      await new Promise(r => setTimeout(r, 150))
+      assert.equal(legacyEarly, false, '兼容既有全局暂缓记录 (response.deferred=true) 不得重复唤醒')
+      await completeTicket(tSameOther, '全局暂缓兼容后正常完结')
+      const legacyDoneOut = await awaitLegacyGlobal
+      assert.ok(legacyDoneOut.includes(tSameOther) && legacyDoneOut.includes('completed'))
+    } finally {
+      await coord.stop()
+    }
+  })
+})
