@@ -323,6 +323,40 @@ export interface QuiescenceState {
   readonly remainingPids?: readonly number[]
 }
 
+export type ReconcileProbeState =
+  | 'quiescent'
+  | 'active'
+  | 'unknown'
+  | 'adapter_missing'
+  | 'no_handle'
+
+export type ReconcileAuditMode =
+  | 'quiescent_verified'
+  | 'manual_no_handle'
+  | 'manual_unknown_handle'
+
+export interface ReconcileAuditRecord {
+  readonly id: string
+  readonly opId: string
+  readonly ticketId: string
+  readonly action: 'retry' | 'cancel'
+  readonly mode: ReconcileAuditMode
+  readonly assignmentId: string | null
+  readonly generation: number
+  readonly adapter: AdapterKind | null
+  readonly hostSessionId: string | null
+  readonly hostTurnId: string | null
+  readonly leaseMode: AccessMode | null
+  readonly leaseDirty: boolean
+  readonly probeState: ReconcileProbeState
+  readonly probeReason: string
+  readonly confirmNoActiveExecution: boolean
+  readonly actorSurface: PoolKey | null
+  readonly actorSessionId: string | null
+  readonly note: string | null
+  readonly at: string
+}
+
 export interface ExecutorCapabilities {
   readonly canSteerInFlight: boolean
   readonly canDeliverWhenIdle: boolean

@@ -64,6 +64,9 @@ import {
   type QuiescenceState,
   type ReadPage,
   type ReasoningEffort,
+  type ReconcileAuditMode,
+  type ReconcileAuditRecord,
+  type ReconcileProbeState,
   type RetainedServiceRecord,
   type ReviewReportPayload,
   type ReviewStatus,
@@ -405,6 +408,16 @@ function rateLimitReason(limit: AssignmentRateLimit, detail: string): string {
 }
 
 const bounded = (text: string, length = 360): string => text.length > length ? `${text.slice(0, length)}…` : text
+
+function isProcessGroupAlive(pgid: number | null | undefined): boolean {
+  if (!pgid || !Number.isSafeInteger(pgid) || pgid <= 1) return false
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
 const evidenceList = (value: unknown): unknown[] => value === undefined || value === null
   ? []
   : (Array.isArray(value) ? value : [value])
@@ -557,11 +570,8 @@ export class Domain {
   }
 
   hasInFlightLegacyAgyAppExecutions(): boolean {
-    const inFlightStatuses = new Set<TicketStatus>([
-      'launching', 'running', 'waiting', 'verifying', 'pause_requested', 'cancel_requested', 'needs_reconcile',
-    ])
     for (const row of this.store.listTicketIndices()) {
-      if (!inFlightStatuses.has(row.status)) continue
+      if (TERMINAL_STATUSES.has(row.status) || row.status === 'queued' || row.status === 'paused') continue
       const handle = this.store.getWorkerHandle(row.activeAssignmentId)
       if (handle?.adapter === 'agy-app' && !['completed', 'failed', 'stopped', 'interrupted'].includes(handle.status)) {
         return true
@@ -6654,64 +6664,226 @@ export class Domain {
     })
   }
 
+  private persistReconcileProbeReason(
+    ticketId: string,
+    expectedAssignmentId: string | null,
+    expectedGeneration: number,
+    reason: string,
+  ): void {
+    const trimmed = bounded(reason.trim(), 500)
+    if (!trimmed) return
+    this.store.atomic(() => {
+      const fresh = this.store.getTicketIndex(ticketId)
+      if (
+        !fresh
+        || fresh.status !== 'needs_reconcile'
+        || fresh.activeAssignmentId !== expectedAssignmentId
+        || fresh.activeGeneration !== expectedGeneration
+      ) return
+      if (fresh.waitReason === trimmed) return
+      this.store.updateTicketIndex({
+        ...fresh,
+        waitReason: trimmed,
+        updatedAt: this.now(),
+      })
+    })
+  }
+
+  getReconcileAudit(ticketId: string): readonly ReconcileAuditRecord[] {
+    const row = this.store.getTicketIndex(ticketId.trim().toUpperCase())
+    if (!row) return []
+    return this.store.getDoc<ReconcileAuditRecord[]>('reconcile_audit', row.id) ?? []
+  }
+
   async reconcile({
     opId,
     id,
     action,
     adapters = {},
     confirmNoActiveExecution = false,
+    reason,
+    actor,
   }: {
     opId: string
     id: string
     action: 'retry' | 'cancel'
     adapters?: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>
     confirmNoActiveExecution?: boolean
+    reason?: string
+    actor?: Partial<ChannelContext>
   }): Promise<TicketView> {
+    requiredText(opId, '操作编号')
     const initial = this.requireTicket(id)
+    const scope = `reconcile:${initial.id}:${action}`
+    const normalizedNote = typeof reason === 'string' && reason.trim() ? bounded(reason.trim(), 300) : null
+    const intent = {
+      confirmNoActiveExecution: confirmNoActiveExecution === true,
+      note: normalizedNote,
+    }
+    const priorOp = this.store.getDoc<{ scope: string; value: TicketView; fingerprint?: string }>('op', opId)
+    if (priorOp) {
+      const expectedFingerprint = key('intent', JSON.stringify(intent))
+      if (priorOp.scope !== scope || priorOp.fingerprint !== expectedFingerprint) {
+        throw new Error(`操作编号 ${opId} 已用于其他请求`)
+      }
+      return priorOp.value
+    }
+    if (this.isMigrationFrozen(initial.id)) {
+      throw new Error(`工单 ${initial.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
+    }
     if (initial.status !== 'needs_reconcile') throw new Error(`工单 ${initial.id} 当前状态为 ${initial.status}，无需核对`)
     const handle = this.store.getWorkerHandle(initial.activeAssignmentId)
     if (action === 'retry' && initial.stopTarget === 'cancelled') throw new Error('已撤回执行授权')
-    if (!handle && confirmNoActiveExecution !== true) {
-      throw new Error('缺少外部句柄，无法确认原执行已退出（请核实无残留宿主执行后传入 confirmNoActiveExecution: true）')
-    }
     if (action === 'retry' && handle && this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) {
       throw new Error('已发出远端交付请求，需先核对远端结果，禁止直接重试')
     }
-    if (handle && !adapters[handle.adapter]) throw new Error('缺少执行端，无法确认静默')
-    if (handle) {
-      const adapter = adapters[handle.adapter]
-      if (adapter) {
-        const q = await adapter.confirmQuiescence({
-          adapter: handle.adapter,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          hostSessionId: handle.hostSessionId,
-          hostTurnId: handle.hostTurnId,
-          pgid: handle.pgid,
-        })
-        if (q.unknown || !q.quiescent) throw new Error(`工单 ${initial.id} 仍未静默，禁止恢复释放`)
+
+    let probeState: ReconcileProbeState
+    let probeReason: string
+    let auditMode: ReconcileAuditMode
+
+    if (!handle) {
+      probeState = 'no_handle'
+      probeReason = '缺少外部句柄，无法确认原执行已退出'
+      if (confirmNoActiveExecution !== true) {
+        this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
+        throw new Error('缺少外部句柄，无法确认原执行已退出（请核实无残留宿主执行后传入 confirmNoActiveExecution: true）')
+      }
+      auditMode = 'manual_no_handle'
+    } else {
+      if (isProcessGroupAlive(handle.pgid)) {
+        probeState = 'active'
+        probeReason = `进程组 ${handle.pgid} 仍存在活跃进程`
+      } else {
+        const adapter = adapters[handle.adapter]
+        if (!adapter) {
+          probeState = 'adapter_missing'
+          probeReason = `缺少执行端 (${handle.adapter})，无法确认静默`
+        } else {
+          let q: QuiescenceState
+          try {
+            q = await adapter.confirmQuiescence({
+              adapter: handle.adapter,
+              assignmentId: handle.assignmentId,
+              generation: handle.generation,
+              hostSessionId: handle.hostSessionId,
+              hostTurnId: handle.hostTurnId,
+              pgid: handle.pgid,
+            })
+          } catch (error) {
+            q = {
+              quiescent: false,
+              unknown: true,
+              reason: error instanceof Error ? error.message : String(error),
+            }
+          }
+          if (Array.isArray(q.remainingPids) && q.remainingPids.length > 0) {
+            probeState = 'active'
+            probeReason = q.reason?.trim() || `仍存在残留进程 (${q.remainingPids.join(',')})`
+          } else if (q.quiescent === true && q.unknown !== true) {
+            probeState = 'quiescent'
+            probeReason = q.reason?.trim() || '执行端已确认静默'
+          } else if (q.unknown === true) {
+            probeState = 'unknown'
+            probeReason = q.reason?.trim() || '执行端无法确认静默状态'
+          } else {
+            probeState = 'active'
+            probeReason = q.reason?.trim() || '执行端确认仍在运行'
+          }
+        }
+      }
+
+      if (probeState === 'active') {
+        this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
+        throw new Error(`工单 ${initial.id} 仍未静默（已确认存在活跃执行：${probeReason}），即使传入 confirmNoActiveExecution 也禁止强制核销或释放租约`)
+      }
+      if (probeState === 'unknown' || probeState === 'adapter_missing') {
+        if (action === 'retry') {
+          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
+          throw new Error(`工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止自动重试；如已人工核实无残留执行，请使用 cancel 配合 confirmNoActiveExecution: true 执行受控核销`)
+        }
+        if (confirmNoActiveExecution !== true) {
+          this.persistReconcileProbeReason(initial.id, initial.activeAssignmentId, initial.activeGeneration, probeReason)
+          throw new Error(`工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止恢复释放；如已人工核实无残留宿主执行，请传入 confirmNoActiveExecution: true 执行受控取消核销`)
+        }
+        auditMode = 'manual_unknown_handle'
+      } else {
+        auditMode = 'quiescent_verified'
       }
     }
 
-    return this.operation(opId, `reconcile:${initial.id}:${action}`, () => {
+    return this.operation(opId, scope, () => {
       const row = this.requireTicket(initial.id)
+      if (this.isMigrationFrozen(row.id)) {
+        throw new Error(`工单 ${row.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
+      }
       if (row.status !== 'needs_reconcile' || row.activeAssignmentId !== initial.activeAssignmentId
         || row.activeGeneration !== initial.activeGeneration || row.stopTarget !== initial.stopTarget
         || row.requirementsVersion !== initial.requirementsVersion) throw new Error('核对期间工单已变更')
       const currentHandle = this.store.getWorkerHandle(row.activeAssignmentId)
+      if (Boolean(currentHandle) !== Boolean(handle)) {
+        throw new Error('核对期间执行句柄状态已变更')
+      }
+      if (currentHandle && handle && (
+        currentHandle.assignmentId !== handle.assignmentId
+        || currentHandle.generation !== handle.generation
+        || currentHandle.adapter !== handle.adapter
+        || currentHandle.hostSessionId !== handle.hostSessionId
+      )) {
+        throw new Error('核对期间执行句柄已变更')
+      }
+      if (currentHandle && isProcessGroupAlive(currentHandle.pgid)) {
+        throw new Error(`工单 ${row.id} 仍未静默（已确认存在活跃执行：进程组 ${currentHandle.pgid} 仍存在活跃进程），禁止释放租约`)
+      }
       if (!currentHandle && confirmNoActiveExecution !== true) {
         throw new Error('缺少外部句柄，无法确认原执行已退出')
       }
+      const nowAt = this.now()
+      const lease = this.store.listLeases().find(l => l.ticketId === row.id)
+      const auditRecord: ReconcileAuditRecord = {
+        id: key('reconcile-audit', row.id, opId),
+        opId,
+        ticketId: row.id,
+        action,
+        mode: auditMode,
+        assignmentId: currentHandle?.assignmentId ?? row.activeAssignmentId ?? null,
+        generation: currentHandle?.generation ?? row.activeGeneration,
+        adapter: currentHandle?.adapter ?? null,
+        hostSessionId: currentHandle?.hostSessionId ?? null,
+        hostTurnId: currentHandle?.hostTurnId ?? null,
+        leaseMode: lease?.mode ?? null,
+        leaseDirty: lease?.dirty ?? false,
+        probeState,
+        probeReason,
+        confirmNoActiveExecution: confirmNoActiveExecution === true,
+        actorSurface: actor?.surface ?? null,
+        actorSessionId: actor?.clientSessionId ?? null,
+        note: normalizedNote,
+        at: nowAt,
+      }
+      const prevAudits = this.store.getDoc<ReconcileAuditRecord[]>('reconcile_audit', row.id) ?? []
+      this.store.saveDoc('reconcile_audit', row.id, [...prevAudits, auditRecord])
+
       if (action === 'cancel') {
         this.store.deleteDoc('takeover_migration', row.id)
+        this.setManualPause(row.id, false)
+        this.withdrawAllAttentions(row, 'withdrawn', false)
+        for (const child of listActiveChildren(this.store, row.id)) {
+          this.control({ opId: key('cascade', opId, child.id, 'cancel'), id: child.id, action: 'cancel' })
+        }
         if (currentHandle) {
-          this.store.saveWorkerHandle({ ...currentHandle, status: 'stopped', endedAt: this.now() })
+          this.store.saveWorkerHandle({ ...currentHandle, status: 'stopped', endedAt: nowAt })
           this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
         } else if (row.activeAssignmentId) {
           this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
         }
         this.finishAssessment(row, '')
-        this.engine.stopTicket(row.coreId, currentHandle ? '人工核对后取消' : '人工核实无残留执行后取消')
+        const stopReason = auditMode === 'quiescent_verified'
+          ? '人工核对后取消'
+          : auditMode === 'manual_unknown_handle'
+            ? '人工核实无残留执行后核销取消'
+            : '人工核实无残留执行后取消'
+        this.engine.stopTicket(row.coreId, stopReason)
         this.store.releaseLease(row.id)
         this.store.updateTicketIndex({
           ...row,
@@ -6720,7 +6892,7 @@ export class Domain {
           launchAttemptId: null,
           stopTarget: null,
           waitReason: null,
-          updatedAt: this.now(),
+          updatedAt: nowAt,
         })
         return this.view(this.requireTicket(row.id))
       }
@@ -6742,11 +6914,11 @@ export class Domain {
         launchAttemptId: null,
         stopTarget: null,
         waitReason: null,
-        updatedAt: this.now(),
+        updatedAt: nowAt,
       })
       this.advanceApprovedExternalInputs(row.id)
       return this.view(this.requireTicket(row.id))
-    })
+    }, intent)
   }
 
   private canSafelyAutoRecoverRow(row: TicketIndexRow, handle: WorkerHandleRow | undefined): boolean {
@@ -7347,6 +7519,7 @@ export class Domain {
           this.needsReconcile(row.id, message, id, handle.generation)
           errors.push({ticketId:row.id, message})
         } else if (latest.status === 'needs_reconcile') {
+          this.persistReconcileProbeReason(row.id, id, handle.generation, message)
           errors.push({ticketId:row.id, message})
         }
       }).finally(()=>this.stopping.delete(id))
@@ -7395,6 +7568,7 @@ export class Domain {
       case 'input': return ticket(id.split(':')[0])
       case 'attention': return ticket(this.store.getAttention(id)?.ticketId)
       case 'checkpoint': return ticket(id.toUpperCase())
+      case 'reconcile-audit': return ticket(id.toUpperCase())
       case 'delivery': {
         const audit = getDeliveryAudit(this.store, id)
         if (!audit) return false
@@ -7496,6 +7670,11 @@ export class Domain {
         ref: attentionRef(attention.id),
         status: attention.status,
         prompt: bounded(attention.prompt),
+      })),
+      ...this.getReconcileAudit(row.id).map(audit => ({
+        kind: 'reconcile_audit',
+        ref: `reconcile-audit:${row.id}`,
+        ...audit,
       })),
     ]
   }
@@ -7636,6 +7815,13 @@ export class Domain {
       case 'checkpoint': {
         const ck = this.getTicketCheckpoint(id)
         items = ck ? [ck] : undefined
+        break
+      }
+      case 'reconcile-audit': {
+        const audits = this.getReconcileAudit(id)
+        items = audits.length > 0
+          ? audits.map(audit => ({ kind: 'reconcile_audit', ref: `reconcile-audit:${audit.ticketId}`, ...audit }))
+          : undefined
         break
       }
       case 'delivery': {

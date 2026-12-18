@@ -99,6 +99,7 @@ const BOOLEAN_FLAGS = new Set([
   '--context',
   '--cross-system',
   '--allow-all-workspaces',
+  '--confirm-no-active-execution',
   '--help',
   '-h',
 ])
@@ -492,8 +493,8 @@ function usage(): string {
     '  submit [--workspace D | --no-workspace] --message M [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S]',
     '  follow <ticketId> --text T [--mode write|live_read|exclusive_exec]',
     '  pause <ticketId>                暂停工单',
-    '  cancel <ticketId>               取消工单',
-    '  resume <ticketId>               恢复暂停/失败工单',
+    '  cancel <ticketId> [--confirm-no-active-execution --surface S --session C [--revision N] [--reason R]]  取消工单或人工核销 needs_reconcile',
+    '  resume <ticketId> [--confirm-no-active-execution --surface S --session C [--revision N] [--reason R]]  恢复暂停/失败或无句柄 needs_reconcile 工单',
     '  approve <attentionId> [--allow|--deny|--defer] [--target T-01] [--reply R]',
     '  event --source S --thread source:id --text T [--workspace W] [--bot] [--actor A]',
     '  poll-sources [--once]           轮询外部 GitHub / Gitea 评论事件源',
@@ -1361,7 +1362,48 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   if (command === 'pause' || command === 'cancel' || command === 'resume') {
     const id = parsed.positionals[0]
     if (!id) throw new Error(`${command} 需要提供 <ticketId>`)
-    const result = await callRouterMcpTool(conn, 'sa_control', { ...foreground(), opId: randomUUID(), id, action: command })
+    const confirmNoActiveExecution = parsed.booleans.has('--confirm-no-active-execution')
+    const rawReason = parsed.flags.get('--reason')
+    const reason = rawReason?.trim()
+    if (rawReason !== undefined && !reason) {
+      throw new Error('--reason 不能为空')
+    }
+    if (confirmNoActiveExecution && command === 'pause') {
+      throw new Error('pause 不支持 --confirm-no-active-execution')
+    }
+    if (reason !== undefined && !confirmNoActiveExecution) {
+      throw new Error('--reason 仅可配合 --confirm-no-active-execution 使用')
+    }
+    const noWorkspace = parsed.booleans.has('--no-workspace')
+    const rawWorkspace = parsed.flags.get('--workspace')
+    if (noWorkspace && rawWorkspace !== undefined) {
+      throw new Error('--no-workspace 与 --workspace 不能同时指定')
+    }
+    if (rawWorkspace !== undefined && !rawWorkspace.trim()) {
+      throw new Error('工作目录 不能为空')
+    }
+    const controlWorkspace = noWorkspace
+      ? NO_WORKSPACE_SCOPE
+      : (rawWorkspace !== undefined ? rawWorkspace.trim() : undefined)
+    const fg = foreground()
+    if (confirmNoActiveExecution && (!fg.surface || !fg.clientSessionId)) {
+      throw new Error('使用 --confirm-no-active-execution 时必须提供 --surface 与 --session 以核验持有权并写入核销审计')
+    }
+    const result = await callRouterMcpTool(
+      conn,
+      'sa_control',
+      {
+        ...fg,
+        opId: randomUUID(),
+        id,
+        action: command,
+        ...(confirmNoActiveExecution ? { confirmNoActiveExecution: true } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+      },
+      fg.surface,
+      fg.clientSessionId,
+      controlWorkspace,
+    )
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
   }
