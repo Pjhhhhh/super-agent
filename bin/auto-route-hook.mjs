@@ -16,7 +16,7 @@ import {
   writeSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const DIRECT_TURN_TTL_MS = 5 * 60 * 1000
@@ -535,29 +535,26 @@ function hasValidAwaitOutboxArgs(args) {
   return true
 }
 
-function isTrustedAwaitOutboxSegment(tokens, idx, baseDir) {
+function resolveTrustedAbsolutePath(rawPath) {
+  if (!rawPath || !isAbsolute(rawPath)) return null
+  try { return realpathSync(rawPath) } catch { return null }
+}
+
+function isTrustedAwaitOutboxSegment(tokens, idx) {
   for (let k = 0; k < idx; k += 1) {
     const eqIdx = tokens[k].indexOf('=')
     if (eqIdx <= 0 || !ALLOWED_AWAIT_OUTBOX_ENV_NAMES.has(tokens[k].slice(0, eqIdx))) return false
   }
   const cmdRaw = tokens[idx]
-  if (!cmdRaw) return false
-  const isNodeBinary = cmdRaw === 'node' || canonicalizePath(cmdRaw, baseDir) === TRUSTED_NODE_BIN
-  if (isNodeBinary) {
-    const scriptArg = tokens[idx + 1]
-    const subCmd = tokens[idx + 2]
-    if (!scriptArg || subCmd !== 'await-outbox') return false
-    if (canonicalizePath(scriptArg, baseDir) !== TRUSTED_CLI_SCRIPT) return false
-    return hasValidAwaitOutboxArgs(tokens.slice(idx + 3))
-  }
-  if (canonicalizePath(cmdRaw, baseDir) === TRUSTED_CLI_SCRIPT) {
-    if (tokens[idx + 1] !== 'await-outbox') return false
-    return hasValidAwaitOutboxArgs(tokens.slice(idx + 2))
-  }
-  return false
+  const scriptArg = tokens[idx + 1]
+  const subCmd = tokens[idx + 2]
+  if (!cmdRaw || !scriptArg || subCmd !== 'await-outbox') return false
+  if (resolveTrustedAbsolutePath(cmdRaw) !== TRUSTED_NODE_BIN) return false
+  if (resolveTrustedAbsolutePath(scriptArg) !== TRUSTED_CLI_SCRIPT) return false
+  return hasValidAwaitOutboxArgs(tokens.slice(idx + 3))
 }
 
-function isReadOnlyShell(commandLine, baseDir = process.cwd()) {
+function isReadOnlyShell(commandLine) {
   const trimmed = commandLine.trim()
   if (!trimmed) return true
   const segments = parseShellSegments(trimmed)
@@ -571,7 +568,7 @@ function isReadOnlyShell(commandLine, baseDir = process.cwd()) {
     }
     const cmdRaw = tokens[idx]
     if (!cmdRaw) continue
-    if (isTrustedAwaitOutboxSegment(tokens, idx, baseDir)) continue
+    if (isTrustedAwaitOutboxSegment(tokens, idx)) continue
     const cmd = basename(cmdRaw)
     if (cmd === 'super-agent') continue
     if (cmd === 'git') {
@@ -936,8 +933,7 @@ async function runHook() {
 
     if (SHELL_TOOLS.has(toolName)) {
       const cmdLine = String(toolArgs.CommandLine ?? toolArgs.command ?? toolArgs.cmd ?? '').trim()
-      const baseDir = workspace === NO_WORKSPACE ? homedir() : workspace
-      if (!cmdLine || isReadOnlyShell(cmdLine, baseDir)) return formatHostOutput(host, event, {})
+      if (!cmdLine || isReadOnlyShell(cmdLine)) return formatHostOutput(host, event, {})
       return deny(`禁止主会话直接执行变更型 Shell 命令（${cmdLine.slice(0, 80)}）。`)
     }
 

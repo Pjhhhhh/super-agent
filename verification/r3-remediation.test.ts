@@ -28,6 +28,7 @@ const REPO_ROOT = resolve(import.meta.dirname, '..')
 const HOOK_BIN = join(REPO_ROOT, 'bin', 'auto-route-hook.mjs')
 const CLI_BIN = join(REPO_ROOT, 'bin', 'super-agent.mjs')
 const TRUSTED_CLI_REAL = realpathSync(CLI_BIN)
+const TRUSTED_NODE_PATH = resolve(process.execPath)
 
 type StoredInputDelivery = InputDeliveryView & {
   inFlightAttemptId?: string | null
@@ -691,6 +692,9 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
     const fakeNode = join(fakeDir, 'node')
     writeFileSync(fakeScript, 'process.exit(0)\n', 'utf8')
     writeFileSync(fakeNode, '#!/bin/sh\nexit 0\n', 'utf8')
+    const otherCwd = join(dir, 'other-cwd')
+    mkdirSync(join(otherCwd, 'bin'), { recursive: true })
+    writeFileSync(join(otherCwd, 'bin', 'super-agent.mjs'), 'process.exit(0)\n', 'utf8')
 
     const coord = new CoordinatorServer({
       paths: resolvePaths({ homeDir }),
@@ -772,14 +776,23 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
       const relCmd = extractAwaitOutboxCommand(JSON.parse(relOut).injectSteps?.[0]?.systemMessage?.systemMessage ?? '')
       assert.ok(relCmd.includes(`--home '${realpathSync(homeDir).replaceAll("'", "'\\''")}'`), '相对 --home 必须规范化为绝对路径')
 
-      const checkPreTool = async (cmdLine: string) => {
+      const checkPreTool = async (
+        cmdLine: string,
+        opts?: { cwd?: string; workspacePaths?: string[] },
+      ) => {
         const res = await runHookSubprocess(
           ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
           {
             conversationId: sessionId,
             transcriptPath: join(dir, '.gemini', 'antigravity-cli', 'brain', 's', 'transcript.jsonl'),
-            toolCall: { name: 'run_command', args: { CommandLine: cmdLine } },
-            workspacePaths: [realWs],
+            toolCall: {
+              name: 'run_command',
+              args: {
+                CommandLine: cmdLine,
+                ...(opts?.cwd ? { Cwd: opts.cwd } : {}),
+              },
+            },
+            workspacePaths: opts?.workspacePaths ?? [realWs],
           },
           env,
         )
@@ -787,39 +800,68 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
         return JSON.parse(res.stdout) as { decision?: string; reason?: string }
       }
 
+      const quotedNode = `'${TRUSTED_NODE_PATH.replaceAll("'", "'\\''")}'`
+      const quotedCli = `'${TRUSTED_CLI_REAL.replaceAll("'", "'\\''")}'`
+      const quotedHome = `'${homeDir.replaceAll("'", "'\\''")}'`
+
       assert.equal((await checkPreTool(extractedCmd)).decision, 'allow', '含特殊字符的 PreInvocation 监听命令必须放行')
       assert.equal(
-        (await checkPreTool(`node '${TRUSTED_CLI_REAL}' await-outbox --session 's1' --surface 'agy-cli' --home '${homeDir.replaceAll("'", "'\\''")}' --timeout 10`)).decision,
+        (await checkPreTool(extractedCmd, { cwd: otherCwd, workspacePaths: [REPO_ROOT] })).decision,
+        'allow',
+        '生成的可信绝对监听命令在不同 Cwd 下必须继续放行',
+      )
+      assert.equal(
+        (await checkPreTool(`${quotedNode} ${quotedCli} await-outbox --session 's1' --surface 'agy-cli' --home ${quotedHome} --timeout 10`)).decision,
         'allow',
       )
       assert.equal(
-        (await checkPreTool(`'${TRUSTED_CLI_REAL}' await-outbox --session=s1 --surface=agy-cli --no-workspace`)).decision,
+        (await checkPreTool(`${quotedNode} ${quotedCli} await-outbox --session=s1 --surface=agy-cli --no-workspace`, { cwd: otherCwd })).decision,
         'allow',
       )
       assert.equal(
-        (await checkPreTool(`SUPER_AGENT_HOME='${homeDir.replaceAll("'", "'\\''")}' node '${TRUSTED_CLI_REAL}' await-outbox --session 's1' --surface 'agy-cli'`)).decision,
+        (await checkPreTool(`SUPER_AGENT_HOME=${quotedHome} ${quotedNode} ${quotedCli} await-outbox --session 's1' --surface 'agy-cli'`)).decision,
         'allow',
       )
 
+      const deniedCwdCases = [
+        `${quotedNode} './bin/super-agent.mjs' await-outbox --session 's1'`,
+        `${quotedNode} 'bin/super-agent.mjs' await-outbox --session 's1'`,
+      ]
+      for (const relCmd of deniedCwdCases) {
+        assert.equal(
+          (await checkPreTool(relCmd, { cwd: otherCwd, workspacePaths: [REPO_ROOT] })).decision,
+          'deny',
+          `相对脚本路径与实际 Cwd 不一致时必须拒绝: ${relCmd}`,
+        )
+        assert.equal(
+          (await checkPreTool(relCmd, { workspacePaths: [REPO_ROOT] })).decision,
+          'deny',
+          `主工作区下相对脚本路径也必须拒绝: ${relCmd}`,
+        )
+      }
+
       const deniedCases = [
-        `node '${fakeScript}' await-outbox --session 's1'`,
+        `node ${quotedCli} await-outbox --session 's1'`,
+        `${quotedCli} await-outbox --session 's1'`,
+        `'./node' ${quotedCli} await-outbox --session 's1'`,
+        `${quotedNode} '${fakeScript}' await-outbox --session 's1'`,
         `'${fakeScript}' await-outbox --session 's1'`,
-        `'${fakeNode}' '${TRUSTED_CLI_REAL}' await-outbox --session 's1'`,
-        `PATH='${fakeDir}' node '${TRUSTED_CLI_REAL}' await-outbox --session 's1'`,
-        `NODE_OPTIONS='-r ${fakeScript}' node '${TRUSTED_CLI_REAL}' await-outbox --session 's1'`,
-        `UNTRUSTED_ENV=1 node '${TRUSTED_CLI_REAL}' await-outbox --session 's1'`,
-        `node '${TRUSTED_CLI_REAL}' await-outbox --session=s1&touch '${join(dir, 'pwned')}'`,
-        `node '${TRUSTED_CLI_REAL}' await-outbox --session=<(echo x)`,
-        `node '${TRUSTED_CLI_REAL}' await-outbox --session=>(echo x)`,
-        `node '${TRUSTED_CLI_REAL}' await-outbox --session==(echo x)`,
-        `node '${TRUSTED_CLI_REAL}' submit --workspace '${realWs}'`,
-        `node '${TRUSTED_CLI_REAL}' cancel T-01`,
-        `node '${TRUSTED_CLI_REAL}' on --home '${homeDir.replaceAll("'", "'\\''")}'`,
-        `node '${TRUSTED_CLI_REAL}' await-outbox --session 's1' --unknown-flag 1`,
-        `node '${TRUSTED_CLI_REAL}' await-outbox --session`,
-        `node '${TRUSTED_CLI_REAL}' await-outbox --session=''`,
-        `node '${TRUSTED_CLI_REAL}' await-outbox --session 's1' && touch '${join(dir, 'pwned')}'`,
-        `node '${TRUSTED_CLI_REAL}' await-outbox --session 's1' > '${join(dir, 'pwned')}'`,
+        `'${fakeNode}' ${quotedCli} await-outbox --session 's1'`,
+        `PATH='${fakeDir}' ${quotedNode} ${quotedCli} await-outbox --session 's1'`,
+        `NODE_OPTIONS='-r ${fakeScript}' ${quotedNode} ${quotedCli} await-outbox --session 's1'`,
+        `UNTRUSTED_ENV=1 ${quotedNode} ${quotedCli} await-outbox --session 's1'`,
+        `${quotedNode} ${quotedCli} await-outbox --session=s1&touch '${join(dir, 'pwned')}'`,
+        `${quotedNode} ${quotedCli} await-outbox --session=<(echo x)`,
+        `${quotedNode} ${quotedCli} await-outbox --session=>(echo x)`,
+        `${quotedNode} ${quotedCli} await-outbox --session==(echo x)`,
+        `${quotedNode} ${quotedCli} submit --workspace '${realWs}'`,
+        `${quotedNode} ${quotedCli} cancel T-01`,
+        `${quotedNode} ${quotedCli} on --home ${quotedHome}`,
+        `${quotedNode} ${quotedCli} await-outbox --session 's1' --unknown-flag 1`,
+        `${quotedNode} ${quotedCli} await-outbox --session`,
+        `${quotedNode} ${quotedCli} await-outbox --session=''`,
+        `${quotedNode} ${quotedCli} await-outbox --session 's1' && touch '${join(dir, 'pwned')}'`,
+        `${quotedNode} ${quotedCli} await-outbox --session 's1' > '${join(dir, 'pwned')}'`,
       ]
       for (const badCmd of deniedCases) {
         assert.equal((await checkPreTool(badCmd)).decision, 'deny', `非法命令必须拒绝: ${badCmd}`)
