@@ -167,10 +167,12 @@ async function mcpCallRaw(
 async function runCliSubprocess(
   args: readonly string[],
   homeDir: string,
+  cwd?: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
     const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_BIN, ...args, '--home', homeDir], {
       encoding: 'utf8',
+      ...(cwd ? { cwd } : {}),
       env: { ...process.env, SUPER_AGENT_HOME: homeDir },
     })
     return { code: 0, stdout, stderr }
@@ -254,6 +256,22 @@ test('P0.1-1: Codex 离线 rollout 完结证据核对覆盖离线连接、notLoa
     ])
     assert.equal(readCodexTurnCompletionEvidence(postUserThread, 'turn-1', codexHome).kind, 'unknown')
 
+    const postRespUserThread = 'thr-p01-post-resp-user'
+    writeRollout(codexHome, postRespUserThread, [
+      { type: 'session_meta', payload: { id: postRespUserThread } },
+      { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'next' }] } },
+    ])
+    assert.equal(readCodexTurnCompletionEvidence(postRespUserThread, 'turn-1', codexHome).kind, 'unknown')
+
+    const postOtherTurnEventThread = 'thr-p01-post-other-turn'
+    writeRollout(codexHome, postOtherTurnEventThread, [
+      { type: 'session_meta', payload: { id: postOtherTurnEventThread } },
+      { type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+      { type: 'event_msg', payload: { type: 'agent_message', turn_id: 'turn-2', message: 'later' } },
+    ])
+    assert.equal(readCodexTurnCompletionEvidence(postOtherTurnEventThread, 'turn-1', codexHome).kind, 'unknown')
+
     const corruptedThread = 'thr-p01-corrupt'
     writeRollout(codexHome, corruptedThread, [
       { type: 'session_meta', payload: { id: corruptedThread } },
@@ -313,9 +331,17 @@ test('P0.1-1: Codex 离线 rollout 完结证据核对覆盖离线连接、notLoa
     assert.deepEqual(qResidual.remainingPids, [999991])
 
     const sockPath = join(sockDir, 'live.sock')
+    const activeEmptyThread = 'thr-p01-active-empty'
+    const activeOtherTurnThread = 'thr-p01-active-other-turn'
+    const notLoadedInProgThread = 'thr-p01-notloaded-inprog'
+    const sysErrThread = 'thr-p01-syserr'
     const threadStates: Record<string, Record<string, unknown>> = {
       [okThread]: { id: okThread, status: { type: 'notLoaded' }, turns: [] },
       [abortedThread]: { id: abortedThread, status: { type: 'active' }, turns: [{ id: 'turn-ab', status: 'inProgress' }] },
+      [activeEmptyThread]: { id: activeEmptyThread, status: { type: 'active' }, turns: [] },
+      [activeOtherTurnThread]: { id: activeOtherTurnThread, status: { type: 'active' }, turns: [{ id: 'turn-newer', status: 'inProgress' }] },
+      [notLoadedInProgThread]: { id: notLoadedInProgThread, status: { type: 'notLoaded' }, turns: [{ id: 'turn-newer', status: 'inProgress' }] },
+      [sysErrThread]: { id: sysErrThread, status: { type: 'systemError' }, turns: [{ id: 'turn-1', status: 'completed' }] },
     }
     const mockSock = await startMinimalCodexSocket(sockPath, tid => threadStates[tid] ?? { id: tid, status: { type: 'notLoaded' }, turns: [] })
     const liveAdapter = new CodexAppServerAdapter({
@@ -325,8 +351,16 @@ test('P0.1-1: Codex 离线 rollout 完结证据核对覆盖离线连接、notLoa
       autoSpawn: false,
       processScanner: () => [],
     })
+    const liveResidualAdapter = new CodexAppServerAdapter({
+      superAgentHome: saHome,
+      codexHome,
+      codexSocketPath: sockPath,
+      autoSpawn: false,
+      processScanner: () => [999992],
+    })
     try {
       await liveAdapter.ensureConnected()
+      await liveResidualAdapter.ensureConnected()
       const qNotLoaded = await liveAdapter.probeQuiescenceOnce(okHandle)
       assert.equal(qNotLoaded.quiescent, true)
 
@@ -338,8 +372,56 @@ test('P0.1-1: Codex 离线 rollout 完结证据核对覆盖离线连接、notLoa
       })
       assert.equal(qLiveActive.quiescent, false)
       assert.equal(qLiveActive.unknown, undefined)
+
+      const qActiveEmpty = await liveAdapter.probeQuiescenceOnce({
+        ...okHandle,
+        assignmentId: 'asgn-codex-active-empty',
+        hostSessionId: activeEmptyThread,
+        hostTurnId: 'turn-1',
+      })
+      assert.equal(qActiveEmpty.quiescent, false)
+      assert.equal(qActiveEmpty.unknown, undefined)
+
+      const qActiveOther = await liveAdapter.probeQuiescenceOnce({
+        ...okHandle,
+        assignmentId: 'asgn-codex-active-other',
+        hostSessionId: activeOtherTurnThread,
+        hostTurnId: 'turn-1',
+      })
+      assert.equal(qActiveOther.quiescent, false)
+      assert.equal(qActiveOther.unknown, undefined)
+
+      const qNotLoadedInProg = await liveAdapter.probeQuiescenceOnce({
+        ...okHandle,
+        assignmentId: 'asgn-codex-nl-inprog',
+        hostSessionId: notLoadedInProgThread,
+        hostTurnId: 'turn-1',
+      })
+      assert.equal(qNotLoadedInProg.quiescent, false)
+      assert.equal(qNotLoadedInProg.unknown, undefined)
+
+      const qMissingTurnResidual = await liveResidualAdapter.probeQuiescenceOnce({
+        ...okHandle,
+        assignmentId: 'asgn-codex-no-turn',
+        hostSessionId: okThread,
+        hostTurnId: null,
+      })
+      assert.equal(qMissingTurnResidual.quiescent, false)
+      assert.equal(qMissingTurnResidual.unknown, undefined)
+      assert.deepEqual(qMissingTurnResidual.remainingPids, [999992])
+
+      const qSysErrResidual = await liveResidualAdapter.probeQuiescenceOnce({
+        ...okHandle,
+        assignmentId: 'asgn-codex-syserr',
+        hostSessionId: sysErrThread,
+        hostTurnId: 'turn-1',
+      })
+      assert.equal(qSysErrResidual.quiescent, false)
+      assert.equal(qSysErrResidual.unknown, undefined)
+      assert.deepEqual(qSysErrResidual.remainingPids, [999992])
     } finally {
       await liveAdapter.close()
+      await liveResidualAdapter.close()
       await mockSock.close()
       rmSync(sockDir, { recursive: true, force: true })
     }
@@ -581,6 +663,53 @@ test('P0.1-2: Domain.reconcile 静默三分法严格拦截活跃执行与未知�
       assert.equal(pgidAudit[0]!.probeState, 'adapter_missing')
       assert.equal(pgidAudit[0]!.note, '进程组已退出且执行端缺失，人工核销')
 
+      const unknownWithPidsAdapter = Object.assign(new InMemoryExecutorAdapter(), {
+        confirmQuiescence: async () => ({
+          quiescent: false,
+          unknown: true,
+          remainingPids: [12345],
+          reason: '存在残留子进程 12345',
+        }),
+      }) as unknown as HostWorkerAdapter
+
+      await assert.rejects(
+        () => domain.reconcile({
+          opId: 'rec-unk-pids',
+          id: activeRow.id,
+          action: 'cancel',
+          adapters: { 'agy-app': unknownWithPidsAdapter },
+          confirmNoActiveExecution: true,
+        }),
+        /已确认存在活跃执行/,
+      )
+
+      const pendingAttId = 'att-p01-reconcile'
+      domain.store.saveAttention({
+        id: pendingAttId,
+        coreAttentionId: null,
+        ticketId: activeRow.id,
+        assignmentId: 'asgn-active',
+        generation: 1,
+        kind: 'approval',
+        prompt: '等待确认',
+        options: ['允许', '拒绝'],
+        status: 'pending',
+        response: null,
+        createdAt: clock.now(),
+        resolvedAt: null,
+        expiresAt: null,
+      })
+      assert.equal(domain.store.getAttention(pendingAttId)?.status, 'pending')
+      domain.store.saveDoc('pending_external_inputs', activeRow.id, [{
+        id: 'ext-1',
+        eventId: 'ev-1',
+        source: 'github',
+        actorId: 'u1',
+        text: 'external note',
+        status: 'pending',
+        createdAt: clock.now(),
+      }])
+
       const unknownAdapter = Object.assign(new InMemoryExecutorAdapter(), {
         confirmQuiescence: async () => ({
           quiescent: false,
@@ -636,6 +765,9 @@ test('P0.1-2: Domain.reconcile 静默三分法严格拦截活跃执行与未知�
       })
       assert.equal(writeOff.status, 'cancelled')
       assert.equal(domain.get(child.id)?.status, 'cancelled')
+      assert.equal(domain.store.getAttention(pendingAttId)?.status, 'withdrawn')
+      const extAfter = domain.store.getDoc<Array<{ id: string; status: string }>>('pending_external_inputs', activeRow.id)
+      assert.equal(extAfter?.[0]?.status, 'rejected')
       assert.equal(domain.store.listLeases().some(l => l.ticketId === activeRow.id), false)
       assert.equal(domain.store.getWorkerHandle('asgn-active')?.status, 'stopped')
 
@@ -790,11 +922,18 @@ test('P0.1-3: 历史 unknown 与 needs_reconcile dirty 写单经合法状态流�
       })
 
       const r2 = server.domain.store.getTicketIndex(tNr!.id)!
+      const r2Child = server.domain.spawnChildTicket({
+        opId: 'spawn-r2-child',
+        parentTicketId: r2.id,
+        title: 'R2 Protected Child',
+        instructions: 'c',
+        mode: 'live_read',
+      })
       server.domain.store.updateTicketIndex({
         ...r2,
         poolKey: 'agy-app',
         status: 'needs_reconcile',
-        stopTarget: 'cancelled',
+        stopTarget: null,
         waitReason: '陈旧测试等待原因',
         activeAssignmentId: 'legacy-asgn-nr',
         activeGeneration: 1,
@@ -860,6 +999,8 @@ test('P0.1-3: 历史 unknown 与 needs_reconcile dirty 写单经合法状态流�
       assert.match(probeR2WithoutConfirm.body.error?.message ?? '', /confirmNoActiveExecution: true/)
       assert.match(server.domain.get(r2.id)?.waitReason ?? '', /404/)
       assert.notEqual(server.domain.get(r2.id)?.waitReason, '陈旧测试等待原因')
+      assert.equal(server.domain.store.getTicketIndex(r2.id)?.stopTarget, null)
+      assert.equal(server.domain.get(r2Child.id)?.status, 'queued')
 
       assert.equal(server.domain.hasInFlightLegacyAgyAppExecutions(), true)
 
@@ -910,6 +1051,13 @@ test('P0.1-3: 历史 unknown 与 needs_reconcile dirty 写单经合法状态流�
       const ticketItems = readTicket.body.result?.structuredContent?.items as Array<Record<string, unknown>>
       assert.equal(ticketItems.some(item => item.kind === 'reconcile_audit'), true)
 
+      const statusRes = await mcpCallRaw(server.port, server.authToken, sidOwner, 'sa_status', {
+        includeArchived: true,
+      })
+      const statusText = statusRes.body.result?.content?.[0]?.text ?? ''
+      assert.equal(statusText.includes('reconcile_audit'), false)
+      assert.equal(statusText.includes('manual_unknown_handle'), false)
+
       const sidOtherWs = await mcpInit(server.port, server.authToken, {
         'x-super-agent-surface': 'agy-app',
         'x-super-agent-client-session': 'legacy-win-1',
@@ -946,11 +1094,12 @@ test('P0.1-4: MCP 与真实 CLI 子进程严格校验人工确认参数、权限
         'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], maxWorkers: 2 },
       },
     }
+    const agyCliAdapter = new InMemoryExecutorAdapter()
     const server = new CoordinatorServer({
       paths,
       port: 0,
       settings,
-      adapters: { 'agy-app': agyAppAdapter },
+      adapters: { 'agy-app': agyAppAdapter, 'agy-cli': agyCliAdapter },
     })
     await server.start()
     try {
@@ -1111,7 +1260,60 @@ test('P0.1-4: MCP 与真实 CLI 子进程严格校验人工确认参数、权限
       const fgBody = await fgRes.json() as { error?: string }
       assert.match(fgBody.error ?? '', /人工核销请通过 sa_control 或 CLI 执行/)
 
-      const cliPause = await runCliSubprocess(['pause', row.id, '--confirm-no-active-execution', '--surface', 'agy-app', '--session', 'owner-win'], homeDir)
+      const fgTakeoverConfirmRes = await fetch(`http://127.0.0.1:${server.port}/router/foreground`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.authToken}`,
+        },
+        body: JSON.stringify({
+          id: row.id,
+          action: 'takeover',
+          scope: 'ticket',
+          surface: 'agy-app',
+          clientSessionId: 'owner-win-2',
+          workspace: workA,
+          confirmNoActiveExecution: true,
+        }),
+      })
+      assert.equal(fgTakeoverConfirmRes.status, 400)
+
+      const sidWorkerImpersonator = await mcpInit(server.port, server.authToken, {
+        'x-super-agent-surface': 'agy-app',
+        'x-super-agent-client-session': 'conv-cli-1',
+        'x-super-agent-workspace-encoded': encodeURIComponent(workA),
+      })
+      const errWorkerSession = await mcpCallRaw(server.port, server.authToken, sidWorkerImpersonator, 'sa_control', {
+        id: row.id,
+        action: 'cancel',
+        confirmNoActiveExecution: true,
+      })
+      assert.match(errWorkerSession.body.error?.message ?? '', /禁止使用后台 Worker 会话身份/)
+
+      server.domain.store.takeOverTicket(row.id, 'agy-app', workA, 'owner-win-2', 0)
+      assert.equal(server.domain.store.foregroundRevision(row.id), 1)
+      const sidOwner2 = await mcpInit(server.port, server.authToken, {
+        'x-super-agent-surface': 'agy-app',
+        'x-super-agent-client-session': 'owner-win-2',
+        'x-super-agent-workspace-encoded': encodeURIComponent(workA),
+      })
+
+      const errMissingRev = await mcpCallRaw(server.port, server.authToken, sidOwner2, 'sa_control', {
+        id: row.id,
+        action: 'cancel',
+        confirmNoActiveExecution: true,
+      })
+      assert.match(errMissingRev.body.error?.message ?? '', /前台版本已变化/)
+
+      const errStaleRev = await mcpCallRaw(server.port, server.authToken, sidOwner2, 'sa_control', {
+        id: row.id,
+        action: 'cancel',
+        confirmNoActiveExecution: true,
+        foregroundRevision: 0,
+      })
+      assert.match(errStaleRev.body.error?.message ?? '', /前台版本已变化/)
+
+      const cliPause = await runCliSubprocess(['pause', row.id, '--confirm-no-active-execution', '--surface', 'agy-app', '--session', 'owner-win-2'], homeDir)
       assert.notEqual(cliPause.code, 0)
       assert.match(cliPause.stderr, /pause 不支持 --confirm-no-active-execution/)
 
@@ -1123,32 +1325,45 @@ test('P0.1-4: MCP 与真实 CLI 子进程严格校验人工确认参数、权限
       assert.notEqual(cliNoIdentity.code, 0)
       assert.match(cliNoIdentity.stderr, /必须提供 --surface 与 --session/)
 
+      const cliSurfaceWithoutSession = await runCliSubprocess([
+        'cancel', row.id, '--confirm-no-active-execution', '--surface', 'agy-app',
+      ], homeDir)
+      assert.notEqual(cliSurfaceWithoutSession.code, 0)
+      assert.match(cliSurfaceWithoutSession.stderr, /必须同时提供 --session/)
+
+      const cliNoWsConflict = await runCliSubprocess([
+        'cancel', row.id, '--confirm-no-active-execution',
+        '--surface', 'agy-app', '--session', 'owner-win-2', '--no-workspace', '--workspace', workA,
+      ], homeDir)
+      assert.notEqual(cliNoWsConflict.code, 0)
+      assert.match(cliNoWsConflict.stderr, /--no-workspace 与 --workspace 不能同时指定/)
+
       const cliWrongHolder = await runCliSubprocess([
         'cancel', row.id, '--confirm-no-active-execution',
-        '--surface', 'agy-app', '--session', 'intruder-win',
+        '--surface', 'agy-app', '--session', 'owner-win', '--revision', '1',
       ], homeDir)
       assert.notEqual(cliWrongHolder.code, 0)
       assert.match(cliWrongHolder.stderr, /当前前台不持有该工单/)
 
       const cliWrongWs = await runCliSubprocess([
         'cancel', row.id, '--confirm-no-active-execution',
-        '--surface', 'agy-app', '--session', 'owner-win', '--workspace', workB,
+        '--surface', 'agy-app', '--session', 'owner-win-2', '--revision', '1', '--workspace', workB,
       ], homeDir)
       assert.notEqual(cliWrongWs.code, 0)
       assert.match(cliWrongWs.stderr, /目标不属于当前工作区/)
 
       const cliResumeUnknown = await runCliSubprocess([
         'resume', row.id, '--confirm-no-active-execution',
-        '--surface', 'agy-app', '--session', 'owner-win', '--workspace', workA,
+        '--surface', 'agy-app', '--session', 'owner-win-2', '--revision', '1', '--workspace', workA,
       ], homeDir)
       assert.notEqual(cliResumeUnknown.code, 0)
       assert.match(cliResumeUnknown.stderr, /禁止自动重试/)
 
       const cliOk = await runCliSubprocess([
         'cancel', row.id, '--confirm-no-active-execution',
-        '--surface', 'agy-app', '--session', 'owner-win', '--revision', '0',
-        '--workspace', workA, '--reason', 'CLI 核实 404 且无残留进程',
-      ], homeDir)
+        '--surface', 'agy-app', '--session', 'owner-win-2', '--revision', '1',
+        '--workspace', '.', '--reason', 'CLI 核实 404 且无残留进程',
+      ], homeDir, workA)
       assert.equal(cliOk.code, 0, cliOk.stderr)
       const parsedOut = JSON.parse(cliOk.stdout) as { ticket?: { status?: string } }
       assert.equal(parsedOut.ticket?.status, 'cancelled')
@@ -1161,8 +1376,41 @@ test('P0.1-4: MCP 与真实 CLI 子进程严格校验人工确认参数、权限
       assert.equal(auditPage.items.length, 1)
       assert.equal(auditPage.items[0]!.mode, 'manual_unknown_handle')
       assert.equal(auditPage.items[0]!.actorSurface, 'agy-app')
-      assert.equal(auditPage.items[0]!.actorSessionId, 'owner-win')
+      assert.equal(auditPage.items[0]!.actorSessionId, 'owner-win-2')
       assert.equal(auditPage.items[0]!.note, 'CLI 核实 404 且无残留进程')
+
+      const [tNoHandleCli] = server.domain.submit({
+        opId: 'sub-cli-no-handle',
+        workspace: workA,
+        channel: ownerChannel,
+        message: 'no handle resume via cli',
+        tasks: [{ title: 'No Handle CLI Resume', instructions: 'r', mode: 'write', role: 'worker' }],
+      })
+      const nhRow = server.domain.store.getTicketIndex(tNoHandleCli!.id)!
+      server.domain.store.updateTicketIndex({
+        ...nhRow,
+        status: 'needs_reconcile',
+        activeAssignmentId: null,
+        activeGeneration: 1,
+      })
+      const cliResumeNoHandle = await runCliSubprocess([
+        'resume', nhRow.id, '--confirm-no-active-execution',
+        '--surface', 'agy-app', '--session', 'owner-win', '--workspace', '.',
+        '--reason', 'CLI 核实无句柄后重试',
+      ], homeDir, workA)
+      assert.equal(cliResumeNoHandle.code, 0, cliResumeNoHandle.stderr)
+      const resumedOut = JSON.parse(cliResumeNoHandle.stdout) as { ticket?: { status?: string; waitReason?: string | null } }
+      assert.ok(['queued', 'launching', 'running'].includes(resumedOut.ticket?.status ?? ''), JSON.stringify(resumedOut))
+      for (let i = 0; i < 40 && server.domain.get(nhRow.id)?.status === 'launching'; i++) {
+        await sleep(20)
+      }
+      assert.equal(server.domain.get(nhRow.id)?.status, 'running')
+      assert.equal(server.domain.get(nhRow.id)?.generation, 2)
+      const nhAudits = server.domain.getReconcileAudit(nhRow.id)
+      assert.equal(nhAudits.length, 1)
+      assert.equal(nhAudits[0]!.mode, 'manual_no_handle')
+      assert.equal(nhAudits[0]!.action, 'retry')
+      assert.equal(nhAudits[0]!.note, 'CLI 核实无句柄后重试')
 
       const [tStopErr] = server.domain.submit({
         opId: 'sub-stop-err',

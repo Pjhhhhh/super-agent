@@ -493,8 +493,8 @@ function usage(): string {
     '  submit [--workspace D | --no-workspace] --message M [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S]',
     '  follow <ticketId> --text T [--mode write|live_read|exclusive_exec]',
     '  pause <ticketId>                暂停工单',
-    '  cancel <ticketId> [--confirm-no-active-execution --surface S --session C [--revision N] [--reason R]]  取消工单或人工核销 needs_reconcile',
-    '  resume <ticketId> [--confirm-no-active-execution --surface S --session C [--revision N] [--reason R]]  恢复暂停/失败或无句柄 needs_reconcile 工单',
+    '  cancel <ticketId> [--confirm-no-active-execution --surface S --session C [--revision N] [--workspace D | --no-workspace] [--reason R]]  取消工单或人工核销 needs_reconcile',
+    '  resume <ticketId> [--confirm-no-active-execution --surface S --session C [--revision N] [--workspace D | --no-workspace] [--reason R]]  恢复暂停/失败或无句柄 needs_reconcile 工单',
     '  approve <attentionId> [--allow|--deny|--defer] [--target T-01] [--reply R]',
     '  event --source S --thread source:id --text T [--workspace W] [--bot] [--actor A]',
     '  poll-sources [--once]           轮询外部 GitHub / Gitea 评论事件源',
@@ -1384,7 +1384,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const controlWorkspace = noWorkspace
       ? NO_WORKSPACE_SCOPE
-      : (rawWorkspace !== undefined ? rawWorkspace.trim() : undefined)
+      : (rawWorkspace !== undefined ? normalizeWatchWorkspace(rawWorkspace) : undefined)
     const fg = foreground()
     if (confirmNoActiveExecution && (!fg.surface || !fg.clientSessionId)) {
       throw new Error('使用 --confirm-no-active-execution 时必须提供 --surface 与 --session 以核验持有权并写入核销审计')

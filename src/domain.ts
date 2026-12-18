@@ -784,10 +784,14 @@ export class Domain {
     return this.normalizeWorkspace(raw)
   }
 
-  private operation<T>(id: string, scope: string, apply: () => T, intent?: unknown): T {
-    const fingerprint = intent === undefined ? undefined : key('intent', JSON.stringify(intent, (_k, v) =>
+  private intentFingerprint(intent: unknown): string | undefined {
+    return intent === undefined ? undefined : key('intent', JSON.stringify(intent, (_k, v) =>
       v && typeof v === 'object' && !Array.isArray(v)
         ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v))
+  }
+
+  private operation<T>(id: string, scope: string, apply: () => T, intent?: unknown): T {
+    const fingerprint = this.intentFingerprint(intent)
     requiredText(id, '操作编号')
     return this.store.atomic(() => {
       const prior = this.store.getDoc<{ scope: string; value: T; fingerprint?: string }>('op', id)
@@ -6722,7 +6726,7 @@ export class Domain {
     }
     const priorOp = this.store.getDoc<{ scope: string; value: TicketView; fingerprint?: string }>('op', opId)
     if (priorOp) {
-      const expectedFingerprint = key('intent', JSON.stringify(intent))
+      const expectedFingerprint = this.intentFingerprint(intent)
       if (priorOp.scope !== scope || priorOp.fingerprint !== expectedFingerprint) {
         throw new Error(`操作编号 ${opId} 已用于其他请求`)
       }
@@ -6751,7 +6755,7 @@ export class Domain {
       }
       auditMode = 'manual_no_handle'
     } else {
-      if (isProcessGroupAlive(handle.pgid)) {
+      if (handle.adapter !== 'memory' && isProcessGroupAlive(handle.pgid)) {
         probeState = 'active'
         probeReason = `进程组 ${handle.pgid} 仍存在活跃进程`
       } else {
@@ -6829,10 +6833,12 @@ export class Domain {
         || currentHandle.generation !== handle.generation
         || currentHandle.adapter !== handle.adapter
         || currentHandle.hostSessionId !== handle.hostSessionId
+        || currentHandle.hostTurnId !== handle.hostTurnId
+        || currentHandle.pgid !== handle.pgid
       )) {
         throw new Error('核对期间执行句柄已变更')
       }
-      if (currentHandle && isProcessGroupAlive(currentHandle.pgid)) {
+      if (currentHandle && currentHandle.adapter !== 'memory' && isProcessGroupAlive(currentHandle.pgid)) {
         throw new Error(`工单 ${row.id} 仍未静默（已确认存在活跃执行：进程组 ${currentHandle.pgid} 仍存在活跃进程），禁止释放租约`)
       }
       if (!currentHandle && confirmNoActiveExecution !== true) {
@@ -6868,6 +6874,15 @@ export class Domain {
         this.store.deleteDoc('takeover_migration', row.id)
         this.setManualPause(row.id, false)
         this.withdrawAllAttentions(row, 'withdrawn', false)
+        const extItems = this.getPendingExternalInputs(row.id)
+        if (extItems.some(i => i.status === 'pending' || i.status === 'approved_pending_stop')) {
+          this.savePendingExternalInputs(
+            row.id,
+            extItems.map(i => (i.status === 'pending' || i.status === 'approved_pending_stop'
+              ? { ...i, status: 'rejected' as const, decidedAt: i.decidedAt ?? nowAt }
+              : i)),
+          )
+        }
         for (const child of listActiveChildren(this.store, row.id)) {
           this.control({ opId: key('cascade', opId, child.id, 'cancel'), id: child.id, action: 'cancel' })
         }

@@ -2899,6 +2899,7 @@ export class CoordinatorServer {
     if (req.method !== 'POST') return sendJson(res, 405, { error: '前台操作需要 POST' })
     try {
       const body = asObj(await readJsonBody(req))
+      if (body.confirmNoActiveExecution === true) throw new Error('人工核销请通过 sa_control 或 CLI 执行')
       const surface = parsePoolKey(body.surface, 'surface')
       const clientSessionId = typeof body.clientSessionId === 'string' ? body.clientSessionId.trim() : ''
       if (!clientSessionId || this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) {
@@ -3024,7 +3025,6 @@ export class CoordinatorServer {
         await this.scheduleDispatch()
         return sendJson(res, 200, compactTicketForRouter(started))
       }
-      if (body.confirmNoActiveExecution === true) throw new Error('人工核销请通过 sa_control 或 CLI 执行')
       if (body.action !== 'pause' && body.action !== 'cancel' && body.action !== 'resume') throw new Error('无效前台操作')
       const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId : randomUUID()
       const result = this.domain.control({ opId, id, action: body.action })
@@ -4098,7 +4098,6 @@ export class CoordinatorServer {
             ...(actorChannel ? { actor: actorChannel } : {}),
           })
         } else {
-          this.domain.control({ opId: `${opId}:cancel-intent`, id: ticketId, action: 'cancel' })
           try {
             controlled = await this.domain.reconcile({
               opId,
@@ -4110,7 +4109,8 @@ export class CoordinatorServer {
             })
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error)
-            if (msg.includes('仍未静默')) {
+            if (msg.includes('已确认存在活跃执行')) {
+              this.domain.control({ opId: `${opId}:cancel-intent`, id: ticketId, action: 'cancel' })
               await this.scheduleControls()
               controlled = this.domain.get(ticketId)!
             } else {

@@ -1758,6 +1758,14 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     await this.terminateAssignmentProcesses(handle.assignmentId)
   }
 
+  private async unknownAfterProcessCheck(handle: WorkerHandle, reason: string): Promise<QuiescenceState> {
+    const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId).catch(() => [])
+    if (remainingPids.length > 0) {
+      return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids }
+    }
+    return { quiescent: false, unknown: true, reason }
+  }
+
   private async probeOfflineQuiescence(
     handle: WorkerHandle,
     turnId: string,
@@ -1791,18 +1799,19 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       }
       return unknown(`${fallbackReason}（${evidence.reason}）`)
     } catch {
-      return unknown(fallbackReason)
+      return this.unknownAfterProcessCheck(handle, fallbackReason)
     }
   }
 
   async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
-    const unknown = (reason: string): QuiescenceState => ({ quiescent: false, unknown: true, reason })
     const session = this.sessionsByAssignment.get(handle.assignmentId)
     if (session && (session.ctx.generation !== handle.generation || session.threadId !== handle.hostSessionId)) {
-      return unknown('Codex 会话与当前执行记录不一致')
+      return this.unknownAfterProcessCheck(handle, 'Codex 会话与当前执行记录不一致')
     }
     const turnId = session?.activeTurnId ?? handle.hostTurnId
-    if (!turnId || !handle.hostSessionId) return unknown('缺少 Codex 会话或轮次标识')
+    if (!turnId || !handle.hostSessionId) {
+      return this.unknownAfterProcessCheck(handle, '缺少 Codex 会话或轮次标识')
+    }
     const socket = this.ws
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       return this.probeOfflineQuiescence(handle, turnId, 'Codex 连接不可用，无法确认静默', socket, session)
@@ -1816,43 +1825,45 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       const status = asRecord(thread.status).type
       const turns = Array.isArray(thread.turns) ? thread.turns : []
       const latest = asRecord(turns.at(-1) ?? null)
-      if (thread.id !== handle.hostSessionId) return unknown('Codex 会话归属不符')
+      if (thread.id !== handle.hostSessionId) {
+        return this.unknownAfterProcessCheck(handle, 'Codex 会话归属不符')
+      }
+      const anyInProgress = turns.some(t => asRecord(t).status === 'inProgress')
+      const active = status === 'active' || anyInProgress
+      if (active) {
+        const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId)
+        if (session) {
+          session.turnActive = true
+          session.threadStatus = 'active'
+        }
+        return { quiescent: false, reason: 'Codex 执行轮仍处于运行态', remainingPids }
+      }
       if (status === 'notLoaded') {
-        if (turns.length > 0) {
-          if (latest.id !== turnId) return unknown('Codex 末轮归属不符')
-          if (latest.status === 'inProgress') {
-            const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId)
-            return { quiescent: false, reason: 'Codex 执行轮仍处于运行态', remainingPids }
-          }
+        if (turns.length > 0 && latest.id !== turnId) {
+          return this.unknownAfterProcessCheck(handle, 'Codex 末轮归属不符')
         }
         return this.probeOfflineQuiescence(handle, turnId, 'Codex 线程未加载且缺少离线完结证据', socket, session)
       }
-      if (latest.id !== turnId) return unknown('Codex 末轮归属不符')
-      const active = status === 'active' || latest.status === 'inProgress'
-      if (!active && (status !== 'idle' || !['completed', 'interrupted', 'failed'].includes(String(latest.status)))) {
-        return unknown('Codex 宿主未确认执行轮已结束')
+      if (latest.id !== turnId) {
+        return this.unknownAfterProcessCheck(handle, 'Codex 末轮归属不符')
+      }
+      if (status !== 'idle' || !['completed', 'interrupted', 'failed'].includes(String(latest.status))) {
+        return this.unknownAfterProcessCheck(handle, 'Codex 宿主未确认执行轮已结束')
       }
       const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId)
-      if (this.ws !== socket || socket.readyState !== WebSocket.OPEN || (session && session.activeTurnId !== turnId)) {
-        return unknown('Codex 静默探测期间连接或轮次已变化')
-      }
-      if (session) {
-        session.turnActive = active
-        session.threadStatus = active ? 'active' : 'idle'
-      }
-      if (active) {
-        return {quiescent:false, reason:'Codex 执行轮仍处于运行态', remainingPids}
-      }
-      if (remainingPids.length) {
-        return {quiescent:false, reason:'仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids}
-      }
-      return {quiescent:true, remainingPids:[]}
-    } catch {
-      const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId).catch(() => [])
       if (remainingPids.length > 0) {
         return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids }
       }
-      return unknown('无法核对 Codex 轮次或子进程状态')
+      if (this.ws !== socket || socket.readyState !== WebSocket.OPEN || (session && session.activeTurnId !== turnId)) {
+        return { quiescent: false, unknown: true, reason: 'Codex 静默探测期间连接或轮次已变化' }
+      }
+      if (session) {
+        session.turnActive = false
+        session.threadStatus = 'idle'
+      }
+      return { quiescent: true, remainingPids: [] }
+    } catch {
+      return this.unknownAfterProcessCheck(handle, '无法核对 Codex 轮次或子进程状态')
     }
   }
 

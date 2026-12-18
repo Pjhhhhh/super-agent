@@ -36,6 +36,10 @@ function openVerifiedRolloutTail(threadId: string, home: string): {
     if (!realpathSync(path).startsWith(sessionRoot + sep)) return null
     fd = openSync(path, 'r')
     const stat = fstatSync(fd)
+    if (!stat.isFile()) {
+      closeSync(fd)
+      return null
+    }
     const activeFd = fd
     return {
       fd: activeFd,
@@ -413,6 +417,9 @@ export function readCodexTurnCompletionEvidence(
         }
         if (evType === 'user_message' && targetTerminal !== null) {
           postTerminalUserInput = true
+        }
+        if (evTurnId && evTurnId !== cleanTurnId && targetTerminal !== null) {
+          laterTurnStarted = true
         }
       } else if (event.type === 'response_item' && p) {
         if (p.role === 'user' && (p.type === undefined || p.type === 'message') && targetTerminal !== null) {
