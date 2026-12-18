@@ -2657,11 +2657,12 @@ export class CoordinatorServer {
     tickets: readonly TicketSummaryView[],
     workspace: string,
     sessionChannel?: ChannelContext,
-  ): Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string }> {
+  ): Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string; readonly deferred?: boolean }> {
     const ticketById = new Map(tickets.map(t => [t.id, t]))
     const revisions = this.domain.store.foregroundRevisions()
     const seenIds = new Set<string>()
-    const result: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string }> = []
+    const chanKey = sessionChannel ? `${sessionChannel.surface}:${sessionChannel.clientSessionId}` : null
+    const result: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string; readonly deferred?: boolean }> = []
     for (const pending of this.domain.store.listPendingAttentions()) {
       const projected = this.projectAttentionForView(pending, {
         ticketById,
@@ -2674,6 +2675,10 @@ export class CoordinatorServer {
       const keyId = pending.assignmentId.startsWith('ambiguous-event:') ? pending.assignmentId : pending.id
       if (seenIds.has(keyId)) continue
       seenIds.add(keyId)
+      const resp = pending.response as { deferred?: boolean; deferredChannels?: readonly string[] } | null
+      const deferred = Array.isArray(resp?.deferredChannels)
+        ? resp.deferredChannels.includes('*') || (chanKey !== null && resp.deferredChannels.includes(chanKey))
+        : resp?.deferred === true
       const projectedTicketId = String(projected.ticketId)
       result.push({
         id: String(projected.id),
@@ -2682,6 +2687,7 @@ export class CoordinatorServer {
         kind: String(projected.kind),
         prompt: String(projected.prompt),
         workspace: String(projected.workspace ?? workspace),
+        ...(deferred ? { deferred: true } : {}),
       })
     }
     return result
@@ -3182,8 +3188,12 @@ export class CoordinatorServer {
       bucket.add(row.id)
       bucket.add(row.coreId)
     }
-    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId && candidateSet.has(t.workspace))
+    const allSessionSurfaceTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId)
+    const sessionTickets = allSessionSurfaceTickets.filter(t => candidateSet.has(t.workspace))
     const allActiveSessionTickets = sessionTickets.filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
+    const inFlightCount = sessionTickets.filter(
+      t => !['completed', 'failed', 'cancelled', 'needs_reconcile', 'paused'].includes(t.status),
+    ).length
     const activeTickets = allActiveSessionTickets
       .slice(-6)
       .map(t => ({
@@ -3222,13 +3232,28 @@ export class CoordinatorServer {
       ...candidateWorkspaces.filter(ws => ws !== workspace && heldIdsByWorkspace.has(ws)),
     ]
     const seenSessionAttIds = new Set<string>()
-    const pendingAttentions: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string }> = []
+    const pendingAttentions: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string; readonly deferred?: boolean }> = []
     for (const ws of authorizedSessionWorkspaces) {
       const wsSessionTickets = sessionTickets.filter(t => t.workspace === ws)
       for (const att of this.collectHeartbeatAttentions(wsSessionTickets, ws, { surface, clientSessionId })) {
         if (seenSessionAttIds.has(att.id)) continue
         seenSessionAttIds.add(att.id)
         pendingAttentions.push(att)
+      }
+    }
+    let hasBlockingAttention = pendingAttentions.some(att => att.deferred !== true)
+    if (!hasBlockingAttention) {
+      const extraSessionWorkspaces = [...new Set(
+        allSessionSurfaceTickets
+          .filter(t => isNoWorkspace(t.workspace) === primaryIsNoWorkspace && !authorizedSessionWorkspaces.includes(t.workspace))
+          .map(t => t.workspace),
+      )]
+      for (const ws of extraSessionWorkspaces) {
+        const wsTickets = allSessionSurfaceTickets.filter(t => t.workspace === ws)
+        if (this.collectHeartbeatAttentions(wsTickets, ws, { surface, clientSessionId }).some(att => att.deferred !== true)) {
+          hasBlockingAttention = true
+          break
+        }
       }
     }
     const rolloverTickets = !isNoWorkspace(workspace)
@@ -3310,9 +3335,11 @@ export class CoordinatorServer {
       effectiveMode: resolvedPolicy.effective,
       activeTickets,
       activeTicketsTruncated,
+      inFlightCount,
       recentTerminalTickets,
       recentTerminalTicketsTruncated,
       pendingAttentions,
+      hasBlockingAttention,
       workspaceActiveTickets,
       workspacePendingAttentions,
       deliveredOutbox,

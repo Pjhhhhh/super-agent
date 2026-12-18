@@ -88,6 +88,8 @@ function runHookSubprocess(
     delete env.ANTIGRAVITY_CONVERSATION_ID
     delete env.TERM_PROGRAM
     delete env.SA_WORKER_HOST
+    delete env.SA_ASSIGNMENT_ID
+    delete env.SA_TICKET_ID
     if (extraEnv) {
       for (const [k, v] of Object.entries(extraEnv)) {
         if (v === undefined) delete env[k]
@@ -224,7 +226,7 @@ test('R3-C04-1: 运行中追问遇暂停回退 queued，恢复新一代启动附
         workspace: ws,
         channel: { surface: 'agy-cli', clientSessionId: 'r3-s1' },
         message: '验证运行中追问遇暂停后新一代启动账本',
-        tasks: [{ key: 'k1', title: 'C04 验证任务', instructions: '初始说明', mode: 'live_read', role: 'worker' }],
+        tasks: [{ key: 'k1', title: 'C04 验证工单', instructions: '初始说明', mode: 'live_read', role: 'worker' }],
       })
       await domain.dispatchLaunches(adapters)
       assert.equal(domain.get(t1.id)!.generation, 1)
@@ -279,7 +281,7 @@ test('R3-C04-1: 运行中追问遇暂停回退 queued，恢复新一代启动附
         assignmentId: afterGen2Launch.assignmentId!,
         generation: 2,
         requirementsVersion: afterGen2Launch.requirementsVersion,
-        summary: '已完成初始任务与补充要求',
+        summary: '已完成初始工单与补充要求',
         accepted: true,
         evidence: ['R3_C04_SENTINEL verified'],
       }, adapter)
@@ -301,7 +303,7 @@ test('R3-C04-1: 运行中追问遇暂停回退 queued，恢复新一代启动附
         workspace: ws,
         channel: { surface: 'agy-cli', clientSessionId: 'r3-s1b' },
         message: '验证新一代无 hostTurnId 时禁止复用旧代 hostTurnId',
-        tasks: [{ key: 'k2', title: 'C04 无 turn 任务', instructions: '初始', mode: 'live_read', role: 'worker' }],
+        tasks: [{ key: 'k2', title: 'C04 无 turn 工单', instructions: '初始', mode: 'live_read', role: 'worker' }],
       })
       adapter.turnByGen.set(1, 'turn-old-g1')
       adapter.turnByGen.set(2, undefined)
@@ -353,7 +355,7 @@ test('R3-C04-2: paused 状态追加输入后恢复至新一代并完成，账本
         workspace: ws,
         channel: { surface: 'agy-cli', clientSessionId: 'r3-s2' },
         message: '暂停态追加输入验证',
-        tasks: [{ key: 'k1', title: '暂停态追加任务', instructions: '基础说明', mode: 'live_read', role: 'worker' }],
+        tasks: [{ key: 'k1', title: '暂停态追加工单', instructions: '基础说明', mode: 'live_read', role: 'worker' }],
       })
       await domain.dispatchLaunches(adapters)
       domain.control({ opId: 'r3-c04-p-pause', id: t.id, action: 'pause' })
@@ -544,15 +546,17 @@ test('R3-C04-3: confirmLaunch 保护语义：重复确认、过期代次、停�
 
       domain.follow({ opId: 'r3-c04-g-f-unknown', id: tGuard.id, text: 'GUARD_UNKNOWN' })
       domain.follow({ opId: 'r3-c04-g-f-inflight', id: tGuard.id, text: 'GUARD_INFLIGHT' })
+      domain.follow({ opId: 'r3-c04-g-f-accepted', id: tGuard.id, text: 'GUARD_ACCEPTED' })
       domain.follow({ opId: 'r3-c04-g-f-history', id: tGuard.id, text: 'GUARD_HISTORY' })
       domain.follow({ opId: 'r3-c04-g-f-future', id: tGuard.id, text: 'GUARD_FUTURE' })
       domain.follow({ opId: 'r3-c04-g-f-valid', id: tGuard.id, text: 'GUARD_VALID' })
 
       const rawDeliveries = readStoredDeliveries(domain, tGuard.id)
-      assert.equal(rawDeliveries.length, 5)
+      assert.equal(rawDeliveries.length, 6)
       const patchedDeliveries = rawDeliveries.map(d => {
         if (d.textPreview.includes('GUARD_UNKNOWN')) return { ...d, state: 'unknown' as const, attempts: 2, hostTurnId: 'turn-unk', inFlightAttemptId: 'att-unk' }
         if (d.textPreview.includes('GUARD_INFLIGHT')) return { ...d, state: 'queued' as const, attempts: 1, hostTurnId: 'turn-inf', inFlightAttemptId: 'att-inf' }
+        if (d.textPreview.includes('GUARD_ACCEPTED')) return { ...d, state: 'host_accepted' as const, attempts: 2, hostTurnId: 'turn-acc', generation: 1, inFlightAttemptId: null }
         if (d.textPreview.includes('GUARD_HISTORY')) return { ...d, state: 'in_history' as const, attempts: 3, hostTurnId: 'turn-hist', generation: 1, inFlightAttemptId: null }
         if (d.textPreview.includes('GUARD_FUTURE')) return { ...d, state: 'queued' as const, attempts: 4, hostTurnId: 'turn-fut', generation: 99, inFlightAttemptId: null }
         return d
@@ -585,6 +589,10 @@ test('R3-C04-3: confirmLaunch 保护语义：重复确认、过期代次、停�
       assert.equal(byTag('GUARD_INFLIGHT').state, 'queued')
       assert.equal(byTag('GUARD_INFLIGHT').attempts, 1)
       assert.equal(byTag('GUARD_INFLIGHT').inFlightAttemptId, 'att-inf')
+      assert.equal(byTag('GUARD_ACCEPTED').state, 'host_accepted')
+      assert.equal(byTag('GUARD_ACCEPTED').attempts, 2)
+      assert.equal(byTag('GUARD_ACCEPTED').generation, 1)
+      assert.equal(byTag('GUARD_ACCEPTED').hostTurnId, 'turn-acc')
       assert.equal(byTag('GUARD_HISTORY').state, 'in_history')
       assert.equal(byTag('GUARD_HISTORY').attempts, 3)
       assert.equal(byTag('GUARD_HISTORY').hostTurnId, 'turn-hist')
@@ -672,7 +680,7 @@ test('R3-C10-1: AGY PostToolUse 严格输出空对象，Codex PostToolUse 保持
 
 test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，PreToolUse 严格限定可信 CLI 的 await-outbox', async () => {
   await withTempDir('sa-r3-c10-2-', async dir => {
-    const homeDir = join(dir, "isolated home 'r3'")
+    const homeDir = join(dir, "isolated;home|'r3'>x")
     const ws = join(dir, 'ws')
     mkdirSync(ws, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
@@ -694,16 +702,16 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
     await coord.start()
     try {
       await execFileAsync(process.execPath, [CLI_BIN, 'on', '--home', homeDir])
-      const sessionId = "agy win 'r3'"
+      const sessionId = "agy;win|'r3'>1"
       const env = { SUPER_AGENT_HOME: homeDir }
 
       const preInv = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         {
           conversationId: sessionId,
-          appDataDir: 'antigravity-cli',
+          transcriptPath: join(dir, '.gemini', 'antigravity-cli', 'brain', 's', 'transcript.jsonl'),
           invocationNum: 0,
-          lastUserInput: '请派发一个后台任务',
+          lastUserInput: '请派发一个后台工单',
           workspacePaths: [realWs],
         },
         env,
@@ -724,15 +732,52 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
       }
       const extractedCmd = extractAwaitOutboxCommand(directive)
       assert.ok(extractedCmd.includes(TRUSTED_CLI_REAL))
-      assert.ok(extractedCmd.includes("'agy win '\\''r3'\\'''"))
+      assert.ok(extractedCmd.includes("'agy;win|'\\''r3'\\''>1'"))
       assert.ok(extractedCmd.includes("--surface 'agy-cli'"))
-      assert.ok(extractedCmd.includes("isolated home '\\''r3'\\''"))
+      assert.ok(extractedCmd.includes("isolated;home|'\\''r3'\\''>x"))
+
+      const agyAppPre = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'agy-app-win',
+          artifactDirectoryPath: join(dir, '.gemini', 'antigravity', 'brain', 'agy-app-win'),
+          invocationNum: 0,
+          lastUserInput: '查看当前工作',
+          workspacePaths: [realWs],
+        },
+        env,
+      )
+      assert.equal(agyAppPre.code, 0)
+      const agyAppDir = JSON.parse(agyAppPre.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      assert.ok(agyAppDir.includes("--surface 'agy-app'"), 'antigravity 路径应识别为 agy-app')
+
+      const relHome = '.'
+      const relChild = spawn(process.execPath, [HOOK_BIN, '--host', 'agy', '--event', 'PreInvocation', '--home', relHome], {
+        cwd: homeDir,
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      let relOut = ''
+      relChild.stdout.setEncoding('utf8')
+      relChild.stdout.on('data', chunk => { relOut += chunk })
+      relChild.stdin.end(JSON.stringify({
+        conversationId: 'rel-home-win',
+        transcriptPath: join(dir, '.gemini', 'antigravity-cli', 'brain', 'rel', 'transcript.jsonl'),
+        invocationNum: 0,
+        lastUserInput: '验证相对 home 归一化',
+        workspacePaths: [realWs],
+      }))
+      const relCode = await new Promise<number | null>(r => relChild.on('close', r))
+      assert.equal(relCode, 0)
+      const relCmd = extractAwaitOutboxCommand(JSON.parse(relOut).injectSteps?.[0]?.systemMessage?.systemMessage ?? '')
+      assert.ok(relCmd.includes(`--home '${realpathSync(homeDir).replaceAll("'", "'\\''")}'`), '相对 --home 必须规范化为绝对路径')
 
       const checkPreTool = async (cmdLine: string) => {
         const res = await runHookSubprocess(
           ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
           {
             conversationId: sessionId,
+            transcriptPath: join(dir, '.gemini', 'antigravity-cli', 'brain', 's', 'transcript.jsonl'),
             toolCall: { name: 'run_command', args: { CommandLine: cmdLine } },
             workspacePaths: [realWs],
           },
@@ -742,7 +787,7 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
         return JSON.parse(res.stdout) as { decision?: string; reason?: string }
       }
 
-      assert.equal((await checkPreTool(extractedCmd)).decision, 'allow', 'PreInvocation 生成的监听命令必须放行')
+      assert.equal((await checkPreTool(extractedCmd)).decision, 'allow', '含特殊字符的 PreInvocation 监听命令必须放行')
       assert.equal(
         (await checkPreTool(`node '${TRUSTED_CLI_REAL}' await-outbox --session 's1' --surface 'agy-cli' --home '${homeDir.replaceAll("'", "'\\''")}' --timeout 10`)).decision,
         'allow',
@@ -760,6 +805,13 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
         `node '${fakeScript}' await-outbox --session 's1'`,
         `'${fakeScript}' await-outbox --session 's1'`,
         `'${fakeNode}' '${TRUSTED_CLI_REAL}' await-outbox --session 's1'`,
+        `PATH='${fakeDir}' node '${TRUSTED_CLI_REAL}' await-outbox --session 's1'`,
+        `NODE_OPTIONS='-r ${fakeScript}' node '${TRUSTED_CLI_REAL}' await-outbox --session 's1'`,
+        `UNTRUSTED_ENV=1 node '${TRUSTED_CLI_REAL}' await-outbox --session 's1'`,
+        `node '${TRUSTED_CLI_REAL}' await-outbox --session=s1&touch '${join(dir, 'pwned')}'`,
+        `node '${TRUSTED_CLI_REAL}' await-outbox --session=<(echo x)`,
+        `node '${TRUSTED_CLI_REAL}' await-outbox --session=>(echo x)`,
+        `node '${TRUSTED_CLI_REAL}' await-outbox --session==(echo x)`,
         `node '${TRUSTED_CLI_REAL}' submit --workspace '${realWs}'`,
         `node '${TRUSTED_CLI_REAL}' cancel T-01`,
         `node '${TRUSTED_CLI_REAL}' on --home '${homeDir.replaceAll("'", "'\\''")}'`,
@@ -812,7 +864,7 @@ test('R3-C10-3: AGY Stop 单次补挂条件全矩阵与真实 await-outbox 联�
         workspace: realWs,
         channel: { surface: 'agy-cli', clientSessionId: sessionId },
         message: '验证 Stop 补挂与真实 await-outbox 唤醒',
-        tasks: [{ key: 'k1', title: 'Stop 补挂验证任务', instructions: '只读核查', mode: 'live_read', role: 'worker' }],
+        tasks: [{ key: 'k1', title: 'Stop 补挂验证工单', instructions: '只读核查', mode: 'live_read', role: 'worker' }],
       })
       await coord.runDispatchTick()
       assert.equal(coord.domain.get(ticket.id)!.status, 'running')
@@ -1011,6 +1063,116 @@ test('R3-C10-3: AGY Stop 单次补挂条件全矩阵与真实 await-outbox 联�
         terminationReason: 'NO_TOOL_CALL',
       })
       assert.equal(completedStop.decision, '', '全部工单终态后 Stop 必须放行停止')
+
+      const truncSession = 'agy-stop-trunc'
+      const [runningOld] = coord.domain.submit({
+        opId: 'r3-c10-trunc-run',
+        workspace: realWs,
+        channel: { surface: 'agy-cli', clientSessionId: truncSession },
+        message: '验证超过 6 张暂停工单后仍能识别更早的在途工单',
+        tasks: [{ key: 'k1', title: '更早在途工单', instructions: '运行中', mode: 'live_read', role: 'worker' }],
+      })
+      await coord.runDispatchTick()
+      for (let i = 0; i < 6; i += 1) {
+        const [p] = coord.domain.submit({
+          opId: `r3-c10-trunc-p-${i}`,
+          workspace: realWs,
+          channel: { surface: 'agy-cli', clientSessionId: truncSession },
+          message: `暂停工单 ${i}`,
+          tasks: [{ key: `p${i}`, title: `暂停工单 ${i}`, instructions: '暂停', mode: 'live_read', role: 'worker' }],
+        })
+        coord.domain.control({ opId: `r3-c10-trunc-pause-${i}`, id: p.id, action: 'pause' })
+      }
+      const truncStop = await runStop({
+        conversationId: truncSession,
+        workspacePaths: [realWs],
+        fullyIdle: true,
+        continuationActive: false,
+        terminationReason: 'NO_TOOL_CALL',
+      })
+      assert.equal(truncStop.decision, 'continue', '6 张较新暂停工单截断 activeTickets 时不得漏掉更早在途工单')
+
+      const ambigSession = 'agy-stop-ambig'
+      const [amb1, amb2] = coord.domain.submit({
+        opId: 'r3-c10-ambig-submit',
+        workspace: realWs,
+        channel: { surface: 'agy-cli', clientSessionId: ambigSession },
+        message: '多义事件暂缓后 Stop 补挂验证',
+        tasks: [
+          { key: 'a1', title: '多义候选一', instructions: '候选一', mode: 'live_read', role: 'worker' },
+          { key: 'a2', title: '多义候选二', instructions: '候选二', mode: 'live_read', role: 'worker' },
+        ],
+      })
+      coord.domain.subscribeThread({ opId: 'r3-c10-sub-1', ticketId: amb1.id, thread: 'gh:org/repo#99' })
+      coord.domain.subscribeThread({ opId: 'r3-c10-sub-2', ticketId: amb2.id, thread: 'gh:org/repo#99' })
+      await coord.runDispatchTick()
+      assert.ok(amb1.id && amb2.id)
+      coord.domain.ingestEvent({
+        opId: 'evt-r3-ambig-1',
+        workspace: realWs,
+        source: 'github',
+        thread: 'gh:org/repo#99',
+        text: '请确认这条消息归属哪张工单',
+        human: true,
+        requireUniqueSubscription: true,
+      })
+      const ambAtt = coord.domain.store.listPendingAttentions().find(a => a.assignmentId.startsWith('ambiguous-event:'))!
+      assert.ok(ambAtt)
+      const ambBeforeDefer = await runStop({
+        conversationId: ambigSession,
+        workspacePaths: [realWs],
+        fullyIdle: true,
+        continuationActive: false,
+        terminationReason: 'NO_TOOL_CALL',
+      })
+      assert.equal(ambBeforeDefer.decision, '', '未暂缓的多义 Attention 存在时 Stop 必须放行')
+
+      coord.domain.resolveAttention({
+        opId: 'r3-c10-ambig-defer',
+        attentionId: ambAtt.id,
+        defer: true,
+        callerChannel: { surface: 'agy-cli', clientSessionId: ambigSession },
+      })
+      const ambAfterDefer = await runStop({
+        conversationId: ambigSession,
+        workspacePaths: [realWs],
+        fullyIdle: true,
+        continuationActive: false,
+        terminationReason: 'NO_TOOL_CALL',
+      })
+      assert.equal(ambAfterDefer.decision, 'continue', '当前窗口已暂缓的多义 Attention 不得误抑制 Stop 补挂')
+
+      const wsB = join(dir, 'ws-b')
+      mkdirSync(wsB, { recursive: true })
+      const realWsB = realpathSync(wsB)
+      const [otherWsTicket] = coord.domain.submit({
+        opId: 'r3-c10-cross-ws-att',
+        workspace: realWsB,
+        channel: { surface: 'agy-cli', clientSessionId: truncSession },
+        message: '同会话另一目录挂起 Attention',
+        tasks: [{ key: 'b1', title: '跨目录工单', instructions: '提问', mode: 'live_read', role: 'worker' }],
+      })
+      await coord.runDispatchTick()
+      const otherView = coord.domain.get(otherWsTicket.id)!
+      const otherToken = readFileSync(
+        coord.domain.workerTokenPathFor(otherWsTicket.id, otherView.assignmentId!, otherView.generation),
+        'utf8',
+      ).trim()
+      await mcpPost(coord.port, otherToken, '/mcp/worker', {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'sa_worker_attention', arguments: { prompt: '跨目录待确认问题', options: ['确认'] } },
+      })
+      const crossWsAttStop = await runStop({
+        conversationId: truncSession,
+        workspacePaths: [realWs],
+        fullyIdle: true,
+        continuationActive: false,
+        terminationReason: 'NO_TOOL_CALL',
+      })
+      assert.equal(crossWsAttStop.decision, '', '同会话另一目录存在未暂缓 Attention 时 Stop 必须放行以避免立即唤醒空转')
+      assert.ok(runningOld.id)
     } finally {
       await coord.stop()
     }

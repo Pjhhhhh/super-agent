@@ -2838,8 +2838,7 @@ export class Domain {
           if (!input) continue
           const prev = deliveryById.get(id)
           if (prev) {
-            if (prev.state === 'unknown' || Boolean(prev.inFlightAttemptId)) continue
-            if (prev.state !== 'queued') continue
+            if (prev.state !== 'queued' || Boolean(prev.inFlightAttemptId)) continue
             if (typeof prev.generation === 'number' && prev.generation > generation) continue
           }
           deliverableInputs.push(input)

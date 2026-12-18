@@ -63,6 +63,8 @@ const WORKER_MARKERS = ['[Super Agent Worker Assignment]', '[Super Agent Worker 
 const TERMINAL_OR_PAUSED = new Set(['completed', 'failed', 'cancelled', 'needs_reconcile', 'paused'])
 const AWAIT_OUTBOX_VALUE_FLAGS = new Set(['--session', '--surface', '--home', '--workspace', '--ticket', '--timeout'])
 const AWAIT_OUTBOX_BOOL_FLAGS = new Set(['--no-workspace'])
+const ALLOWED_AWAIT_OUTBOX_ENV_NAMES = new Set(['SUPER_AGENT_HOME', 'SA_DISABLE_NOTIFICATIONS'])
+const DANGEROUS_ENV_NAME = /^(?:PATH|NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|IFS|LD_.*|DYLD_.*)$/
 const TRUSTED_CLI_SCRIPT = (() => {
   const raw = fileURLToPath(new URL('./super-agent.mjs', import.meta.url))
   try { return realpathSync(raw) } catch { return resolve(raw) }
@@ -115,7 +117,7 @@ function parseArgs(argv) {
 }
 
 function resolveHomeDir(override) {
-  return override || process.env.SUPER_AGENT_HOME?.trim() || join(homedir(), '.local', 'state', 'super-agent')
+  return resolve(override || process.env.SUPER_AGENT_HOME?.trim() || join(homedir(), '.local', 'state', 'super-agent'))
 }
 
 function resolveSocketDir(homeDir) {
@@ -401,54 +403,120 @@ function buildAwaitOutboxCommand({ surface, sessionId, homeDir }) {
   return `${shellQuote(TRUSTED_NODE_PATH)} ${shellQuote(TRUSTED_CLI_SCRIPT)} await-outbox --session ${shellQuote(sessionId)} --surface ${shellQuote(surface)} --home ${shellQuote(homeDir)}`
 }
 
-function tokenizeShellSegment(seg) {
-  const tokens = []
+function parseShellSegments(commandLine) {
+  const segments = []
+  let curSeg = []
   let cur = ''
   let inToken = false
   let quote = ''
-  for (let i = 0; i < seg.length; i += 1) {
-    const ch = seg[i]
-    if (!quote) {
-      if (/\s/.test(ch)) {
-        if (inToken) {
-          tokens.push(cur)
-          cur = ''
-          inToken = false
-        }
-        continue
-      }
-      inToken = true
-      if (ch === "'" || ch === '"') {
-        quote = ch
-        continue
-      }
-      if (ch === '\\') {
-        if (i + 1 >= seg.length) return null
-        cur += seg[++i]
-        continue
-      }
-      cur += ch
-    } else if (quote === "'") {
+  const flushToken = () => {
+    if (!inToken) return
+    curSeg.push(cur)
+    cur = ''
+    inToken = false
+  }
+  const flushSegment = () => {
+    flushToken()
+    if (curSeg.length > 0) {
+      segments.push(curSeg)
+      curSeg = []
+    }
+  }
+  for (let i = 0; i < commandLine.length; i += 1) {
+    const ch = commandLine[i]
+    if (ch === '\n' || ch === '\r') return null
+    if (quote === "'") {
       if (ch === "'") {
         quote = ''
         continue
       }
       cur += ch
-    } else {
+      continue
+    }
+    if (quote === '"') {
       if (ch === '"') {
         quote = ''
         continue
       }
-      if (ch === '\\' && i + 1 < seg.length && ['"', '\\', '$', '`'].includes(seg[i + 1])) {
-        cur += seg[++i]
+      if (ch === '`') return null
+      if (ch === '$' && commandLine[i + 1] === '(') return null
+      if (ch === '\\' && i + 1 < commandLine.length && ['"', '\\', '$', '`'].includes(commandLine[i + 1])) {
+        cur += commandLine[++i]
         continue
       }
       cur += ch
+      continue
     }
+    if (/\s/.test(ch)) {
+      flushToken()
+      continue
+    }
+    if (ch === '`' || ((ch === '$' || ch === '<' || ch === '>' || ch === '=') && commandLine[i + 1] === '(')) {
+      return null
+    }
+    if (ch === ';') {
+      flushSegment()
+      continue
+    }
+    if (ch === '|') {
+      if (commandLine[i + 1] === '|') i += 1
+      flushSegment()
+      continue
+    }
+    if (ch === '&') {
+      if (commandLine[i + 1] === '&') {
+        i += 1
+        flushSegment()
+        continue
+      }
+      return null
+    }
+    if (ch === '<') return null
+    if (ch === '>') {
+      if (inToken && /^\d+$/.test(cur)) {
+        cur = ''
+        inToken = false
+      } else {
+        flushToken()
+      }
+      const isAppend = commandLine[i + 1] === '>'
+      if (isAppend) i += 1
+      if (!isAppend && commandLine[i + 1] === '&') {
+        let j = i + 2
+        while (j < commandLine.length && /\d/.test(commandLine[j])) j += 1
+        const nextCh = commandLine[j]
+        if (j === i + 2 || (nextCh !== undefined && !/[\s;|&]/.test(nextCh))) return null
+        i = j - 1
+        continue
+      }
+      let j = i + 1
+      while (j < commandLine.length && /[ \t]/.test(commandLine[j])) j += 1
+      const target = '/dev/null'
+      const endPos = j + target.length
+      const nextCh = commandLine[endPos]
+      if (commandLine.slice(j, endPos) !== target || (nextCh !== undefined && !/[\s;|&]/.test(nextCh))) {
+        return null
+      }
+      i = endPos - 1
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      inToken = true
+      quote = ch
+      continue
+    }
+    if (ch === '\\') {
+      if (i + 1 >= commandLine.length) return null
+      inToken = true
+      cur += commandLine[++i]
+      continue
+    }
+    inToken = true
+    cur += ch
   }
   if (quote) return null
-  if (inToken) tokens.push(cur)
-  return tokens
+  flushSegment()
+  return segments
 }
 
 function hasValidAwaitOutboxArgs(args) {
@@ -468,6 +536,10 @@ function hasValidAwaitOutboxArgs(args) {
 }
 
 function isTrustedAwaitOutboxSegment(tokens, idx, baseDir) {
+  for (let k = 0; k < idx; k += 1) {
+    const eqIdx = tokens[k].indexOf('=')
+    if (eqIdx <= 0 || !ALLOWED_AWAIT_OUTBOX_ENV_NAMES.has(tokens[k].slice(0, eqIdx))) return false
+  }
   const cmdRaw = tokens[idx]
   if (!cmdRaw) return false
   const isNodeBinary = cmdRaw === 'node' || canonicalizePath(cmdRaw, baseDir) === TRUSTED_NODE_BIN
@@ -488,19 +560,15 @@ function isTrustedAwaitOutboxSegment(tokens, idx, baseDir) {
 function isReadOnlyShell(commandLine, baseDir = process.cwd()) {
   const trimmed = commandLine.trim()
   if (!trimmed) return true
-  if (trimmed.includes('$(') || trimmed.includes('`') || trimmed.includes('\n')) return false
-  const segments = trimmed.split(/(?:\s*&&\s*|\s*\|\|\s*|\s*;\s*|\s*\|\s*)/)
-  for (const segRaw of segments) {
-    const seg = segRaw.trim()
-    if (!seg) continue
-    if (/(^|[^0-9&])>>?/.test(seg)) {
-      const cleaned = seg.replace(/(?:\d*>>?\s*\/dev\/null|\d*>&\d+)/g, '')
-      if (/(^|[^0-9&])>>?/.test(cleaned)) return false
-    }
-    const tokens = tokenizeShellSegment(seg)
-    if (!tokens) return false
+  const segments = parseShellSegments(trimmed)
+  if (!segments) return false
+  for (const tokens of segments) {
     let idx = 0
-    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+      const envName = tokens[idx].slice(0, tokens[idx].indexOf('='))
+      if (DANGEROUS_ENV_NAME.test(envName)) return false
+      idx++
+    }
     const cmdRaw = tokens[idx]
     if (!cmdRaw) continue
     if (isTrustedAwaitOutboxSegment(tokens, idx, baseDir)) continue
@@ -936,20 +1004,24 @@ async function runHook() {
       const normalStop = !hasStopError && (!termReason || termReason === 'NO_TOOL_CALL')
       const inFlightTickets = (Array.isArray(hb?.activeTickets) ? hb.activeTickets : [])
         .filter(t => !TERMINAL_OR_PAUSED.has(String(t?.status ?? '')))
+      const inFlightCount = typeof hb?.inFlightCount === 'number' ? hb.inFlightCount : inFlightTickets.length
       const pendingAttentions = Array.isArray(hb?.pendingAttentions) ? hb.pendingAttentions : []
+      const hasBlockingAttention = typeof hb?.hasBlockingAttention === 'boolean'
+        ? hb.hasBlockingAttention
+        : pendingAttentions.some(a => a?.deferred !== true)
       if (
         hb
         && !hb.isWorker
         && input.fullyIdle === true
         && input.continuationActive !== true
         && normalStop
-        && inFlightTickets.length > 0
-        && pendingAttentions.length === 0
+        && inFlightCount > 0
+        && !hasBlockingAttention
       ) {
         const awaitCmd = buildAwaitOutboxCommand({ surface, sessionId, homeDir })
         return formatHostOutput(host, event, {
           continueStop: true,
-          reason: `[Super Agent 后台监听补挂] 当前窗口仍有 ${inFlightTickets.length} 项在途工作且后台已空闲。请仅调用一次后台 run_command（WaitMsBeforeAsync: 500）启动监听：${awaitCmd}，随后立即结束本轮归还前台输入权，禁止重复派单、调用 sa_wait 或执行其他操作。`,
+          reason: `[Super Agent 后台监听补挂] 当前窗口仍有 ${inFlightCount} 项在途工作且后台已空闲。请仅调用一次后台 run_command（WaitMsBeforeAsync: 500）启动监听：${awaitCmd}，随后立即结束本轮归还前台输入权，禁止重复派单、调用 sa_wait 或执行其他操作。`,
         })
       }
     }
