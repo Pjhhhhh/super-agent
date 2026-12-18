@@ -38,6 +38,8 @@ import {
   subtractTokenUsage,
   type AccessMode,
   type AdapterKind,
+  type AutoRouteDecisionMode,
+  type AutoRouteMode,
   type AutoRoutePolicy,
   type ChannelContext,
   type ControlAction,
@@ -60,6 +62,13 @@ import {
   type WorkerHandle,
 } from './contracts.ts'
 import { Domain, ReconcileError, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
+import {
+  createConsistencyBackup,
+  inspectExistingSqliteStartupSha,
+  listBackups,
+  type BackupConfigFileInput,
+  type BackupMetadata,
+} from './backup.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
 import { OutboxRelay, type DesktopNotificationEvent, type HeartbeatOutboxItem } from './outbox-relay.ts'
 import { sanitizeCompactSummary } from './privacy-guard.ts'
@@ -153,6 +162,7 @@ export interface CoordinatorServerOptions {
   readonly sourcePollFetcher?: SourcePollFetcher
   readonly notificationsEnabled?: boolean
   readonly desktopNotifier?: (event: DesktopNotificationEvent) => void
+  readonly gitShaOverride?: string
 }
 
 const RECENT_OUTBOX_LIMIT = 20
@@ -781,6 +791,13 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
   })
 }
 
+class AdminBackupAbortError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'AdminBackupAbortError'
+  }
+}
+
 export class CoordinatorServer {
   readonly paths: SuperAgentPaths
   readonly domain: Domain
@@ -820,11 +837,16 @@ export class CoordinatorServer {
   private boundPort = 0
   private ownsDaemonInfo = false
   private readonly buildInfo: DaemonBuildInfo
+  private readonly clockFn: () => string
 
   constructor(options: CoordinatorServerOptions = {}) {
     this.paths = options.paths ?? resolvePaths()
     ensurePaths(this.paths)
-    this.buildInfo = computeDaemonBuildInfo(ROUTER_TOOLS.map(t => t.name), new Date().toISOString())
+    this.clockFn = options.clock ?? (() => new Date().toISOString())
+    const computedBuildInfo = computeDaemonBuildInfo(ROUTER_TOOLS.map(t => t.name), this.clockFn())
+    this.buildInfo = options.gitShaOverride?.trim()
+      ? { ...computedBuildInfo, gitSha: options.gitShaOverride.trim() }
+      : computedBuildInfo
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
     this.adminToken = loadOrCreateAdminToken(this.paths.adminTokenPath, this.authToken)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath())
@@ -865,6 +887,18 @@ export class CoordinatorServer {
     const initialPort = options.port ?? settings.listenPort ?? 0
     const workspaces = new WorkspaceManager({paths:this.paths})
     const forge = new ForgeChannel({settings, workspaceManager:workspaces})
+    const currentGitSha = this.buildInfo.gitSha ?? 'unknown'
+    const preOpenSqlite = inspectExistingSqliteStartupSha(this.paths.dbPath)
+    if (preOpenSqlite.nonEmpty && preOpenSqlite.recordedGitSha !== currentGitSha) {
+      createConsistencyBackup({
+        backupsDir: this.paths.backupsDir,
+        reason: 'upgrade',
+        gitSha: currentGitSha,
+        dbPath: this.paths.dbPath,
+        configFiles: this.collectStateBackupConfigFiles(),
+        now: this.clockFn,
+      })
+    }
     this.domain = new Domain({
       dbPath: this.paths.dbPath,
       settings,
@@ -937,6 +971,12 @@ export class CoordinatorServer {
       onWorkerHandleSaved: handle => this.syncWorkerSessionsMirror(handle),
       onGenerationEnded: (assignmentId, generation) => this.revokeWorkerToken(assignmentId, generation),
     })
+    if (this.paths.dbPath !== ':memory:') {
+      this.domain.store.saveDoc('runtime_meta', 'startup_git_sha', {
+        gitSha: currentGitSha,
+        updatedAt: this.clockFn(),
+      })
+    }
     for (const adapter of Object.values(this.adapters)) {
       if (adapter) this.bindAgyCliVerifyingCheck(adapter)
     }
@@ -1310,15 +1350,57 @@ export class CoordinatorServer {
     this.assignmentTokenIndex.set(this.assignmentKey(ctx.assignmentId, ctx.generation), tokenHash)
   }
 
+  private collectStateBackupConfigFiles(): BackupConfigFileInput[] {
+    const files: BackupConfigFileInput[] = []
+    if (existsSync(this.paths.autoRoutePolicyPath)) {
+      files.push({ name: 'auto-route-policy.json', sourcePath: this.paths.autoRoutePolicyPath })
+    }
+    return files
+  }
+
+  private createStateBackup(reason: string): BackupMetadata {
+    return createConsistencyBackup({
+      backupsDir: this.paths.backupsDir,
+      reason,
+      gitSha: this.buildInfo.gitSha ?? 'unknown',
+      db: this.domain.db,
+      configFiles: this.collectStateBackupConfigFiles(),
+      now: this.clockFn,
+    })
+  }
+
+  private applyAutoRoutePolicyPatch(patch: {
+    defaultMode?: AutoRouteDecisionMode
+    surface?: PoolKey
+    mode?: AutoRouteMode
+    resetSurfaces?: boolean
+  }): { readonly policy: AutoRoutePolicy; readonly backup: BackupMetadata } {
+    const backup = this.createStateBackup('policy-change')
+    const next = this.domain.setAutoRoutePolicy(patch)
+    this.syncAutoRoutePolicyMirror()
+    this.notifyChange('policy.updated', { policy: next })
+    return { policy: next, backup }
+  }
+
   private revokeWorkerToken(assignmentId: string, generation: number): void {
     const keyStr = this.assignmentKey(assignmentId, generation)
     const tokenHash = this.assignmentTokenIndex.get(keyStr)
-    if (!tokenHash) return
-    const record = this.workerTokens.get(tokenHash)
-    this.workerTokens.delete(tokenHash)
-    this.assignmentTokenIndex.delete(keyStr)
+    const record = tokenHash ? this.workerTokens.get(tokenHash) : undefined
+    if (tokenHash) {
+      this.workerTokens.delete(tokenHash)
+      this.assignmentTokenIndex.delete(keyStr)
+    }
     if (record) {
       try { unlinkSync(record.tokenPath) } catch {}
+    }
+    const suffix = `-${assignmentId}-g${generation}.token`
+    if (existsSync(this.paths.workerTokenDir)) {
+      for (const entry of readdirSync(this.paths.workerTokenDir)) {
+        if (!entry.endsWith(suffix)) continue
+        const ticketPart = entry.slice(0, entry.length - suffix.length)
+        if (!/^T-\d+$/.test(ticketPart)) continue
+        try { unlinkSync(join(this.paths.workerTokenDir, entry)) } catch {}
+      }
     }
   }
 
@@ -1401,6 +1483,7 @@ export class CoordinatorServer {
       existsSync(this.paths.autoRoutePolicyPath)
       && (diskPolicy.version > dbPolicy.version || diskPolicy.updatedAt > dbPolicy.updatedAt)
     ) {
+      this.createStateBackup('policy-change')
       let current = this.domain.setAutoRoutePolicy({
         defaultMode: diskPolicy.defaultMode,
         resetSurfaces: true,
@@ -1916,6 +1999,10 @@ export class CoordinatorServer {
       await this.handleAdminReconcileCancel(req, res)
       return
     }
+    if (urlPath === '/backup') {
+      await this.handleBackupEndpoint(req, res)
+      return
+    }
     if (urlPath === '/router/foreground') return this.handleForeground(req, res)
     if (urlPath === '/router/heartbeat') {
       await this.handleRouterHeartbeat(req, res)
@@ -2134,6 +2221,7 @@ export class CoordinatorServer {
         throw new ReconcileError('precondition_failed', null, `工单 ${existing.id} 当前状态为 ${existing.status}，仅 needs_reconcile 状态允许使用 confirmNoActiveExecution`)
       }
 
+      let backup: BackupMetadata | null = null
       const controlled = await this.domain.reconcile({
         opId,
         id: ticketId,
@@ -2148,16 +2236,74 @@ export class CoordinatorServer {
         ...(expectedWorkspace !== undefined ? { expectedWorkspace } : {}),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
         ...(reason !== undefined ? { reason } : {}),
+        beforeCommit: () => {
+          try {
+            backup = this.createStateBackup('admin-reconcile-cancel')
+          } catch (error) {
+            throw new AdminBackupAbortError(
+              `核销前自动备份失败，已中止核销: ${error instanceof Error ? error.message : String(error)}`,
+            )
+          }
+        },
       })
       const dispatch = await this.scheduleControls()
       this.syncLegacyAgyAppDrainAdapter()
       const ticket = this.domain.get(controlled.id) ?? controlled
       this.notifyChange('ticket.controlled', { ticket, dispatch })
       const audit = this.domain.getReconcileAudit(ticket.id).at(-1) ?? null
-      sendJson(res, 200, { ticket: compactTicketForRouter(ticket), dispatch, audit })
+      sendJson(res, 200, { ticket: compactTicketForRouter(ticket), dispatch, audit, ...(backup ? { backup } : {}) })
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
-      sendJson(res, error instanceof ReconcileError ? 409 : 400, { error: msg })
+      const statusCode = error instanceof AdminBackupAbortError
+        ? 500
+        : (error instanceof ReconcileError ? 409 : 400)
+      sendJson(res, statusCode, { error: msg })
+    }
+  }
+
+  private async handleBackupEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.headers.origin !== undefined) {
+      sendJson(res, 403, { error: '备份端点禁止携带 Origin 头的浏览器或面板跨源请求' })
+      return
+    }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: '备份端点仅接受 POST' })
+      return
+    }
+    if (!this.verifyRouterAuth(req, res)) return
+    if (this.stopped) {
+      sendJson(res, 503, { error: 'Coordinator 正在停机' })
+      return
+    }
+    let body: Record<string, unknown>
+    try {
+      body = asObj(await readJsonBody(req))
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    if (body.list !== undefined && typeof body.list !== 'boolean') {
+      sendJson(res, 400, { error: 'list 必须为布尔值' })
+      return
+    }
+    if (body.reason !== undefined && (typeof body.reason !== 'string' || !body.reason.trim())) {
+      sendJson(res, 400, { error: 'reason 必须为非空字符串' })
+      return
+    }
+    if (body.list === true && body.reason !== undefined) {
+      sendJson(res, 400, { error: 'list 与 reason 不能同时指定' })
+      return
+    }
+    try {
+      if (body.list === true) {
+        sendJson(res, 200, { ok: true, backups: listBackups(this.paths.backupsDir) })
+        return
+      }
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : 'manual'
+      const backup = this.createStateBackup(reason)
+      sendJson(res, 200, backup)
+    } catch (error) {
+      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
     }
   }
 
@@ -3613,18 +3759,28 @@ export class CoordinatorServer {
       return
     }
     const obj = asObj(body)
+    let patch: {
+      defaultMode?: AutoRouteDecisionMode
+      surface?: PoolKey
+      mode?: AutoRouteMode
+      resetSurfaces?: boolean
+    }
     try {
-      const next = this.domain.setAutoRoutePolicy({
+      patch = {
         ...(obj.defaultMode !== undefined ? { defaultMode: parseAutoRouteDecisionMode(obj.defaultMode) } : {}),
         ...(obj.surface !== undefined ? { surface: parsePoolKey(obj.surface, 'surface') } : {}),
         ...(obj.mode !== undefined ? { mode: parseAutoRouteMode(obj.mode) } : {}),
         ...(typeof obj.resetSurfaces === 'boolean' ? { resetSurfaces: obj.resetSurfaces } : {}),
-      })
-      this.syncAutoRoutePolicyMirror()
-      this.notifyChange('policy.updated', { policy: next })
-      sendJson(res, 200, { policy: next })
+      }
     } catch (error) {
       sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    try {
+      const { policy: next, backup } = this.applyAutoRoutePolicyPatch(patch)
+      sendJson(res, 200, { policy: next, backup })
+    } catch (error) {
+      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
     }
   }
 
@@ -3725,17 +3881,16 @@ export class CoordinatorServer {
     if (name === 'sa_policy') {
       const action = typeof args.action === 'string' ? args.action : 'get'
       if (action === 'set') {
-        const next = this.domain.setAutoRoutePolicy({
+        const patch = {
           ...(args.defaultMode !== undefined ? { defaultMode: parseAutoRouteDecisionMode(args.defaultMode) } : {}),
           ...(args.surface !== undefined ? { surface: parsePoolKey(args.surface, 'surface') } : {}),
           ...(args.mode !== undefined ? { mode: parseAutoRouteMode(args.mode) } : {}),
           ...(typeof args.resetSurfaces === 'boolean' ? { resetSurfaces: args.resetSurfaces } : {}),
-        })
-        this.syncAutoRoutePolicyMirror()
-        this.notifyChange('policy.updated', { policy: next })
+        }
+        const { policy: next, backup } = this.applyAutoRoutePolicyPatch(patch)
         return {
-          content: [{ type: 'text', text: JSON.stringify({ policy: next }) }],
-          structuredContent: { policy: next },
+          content: [{ type: 'text', text: JSON.stringify({ policy: next, backup }) }],
+          structuredContent: { policy: next, backup },
         }
       }
       const policy = this.domain.getAutoRoutePolicy()

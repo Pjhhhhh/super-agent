@@ -98,6 +98,7 @@ export interface AllocatedWorktree {
   readonly worktreePath: string
   readonly branchName: string
   readonly baseRef: string
+  readonly baseCommit?: string
   readonly ticketId: string
   readonly generation: number
 }
@@ -110,6 +111,14 @@ export interface CleanupWorktreeOptions {
   readonly branchName?: string
 }
 
+export interface ReclaimCancelledWorktreeInput {
+  readonly tree: AllocatedWorktree
+  readonly ticketId: string
+  readonly repoCommonDir: string
+  readonly expectedGeneration?: number
+  readonly maxGeneration?: number
+}
+
 export interface WorktreeCleanupResult {
   readonly removed: boolean
   readonly preserved: boolean
@@ -117,6 +126,8 @@ export interface WorktreeCleanupResult {
   readonly reason: string
   readonly worktreePath: string
   readonly repoCommonDir?: string
+  readonly branchDeleted?: boolean
+  readonly branchDeleteError?: string
 }
 
 export interface WorkspaceManagerOptions {
@@ -464,6 +475,10 @@ export class WorkspaceManager {
     if (!baseCheck.ok) {
       throw new Error(`无法解析基线提交 ${baseRef}，请确保仓库已有至少一次提交: ${baseCheck.message}`)
     }
+    const baseCommit = baseCheck.stdout.trim()
+    if (!/^[0-9a-f]{40,64}$/i.test(baseCommit)) {
+      throw new Error(`解析基线提交 SHA 无效: ${baseCommit}`)
+    }
 
     let branchName: string
     if (options.branchName !== undefined) {
@@ -499,7 +514,7 @@ export class WorkspaceManager {
       '-b',
       branchName,
       targetPath,
-      baseRef,
+      baseCommit,
     ])
     if (!addResult.ok) {
       throw new Error(`创建 git worktree 失败: ${addResult.message}`)
@@ -511,6 +526,7 @@ export class WorkspaceManager {
       worktreePath: normalizedWorktreePath,
       branchName,
       baseRef,
+      baseCommit,
       ticketId,
       generation: options.generation,
     }
@@ -607,18 +623,234 @@ export class WorkspaceManager {
 
     this.tryExecGit(['--git-dir', inspection.repoCommonDir, 'worktree', 'prune'])
 
+    let branchDeleted: boolean | undefined
+    let branchDeleteError: string | undefined
     if (options.deleteBranch && detectedBranch) {
-      const flag = outcome === 'cancelled' ? '-D' : '-d'
-      this.tryExecGit(['--git-dir', inspection.repoCommonDir, 'branch', flag, detectedBranch])
+      const delRes = this.tryExecGit(['--git-dir', inspection.repoCommonDir, 'branch', '-d', detectedBranch])
+      branchDeleted = delRes.ok
+      if (!delRes.ok) {
+        branchDeleteError = delRes.message
+      }
     }
 
     return {
       removed: true,
       preserved: false,
       dirty: false,
-      reason: '工作树干净，已回收 worktree',
+      reason: branchDeleted === false
+        ? `已回收 worktree，但分支 ${detectedBranch} 通过 git branch -d 删除失败，已保留分支: ${branchDeleteError}`
+        : '工作树干净，已回收 worktree',
       worktreePath: normalizedPath,
       repoCommonDir: inspection.repoCommonDir,
+      ...(branchDeleted !== undefined ? { branchDeleted } : {}),
+      ...(branchDeleteError !== undefined ? { branchDeleteError } : {}),
+    }
+  }
+
+  reclaimCancelledWorktree(input: ReclaimCancelledWorktreeInput): WorktreeCleanupResult {
+    const { tree } = input
+    if (isNoWorkspace(tree.worktreePath) || isNoWorkspace(input.repoCommonDir)) {
+      return {
+        removed: false,
+        preserved: false,
+        dirty: false,
+        reason: '无目录工单无 worktree 可回收',
+        worktreePath: NO_WORKSPACE_SCOPE,
+      }
+    }
+    const baseCommit = tree.baseCommit?.trim() ?? ''
+    if (!/^[0-9a-f]{40,64}$/i.test(baseCommit)) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: '历史 worktree 缺少不可变 baseCommit 记录，按保守策略保留现场',
+        worktreePath: tree.worktreePath,
+        repoCommonDir: tree.repoCommonDir,
+      }
+    }
+    if (tree.ticketId !== input.ticketId) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: `worktree 工单归属不匹配（记录 ${tree.ticketId}，目标 ${input.ticketId}），已保留现场`,
+        worktreePath: tree.worktreePath,
+        repoCommonDir: tree.repoCommonDir,
+      }
+    }
+    if (input.expectedGeneration !== undefined && tree.generation !== input.expectedGeneration) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: `worktree 执行代次不匹配（记录 g${tree.generation}，目标 g${input.expectedGeneration}），已保留现场`,
+        worktreePath: tree.worktreePath,
+        repoCommonDir: tree.repoCommonDir,
+      }
+    }
+    if (
+      input.maxGeneration !== undefined
+      && (!Number.isSafeInteger(tree.generation) || tree.generation < 1 || tree.generation > input.maxGeneration)
+    ) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: `worktree 执行代次（g${tree.generation}）超出工单当前代次（g${input.maxGeneration}），已保留现场`,
+        worktreePath: tree.worktreePath,
+        repoCommonDir: tree.repoCommonDir,
+      }
+    }
+    const expectedRepoCommonDir = normalizeExistingOrResolved(input.repoCommonDir)
+    const treeRepoCommonDir = normalizeExistingOrResolved(tree.repoCommonDir)
+    if (treeRepoCommonDir !== expectedRepoCommonDir) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: 'worktree 仓库 repoCommonDir 不匹配，已保留现场',
+        worktreePath: tree.worktreePath,
+        repoCommonDir: treeRepoCommonDir,
+      }
+    }
+    const managedRoot = normalizeExistingOrResolved(this.paths.worktreeDir)
+    const normalizedPath = normalizeExistingOrResolved(tree.worktreePath)
+    let expectedManagedPath: string
+    try {
+      const safeTicket = sanitizeSegment(tree.ticketId, 'ticketId')
+      if (!Number.isSafeInteger(tree.generation) || tree.generation < 1) {
+        throw new Error('generation 无效')
+      }
+      const repoHash8 = sha256Hex(expectedRepoCommonDir).slice(0, 8)
+      expectedManagedPath = normalizeExistingOrResolved(join(managedRoot, repoHash8, `${safeTicket}-g${tree.generation}`))
+    } catch {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: 'worktree 标识格式无效，已保留现场',
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+    if (!isPathInsideDir(normalizedPath, managedRoot) || normalizedPath !== expectedManagedPath) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: 'worktree 路径不符合受管规范路径，已保留现场',
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+    if (!existsSync(normalizedPath)) {
+      return {
+        removed: false,
+        preserved: false,
+        dirty: false,
+        reason: 'worktree 目录不存在',
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+
+    const inspection = this.inspectWorkspace(normalizedPath)
+    if (!inspection.isGitRepo || !inspection.isLinkedWorktree || inspection.repoCommonDir !== expectedRepoCommonDir) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: '目录非目标仓库的有效受管 linked worktree，已保留现场',
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+
+    const branchProbe = this.tryExecGit(['-C', normalizedPath, 'symbolic-ref', '--short', '-q', 'HEAD'])
+    const actualBranch = branchProbe.ok ? branchProbe.stdout.trim() : ''
+    if (!branchProbe.ok || !actualBranch || actualBranch !== tree.branchName) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: `worktree 当前检出分支（${actualBranch || 'detached'}）与记录分支（${tree.branchName}）不一致，已保留现场`,
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+
+    const statusProbe = this.tryExecGit(['-C', normalizedPath, 'status', '--porcelain', '--ignored'])
+    if (!statusProbe.ok) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: true,
+        reason: `无法确认 worktree 干净度，已保留现场: ${statusProbe.message}`,
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+    const status = parsePorcelainStatus(statusProbe.stdout)
+    if (status.dirty) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: true,
+        reason: `worktree 存在 ${status.files.length} 项未提交、未跟踪或被忽略文件，已保留现场`,
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+
+    const headProbe = this.tryExecGit(['-C', normalizedPath, 'rev-parse', '--verify', 'HEAD^{commit}'])
+    const headCommit = headProbe.ok ? headProbe.stdout.trim() : ''
+    if (!headProbe.ok || headCommit !== baseCommit) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: `worktree 当前 HEAD（${headCommit || 'unknown'}）与基线提交（${baseCommit}）不一致，存在新提交或基线变化，已保留现场`,
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+
+    const removeResult = this.tryExecGit(['--git-dir', expectedRepoCommonDir, 'worktree', 'remove', normalizedPath])
+    if (!removeResult.ok) {
+      return {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: `回收 worktree 失败，已保留现场: ${removeResult.message}`,
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+    this.tryExecGit(['--git-dir', expectedRepoCommonDir, 'worktree', 'prune'])
+
+    const delRes = this.tryExecGit(['--git-dir', expectedRepoCommonDir, 'branch', '-d', tree.branchName])
+    if (!delRes.ok) {
+      return {
+        removed: true,
+        preserved: false,
+        dirty: false,
+        branchDeleted: false,
+        branchDeleteError: delRes.message,
+        reason: `已回收 worktree，但分支 ${tree.branchName} 通过 git branch -d 删除失败，已保留分支: ${delRes.message}`,
+        worktreePath: normalizedPath,
+        repoCommonDir: expectedRepoCommonDir,
+      }
+    }
+
+    return {
+      removed: true,
+      preserved: false,
+      dirty: false,
+      branchDeleted: true,
+      reason: '已取消工单 worktree 干净且无新提交，已自动回收 worktree 与分支',
+      worktreePath: normalizedPath,
+      repoCommonDir: expectedRepoCommonDir,
     }
   }
 

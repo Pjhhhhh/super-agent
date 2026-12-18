@@ -1,0 +1,1365 @@
+import assert from 'node:assert/strict'
+import { execFile as execFileCb, execFileSync, spawn } from 'node:child_process'
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+import { promisify } from 'node:util'
+import {
+  createConsistencyBackup,
+  listBackups,
+  verifySqliteIntegrity,
+} from '../src/backup.ts'
+import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
+import { Domain } from '../src/domain.ts'
+import { installHostHooks } from '../src/hooks-config.ts'
+import { CoordinatorServer } from '../src/http-mcp.ts'
+import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { ensurePaths, resolvePaths, saveAutoRoutePolicyFile } from '../src/paths.ts'
+import { WorkspaceManager, type AllocatedWorktree, type WorktreeCleanupResult } from '../src/workspace-manager.ts'
+
+const execFile = promisify(execFileCb)
+const REPO_ROOT = resolve(import.meta.dirname, '..')
+const CLI_SCRIPT = realpathSync(join(REPO_ROOT, 'bin', 'super-agent.mjs'))
+const HOOK_SCRIPT = realpathSync(join(REPO_ROOT, 'bin', 'auto-route-hook.mjs'))
+const TRUSTED_NODE = realpathSync(process.execPath)
+
+function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'super-agent-p02-')))
+  return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
+}
+
+function makeMemorySettings(): HostRoutingSettings {
+  return {
+    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    pools: {
+      'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], maxWorkers: 4 },
+      'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], maxWorkers: 4 },
+      'codex-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli'], maxWorkers: 4 },
+    },
+  }
+}
+
+function makeMemoryAdapters(adapter = new InMemoryExecutorAdapter()) {
+  return {
+    'agy-cli': adapter,
+    'codex-app-server': adapter,
+    memory: adapter,
+  }
+}
+
+function git(args: readonly string[], cwd: string): string {
+  return execFileSync('git', [...args], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim()
+}
+
+function initGitRepo(repoDir: string): string {
+  mkdirSync(repoDir, { recursive: true })
+  git(['init', '-b', 'main'], repoDir)
+  git(['config', 'user.name', 'P02 Test'], repoDir)
+  git(['config', 'user.email', 'p02-test@example.invalid'], repoDir)
+  writeFileSync(join(repoDir, '.gitignore'), '*.tmpbuild\n', 'utf8')
+  writeFileSync(join(repoDir, 'README.md'), '# p02\n', 'utf8')
+  git(['add', '.gitignore', 'README.md'], repoDir)
+  git(['commit', '-m', 'chore: init p02 repo'], repoDir)
+  return realpathSync(repoDir)
+}
+
+async function runHook(options: {
+  readonly host: 'agy' | 'codex'
+  readonly event: string
+  readonly homeDir: string
+  readonly payload: Record<string, unknown>
+  readonly env?: Record<string, string | undefined>
+}): Promise<Record<string, unknown>> {
+  const cleanEnv: NodeJS.ProcessEnv = { ...process.env }
+  delete cleanEnv.ANTIGRAVITY_LS_ADDRESS
+  delete cleanEnv.SA_WORKER_HOST
+  delete cleanEnv.SA_ASSIGNMENT_ID
+  delete cleanEnv.SA_TICKET_ID
+  delete cleanEnv.CODEX_SANDBOX
+  for (const [k, v] of Object.entries(options.env ?? {})) {
+    if (v === undefined) delete cleanEnv[k]
+    else cleanEnv[k] = v
+  }
+  return await new Promise((resolveRun, rejectRun) => {
+    const child = spawn(
+      TRUSTED_NODE,
+      [HOOK_SCRIPT, '--host', options.host, '--event', options.event, '--home', options.homeDir],
+      { env: cleanEnv, stdio: ['pipe', 'pipe', 'pipe'] },
+    )
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', rejectRun)
+    child.on('close', code => {
+      if (code !== 0) {
+        rejectRun(new Error(`Hook 退出码非 0 (${String(code)}): ${stderr}`))
+        return
+      }
+      const out = stdout.trim()
+      resolveRun(out ? JSON.parse(out) as Record<string, unknown> : {})
+    })
+    child.stdin.end(JSON.stringify(options.payload))
+  })
+}
+
+function readSnapshotStartupSha(snapshotDbPath: string): string | null {
+  const ro = new DatabaseSync(snapshotDbPath, { readOnly: true })
+  try {
+    const row = ro
+      .prepare("SELECT value FROM sa_aggregate WHERE kind = 'runtime_meta' AND id = 'startup_git_sha'")
+      .get() as { value?: string } | undefined
+    if (!row?.value) return null
+    const parsed = JSON.parse(row.value) as { gitSha?: string }
+    return parsed.gitSha ?? null
+  } finally {
+    ro.close()
+  }
+}
+
+test('P0.2-1 升级前自动一致性备份: 存量首升与版本变化均在 Domain 初始化前备份，全新空库不误备份，失败中止启动', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    const workspace = join(dir, 'repo')
+    mkdirSync(workspace, { recursive: true })
+
+    const s1 = new CoordinatorServer({
+      paths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-v1',
+    })
+    try {
+      assert.equal(existsSync(paths.backupsDir), false, '全新空库首次启动不得生成无意义备份')
+      assert.equal(readSnapshotStartupSha(paths.dbPath), 'sha-v1')
+      s1.domain.submit({
+        opId: 'p02-upgrade-seed',
+        workspace,
+        message: '验证升级前快照包含存量工单',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-up' },
+        tasks: [{ title: '存量验证工单', instructions: '只读核查', mode: 'live_read', role: 'worker' }],
+      })
+      saveAutoRoutePolicyFile(paths.autoRoutePolicyPath, s1.domain.getAutoRoutePolicy())
+    } finally {
+      await s1.stop()
+    }
+
+    const s1RestartSame = new CoordinatorServer({
+      paths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-v1',
+    })
+    try {
+      assert.equal(existsSync(paths.backupsDir), false, '同版本重启不得重复生成升级备份')
+    } finally {
+      await s1RestartSame.stop()
+    }
+
+    const rawDb = new DatabaseSync(paths.dbPath)
+    try {
+      rawDb.exec("DELETE FROM sa_aggregate WHERE kind = 'runtime_meta' AND id = 'startup_git_sha'")
+    } finally {
+      rawDb.close()
+    }
+
+    const s2FirstLegacy = new CoordinatorServer({
+      paths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-v2',
+    })
+    try {
+      const backupsAfterLegacy = listBackups(paths.backupsDir)
+      assert.equal(backupsAfterLegacy.length, 1, '存量库首次无 startup_git_sha 升级必须先生成备份')
+      const entry = backupsAfterLegacy[0]!
+      assert.equal(entry.reason, 'upgrade')
+      assert.equal(entry.gitSha, 'sha-v2')
+      assert.deepEqual([...entry.files].sort(), ['auto-route-policy.json', 'state.sqlite'])
+      const bDir = join(paths.backupsDir, entry.backupId)
+      assert.equal(statSync(paths.backupsDir).mode & 0o777, 0o700)
+      assert.equal(statSync(bDir).mode & 0o777, 0o700)
+      const snapDb = join(bDir, 'state.sqlite')
+      assert.equal(statSync(snapDb).mode & 0o777, 0o600)
+      assert.equal(statSync(join(bDir, 'auto-route-policy.json')).mode & 0o777, 0o600)
+      assert.equal(verifySqliteIntegrity(snapDb), 'ok')
+      assert.equal(readSnapshotStartupSha(snapDb), null, '快照必须在 Domain 初始化记录新 gitSha 之前生成')
+      assert.equal(readSnapshotStartupSha(paths.dbPath), 'sha-v2')
+
+      const snapConn = new DatabaseSync(snapDb, { readOnly: true })
+      try {
+        const rows = snapConn.prepare('SELECT id, title FROM sa_ticket_index').all() as Array<{ id: string; title: string }>
+        assert.equal(rows.length, 1)
+        assert.equal(rows[0]!.id, 'T-01')
+      } finally {
+        snapConn.close()
+      }
+
+      const rawNames = readdirSync(bDir)
+      assert.equal(rawNames.some(n => n.includes('token') || n.includes('sha256') || n.includes('manifest')), false)
+    } finally {
+      await s2FirstLegacy.stop()
+    }
+
+    const s3Upgrade = new CoordinatorServer({
+      paths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-v3',
+    })
+    try {
+      const backupsAfterV3 = listBackups(paths.backupsDir)
+      assert.equal(backupsAfterV3.length, 2, '版本变化升级必须新增备份且不删除历史备份')
+      const newestDir = join(paths.backupsDir, backupsAfterV3[0]!.backupId)
+      assert.equal(readSnapshotStartupSha(join(newestDir, 'state.sqlite')), 'sha-v2', '升级快照须保存升级前的 sha-v2')
+      assert.equal(readSnapshotStartupSha(paths.dbPath), 'sha-v3')
+    } finally {
+      await s3Upgrade.stop()
+    }
+
+    chmodSync(paths.backupsDir, 0o500)
+    try {
+      assert.throws(() => new CoordinatorServer({
+        paths,
+        settings: makeMemorySettings(),
+        adapters: makeMemoryAdapters(),
+        port: 0,
+        watchdogIntervalMs: null,
+        gitShaOverride: 'sha-v4',
+      }))
+      assert.equal(readSnapshotStartupSha(paths.dbPath), 'sha-v3', '升级备份失败必须中止启动且不得改写原库版本')
+    } finally {
+      chmodSync(paths.backupsDir, 0o700)
+    }
+
+    const crashedHome = join(dir, 'crashed-wal-home')
+    const crashedPaths = resolvePaths({ homeDir: crashedHome })
+    ensurePaths(crashedPaths)
+    const liveWalDb = new DatabaseSync(paths.dbPath)
+    try {
+      liveWalDb.exec("INSERT OR REPLACE INTO sa_aggregate(kind, id, value) VALUES ('runtime_meta', 'startup_git_sha', '{\"gitSha\":\"sha-wal-old\"}')")
+      copyFileSync(paths.dbPath, crashedPaths.dbPath)
+      if (existsSync(`${paths.dbPath}-wal`)) {
+        copyFileSync(`${paths.dbPath}-wal`, `${crashedPaths.dbPath}-wal`)
+      }
+    } finally {
+      liveWalDb.close()
+    }
+    const sWal = new CoordinatorServer({
+      paths: crashedPaths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-wal-new',
+    })
+    try {
+      const walBackups = listBackups(crashedPaths.backupsDir)
+      assert.equal(walBackups.length, 1, '带残留 WAL 文件的存量库升级必须正常完成备份')
+      assert.equal(readSnapshotStartupSha(join(crashedPaths.backupsDir, walBackups[0]!.backupId, 'state.sqlite')), 'sha-wal-old')
+      assert.equal(readSnapshotStartupSha(crashedPaths.dbPath), 'sha-wal-new')
+    } finally {
+      await sWal.stop()
+    }
+  })
+})
+
+test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动备份与失败 100% 中止', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    const workspace = join(dir, 'repo')
+    mkdirSync(workspace, { recursive: true })
+    const agyHooksPath = join(dir, 'custom-hooks', 'agy-hooks.json')
+    const codexHooksPath = join(dir, 'custom-hooks', 'codex-hooks.json')
+    mkdirSync(join(dir, 'custom-hooks'), { recursive: true })
+    const initialAgyHook = JSON.stringify({ 'safety-guard': { PreToolUse: [] } }, null, 2)
+    const initialCodexHook = JSON.stringify({ hooks: {} }, null, 2)
+    writeFileSync(agyHooksPath, initialAgyHook, 'utf8')
+    writeFileSync(codexHooksPath, initialCodexHook, 'utf8')
+
+    const dryRes = installHostHooks({ agyHooksPath, codexHooksPath, homeDir, dryRun: true })
+    assert.equal(dryRes.backup, null)
+    assert.equal(existsSync(paths.backupsDir), false, 'install-hooks --dry-run 不得生成备份')
+    assert.equal(readFileSync(agyHooksPath, 'utf8'), initialAgyHook)
+
+    const isolatedCustomRes = installHostHooks({ agyHooksPath, codexHooksPath })
+    assert.ok(isolatedCustomRes.backup)
+    assert.equal(existsSync(join(dir, 'custom-hooks', '.super-agent-backups')), true, '未传 homeDir 的自定义 Hook 路径测试备份仅落入测试临时目录')
+    assert.equal(existsSync(paths.backupsDir), false)
+
+    const adapter = new InMemoryExecutorAdapter()
+    const server = new CoordinatorServer({
+      paths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(adapter),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-p02-2',
+    })
+    const port = await server.start()
+    try {
+      const cliHookRes = await execFile(
+        TRUSTED_NODE,
+        [CLI_SCRIPT, 'install-hooks', '--home', homeDir, '--agy-hooks', agyHooksPath, '--codex-hooks', codexHooksPath],
+        { encoding: 'utf8' },
+      )
+      const parsedHook = JSON.parse(cliHookRes.stdout) as { backup?: { ok: boolean; files: string[] } }
+      assert.equal(parsedHook.backup?.ok, true)
+      assert.ok(parsedHook.backup?.files.includes('state.sqlite'))
+      assert.ok(parsedHook.backup?.files.includes('agy-hooks.json'))
+      assert.ok(parsedHook.backup?.files.includes('codex-hooks.json'))
+
+      const countBeforePolicy = listBackups(paths.backupsDir).length
+      const policyOkRes = await fetch(`http://127.0.0.1:${port}/policy`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.authToken}`,
+        },
+        body: JSON.stringify({ surface: 'agy-cli', mode: 'auto-route' }),
+      })
+      assert.equal(policyOkRes.status, 200)
+      const policyOkBody = await policyOkRes.json() as {
+        policy: { surfaces: Record<string, string> }
+        backup: { ok: boolean; reason: string; integrityCheck: string; files: string[] }
+      }
+      assert.equal(policyOkBody.policy.surfaces['agy-cli'], 'auto-route')
+      assert.equal(policyOkBody.backup.ok, true)
+      assert.equal(policyOkBody.backup.reason, 'policy-change')
+      assert.equal(policyOkBody.backup.integrityCheck, 'ok')
+      assert.equal(listBackups(paths.backupsDir).length, countBeforePolicy + 1)
+
+      chmodSync(paths.backupsDir, 0o500)
+      try {
+        const beforeHookRaw = readFileSync(agyHooksPath, 'utf8')
+        assert.throws(() => installHostHooks({ agyHooksPath, codexHooksPath, homeDir, uninstall: true }))
+        assert.equal(readFileSync(agyHooksPath, 'utf8'), beforeHookRaw, 'Hook 备份失败时目标 hooks.json 必须完全不变')
+
+        const policyFailRes = await fetch(`http://127.0.0.1:${port}/policy`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${server.authToken}`,
+          },
+          body: JSON.stringify({ surface: 'agy-cli', mode: 'passthrough' }),
+        })
+        assert.equal(policyFailRes.status, 500)
+        assert.equal(server.domain.getAutoRoutePolicy().surfaces['agy-cli'], 'auto-route', '策略备份失败必须中止改写')
+      } finally {
+        chmodSync(paths.backupsDir, 0o700)
+      }
+
+      server.domain.submit({
+        opId: 'p02-admin-ticket',
+        workspace,
+        message: '构造待管理员核销工单',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-admin' },
+        tasks: [{ title: '核销备份测试工单', instructions: '模拟未知执行', mode: 'write', role: 'worker' }],
+      })
+      await server.domain.dispatchTick(makeMemoryAdapters(adapter))
+      const running = server.domain.get('T-01')!
+      adapter.confirmQuiescence = async () => ({ quiescent: false, unknown: true, reason: '进程状态未知' })
+      server.domain.control({ opId: 'req-cancel-t1', id: 'T-01', action: 'cancel' })
+      server.domain.needsReconcile('T-01', '状态未知待核销', running.assignmentId!, running.generation)
+      server.domain.store.markLeaseDirty('T-01', running.assignmentId!, running.generation, true)
+
+      const countBeforeBadAdmin = listBackups(paths.backupsDir).length
+      const unauthAdmin = await fetch(`http://127.0.0.1:${port}/admin/reconcile-cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server.authToken}` },
+        body: JSON.stringify({ id: 'T-01', confirmNoActiveExecution: true, assignmentId: running.assignmentId }),
+      })
+      assert.equal(unauthAdmin.status, 401)
+      const badParamAdmin = await fetch(`http://127.0.0.1:${port}/admin/reconcile-cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server.adminToken}` },
+        body: JSON.stringify({ id: 'T-01', confirmNoActiveExecution: false }),
+      })
+      assert.equal(badParamAdmin.status, 400)
+      const wrongAsgnAdmin = await fetch(`http://127.0.0.1:${port}/admin/reconcile-cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server.adminToken}` },
+        body: JSON.stringify({
+          opId: 'admin-wrong-asgn',
+          id: 'T-01',
+          confirmNoActiveExecution: true,
+          assignmentId: 'wrong-assignment-id',
+          ackDirtyLease: true,
+        }),
+      })
+      assert.equal(wrongAsgnAdmin.status, 409)
+      const missingDirtyAckAdmin = await fetch(`http://127.0.0.1:${port}/admin/reconcile-cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server.adminToken}` },
+        body: JSON.stringify({
+          opId: 'admin-missing-dirty-ack',
+          id: 'T-01',
+          confirmNoActiveExecution: true,
+          assignmentId: running.assignmentId,
+          ackDirtyLease: false,
+        }),
+      })
+      assert.equal(missingDirtyAckAdmin.status, 409)
+      adapter.confirmQuiescence = async () => ({ quiescent: false, remainingPids: [99999], reason: '执行仍活跃' })
+      const activeProbeAdmin = await fetch(`http://127.0.0.1:${port}/admin/reconcile-cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server.adminToken}` },
+        body: JSON.stringify({
+          opId: 'admin-active-probe',
+          id: 'T-01',
+          confirmNoActiveExecution: true,
+          assignmentId: running.assignmentId,
+          ackDirtyLease: true,
+        }),
+      })
+      assert.equal(activeProbeAdmin.status, 409)
+      adapter.confirmQuiescence = async () => ({ quiescent: false, unknown: true, reason: '进程状态未知' })
+      assert.equal(listBackups(paths.backupsDir).length, countBeforeBadAdmin, '鉴权、参数、前置条件或静默活跃拒绝不得触发核销备份')
+
+      chmodSync(paths.backupsDir, 0o500)
+      try {
+        const failAdmin = await fetch(`http://127.0.0.1:${port}/admin/reconcile-cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server.adminToken}` },
+          body: JSON.stringify({
+            opId: 'admin-cancel-fail-backup',
+            id: 'T-01',
+            confirmNoActiveExecution: true,
+            assignmentId: running.assignmentId,
+            ackDirtyLease: true,
+          }),
+        })
+        assert.equal(failAdmin.status, 500)
+        assert.equal(server.domain.get('T-01')?.status, 'needs_reconcile', '核销前备份失败必须中止核销')
+        assert.equal(server.domain.store.listLeases().some(l => l.ticketId === 'T-01'), true)
+        assert.equal(server.domain.getReconcileAudit('T-01').length, 0)
+      } finally {
+        chmodSync(paths.backupsDir, 0o700)
+      }
+
+      const countBeforeGoodAdmin = listBackups(paths.backupsDir).length
+      const okAdmin = await fetch(`http://127.0.0.1:${port}/admin/reconcile-cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server.adminToken}` },
+        body: JSON.stringify({
+          opId: 'admin-cancel-ok-op',
+          id: 'T-01',
+          confirmNoActiveExecution: true,
+          assignmentId: running.assignmentId,
+          ackDirtyLease: true,
+        }),
+      })
+      assert.equal(okAdmin.status, 200)
+      const okAdminBody = await okAdmin.json() as { ticket: { status: string }; backup?: { ok: boolean; backupId: string; reason: string } }
+      assert.equal(okAdminBody.ticket.status, 'cancelled')
+      assert.equal(okAdminBody.backup?.ok, true)
+      assert.equal(okAdminBody.backup?.reason, 'admin-reconcile-cancel')
+      assert.equal(listBackups(paths.backupsDir).length, countBeforeGoodAdmin + 1)
+
+      const preCancelSnap = join(paths.backupsDir, okAdminBody.backup!.backupId, 'state.sqlite')
+      const snapConn = new DatabaseSync(preCancelSnap, { readOnly: true })
+      try {
+        const preRow = snapConn.prepare("SELECT status FROM sa_ticket_index WHERE id = 'T-01'").get() as { status: string }
+        assert.equal(preRow.status, 'needs_reconcile', '核销前备份快照必须保留核销前的 needs_reconcile 现场')
+      } finally {
+        snapConn.close()
+      }
+
+      const replayAdmin = await fetch(`http://127.0.0.1:${port}/admin/reconcile-cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server.adminToken}` },
+        body: JSON.stringify({
+          opId: 'admin-cancel-ok-op',
+          id: 'T-01',
+          confirmNoActiveExecution: true,
+          assignmentId: running.assignmentId,
+          ackDirtyLease: true,
+        }),
+      })
+      assert.equal(replayAdmin.status, 200)
+      assert.equal(listBackups(paths.backupsDir).length, countBeforeGoodAdmin + 1, '同 opId 幂等重放不得重复备份')
+
+      const mcpInit = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.authToken}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      assert.equal(mcpInit.status, 200)
+      const mcpSessionId = mcpInit.headers.get('mcp-session-id')
+      assert.ok(mcpSessionId)
+      const countBeforeMcpPolicy = listBackups(paths.backupsDir).length
+      const mcpPolicyRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.authToken}`,
+          'Mcp-Session-Id': mcpSessionId!,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'sa_policy', arguments: { action: 'set', surface: 'codex-cli', mode: 'auto-route' } },
+        }),
+      })
+      assert.equal(mcpPolicyRes.status, 200)
+      assert.equal(listBackups(paths.backupsDir).length, countBeforeMcpPolicy + 1, 'sa_policy set 必须先生成备份')
+
+      chmodSync(paths.backupsDir, 0o500)
+      try {
+        const hookOnlineFail = await runHook({
+          host: 'agy',
+          event: 'PreInvocation',
+          homeDir,
+          payload: {
+            conversationId: 'slash-fail-win',
+            invocationNum: 0,
+            workspacePaths: [workspace],
+            lastUserInput: '/sa off',
+          },
+        })
+        const failMsg = String((hookOnlineFail.injectSteps as Array<{ systemMessage?: { systemMessage?: string } }>)[0]?.systemMessage?.systemMessage ?? '')
+        assert.match(failMsg, /切换失败/, '在线 /sa 切换遇备份 500 必须如实报失败')
+        assert.equal(failMsg.includes('已切换完成'), false)
+      } finally {
+        chmodSync(paths.backupsDir, 0o700)
+      }
+
+      const corruptFile = join(dir, 'corrupt.sqlite')
+      writeFileSync(corruptFile, 'NOT-A-SQLITE-FILE-CORRUPTED-BYTES', 'utf8')
+      assert.throws(() => verifySqliteIntegrity(corruptFile), /not a database|完整性校验失败/i)
+
+      assert.throws(() => createConsistencyBackup({
+        backupsDir: paths.backupsDir,
+        reason: 'secret-leak-attempt',
+        gitSha: 'sha-x',
+        configFiles: [{ name: 'copied-admin.json', sourcePath: paths.adminTokenPath }],
+      }), /禁止备份敏感文件/)
+      assert.throws(() => createConsistencyBackup({
+        backupsDir: paths.backupsDir,
+        reason: 'secret-leak-attempt-2',
+        gitSha: 'sha-x',
+        configFiles: [{ name: 'auth.token', sourcePath: paths.authTokenPath }],
+      }), /禁止将敏感令牌纳入备份/)
+
+      const longDashMeta = createConsistencyBackup({
+        backupsDir: paths.backupsDir,
+        reason: 'a'.repeat(39) + '-tail',
+        gitSha: 'sha-dash-check',
+        db: server.domain.db,
+      })
+      const listedDash = listBackups(paths.backupsDir).find(b => b.backupId === longDashMeta.backupId)
+      assert.ok(listedDash)
+      assert.equal(listedDash!.gitSha, 'sha-dash-check')
+      assert.equal(listedDash!.reason.startsWith('-'), false)
+      assert.equal(listedDash!.reason.endsWith('-'), false)
+    } finally {
+      await server.stop()
+    }
+
+    const offlinePolicyCountBefore = listBackups(paths.backupsDir).length
+    await execFile(TRUSTED_NODE, [CLI_SCRIPT, 'policy', 'set', 'passthrough', '--home', homeDir], { encoding: 'utf8' })
+    assert.equal(listBackups(paths.backupsDir).length, offlinePolicyCountBefore + 1, '离线 policy set 必须先备份')
+
+    const hookOfflineCountBefore = listBackups(paths.backupsDir).length
+    const hookOfflineOk = await runHook({
+      host: 'codex',
+      event: 'UserPromptSubmit',
+      homeDir,
+      payload: {
+        session_id: 'slash-offline-codex',
+        cwd: workspace,
+        prompt: '/sa on',
+      },
+    })
+    const offlineOkMsg = String((hookOfflineOk.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+    assert.match(offlineOkMsg, /已切换完成/)
+    assert.equal(listBackups(paths.backupsDir).length, hookOfflineCountBefore + 1, '离线 Hook /sa on 必须先备份')
+
+    chmodSync(paths.backupsDir, 0o500)
+    try {
+      const beforeOfflinePolicy = readFileSync(paths.autoRoutePolicyPath, 'utf8')
+      await assert.rejects(
+        () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'off', '--home', homeDir], { encoding: 'utf8' }),
+      )
+      assert.equal(readFileSync(paths.autoRoutePolicyPath, 'utf8'), beforeOfflinePolicy, '离线 cli off 备份失败必须中止改写')
+
+      const hookOfflineFail = await runHook({
+        host: 'codex',
+        event: 'UserPromptSubmit',
+        homeDir,
+        payload: {
+          session_id: 'slash-offline-codex-fail',
+          cwd: workspace,
+          prompt: '/sa off',
+        },
+      })
+      const offlineFailMsg = String((hookOfflineFail.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+      assert.match(offlineFailMsg, /备份失败/)
+      assert.equal(readFileSync(paths.autoRoutePolicyPath, 'utf8'), beforeOfflinePolicy, '离线 Hook /sa off 备份失败必须中止改写')
+    } finally {
+      chmodSync(paths.backupsDir, 0o700)
+    }
+  })
+})
+
+test('P0.2-3 super-agent backup 在线/离线边界、Origin 403、严禁离线回退与双端 Hook 权限隔离', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    const workspace = join(dir, 'repo')
+    mkdirSync(workspace, { recursive: true })
+
+    const allowedLoopbackOrigin = 'http://127.0.0.1:43999'
+    const server = new CoordinatorServer({
+      paths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(),
+      allowOrigins: [allowedLoopbackOrigin],
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-backup-cli',
+    })
+    const port = await server.start()
+    try {
+      const originDenied = await fetch(`http://127.0.0.1:${port}/backup`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${server.authToken}`,
+          Origin: allowedLoopbackOrigin,
+        },
+        body: JSON.stringify({ reason: 'browser-origin' }),
+      })
+      assert.equal(originDenied.status, 403)
+      const originDeniedBody = await originDenied.json() as { error: string }
+      assert.match(originDeniedBody.error, /备份端点禁止携带 Origin/, '白名单 Origin 也必须由 handleBackupEndpoint 显式 403 拒放')
+      assert.equal(listBackups(paths.backupsDir).length, 0)
+
+      const unauthDenied = await fetch(`http://127.0.0.1:${port}/backup`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer invalid-token',
+        },
+        body: JSON.stringify({ reason: 'bad-token' }),
+      })
+      assert.equal(unauthDenied.status, 401)
+      assert.equal(listBackups(paths.backupsDir).length, 0)
+
+      const onlineOut = await execFile(
+        TRUSTED_NODE,
+        [CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'manual-online'],
+        { encoding: 'utf8' },
+      )
+      const onlineJson = JSON.parse(onlineOut.stdout) as {
+        ok: boolean
+        backupId: string
+        reason: string
+        gitSha: string
+        createdAt: string
+        integrityCheck: string
+        files: string[]
+      }
+      assert.equal(onlineJson.ok, true)
+      assert.equal(onlineJson.reason, 'manual-online')
+      assert.equal(onlineJson.gitSha, 'sha-backup-cli')
+      assert.equal(onlineJson.integrityCheck, 'ok')
+      assert.ok(onlineJson.files.includes('state.sqlite'))
+      assert.equal(onlineOut.stdout.includes(server.authToken), false)
+      assert.equal(onlineOut.stdout.includes(server.adminToken), false)
+
+      const listOut = await execFile(
+        TRUSTED_NODE,
+        [CLI_SCRIPT, 'backup', '--list', '--home', homeDir],
+        { encoding: 'utf8' },
+      )
+      const listJson = JSON.parse(listOut.stdout) as { ok: boolean; backups: Array<{ backupId: string }> }
+      assert.equal(listJson.ok, true)
+      assert.equal(listJson.backups.length, 1)
+      assert.equal(listJson.backups[0]!.backupId, onlineJson.backupId)
+
+      const realAuthToken = readFileSync(paths.authTokenPath, 'utf8')
+      writeFileSync(paths.authTokenPath, 'wrong-auth-token-000000000000000000000000\n', { mode: 0o600 })
+      try {
+        await assert.rejects(
+          () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'must-not-fallback-auth'], { encoding: 'utf8' }),
+          /HTTP 401/,
+        )
+        await assert.rejects(
+          () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--list', '--home', homeDir], { encoding: 'utf8' }),
+          /HTTP 401/,
+        )
+        assert.equal(listBackups(paths.backupsDir).length, 1, '在线鉴权失败严禁离线本地回退')
+      } finally {
+        writeFileSync(paths.authTokenPath, realAuthToken, { mode: 0o600 })
+      }
+
+      await assert.rejects(
+        () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--home', '   '], { encoding: 'utf8' }),
+        /--home 不能为空/,
+      )
+
+      chmodSync(paths.backupsDir, 0o500)
+      try {
+        await assert.rejects(
+          () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'must-not-fallback-500'], { encoding: 'utf8' }),
+          /HTTP 500/,
+        )
+        assert.equal(listBackups(paths.backupsDir).length, 1, '在线 500 严禁离线本地回退')
+      } finally {
+        chmodSync(paths.backupsDir, 0o700)
+      }
+
+      const policySet = server.domain.setAutoRoutePolicy({ defaultMode: 'auto-route', resetSurfaces: true })
+      saveAutoRoutePolicyFile(paths.autoRoutePolicyPath, policySet)
+
+      const allowedRouterCmd = `${TRUSTED_NODE} ${CLI_SCRIPT} backup --reason pre-check --home ${homeDir}`
+      const allowRouter = await runHook({
+        host: 'agy',
+        event: 'PreToolUse',
+        homeDir,
+        payload: {
+          conversationId: 'router-win-1',
+          workspacePaths: [workspace],
+          toolCall: { name: 'run_command', args: { CommandLine: allowedRouterCmd, Cwd: workspace } },
+        },
+      })
+      assert.equal(allowRouter.decision, 'allow')
+
+      const allowRouterList = await runHook({
+        host: 'codex',
+        event: 'PreToolUse',
+        homeDir,
+        payload: {
+          session_id: 'codex-router-1',
+          cwd: workspace,
+          tool_name: 'Bash',
+          tool_input: { command: `${TRUSTED_NODE} ${CLI_SCRIPT} backup --list --home ${homeDir}` },
+        },
+      })
+      assert.notEqual(allowRouterList.decision, 'block')
+
+      const otherHome = join(dir, 'other-home')
+      mkdirSync(otherHome, { recursive: true })
+      const denyOtherHome = await runHook({
+        host: 'agy',
+        event: 'PreToolUse',
+        homeDir,
+        payload: {
+          conversationId: 'router-win-1',
+          workspacePaths: [workspace],
+          toolCall: { name: 'run_command', args: { CommandLine: `${TRUSTED_NODE} ${CLI_SCRIPT} backup --home ${otherHome}`, Cwd: workspace } },
+        },
+      })
+      assert.equal(denyOtherHome.decision, 'deny')
+
+      const denyEnvPrefix = await runHook({
+        host: 'agy',
+        event: 'PreToolUse',
+        homeDir,
+        payload: {
+          conversationId: 'router-win-1',
+          workspacePaths: [workspace],
+          toolCall: { name: 'run_command', args: { CommandLine: `SUPER_AGENT_HOME=${otherHome} ${TRUSTED_NODE} ${CLI_SCRIPT} backup`, Cwd: workspace } },
+        },
+      })
+      assert.equal(denyEnvPrefix.decision, 'deny')
+
+      const denyUntrustedCmd = await runHook({
+        host: 'agy',
+        event: 'PreToolUse',
+        homeDir,
+        payload: {
+          conversationId: 'router-win-1',
+          workspacePaths: [workspace],
+          toolCall: { name: 'run_command', args: { CommandLine: 'super-agent backup --reason x', Cwd: workspace } },
+        },
+      })
+      assert.equal(denyUntrustedCmd.decision, 'deny')
+
+      for (const badRouterCmd of [
+        `${TRUSTED_NODE} ${CLI_SCRIPT} backup --reason '*' --home ${homeDir}`,
+        `${TRUSTED_NODE} ${CLI_SCRIPT} backup --reason '$VAR' --home ${homeDir}`,
+        `${TRUSTED_NODE} ${CLI_SCRIPT} backup --output /tmp/out --home ${homeDir}`,
+        `${TRUSTED_NODE} ${CLI_SCRIPT} backup --list --reason conflict --home ${homeDir}`,
+      ]) {
+        const res = await runHook({
+          host: 'agy',
+          event: 'PreToolUse',
+          homeDir,
+          payload: {
+            conversationId: 'router-win-1',
+            workspacePaths: [workspace],
+            toolCall: { name: 'run_command', args: { CommandLine: badRouterCmd, Cwd: workspace } },
+          },
+        })
+        assert.equal(res.decision, 'deny', `非法 Router backup 参数必须拒绝: ${badRouterCmd}`)
+      }
+
+      const denyWorkerAgy = await runHook({
+        host: 'agy',
+        event: 'PreToolUse',
+        homeDir,
+        env: { SA_WORKER_HOST: '1', SA_ASSIGNMENT_ID: 'A-worker-1' },
+        payload: {
+          conversationId: 'worker-win-1',
+          workspacePaths: [workspace],
+          toolCall: { name: 'run_command', args: { CommandLine: `${TRUSTED_NODE} ${CLI_SCRIPT} backup`, Cwd: workspace } },
+        },
+      })
+      assert.equal(denyWorkerAgy.decision, 'deny')
+      assert.match(String(denyWorkerAgy.reason ?? ''), /super-agent backup/)
+
+      const denyWorkerRelCliTs = await runHook({
+        host: 'codex',
+        event: 'PreToolUse',
+        homeDir,
+        env: { SA_WORKER_HOST: '1', SA_ASSIGNMENT_ID: 'A-worker-2' },
+        payload: {
+          session_id: 'worker-codex-1',
+          cwd: REPO_ROOT,
+          tool_name: 'Bash',
+          tool_input: { command: `${TRUSTED_NODE} --import tsx src/cli.ts backup` },
+        },
+      })
+      assert.equal(denyWorkerRelCliTs.decision, 'block')
+      assert.match(String(denyWorkerRelCliTs.reason ?? ''), /super-agent backup/)
+
+      const denyWorkerTsx = await runHook({
+        host: 'codex',
+        event: 'PreToolUse',
+        homeDir,
+        env: { SA_WORKER_HOST: '1', SA_ASSIGNMENT_ID: 'A-worker-3' },
+        payload: {
+          session_id: 'worker-codex-2',
+          cwd: REPO_ROOT,
+          tool_name: 'Bash',
+          tool_input: { command: 'tsx src/cli.ts backup --list' },
+        },
+      })
+      assert.equal(denyWorkerTsx.decision, 'block')
+      assert.match(String(denyWorkerTsx.reason ?? ''), /super-agent backup/)
+
+      await assert.rejects(
+        () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--home', homeDir], {
+          encoding: 'utf8',
+          env: { ...process.env, SA_WORKER_HOST: 'agy-cli' },
+        }),
+        /禁止后台 Worker/,
+      )
+
+      const backupFileInside = join(paths.backupsDir, onlineJson.backupId, 'state.sqlite')
+      const denyReadBackup = await runHook({
+        host: 'agy',
+        event: 'PreToolUse',
+        homeDir,
+        payload: {
+          conversationId: 'router-win-1',
+          workspacePaths: [workspace],
+          toolCall: { name: 'read_file', args: { Path: backupFileInside } },
+        },
+      })
+      assert.equal(denyReadBackup.decision, 'deny')
+
+      const denyShellBackup = await runHook({
+        host: 'codex',
+        event: 'PreToolUse',
+        homeDir,
+        payload: {
+          session_id: 'codex-router-1',
+          cwd: workspace,
+          tool_name: 'Bash',
+          tool_input: { command: `ls -la ${paths.backupsDir}` },
+        },
+      })
+      assert.equal(denyShellBackup.decision, 'block')
+    } finally {
+      await server.stop()
+    }
+
+    const hangingServer = createServer(() => {})
+    await new Promise<void>(resolveListen => hangingServer.listen(0, '127.0.0.1', () => resolveListen()))
+    const hangAddr = hangingServer.address()
+    assert.ok(hangAddr && typeof hangAddr !== 'string')
+    writeFileSync(paths.daemonInfoPath, JSON.stringify({ pid: process.pid, port: hangAddr.port }), { mode: 0o600 })
+    try {
+      await assert.rejects(
+        () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'must-not-fallback-timeout'], {
+          encoding: 'utf8',
+          env: { ...process.env, SA_BACKUP_HTTP_TIMEOUT_MS: '150' },
+        }),
+      )
+      await assert.rejects(
+        () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--list', '--home', homeDir], {
+          encoding: 'utf8',
+          env: { ...process.env, SA_BACKUP_HTTP_TIMEOUT_MS: '150' },
+        }),
+      )
+      assert.equal(listBackups(paths.backupsDir).length, 1, '在线请求超时严禁离线本地回退')
+    } finally {
+      hangingServer.close()
+      rmSync(paths.daemonInfoPath, { force: true })
+    }
+
+    writeFileSync(paths.daemonInfoPath, '{corrupt-json', { mode: 0o600 })
+    try {
+      await assert.rejects(
+        () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'corrupt-daemon'], { encoding: 'utf8' }),
+        /daemon\.json 解析失败/,
+      )
+      assert.equal(listBackups(paths.backupsDir).length, 1, '损坏 daemon.json 禁止静默本地回退')
+    } finally {
+      rmSync(paths.daemonInfoPath, { force: true })
+    }
+
+    writeFileSync(paths.daemonInfoPath, JSON.stringify({ pid: 99999999, port: 43123 }), { mode: 0o600 })
+    try {
+      const deadPidOut = await execFile(
+        TRUSTED_NODE,
+        [CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'dead-pid-offline'],
+        { encoding: 'utf8' },
+      )
+      const deadPidJson = JSON.parse(deadPidOut.stdout) as { ok: boolean; reason: string; integrityCheck: string }
+      assert.equal(deadPidJson.ok, true)
+      assert.equal(deadPidJson.reason, 'dead-pid-offline')
+      assert.equal(deadPidJson.integrityCheck, 'ok')
+    } finally {
+      rmSync(paths.daemonInfoPath, { force: true })
+    }
+
+    const offlineOut = await execFile(
+      TRUSTED_NODE,
+      [CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'manual-offline'],
+      { encoding: 'utf8' },
+    )
+    const offlineJson = JSON.parse(offlineOut.stdout) as { ok: boolean; reason: string; integrityCheck: string; files: string[] }
+    assert.equal(offlineJson.ok, true)
+    assert.equal(offlineJson.reason, 'manual-offline')
+    assert.equal(offlineJson.integrityCheck, 'ok')
+    assert.ok(offlineJson.files.includes('state.sqlite'))
+    assert.equal(listBackups(paths.backupsDir).length, 3)
+  })
+})
+
+test('P0.2-4 取消工单受管 worktree 与 -d 分支自动回收、保护矩阵及 Worker Token 精准清理', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+    const repoDir = initGitRepo(join(dir, 'repo'))
+    const headCommit = git(['rev-parse', 'HEAD'], repoDir)
+
+    const adapter = new InMemoryExecutorAdapter()
+    const server = new CoordinatorServer({
+      paths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(adapter),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-wt-cleanup',
+    })
+    const { domain } = server
+    try {
+      domain.submit({
+        opId: 'wt-clean-cancel',
+        workspace: repoDir,
+        message: '干净取消工作树自动回收',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '干净取消单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t1 = domain.get('T-01')!
+      const t1Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-01')!
+      assert.ok(t1Tree)
+      assert.equal(t1Tree.baseCommit, headCommit, 'allocateWorktree 必须记录不可变 baseCommit SHA')
+      assert.equal(existsSync(t1Tree.worktreePath), true)
+      const t1TokenPath = domain.workerTokenPathFor('T-01', t1.assignmentId!, t1.generation)
+      assert.equal(existsSync(t1TokenPath), true, '运行代次应存在 Worker Token')
+
+      domain.control({ opId: 'cancel-t1', id: 'T-01', action: 'cancel' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(domain.get('T-01')?.status, 'cancelled')
+      assert.equal(existsSync(t1TokenPath), false, '代次取消结束后旧 Worker Token 必须被精确清理')
+      assert.equal(existsSync(t1Tree.worktreePath), false, '干净且无新提交的已取消 worktree 必须自动回收')
+      assert.equal(domain.store.getDoc('worktree', 'T-01'), undefined)
+      const t1Cleanup = domain.store.getDoc<WorktreeCleanupResult>('worktree_cleanup', 'T-01')
+      assert.equal(t1Cleanup?.removed, true)
+      assert.equal(t1Cleanup?.branchDeleted, true)
+      assert.throws(() => git(['show-ref', '--verify', `refs/heads/${t1Tree.branchName}`], repoDir))
+
+      domain.submit({
+        opId: 'wt-dirty-cancel',
+        workspace: repoDir,
+        message: '未提交改动保留',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '脏改动取消单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t2Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-02')!
+      writeFileSync(join(t2Tree.worktreePath, 'wip.txt'), 'uncommitted\n', 'utf8')
+      domain.control({ opId: 'cancel-t2', id: 'T-02', action: 'cancel' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(domain.get('T-02')?.status, 'cancelled')
+      assert.equal(existsSync(t2Tree.worktreePath), true, '含未提交改动的已取消 worktree 必须保留')
+      assert.equal(domain.store.getDoc<WorktreeCleanupResult>('worktree_cleanup', 'T-02')?.preserved, true)
+
+      domain.submit({
+        opId: 'wt-ignored-cancel',
+        workspace: repoDir,
+        message: '被忽略文件保留',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '忽略文件取消单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t3Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-03')!
+      writeFileSync(join(t3Tree.worktreePath, 'local.tmpbuild'), 'ignored-artifact\n', 'utf8')
+      domain.control({ opId: 'cancel-t3', id: 'T-03', action: 'cancel' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(domain.get('T-03')?.status, 'cancelled')
+      assert.equal(existsSync(t3Tree.worktreePath), true, '含被忽略文件的已取消 worktree 必须保留')
+      assert.equal(domain.store.getDoc<WorktreeCleanupResult>('worktree_cleanup', 'T-03')?.dirty, true)
+
+      domain.submit({
+        opId: 'wt-committed-cancel',
+        workspace: repoDir,
+        message: '含新提交保留',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '新提交取消单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t4Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-04')!
+      writeFileSync(join(t4Tree.worktreePath, 'deliver.txt'), 'new commit\n', 'utf8')
+      git(['add', 'deliver.txt'], t4Tree.worktreePath)
+      git(['commit', '-m', 'feat: work in progress'], t4Tree.worktreePath)
+      domain.control({ opId: 'cancel-t4', id: 'T-04', action: 'cancel' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(domain.get('T-04')?.status, 'cancelled')
+      assert.equal(existsSync(t4Tree.worktreePath), true, '含新提交的已取消 worktree 必须保留')
+      assert.ok(git(['show-ref', '--verify', `refs/heads/${t4Tree.branchName}`], repoDir))
+
+      domain.submit({
+        opId: 'wt-wrong-branch-cancel',
+        workspace: repoDir,
+        message: '分支不符保留',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '切换分支取消单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t5Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-05')!
+      git(['checkout', '-b', 'feat/manual-other-branch'], t5Tree.worktreePath)
+      domain.control({ opId: 'cancel-t5', id: 'T-05', action: 'cancel' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(existsSync(t5Tree.worktreePath), true, '当前检出分支与记录不符的 worktree 必须保留')
+
+      domain.submit({
+        opId: 'wt-no-basecommit-cancel',
+        workspace: repoDir,
+        message: '无 baseCommit 历史记录保留',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '无基线历史取消单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t6Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-06')!
+      const legacyTree: AllocatedWorktree = {
+        repoCommonDir: t6Tree.repoCommonDir,
+        worktreePath: t6Tree.worktreePath,
+        branchName: t6Tree.branchName,
+        baseRef: t6Tree.baseRef,
+        ticketId: t6Tree.ticketId,
+        generation: t6Tree.generation,
+      }
+      domain.store.saveDoc('worktree', 'T-06', legacyTree)
+      domain.control({ opId: 'cancel-t6', id: 'T-06', action: 'cancel' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(existsSync(t6Tree.worktreePath), true, '缺少 baseCommit 的历史 worktree 必须保留')
+
+      domain.submit({
+        opId: 'wt-completed-preserve',
+        workspace: repoDir,
+        message: '完工工作树保留且 Token 回收',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '完工保留单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t7 = domain.get('T-07')!
+      const t7Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-07')!
+      const t7TokenPath = domain.workerTokenPathFor('T-07', t7.assignmentId!, t7.generation)
+      assert.equal(existsSync(t7TokenPath), true)
+      writeFileSync(join(t7Tree.worktreePath, 'done.txt'), 'done\n', 'utf8')
+      git(['add', 'done.txt'], t7Tree.worktreePath)
+      git(['commit', '-m', 'feat: done'], t7Tree.worktreePath)
+      adapter.markExited(t7.assignmentId!)
+      const t7Done = await domain.verifyAndComplete('T-07', {
+        assignmentId: t7.assignmentId!,
+        generation: t7.generation,
+        requirementsVersion: t7.requirementsVersion,
+        summary: '本地提交完成',
+        accepted: true,
+      }, makeMemoryAdapters(adapter))
+      assert.equal(t7Done.status, 'completed')
+      assert.equal(existsSync(t7Tree.worktreePath), true, 'completed 工作树必须保留')
+      assert.equal(existsSync(t7TokenPath), false, 'completed 后旧代次 Worker Token 必须回收')
+
+      domain.submit({
+        opId: 'wt-failed-reconcile-preserve',
+        workspace: repoDir,
+        message: '失败与待核对工作树保留',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [
+          { title: '失败保留单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' },
+          { title: '待核对保留单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' },
+        ],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t8 = domain.get('T-08')!
+      const t9 = domain.get('T-09')!
+      const t8Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-08')!
+      const t9Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-09')!
+      const t8TokenPath = domain.workerTokenPathFor('T-08', t8.assignmentId!, t8.generation)
+      adapter.markExited(t8.assignmentId!)
+      const t8Failed = await domain.verifyAndComplete('T-08', {
+        assignmentId: t8.assignmentId!,
+        generation: t8.generation,
+        requirementsVersion: t8.requirementsVersion,
+        summary: '验证失败退出',
+        accepted: false,
+      }, makeMemoryAdapters(adapter))
+      domain.needsReconcile('T-09', '模拟核对现场', t9.assignmentId!, t9.generation)
+      assert.equal(t8Failed.status, 'failed')
+      assert.equal(domain.get('T-08')?.status, 'failed')
+      assert.equal(existsSync(t8Tree.worktreePath), true, 'failed 工作树必须保留')
+      assert.equal(existsSync(t8TokenPath), false, 'failed 后旧代次 Worker Token 必须回收')
+      assert.equal(domain.get('T-09')?.status, 'needs_reconcile')
+      assert.equal(existsSync(t9Tree.worktreePath), true, 'needs_reconcile 工作树必须保留')
+
+      domain.submit({
+        opId: 'wt-multigen-reuse-cancel',
+        workspace: repoDir,
+        message: '多代复用后取消自动回收',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '多代复用取消单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t10Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-10')!
+      domain.control({ opId: 'pause-t10', id: 'T-10', action: 'pause' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(domain.get('T-10')?.status, 'paused')
+      domain.control({ opId: 'resume-t10', id: 'T-10', action: 'resume' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(domain.get('T-10')?.generation, 2)
+      domain.control({ opId: 'cancel-t10-g2', id: 'T-10', action: 'cancel' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(domain.get('T-10')?.status, 'cancelled')
+      assert.equal(existsSync(t10Tree.worktreePath), false, '多代复用的干净取消 worktree 必须能自动回收')
+
+      domain.submit({
+        opId: 'wt-subdir-occupied-cancel',
+        workspace: repoDir,
+        message: '子目录被他单占用保留',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '子目录占用单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t11Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-11')!
+      const subDirInsideWt = join(t11Tree.worktreePath, 'packages', 'sub')
+      mkdirSync(subDirInsideWt, { recursive: true })
+      domain.submit({
+        opId: 'wt-subdir-other-ticket',
+        workspace: subDirInsideWt,
+        message: '他单占用该工作树子目录',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt-2' },
+        tasks: [{ title: '子目录只读单', instructions: '只读核查', mode: 'live_read', role: 'worker' }],
+      })
+      domain.control({ opId: 'cancel-t11', id: 'T-11', action: 'cancel' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(existsSync(t11Tree.worktreePath), true, '工作树子目录被其他非终态工单占用时必须保留')
+      assert.equal(domain.store.getDoc<WorktreeCleanupResult>('worktree_cleanup', 'T-11')?.preserved, true)
+
+      const t9CleanReconcile = domain.get('T-09')!
+      adapter.markExited(t9CleanReconcile.assignmentId!)
+      await domain.reconcile({
+        opId: 'reconcile-cancel-t9',
+        id: 'T-09',
+        action: 'cancel',
+        adapters: makeMemoryAdapters(adapter),
+      })
+      assert.equal(domain.get('T-09')?.status, 'cancelled')
+      assert.equal(existsSync(t9Tree.worktreePath), false, 'reconcile 取消干净工作树后必须自动回收')
+
+      domain.submit({
+        opId: 'wt-confirm-interrupted-cancel',
+        workspace: repoDir,
+        message: '外层事务 confirmInterrupted 取消后提交冲刷回收',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '中断取消单', instructions: '写工作树', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const t13 = domain.get('T-13')!
+      const t13Tree = domain.store.getDoc<AllocatedWorktree>('worktree', 'T-13')!
+      domain.control({ opId: 'cancel-t13-req', id: 'T-13', action: 'cancel' })
+      domain.confirmInterrupted('T-13', t13.assignmentId!, t13.generation, '宿主中断退出')
+      assert.equal(domain.get('T-13')?.status, 'cancelled')
+      assert.equal(existsSync(t13Tree.worktreePath), false, 'confirmInterrupted 外层事务提交后必须自动回收干净取消 worktree')
+
+      const orphanRepo = initGitRepo(join(dir, 'orphan-repo'))
+      const wm = new WorkspaceManager({ paths })
+      const orphanTree = wm.allocateWorktree(orphanRepo, {
+        ticketId: 'T-99',
+        generation: 1,
+        branchType: 'feat',
+        slug: 'orphan-branch-check',
+      })
+      git(['checkout', '--orphan', 'isolated-main'], orphanRepo)
+      git(['rm', '-rf', '.'], orphanRepo)
+      writeFileSync(join(orphanRepo, 'ORPHAN.md'), 'orphan\n', 'utf8')
+      git(['add', 'ORPHAN.md'], orphanRepo)
+      git(['commit', '-m', 'chore: orphan head'], orphanRepo)
+      const orphanReclaim = wm.reclaimCancelledWorktree({
+        tree: orphanTree,
+        ticketId: 'T-99',
+        repoCommonDir: orphanTree.repoCommonDir,
+        expectedGeneration: 1,
+      })
+      assert.equal(orphanReclaim.removed, true)
+      assert.equal(orphanReclaim.branchDeleted, false, 'git branch -d 失败时禁止使用 -D 强制删除分支')
+      assert.ok(orphanReclaim.branchDeleteError && orphanReclaim.branchDeleteError.length > 0)
+      assert.ok(git(['show-ref', '--verify', `refs/heads/${orphanTree.branchName}`], orphanRepo), 'branch -d 失败后原分支必须保留')
+    } finally {
+      await server.stop()
+    }
+  })
+})
+
+test('P0.2-5 Router 与 Worker 按宿主对齐临时/隔离目录及用户显式删除授权指令', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const paths = resolvePaths({ homeDir })
+    const workspace = join(dir, 'repo')
+    mkdirSync(workspace, { recursive: true })
+
+    const server = new CoordinatorServer({
+      paths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-directive',
+    })
+    await server.start()
+    try {
+      const policy = server.domain.setAutoRoutePolicy({ defaultMode: 'auto-route', resetSurfaces: true })
+      saveAutoRoutePolicyFile(paths.autoRoutePolicyPath, policy)
+
+      const agyHookOut = await runHook({
+        host: 'agy',
+        event: 'PreInvocation',
+        homeDir,
+        payload: {
+          conversationId: 'agy-router-dir',
+          invocationNum: 0,
+          workspacePaths: [workspace],
+          lastUserInput: '请帮我整理临时产物',
+        },
+      })
+      const agyCtx = String((agyHookOut.injectSteps as Array<{ systemMessage?: { systemMessage?: string } }>)[0]?.systemMessage?.systemMessage ?? '')
+      assert.ok(agyCtx.includes('.gemini/tmp/<ticketId>/'))
+      assert.ok(agyCtx.includes('.gemini/quarantine/'))
+      assert.equal(agyCtx.includes('.codex/tmp/<ticketId>/'), false)
+      assert.equal(agyCtx.includes('.codex/quarantine/'), false)
+      assert.ok(agyCtx.includes('无需重复发起 sa_worker_attention 反问'))
+      assert.ok(agyCtx.includes('admin/'))
+      assert.ok(agyCtx.includes('backups/'))
+
+      const codexHookOut = await runHook({
+        host: 'codex',
+        event: 'UserPromptSubmit',
+        homeDir,
+        payload: {
+          session_id: 'codex-router-dir',
+          cwd: workspace,
+          prompt: '请帮我整理临时产物',
+        },
+      })
+      const codexCtx = String((codexHookOut.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+      assert.ok(codexCtx.includes('.codex/tmp/<ticketId>/'))
+      assert.ok(codexCtx.includes('.codex/quarantine/'))
+      assert.equal(codexCtx.includes('.gemini/tmp/<ticketId>/'), false)
+      assert.equal(codexCtx.includes('.gemini/quarantine/'), false)
+      assert.ok(codexCtx.includes('无需重复发起 sa_worker_attention 反问'))
+      assert.ok(codexCtx.includes('admin/'))
+      assert.ok(codexCtx.includes('backups/'))
+
+      const domain = new Domain({ dbPath: ':memory:', settings: makeMemorySettings() })
+      try {
+        domain.submit({
+          opId: 'worker-agy-dir',
+          workspace,
+          message: 'AGY 宿主指令检查',
+          channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+          tasks: [{ title: 'AGY 工单', instructions: '清理指定旧草稿', mode: 'live_read', role: 'worker' }],
+        })
+        domain.submit({
+          opId: 'worker-codex-dir',
+          workspace,
+          message: 'Codex 宿主指令检查',
+          channel: { surface: 'codex-cli', clientSessionId: 'win-c' },
+          tasks: [{ title: 'Codex 工单', instructions: '清理指定旧草稿', mode: 'live_read', role: 'worker' }],
+        })
+        const agyPlan = domain.beginLaunch('T-01')!
+        const codexPlan = domain.beginLaunch('T-02')!
+        assert.ok(agyPlan.ctx.instructions.includes('.gemini/tmp/T-01/'))
+        assert.ok(agyPlan.ctx.instructions.includes('.gemini/quarantine/'))
+        assert.equal(agyPlan.ctx.instructions.includes('.codex/tmp/T-01/'), false)
+        assert.equal(agyPlan.ctx.instructions.includes('.codex/quarantine/'), false)
+        assert.ok(agyPlan.ctx.instructions.includes('无需重复发起 sa_worker_attention 反问'))
+        assert.ok(agyPlan.ctx.instructions.includes('严禁递归永久删除'))
+
+        assert.ok(codexPlan.ctx.instructions.includes('.codex/tmp/T-02/'))
+        assert.ok(codexPlan.ctx.instructions.includes('.codex/quarantine/'))
+        assert.equal(codexPlan.ctx.instructions.includes('.gemini/tmp/T-02/'), false)
+        assert.equal(codexPlan.ctx.instructions.includes('.gemini/quarantine/'), false)
+        assert.ok(codexPlan.ctx.instructions.includes('无需重复发起 sa_worker_attention 反问'))
+        assert.ok(codexPlan.ctx.instructions.includes('严禁递归永久删除'))
+      } finally {
+        domain.close()
+      }
+    } finally {
+      await server.stop()
+    }
+  })
+})

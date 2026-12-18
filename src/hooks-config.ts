@@ -4,15 +4,19 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createConsistencyBackup, inspectExistingSqliteStartupSha, type BackupConfigFileInput, type BackupMetadata } from './backup.ts'
 import { NO_WORKSPACE_SCOPE, type PoolKey } from './contracts.ts'
+import { resolvePaths, resolveRepoGitSha } from './paths.ts'
 
 export type HookHostKind = 'agy' | 'codex'
 
 export interface InstallHooksOptions {
+  readonly homeDir?: string
   readonly agyHooksPath?: string
   readonly codexHooksPath?: string
   readonly nodeBin?: string
   readonly hookScriptPath?: string
+  readonly gitSha?: string
   readonly uninstall?: boolean
   readonly dryRun?: boolean
 }
@@ -25,6 +29,7 @@ export interface InstallHooksResult {
   readonly agyUpdated: boolean
   readonly codexUpdated: boolean
   readonly agyHookGroupName: string
+  readonly backup?: BackupMetadata | null
 }
 
 const AGY_HOOK_GROUP = 'super-agent-auto-route'
@@ -85,6 +90,9 @@ function isManagedCodexEntry(entry: unknown): boolean {
 }
 
 export function installHostHooks(options: InstallHooksOptions = {}): InstallHooksResult {
+  const customAgy = Boolean(options.agyHooksPath?.trim())
+  const customCodex = Boolean(options.codexHooksPath?.trim())
+  const explicitHome = options.homeDir?.trim()
   const agyHooksPath = resolve(options.agyHooksPath?.trim() || defaultAgyHooksPath())
   const codexHooksPath = resolve(options.codexHooksPath?.trim() || defaultCodexHooksPath())
   const nodeBin = options.nodeBin?.trim() || process.execPath
@@ -186,7 +194,42 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
   codexRoot.hooks = existingCodexHooks
   const codexUpdated = true
 
+  let backup: BackupMetadata | null = null
   if (!dryRun) {
+    const agyExists = existsSync(agyHooksPath)
+    const codexExists = existsSync(codexHooksPath)
+    let backupsDir: string
+    let dbPath: string | undefined
+    let policyPath: string | undefined
+    if (explicitHome) {
+      const paths = resolvePaths({ homeDir: explicitHome })
+      backupsDir = paths.backupsDir
+      dbPath = paths.dbPath
+      policyPath = paths.autoRoutePolicyPath
+    } else if (customAgy || customCodex) {
+      backupsDir = join(dirname(customAgy ? agyHooksPath : codexHooksPath), '.super-agent-backups')
+    } else {
+      const paths = resolvePaths()
+      backupsDir = paths.backupsDir
+      dbPath = paths.dbPath
+      policyPath = paths.autoRoutePolicyPath
+    }
+    const dbNonEmpty = dbPath ? inspectExistingSqliteStartupSha(dbPath).nonEmpty : false
+    if (agyExists || codexExists || dbNonEmpty) {
+      const configFiles: BackupConfigFileInput[] = []
+      if (agyExists) configFiles.push({ name: 'agy-hooks.json', sourcePath: agyHooksPath })
+      if (codexExists) configFiles.push({ name: 'codex-hooks.json', sourcePath: codexHooksPath })
+      if (policyPath && existsSync(policyPath)) {
+        configFiles.push({ name: 'auto-route-policy.json', sourcePath: policyPath })
+      }
+      backup = createConsistencyBackup({
+        backupsDir,
+        reason: uninstall ? 'uninstall-hooks' : 'install-hooks',
+        gitSha: options.gitSha?.trim() || resolveRepoGitSha() || 'unknown',
+        ...(dbNonEmpty && dbPath ? { dbPath } : {}),
+        configFiles,
+      })
+    }
     if (agyUpdated) writeJsonAtomic(agyHooksPath, agyRoot)
     writeJsonAtomic(codexHooksPath, codexRoot)
   }
@@ -199,6 +242,7 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
     agyUpdated,
     codexUpdated,
     agyHookGroupName: AGY_HOOK_GROUP,
+    backup,
   }
 }
 

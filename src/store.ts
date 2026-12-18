@@ -245,6 +245,7 @@ export function outboxWorkspace(workspace: string): string {
 export class Store implements Repositories {
   readonly db: DatabaseSync
   private savepointSeq = 0
+  private readonly afterCommitCallbacks: Array<() => void> = []
 
   constructor(path: string, private readonly now: () => string = () => new Date().toISOString()) {
     if (path !== ':memory:') {
@@ -395,19 +396,39 @@ export class Store implements Repositories {
     }
   }
 
+  onAfterCommit(callback: () => void): void {
+    if (!this.db.isTransaction) {
+      callback()
+      return
+    }
+    this.afterCommitCallbacks.push(callback)
+  }
+
   atomic<T>(work: () => T): T {
     const outer = !this.db.isTransaction
+    const mark = this.afterCommitCallbacks.length
     const savepoint = `sa_atomic_${++this.savepointSeq}`
     this.db.exec(outer ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${savepoint}`)
+    let committed = false
     try {
       const value = work()
       this.db.exec(outer ? 'COMMIT' : `RELEASE ${savepoint}`)
+      committed = true
+      if (outer && this.afterCommitCallbacks.length > 0) {
+        const callbacks = this.afterCommitCallbacks.splice(0)
+        for (const cb of callbacks) {
+          cb()
+        }
+      }
       return value
     } catch (error) {
-      if (this.db.isTransaction) {
-        try {
-          this.db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`)
-        } catch {
+      if (!committed) {
+        this.afterCommitCallbacks.length = outer ? 0 : mark
+        if (this.db.isTransaction) {
+          try {
+            this.db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`)
+          } catch {
+          }
         }
       }
       throw error

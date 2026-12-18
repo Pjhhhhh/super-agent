@@ -28,6 +28,7 @@ import {
   type TaskInput,
 } from './contracts.ts'
 import { Domain } from './domain.ts'
+import { createConsistencyBackup, inspectExistingSqliteStartupSha, listBackups } from './backup.ts'
 import { installHostHooks } from './hooks-config.ts'
 import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents } from './launchd.ts'
@@ -101,6 +102,7 @@ const BOOLEAN_FLAGS = new Set([
   '--allow-all-workspaces',
   '--confirm-no-active-execution',
   '--ack-dirty-lease',
+  '--list',
   '--help',
   '-h',
 ])
@@ -532,7 +534,8 @@ function usage(): string {
     '  event --input <JSON文件或->  提交一条本机来源记录',
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
-    '  install-hooks [--uninstall] [--dry-run] [--agy-hooks P] [--codex-hooks P]  安装或卸载三端自动路由 Hook',
+    '  install-hooks [--uninstall] [--dry-run] [--home D] [--agy-hooks P] [--codex-hooks P]  安装或卸载三端自动路由 Hook',
+    '  backup [--reason R] [--list] [--home D]  主动创建或列出一致性备份（在线走 Coordinator，离线本地执行）',
     '  on [--surface S] [--reset]      开启默认或指定端自动路由（新发话进入只读 Router；Coordinator 常驻不变）',
     '  off [--surface S] [--reset]     切回默认或指定端原生直通（离线可用；在途工单不受影响）',
     '  policy [status]                 查看当前 Auto-Route Policy 与三端解析生效态',
@@ -881,13 +884,124 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'install-hooks') {
+    if (parsed.flags.has('--home') && !homeOverride?.trim()) {
+      throw new Error('--home 不能为空')
+    }
     const res = installHostHooks({
+      ...(homeOverride ? { homeDir: homeOverride } : {}),
       agyHooksPath: parsed.flags.get('--agy-hooks'),
       codexHooksPath: parsed.flags.get('--codex-hooks'),
       uninstall: parsed.booleans.has('--uninstall'),
       dryRun: parsed.booleans.has('--dry-run'),
     })
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`)
+    return
+  }
+
+  if (command === 'backup') {
+    if (parsed.flags.has('--home') && !homeOverride?.trim()) {
+      throw new Error('--home 不能为空')
+    }
+    const workerDetected = ['SA_WORKER_HOST', 'SA_ASSIGNMENT_ID', 'SA_TICKET_ID'].filter(key => {
+      const val = process.env[key]
+      return typeof val === 'string' && val.trim().length > 0
+    })
+    if (workerDetected.length > 0) {
+      throw new Error(`禁止后台 Worker 执行 backup 命令（检测到标记: ${workerDetected.join(', ')}）`)
+    }
+    if (parsed.positionals.length > 0) {
+      throw new Error(`backup 不接受位置参数: ${parsed.positionals.join(' ')}`)
+    }
+    for (const flag of parsed.flags.keys()) {
+      if (flag !== '--reason' && flag !== '--home') {
+        throw new Error(`backup 不支持选项: ${flag}`)
+      }
+    }
+    for (const flag of parsed.booleans) {
+      if (flag !== '--list') {
+        throw new Error(`backup 不支持布尔选项: ${flag}`)
+      }
+    }
+    const isList = parsed.booleans.has('--list')
+    const rawReason = parsed.flags.get('--reason')
+    if (isList && rawReason !== undefined) {
+      throw new Error('backup --list 与 --reason 不能同时指定')
+    }
+    if (rawReason !== undefined && !rawReason.trim()) {
+      throw new Error('--reason 不能为空')
+    }
+    const reason = rawReason?.trim() || 'manual'
+    const paths = resolvePaths({ homeDir: homeOverride })
+
+    if (existsSync(paths.daemonInfoPath)) {
+      let info: { pid?: unknown; port?: unknown }
+      try {
+        info = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8')) as { pid?: unknown; port?: unknown }
+      } catch {
+        throw new Error('daemon.json 解析失败，无法确认 Coordinator 离线状态，禁止本地回退备份')
+      }
+      const pid = typeof info.pid === 'number' ? info.pid : Number(info.pid)
+      if (!Number.isSafeInteger(pid) || pid <= 0) {
+        throw new Error('daemon.json 中的 pid 无效，无法确认 Coordinator 离线状态，禁止本地回退备份')
+      }
+      if (isPidAlive(pid)) {
+        const port = typeof info.port === 'number' ? info.port : Number(info.port)
+        if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
+          throw new Error(`Coordinator 正在运行（PID ${pid}），但 daemon.json 端口无效，禁止离线回退`)
+        }
+        if (!existsSync(paths.authTokenPath)) {
+          throw new Error(`Coordinator 正在运行（PID ${pid}），但缺少 auth.token，禁止离线回退`)
+        }
+        const authToken = readFileSync(paths.authTokenPath, 'utf8').trim()
+        if (!authToken) {
+          throw new Error(`Coordinator 正在运行（PID ${pid}），但 auth.token 为空，禁止离线回退`)
+        }
+        const envTimeout = Number(process.env.SA_BACKUP_HTTP_TIMEOUT_MS)
+        const timeoutMs = Number.isFinite(envTimeout) && envTimeout >= 50 && envTimeout <= 60_000
+          ? Math.trunc(envTimeout)
+          : 15_000
+        const res = await fetch(`http://127.0.0.1:${port}/backup`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify(isList ? { list: true } : { reason }),
+        })
+        if (!res.ok) {
+          const text = (await res.text().catch(() => '')).trim()
+          let detail = text
+          if (text) {
+            try {
+              const errBody = JSON.parse(text) as { error?: unknown }
+              if (typeof errBody.error === 'string' && errBody.error.trim()) detail = errBody.error.trim()
+            } catch {}
+          }
+          throw new Error(detail ? `在线备份请求失败 (HTTP ${res.status}): ${detail}` : `在线备份请求失败 (HTTP ${res.status})`)
+        }
+        const payload = await res.json()
+        process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
+        return
+      }
+    }
+
+    if (isList) {
+      process.stdout.write(`${JSON.stringify({ ok: true, backups: listBackups(paths.backupsDir) }, null, 2)}\n`)
+      return
+    }
+    const dbNonEmpty = inspectExistingSqliteStartupSha(paths.dbPath).nonEmpty
+    const configFiles = existsSync(paths.autoRoutePolicyPath)
+      ? [{ name: 'auto-route-policy.json', sourcePath: paths.autoRoutePolicyPath }]
+      : []
+    const backup = createConsistencyBackup({
+      backupsDir: paths.backupsDir,
+      reason,
+      gitSha: resolveRepoGitSha() ?? 'unknown',
+      ...(dbNonEmpty ? { dbPath: paths.dbPath } : {}),
+      configFiles,
+    })
+    process.stdout.write(`${JSON.stringify(backup, null, 2)}\n`)
     return
   }
 
@@ -900,6 +1014,19 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       mode?: AutoRouteMode
       resetSurfaces?: boolean
     }): AutoRoutePolicy => {
+      const dbNonEmpty = inspectExistingSqliteStartupSha(paths.dbPath).nonEmpty
+      const hasPolicyFile = existsSync(paths.autoRoutePolicyPath)
+      if (dbNonEmpty || hasPolicyFile) {
+        createConsistencyBackup({
+          backupsDir: paths.backupsDir,
+          reason: 'policy-change',
+          gitSha: resolveRepoGitSha() ?? 'unknown',
+          ...(dbNonEmpty ? { dbPath: paths.dbPath } : {}),
+          configFiles: hasPolicyFile
+            ? [{ name: 'auto-route-policy.json', sourcePath: paths.autoRoutePolicyPath }]
+            : [],
+        })
+      }
       const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
       const domain = new Domain({ dbPath: paths.dbPath, settings })
       try {
