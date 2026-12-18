@@ -1862,7 +1862,15 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       const active = status === 'active' || anyInProgress
       if (active) {
         const remainingPids = await this.scanAssignmentProcessesAsync(handle.assignmentId).catch(() => [])
-        if (session) {
+        if (
+          session
+          && this.ws === socket
+          && socket.readyState === WebSocket.OPEN
+          && this.sessionsByAssignment.get(handle.assignmentId) === session
+          && session.activeTurnId === turnId
+          && !session.settledTurnIds.has(turnId)
+          && session.threadStatus !== 'notLoaded'
+        ) {
           session.turnActive = true
           session.threadStatus = 'active'
         }
@@ -1893,7 +1901,11 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       if (scan.pids.length > 0) {
         return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的残留受控子进程', remainingPids: scan.pids }
       }
-      if (this.ws !== socket || socket.readyState !== WebSocket.OPEN || (session && session.activeTurnId !== turnId)) {
+      if (
+        this.ws !== socket
+        || socket.readyState !== WebSocket.OPEN
+        || (session && (this.sessionsByAssignment.get(handle.assignmentId) !== session || session.activeTurnId !== turnId || session.threadStatus === 'notLoaded'))
+      ) {
         return { quiescent: false, unknown: true, conflict: true, reason: 'Codex 静默探测期间连接或轮次已变化' }
       }
       if (session) {
@@ -1902,7 +1914,14 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       }
       return { quiescent: true, remainingPids: [] }
     } catch {
-      return this.failProbeWithProcessCheck(handle, '无法核对 Codex 轮次或子进程状态', false)
+      const liveActiveSession = Boolean(
+        session
+        && this.ws === socket
+        && socket.readyState === WebSocket.OPEN
+        && this.sessionsByAssignment.get(handle.assignmentId) === session
+        && session.turnActive,
+      )
+      return this.failProbeWithProcessCheck(handle, '无法核对 Codex 轮次或子进程状态', liveActiveSession)
     }
   }
 

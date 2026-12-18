@@ -4212,6 +4212,7 @@ export class CoordinatorServer {
           throw new Error(`工单 ${existing.id} 当前状态为 ${existing.status}，仅 needs_reconcile 状态允许使用 confirmNoActiveExecution`)
         }
       }
+      const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
       let controlled: TicketView
       if (existing?.status === 'needs_reconcile' || isReconcileReplay) {
         if (action === 'pause') {
@@ -4224,6 +4225,9 @@ export class CoordinatorServer {
             adapters: this.adapters,
             confirmNoActiveExecution,
             adminAuthorized: false,
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            ...(confirmNoActiveExecution && actorChannel ? { expectedChannel: actorChannel } : {}),
+            ...(confirmNoActiveExecution && session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
             ...(reason !== undefined ? { reason } : {}),
             ...(actorChannel ? { actor: actorChannel } : {}),
           })
@@ -4235,6 +4239,9 @@ export class CoordinatorServer {
             adapters: this.adapters,
             confirmNoActiveExecution: true,
             adminAuthorized: false,
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            ...(actorChannel ? { expectedChannel: actorChannel } : {}),
+            ...(session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
             ...(reason !== undefined ? { reason } : {}),
             ...(actorChannel ? { actor: actorChannel } : {}),
           })
@@ -4247,11 +4254,16 @@ export class CoordinatorServer {
               adapters: this.adapters,
               confirmNoActiveExecution: false,
               adminAuthorized: false,
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
               ...(actorChannel ? { actor: actorChannel } : {}),
             })
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error)
-            if (msg.includes('已确认存在活跃执行')) {
+            const currentStopTarget = this.domain.store.getTicketIndex(ticketId)?.stopTarget ?? null
+            if (
+              msg.includes('已确认存在活跃执行')
+              || ((msg.includes('外部执行状态不可确认') || msg.includes('存在不可人工覆盖的静默冲突')) && currentStopTarget !== 'cancelled')
+            ) {
               this.domain.control({ opId: `${opId}:cancel-intent`, id: ticketId, action: 'cancel' })
               await this.scheduleControls()
               controlled = this.domain.get(ticketId)!

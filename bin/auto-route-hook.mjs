@@ -72,6 +72,10 @@ const WATCHDOG_READ_BOOL_FLAGS = new Set(['--policy-history'])
 const WORKER_FORBIDDEN_SA_SUBCOMMANDS = new Set([
   'cancel', 'pause', 'resume', 'on', 'off', 'policy', 'inbox', 'takeover', 'trial',
   'daemon', 'install-hooks', 'install-launchd', 'exchange', 'submit', 'follow', 'approve',
+  'spawn-subtask', 'subscribe', 'unsubscribe', 'event', 'poll-sources', 'watchdog', 'preauth', 'a2a',
+])
+const RECURSIVE_SHELL_COMMANDS = new Set([
+  'rg', 'grep', 'egrep', 'fgrep', 'find', 'fd', 'ag', 'ack', 'tree', 'tar', 'zip', 'rsync', 'du', 'cp',
 ])
 const ALLOWED_AWAIT_OUTBOX_ENV_NAMES = new Set(['SUPER_AGENT_HOME', 'SA_DISABLE_NOTIFICATIONS'])
 const DANGEROUS_ENV_NAME = /^(?:PATH|NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|IFS|LD_.*|DYLD_.*)$/
@@ -622,14 +626,53 @@ function isPathInsideOrEqual(targetPath, protectedPath) {
   return targetPath === protectedPath || targetPath.startsWith(`${protectedPath}/`)
 }
 
-function expandHomeVars(rawPath, homeDir) {
+function expandHomeVars(rawPath, homeDir, envMap = null) {
   const userHome = homedir()
-  return rawPath
+  let out = rawPath
     .replace(/\$\{SUPER_AGENT_HOME\}/g, homeDir)
     .replace(/\$SUPER_AGENT_HOME\b/g, homeDir)
     .replace(/\$\{HOME\}/g, userHome)
     .replace(/\$HOME\b/g, userHome)
-    .replace(/^~(?=\/|$)/, userHome)
+    .replace(/(^|[\s"'=:<>&|;(])~(?=\/|$|[\s"'<>|;&)])/g, `$1${userHome}`)
+  if (envMap && envMap.size > 0) {
+    out = out
+      .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, k) => (envMap.has(k) ? envMap.get(k) : m))
+      .replace(/\$([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, k) => (envMap.has(k) ? envMap.get(k) : m))
+  }
+  return out
+}
+
+function stripShellQuotesAndEscapes(text) {
+  return text.replace(/\\(.)/g, '$1').replace(/["']/g, '')
+}
+
+function extractSuperAgentSubcommandFromTokens(tokens, idx) {
+  if (idx >= tokens.length) return ''
+  const cmdTok = tokens[idx]
+  const baseCmd = basename(cmdTok)
+  let afterScript = -1
+  if (baseCmd === 'super-agent' || baseCmd === 'super-agent.mjs' || resolveTrustedAbsolutePath(cmdTok) === TRUSTED_CLI_SCRIPT) {
+    afterScript = idx + 1
+  } else if (baseCmd === 'node' || resolveTrustedAbsolutePath(cmdTok) === TRUSTED_NODE_BIN) {
+    for (let j = idx + 1; j < tokens.length; j++) {
+      const t = tokens[j]
+      if (basename(t) === 'super-agent.mjs' || basename(t) === 'super-agent' || resolveTrustedAbsolutePath(t) === TRUSTED_CLI_SCRIPT) {
+        afterScript = j + 1
+        break
+      }
+    }
+  }
+  if (afterScript < 0 || afterScript >= tokens.length) return ''
+  for (let j = afterScript; j < tokens.length; j++) {
+    const t = tokens[j]
+    if (t === '--home' || t === '--settings' || t === '--workspace' || t === '--surface' || t === '--session') {
+      j++
+      continue
+    }
+    if (t.startsWith('-')) continue
+    return t
+  }
+  return ''
 }
 
 function extractAllPathArgs(toolName, args) {
@@ -655,6 +698,9 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
   const adminTokenCanon = canonicalizePath(join(homeDir, 'admin', 'admin.token'), homeDir)
   const backupsDirCanon = canonicalizePath(join(homeDir, 'backups'), homeDir)
   const homeDirCanon = canonicalizePath(homeDir, homeDir)
+  const worktreesDirCanon = canonicalizePath(join(homeDir, 'worktrees'), homeDir)
+  const workspaceCanon = workspace !== NO_WORKSPACE ? canonicalizePath(workspace, homeDir) : ''
+  const baseDirCanon = canonicalizePath(expandHomeVars(baseDir, homeDir), homedir())
   const workerProtectedFiles = isWorker
     ? [
         canonicalizePath(join(homeDir, 'auth.token'), homeDir),
@@ -666,21 +712,37 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
       ]
     : []
 
-  const hitsProtectedTarget = rawTarget => {
-    const expanded = expandHomeVars(rawTarget.trim(), homeDir)
+  const isSafeWorktreePath = canon => Boolean(
+    workspaceCanon
+    && isPathInsideOrEqual(workspaceCanon, worktreesDirCanon)
+    && isPathInsideOrEqual(canon, workspaceCanon),
+  )
+
+  const enclosesProtectedDir = canon => (
+    canon === homeDirCanon
+    || isPathInsideOrEqual(adminDirCanon, canon)
+    || isPathInsideOrEqual(backupsDirCanon, canon)
+  )
+
+  const isSensitiveCanon = canon => (
+    isPathInsideOrEqual(canon, adminDirCanon)
+    || canon === adminTokenCanon
+    || isPathInsideOrEqual(canon, backupsDirCanon)
+    || workerProtectedFiles.some(pf => isPathInsideOrEqual(canon, pf))
+  )
+
+  const isOwnWorkerTokenValue = val => {
+    if (!isWorker || !val || val.includes('..')) return false
+    const canon = canonicalizePath(val, baseDir)
+    const tokenDirCanon = canonicalizePath(join(homeDir, 'worker-tokens'), homeDir)
+    return isPathInsideOrEqual(canon, tokenDirCanon) && /^[A-Za-z0-9._-]+\.token$/.test(basename(canon))
+  }
+
+  const hitsProtectedTarget = (rawTarget, dirBase = baseDir, envMap = null) => {
+    const expanded = expandHomeVars(rawTarget.trim(), homeDir, envMap)
     if (!expanded) return false
-    const canon = canonicalizePath(expanded, baseDir)
-    if (
-      isPathInsideOrEqual(canon, adminDirCanon)
-      || canon === adminTokenCanon
-      || isPathInsideOrEqual(canon, backupsDirCanon)
-    ) {
-      return true
-    }
-    if (workerProtectedFiles.some(pf => isPathInsideOrEqual(canon, pf))) {
-      return true
-    }
-    return false
+    const canon = canonicalizePath(expanded, dirBase)
+    return isSensitiveCanon(canon)
   }
 
   const isRecursiveSearchTool = /^(?:grep_search|find_by_name|list_dir|Grep|Glob|LS)$/i.test(toolName)
@@ -690,7 +752,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
     }
     if (isRecursiveSearchTool) {
       const canon = canonicalizePath(expandHomeVars(rawTarget, homeDir), baseDir)
-      if (isPathInsideOrEqual(adminDirCanon, canon) || isPathInsideOrEqual(backupsDirCanon, canon) || canon === homeDirCanon) {
+      if (enclosesProtectedDir(canon)) {
         return '禁止 Router 或 Worker 扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
       }
     }
@@ -699,76 +761,177 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
   if (SHELL_TOOLS.has(toolName)) {
     const cmdLine = String(toolArgs.CommandLine ?? toolArgs.command ?? toolArgs.cmd ?? '').trim()
     if (!cmdLine) return null
-    const expandedCmd = expandHomeVars(cmdLine, homeDir)
-    if (/(?:--confirm-no-active-execution|--ack-dirty-lease|\/admin\/reconcile-cancel|SUPER_AGENT_ADMIN_TOKEN|admin\.token)/i.test(expandedCmd)) {
+    const dequotedCmd = expandHomeVars(stripShellQuotesAndEscapes(cmdLine), homeDir)
+    if (/(?:--confirm-no-active-execution|--ack-dirty-lease|\/admin\/reconcile-cancel|SUPER_AGENT_ADMIN_TOKEN|admin\.token)/i.test(dequotedCmd)) {
       return '禁止 Router 或 Worker 读取独立管理凭证或通过 Shell 发起人工核销。'
     }
     if (
-      expandedCmd.includes(adminDirCanon)
-      || expandedCmd.includes(adminTokenCanon)
-      || expandedCmd.includes(backupsDirCanon)
-      || expandedCmd.includes(join(homeDir, 'admin'))
-      || expandedCmd.includes(join(homeDir, 'backups'))
+      dequotedCmd.includes(adminDirCanon)
+      || dequotedCmd.includes(adminTokenCanon)
+      || dequotedCmd.includes(backupsDirCanon)
+      || dequotedCmd.includes(join(homeDir, 'admin'))
+      || dequotedCmd.includes(join(homeDir, 'backups'))
     ) {
       return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
     }
     const segments = parseShellSegments(cmdLine)
     if (!segments) {
-      const workerSensitive = isWorker && /(?:auth\.token|state\.sqlite|daemon\.json|worker-claims|worker-tokens)/i.test(expandedCmd)
+      if (isSensitiveCanon(baseDirCanon) || baseDirCanon === homeDirCanon) {
+        return '禁止 Router 或 Worker 在 Super Agent 状态/管理/备份目录中执行复杂 Shell 表达式。'
+      }
+      let scannable = dequotedCmd
+      if (isSafeWorktreePath(workspaceCanon) && !dequotedCmd.includes('..')) {
+        scannable = scannable.split(workspaceCanon).join('').split(workspace).join('')
+      }
+      if (isWorker) {
+        scannable = scannable.replace(
+          new RegExp(`--token-file(?:=|\\s+)(?:${homeDirCanon.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}|${homeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})/worker-tokens/[A-Za-z0-9._-]+\\.token`, 'g'),
+          '',
+        )
+      }
+      const workerSensitive = isWorker && /(?:auth\.token|state\.sqlite|daemon\.json|worker-claims|worker-tokens)/i.test(scannable)
       if (
         workerSensitive
-        || /(?:admin\.token|admin\/|backups\/|reconcile-cancel|confirm-no-active-execution|ack-dirty-lease|SUPER_AGENT_ADMIN_TOKEN)/i.test(expandedCmd)
-        || expandedCmd.includes(homeDirCanon)
-        || expandedCmd.includes(homeDir)
+        || scannable.includes(homeDirCanon)
+        || scannable.includes(homeDir)
       ) {
         return '禁止 Router 或 Worker 通过复杂 Shell 表达式访问管理凭证或执行受限管理操作。'
       }
-      return null
-    }
-    for (const tokens of segments) {
-      let idx = 0
-      while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++
-      const isSafeSaCli = isTrustedAwaitOutboxSegment(tokens, idx) || isTrustedSuperAgentReadOnlySegment(tokens, idx)
-      const segCmd = idx < tokens.length ? basename(tokens[idx]) : ''
-      for (const tok of tokens) {
-        if (/(?:--confirm-no-active-execution|--ack-dirty-lease|\/admin\/reconcile-cancel|SUPER_AGENT_ADMIN_TOKEN|admin\.token)/i.test(tok)) {
-          return '禁止 Router 或 Worker 读取独立管理凭证或发起人工核销。'
-        }
-        if ((tok.includes('/') || tok.startsWith('.') || tok.startsWith('~') || tok.includes('$')) && hitsProtectedTarget(tok)) {
+      const roughTokens = dequotedCmd.split(/[\s<>|;&()]+/).filter(Boolean)
+      for (const rt of roughTokens) {
+        if (!rt.startsWith('-') && hitsProtectedTarget(rt, baseDir)) {
           return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
         }
-        if (!isSafeSaCli && /[*?[\]]/.test(tok)) {
-          const globPrefix = tok.slice(0, tok.search(/[*?[\]]/))
-          const expandedPrefix = expandHomeVars(globPrefix, homeDir)
-          if (expandedPrefix) {
-            const prefixDir = canonicalizePath(dirname(expandedPrefix.endsWith('/') ? `${expandedPrefix}x` : expandedPrefix), baseDir)
-            if (isPathInsideOrEqual(prefixDir, homeDirCanon) || isPathInsideOrEqual(homeDirCanon, prefixDir)) {
-              return '禁止 Router 或 Worker 通过通配符遍历 Super Agent 状态目录。'
+        const eqIdx = rt.indexOf('=')
+        if (eqIdx > 0 && eqIdx < rt.length - 1 && hitsProtectedTarget(rt.slice(eqIdx + 1), baseDir)) {
+          return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
+        }
+      }
+      if (isWorker) {
+        for (let i = 0; i < roughTokens.length; i++) {
+          const sub = extractSuperAgentSubcommandFromTokens(roughTokens, i)
+          if (sub && WORKER_FORBIDDEN_SA_SUBCOMMANDS.has(sub)) {
+            return `禁止 Worker 执行受限控制或管理命令（super-agent ${sub}）。`
+          }
+        }
+      }
+      return null
+    }
+    let currentBaseDir = baseDir
+    const envMap = new Map()
+    for (const tokens of segments) {
+      let idx = 0
+      while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+        const eq = tokens[idx].indexOf('=')
+        envMap.set(tokens[idx].slice(0, eq), expandHomeVars(tokens[idx].slice(eq + 1), homeDir, envMap))
+        idx++
+      }
+      const segCmd = idx < tokens.length ? basename(tokens[idx]) : ''
+      if (segCmd === 'export') {
+        for (let j = idx + 1; j < tokens.length; j++) {
+          const eq = tokens[j].indexOf('=')
+          if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tokens[j].slice(0, eq))) {
+            envMap.set(tokens[j].slice(0, eq), expandHomeVars(tokens[j].slice(eq + 1), homeDir, envMap))
+          }
+        }
+      }
+      const isSafeSaCli = isTrustedAwaitOutboxSegment(tokens, idx) || isTrustedSuperAgentReadOnlySegment(tokens, idx)
+      const saSub = extractSuperAgentSubcommandFromTokens(tokens, idx)
+      const isWorkerReportCli = isWorker && (saSub === 'worker-progress' || saSub === 'worker-report')
+      const currentBaseCanon = canonicalizePath(expandHomeVars(currentBaseDir, homeDir, envMap), homedir())
+      if (!isSafeSaCli && (isSensitiveCanon(currentBaseCanon) || currentBaseCanon === homeDirCanon)) {
+        return '禁止 Router 或 Worker 在 Super Agent 状态/管理/备份目录中执行 Shell 命令。'
+      }
+      const isRecursiveSeg = RECURSIVE_SHELL_COMMANDS.has(segCmd)
+        || (segCmd === 'ls' && tokens.slice(idx + 1).some(t => /^-[A-Za-z]*R/.test(t) || t === '--recursive'))
+      let sawPathArgForRecursive = false
+      for (let tIdx = 0; tIdx < tokens.length; tIdx++) {
+        const tok = tokens[tIdx]
+        const expandedTok = expandHomeVars(tok, homeDir, envMap)
+        if (/(?:--confirm-no-active-execution|--ack-dirty-lease|\/admin\/reconcile-cancel|SUPER_AGENT_ADMIN_TOKEN|admin\.token)/i.test(expandedTok)) {
+          return '禁止 Router 或 Worker 读取独立管理凭证或发起人工核销。'
+        }
+        if (!isSafeSaCli) {
+          if ((expandedTok.includes(homeDirCanon) || expandedTok.includes(homeDir)) && /\$/.test(expandedTok)) {
+            return '禁止 Router 或 Worker 通过变量拼接访问 Super Agent 状态目录。'
+          }
+          const checkValue = val => {
+            if (!val) return null
+            if (isWorkerReportCli && isOwnWorkerTokenValue(val)) return null
+            const canon = canonicalizePath(val, currentBaseDir)
+            if (isSensitiveCanon(canon)) {
+              return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
+            }
+            if (canon === homeDirCanon) {
+              return '禁止 Router 或 Worker 通过 Shell 访问 Super Agent 状态根目录。'
+            }
+            if (isRecursiveSeg && enclosesProtectedDir(canon)) {
+              return '禁止 Router 或 Worker 递归扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
+            }
+            return null
+          }
+          if (tIdx > idx) {
+            if (!expandedTok.startsWith('-')) {
+              if (isRecursiveSeg && !(segCmd === 'rg' || segCmd === 'grep' || segCmd === 'egrep' || segCmd === 'fgrep' || segCmd === 'ag' || segCmd === 'ack')) {
+                sawPathArgForRecursive = true
+              } else if (isRecursiveSeg && tIdx > idx + 1) {
+                sawPathArgForRecursive = true
+              }
+              const err = checkValue(expandedTok)
+              if (err) return err
+            } else {
+              const eqIdx = expandedTok.indexOf('=')
+              if (eqIdx > 0 && eqIdx < expandedTok.length - 1) {
+                const err = checkValue(expandedTok.slice(eqIdx + 1))
+                if (err) return err
+              }
+            }
+            let strippedTok = expandedTok
+            if (isSafeWorktreePath(workspaceCanon) && !expandedTok.includes('..')) {
+              strippedTok = strippedTok.split(workspaceCanon).join('').split(workspace).join('')
+            }
+            if (isWorkerReportCli && isOwnWorkerTokenValue(expandedTok.includes('=') ? expandedTok.slice(expandedTok.indexOf('=') + 1) : expandedTok)) {
+              strippedTok = ''
+            }
+            if (strippedTok.includes(homeDirCanon) || strippedTok.includes(homeDir)) {
+              return '禁止 Router 或 Worker 通过 Shell 参数引用 Super Agent 状态目录。'
+            }
+          }
+          if (/[*?[\]{}]/.test(expandedTok)) {
+            const firstMeta = expandedTok.search(/[*?[\]{}]/)
+            const globPrefix = expandedTok.slice(0, firstMeta)
+            const prefixDir = globPrefix
+              ? canonicalizePath(globPrefix.endsWith('/') ? globPrefix : dirname(globPrefix), currentBaseDir)
+              : currentBaseCanon
+            if (
+              isSensitiveCanon(prefixDir)
+              || (isPathInsideOrEqual(prefixDir, homeDirCanon) && !isSafeWorktreePath(prefixDir))
+              || enclosesProtectedDir(prefixDir)
+            ) {
+              return '禁止 Router 或 Worker 通过通配符或展开表达式遍历 Super Agent 状态目录。'
             }
           }
         }
       }
-      if (!isSafeSaCli && segCmd === 'cd' && tokens[idx + 1]) {
-        const cdCanon = canonicalizePath(expandHomeVars(tokens[idx + 1], homeDir), baseDir)
-        if (isPathInsideOrEqual(cdCanon, homeDirCanon) || isPathInsideOrEqual(adminDirCanon, cdCanon) || isPathInsideOrEqual(backupsDirCanon, cdCanon)) {
+      if (!isSafeSaCli && isRecursiveSeg && !sawPathArgForRecursive && enclosesProtectedDir(currentBaseCanon)) {
+        return '禁止 Router 或 Worker 在包含独立管理凭证（admin/）或备份目录（backups/）的目录中执行递归搜索。'
+      }
+      if (!isSafeSaCli && segCmd === 'cd') {
+        const cdRaw = tokens[idx + 1]
+        const cdCanon = cdRaw
+          ? canonicalizePath(expandHomeVars(cdRaw, homeDir, envMap), currentBaseDir)
+          : canonicalizePath(homedir(), homedir())
+        if (
+          isSensitiveCanon(cdCanon)
+          || cdCanon === homeDirCanon
+          || (isPathInsideOrEqual(cdCanon, homeDirCanon) && !isSafeWorktreePath(cdCanon))
+        ) {
           return '禁止 Router 或 Worker 切换至 Super Agent 状态/管理/备份目录。'
         }
+        currentBaseDir = cdCanon
       }
-      if (isWorker && idx < tokens.length) {
-        const cmdTok = tokens[idx]
-        const baseCmd = basename(cmdTok)
-        let sub = ''
-        if (baseCmd === 'super-agent' || baseCmd === 'super-agent.mjs' || resolveTrustedAbsolutePath(cmdTok) === TRUSTED_CLI_SCRIPT) {
-          sub = tokens[idx + 1] ?? ''
-        } else if ((baseCmd === 'node' || resolveTrustedAbsolutePath(cmdTok) === TRUSTED_NODE_BIN) && tokens[idx + 1]) {
-          const scriptTok = tokens[idx + 1]
-          if (basename(scriptTok) === 'super-agent.mjs' || basename(scriptTok) === 'super-agent' || resolveTrustedAbsolutePath(scriptTok) === TRUSTED_CLI_SCRIPT) {
-            sub = tokens[idx + 2] ?? ''
-          }
-        }
-        if (sub && WORKER_FORBIDDEN_SA_SUBCOMMANDS.has(sub)) {
-          return `禁止 Worker 执行受限控制或管理命令（super-agent ${sub}）。`
-        }
+      if (isWorker && saSub && WORKER_FORBIDDEN_SA_SUBCOMMANDS.has(saSub)) {
+        return `禁止 Worker 执行受限控制或管理命令（super-agent ${saSub}）。`
       }
     }
   }
@@ -788,7 +951,7 @@ function isReadOnlyShell(commandLine) {
       idx++
     }
     const cmdRaw = tokens[idx]
-    if (!cmdRaw) continue
+    if (!cmdRaw) return false
     if (isTrustedAwaitOutboxSegment(tokens, idx)) continue
     if (isTrustedSuperAgentReadOnlySegment(tokens, idx)) continue
     const cmd = basename(cmdRaw)

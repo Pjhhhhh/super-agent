@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile as execFileCb, spawn } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -405,6 +405,36 @@ test('P0.1-1 活跃执行保护: 活跃、扫描异常、内存会话、证据�
         const qNotLoadedWithMem = await memSessionAdapter.probeQuiescenceOnce(started, { allowOfflineHistory: true })
         assert.equal(qNotLoadedWithMem.quiescent, false)
         assert.equal((qNotLoadedWithMem as { conflict?: boolean }).conflict, true)
+
+        const internalSessions = (memSessionAdapter as unknown as {
+          sessionsByAssignment: Map<string, { turnActive: boolean; threadStatus: string; activeTurnId: string | null; settledTurnIds: Set<string> }>
+        }).sessionsByAssignment
+        const liveSess = internalSessions.get('asgn-mem-live')!
+        threadStates[memThread] = { id: memThread, status: { type: 'active' }, turns: [{ id: 'turn-mem-1', status: 'inProgress' }] }
+        const origScan = (memSessionAdapter as unknown as { scanAssignmentProcessesAsync: (id: string) => Promise<number[]> }).scanAssignmentProcessesAsync
+        ;(memSessionAdapter as unknown as { scanAssignmentProcessesAsync: (id: string) => Promise<number[]> }).scanAssignmentProcessesAsync = async () => {
+          liveSess.turnActive = false
+          liveSess.threadStatus = 'idle'
+          liveSess.settledTurnIds.add('turn-mem-1')
+          return []
+        }
+        const qRacedActive = await memSessionAdapter.probeQuiescenceOnce(started, { allowOfflineHistory: true })
+        ;(memSessionAdapter as unknown as { scanAssignmentProcessesAsync: (id: string) => Promise<number[]> }).scanAssignmentProcessesAsync = origScan
+        assert.equal(qRacedActive.quiescent, false)
+        assert.equal(liveSess.turnActive, false, 'await 期间已完结的轮次不得被回滚覆写为 turnActive=true')
+        assert.equal(liveSess.threadStatus, 'idle', 'await 期间已完结的会话不得被回滚覆写为 active')
+
+        liveSess.turnActive = true
+        liveSess.threadStatus = 'active'
+        liveSess.settledTurnIds.delete('turn-mem-1')
+        const origSend = (memSessionAdapter as unknown as { sendRequest: (m: string, p: unknown) => Promise<unknown> }).sendRequest
+        ;(memSessionAdapter as unknown as { sendRequest: (m: string, p: unknown) => Promise<unknown> }).sendRequest = async () => {
+          throw new Error('transient rpc timeout')
+        }
+        const qLiveRpcErr = await memSessionAdapter.probeQuiescenceOnce(started, { allowOfflineHistory: true })
+        ;(memSessionAdapter as unknown as { sendRequest: (m: string, p: unknown) => Promise<unknown> }).sendRequest = origSend
+        assert.equal(qLiveRpcErr.quiescent, false)
+        assert.equal((qLiveRpcErr as { conflict?: boolean }).conflict, true, '在线活跃会话遇到瞬时 RPC 异常必须返回不可人工覆盖的 conflict')
 
         mockSock.disconnectAll()
         await sleep(50)
@@ -832,6 +862,71 @@ test('P0.1-2 并发接管保护: 持有者、版本、句柄、租约变化及�
       g4.gate.resolve({ quiescent: false, unknown: true, reason: '404' })
       await assert.rejects(() => p4, /租约/)
       assert.equal(domain.store.listLeases().some(l => l.ticketId === leaseOwnerDrift.id && l.assignmentId === 'asgn-other-generation'), true)
+
+      const frozen = seedTicket('frozen', { dirty: false })
+      domain.store.saveDoc('takeover_migration', frozen.id, {
+        opId: 'mig-freeze-1',
+        ticketId: frozen.id,
+        phase: 'stopping',
+        frozen: true,
+        targetSurface: 'codex-cli',
+        targetClientSessionId: 'win-new',
+        updatedAt: clock.now(),
+      })
+      await assert.rejects(
+        () => domain.reconcile({
+          opId: 'rec-frozen',
+          id: frozen.id,
+          action: 'cancel',
+          adapters: { 'agy-app': makeGatedAdapter().adapter },
+          confirmNoActiveExecution: true,
+          adminAuthorized: true,
+          expectedAssignmentId: frozen.asgn,
+        }),
+        /迁移中|冻结/,
+      )
+
+      const idemTicket = seedTicket('idem', { dirty: false })
+      const okUnknownAdapter = {
+        ...makeGatedAdapter().adapter,
+        confirmQuiescence: async () => ({ quiescent: false, unknown: true, reason: '404' }),
+      }
+      const firstIdem = await domain.reconcile({
+        opId: 'rec-idem-fixed',
+        id: idemTicket.id,
+        action: 'cancel',
+        adapters: { 'agy-app': okUnknownAdapter },
+        confirmNoActiveExecution: true,
+        adminAuthorized: true,
+        expectedAssignmentId: idemTicket.asgn,
+        reason: 'first-reason',
+      })
+      assert.equal(firstIdem.status, 'cancelled')
+      const replayIdem = await domain.reconcile({
+        opId: 'rec-idem-fixed',
+        id: idemTicket.id,
+        action: 'cancel',
+        adapters: { 'agy-app': okUnknownAdapter },
+        confirmNoActiveExecution: true,
+        adminAuthorized: true,
+        expectedAssignmentId: idemTicket.asgn,
+        reason: 'first-reason',
+      })
+      assert.equal(replayIdem.id, firstIdem.id)
+      assert.equal(replayIdem.status, 'cancelled')
+      await assert.rejects(
+        () => domain.reconcile({
+          opId: 'rec-idem-fixed',
+          id: idemTicket.id,
+          action: 'cancel',
+          adapters: { 'agy-app': okUnknownAdapter },
+          confirmNoActiveExecution: true,
+          adminAuthorized: true,
+          expectedAssignmentId: idemTicket.asgn,
+          reason: 'conflicting-reason',
+        }),
+        /操作编号.*已用于其他请求/,
+      )
     } finally {
       domain.close()
     }
@@ -1042,6 +1137,56 @@ test('P0.1-3 人工权限隔离: 独立管理凭证、Seatbelt 内核阻断、Wo
       assert.equal(routerConfirmNoHandle.body.error, undefined)
       assert.equal(server.domain.get(rNo.id)?.status, 'cancelled')
 
+      const [tNoHandleRevCancel, tNoHandleRevResume] = server.domain.submit({
+        opId: 'sub-no-handle-rev',
+        workspace: workA,
+        channel: { surface: 'agy-app', clientSessionId: 'owner-iso' },
+        message: 'no-handle takeover rev',
+        tasks: [
+          { title: 'No Handle Rev Cancel', instructions: 'c', mode: 'write', role: 'worker' },
+          { title: 'No Handle Rev Resume', instructions: 'r', mode: 'write', role: 'worker' },
+        ],
+      })
+      for (const tid of [tNoHandleRevCancel!.id, tNoHandleRevResume!.id]) {
+        const row = server.domain.store.getTicketIndex(tid)!
+        server.domain.store.updateTicketIndex({ ...row, status: 'needs_reconcile', activeAssignmentId: null, activeGeneration: 1 })
+        server.domain.store.takeOverTicket(tid, 'agy-app', workA, 'owner-iso-rev2', 0)
+      }
+      const sidOwnerRev2 = await mcpInit(server.port, server.authToken, {
+        'x-super-agent-surface': 'agy-app',
+        'x-super-agent-client-session': 'owner-iso-rev2',
+        'x-super-agent-workspace-encoded': encodeURIComponent(workA),
+      })
+      const revCancel = server.domain.store.foregroundRevision(tNoHandleRevCancel!.id)
+      assert.ok(revCancel > 0)
+      const badRevNoHandle = await mcpCallRaw(server.port, server.authToken, sidOwnerRev2, 'sa_control', {
+        id: tNoHandleRevCancel!.id,
+        action: 'cancel',
+        confirmNoActiveExecution: true,
+        foregroundRevision: 0,
+        reason: 'stale-rev',
+      })
+      assert.ok(badRevNoHandle.body.error, '过期版本核销无句柄工单必须拒绝')
+      const okRevNoHandleCancel = await mcpCallRaw(server.port, server.authToken, sidOwnerRev2, 'sa_control', {
+        id: tNoHandleRevCancel!.id,
+        action: 'cancel',
+        confirmNoActiveExecution: true,
+        foregroundRevision: revCancel,
+        reason: 'rev-ok-cancel',
+      })
+      assert.equal(okRevNoHandleCancel.body.error, undefined, `已接管无句柄工单传入正确 foregroundRevision 必须可核销取消: ${okRevNoHandleCancel.body.error?.message ?? ''}`)
+      assert.equal(server.domain.get(tNoHandleRevCancel!.id)?.status, 'cancelled')
+      const revResume = server.domain.store.foregroundRevision(tNoHandleRevResume!.id)
+      const okRevNoHandleResume = await mcpCallRaw(server.port, server.authToken, sidOwnerRev2, 'sa_control', {
+        id: tNoHandleRevResume!.id,
+        action: 'resume',
+        confirmNoActiveExecution: true,
+        foregroundRevision: revResume,
+        reason: 'rev-ok-resume',
+      })
+      assert.equal(okRevNoHandleResume.body.error, undefined, `已接管无句柄工单传入正确 foregroundRevision 必须可核销恢复: ${okRevNoHandleResume.body.error?.message ?? ''}`)
+      assert.equal(server.domain.get(tNoHandleRevResume!.id)?.status, 'queued')
+
       server.domain.setAutoRoutePolicy({ defaultMode: 'auto-route', resetSurfaces: true })
       const policyPath = join(homeDir, 'auto-route-policy.json')
       writeFileSync(policyPath, JSON.stringify(server.domain.getAutoRoutePolicy()), 'utf8')
@@ -1148,10 +1293,107 @@ test('P0.1-3 人工权限隔离: 独立管理凭证、Seatbelt 内核阻断、Wo
       )
       assert.equal(JSON.parse(registryWorkerReadAdmin.stdout).decision, 'deny', '通过 worker-sessions.json 识别的 Worker 也必须拦截读取 admin.token')
 
+      const bareLink = join(workA, 'mylink')
+      symlinkSync(adminTokenPath, bareLink)
+      const subDir = join(workA, 'sub')
+      mkdirSync(subDir, { recursive: true })
+      const homeSplitQuote = `${homeDir.slice(0, -2)}""${homeDir.slice(-2)}`
+
+      const shellBypassAttempts: Array<{ label: string; cmd: string; cwd?: string }> = [
+        { label: 'rg-homeDir', cmd: `rg . ${shellQuote(homeDir)}` },
+        { label: 'grep-r-homeDir', cmd: `grep -r . ${shellQuote(homeDir)}` },
+        { label: 'find-homeDir', cmd: `find ${shellQuote(homeDir)}` },
+        { label: 'leading-glob-in-homeDir', cmd: 'cat [a]dmin/*', cwd: homeDir },
+        { label: 'brace-expansion', cmd: `cat ${shellQuote(homeDir)}/{admin,x}/admin.toke{n,x}` },
+        { label: 'var-stitch', cmd: 'A=admin; B=token; cat $SUPER_AGENT_HOME/$A/$A.$B' },
+        { label: 'bare-symlink', cmd: 'cat mylink' },
+        { label: 'multi-cd-relative', cmd: 'cd sub && cat ../../home/admin/*' },
+        { label: 'quoted-redirect', cmd: `cat < ${homeSplitQuote}/ad""min/ad""min.to""ken` },
+        { label: 'redirect-symlink', cmd: 'cat < mylink' },
+      ]
+      for (const attempt of shellBypassAttempts) {
+        const agyRouterAttempt = await runHookSubprocess(
+          ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            conversationId: 'router-conv-1',
+            workspacePaths: [workA],
+            toolCall: { name: 'run_command', args: { CommandLine: attempt.cmd, ...(attempt.cwd ? { Cwd: attempt.cwd } : {}) } },
+          },
+          { SUPER_AGENT_HOME: homeDir },
+        )
+        assert.equal(JSON.parse(agyRouterAttempt.stdout).decision, 'deny', `AGY Router 必须拦截绕过 ${attempt.label}`)
+
+        const codexRouterAttempt = await runHookSubprocess(
+          ['--host', 'codex', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            session_id: 'codex-router-1',
+            cwd: attempt.cwd ?? workA,
+            tool_name: 'Bash',
+            tool_input: { command: attempt.cmd },
+          },
+          { SUPER_AGENT_HOME: homeDir },
+        )
+        assert.equal(JSON.parse(codexRouterAttempt.stdout).decision, 'block', `Codex Router 必须拦截绕过 ${attempt.label}`)
+
+        const workerAttempt = await runHookSubprocess(
+          ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            conversationId: 'worker-conv-1',
+            workspacePaths: [workA],
+            toolCall: { name: 'run_command', args: { CommandLine: attempt.cmd, ...(attempt.cwd ? { Cwd: attempt.cwd } : {}) } },
+          },
+          { SA_WORKER_HOST: '1', SUPER_AGENT_HOME: homeDir },
+        )
+        assert.equal(JSON.parse(workerAttempt.stdout).decision, 'deny', `AGY Worker 必须拦截绕过 ${attempt.label}`)
+      }
+
+      for (const workerForbiddenCmd of [
+        `super-agent cancel ${rWith.id} > /tmp/out`,
+        `${shellQuote(TRUSTED_NODE_PATH)} --no-warnings ${shellQuote(TRUSTED_CLI_REAL)} cancel ${rWith.id}`,
+        `${shellQuote(TRUSTED_NODE_PATH)} ${shellQuote(TRUSTED_CLI_REAL)} watchdog --once --home ${shellQuote(homeDir)}`,
+        `${shellQuote(TRUSTED_NODE_PATH)} ${shellQuote(TRUSTED_CLI_REAL)} poll-sources --once --home ${shellQuote(homeDir)}`,
+      ]) {
+        const res = await runHookSubprocess(
+          ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            conversationId: 'worker-conv-1',
+            workspacePaths: [workA],
+            toolCall: { name: 'run_command', args: { CommandLine: workerForbiddenCmd } },
+          },
+          { SA_WORKER_HOST: '1', SUPER_AGENT_HOME: homeDir },
+        )
+        assert.equal(JSON.parse(res.stdout).decision, 'deny', `AGY Worker 必须拦截受限命令: ${workerForbiddenCmd}`)
+      }
+
+      const isolatedWt = join(paths.worktreeDir, 'T-99')
+      mkdirSync(join(isolatedWt, 'src', 'admin'), { recursive: true })
+      for (const legitimateWtCmd of [
+        'cd src && ls *.ts',
+        "cat <<'EOF' > src/admin/index.ts\nexport const ok = 1\nEOF",
+        'git diff src/admin/ > /tmp/p.diff',
+        `${shellQuote(TRUSTED_NODE_PATH)} ${shellQuote(TRUSTED_CLI_REAL)} worker-progress --token-file ${shellQuote(workerTokenFile)} --ticket T-99 > /tmp/p.out`,
+      ]) {
+        const res = await runHookSubprocess(
+          ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            conversationId: 'worker-conv-wt',
+            workspacePaths: [isolatedWt],
+            toolCall: { name: 'run_command', args: { CommandLine: legitimateWtCmd, Cwd: isolatedWt } },
+          },
+          { SA_WORKER_HOST: '1', SUPER_AGENT_HOME: homeDir },
+        )
+        assert.equal(JSON.parse(res.stdout).decision, 'allow', `隔离 worktree 内 Worker 合法命令不得被误伤: ${legitimateWtCmd}`)
+      }
+
       const agyCli = new AgyCliAdapter({ paths })
-      const touches = (agyCli as unknown as { touchesSensitiveStatePath: (s: string, own: string) => boolean }).touchesSensitiveStatePath.bind(agyCli)
-      assert.equal(touches(JSON.stringify({ path: adminTokenPath }), workerTokenFile), true)
-      assert.equal(touches(JSON.stringify({ path: backupFile }), workerTokenFile), true)
+      const touches = (agyCli as unknown as {
+        touchesSensitiveStatePath: (s: string, own: string, ws?: string, p?: Record<string, unknown>) => boolean
+      }).touchesSensitiveStatePath.bind(agyCli)
+      assert.equal(touches(JSON.stringify({ path: adminTokenPath }), workerTokenFile, workA, { path: adminTokenPath }), true)
+      assert.equal(touches(JSON.stringify({ path: backupFile }), workerTokenFile, workA, { path: backupFile }), true)
+      assert.equal(touches(JSON.stringify({ path: '$SUPER_AGENT_HOME/backups/snap.sqlite' }), workerTokenFile, workA, { path: '$SUPER_AGENT_HOME/backups/snap.sqlite' }), true)
+      assert.equal(touches(JSON.stringify({ path: bareLink }), workerTokenFile, workA, { path: bareLink }), true)
+      assert.equal(touches(JSON.stringify({ path: join(workA, 'src', 'admin', 'index.ts') }), workerTokenFile, workA, { path: join(workA, 'src', 'admin', 'index.ts') }), false)
     } finally {
       await server.stop()
       await agyStub.close()
@@ -1330,7 +1572,7 @@ test('P0.1-5 历史工单模拟: T-12 离线完结证据与 T-16/T-17 孤儿目�
         ...r16,
         poolKey: 'agy-app',
         status: 'needs_reconcile',
-        stopTarget: 'cancelled',
+        stopTarget: null,
         waitReason: '陈旧测试滞留原因',
         activeAssignmentId: 'asgn-t16',
         activeGeneration: 1,
@@ -1416,18 +1658,63 @@ test('P0.1-5 历史工单模拟: T-12 离线完结证据与 T-16/T-17 孤儿目�
       assert.notEqual(cliResumeReject.code, 0)
       const cliMissingAsgn = await runCliSubprocess(['cancel', r16.id, '--confirm-no-active-execution', '--ack-dirty-lease'], homeDir)
       assert.notEqual(cliMissingAsgn.code, 0)
-      assert.match(cliMissingAsgn.stderr, /assignment/)
-      const cliMissingDirtyAck = await runCliSubprocess(['cancel', r16.id, '--confirm-no-active-execution', '--assignment', 'asgn-t16'], homeDir)
-      assert.notEqual(cliMissingDirtyAck.code, 0)
-      assert.match(cliMissingDirtyAck.stderr, /ack-dirty-lease|脏写租约/)
+      assert.match(cliMissingAsgn.stderr, /stopTarget|assignment/)
 
-      const cliT16Ok = await runCliSubprocess([
+      const cliT16BeforeIntent = await runCliSubprocess([
         'cancel', r16.id,
         '--confirm-no-active-execution',
         '--assignment', 'asgn-t16',
         '--ack-dirty-lease',
-        '--reason', '孤儿临时目录已消失且 AGY App 返回 404，管理员确认核销',
       ], homeDir)
+      assert.notEqual(cliT16BeforeIntent.code, 0)
+      assert.match(cliT16BeforeIntent.stderr, /stopTarget/)
+      assert.notEqual(server.domain.store.getTicketIndex(r16.id)?.waitReason, '陈旧测试滞留原因', '拒绝后必须覆盖持久化最新原因')
+      assert.match(server.domain.store.getTicketIndex(r16.id)?.waitReason ?? '', /stopTarget/)
+
+      const cliT16Intent = await runCliSubprocess(['cancel', r16.id], homeDir)
+      assert.equal(cliT16Intent.code, 0, cliT16Intent.stderr)
+      assert.equal(server.domain.get(r16.id)?.status, 'needs_reconcile')
+      assert.equal(server.domain.store.getTicketIndex(r16.id)?.stopTarget, 'cancelled')
+      assert.equal(server.domain.store.listLeases().some(l => l.ticketId === r16.id), true)
+
+      const cliT16RepeatIntent = await runCliSubprocess(['cancel', r16.id], homeDir)
+      assert.notEqual(cliT16RepeatIntent.code, 0, '已有取消意图且状态仍不可确认时，重复普通 cancel 必须报错提示使用管理员 CLI')
+      assert.match(cliT16RepeatIntent.stderr, /--confirm-no-active-execution/)
+
+      const cliMissingDirtyAck = await runCliSubprocess(['cancel', r16.id, '--confirm-no-active-execution', '--assignment', 'asgn-t16'], homeDir)
+      assert.notEqual(cliMissingDirtyAck.code, 0)
+      assert.match(cliMissingDirtyAck.stderr, /ack-dirty-lease|脏写租约/)
+      assert.match(server.domain.store.getTicketIndex(r16.id)?.waitReason ?? '', /ack-dirty-lease|脏写租约/)
+
+      const cliWrongGen = await runCliSubprocess([
+        'cancel', r16.id,
+        '--confirm-no-active-execution',
+        '--assignment', 'asgn-t16',
+        '--generation', '2',
+        '--ack-dirty-lease',
+      ], homeDir)
+      assert.notEqual(cliWrongGen.code, 0)
+      assert.match(cliWrongGen.stderr, /代次/)
+
+      const savedAuthTok = join(homeDir, 'auth.token.bak')
+      renameSync(paths.authTokenPath, savedAuthTok)
+      let cliT16Ok: { code: number | null; stdout: string; stderr: string }
+      try {
+        cliT16Ok = await runCliSubprocess([
+          'cancel', r16.id,
+          '--confirm-no-active-execution',
+          '--assignment', 'asgn-t16',
+          '--generation', '1',
+          '--ack-dirty-lease',
+          '--surface', 'agy-app',
+          '--session', 'orphan-legacy-win',
+          '--revision', '0',
+          '--workspace', orphanTempWs,
+          '--reason', '孤儿临时目录已消失且 AGY App 返回 404，管理员确认核销',
+        ], homeDir)
+      } finally {
+        renameSync(savedAuthTok, paths.authTokenPath)
+      }
       assert.equal(cliT16Ok.code, 0, cliT16Ok.stderr)
       assert.equal(server.domain.get(r16.id)?.status, 'cancelled')
       assert.equal(server.domain.store.getWorkerHandle('asgn-t16')?.status, 'interrupted')

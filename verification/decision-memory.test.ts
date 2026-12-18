@@ -160,10 +160,10 @@ test('真实 HTTP MCP 只允许已绑定前台在原工作区写入与召回，�
     assert.equal(server.domain.list().length, 1)
   } finally {
     await server.stop()
-    for (const file of [paths.authTokenPath, paths.autoRoutePolicyPath, paths.workerSessionsPath]) {
+    for (const file of [paths.authTokenPath, paths.adminTokenPath, paths.autoRoutePolicyPath, paths.workerSessionsPath]) {
       if (existsSync(file)) unlinkSync(file)
     }
-    for (const dir of [paths.workerClaimsDir, paths.workerTokenDir, paths.leaseDir, paths.worktreeDir,
+    for (const dir of [paths.adminDir, paths.workerClaimsDir, paths.workerTokenDir, paths.leaseDir, paths.worktreeDir,
       paths.logDir, paths.emptyWorkspaceDir, paths.socketDir, other, root]) rmdirSync(dir)
   }
 })
