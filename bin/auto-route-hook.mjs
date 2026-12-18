@@ -17,6 +17,7 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const DIRECT_TURN_TTL_MS = 5 * 60 * 1000
 
@@ -59,6 +60,17 @@ const VALID_SURFACES = new Set(['agy-app', 'agy-cli', 'codex-cli'])
 const NO_WORKSPACE = 'sa:no-workspace'
 const MAX_UNIX_SOCKET_BYTES = 80
 const WORKER_MARKERS = ['[Super Agent Worker Assignment]', '[Super Agent Worker 契约]', '[Super Agent Incremental Input]']
+const TERMINAL_OR_PAUSED = new Set(['completed', 'failed', 'cancelled', 'needs_reconcile', 'paused'])
+const AWAIT_OUTBOX_VALUE_FLAGS = new Set(['--session', '--surface', '--home', '--workspace', '--ticket', '--timeout'])
+const AWAIT_OUTBOX_BOOL_FLAGS = new Set(['--no-workspace'])
+const TRUSTED_CLI_SCRIPT = (() => {
+  const raw = fileURLToPath(new URL('./super-agent.mjs', import.meta.url))
+  try { return realpathSync(raw) } catch { return resolve(raw) }
+})()
+const TRUSTED_NODE_PATH = resolve(process.execPath)
+const TRUSTED_NODE_BIN = (() => {
+  try { return realpathSync(TRUSTED_NODE_PATH) } catch { return TRUSTED_NODE_PATH }
+})()
 
 const FILE_WRITE_TOOLS = new Set([
   'write_file',
@@ -381,7 +393,99 @@ function isSafeArtifact(canonicalTarget, sessionId) {
   return prefixes.some(p => canonicalTarget === p || canonicalTarget.startsWith(`${p}/`))
 }
 
-function isReadOnlyShell(commandLine) {
+function shellQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`
+}
+
+function buildAwaitOutboxCommand({ surface, sessionId, homeDir }) {
+  return `${shellQuote(TRUSTED_NODE_PATH)} ${shellQuote(TRUSTED_CLI_SCRIPT)} await-outbox --session ${shellQuote(sessionId)} --surface ${shellQuote(surface)} --home ${shellQuote(homeDir)}`
+}
+
+function tokenizeShellSegment(seg) {
+  const tokens = []
+  let cur = ''
+  let inToken = false
+  let quote = ''
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i]
+    if (!quote) {
+      if (/\s/.test(ch)) {
+        if (inToken) {
+          tokens.push(cur)
+          cur = ''
+          inToken = false
+        }
+        continue
+      }
+      inToken = true
+      if (ch === "'" || ch === '"') {
+        quote = ch
+        continue
+      }
+      if (ch === '\\') {
+        if (i + 1 >= seg.length) return null
+        cur += seg[++i]
+        continue
+      }
+      cur += ch
+    } else if (quote === "'") {
+      if (ch === "'") {
+        quote = ''
+        continue
+      }
+      cur += ch
+    } else {
+      if (ch === '"') {
+        quote = ''
+        continue
+      }
+      if (ch === '\\' && i + 1 < seg.length && ['"', '\\', '$', '`'].includes(seg[i + 1])) {
+        cur += seg[++i]
+        continue
+      }
+      cur += ch
+    }
+  }
+  if (quote) return null
+  if (inToken) tokens.push(cur)
+  return tokens
+}
+
+function hasValidAwaitOutboxArgs(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]
+    if (AWAIT_OUTBOX_BOOL_FLAGS.has(arg)) continue
+    if (AWAIT_OUTBOX_VALUE_FLAGS.has(arg)) {
+      if (i + 1 >= args.length || !args[i + 1]) return false
+      i += 1
+      continue
+    }
+    const eqIdx = arg.indexOf('=')
+    if (eqIdx > 0 && AWAIT_OUTBOX_VALUE_FLAGS.has(arg.slice(0, eqIdx)) && arg.slice(eqIdx + 1).length > 0) continue
+    return false
+  }
+  return true
+}
+
+function isTrustedAwaitOutboxSegment(tokens, idx, baseDir) {
+  const cmdRaw = tokens[idx]
+  if (!cmdRaw) return false
+  const isNodeBinary = cmdRaw === 'node' || canonicalizePath(cmdRaw, baseDir) === TRUSTED_NODE_BIN
+  if (isNodeBinary) {
+    const scriptArg = tokens[idx + 1]
+    const subCmd = tokens[idx + 2]
+    if (!scriptArg || subCmd !== 'await-outbox') return false
+    if (canonicalizePath(scriptArg, baseDir) !== TRUSTED_CLI_SCRIPT) return false
+    return hasValidAwaitOutboxArgs(tokens.slice(idx + 3))
+  }
+  if (canonicalizePath(cmdRaw, baseDir) === TRUSTED_CLI_SCRIPT) {
+    if (tokens[idx + 1] !== 'await-outbox') return false
+    return hasValidAwaitOutboxArgs(tokens.slice(idx + 2))
+  }
+  return false
+}
+
+function isReadOnlyShell(commandLine, baseDir = process.cwd()) {
   const trimmed = commandLine.trim()
   if (!trimmed) return true
   if (trimmed.includes('$(') || trimmed.includes('`') || trimmed.includes('\n')) return false
@@ -393,15 +497,17 @@ function isReadOnlyShell(commandLine) {
       const cleaned = seg.replace(/(?:\d*>>?\s*\/dev\/null|\d*>&\d+)/g, '')
       if (/(^|[^0-9&])>>?/.test(cleaned)) return false
     }
-    const tokens = seg.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []
+    const tokens = tokenizeShellSegment(seg)
+    if (!tokens) return false
     let idx = 0
     while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++
     const cmdRaw = tokens[idx]
     if (!cmdRaw) continue
-    const cmd = basename(cmdRaw.replace(/^["']|["']$/g, ''))
+    if (isTrustedAwaitOutboxSegment(tokens, idx, baseDir)) continue
+    const cmd = basename(cmdRaw)
     if (cmd === 'super-agent') continue
     if (cmd === 'git') {
-      const sub = tokens[idx + 1]?.replace(/^["']|["']$/g, '') ?? ''
+      const sub = tokens[idx + 1] ?? ''
       if (!READ_ONLY_GIT_SUBCOMMANDS.has(sub)) return false
       if (sub === 'branch' && tokens.slice(idx + 2).some(t => /^-[dDmMcC]/.test(t))) return false
       continue
@@ -424,7 +530,10 @@ function formatHostOutput(host, event, result) {
     if (event === 'PreToolUse') {
       return result.deny ? { decision: 'deny', reason: result.reason } : { decision: 'allow' }
     }
-    if (event === 'Stop') return { decision: '' }
+    if (event === 'PostToolUse') return {}
+    if (event === 'Stop') {
+      return result.continueStop ? { decision: 'continue', reason: result.reason } : { decision: '' }
+    }
     if (result.context) {
       return { injectSteps: [{ systemMessage: { systemMessage: result.context } }] }
     }
@@ -459,7 +568,7 @@ async function postCoordinator(daemon, path, body, timeoutMs = 800) {
   return await res.json()
 }
 
-function buildRouterDirective({ surface, sessionId, workspace, workspaces, hb }) {
+function buildRouterDirective({ host, surface, sessionId, homeDir, workspace, workspaces, hb }) {
   const tickets = Array.isArray(hb?.activeTickets) ? hb.activeTickets : []
   const recentTerminal = Array.isArray(hb?.recentTerminalTickets) ? hb.recentTerminalTickets : []
   const attentions = Array.isArray(hb?.pendingAttentions) ? hb.pendingAttentions : []
@@ -478,8 +587,14 @@ function buildRouterDirective({ surface, sessionId, workspace, workspaces, hb })
     '- 已接管的工单执行控制、追问、审批或订阅前，从 sa_status 核对持有会话及 foregroundRevision，并携带原值。旧窗口只能查看。',
     '- 纯概念问答/简单只读解释可直接秒回，不建工单；',
     '- 涉及改码、写文档、测试构建或多步调研时，禁止主会话预先通读待改源码或跑构建/测试命令；仅按用户诉求（最多 1 次轻量路径确认）直接调 sa_submit（或 sa_follow 复用活跃工单），原样携带 surface、clientSessionId、workspace；',
-    '- 默认全双工异步立即返回：sa_submit 成功后立即结束本轮交还主会话，不调 sa_wait 死等；严禁使用 schedule 或反复 read_file / run_command 盯梢 Worker 日志；仅当用户明确要求同步等结果时，才调一次长 sa_wait（如 timeoutMs: 110000）；',
+    host === 'agy'
+      ? '- 默认全双工异步立即返回：不调 sa_wait 死等；严禁使用 schedule 或反复 read_file / run_command 盯梢 Worker 日志；仅当用户明确要求同步等结果时，才调一次长 sa_wait（如 timeoutMs: 110000）；'
+      : '- 默认全双工异步立即返回：sa_submit 成功后立即结束本轮交还主会话，不调 sa_wait 死等；严禁使用 schedule 或反复 read_file / run_command 盯梢 Worker 日志；仅当用户明确要求同步等结果时，才调一次长 sa_wait（如 timeoutMs: 110000）；',
   ]
+  if (host === 'agy' && sessionId) {
+    const awaitCmd = buildAwaitOutboxCommand({ surface, sessionId, homeDir })
+    lines.push(`- AGY 后台监听与续挂规则：当 sa_submit、sa_resolve_attention、sa_follow 或 sa_control(resume) 执行成功且本窗仍有在途工作（排除 completed/failed/cancelled/needs_reconcile/paused）时，若尚无对应的运行中 await-outbox 监听，须在结束本轮前通过原生后台 run_command（WaitMsBeforeAsync: 500）启动一次监听：\`${awaitCmd}\`，随后立即结束本轮归还前台输入权；严禁同步长期等待、忙轮询、重复挂起或重复派单；监听唤醒后按工作目标向原窗汇报成果或待用户决定的事项，后续操作继续遵守精确 id、持有者与 foregroundRevision 校验。`)
+  }
   if (outbox.length > 0) {
     const receipts = outbox.map(o => ({
       tickets: Array.isArray(o.ticketIds) ? o.ticketIds : o.ticketId ? [o.ticketId] : [],
@@ -753,7 +868,8 @@ async function runHook() {
 
     if (SHELL_TOOLS.has(toolName)) {
       const cmdLine = String(toolArgs.CommandLine ?? toolArgs.command ?? toolArgs.cmd ?? '').trim()
-      if (!cmdLine || isReadOnlyShell(cmdLine)) return formatHostOutput(host, event, {})
+      const baseDir = workspace === NO_WORKSPACE ? homedir() : workspace
+      if (!cmdLine || isReadOnlyShell(cmdLine, baseDir)) return formatHostOutput(host, event, {})
       return deny(`禁止主会话直接执行变更型 Shell 命令（${cmdLine.slice(0, 80)}）。`)
     }
 
@@ -774,9 +890,7 @@ async function runHook() {
       return formatHostOutput(host, event, {})
     }
     if (host === 'agy') {
-      return formatHostOutput(host, event, {
-        context: `[Super Agent 已派单] 已受理后台工作。请按返回的工作目标用 1~2 句话简短确认（默认不播报内部工单编号、版本号或无关目录；仅在消歧、授权、排障或用户询问时说明）。若尚未挂起唤醒监听，请仅执行一次后台 run_command（WaitMsBeforeAsync: 500）运行 \`super-agent await-outbox --session "${sessionId}" --surface "${surface}"\`，随后立刻结束本轮归还主会话，严禁再调用 sa_wait / sa_status / schedule。`,
-      })
+      return formatHostOutput(host, event, {})
     }
     return formatHostOutput(host, event, {
       context: '[Super Agent 已派单] 已受理后台工作。请按返回的工作目标用 1~2 句话简短确认（默认不播报内部工单编号、版本号或无关目录；仅在消歧、授权、排障或用户询问时说明），并直接结束本轮归还主会话，严禁再调用 sa_wait / sa_status 或任何等待命令。',
@@ -803,16 +917,41 @@ async function runHook() {
   }
 
   if (event === 'Stop') {
+    const wasDirectTurn = Boolean(sessionId) && hasActiveDirectTurn(homeDir, sessionId)
+    let hb = null
     if (sessionId) {
       revokeDirectTurn(homeDir, sessionId)
-      await postCoordinator(daemon, '/router/heartbeat', {
+      hb = await postCoordinator(daemon, '/router/heartbeat', {
         surface,
         clientSessionId: sessionId,
         workspace,
         ...(workspaces.length > 1 ? { workspaces } : {}),
         status: 'idle',
         transcriptPath,
-      }, 700)
+      }, 700).catch(() => null)
+    }
+    if (host === 'agy' && sessionId && !wasDirectTurn) {
+      const termReason = typeof input.terminationReason === 'string' ? input.terminationReason.trim() : ''
+      const hasStopError = Boolean(typeof input.error === 'string' ? input.error.trim() : input.error)
+      const normalStop = !hasStopError && (!termReason || termReason === 'NO_TOOL_CALL')
+      const inFlightTickets = (Array.isArray(hb?.activeTickets) ? hb.activeTickets : [])
+        .filter(t => !TERMINAL_OR_PAUSED.has(String(t?.status ?? '')))
+      const pendingAttentions = Array.isArray(hb?.pendingAttentions) ? hb.pendingAttentions : []
+      if (
+        hb
+        && !hb.isWorker
+        && input.fullyIdle === true
+        && input.continuationActive !== true
+        && normalStop
+        && inFlightTickets.length > 0
+        && pendingAttentions.length === 0
+      ) {
+        const awaitCmd = buildAwaitOutboxCommand({ surface, sessionId, homeDir })
+        return formatHostOutput(host, event, {
+          continueStop: true,
+          reason: `[Super Agent 后台监听补挂] 当前窗口仍有 ${inFlightTickets.length} 项在途工作且后台已空闲。请仅调用一次后台 run_command（WaitMsBeforeAsync: 500）启动监听：${awaitCmd}，随后立即结束本轮归还前台输入权，禁止重复派单、调用 sa_wait 或执行其他操作。`,
+        })
+      }
     }
     return formatHostOutput(host, event, {})
   }
@@ -838,7 +977,7 @@ async function runHook() {
       return formatHostOutput(host, event, {})
     }
     const result = formatHostOutput(host, event, {
-      context: buildRouterDirective({ surface, sessionId, workspace, workspaces, hb }),
+      context: buildRouterDirective({ host, surface, sessionId, homeDir, workspace, workspaces, hb }),
     })
     if (Array.isArray(hb?.deliveredOutbox)) {
       const acksByWorkspace = new Map()

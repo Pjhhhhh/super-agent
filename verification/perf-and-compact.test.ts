@@ -389,8 +389,23 @@ test('P5. 显式开启 auto-route、目录自动继承、schedule 拦截、PostT
         },
       )
       assert.equal(postAgy.code, 0)
-      const postAgyText = JSON.parse(postAgy.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(postAgyText.includes('[Super Agent 已派单]') && postAgyText.includes('await-outbox'))
+      const postAgyJson = JSON.parse(postAgy.stdout) as Record<string, unknown>
+      assert.deepEqual(postAgyJson, {})
+      assert.equal('injectSteps' in postAgyJson, false)
+      assert.equal('overwriteResult' in postAgyJson, false)
+
+      const preAgy = await runHookInput(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'conv-p5-1',
+          invocationNum: 0,
+          lastUserInput: '请继续后台任务',
+          workspacePaths: [workspace],
+        },
+      )
+      assert.equal(preAgy.code, 0)
+      const preAgyText = JSON.parse(preAgy.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      assert.ok(preAgyText.includes('await-outbox') && preAgyText.includes(homeDir))
 
       const postCodex = await runHookInput(
         ['--host', 'codex', '--event', 'PostToolUse', '--home', homeDir],

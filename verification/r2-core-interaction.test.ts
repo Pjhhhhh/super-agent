@@ -501,10 +501,10 @@ test('R2-1 (T28): 完整表达链路按工作目标沟通、安全标题归一�
         },
         envNoHome,
       )
-      const agyPostMsg = JSON.parse(postAgy.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(agyPostMsg.includes('[Super Agent 已派单]') && agyPostMsg.includes('await-outbox'))
-      assert.equal(agyPostMsg.includes('告知用户工单号'), false, 'AGY PostToolUse 必须取消强制播报编号')
-      assert.equal(agyPostMsg.includes(realWs), false, 'AGY PostToolUse 不得强制播报无关目录')
+      const agyPostJson = JSON.parse(postAgy.stdout) as Record<string, unknown>
+      assert.deepEqual(agyPostJson, {}, 'AGY PostToolUse 必须输出合法空对象，禁止输出不支持的 injectSteps 或覆盖结果')
+      assert.equal('injectSteps' in agyPostJson, false)
+      assert.equal('overwriteResult' in agyPostJson, false)
 
       const postCodex = await runHookSubprocess(
         ['--host', 'codex', '--event', 'PostToolUse', '--home', homeDir],

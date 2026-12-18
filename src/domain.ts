@@ -2826,8 +2826,64 @@ export class Domain {
       if (assessment) this.engine.candidateDelivered(assessment.evalId)
       const included = this.store.getDoc<string[]>('launch_inputs', launchAttemptId) ?? []
       if (included.length && !row.stopTarget) {
-        const ids = this.pendingInputs(row.id).filter(input => included.includes(input.id)).map(input => input.id)
+        const pendingById = new Map(this.pendingInputs(row.id).map(input => [input.id, input]))
+        const deliveries = this.getStoredInputDeliveries(row.id)
+        const deliveryById = new Map(deliveries.map(d => [d.inputId, d]))
+        const deliverableInputs: WorkerInput[] = []
+        const seenIncluded = new Set<string>()
+        for (const id of included) {
+          if (seenIncluded.has(id)) continue
+          seenIncluded.add(id)
+          const input = pendingById.get(id)
+          if (!input) continue
+          const prev = deliveryById.get(id)
+          if (prev) {
+            if (prev.state === 'unknown' || Boolean(prev.inFlightAttemptId)) continue
+            if (prev.state !== 'queued') continue
+            if (typeof prev.generation === 'number' && prev.generation > generation) continue
+          }
+          deliverableInputs.push(input)
+        }
+        const ids = deliverableInputs.map(input => input.id)
         if (ids.length && this.markInputsDelivered(row.id, assignmentId, generation, ids, handle.hostTurnId ?? undefined)) {
+          const deliveredAt = this.now()
+          const currentHostTurnId = handle.hostTurnId ?? null
+          const deliverableById = new Map(deliverableInputs.map(input => [input.id, input]))
+          const nextDeliveries = deliveries.map(d => {
+            const input = deliverableById.get(d.inputId)
+            if (!input) return d
+            return {
+              ...d,
+              attemptId: input.attemptId,
+              state: 'host_accepted' as const,
+              attempts: d.attempts + 1,
+              hostTurnId: currentHostTurnId,
+              inFlightAttemptId: null,
+              assignmentId,
+              generation,
+              sentAt: deliveredAt,
+              updatedAt: deliveredAt,
+            }
+          })
+          for (const input of deliverableInputs) {
+            if (!deliveryById.has(input.id)) {
+              nextDeliveries.push({
+                inputId: input.id,
+                attemptId: input.attemptId,
+                kind: input.kind,
+                textPreview: input.text.replace(/\s+/g, ' ').trim().slice(0, 80),
+                state: 'host_accepted' as const,
+                attempts: 1,
+                hostTurnId: currentHostTurnId,
+                inFlightAttemptId: null,
+                assignmentId,
+                generation,
+                sentAt: deliveredAt,
+                updatedAt: deliveredAt,
+              })
+            }
+          }
+          this.saveStoredInputDeliveries(row.id, nextDeliveries)
           this.engine.inputsRead(row.coreId, ids)
         }
       }
