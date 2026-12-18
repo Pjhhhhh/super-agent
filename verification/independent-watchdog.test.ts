@@ -17,10 +17,10 @@ function fixture() {
   function close() {
     assert.equal(realpathSync(root), root)
     for (const file of [paths.dbPath, paths.dbPath + '-shm', paths.dbPath + '-wal', paths.authTokenPath,
-      paths.autoRoutePolicyPath, paths.workerSessionsPath, paths.agyAppEndpointPath]) {
+      paths.adminTokenPath, paths.autoRoutePolicyPath, paths.workerSessionsPath, paths.agyAppEndpointPath]) {
       if (existsSync(file)) unlinkSync(file)
     }
-    for (const dir of [paths.workerClaimsDir, paths.workerTokenDir, paths.leaseDir, paths.worktreeDir,
+    for (const dir of [paths.adminDir, paths.workerClaimsDir, paths.workerTokenDir, paths.leaseDir, paths.worktreeDir,
       paths.logDir, paths.emptyWorkspaceDir, paths.socketDir, root]) {
       if (existsSync(dir)) rmdirSync(dir)
     }

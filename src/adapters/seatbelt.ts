@@ -12,6 +12,7 @@ export interface SeatbeltProfileOptions {
   readonly repoCommonDir?: string
   readonly superAgentHome: string
   readonly authTokenPath?: string
+  readonly adminTokenPath?: string
   readonly workerTokenPath?: string
   readonly extraWritableDirs?: readonly string[]
 }
@@ -22,6 +23,7 @@ export interface SeatbeltProfile {
   readonly repoCommonDir: string | null
   readonly superAgentHome: string
   readonly authTokenPath: string
+  readonly adminTokenPath?: string
   readonly workerTokenPath: string | null
   readonly writableRoots: readonly string[]
   readonly profileText: string
@@ -30,12 +32,14 @@ export interface SeatbeltProfile {
 export interface CodexHostGuardOptions {
   readonly superAgentHome: string
   readonly authTokenPath?: string
+  readonly adminTokenPath?: string
   readonly seatbeltProfileDir?: string
 }
 
 export interface CodexHostGuardProfile {
   readonly superAgentHome: string
   readonly authTokenPath: string
+  readonly adminTokenPath: string
   readonly profileText: string
 }
 
@@ -110,9 +114,14 @@ function pathVariants(rawPath: string, label: string): string[] {
   return uniquePaths([resolved, canonical])
 }
 
-function collectSensitiveStateFiles(superAgentHome: string, rawAuthTokenPath: string): string[] {
+function collectSensitiveStateFiles(
+  superAgentHome: string,
+  rawAuthTokenPath: string,
+  rawAdminTokenPath: string,
+): string[] {
   return uniquePaths([
     ...pathVariants(rawAuthTokenPath, 'authTokenPath'),
+    ...pathVariants(rawAdminTokenPath, 'adminTokenPath'),
     ...pathVariants(join(superAgentHome, 'state.sqlite'), 'state.sqlite'),
     ...pathVariants(join(superAgentHome, 'state.sqlite-wal'), 'state.sqlite-wal'),
     ...pathVariants(join(superAgentHome, 'state.sqlite-shm'), 'state.sqlite-shm'),
@@ -120,6 +129,13 @@ function collectSensitiveStateFiles(superAgentHome: string, rawAuthTokenPath: st
     ...pathVariants(join(superAgentHome, 'auto-route-policy.json'), 'auto-route-policy.json'),
     ...pathVariants(join(superAgentHome, 'worker-sessions.json'), 'worker-sessions.json'),
     ...pathVariants(join(superAgentHome, 'agy-app-endpoint.json'), 'agy-app-endpoint.json'),
+  ])
+}
+
+function collectSensitiveStateDirs(superAgentHome: string): string[] {
+  return uniquePaths([
+    ...pathVariants(join(superAgentHome, 'admin'), 'admin'),
+    ...pathVariants(join(superAgentHome, 'backups'), 'backups'),
   ])
 }
 
@@ -131,14 +147,20 @@ export function buildCodexHostGuardProfile(options: CodexHostGuardOptions): Code
   const superAgentHome = canonicalizeSandboxPath(options.superAgentHome, 'superAgentHome')
   const rawAuthTokenPath = options.authTokenPath?.trim() || join(options.superAgentHome, 'auth.token')
   const authTokenPath = canonicalizeSandboxPath(rawAuthTokenPath, 'authTokenPath')
+  const rawAdminTokenPath = options.adminTokenPath?.trim() || join(options.superAgentHome, 'admin', 'admin.token')
+  const adminTokenPath = canonicalizeSandboxPath(rawAdminTokenPath, 'adminTokenPath')
 
   const lines: string[] = [
     '(version 1)',
     '(allow default)',
   ]
 
-  for (const file of collectSensitiveStateFiles(options.superAgentHome, rawAuthTokenPath)) {
+  for (const file of collectSensitiveStateFiles(options.superAgentHome, rawAuthTokenPath, rawAdminTokenPath)) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(file)}"))`)
+  }
+
+  for (const dir of collectSensitiveStateDirs(options.superAgentHome)) {
+    lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
 
   const protectedWriteDirs = uniquePaths([
@@ -156,6 +178,7 @@ export function buildCodexHostGuardProfile(options: CodexHostGuardOptions): Code
   return {
     superAgentHome,
     authTokenPath,
+    adminTokenPath,
     profileText: `${lines.join('\n')}\n`,
   }
 }
@@ -168,6 +191,8 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
   const superAgentHome = canonicalizeSandboxPath(options.superAgentHome, 'superAgentHome')
   const rawAuthTokenPath = options.authTokenPath?.trim() || join(options.superAgentHome, 'auth.token')
   const authTokenPath = canonicalizeSandboxPath(rawAuthTokenPath, 'authTokenPath')
+  const rawAdminTokenPath = options.adminTokenPath?.trim() || join(options.superAgentHome, 'admin', 'admin.token')
+  const adminTokenPath = canonicalizeSandboxPath(rawAdminTokenPath, 'adminTokenPath')
   const workerTokenPath = options.workerTokenPath?.trim()
     ? canonicalizeSandboxPath(options.workerTokenPath, 'workerTokenPath')
     : null
@@ -208,8 +233,12 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
     lines.push(`(allow file-write* (subpath "${escapeSbplString(root)}"))`)
   }
 
-  for (const file of collectSensitiveStateFiles(options.superAgentHome, rawAuthTokenPath)) {
+  for (const file of collectSensitiveStateFiles(options.superAgentHome, rawAuthTokenPath, rawAdminTokenPath)) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(file)}"))`)
+  }
+
+  for (const dir of collectSensitiveStateDirs(options.superAgentHome)) {
+    lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
 
   for (const dirName of ['worker-claims', 'worker-tokens', 'leases', 'logs', 'seatbelt']) {
@@ -222,12 +251,18 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
     lines.push(`(deny file-read* (subpath "${escapeSbplString(variant)}"))`)
   }
 
-  if (workerTokenPath && workerTokenPath !== authTokenPath) {
+  if (workerTokenPath && workerTokenPath !== authTokenPath && workerTokenPath !== adminTokenPath) {
     lines.push(`(allow file-read* (literal "${escapeSbplString(workerTokenPath)}"))`)
   }
 
   for (const variant of pathVariants(rawAuthTokenPath, 'authTokenPath')) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(variant)}"))`)
+  }
+  for (const variant of pathVariants(rawAdminTokenPath, 'adminTokenPath')) {
+    lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(variant)}"))`)
+  }
+  for (const dir of collectSensitiveStateDirs(options.superAgentHome)) {
+    lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
 
   return {
@@ -236,6 +271,7 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
     repoCommonDir,
     superAgentHome,
     authTokenPath,
+    adminTokenPath,
     workerTokenPath,
     writableRoots,
     profileText: `${lines.join('\n')}\n`,

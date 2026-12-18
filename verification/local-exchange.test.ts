@@ -80,10 +80,10 @@ test('两个运行中的 Coordinator 通过本机 CLI 双方确认后只交换�
   } finally {
     for (const { server, paths, home } of [a, b]) {
       await server.stop()
-      for (const file of [paths.authTokenPath, paths.autoRoutePolicyPath, paths.workerSessionsPath, paths.dbPath]) {
+      for (const file of [paths.authTokenPath, paths.adminTokenPath, paths.autoRoutePolicyPath, paths.workerSessionsPath, paths.dbPath]) {
         if (existsSync(file)) unlinkSync(file)
       }
-      for (const dir of [paths.workerClaimsDir, paths.workerTokenDir, paths.leaseDir, paths.worktreeDir,
+      for (const dir of [paths.adminDir, paths.workerClaimsDir, paths.workerTokenDir, paths.leaseDir, paths.worktreeDir,
         paths.logDir, paths.emptyWorkspaceDir, paths.socketDir, home]) rmdirSync(dir)
     }
   }

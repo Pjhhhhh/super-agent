@@ -167,10 +167,10 @@ test('C/09 HTTP 客户端显式确认 SSE 前必须留存回执，跨目录确�
     }
   } finally {
     await server.stop()
-    for (const file of [paths.authTokenPath, paths.autoRoutePolicyPath, paths.workerSessionsPath]) {
+    for (const file of [paths.authTokenPath, paths.adminTokenPath, paths.autoRoutePolicyPath, paths.workerSessionsPath]) {
       if (existsSync(file)) unlinkSync(file)
     }
-    for (const dir of [paths.workerClaimsDir, paths.workerTokenDir, paths.leaseDir, paths.worktreeDir, paths.logDir,
+    for (const dir of [paths.adminDir, paths.workerClaimsDir, paths.workerTokenDir, paths.leaseDir, paths.worktreeDir, paths.logDir,
       paths.emptyWorkspaceDir, paths.socketDir, root]) rmdirSync(dir)
   }
 })

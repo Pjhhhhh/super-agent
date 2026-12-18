@@ -368,7 +368,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
     const nestedConversation = asRecord(result.body.conversation)
     const conversationId = pickNonEmptyString(nestedConversation.id, result.body.id)
     if (conversationId && conversationId !== handle.hostSessionId) {
-      return {quiescent:false, unknown:true, reason:'Antigravity 桌面对话编号不匹配'}
+      return { quiescent: false, unknown: true, conflict: true, reason: 'Antigravity 桌面对话编号不匹配' }
     }
     const nestedState = asRecord(nestedConversation.state)
     const runState = pickNonEmptyString(directState.runState, nestedState.runState)

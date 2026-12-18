@@ -59,7 +59,7 @@ import {
   type WorkerAsyncEvent,
   type WorkerHandle,
 } from './contracts.ts'
-import { Domain, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
+import { Domain, ReconcileError, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
 import { OutboxRelay, type DesktopNotificationEvent, type HeartbeatOutboxItem } from './outbox-relay.ts'
 import { sanitizeCompactSummary } from './privacy-guard.ts'
@@ -70,6 +70,7 @@ import {
   ensurePaths,
   isLoopbackLsAddress,
   loadAutoRoutePolicyFile,
+  loadOrCreateAdminToken,
   loadOrCreateAuthToken,
   resolvePaths,
   saveAgyAppEndpointInfo,
@@ -344,7 +345,11 @@ const ROUTER_TOOLS = [
         action: { type: 'string', enum: ['pause', 'cancel', 'resume'] },
         confirmNoActiveExecution: {
           type: 'boolean',
-          description: '仅在人工核实无残留宿主执行后用于解除无句柄 needs_reconcile 占用',
+          description: '仅用于解除无句柄 needs_reconcile 占用（有外部句柄的未知执行须通过独立管理员 CLI 核销）',
+        },
+        reason: {
+          type: 'string',
+          description: '配合无句柄 confirmNoActiveExecution 使用的人工核实说明（写入核销审计）',
         },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
@@ -781,6 +786,7 @@ export class CoordinatorServer {
   readonly domain: Domain
   readonly watchdog: Watchdog
   readonly authToken: string
+  readonly adminToken: string
   private readonly adapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
   private readonly manageLegacyAgyAppDrain: boolean
   private readonly legacyUsageCb?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
@@ -820,6 +826,7 @@ export class CoordinatorServer {
     ensurePaths(this.paths)
     this.buildInfo = computeDaemonBuildInfo(ROUTER_TOOLS.map(t => t.name), new Date().toISOString())
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
+    this.adminToken = loadOrCreateAdminToken(this.paths.adminTokenPath, this.authToken)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath())
     if (options.adapters !== undefined) {
       this.manageLegacyAgyAppDrain = false
@@ -835,6 +842,7 @@ export class CoordinatorServer {
         superAgentHome: this.paths.homeDir,
         codexSocketPath: this.paths.codexSockPath,
         authTokenPath: this.paths.authTokenPath,
+        adminTokenPath: this.paths.adminTokenPath,
         onTokenUsage: recordUsage,
       })
       this.adapters = {
@@ -1904,6 +1912,10 @@ export class CoordinatorServer {
       await this.handleRouterEndpoint(req, res)
       return
     }
+    if (urlPath === '/admin/reconcile-cancel') {
+      await this.handleAdminReconcileCancel(req, res)
+      return
+    }
     if (urlPath === '/router/foreground') return this.handleForeground(req, res)
     if (urlPath === '/router/heartbeat') {
       await this.handleRouterHeartbeat(req, res)
@@ -2023,6 +2035,130 @@ export class CoordinatorServer {
       return false
     }
     return true
+  }
+
+  private verifyAdminAuth(req: IncomingMessage, res: ServerResponse): boolean {
+    const token = readBearerToken(req)
+    if (
+      !token
+      || !timingSafeHexEqual(sha256Hex(token), sha256Hex(this.adminToken))
+      || timingSafeHexEqual(sha256Hex(token), sha256Hex(this.authToken))
+    ) {
+      sendJson(res, 401, { error: 'Admin Bearer Token 无效或缺失' })
+      return false
+    }
+    return true
+  }
+
+  private async handleAdminReconcileCancel(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.headers.origin !== undefined) {
+      sendJson(res, 403, { error: '管理员核销端点禁止携带 Origin 头的浏览器或面板跨源请求' })
+      return
+    }
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: '管理员核销端点仅接受 POST' })
+      return
+    }
+    if (!this.verifyAdminAuth(req, res)) return
+    if (this.stopped) {
+      sendJson(res, 503, { error: 'Coordinator 正在停机' })
+      return
+    }
+    let body: Record<string, unknown>
+    try {
+      body = asObj(await readJsonBody(req))
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    try {
+      if (body.confirmNoActiveExecution !== true) {
+        throw new Error('人工核销通道必须显式传入 confirmNoActiveExecution: true')
+      }
+      const rawId = typeof body.id === 'string' ? body.id.trim() : ''
+      const ticketId = /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
+      if (!ticketId) throw new Error('缺少有效的工单编号')
+      const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId.trim() : randomUUID()
+      if (body.assignmentId !== undefined && typeof body.assignmentId !== 'string') {
+        throw new Error('assignmentId 必须为字符串')
+      }
+      const expectedAssignmentId = typeof body.assignmentId === 'string' ? body.assignmentId.trim() : undefined
+      if (body.assignmentId !== undefined && !expectedAssignmentId) {
+        throw new Error('assignmentId 不能为空字符串')
+      }
+      let expectedGeneration: number | undefined
+      if (body.generation !== undefined) {
+        if (typeof body.generation !== 'number' || !Number.isSafeInteger(body.generation) || body.generation < 1) {
+          throw new Error('generation 必须为正整数')
+        }
+        expectedGeneration = body.generation
+      }
+      if (body.ackDirtyLease !== undefined && typeof body.ackDirtyLease !== 'boolean') {
+        throw new Error('ackDirtyLease 必须为布尔值')
+      }
+      const ackDirtyLease = body.ackDirtyLease === true
+      if (body.reason !== undefined && typeof body.reason !== 'string') {
+        throw new Error('reason 必须为字符串')
+      }
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : undefined
+      if (body.reason !== undefined && !reason) {
+        throw new Error('reason 不能为空字符串')
+      }
+      let expectedChannel: ChannelContext | undefined
+      const hasSurface = body.surface !== undefined
+      const hasClient = body.clientSessionId !== undefined
+      if (hasSurface !== hasClient) {
+        throw new Error('surface 与 clientSessionId 必须同时提供或同时省略')
+      }
+      if (hasSurface && hasClient) {
+        const surface = parsePoolKey(body.surface, 'surface')
+        const clientSessionId = typeof body.clientSessionId === 'string' ? body.clientSessionId.trim() : ''
+        if (!clientSessionId) throw new Error('clientSessionId 不能为空')
+        if (this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) {
+          throw new Error('禁止使用后台 Worker 会话身份')
+        }
+        expectedChannel = { surface, clientSessionId }
+      }
+      const expectedRevision = parseOptionalNonNegativeInt(body.foregroundRevision)
+      if (body.workspace !== undefined && (typeof body.workspace !== 'string' || !body.workspace.trim())) {
+        throw new Error('工作目录 不能为空')
+      }
+      const expectedWorkspace = typeof body.workspace === 'string' ? body.workspace.trim() : undefined
+
+      const existing = this.domain.get(ticketId)
+      const expectedScope = existing ? `reconcile:${existing.id}:cancel` : null
+      const priorOp = expectedScope ? this.domain.store.getDoc<{ scope: string }>('op', opId) : undefined
+      const isReplay = Boolean(priorOp && expectedScope && priorOp.scope === expectedScope)
+      if (!existing) throw new Error('工单不存在')
+      if (existing.status !== 'needs_reconcile' && !isReplay) {
+        throw new ReconcileError('precondition_failed', null, `工单 ${existing.id} 当前状态为 ${existing.status}，仅 needs_reconcile 状态允许使用 confirmNoActiveExecution`)
+      }
+
+      const controlled = await this.domain.reconcile({
+        opId,
+        id: ticketId,
+        action: 'cancel',
+        adapters: this.adapters,
+        confirmNoActiveExecution: true,
+        adminAuthorized: true,
+        ...(expectedAssignmentId !== undefined ? { expectedAssignmentId } : {}),
+        ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
+        ackDirtyLease,
+        ...(expectedChannel ? { expectedChannel, actor: expectedChannel } : {}),
+        ...(expectedWorkspace !== undefined ? { expectedWorkspace } : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+      })
+      const dispatch = await this.scheduleControls()
+      this.syncLegacyAgyAppDrainAdapter()
+      const ticket = this.domain.get(controlled.id) ?? controlled
+      this.notifyChange('ticket.controlled', { ticket, dispatch })
+      const audit = this.domain.getReconcileAudit(ticket.id).at(-1) ?? null
+      sendJson(res, 200, { ticket: compactTicketForRouter(ticket), dispatch, audit })
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      sendJson(res, error instanceof ReconcileError ? 409 : 400, { error: msg })
+    }
   }
 
   private async handleRouterEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -2895,6 +3031,14 @@ export class CoordinatorServer {
     if (req.method !== 'POST') return sendJson(res, 405, { error: '前台操作需要 POST' })
     try {
       const body = asObj(await readJsonBody(req))
+      if (
+        body.confirmNoActiveExecution === true
+        || body.assignmentId !== undefined
+        || body.ackDirtyLease !== undefined
+        || body.generation !== undefined
+      ) {
+        throw new Error('人工核销请通过独立管理员 CLI 执行')
+      }
       const surface = parsePoolKey(body.surface, 'surface')
       const clientSessionId = typeof body.clientSessionId === 'string' ? body.clientSessionId.trim() : ''
       if (!clientSessionId || this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) {
@@ -3489,9 +3633,10 @@ export class CoordinatorServer {
     return isSurfaceOnlyFilter ? undefined : channel
   }
 
-  private resolveAmbiguousCallerIdentity(
+  private resolveExplicitCallerIdentity(
     session: RouterSession,
     args: Record<string, unknown>,
+    purpose: string,
   ): { readonly channel: ChannelContext; readonly workspace?: string } {
     const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
     const workspace = session.workspaceBound && session.defaultWorkspace ? session.defaultWorkspace : undefined
@@ -3501,10 +3646,13 @@ export class CoordinatorServer {
       }
       const surface = requestedSurface ?? session.boundSurface
       if (!surface) {
-        throw new Error('多路复用会话处理多义事件时必须显式提供 surface 与 clientSessionId')
+        throw new Error(`多路复用会话${purpose}时必须显式提供 surface 与 clientSessionId`)
       }
       if (!requestedClient) {
-        throw new Error('多路复用会话处理多义事件时必须显式提供 clientSessionId，禁止使用合成会话 ID')
+        throw new Error(`多路复用会话${purpose}时必须显式提供 clientSessionId，禁止使用合成会话 ID`)
+      }
+      if (this.domain.store.isKnownWorkerHostSessionId(requestedClient)) {
+        throw new Error(`${purpose}禁止使用后台 Worker 会话身份`)
       }
       return {
         channel: { surface, clientSessionId: requestedClient },
@@ -3512,13 +3660,23 @@ export class CoordinatorServer {
       }
     }
     if (!session.explicitClientSession || !session.channel) {
-      throw new Error('处理多义事件必须使用已明确绑定 surface 与 clientSessionId 的前台会话，拒绝未绑定或仅 surface 会话')
+      throw new Error(`${purpose}必须使用已明确绑定 surface 与 clientSessionId 的前台会话，拒绝未绑定或仅 surface 会话`)
     }
     this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
+    if (this.domain.store.isKnownWorkerHostSessionId(session.channel.clientSessionId)) {
+      throw new Error(`${purpose}禁止使用后台 Worker 会话身份`)
+    }
     return {
       channel: session.channel,
       ...(workspace !== undefined ? { workspace } : {}),
     }
+  }
+
+  private resolveAmbiguousCallerIdentity(
+    session: RouterSession,
+    args: Record<string, unknown>,
+  ): { readonly channel: ChannelContext; readonly workspace?: string } {
+    return this.resolveExplicitCallerIdentity(session, args, '处理多义事件')
   }
 
   private async executeRouterTool(session: RouterSession, params: Record<string, unknown>, req?: IncomingMessage) {
@@ -3535,6 +3693,15 @@ export class CoordinatorServer {
         : undefined
       if (resolveAtt?.assignmentId.startsWith('ambiguous-event:')) {
         this.resolveAmbiguousCallerIdentity(session, args)
+      } else if (name === 'sa_control' && args.confirmNoActiveExecution === true) {
+        const caller = this.resolveExplicitCallerIdentity(session, args, '人工核销')
+        const rawId = String(args.id ?? '').trim()
+        const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
+        if (!id) throw new Error('sa_control 需要提供有效的工单编号')
+        if (session.workspaceBound && session.defaultWorkspace && !this.domain.canReadReference(id, session.defaultWorkspace, caller.channel)) {
+          throw new Error('目标不属于当前工作区')
+        }
+        this.checkForeground(id, caller.channel, args.foregroundRevision)
       } else {
         const channel = this.resolveSessionChannel(session, args)
         const holder = this.resolveBoundForegroundHolder(session, channel)
@@ -4002,17 +4169,55 @@ export class CoordinatorServer {
     }
 
     if (name === 'sa_control') {
-      this.resolveSessionChannel(session, args)
+      if (args.assignmentId !== undefined || args.ackDirtyLease !== undefined || args.generation !== undefined) {
+        throw new Error('人工核销参数（assignmentId / ackDirtyLease / generation）仅允许通过独立管理员通道使用')
+      }
+      if (args.confirmNoActiveExecution !== undefined && typeof args.confirmNoActiveExecution !== 'boolean') {
+        throw new Error('confirmNoActiveExecution 必须为布尔值')
+      }
+      if (args.reason !== undefined && typeof args.reason !== 'string') {
+        throw new Error('reason 必须为字符串')
+      }
+      const confirmNoActiveExecution = args.confirmNoActiveExecution === true
+      const rawReason = typeof args.reason === 'string' ? args.reason : undefined
+      const reason = rawReason !== undefined ? rawReason.trim() : undefined
+      if (rawReason !== undefined && !reason) {
+        throw new Error('reason 不能为空字符串')
+      }
+      if (reason !== undefined && !confirmNoActiveExecution) {
+        throw new Error('reason 仅可配合 confirmNoActiveExecution: true 使用')
+      }
+      const actorChannel = confirmNoActiveExecution
+        ? this.resolveExplicitCallerIdentity(session, args, '人工核销').channel
+        : this.resolveSessionChannel(session, args)
       const actionRaw = String(args.action ?? '')
       if (actionRaw !== 'pause' && actionRaw !== 'cancel' && actionRaw !== 'resume') {
         throw new Error(`无效的控制动作: ${actionRaw}`)
       }
       const action: ControlAction = actionRaw
+      if (confirmNoActiveExecution && action === 'pause') {
+        throw new Error('pause 不支持 confirmNoActiveExecution，人工核销仅适用于 cancel（以及无句柄 needs_reconcile 的 resume）')
+      }
       const opId = typeof args.opId === 'string' && args.opId ? args.opId : randomUUID()
-      const ticketId = String(args.id ?? '')
-      const confirmNoActiveExecution = args.confirmNoActiveExecution === true
+      const rawTicketId = String(args.id ?? '').trim()
+      const ticketId = /^T-\d+$/i.test(rawTicketId) ? rawTicketId.toUpperCase() : rawTicketId
+      const existing = this.domain.get(ticketId)
+      const expectedReconcileScope = existing && (action === 'cancel' || action === 'resume')
+        ? `reconcile:${existing.id}:${action === 'resume' ? 'retry' : 'cancel'}`
+        : null
+      const priorReconcileOp = expectedReconcileScope
+        ? this.domain.store.getDoc<{ scope: string }>('op', opId)
+        : undefined
+      const isReconcileReplay = Boolean(priorReconcileOp && expectedReconcileScope && priorReconcileOp.scope === expectedReconcileScope)
+      if (confirmNoActiveExecution) {
+        if (!existing) throw new Error('工单不存在')
+        if (existing.status !== 'needs_reconcile' && !isReconcileReplay) {
+          throw new Error(`工单 ${existing.id} 当前状态为 ${existing.status}，仅 needs_reconcile 状态允许使用 confirmNoActiveExecution`)
+        }
+      }
+      const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
       let controlled: TicketView
-      if (this.domain.get(ticketId)?.status === 'needs_reconcile') {
+      if (existing?.status === 'needs_reconcile' || isReconcileReplay) {
         if (action === 'pause') {
           controlled = this.domain.control({ opId, id: ticketId, action: 'pause' })
         } else if (action === 'resume') {
@@ -4022,20 +4227,67 @@ export class CoordinatorServer {
             action: 'retry',
             adapters: this.adapters,
             confirmNoActiveExecution,
+            adminAuthorized: false,
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            ...(confirmNoActiveExecution && actorChannel ? { expectedChannel: actorChannel } : {}),
+            ...(confirmNoActiveExecution && session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+            ...(actorChannel ? { actor: actorChannel } : {}),
+          })
+        } else if (confirmNoActiveExecution) {
+          controlled = await this.domain.reconcile({
+            opId,
+            id: ticketId,
+            action: 'cancel',
+            adapters: this.adapters,
+            confirmNoActiveExecution: true,
+            adminAuthorized: false,
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            ...(actorChannel ? { expectedChannel: actorChannel } : {}),
+            ...(session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+            ...(actorChannel ? { actor: actorChannel } : {}),
           })
         } else {
-          this.domain.control({ opId: `${opId}:cancel-intent`, id: ticketId, action: 'cancel' })
+          const preRow = this.domain.store.getTicketIndex(ticketId)
+          const preRevision = preRow ? this.domain.store.foregroundRevision(preRow.id) : 0
+          const boundHolder = this.resolveBoundForegroundHolder(session, actorChannel)
           try {
             controlled = await this.domain.reconcile({
               opId,
               id: ticketId,
               action: 'cancel',
               adapters: this.adapters,
-              confirmNoActiveExecution,
+              confirmNoActiveExecution: false,
+              adminAuthorized: false,
+              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+              ...(boundHolder ? { expectedChannel: boundHolder } : {}),
+              ...(session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
+              ...(actorChannel ? { actor: actorChannel } : {}),
             })
           } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error)
-            if (msg.includes('仍未静默')) {
+            if (
+              preRow
+              && error instanceof ReconcileError
+              && (
+                error.code === 'active_execution'
+                || ((error.code === 'quiescence_unconfirmed' || error.code === 'quiescence_conflict') && preRow.stopTarget !== 'cancelled')
+              )
+            ) {
+              this.domain.control({
+                opId: `${opId}:cancel-intent`,
+                id: ticketId,
+                action: 'cancel',
+                expectedState: {
+                  surface: preRow.surface,
+                  clientSessionId: preRow.clientSessionId,
+                  workspaceDir: preRow.workspaceDir,
+                  foregroundRevision: preRevision,
+                  activeAssignmentId: preRow.activeAssignmentId,
+                  activeGeneration: preRow.activeGeneration,
+                  status: 'needs_reconcile',
+                },
+              })
               await this.scheduleControls()
               controlled = this.domain.get(ticketId)!
             } else {

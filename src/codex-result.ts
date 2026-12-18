@@ -9,6 +9,14 @@ import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 
 export type CodexAnswerPhase = 'final_answer' | 'partial_answer' | 'unphased'
 
+export type CodexTurnCompletionEvidence =
+  | { readonly kind: 'completed'; readonly eventType: 'task_complete' | 'turn_aborted'; readonly at: string | null }
+  | { readonly kind: 'incomplete'; readonly reason: string }
+  | { readonly kind: 'conflict'; readonly reason: string }
+  | { readonly kind: 'unknown'; readonly reason: string }
+
+const MAX_OFFLINE_ROLLOUT_BYTES = 64 * 1024 * 1024
+
 function extractEventMsgText(payload: Record<string, unknown>): string {
   if (typeof payload.message === 'string') return payload.message
   if (typeof payload.text === 'string') return payload.text
@@ -29,6 +37,10 @@ function openVerifiedRolloutTail(threadId: string, home: string): {
     if (!realpathSync(path).startsWith(sessionRoot + sep)) return null
     fd = openSync(path, 'r')
     const stat = fstatSync(fd)
+    if (!stat.isFile()) {
+      closeSync(fd)
+      return null
+    }
     const activeFd = fd
     return {
       fd: activeFd,
@@ -301,6 +313,162 @@ export function hasCodexInputInHistory(
     return 'missing'
   } catch {
     return 'unknown'
+  } finally {
+    closeSync(fd)
+  }
+}
+
+export function readCodexTurnCompletionEvidence(
+  threadId: string,
+  turnId: string,
+  home = process.env.CODEX_HOME || join(homedir(), '.codex'),
+): CodexTurnCompletionEvidence {
+  const cleanThreadId = threadId.trim()
+  const cleanTurnId = turnId.trim()
+  if (!cleanThreadId || !cleanTurnId) {
+    return { kind: 'unknown', reason: '缺少 Codex 线程或轮次标识' }
+  }
+  const opened = openVerifiedRolloutTail(cleanThreadId, home)
+  if (!opened) {
+    return { kind: 'unknown', reason: '未找到可信 Codex rollout 文件' }
+  }
+  const { fd, size, mtimeMs } = opened
+  try {
+    if (size === 0) {
+      return { kind: 'incomplete', reason: 'Codex rollout 文件为空' }
+    }
+    if (size > MAX_OFFLINE_ROLLOUT_BYTES) {
+      return { kind: 'conflict', reason: 'Codex rollout 文件过大，无法完整核验离线完结证据' }
+    }
+    const buf = Buffer.alloc(size)
+    let offset = 0
+    while (offset < size) {
+      const n = readSync(fd, buf, offset, size - offset, offset)
+      if (n <= 0) break
+      offset += n
+    }
+    if (offset !== size) {
+      return { kind: 'conflict', reason: '读取 Codex rollout 文件不完整，无法确认静默' }
+    }
+    const raw = buf.toString('utf8')
+    const afterStat = fstatSync(fd)
+    if (afterStat.size !== size || afterStat.mtimeMs !== mtimeMs) {
+      return { kind: 'conflict', reason: 'Codex rollout 仍在写入变化中，无法确认静默' }
+    }
+    const lines = raw.split('\n')
+    let headerChecked = false
+    const activeTurnIds = new Set<string>()
+    let targetStarted = false
+    let targetTerminal: { readonly eventType: 'task_complete' | 'turn_aborted'; readonly at: string | null } | null = null
+    let duplicateTargetLifecycle = false
+    let duplicateLifecycleReason = ''
+    let laterTurnStarted = false
+    let postTerminalUserInput = false
+    let sawOtherTurn = false
+
+    for (const line of lines) {
+      if (!line.trim()) continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        return { kind: 'conflict', reason: 'Codex rollout 存在损坏或不完整记录，无法确认静默' }
+      }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        return { kind: 'conflict', reason: 'Codex rollout 存在非法记录格式，无法确认静默' }
+      }
+      const event = parsed as Record<string, unknown>
+      const p = typeof event.payload === 'object' && event.payload !== null && !Array.isArray(event.payload)
+        ? (event.payload as Record<string, unknown>)
+        : null
+      if (!headerChecked) {
+        headerChecked = true
+        if (event.type !== 'session_meta' || p?.id !== cleanThreadId) {
+          return { kind: 'conflict', reason: 'Codex rollout 头部会话标识不匹配' }
+        }
+        continue
+      }
+      if (event.type === 'event_msg' && p) {
+        const evType = typeof p.type === 'string' ? p.type : ''
+        const evTurnId = typeof p.turn_id === 'string' && p.turn_id.trim() ? p.turn_id.trim() : null
+        const evAt = typeof event.timestamp === 'string' ? event.timestamp : null
+        if (evTurnId && evTurnId !== cleanTurnId) sawOtherTurn = true
+        if (evType === 'task_started') {
+          if (!evTurnId) {
+            return { kind: 'conflict', reason: 'Codex rollout 存在缺少 turn_id 的 task_started 记录' }
+          }
+          activeTurnIds.add(evTurnId)
+          if (evTurnId === cleanTurnId) {
+            if (targetStarted || targetTerminal !== null) {
+              duplicateTargetLifecycle = true
+              duplicateLifecycleReason = 'Codex rollout 存在目标轮次的异常重复 task_started 记录'
+            }
+            targetStarted = true
+          } else if (targetTerminal !== null) {
+            laterTurnStarted = true
+          }
+          continue
+        }
+        if (evType === 'task_complete' || evType === 'turn_aborted') {
+          if (!evTurnId) {
+            return { kind: 'conflict', reason: `Codex rollout 存在缺少 turn_id 的 ${evType} 记录` }
+          }
+          activeTurnIds.delete(evTurnId)
+          if (evTurnId === cleanTurnId) {
+            if (targetTerminal !== null) {
+              duplicateTargetLifecycle = true
+              duplicateLifecycleReason = `Codex rollout 存在目标轮次的重复终态记录 (${targetTerminal.eventType} / ${evType})`
+            } else {
+              targetTerminal = { eventType: evType, at: evAt }
+            }
+          } else if (targetTerminal !== null) {
+            laterTurnStarted = true
+          }
+          continue
+        }
+        if (evType === 'user_message' && targetTerminal !== null) {
+          postTerminalUserInput = true
+        }
+        if (evTurnId && evTurnId !== cleanTurnId && targetTerminal !== null) {
+          laterTurnStarted = true
+        }
+      } else if (event.type === 'response_item' && p) {
+        if (p.role === 'user' && (p.type === undefined || p.type === 'message') && targetTerminal !== null) {
+          postTerminalUserInput = true
+        }
+      }
+    }
+
+    if (!headerChecked) {
+      return { kind: 'incomplete', reason: 'Codex rollout 缺少头部会话标识' }
+    }
+    if (postTerminalUserInput) {
+      return { kind: 'conflict', reason: 'Codex rollout 在目标轮次完结后出现新的用户输入' }
+    }
+    if (duplicateTargetLifecycle) {
+      return { kind: 'conflict', reason: duplicateLifecycleReason }
+    }
+    if (laterTurnStarted) {
+      return { kind: 'conflict', reason: 'Codex rollout 存在目标轮次之后的后续轮次，末轮归属不符' }
+    }
+    if (activeTurnIds.size > 0) {
+      if (activeTurnIds.has(cleanTurnId)) {
+        return { kind: 'incomplete', reason: 'Codex rollout 目标轮次已启动但尚未出现完结记录' }
+      }
+      return { kind: 'incomplete', reason: 'Codex rollout 存在未完结的活跃轮次' }
+    }
+    if (targetTerminal !== null) {
+      return { kind: 'completed', eventType: targetTerminal.eventType, at: targetTerminal.at }
+    }
+    if (sawOtherTurn) {
+      return { kind: 'conflict', reason: 'Codex rollout 仅包含其他轮次记录，目标轮次不匹配' }
+    }
+    if (targetStarted) {
+      return { kind: 'incomplete', reason: 'Codex rollout 目标轮次尚未出现完结记录' }
+    }
+    return { kind: 'incomplete', reason: 'Codex rollout 未包含目标轮次的完结证据' }
+  } catch {
+    return { kind: 'conflict', reason: '读取 Codex rollout 离线完结证据失败' }
   } finally {
     closeSync(fd)
   }

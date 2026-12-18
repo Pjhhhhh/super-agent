@@ -29,9 +29,9 @@ export interface InstallHooksResult {
 
 const AGY_HOOK_GROUP = 'super-agent-auto-route'
 const AGY_WRITE_MATCHER =
-  'write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|delete_file|move_file|replace|run_command|schedule'
+  'write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|delete_file|move_file|replace|run_command|schedule|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir'
 const CODEX_WRITE_MATCHER =
-  'Write|Edit|MultiEdit|ApplyPatch|apply_patch|NotebookEdit|Bash|exec_command|shell|shell_command'
+  'Write|Edit|MultiEdit|ApplyPatch|apply_patch|NotebookEdit|Bash|exec_command|shell|shell_command|Read|Grep|Glob|LS|read_file|grep_search|find_by_name|list_dir'
 const POST_SUBMIT_MATCHER = 'sa_submit|mcp__super-agent__sa_submit|mcp__super_agent__sa_submit|call_mcp_tool'
 
 const DEFAULT_HOOK_SCRIPT_PATH = fileURLToPath(new URL('../bin/auto-route-hook.mjs', import.meta.url))

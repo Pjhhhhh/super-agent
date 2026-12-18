@@ -318,9 +318,52 @@ export interface DeliveryAck {
 
 export interface QuiescenceState {
   readonly unknown?: boolean
+  readonly conflict?: boolean
   readonly quiescent: boolean
   readonly reason?: string
   readonly remainingPids?: readonly number[]
+}
+
+export interface QuiescenceProbeOptions {
+  readonly allowOfflineHistory?: boolean
+}
+
+export type ReconcileProbeState =
+  | 'quiescent'
+  | 'active'
+  | 'conflict'
+  | 'unknown'
+  | 'adapter_missing'
+  | 'no_handle'
+
+export type ReconcileAuditMode =
+  | 'quiescent_verified'
+  | 'manual_no_handle'
+  | 'manual_unknown_handle'
+
+export interface ReconcileAuditRecord {
+  readonly id: string
+  readonly opId: string
+  readonly ticketId: string
+  readonly action: 'retry' | 'cancel'
+  readonly mode: ReconcileAuditMode
+  readonly assignmentId: string | null
+  readonly generation: number
+  readonly adapter: AdapterKind | null
+  readonly hostSessionId: string | null
+  readonly hostTurnId: string | null
+  readonly leaseMode: AccessMode | null
+  readonly leaseDirty: boolean
+  readonly ackDirtyLease: boolean
+  readonly adminAuthorized: boolean
+  readonly handleFinalStatus: 'stopped' | 'interrupted' | null
+  readonly probeState: ReconcileProbeState
+  readonly probeReason: string
+  readonly confirmNoActiveExecution: boolean
+  readonly actorSurface: PoolKey | null
+  readonly actorSessionId: string | null
+  readonly note: string | null
+  readonly at: string
 }
 
 export interface ExecutorCapabilities {
@@ -437,8 +480,8 @@ export interface HostWorkerAdapter {
   startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle>
   deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck>
   requestStop(handle: WorkerHandle, reason: string): Promise<void>
-  probeQuiescenceOnce?(handle: WorkerHandle): Promise<QuiescenceState>
-  confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState>
+  probeQuiescenceOnce?(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState>
+  confirmQuiescence(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState>
   checkInputInHistory?(
     handle: WorkerHandle,
     input: WorkerInput,

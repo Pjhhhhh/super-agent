@@ -482,16 +482,41 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     } catch {}
   }
 
-  private touchesSensitiveStatePath(serializedParams: string, ownWorkerTokenPath: string): boolean {
-    let sanitized = serializedParams
+  private expandRuntimeHome(raw: string): string {
+    return raw
+      .replace(/\$\{SUPER_AGENT_HOME\}/g, this.options.paths.homeDir)
+      .replace(/\$SUPER_AGENT_HOME\b/g, this.options.paths.homeDir)
       .replace(/\$\{HOME\}/g, this.effectiveHome)
       .replace(/\$HOME\b/g, this.effectiveHome)
-      .replace(/(^|["'\s=:])~(?=\/)/g, `$1${this.effectiveHome}`)
+      .replace(/(^|["'\s=:])~(?=\/|$|["'\s:])/g, `$1${this.effectiveHome}`)
+  }
+
+  private resolveRealTargetPath(rawPath: string, workspaceDir: string): string {
+    const expanded = this.expandRuntimeHome(rawPath.trim())
+    const baseDir = !isNoWorkspace(workspaceDir) ? workspaceDir : this.effectiveHome
+    const resolvedTarget = resolvePath(baseDir, expanded)
+    try { return realpathSync(resolvedTarget) } catch {
+      try { return join(realpathSync(dirname(resolvedTarget)), basename(resolvedTarget)) } catch {
+        return resolvedTarget
+      }
+    }
+  }
+
+  private touchesSensitiveStatePath(
+    serializedParams: string,
+    ownWorkerTokenPath: string,
+    workspaceDir?: string,
+    params?: Record<string, unknown>,
+  ): boolean {
+    let sanitized = this.expandRuntimeHome(serializedParams)
     for (const ownVariant of expandPathVariants(ownWorkerTokenPath)) {
       sanitized = sanitized.split(ownVariant).join('')
     }
     const protectedPaths = [
       this.options.paths.authTokenPath,
+      this.options.paths.adminDir,
+      this.options.paths.adminTokenPath,
+      this.options.paths.backupsDir,
       this.options.paths.dbPath,
       this.options.paths.daemonInfoPath,
       this.options.paths.autoRoutePolicyPath,
@@ -500,12 +525,39 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       this.options.paths.workerClaimsDir,
       this.options.paths.workerTokenDir,
     ]
-    for (const protectedPath of protectedPaths) {
-      for (const variant of expandPathVariants(protectedPath)) {
-        if (sanitized.includes(variant)) return true
+    const protectedRealVariants = protectedPaths.flatMap(p => expandPathVariants(p))
+    const homeRealVariants = expandPathVariants(this.options.paths.homeDir)
+    for (const variant of protectedRealVariants) {
+      if (sanitized.includes(variant)) return true
+    }
+    if (params && workspaceDir) {
+      const toolCall = asRecord(params.toolCall)
+      const rawInput = asRecord(toolCall.rawInput ?? params.rawInput)
+      const candidates = [
+        rawInput.path, rawInput.file, rawInput.filePath, rawInput.targetPath, rawInput.TargetFile,
+        rawInput.AbsolutePath, rawInput.DirectoryPath, rawInput.SearchPath, rawInput.Directory, rawInput.File,
+        rawInput.cwd, rawInput.Cwd, toolCall.path, params.path,
+      ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      for (const candidate of candidates) {
+        const realTarget = this.resolveRealTargetPath(candidate, workspaceDir)
+        if (protectedRealVariants.some(v => realTarget === v || realTarget.startsWith(v + sep))) {
+          return true
+        }
+        if (homeRealVariants.some(hv => realTarget === hv || hv.startsWith(realTarget + sep))) {
+          return true
+        }
       }
     }
-    if (/(?:^|[\\/\s"'])(?:auth\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json)(?:$|[\\/\s"'])/i.test(sanitized)) {
+    let withoutWorkspace = sanitized
+    if (workspaceDir && !isNoWorkspace(workspaceDir) && !sanitized.includes('..')) {
+      for (const wsVariant of expandPathVariants(workspaceDir)) {
+        withoutWorkspace = withoutWorkspace.split(wsVariant).join('')
+      }
+    }
+    for (const hv of homeRealVariants) {
+      if (withoutWorkspace.includes(hv)) return true
+    }
+    if (/(?:^|[\\/\s"'])(?:auth\.token|admin\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json)(?:$|[\\/\s"'])/i.test(sanitized)) {
       return true
     }
     return false
@@ -513,10 +565,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   private isPathInsideWorkspace(rawPath: string, workspaceDir: string): boolean {
     if (!rawPath || isNoWorkspace(workspaceDir)) return false
-    const expanded = rawPath
-      .replace(/^\$\{HOME\}(?=\/|$)/, this.effectiveHome)
-      .replace(/^\$HOME(?=\/|$)/, this.effectiveHome)
-      .replace(/^~(?=\/|$)/, this.effectiveHome)
+    const expanded = this.expandRuntimeHome(rawPath)
     const resolvedTarget = resolvePath(workspaceDir, expanded)
     const resolvedWs = resolvePath(workspaceDir)
     let realTarget = resolvedTarget
@@ -534,7 +583,12 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     params: Record<string, unknown>,
   ): Promise<void> {
     const serialized = JSON.stringify(params)
-    const touchesSensitive = this.touchesSensitiveStatePath(serialized, session.ctx.workerTokenPath)
+    const touchesSensitive = this.touchesSensitiveStatePath(
+      serialized,
+      session.ctx.workerTokenPath,
+      session.ctx.workspaceDir,
+      params,
+    )
     const readOnlyMode = isNoWorkspace(session.ctx.workspaceDir) || session.ctx.accessMode === 'live_read'
     const options = parsePermissionOptions(params.options)
     let allow = false
@@ -1203,12 +1257,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private async inspectGroup(handle: WorkerHandle, waitForUsage: boolean): Promise<QuiescenceState> {
     const pgid = handle.pgid
     const session = this.sessions.get(handle.assignmentId)
-    if (!pgid || pgid <= 1 || !Number.isSafeInteger(pgid) || (session && (session.pgid !== pgid
-        || session.ctx.generation !== handle.generation || session.sessionId !== handle.hostSessionId))) {
-      return {quiescent:false, unknown:true, reason:'缺少有效的 AGY 执行进程组或会话归属不符'}
+    if (session && (session.pgid !== pgid
+        || session.ctx.generation !== handle.generation || session.sessionId !== handle.hostSessionId)) {
+      if (session.pgid && session.pgid > 1 && Number.isSafeInteger(session.pgid) && isPgidAlive(session.pgid)) {
+        return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(session.pgid) }
+      }
+      if (pgid && pgid > 1 && Number.isSafeInteger(pgid) && isPgidAlive(pgid)) {
+        return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(pgid) }
+      }
+      return { quiescent: false, unknown: true, conflict: true, reason: 'AGY 执行进程组或会话归属不符' }
+    }
+    if (!pgid || pgid <= 1 || !Number.isSafeInteger(pgid)) {
+      return { quiescent: false, unknown: true, reason: '缺少有效的 AGY 执行进程组' }
     }
     if (isPgidAlive(pgid)) {
-      return {quiescent:false, reason:'进程组仍存在未退出的子进程', remainingPids:listPgidPids(pgid)}
+      return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(pgid) }
     }
     if (!this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId) && waitForUsage) {
       await sleep(150)
