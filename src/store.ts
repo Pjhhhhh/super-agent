@@ -1,4 +1,5 @@
 /** @author Pjh */
+import { randomBytes } from 'node:crypto'
 import { chmodSync, closeSync, mkdirSync, openSync, realpathSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite'
@@ -83,6 +84,12 @@ export interface EngineEffectRow {
   readonly kind: 'launch' | 'delivery'
   readonly id: string
   readonly ticketId: string
+}
+
+export interface AfterCommitErrorRecord {
+  readonly id: string
+  readonly message: string
+  readonly at: string
 }
 
 type SqlRow = Record<string, SQLOutputValue>
@@ -245,6 +252,9 @@ export function outboxWorkspace(workspace: string): string {
 export class Store implements Repositories {
   readonly db: DatabaseSync
   private savepointSeq = 0
+  private afterCommitErrorSeq = 0
+  private readonly afterCommitCallbacks: Array<() => void> = []
+  private readonly afterCommitErrors: AfterCommitErrorRecord[] = []
 
   constructor(path: string, private readonly now: () => string = () => new Date().toISOString()) {
     if (path !== ':memory:') {
@@ -395,19 +405,77 @@ export class Store implements Repositories {
     }
   }
 
+  private runAfterCommitCallback(callback: () => void): void {
+    try {
+      callback()
+    } catch (error) {
+      const nowAt = this.now()
+      const parsedMs = Date.parse(nowAt)
+      const tsMs = Number.isFinite(parsedMs) ? Math.max(0, Math.trunc(parsedMs)) : Date.now()
+      const record: AfterCommitErrorRecord = {
+        id: `after-commit-${String(tsMs).padStart(15, '0')}-${String(++this.afterCommitErrorSeq).padStart(6, '0')}-${randomBytes(4).toString('hex')}`,
+        message: error instanceof Error ? error.message : String(error),
+        at: nowAt,
+      }
+      this.afterCommitErrors.push(record)
+      if (this.afterCommitErrors.length > 100) {
+        this.afterCommitErrors.splice(0, this.afterCommitErrors.length - 100)
+      }
+      try {
+        this.saveDoc('after_commit_error', record.id, record)
+      } catch {}
+    }
+  }
+
+  listAfterCommitErrors(): readonly AfterCommitErrorRecord[] {
+    const compareRecords = (a: AfterCommitErrorRecord, b: AfterCommitErrorRecord): number => (
+      a.at.localeCompare(b.at) || a.id.localeCompare(b.id)
+    )
+    try {
+      const rows = this.db
+        .prepare("SELECT value FROM sa_aggregate WHERE kind = 'after_commit_error' ORDER BY id ASC")
+        .all() as SqlRow[]
+      const persisted = rows
+        .map(row => parseJson<AfterCommitErrorRecord>(String(row.value)))
+        .sort(compareRecords)
+      if (persisted.length > 0) return persisted
+    } catch {}
+    return [...this.afterCommitErrors].sort(compareRecords)
+  }
+
+  onAfterCommit(callback: () => void): void {
+    if (!this.db.isTransaction) {
+      this.runAfterCommitCallback(callback)
+      return
+    }
+    this.afterCommitCallbacks.push(callback)
+  }
+
   atomic<T>(work: () => T): T {
     const outer = !this.db.isTransaction
+    const mark = this.afterCommitCallbacks.length
     const savepoint = `sa_atomic_${++this.savepointSeq}`
     this.db.exec(outer ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${savepoint}`)
+    let committed = false
     try {
       const value = work()
       this.db.exec(outer ? 'COMMIT' : `RELEASE ${savepoint}`)
+      committed = true
+      if (outer && this.afterCommitCallbacks.length > 0) {
+        const callbacks = this.afterCommitCallbacks.splice(0)
+        for (const cb of callbacks) {
+          this.runAfterCommitCallback(cb)
+        }
+      }
       return value
     } catch (error) {
-      if (this.db.isTransaction) {
-        try {
-          this.db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`)
-        } catch {
+      if (!committed) {
+        this.afterCommitCallbacks.length = outer ? 0 : mark
+        if (this.db.isTransaction) {
+          try {
+            this.db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`)
+          } catch {
+          }
         }
       }
       throw error

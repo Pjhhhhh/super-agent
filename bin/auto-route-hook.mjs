@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** @author Pjh */
+import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
@@ -11,6 +12,7 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -73,6 +75,7 @@ const WORKER_FORBIDDEN_SA_SUBCOMMANDS = new Set([
   'cancel', 'pause', 'resume', 'on', 'off', 'policy', 'inbox', 'takeover', 'trial',
   'daemon', 'install-hooks', 'install-launchd', 'exchange', 'submit', 'follow', 'approve',
   'spawn-subtask', 'subscribe', 'unsubscribe', 'event', 'poll-sources', 'watchdog', 'preauth', 'a2a',
+  'backup',
 ])
 const RECURSIVE_SHELL_COMMANDS = new Set([
   'rg', 'grep', 'egrep', 'fgrep', 'find', 'fd', 'ag', 'ack', 'tree', 'tar', 'zip', 'rsync', 'du', 'cp',
@@ -87,6 +90,10 @@ const ALLOWED_AWAIT_OUTBOX_ENV_NAMES = new Set(['SUPER_AGENT_HOME', 'SA_DISABLE_
 const DANGEROUS_ENV_NAME = /^(?:PATH|NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|IFS|LD_.*|DYLD_.*)$/
 const TRUSTED_CLI_SCRIPT = (() => {
   const raw = fileURLToPath(new URL('./super-agent.mjs', import.meta.url))
+  try { return realpathSync(raw) } catch { return resolve(raw) }
+})()
+const TRUSTED_CLI_TS = (() => {
+  const raw = fileURLToPath(new URL('../src/cli.ts', import.meta.url))
   try { return realpathSync(raw) } catch { return resolve(raw) }
 })()
 const TRUSTED_NODE_PATH = resolve(process.execPath)
@@ -304,20 +311,81 @@ function resolveEffectiveMode(policy, surface) {
   return override === 'inherit' ? policy.defaultMode : override
 }
 
+const MAX_VALID_PID = 2_147_483_647
+
+function parseStrictIntHook(value) {
+  if (typeof value === 'number') return value
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim())
+  return Number.NaN
+}
+
+function probePidStateHook(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_VALID_PID) return 'unknown'
+  try {
+    process.kill(pid, 0)
+    return 'alive'
+  } catch (error) {
+    if (error?.code === 'EPERM') return 'alive'
+    if (error?.code === 'ESRCH') return 'not_found'
+    return 'unknown'
+  }
+}
+
+function inspectDaemonState(homeDir) {
+  const daemonPath = join(homeDir, 'daemon.json')
+  const tokenPath = join(homeDir, 'auth.token')
+  if (!existsSync(daemonPath)) {
+    return { state: 'confirmed_offline' }
+  }
+  let info
+  try {
+    info = JSON.parse(readFileSync(daemonPath, 'utf8'))
+  } catch {
+    return { state: 'unknown', reason: 'daemon.json 解析失败' }
+  }
+  if (!info || typeof info !== 'object' || Array.isArray(info)) {
+    return { state: 'unknown', reason: 'daemon.json 格式无效' }
+  }
+  const pid = parseStrictIntHook(info.pid)
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_VALID_PID) {
+    return { state: 'unknown', reason: 'daemon.json 中的 pid 无效或超出有效范围' }
+  }
+  const pidState = probePidStateHook(pid)
+  if (pidState === 'not_found') {
+    return { state: 'confirmed_offline' }
+  }
+  if (pidState !== 'alive') {
+    return { state: 'unknown', reason: `无法确认 Coordinator 进程（PID ${pid}）状态` }
+  }
+  const port = parseStrictIntHook(info.port)
+  if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
+    return { state: 'unknown', reason: `Coordinator 进程存活（PID ${pid}）但端口无效` }
+  }
+  if (!existsSync(tokenPath)) {
+    return { state: 'unknown', reason: `Coordinator 进程存活（PID ${pid}）但缺少 auth.token` }
+  }
+  let authToken = ''
+  try {
+    authToken = readFileSync(tokenPath, 'utf8').trim()
+  } catch {
+    return { state: 'unknown', reason: `Coordinator 进程存活（PID ${pid}）但无法读取 auth.token` }
+  }
+  if (!authToken) {
+    return { state: 'unknown', reason: `Coordinator 进程存活（PID ${pid}）但 auth.token 为空` }
+  }
+  return { state: 'online', pid, port, authToken }
+}
+
 function readLiveDaemon(homeDir) {
   try {
     const daemonPath = join(homeDir, 'daemon.json')
     const tokenPath = join(homeDir, 'auth.token')
     if (!existsSync(daemonPath) || !existsSync(tokenPath)) return null
     const info = JSON.parse(readFileSync(daemonPath, 'utf8'))
-    const pid = Number(info?.pid)
-    const port = Number(info?.port)
-    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(port) || port <= 0) return null
-    try {
-      process.kill(pid, 0)
-    } catch {
-      return null
-    }
+    const pid = parseStrictIntHook(info?.pid)
+    const port = parseStrictIntHook(info?.port)
+    if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_VALID_PID || !Number.isSafeInteger(port) || port <= 0 || port > 65535) return null
+    if (probePidStateHook(pid) !== 'alive') return null
     const sockDir = typeof info?.socketDir === 'string' && info.socketDir.trim()
       ? info.socketDir.trim()
       : resolveSocketDir(homeDir)
@@ -628,6 +696,54 @@ function isTrustedSuperAgentReadOnlySegment(tokens, idx) {
   return false
 }
 
+function isTrustedSuperAgentBackupSegment(tokens, idx, homeDir) {
+  if (idx !== 0 || !homeDir) return false
+  const cmdRaw = tokens[0]
+  if (!cmdRaw) return false
+  let rest = null
+  if (
+    resolveTrustedAbsolutePath(cmdRaw) === TRUSTED_NODE_BIN
+    && resolveTrustedAbsolutePath(tokens[1]) === TRUSTED_CLI_SCRIPT
+    && tokens[2] === 'backup'
+  ) {
+    rest = tokens.slice(3)
+  } else if (resolveTrustedAbsolutePath(cmdRaw) === TRUSTED_CLI_SCRIPT && tokens[1] === 'backup') {
+    rest = tokens.slice(2)
+  } else {
+    return false
+  }
+  const boundHomeCanon = canonicalizePath(homeDir, homeDir)
+  let seenList = false
+  let seenReason = false
+  let seenHome = false
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i]
+    if (arg === '--list') {
+      if (seenList) return false
+      seenList = true
+      continue
+    }
+    if (arg === '--reason' || arg.startsWith('--reason=')) {
+      if (seenReason) return false
+      const val = arg === '--reason' ? rest[++i] : arg.slice('--reason='.length)
+      if (!val || !val.trim() || val.startsWith('-') || /[$*?[\]{}~\r\n]/.test(val)) return false
+      seenReason = true
+      continue
+    }
+    if (arg === '--home' || arg.startsWith('--home=')) {
+      if (seenHome) return false
+      const val = arg === '--home' ? rest[++i] : arg.slice('--home='.length)
+      if (!val || !isAbsolute(val) || /[$*?[\]{}~\r\n]/.test(val)) return false
+      if (canonicalizePath(val, homeDir) !== boundHomeCanon) return false
+      seenHome = true
+      continue
+    }
+    return false
+  }
+  if (seenList && seenReason) return false
+  return true
+}
+
 function isPathInsideOrEqual(targetPath, protectedPath) {
   return targetPath === protectedPath || targetPath.startsWith(`${protectedPath}/`)
 }
@@ -652,17 +768,37 @@ function stripShellQuotesAndEscapes(text) {
   return text.replace(/\\(.)/g, '$1').replace(/["']/g, '')
 }
 
-function extractSuperAgentSubcommandFromTokens(tokens, idx) {
+function isSuperAgentCliToken(token, baseDir) {
+  if (!token || token.startsWith('-')) return false
+  const base = basename(token)
+  if (base === 'super-agent' || base === 'super-agent.mjs') return true
+  const absResolved = resolveTrustedAbsolutePath(token)
+  if (absResolved === TRUSTED_CLI_SCRIPT || absResolved === TRUSTED_CLI_TS) return true
+  const canon = baseDir ? canonicalizePath(token, baseDir) : canonicalizePath(token, homedir())
+  if (canon === TRUSTED_CLI_SCRIPT || canon === TRUSTED_CLI_TS) return true
+  const normalized = canon.replaceAll('\\', '/')
+  return normalized.endsWith('/bin/super-agent.mjs') || normalized.endsWith('/src/cli.ts')
+}
+
+function extractSuperAgentSubcommandFromTokens(tokens, idx, baseDir = '') {
   if (idx >= tokens.length) return ''
   const cmdTok = tokens[idx]
   const baseCmd = basename(cmdTok)
   let afterScript = -1
-  if (baseCmd === 'super-agent' || baseCmd === 'super-agent.mjs' || resolveTrustedAbsolutePath(cmdTok) === TRUSTED_CLI_SCRIPT) {
+  if (isSuperAgentCliToken(cmdTok, baseDir)) {
     afterScript = idx + 1
-  } else if (baseCmd === 'node' || resolveTrustedAbsolutePath(cmdTok) === TRUSTED_NODE_BIN) {
+  } else if (
+    baseCmd === 'node'
+    || resolveTrustedAbsolutePath(cmdTok) === TRUSTED_NODE_BIN
+    || baseCmd === 'tsx'
+    || baseCmd === 'npx'
+    || baseCmd === 'pnpm'
+    || baseCmd === 'npm'
+    || baseCmd === 'bun'
+  ) {
     for (let j = idx + 1; j < tokens.length; j++) {
       const t = tokens[j]
-      if (basename(t) === 'super-agent.mjs' || basename(t) === 'super-agent' || resolveTrustedAbsolutePath(t) === TRUSTED_CLI_SCRIPT) {
+      if (isSuperAgentCliToken(t, baseDir)) {
         afterScript = j + 1
         break
       }
@@ -671,7 +807,7 @@ function extractSuperAgentSubcommandFromTokens(tokens, idx) {
   if (afterScript < 0 || afterScript >= tokens.length) return ''
   for (let j = afterScript; j < tokens.length; j++) {
     const t = tokens[j]
-    if (t === '--home' || t === '--settings' || t === '--workspace' || t === '--surface' || t === '--session') {
+    if (t === '--home' || t === '--settings' || t === '--workspace' || t === '--surface' || t === '--session' || t === '--reason') {
       j++
       continue
     }
@@ -856,7 +992,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
       }
       if (isWorker) {
         for (let i = 0; i < roughTokens.length; i++) {
-          const sub = extractSuperAgentSubcommandFromTokens(roughTokens, i)
+          const sub = extractSuperAgentSubcommandFromTokens(roughTokens, i, baseDir)
           if (sub && WORKER_FORBIDDEN_SA_SUBCOMMANDS.has(sub)) {
             return `禁止 Worker 执行受限控制或管理命令（super-agent ${sub}）。`
           }
@@ -882,8 +1018,12 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
           }
         }
       }
-      const isSafeSaCli = isTrustedAwaitOutboxSegment(tokens, idx) || isTrustedSuperAgentReadOnlySegment(tokens, idx)
-      const saSub = extractSuperAgentSubcommandFromTokens(tokens, idx)
+      const isSafeSaCli = (
+        isTrustedAwaitOutboxSegment(tokens, idx)
+        || isTrustedSuperAgentReadOnlySegment(tokens, idx)
+        || (!isWorker && isTrustedSuperAgentBackupSegment(tokens, idx, homeDir))
+      )
+      const saSub = extractSuperAgentSubcommandFromTokens(tokens, idx, currentBaseDir)
       const isWorkerReportCli = isWorker && (saSub === 'worker-progress' || saSub === 'worker-report' || saSub === 'worker-attention')
       const currentBaseCanon = canonicalizePath(expandHomeVars(currentBaseDir, homeDir, envMap), homedir())
       if (!isSafeSaCli && (isSensitiveCanon(currentBaseCanon) || currentBaseCanon === homeDirCanon)) {
@@ -1032,7 +1172,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
   return null
 }
 
-function isReadOnlyShell(commandLine) {
+function isReadOnlyShell(commandLine, homeDir = '') {
   const trimmed = commandLine.trim()
   if (!trimmed) return true
   const segments = parseShellSegments(trimmed)
@@ -1048,6 +1188,7 @@ function isReadOnlyShell(commandLine) {
     if (!cmdRaw) return false
     if (isTrustedAwaitOutboxSegment(tokens, idx)) continue
     if (isTrustedSuperAgentReadOnlySegment(tokens, idx)) continue
+    if (homeDir && isTrustedSuperAgentBackupSegment(tokens, idx, homeDir)) continue
     const cmd = basename(cmdRaw)
     if (cmd === 'git') {
       const sub = tokens[idx + 1] ?? ''
@@ -1111,6 +1252,63 @@ async function postCoordinator(daemon, path, body, timeoutMs = 800) {
   return await res.json()
 }
 
+async function postCoordinatorPolicy(daemon, patch, timeoutMs) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${daemon.port}/policy`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.authToken}`,
+      },
+      body: JSON.stringify(patch),
+    })
+    if (!res.ok) {
+      let detail = ''
+      try {
+        const raw = (await res.text()).trim()
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw)
+            detail = typeof parsed?.error === 'string' ? parsed.error : raw
+          } catch {
+            detail = raw
+          }
+        }
+      } catch {}
+      return { ok: false, status: res.status, error: detail, timedOut: false, policy: null }
+    }
+    const data = await res.json()
+    return { ok: Boolean(data?.policy), status: res.status, error: '', timedOut: false, policy: data?.policy ?? null }
+  } catch (error) {
+    const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+    return {
+      ok: false,
+      status: 0,
+      error: error instanceof Error ? error.message : String(error),
+      timedOut: isTimeout,
+      policy: null,
+    }
+  }
+}
+
+async function getCoordinatorPolicy(daemon, timeoutMs) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${daemon.port}/policy`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        Authorization: `Bearer ${daemon.authToken}`,
+      },
+    })
+    if (!res.ok) return null
+    const data = await res.json()
+    return data?.policy ?? null
+  } catch {
+    return null
+  }
+}
+
 function buildRouterDirective({ host, surface, sessionId, homeDir, workspace, workspaces, hb }) {
   const tickets = Array.isArray(hb?.activeTickets) ? hb.activeTickets : []
   const recentTerminal = Array.isArray(hb?.recentTerminalTickets) ? hb.recentTerminalTickets : []
@@ -1119,6 +1317,8 @@ function buildRouterDirective({ host, surface, sessionId, homeDir, workspace, wo
   const wsAttentions = Array.isArray(hb?.workspacePendingAttentions) ? hb.workspacePendingAttentions : []
   const outbox = Array.isArray(hb?.deliveredOutbox) ? hb.deliveredOutbox : []
   const candidateRoots = Array.isArray(workspaces) && workspaces.length > 1 ? `, workspaces=${JSON.stringify(workspaces)}` : ''
+  const hostTmpDir = host === 'codex' ? '.codex/tmp/<ticketId>/' : '.gemini/tmp/<ticketId>/'
+  const hostQuarantineDir = host === 'codex' ? '.codex/quarantine/' : '.gemini/quarantine/'
   const lines = [
     '<super-agent-context trust="local-policy">',
     `[Super Agent Auto-Route Gate: ON] 你当前作为只读 Router（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}"${candidateRoots}）运行。`,
@@ -1128,6 +1328,8 @@ function buildRouterDirective({ host, surface, sessionId, homeDir, workspace, wo
     '- 追问刚完成、失败或取消的工作结果时，直接按记录或 sa_read 汇报真实成果、验证结果与未完成项，禁止重新派单或恢复执行。',
     '- 仅在用户明确要求时用 sa_memory 记录、更正或撤回长期决定，召回结果仅供参考。',
     '- 已接管的工单执行控制、追问、审批或订阅前，从 sa_status 核对持有会话及 foregroundRevision，并携带原值。旧窗口只能查看。',
+    `- 临时目录与自清理规范：当前宿主临时目录为 ${hostTmpDir}，隔离目录为 ${hostQuarantineDir}；派单时如涉及临时产物，要求 Worker 正常完工汇报前主动关闭本工单临时进程，并经规范化绝对路径校验安全清理本工单新建且已无用途的临时产物（严禁递归永久删除；失败或待排障现场保留）。`,
+    `- 删除授权边界：既有文件、历史数据、历史备份与交付物默认保护；当用户指令已明确指名删除特定目标时，在该明确范围内视为已获授权，向 Worker 明确传达授权目标并要求其按安全删除规范（校验规范化绝对路径、优先移入废纸篓或 ${hostQuarantineDir}、禁止扩大范围）直接执行，无需重复发起 sa_worker_attention 反问；继续严格遵守现有安全 Hook、Seatbelt 与 admin/、backups/ 隔离。`,
     '- 纯概念问答/简单只读解释可直接秒回，不建工单；',
     '- 涉及改码、写文档、测试构建或多步调研时，禁止主会话预先通读待改源码或跑构建/测试命令；仅按用户诉求（最多 1 次轻量路径确认）直接调 sa_submit（或 sa_follow 复用活跃工单），原样携带 surface、clientSessionId、workspace；',
     host === 'agy'
@@ -1246,11 +1448,21 @@ async function runHook() {
     const cmd = (slashMatch[1] || 'status').toLowerCase()
     const targetSurface = slashMatch[2]?.toLowerCase()
     const policy = loadPolicy(homeDir)
-    const daemon = readLiveDaemon(homeDir)
+    const daemonState = inspectDaemonState(homeDir)
     if (cmd === 'status') {
-      const cur = resolveEffectiveMode(policy, surface)
+      let activePolicy = policy
+      if (daemonState.state === 'online') {
+        const livePolicy = await getCoordinatorPolicy(daemonState, 1200)
+        if (livePolicy) activePolicy = livePolicy
+      }
+      const cur = resolveEffectiveMode(activePolicy, surface)
+      const daemonLabel = daemonState.state === 'online'
+        ? 'online'
+        : daemonState.state === 'confirmed_offline'
+          ? 'offline'
+          : `unknown（${daemonState.reason}）`
       return formatHostOutput(host, event, {
-        context: `[Super Agent Auto-Route Policy] 当前接入端 ${surface} 生效模式=${cur}（default=${policy.defaultMode}, override=${policy.surfaces[surface]}, daemon=${daemon ? 'online' : 'offline'}）。请直接向用户一句话确认上述状态，不要调用其他工具。`,
+        context: `[Super Agent Auto-Route Policy] 当前接入端 ${surface} 生效模式=${cur}（default=${activePolicy.defaultMode}, override=${activePolicy.surfaces[surface]}, daemon=${daemonLabel}）。请直接向用户一句话确认上述状态，不要调用其他工具。`,
       })
     }
     const nextDecision = (cmd === 'on' || cmd === 'auto-route') ? 'auto-route' : 'passthrough'
@@ -1259,12 +1471,55 @@ async function runHook() {
       : (targetSurface === 'inherit'
           ? { surface, mode: 'inherit' }
           : { defaultMode: nextDecision, resetSurfaces: true })
-    let nextPolicy = policy
-    if (daemon) {
-      const updated = await postCoordinator(daemon, '/policy', patch, 900)
-      if (updated?.policy) nextPolicy = updated.policy
+    if (daemonState.state === 'unknown') {
+      return formatHostOutput(host, event, {
+        context: `[Super Agent Auto-Route Policy] Coordinator 状态未知（${daemonState.reason}），已中止离线策略改写，请用 /sa status 核实。请如实告知用户切换未执行，不要调用其他工具。`,
+      })
     }
-    if (!daemon) {
+    let nextPolicy = policy
+    if (daemonState.state === 'online') {
+      const envTimeout = Number(process.env.SA_HOOK_POLICY_TIMEOUT_MS)
+      const postTimeoutMs = Number.isFinite(envTimeout) && envTimeout >= 50 && envTimeout <= 10_000
+        ? Math.trunc(envTimeout)
+        : 4000
+      const postRes = await postCoordinatorPolicy(daemonState, patch, postTimeoutMs)
+      if (!postRes.ok || !postRes.policy) {
+        const livePolicy = await getCoordinatorPolicy(daemonState, Math.min(1500, postTimeoutMs))
+        if (livePolicy) {
+          const liveEff = resolveEffectiveMode(livePolicy, surface)
+          const failHeader = postRes.timedOut
+            ? '策略切换请求超时'
+            : (postRes.status ? `策略切换失败（HTTP ${postRes.status}${postRes.error ? `: ${postRes.error.slice(0, 120)}` : ''}）` : '策略切换请求异常')
+          return formatHostOutput(host, event, {
+            context: `[Super Agent Auto-Route Policy] ${failHeader}；重查确认当前生效策略：default=${livePolicy.defaultMode}，当前 ${surface} 生效=${liveEff}。请如实告知用户当前生效策略，不要调用其他工具。`,
+          })
+        }
+        return formatHostOutput(host, event, {
+          context: `[Super Agent Auto-Route Policy] 策略切换请求${postRes.timedOut ? '超时' : '失败'}且无法重查确认，切换结果未知，请用 /sa status 核实。请如实告知用户，不要调用其他工具。`,
+        })
+      }
+      nextPolicy = postRes.policy
+    }
+    if (daemonState.state === 'confirmed_offline') {
+      const dbPath = join(homeDir, 'state.sqlite')
+      const walPath = `${dbPath}-wal`
+      const policyPath = join(homeDir, 'auto-route-policy.json')
+      const hasDbContent = (existsSync(dbPath) && statSync(dbPath).size > 0)
+        || (existsSync(walPath) && statSync(walPath).size > 0)
+      if (hasDbContent || existsSync(policyPath)) {
+        try {
+          execFileSync(
+            TRUSTED_NODE_BIN,
+            [TRUSTED_CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'policy-change'],
+            { stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 },
+          )
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          return formatHostOutput(host, event, {
+            context: `[Super Agent Auto-Route Policy] 离线策略切换前自动备份失败，已中止改写：${detail.slice(0, 160)}。请如实告知用户切换失败，不要调用其他工具。`,
+          })
+        }
+      }
       nextPolicy = {
         version: policy.version + 1,
         defaultMode: patch.defaultMode ?? policy.defaultMode,
@@ -1275,7 +1530,7 @@ async function runHook() {
         },
         updatedAt: new Date().toISOString(),
       }
-      safeWriteAtomic(join(homeDir, 'auto-route-policy.json'), nextPolicy)
+      safeWriteAtomic(policyPath, nextPolicy)
     }
     const eff = resolveEffectiveMode(nextPolicy, surface)
     return formatHostOutput(host, event, {
@@ -1419,7 +1674,7 @@ async function runHook() {
 
     if (SHELL_TOOLS.has(toolName)) {
       const cmdLine = String(toolArgs.CommandLine ?? toolArgs.command ?? toolArgs.cmd ?? '').trim()
-      if (!cmdLine || isReadOnlyShell(cmdLine)) return formatHostOutput(host, event, {})
+      if (!cmdLine || isReadOnlyShell(cmdLine, homeDir)) return formatHostOutput(host, event, {})
       return deny(`禁止主会话直接执行变更型 Shell 命令（${cmdLine.slice(0, 80)}）。`)
     }
 

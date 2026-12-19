@@ -1,8 +1,8 @@
 /** @author Pjh */
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
-import type { AllocatedWorktree, TrialBase, WorkspaceManager } from './workspace-manager.ts'
+import { basename, dirname, join, sep } from 'node:path'
+import type { AllocatedWorktree, TrialBase, WorktreeCleanupResult, WorkspaceManager } from './workspace-manager.ts'
 import { resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
@@ -2567,10 +2567,27 @@ export class Domain {
     }
   }
 
-  private buildLaunchInstructions(row: TicketIndexRow, dependencyReports: Record<string, string>): string {
+  private buildLaunchInstructions(
+    row: TicketIndexRow,
+    dependencyReports: Record<string, string>,
+    hostKind: 'agy' | 'codex' = 'agy',
+  ): string {
     const base = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
     const meta = getTicketMeta(this.store, row.id)
     const parts = [base]
+    const tempDir = hostKind === 'codex' ? `.codex/tmp/${row.id}/` : `.gemini/tmp/${row.id}/`
+    const quarantineDir = hostKind === 'codex' ? '.codex/quarantine/' : '.gemini/quarantine/'
+    parts.push([
+      '[临时目录与清理规范]',
+      `当前宿主临时文件统一放当前工作区 ${tempDir}，隔离目录使用 ${quarantineDir}。`,
+      '正常完工汇报前，须主动关闭本工单启动的临时进程，并经规范化绝对路径校验安全清理本工单新建且已无用途的临时产物（严禁递归永久删除；失败或待排障现场保留）。',
+    ].join('\n'))
+    parts.push([
+      '[删除授权边界]',
+      '既有文件、历史数据、历史备份与交付物默认保护。',
+      `当用户指令已明确指名删除特定目标时，在该明确范围内视为已获授权，直接按安全删除规范（校验规范化绝对路径、优先移入废纸篓或 ${quarantineDir}、禁止扩大范围）执行，无需重复发起 sa_worker_attention 反问。`,
+      '继续严格遵守现有安全 Hook、Seatbelt 与 admin/、backups/ 隔离。',
+    ].join('\n'))
     if (meta.reviewTargetTicketId) {
       const target = this.store.getTicketIndex(meta.reviewTargetTicketId)
       const savedBinding = this.store.getDoc<ReviewBindingDoc>('review_binding', row.id)
@@ -2706,6 +2723,10 @@ export class Domain {
       const included = this.pendingInputs(row.id)
       if (included.length) this.store.saveDoc('launch_inputs', launchAttemptId, included.map(input => input.id))
       const notes = included.filter(input => !input.requirementsVersion).map(input => input.text)
+      const hostKind: 'agy' | 'codex' = adapterName === 'codex-app-server'
+        || (adapterName !== 'agy-cli' && execPool === 'codex-cli')
+        ? 'codex'
+        : 'agy'
       const ctx: LaunchContext = {
         ticketId: row.id,
         assignmentId: assignment.id,
@@ -2716,7 +2737,7 @@ export class Domain {
         accessMode: row.accessMode,
         repoCommonDir: row.repoCommonDir,
         workspaceDir: row.workspaceDir,
-        instructions: [this.buildLaunchInstructions(row, dependencyReports), ...notes].join('\n\n'),
+        instructions: [this.buildLaunchInstructions(row, dependencyReports, hostKind), ...notes].join('\n\n'),
         workerMcpUrl: this.workerMcpUrl,
         workerTokenPath: this.workerTokenPathFor(row.id, assignment.id, generation),
       }
@@ -2962,7 +2983,7 @@ export class Domain {
     model?: string | null
     account?: string | null
   }): TicketView {
-    return this.store.atomic(() => {
+    const result = this.store.atomic(() => {
       const row = this.requireTicket(ticketId)
       if (
         row.status !== 'launching'
@@ -3050,6 +3071,10 @@ export class Domain {
       }
       return this.view(this.requireTicket(row.id))
     })
+    if (result.status === 'cancelled') {
+      this.scheduleCancelledWorktreeReclaim(result.id)
+    }
+    return result
   }
 
   private recordTakeoverItem(opId: string, ticketId: string, item: TakeoverItemResult): void {
@@ -3187,6 +3212,9 @@ export class Domain {
           if (fresh.status !== 'launching' || fresh.activeAssignmentId !== row.activeAssignmentId) return
           if (fresh.accessMode !== 'live_read' && fresh.launchAttemptId && this.store.getDoc('launch_requested', fresh.launchAttemptId)) {
             this.store.markLeaseDirty(fresh.id, row.activeAssignmentId!, fresh.activeGeneration, true)
+            if (fresh.activeAssignmentId && fresh.activeGeneration > 0) {
+              this.onGenerationEnded?.(fresh.activeAssignmentId, fresh.activeGeneration)
+            }
             this.store.updateTicketIndex({ ...fresh, status: 'needs_reconcile',
               waitReason: '启动中断，未能确认原执行是否退出，保留租约等待核对', updatedAt: this.now() })
             reconciled.push(fresh.id)
@@ -4528,6 +4556,9 @@ export class Domain {
           this.engine.stopTicket(row.coreId, '用户取消')
           this.store.deleteDoc('takeover_migration', row.id)
           this.store.releaseLease(row.id)
+          if (row.activeAssignmentId && row.activeGeneration > 0) {
+            this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
+          }
         }
         this.store.updateTicketIndex({
           ...row,
@@ -4540,6 +4571,9 @@ export class Domain {
       }
       throw new Error('工单控制动作无效')
     })
+    if (action === 'cancel') {
+      this.scheduleCancelledWorktreeReclaim(ticketId)
+    }
     return this.view(this.requireTicket(ticketId))
   }
 
@@ -4553,7 +4587,7 @@ export class Domain {
   }
 
   confirmStopped(id: string, assignmentId: string, generation: number): TicketView {
-    return this.store.atomic(() => {
+    const stoppedView = this.store.atomic(() => {
       const row = this.requireTicket(id)
       const handle = this.activeHandle(row)
       const target = row.stopTarget
@@ -4610,6 +4644,10 @@ export class Domain {
       }
       return this.view(this.requireTicket(row.id))
     })
+    if (stoppedView.status === 'cancelled') {
+      this.scheduleCancelledWorktreeReclaim(stoppedView.id)
+    }
+    return stoppedView
   }
 
   observeWorkerEvent(event: WorkerAsyncEvent): TicketView | undefined {
@@ -6816,6 +6854,7 @@ export class Domain {
     expectedRevision,
     reason,
     actor,
+    beforeCommit,
   }: {
     opId: string
     id: string
@@ -6831,6 +6870,7 @@ export class Domain {
     expectedRevision?: number
     reason?: string
     actor?: Partial<ChannelContext>
+    beforeCommit?: () => void
   }): Promise<TicketView> {
     requiredText(opId, '操作编号')
     const initial = this.requireTicket(id)
@@ -7041,7 +7081,9 @@ export class Domain {
       }
     }
 
-    return this.operation(opId, scope, () => {
+    beforeCommit?.()
+
+    const reconciledView = this.operation(opId, scope, () => {
       const row = this.requireTicket(initial.id)
       if (this.isMigrationFrozen(row.id)) {
         throw new ReconcileError('state_drift', probeState, `工单 ${row.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
@@ -7211,6 +7253,87 @@ export class Domain {
       this.advanceApprovedExternalInputs(row.id)
       return this.view(this.requireTicket(row.id))
     }, intent)
+    if (reconciledView.status === 'cancelled') {
+      this.scheduleCancelledWorktreeReclaim(reconciledView.id)
+    }
+    return reconciledView
+  }
+
+  private scheduleCancelledWorktreeReclaim(ticketId: string): void {
+    this.store.onAfterCommit(() => this.maybeAutoReclaimCancelledWorktree(ticketId))
+  }
+
+  private isSameOrSubpath(candidatePath: string, containerPath: string): boolean {
+    if (isNoWorkspace(candidatePath) || isNoWorkspace(containerPath)) return false
+    const normCandidate = this.normalizeWorkspace(candidatePath)
+    const normContainer = this.normalizeWorkspace(containerPath)
+    return normCandidate === normContainer || normCandidate.startsWith(`${normContainer}${sep}`)
+  }
+
+  private maybeAutoReclaimCancelledWorktree(ticketId: string): void {
+    if (!this.workspaces) return
+    const row = this.store.getTicketIndex(ticketId)
+    if (!row || row.status !== 'cancelled') return
+    if (this.activeHandle(row)) return
+    const leases = this.store.listLeases()
+    if (leases.some(lease => lease.ticketId === row.id)) return
+    const tree = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
+    if (!tree) return
+    const occupiedByOtherLease = leases.some(lease => this.isSameOrSubpath(lease.workspaceDir, tree.worktreePath))
+    if (occupiedByOtherLease) {
+      this.store.saveDoc('worktree_cleanup', row.id, {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: 'worktree 仍被其他活动租约占用，已保留现场',
+        worktreePath: tree.worktreePath,
+        repoCommonDir: tree.repoCommonDir,
+        at: this.now(),
+      })
+      return
+    }
+    const occupiedByOtherTicket = this.store.listTicketIndices().some(other => {
+      if (other.id === row.id || TERMINAL_STATUSES.has(other.status)) return false
+      if (this.isSameOrSubpath(other.workspaceDir, tree.worktreePath)) return true
+      const otherTree = this.store.getDoc<AllocatedWorktree>('worktree', other.id)
+      return Boolean(otherTree && this.isSameOrSubpath(otherTree.worktreePath, tree.worktreePath))
+    })
+    if (occupiedByOtherTicket) {
+      this.store.saveDoc('worktree_cleanup', row.id, {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: 'worktree 仍被其他非终态工单引用，已保留现场',
+        worktreePath: tree.worktreePath,
+        repoCommonDir: tree.repoCommonDir,
+        at: this.now(),
+      })
+      return
+    }
+    let result: WorktreeCleanupResult
+    try {
+      result = this.workspaces.reclaimCancelledWorktree({
+        tree,
+        ticketId: row.id,
+        repoCommonDir: row.repoCommonDir,
+        maxGeneration: row.activeGeneration,
+      })
+    } catch (error) {
+      result = {
+        removed: false,
+        preserved: true,
+        dirty: false,
+        reason: `自动回收 worktree 异常，已保留现场: ${error instanceof Error ? error.message : String(error)}`,
+        worktreePath: tree.worktreePath,
+        repoCommonDir: tree.repoCommonDir,
+      }
+    }
+    this.store.atomic(() => {
+      this.store.saveDoc('worktree_cleanup', row.id, { ...result, at: this.now() })
+      if (result.removed) {
+        this.store.deleteDoc('worktree', row.id)
+      }
+    })
   }
 
   private canSafelyAutoRecoverRow(row: TicketIndexRow, handle: WorkerHandleRow | undefined): boolean {
@@ -8919,6 +9042,9 @@ export class Domain {
           if (fresh.accessMode !== 'live_read') {
             this.store.markLeaseDirty(fresh.id, fresh.activeAssignmentId ?? fresh.launchAttemptId!, fresh.activeGeneration, true)
           }
+          if (fresh.activeAssignmentId && fresh.activeGeneration > 0) {
+            this.onGenerationEnded?.(fresh.activeAssignmentId, fresh.activeGeneration)
+          }
           this.store.updateTicketIndex({
             ...fresh,
             status: 'needs_reconcile',
@@ -8998,6 +9124,9 @@ export class Domain {
         if (fresh.accessMode !== 'live_read') {
           this.store.markLeaseDirty(fresh.id, fresh.activeAssignmentId ?? 'missing-handle', fresh.activeGeneration, true)
         }
+        if (fresh.activeAssignmentId && fresh.activeGeneration > 0) {
+          this.onGenerationEnded?.(fresh.activeAssignmentId, fresh.activeGeneration)
+        }
         this.store.updateTicketIndex({
           ...fresh,
           status: 'needs_reconcile',
@@ -9056,7 +9185,7 @@ export class Domain {
     mig: TakeoverMigrationDoc,
     opts: { readonly hadActiveRun: boolean; readonly preservedVerifying: boolean; readonly handle?: WorkerHandleRow },
   ): TakeoverItemResult {
-    return this.store.atomic(() => {
+    const migrationResult = this.store.atomic<TakeoverItemResult>(() => {
       const row = this.requireTicket(ticketId)
       const meta = getTicketMeta(this.store, row.id)
       const originSurface = meta.originSurface ?? mig.fromSurface
@@ -9384,5 +9513,9 @@ export class Domain {
         keptExecution: false,
       }
     })
+    if (migrationResult.outcome === 'taken_over' && this.store.getTicketIndex(ticketId)?.status === 'cancelled') {
+      this.scheduleCancelledWorktreeReclaim(ticketId)
+    }
+    return migrationResult
   }
 }
