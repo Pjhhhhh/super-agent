@@ -1,4 +1,5 @@
 /** @author Pjh */
+import { randomBytes } from 'node:crypto'
 import { chmodSync, closeSync, mkdirSync, openSync, realpathSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite'
@@ -408,10 +409,13 @@ export class Store implements Repositories {
     try {
       callback()
     } catch (error) {
+      const nowAt = this.now()
+      const parsedMs = Date.parse(nowAt)
+      const tsMs = Number.isFinite(parsedMs) ? Math.max(0, Math.trunc(parsedMs)) : Date.now()
       const record: AfterCommitErrorRecord = {
-        id: `after-commit-${++this.afterCommitErrorSeq}`,
+        id: `after-commit-${String(tsMs).padStart(15, '0')}-${String(++this.afterCommitErrorSeq).padStart(6, '0')}-${randomBytes(4).toString('hex')}`,
         message: error instanceof Error ? error.message : String(error),
-        at: this.now(),
+        at: nowAt,
       }
       this.afterCommitErrors.push(record)
       if (this.afterCommitErrors.length > 100) {
@@ -424,11 +428,19 @@ export class Store implements Repositories {
   }
 
   listAfterCommitErrors(): readonly AfterCommitErrorRecord[] {
+    const compareRecords = (a: AfterCommitErrorRecord, b: AfterCommitErrorRecord): number => (
+      a.at.localeCompare(b.at) || a.id.localeCompare(b.id)
+    )
     try {
-      const persisted = this.listDocs<AfterCommitErrorRecord>('after_commit_error').map(entry => entry.value)
+      const rows = this.db
+        .prepare("SELECT value FROM sa_aggregate WHERE kind = 'after_commit_error' ORDER BY id ASC")
+        .all() as SqlRow[]
+      const persisted = rows
+        .map(row => parseJson<AfterCommitErrorRecord>(String(row.value)))
+        .sort(compareRecords)
       if (persisted.length > 0) return persisted
     } catch {}
-    return [...this.afterCommitErrors]
+    return [...this.afterCommitErrors].sort(compareRecords)
   }
 
   onAfterCommit(callback: () => void): void {

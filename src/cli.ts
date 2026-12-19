@@ -1,10 +1,12 @@
 /** @author Pjh */
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { connect } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
+  DEFAULT_AUTO_ROUTE_POLICY,
   NO_WORKSPACE_SCOPE,
   POOL_KEYS,
   executionPoolSupportsNoWorkspace,
@@ -13,6 +15,7 @@ import {
   parseAgentRole,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
+  parseAutoRoutePolicy,
   parseExecutionPoolKey,
   parsePoolKey,
   parseOptionalReasoningEffort,
@@ -228,13 +231,66 @@ function parseCliArgs(args: readonly string[]): ParsedCliArgs {
   return { flags, booleans, positionals }
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+const MAX_VALID_PID = 2_147_483_647
+
+type PidProbeState = 'alive' | 'not_found' | 'unknown'
+
+function probePidState(pid: number): PidProbeState {
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_VALID_PID) return 'unknown'
   try {
     process.kill(pid, 0)
-    return true
+    return 'alive'
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'EPERM') return 'alive'
+    if (code === 'ESRCH') return 'not_found'
+    return 'unknown'
+  }
+}
+
+function parseStrictInt(value: unknown): number {
+  if (typeof value === 'number') return value
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim())
+  return Number.NaN
+}
+
+function isPidAlive(pid: number): boolean {
+  return probePidState(pid) === 'alive'
+}
+
+function readAutoRoutePolicyReadOnly(paths: ReturnType<typeof resolvePaths>): AutoRoutePolicy {
+  if (existsSync(paths.autoRoutePolicyPath)) {
+    return loadAutoRoutePolicyFile(paths.autoRoutePolicyPath)
+  }
+  if (!existsSync(paths.dbPath)) {
+    return DEFAULT_AUTO_ROUTE_POLICY
+  }
+  try {
+    if (statSync(paths.dbPath).size === 0) {
+      return DEFAULT_AUTO_ROUTE_POLICY
+    }
+  } catch {
+    return DEFAULT_AUTO_ROUTE_POLICY
+  }
+  let ro: DatabaseSync | null = null
+  try {
+    const hasWal = existsSync(`${paths.dbPath}-wal`)
+    const target = hasWal ? paths.dbPath : `${pathToFileURL(paths.dbPath).href}?mode=ro&immutable=1`
+    ro = new DatabaseSync(target, { readOnly: true })
+    ro.exec('PRAGMA busy_timeout = 5000;')
+    const row = ro
+      .prepare("SELECT value FROM sa_aggregate WHERE kind = 'policy' AND id = 'auto_route'")
+      .get() as { value?: unknown } | undefined
+    if (row && typeof row.value === 'string') {
+      return parseAutoRoutePolicy(JSON.parse(row.value))
+    }
+    return DEFAULT_AUTO_ROUTE_POLICY
+  } catch {
+    return DEFAULT_AUTO_ROUTE_POLICY
+  } finally {
+    if (ro) {
+      try { ro.close() } catch {}
+    }
   }
 }
 
@@ -257,15 +313,17 @@ function parseIntFlag(
 function loadDaemonConnection(homeOverride?: string): DaemonConnection | null {
   const paths = resolvePaths({ homeDir: homeOverride })
   if (!existsSync(paths.daemonInfoPath) || !existsSync(paths.authTokenPath)) return null
-  let info: { pid?: unknown; port?: unknown }
+  let rawInfo: unknown
   try {
-    info = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8')) as { pid?: unknown; port?: unknown }
+    rawInfo = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8'))
   } catch {
     return null
   }
-  const pid = typeof info.pid === 'number' ? info.pid : Number(info.pid)
+  if (typeof rawInfo !== 'object' || rawInfo === null || Array.isArray(rawInfo)) return null
+  const info = rawInfo as { pid?: unknown; port?: unknown }
+  const pid = parseStrictInt(info.pid)
   if (!isPidAlive(pid)) return null
-  const port = typeof info.port === 'number' ? info.port : Number(info.port)
+  const port = parseStrictInt(info.port)
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) return null
   const authToken = readFileSync(paths.authTokenPath, 'utf8').trim()
   return authToken ? { port, authToken } : null
@@ -290,14 +348,18 @@ function inspectCoordinatorState(paths: ReturnType<typeof resolvePaths>): Coordi
     return { state: 'unknown', reason: 'daemon.json 格式无效，无法确认 Coordinator 离线状态' }
   }
   const obj = info as { pid?: unknown; port?: unknown }
-  const pid = typeof obj.pid === 'number' ? obj.pid : Number(obj.pid)
-  if (!Number.isSafeInteger(pid) || pid <= 0) {
-    return { state: 'unknown', reason: 'daemon.json 中的 pid 无效，无法确认 Coordinator 离线状态' }
+  const pid = parseStrictInt(obj.pid)
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_VALID_PID) {
+    return { state: 'unknown', reason: 'daemon.json 中的 pid 无效或超出有效范围，无法确认 Coordinator 离线状态' }
   }
-  if (!isPidAlive(pid)) {
+  const pidState = probePidState(pid)
+  if (pidState === 'not_found') {
     return { state: 'confirmed_offline' }
   }
-  const port = typeof obj.port === 'number' ? obj.port : Number(obj.port)
+  if (pidState !== 'alive') {
+    return { state: 'unknown', reason: `无法确认 Coordinator 进程（PID ${pid}）状态` }
+  }
+  const port = parseStrictInt(obj.port)
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
     return { state: 'unknown', reason: `Coordinator 正在运行（PID ${pid}），但 daemon.json 端口无效` }
   }
@@ -340,12 +402,28 @@ function loadAdminConnection(homeOverride?: string): { readonly port: number; re
   if (!existsSync(paths.daemonInfoPath)) {
     throw new Error('Coordinator daemon.json 不存在，无法连接独立管理通道')
   }
-  const info = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8')) as { pid?: unknown; port?: unknown }
-  const pid = typeof info.pid === 'number' ? info.pid : Number(info.pid)
-  if (!isPidAlive(pid)) {
+  let rawInfo: unknown
+  try {
+    rawInfo = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8'))
+  } catch {
+    throw new Error('daemon.json 解析失败，无法确认 Coordinator 运行状态')
+  }
+  if (typeof rawInfo !== 'object' || rawInfo === null || Array.isArray(rawInfo)) {
+    throw new Error('daemon.json 格式无效，无法连接独立管理通道')
+  }
+  const info = rawInfo as { pid?: unknown; port?: unknown }
+  const pid = parseStrictInt(info.pid)
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_VALID_PID) {
+    throw new Error('daemon.json 中的 pid 无效或超出有效范围，无法连接独立管理通道')
+  }
+  const pidState = probePidState(pid)
+  if (pidState === 'not_found') {
     throw new Error('Coordinator 未运行，无法连接独立管理通道')
   }
-  const port = typeof info.port === 'number' ? info.port : Number(info.port)
+  if (pidState !== 'alive') {
+    throw new Error(`无法确认 Coordinator 进程（PID ${pid}）状态，无法连接独立管理通道`)
+  }
+  const port = parseStrictInt(info.port)
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
     throw new Error('daemon.json 中的 port 无效')
   }
@@ -719,7 +797,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   const envLsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
   const envCsrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
-  if (command !== 'watchdog' && envLsAddress && envCsrfToken && isLoopbackLsAddress(envLsAddress)) {
+  const skipEndpointSync = new Set(['watchdog', 'policy', 'on', 'off', 'backup', 'install-hooks']).has(command)
+    || (command === 'cancel' && parsed.booleans.has('--confirm-no-active-execution'))
+  if (!skipEndpointSync && envLsAddress && envCsrfToken && isLoopbackLsAddress(envLsAddress)) {
     try {
       const envProjectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim()
       saveAgyAppEndpointInfo(resolvePaths({ homeDir: homeOverride }).agyAppEndpointPath, {
@@ -1086,13 +1166,22 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           process.stdout.write(`${JSON.stringify(formatPolicySummary(res.policy), null, 2)}\n`)
           return
         }
-        const disk = existsSync(paths.autoRoutePolicyPath)
-          ? loadAutoRoutePolicyFile(paths.autoRoutePolicyPath)
-          : (() => {
-              const domain = new Domain({ dbPath: paths.dbPath })
-              try { return domain.getAutoRoutePolicy() } finally { domain.close() }
-            })()
-        process.stdout.write(`${JSON.stringify({ ...formatPolicySummary(disk), offline: true }, null, 2)}\n`)
+        const disk = readAutoRoutePolicyReadOnly(paths)
+        if (daemonState.state === 'unknown') {
+          process.stdout.write(`${JSON.stringify({
+            ...formatPolicySummary(disk),
+            offline: false,
+            unknown: true,
+            daemonState: 'unknown',
+            daemonReason: daemonState.reason,
+          }, null, 2)}\n`)
+          return
+        }
+        process.stdout.write(`${JSON.stringify({
+          ...formatPolicySummary(disk),
+          offline: true,
+          daemonState: 'confirmed_offline',
+        }, null, 2)}\n`)
         return
       }
       if (sub === 'set') {

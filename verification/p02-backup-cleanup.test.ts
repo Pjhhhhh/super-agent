@@ -30,6 +30,7 @@ import { installHostHooks } from '../src/hooks-config.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { ensurePaths, resolvePaths, saveAutoRoutePolicyFile } from '../src/paths.ts'
+import { Store } from '../src/store.ts'
 import { WorkspaceManager, type AllocatedWorktree, type WorktreeCleanupResult } from '../src/workspace-manager.ts'
 
 const execFile = promisify(execFileCb)
@@ -1658,6 +1659,438 @@ test('P0.2-5 Router 与 Worker 按宿主对齐临时/隔离目录及用户显式
       }
     } finally {
       await server.stop()
+    }
+  })
+})
+
+test('P0.2-6 越界 PID 三态、纯只读 policy status、跨重启错误唯一有序与端到端真实备份恢复闭环', async () => {
+  await withTempDir(async dir => {
+    const emptyReadOnlyHome = join(dir, 'nonexistent-readonly-home')
+    const agyEndpointEnv = {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: 'http://127.0.0.1:43998',
+      ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+    }
+    const emptyStatusOut = await execFile(
+      TRUSTED_NODE,
+      [CLI_SCRIPT, 'policy', 'status', '--home', emptyReadOnlyHome],
+      { encoding: 'utf8', env: agyEndpointEnv },
+    )
+    const emptyStatusJson = JSON.parse(emptyStatusOut.stdout) as {
+      offline?: boolean
+      daemonState?: string
+      policy: { defaultMode: string }
+    }
+    assert.equal(emptyStatusJson.offline, true)
+    assert.equal(emptyStatusJson.daemonState, 'confirmed_offline')
+    assert.equal(emptyStatusJson.policy.defaultMode, 'passthrough')
+    assert.equal(existsSync(emptyReadOnlyHome), false, '无策略文件无库时 policy status 严禁创建目录、数据库或持久化文件')
+
+    const barePolicyOut = await execFile(
+      TRUSTED_NODE,
+      [CLI_SCRIPT, 'policy', '--home', emptyReadOnlyHome],
+      { encoding: 'utf8', env: agyEndpointEnv },
+    )
+    const barePolicyJson = JSON.parse(barePolicyOut.stdout) as { offline?: boolean; daemonState?: string }
+    assert.equal(barePolicyJson.offline, true)
+    assert.equal(barePolicyJson.daemonState, 'confirmed_offline')
+    assert.equal(existsSync(emptyReadOnlyHome), false, '无策略文件无库时 policy 严禁产生任何文件系统变化')
+
+    const dbOnlyHome = join(dir, 'db-only-readonly-home')
+    const dbOnlyPaths = resolvePaths({ homeDir: dbOnlyHome })
+    ensurePaths(dbOnlyPaths)
+    const seedDbDomain = new Domain({ dbPath: dbOnlyPaths.dbPath })
+    try {
+      seedDbDomain.setAutoRoutePolicy({ defaultMode: 'auto-route' })
+    } finally {
+      seedDbDomain.close()
+    }
+    const dbOnlyBefore = readdirSync(dbOnlyHome).sort()
+    assert.equal(dbOnlyBefore.includes('state.sqlite-wal'), false)
+    assert.equal(dbOnlyBefore.includes('state.sqlite-shm'), false)
+    const dbOnlyStatusOut = await execFile(
+      TRUSTED_NODE,
+      [CLI_SCRIPT, 'policy', 'status', '--home', dbOnlyHome],
+      { encoding: 'utf8' },
+    )
+    const dbOnlyStatusJson = JSON.parse(dbOnlyStatusOut.stdout) as { policy: { defaultMode: string }; offline?: boolean }
+    assert.equal(dbOnlyStatusJson.offline, true)
+    assert.equal(dbOnlyStatusJson.policy.defaultMode, 'auto-route')
+    assert.deepEqual(readdirSync(dbOnlyHome).sort(), dbOnlyBefore, '只读查询已关闭 SQLite 严禁生成 WAL/SHM 副产品')
+
+    const pidHome = join(dir, 'pid-guard-home')
+    mkdirSync(pidHome, { recursive: true })
+    const pidPaths = resolvePaths({ homeDir: pidHome })
+    const pidWorkspace = join(dir, 'pid-repo')
+    mkdirSync(pidWorkspace, { recursive: true })
+    for (const invalidPid of [5_000_000_000, -1, 0, true] as unknown[]) {
+      writeFileSync(pidPaths.daemonInfoPath, JSON.stringify({ pid: invalidPid, port: 43123 }), { mode: 0o600 })
+      const filesBefore = readdirSync(pidHome).sort()
+      const statusOut = await execFile(
+        TRUSTED_NODE,
+        [CLI_SCRIPT, 'policy', 'status', '--home', pidHome],
+        { encoding: 'utf8' },
+      )
+      const statusJson = JSON.parse(statusOut.stdout) as {
+        offline?: boolean
+        unknown?: boolean
+        daemonState?: string
+        daemonReason?: string
+      }
+      assert.equal(statusJson.offline, false, `非法 PID ${String(invalidPid)} 下 policy status 不得标记 offline: true`)
+      assert.equal(statusJson.unknown, true)
+      assert.equal(statusJson.daemonState, 'unknown')
+      assert.ok(statusJson.daemonReason && statusJson.daemonReason.length > 0)
+      assert.deepEqual(readdirSync(pidHome).sort(), filesBefore, `非法 PID ${String(invalidPid)} 下只读 policy status 必须保持文件系统零变化`)
+
+      for (const mutArgs of [
+        [CLI_SCRIPT, 'backup', '--home', pidHome, '--reason', 'invalid-pid-check'],
+        [CLI_SCRIPT, 'on', '--home', pidHome],
+        [CLI_SCRIPT, 'off', '--home', pidHome],
+        [CLI_SCRIPT, 'policy', 'set', 'passthrough', '--home', pidHome],
+        [CLI_SCRIPT, 'cancel', 'T-99', '--confirm-no-active-execution', '--assignment', 'asgn-x', '--home', pidHome],
+      ]) {
+        await assert.rejects(() => execFile(TRUSTED_NODE, mutArgs, { encoding: 'utf8' }), /pid 无效|禁止/)
+      }
+      for (const slashCmd of ['/sa on', '/sa off']) {
+        const codexHookRes = await runHook({
+          host: 'codex',
+          event: 'UserPromptSubmit',
+          homeDir: pidHome,
+          payload: { session_id: `invalid-pid-codex-${String(invalidPid)}`, cwd: pidWorkspace, prompt: slashCmd },
+        })
+        const codexCtx = String((codexHookRes.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+        assert.match(codexCtx, /状态未知/)
+        assert.match(codexCtx, /已中止离线策略改写/)
+
+        const agyHookRes = await runHook({
+          host: 'agy',
+          event: 'PreInvocation',
+          homeDir: pidHome,
+          payload: { conversationId: `invalid-pid-agy-${String(invalidPid)}`, invocationNum: 0, workspacePaths: [pidWorkspace], lastUserInput: slashCmd },
+        })
+        const agyCtx = String((agyHookRes.injectSteps as Array<{ systemMessage?: { systemMessage?: string } }>)[0]?.systemMessage?.systemMessage ?? '')
+        assert.match(agyCtx, /状态未知/)
+        assert.match(agyCtx, /已中止离线策略改写/)
+      }
+      assert.deepEqual(readdirSync(pidHome).sort(), filesBefore, `非法 PID ${String(invalidPid)} 下任何离线写入或备份均不得落盘`)
+    }
+
+    const errDbPath = join(dir, 'after-commit-restart.sqlite')
+    let clockSeq = Date.parse('2026-12-19T05:00:00.000Z')
+    const nextIso = () => new Date(++clockSeq).toISOString()
+    const store1 = new Store(errDbPath, nextIso)
+    try {
+      store1.onAfterCommit(() => { throw new Error('run1-err-a') })
+      store1.atomic(() => {
+        store1.onAfterCommit(() => { throw new Error('run1-err-b') })
+      })
+    } finally {
+      store1.db.close()
+    }
+    const store2 = new Store(errDbPath, nextIso)
+    try {
+      store2.onAfterCommit(() => { throw new Error('run2-err-a') })
+      store2.atomic(() => {
+        store2.onAfterCommit(() => { throw new Error('run2-err-b') })
+      })
+      const errors = store2.listAfterCommitErrors()
+      assert.equal(errors.length, 4, '跨重启提交后错误记录不得互相覆写')
+      assert.equal(new Set(errors.map(e => e.id)).size, 4, '跨重启错误记录 ID 必须全局唯一')
+      assert.deepEqual(
+        errors.map(e => e.message),
+        ['run1-err-a', 'run1-err-b', 'run2-err-a', 'run2-err-b'],
+        'listAfterCommitErrors 必须按时间与编号稳定升序返回',
+      )
+    } finally {
+      store2.db.close()
+    }
+
+    const restoreHome = join(dir, 'restore-home')
+    const restorePaths = resolvePaths({ homeDir: restoreHome })
+    const restoreWorkspaceRaw = join(dir, 'restore-workspace')
+    mkdirSync(restoreWorkspaceRaw, { recursive: true })
+    const restoreWorkspace = realpathSync(restoreWorkspaceRaw)
+    const agyHooksPath = join(dir, 'restore-hooks', 'agy-hooks.json')
+    const codexHooksPath = join(dir, 'restore-hooks', 'codex-hooks.json')
+    mkdirSync(join(dir, 'restore-hooks'), { recursive: true })
+    writeFileSync(agyHooksPath, JSON.stringify({ 'safety-guard': { PreToolUse: [] } }, null, 2), 'utf8')
+    writeFileSync(codexHooksPath, JSON.stringify({ hooks: {} }, null, 2), 'utf8')
+
+    const sharedAdapter = new InMemoryExecutorAdapter()
+    const server1 = new CoordinatorServer({
+      paths: restorePaths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(sharedAdapter),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-restore-v1',
+    })
+    const port1 = await server1.start()
+    let backupId = ''
+    let originalPolicyRaw = ''
+    let originalAgyHooksRaw = ''
+    let originalCodexHooksRaw = ''
+    let t2BeforeAsgn = ''
+    let t2BeforeGen = 0
+    let pendingOutboxIdBefore = ''
+    let spawnCountAtBackup = 0
+    let deliverCountAtBackup = 0
+
+    try {
+      const p1 = await fetch(`http://127.0.0.1:${port1}/policy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server1.authToken}` },
+        body: JSON.stringify({ defaultMode: 'passthrough', resetSurfaces: true }),
+      })
+      assert.equal(p1.status, 200)
+      const p2 = await fetch(`http://127.0.0.1:${port1}/policy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server1.authToken}` },
+        body: JSON.stringify({ surface: 'agy-cli', mode: 'auto-route' }),
+      })
+      assert.equal(p2.status, 200)
+      const p3 = await fetch(`http://127.0.0.1:${port1}/policy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${server1.authToken}` },
+        body: JSON.stringify({ surface: 'codex-cli', mode: 'auto-route' }),
+      })
+      assert.equal(p3.status, 200)
+
+      await execFile(
+        TRUSTED_NODE,
+        [CLI_SCRIPT, 'install-hooks', '--home', restoreHome, '--agy-hooks', agyHooksPath, '--codex-hooks', codexHooksPath],
+        { encoding: 'utf8' },
+      )
+
+      server1.domain.submit({
+        opId: 'restore-seed-completed',
+        workspace: restoreWorkspace,
+        message: '已完工且保留未消费回执',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-restore-1' },
+        tasks: [{ title: '完工待收回执单', instructions: '只读核查', mode: 'live_read', role: 'worker' }],
+      })
+      await server1.domain.dispatchTick(makeMemoryAdapters(sharedAdapter))
+      const t1Run = server1.domain.get('T-01')!
+      sharedAdapter.markExited(t1Run.assignmentId!)
+      const t1Done = await server1.domain.verifyAndComplete('T-01', {
+        assignmentId: t1Run.assignmentId!,
+        generation: t1Run.generation,
+        requirementsVersion: t1Run.requirementsVersion,
+        summary: 'T-01 真实完工报告，等待原窗查收',
+        accepted: true,
+      }, makeMemoryAdapters(sharedAdapter))
+      assert.equal(t1Done.status, 'completed')
+
+      server1.domain.submit({
+        opId: 'restore-seed-active-and-queued',
+        workspace: restoreWorkspace,
+        message: '活跃写单持锁并阻塞排队写单',
+        channel: { surface: 'codex-cli', clientSessionId: 'win-restore-2' },
+        tasks: [
+          { title: '运行中持锁写单', instructions: '持主目录写租约', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' },
+          { title: '排队等待写单', instructions: '等待前序写租约释放', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' },
+        ],
+      })
+      await server1.domain.dispatchTick(makeMemoryAdapters(sharedAdapter))
+      server1.domain.follow({ opId: 'restore-follow-t2', id: 'T-02', text: '追加一次热投递核验输入' })
+      await server1.domain.dispatchTick(makeMemoryAdapters(sharedAdapter))
+      const t2Running = server1.domain.get('T-02')!
+      const t3Queued = server1.domain.get('T-03')!
+      assert.equal(t2Running.status, 'running')
+      assert.equal(t3Queued.status, 'queued', '非 Git 目录同仓排他写租约应阻塞后续写单 T-03')
+      t2BeforeAsgn = t2Running.assignmentId!
+      t2BeforeGen = t2Running.generation
+      const leasesBefore = server1.domain.store.listLeases()
+      assert.equal(leasesBefore.length, 1)
+      assert.equal(leasesBefore[0]!.ticketId, 'T-02')
+      assert.equal(leasesBefore[0]!.workspaceDir, restoreWorkspace)
+      const pendingOutboxBefore = server1.domain.store.listOutbox('pending').filter(
+        o => o.kind === 'reply' && o.text.includes('T-01 真实完工报告'),
+      )
+      assert.equal(pendingOutboxBefore.length, 1)
+      pendingOutboxIdBefore = pendingOutboxBefore[0]!.id
+      spawnCountAtBackup = sharedAdapter.spawnCount
+      deliverCountAtBackup = sharedAdapter.deliverCount
+      assert.equal(spawnCountAtBackup, 2)
+      assert.equal(deliverCountAtBackup, 1)
+
+      originalPolicyRaw = readFileSync(restorePaths.autoRoutePolicyPath, 'utf8')
+      originalAgyHooksRaw = readFileSync(agyHooksPath, 'utf8')
+      originalCodexHooksRaw = readFileSync(codexHooksPath, 'utf8')
+
+      const realHookBackupOut = await execFile(
+        TRUSTED_NODE,
+        [CLI_SCRIPT, 'install-hooks', '--home', restoreHome, '--agy-hooks', agyHooksPath, '--codex-hooks', codexHooksPath],
+        { encoding: 'utf8' },
+      )
+      const realHookBackup = JSON.parse(realHookBackupOut.stdout) as {
+        backup?: { ok: boolean; backupId: string; integrityCheck: string; files: string[] }
+      }
+      assert.equal(realHookBackup.backup?.ok, true)
+      assert.equal(realHookBackup.backup?.integrityCheck, 'ok')
+      backupId = realHookBackup.backup!.backupId
+      assert.deepEqual(
+        [...realHookBackup.backup!.files].sort(),
+        ['agy-hooks.json', 'auto-route-policy.json', 'codex-hooks.json', 'state.sqlite'],
+      )
+
+      const walCrashHome = join(dir, 'wal-crash-restore-home')
+      const walCrashPaths = resolvePaths({ homeDir: walCrashHome })
+      ensurePaths(walCrashPaths)
+      copyFileSync(restorePaths.dbPath, walCrashPaths.dbPath)
+      assert.equal(existsSync(`${restorePaths.dbPath}-wal`), true, '在线库应存在未合并 WAL 残留供离线 WAL 备份验收')
+      copyFileSync(`${restorePaths.dbPath}-wal`, `${walCrashPaths.dbPath}-wal`)
+      copyFileSync(restorePaths.autoRoutePolicyPath, walCrashPaths.autoRoutePolicyPath)
+      const walOfflineBackupOut = await execFile(
+        TRUSTED_NODE,
+        [CLI_SCRIPT, 'backup', '--home', walCrashHome, '--reason', 'wal-crash-snapshot'],
+        { encoding: 'utf8' },
+      )
+      const walOfflineBackup = JSON.parse(walOfflineBackupOut.stdout) as { ok: boolean; backupId: string; integrityCheck: string }
+      assert.equal(walOfflineBackup.ok, true)
+      assert.equal(walOfflineBackup.integrityCheck, 'ok')
+      writeFileSync(walCrashPaths.dbPath, 'CORRUPTED-WAL-CRASH-DB', 'utf8')
+      writeFileSync(`${walCrashPaths.dbPath}-wal`, 'CORRUPTED-WAL-BYTES', 'utf8')
+      rmSync(`${walCrashPaths.dbPath}-wal`, { force: true })
+      rmSync(`${walCrashPaths.dbPath}-shm`, { force: true })
+      copyFileSync(join(walCrashPaths.backupsDir, walOfflineBackup.backupId, 'state.sqlite'), walCrashPaths.dbPath)
+      assert.equal(verifySqliteIntegrity(walCrashPaths.dbPath), 'ok')
+      const walRestoredRo = new DatabaseSync(walCrashPaths.dbPath, { readOnly: true })
+      try {
+        const walTickets = walRestoredRo.prepare('SELECT id, status FROM sa_ticket_index ORDER BY seq ASC').all() as Array<{ id: string; status: string }>
+        assert.deepEqual(walTickets.map(r => ({ ...r })), [
+          { id: 'T-01', status: 'completed' },
+          { id: 'T-02', status: 'running' },
+          { id: 'T-03', status: 'queued' },
+        ])
+      } finally {
+        walRestoredRo.close()
+      }
+
+      const coldAdapter = new InMemoryExecutorAdapter()
+      const walServer = new CoordinatorServer({
+        paths: walCrashPaths,
+        settings: makeMemorySettings(),
+        adapters: makeMemoryAdapters(coldAdapter),
+        port: 0,
+        watchdogIntervalMs: null,
+        gitShaOverride: 'sha-restore-v1',
+      })
+      await walServer.start()
+      try {
+        await walServer.domain.reconcileStartup(makeMemoryAdapters(coldAdapter))
+        await walServer.domain.dispatchTick(makeMemoryAdapters(coldAdapter))
+        assert.equal(walServer.domain.get('T-01')?.status, 'completed')
+        assert.equal(walServer.domain.get('T-02')?.status, 'running', 'WAL 恢复后已确权的 running 工单应保持合法运行态与原代次')
+        assert.equal(walServer.domain.get('T-02')?.assignmentId, t2BeforeAsgn)
+        assert.equal(walServer.domain.get('T-02')?.generation, t2BeforeGen)
+        assert.equal(walServer.domain.get('T-03')?.status, 'queued', 'WAL 恢复保留 T-02 写租约，排队写单 T-03 不得提前抢占')
+        assert.equal(walServer.domain.store.listLeases().length, 1)
+        assert.equal(walServer.domain.store.listLeases()[0]!.ticketId, 'T-02')
+        assert.equal(walServer.domain.store.listLeases()[0]!.assignmentId, t2BeforeAsgn)
+        assert.equal(coldAdapter.spawnCount, 0, 'WAL 恢复重启不得重复派发工单')
+        assert.equal(coldAdapter.deliverCount, 0, 'WAL 恢复重启不得重复交付历史输入')
+        const walOutbox = walServer.domain.store.listOutbox('pending').filter(o => o.id === pendingOutboxIdBefore)
+        assert.equal(walOutbox.length, 1, 'WAL 恢复重启不得误消费原待收回执')
+      } finally {
+        await walServer.stop()
+      }
+    } finally {
+      await server1.stop()
+    }
+
+    writeFileSync(restorePaths.dbPath, 'CORRUPTED-PRIMARY-SQLITE', 'utf8')
+    writeFileSync(`${restorePaths.dbPath}-wal`, 'STALE-CORRUPT-WAL', 'utf8')
+    writeFileSync(`${restorePaths.dbPath}-shm`, 'STALE-CORRUPT-SHM', 'utf8')
+    writeFileSync(restorePaths.autoRoutePolicyPath, '{"broken":true}\n', 'utf8')
+    writeFileSync(agyHooksPath, 'BROKEN-AGY-HOOKS', 'utf8')
+    writeFileSync(codexHooksPath, 'BROKEN-CODEX-HOOKS', 'utf8')
+
+    const backupDir = join(restorePaths.backupsDir, backupId)
+    assert.equal(verifySqliteIntegrity(join(backupDir, 'state.sqlite')), 'ok')
+    rmSync(`${restorePaths.dbPath}-wal`, { force: true })
+    rmSync(`${restorePaths.dbPath}-shm`, { force: true })
+    copyFileSync(join(backupDir, 'state.sqlite'), restorePaths.dbPath)
+    copyFileSync(join(backupDir, 'auto-route-policy.json'), restorePaths.autoRoutePolicyPath)
+    copyFileSync(join(backupDir, 'agy-hooks.json'), agyHooksPath)
+    copyFileSync(join(backupDir, 'codex-hooks.json'), codexHooksPath)
+
+    assert.equal(verifySqliteIntegrity(restorePaths.dbPath), 'ok')
+    assert.equal(readFileSync(restorePaths.autoRoutePolicyPath, 'utf8'), originalPolicyRaw)
+    assert.equal(readFileSync(agyHooksPath, 'utf8'), originalAgyHooksRaw)
+    assert.equal(readFileSync(codexHooksPath, 'utf8'), originalCodexHooksRaw)
+    const preBootRo = new DatabaseSync(restorePaths.dbPath, { readOnly: true })
+    try {
+      const preTickets = preBootRo.prepare('SELECT id, status, active_assignment_id, active_generation FROM sa_ticket_index ORDER BY seq ASC').all() as Array<{
+        id: string
+        status: string
+        active_assignment_id: string | null
+        active_generation: number
+      }>
+      assert.deepEqual(preTickets.map(r => [r.id, r.status]), [
+        ['T-01', 'completed'],
+        ['T-02', 'running'],
+        ['T-03', 'queued'],
+      ])
+      assert.equal(preTickets[1]!.active_assignment_id, t2BeforeAsgn)
+      assert.equal(preTickets[1]!.active_generation, t2BeforeGen)
+      const preLeases = preBootRo.prepare('SELECT ticket_id, assignment_id, mode FROM sa_lease').all() as Array<{
+        ticket_id: string
+        assignment_id: string
+        mode: string
+      }>
+      assert.deepEqual(preLeases.map(r => ({ ...r })), [{ ticket_id: 'T-02', assignment_id: t2BeforeAsgn, mode: 'write' }])
+      const preOutbox = preBootRo.prepare('SELECT id, status FROM sa_outbox WHERE id = ?').all(pendingOutboxIdBefore) as Array<{
+        id: string
+        status: string
+      }>
+      assert.deepEqual(preOutbox.map(r => ({ ...r })), [{ id: pendingOutboxIdBefore, status: 'pending' }])
+    } finally {
+      preBootRo.close()
+    }
+
+    const server2 = new CoordinatorServer({
+      paths: restorePaths,
+      settings: makeMemorySettings(),
+      adapters: makeMemoryAdapters(sharedAdapter),
+      port: 0,
+      watchdogIntervalMs: null,
+      gitShaOverride: 'sha-restore-v1',
+    })
+    await server2.start()
+    try {
+      await server2.domain.reconcileStartup(makeMemoryAdapters(sharedAdapter))
+      await server2.domain.dispatchTick(makeMemoryAdapters(sharedAdapter))
+
+      assert.equal(server2.domain.get('T-01')?.status, 'completed')
+      assert.equal(server2.domain.get('T-02')?.status, 'running')
+      assert.equal(server2.domain.get('T-02')?.assignmentId, t2BeforeAsgn)
+      assert.equal(server2.domain.get('T-02')?.generation, t2BeforeGen)
+      assert.equal(server2.domain.get('T-03')?.status, 'queued', 'T-02 租约未被误释放，排队写单 T-03 不得并发抢占')
+
+      const leasesAfter = server2.domain.store.listLeases()
+      assert.equal(leasesAfter.length, 1)
+      assert.equal(leasesAfter[0]!.ticketId, 'T-02')
+      assert.equal(leasesAfter[0]!.assignmentId, t2BeforeAsgn)
+
+      const pendingOutboxAfter = server2.domain.store.listOutbox('pending').filter(
+        o => o.kind === 'reply' && o.text.includes('T-01 真实完工报告'),
+      )
+      assert.equal(pendingOutboxAfter.length, 1, '恢复重启后原待收回执不得被误消费或重复入队')
+      assert.equal(pendingOutboxAfter[0]!.id, pendingOutboxIdBefore)
+
+      assert.equal(sharedAdapter.spawnCount, spawnCountAtBackup, '恢复重启后活跃工单与被阻塞写单不得重复派发')
+      assert.equal(sharedAdapter.deliverCount, deliverCountAtBackup, '恢复重启后不得重复交付输入')
+
+      const restoredPolicy = server2.domain.getAutoRoutePolicy()
+      assert.equal(restoredPolicy.defaultMode, 'passthrough')
+      assert.equal(restoredPolicy.surfaces['agy-cli'], 'auto-route')
+      assert.equal(restoredPolicy.surfaces['codex-cli'], 'auto-route')
+      assert.equal(readFileSync(agyHooksPath, 'utf8'), originalAgyHooksRaw)
+      assert.equal(readFileSync(codexHooksPath, 'utf8'), originalCodexHooksRaw)
+    } finally {
+      await server2.stop()
     }
   })
 })

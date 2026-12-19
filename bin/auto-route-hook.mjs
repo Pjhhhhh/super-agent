@@ -311,13 +311,23 @@ function resolveEffectiveMode(policy, surface) {
   return override === 'inherit' ? policy.defaultMode : override
 }
 
-function isPidAliveHook(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+const MAX_VALID_PID = 2_147_483_647
+
+function parseStrictIntHook(value) {
+  if (typeof value === 'number') return value
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim())
+  return Number.NaN
+}
+
+function probePidStateHook(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_VALID_PID) return 'unknown'
   try {
     process.kill(pid, 0)
-    return true
+    return 'alive'
   } catch (error) {
-    return error?.code === 'EPERM'
+    if (error?.code === 'EPERM') return 'alive'
+    if (error?.code === 'ESRCH') return 'not_found'
+    return 'unknown'
   }
 }
 
@@ -336,14 +346,18 @@ function inspectDaemonState(homeDir) {
   if (!info || typeof info !== 'object' || Array.isArray(info)) {
     return { state: 'unknown', reason: 'daemon.json 格式无效' }
   }
-  const pid = typeof info.pid === 'number' ? info.pid : Number(info.pid)
-  if (!Number.isSafeInteger(pid) || pid <= 0) {
-    return { state: 'unknown', reason: 'daemon.json 中的 pid 无效' }
+  const pid = parseStrictIntHook(info.pid)
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_VALID_PID) {
+    return { state: 'unknown', reason: 'daemon.json 中的 pid 无效或超出有效范围' }
   }
-  if (!isPidAliveHook(pid)) {
+  const pidState = probePidStateHook(pid)
+  if (pidState === 'not_found') {
     return { state: 'confirmed_offline' }
   }
-  const port = typeof info.port === 'number' ? info.port : Number(info.port)
+  if (pidState !== 'alive') {
+    return { state: 'unknown', reason: `无法确认 Coordinator 进程（PID ${pid}）状态` }
+  }
+  const port = parseStrictIntHook(info.port)
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
     return { state: 'unknown', reason: `Coordinator 进程存活（PID ${pid}）但端口无效` }
   }
@@ -368,14 +382,10 @@ function readLiveDaemon(homeDir) {
     const tokenPath = join(homeDir, 'auth.token')
     if (!existsSync(daemonPath) || !existsSync(tokenPath)) return null
     const info = JSON.parse(readFileSync(daemonPath, 'utf8'))
-    const pid = Number(info?.pid)
-    const port = Number(info?.port)
-    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(port) || port <= 0) return null
-    try {
-      process.kill(pid, 0)
-    } catch {
-      return null
-    }
+    const pid = parseStrictIntHook(info?.pid)
+    const port = parseStrictIntHook(info?.port)
+    if (!Number.isSafeInteger(pid) || pid < 1 || pid > MAX_VALID_PID || !Number.isSafeInteger(port) || port <= 0 || port > 65535) return null
+    if (probePidStateHook(pid) !== 'alive') return null
     const sockDir = typeof info?.socketDir === 'string' && info.socketDir.trim()
       ? info.socketDir.trim()
       : resolveSocketDir(homeDir)
