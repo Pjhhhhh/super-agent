@@ -85,6 +85,12 @@ export interface EngineEffectRow {
   readonly ticketId: string
 }
 
+export interface AfterCommitErrorRecord {
+  readonly id: string
+  readonly message: string
+  readonly at: string
+}
+
 type SqlRow = Record<string, SQLOutputValue>
 
 function textCol(row: SqlRow, key: string): string {
@@ -245,7 +251,9 @@ export function outboxWorkspace(workspace: string): string {
 export class Store implements Repositories {
   readonly db: DatabaseSync
   private savepointSeq = 0
+  private afterCommitErrorSeq = 0
   private readonly afterCommitCallbacks: Array<() => void> = []
+  private readonly afterCommitErrors: AfterCommitErrorRecord[] = []
 
   constructor(path: string, private readonly now: () => string = () => new Date().toISOString()) {
     if (path !== ':memory:') {
@@ -396,9 +404,36 @@ export class Store implements Repositories {
     }
   }
 
+  private runAfterCommitCallback(callback: () => void): void {
+    try {
+      callback()
+    } catch (error) {
+      const record: AfterCommitErrorRecord = {
+        id: `after-commit-${++this.afterCommitErrorSeq}`,
+        message: error instanceof Error ? error.message : String(error),
+        at: this.now(),
+      }
+      this.afterCommitErrors.push(record)
+      if (this.afterCommitErrors.length > 100) {
+        this.afterCommitErrors.splice(0, this.afterCommitErrors.length - 100)
+      }
+      try {
+        this.saveDoc('after_commit_error', record.id, record)
+      } catch {}
+    }
+  }
+
+  listAfterCommitErrors(): readonly AfterCommitErrorRecord[] {
+    try {
+      const persisted = this.listDocs<AfterCommitErrorRecord>('after_commit_error').map(entry => entry.value)
+      if (persisted.length > 0) return persisted
+    } catch {}
+    return [...this.afterCommitErrors]
+  }
+
   onAfterCommit(callback: () => void): void {
     if (!this.db.isTransaction) {
-      callback()
+      this.runAfterCommitCallback(callback)
       return
     }
     this.afterCommitCallbacks.push(callback)
@@ -417,7 +452,7 @@ export class Store implements Repositories {
       if (outer && this.afterCommitCallbacks.length > 0) {
         const callbacks = this.afterCommitCallbacks.splice(0)
         for (const cb of callbacks) {
-          cb()
+          this.runAfterCommitCallback(cb)
         }
       }
       return value

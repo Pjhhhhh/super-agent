@@ -553,7 +553,8 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
           },
         })
         const failMsg = String((hookOnlineFail.injectSteps as Array<{ systemMessage?: { systemMessage?: string } }>)[0]?.systemMessage?.systemMessage ?? '')
-        assert.match(failMsg, /切换失败/, '在线 /sa 切换遇备份 500 必须如实报失败')
+        assert.match(failMsg, /策略切换失败/, '在线 /sa 切换遇备份 500 必须如实报失败')
+        assert.match(failMsg, /重查确认当前生效策略/, '在线 /sa 遇 500 且可重查时应按重查实情汇报')
         assert.equal(failMsg.includes('已切换完成'), false)
       } finally {
         chmodSync(paths.backupsDir, 0o700)
@@ -633,6 +634,76 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
       assert.equal(readFileSync(paths.autoRoutePolicyPath, 'utf8'), beforeOfflinePolicy, '离线 Hook /sa off 备份失败必须中止改写')
     } finally {
       chmodSync(paths.backupsDir, 0o700)
+    }
+
+    const beforeUnknownPolicy = readFileSync(paths.autoRoutePolicyPath, 'utf8')
+    const countBeforeUnknown = listBackups(paths.backupsDir).length
+    writeFileSync(paths.daemonInfoPath, '{invalid-json', { mode: 0o600 })
+    try {
+      for (const cliArgs of [
+        [CLI_SCRIPT, 'on', '--home', homeDir],
+        [CLI_SCRIPT, 'off', '--home', homeDir],
+        [CLI_SCRIPT, 'policy', 'set', 'passthrough', '--home', homeDir],
+      ]) {
+        await assert.rejects(() => execFile(TRUSTED_NODE, cliArgs, { encoding: 'utf8' }), /禁止离线改写路由策略/)
+      }
+      const hookUnknown = await runHook({
+        host: 'codex',
+        event: 'UserPromptSubmit',
+        homeDir,
+        payload: { session_id: 'slash-unknown', cwd: workspace, prompt: '/sa off' },
+      })
+      const unknownMsg = String((hookUnknown.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+      assert.match(unknownMsg, /状态未知/)
+      assert.match(unknownMsg, /已中止离线策略改写/)
+      assert.equal(readFileSync(paths.autoRoutePolicyPath, 'utf8'), beforeUnknownPolicy)
+      assert.equal(listBackups(paths.backupsDir).length, countBeforeUnknown)
+    } finally {
+      rmSync(paths.daemonInfoPath, { force: true })
+    }
+
+    const savedAuthForMissing = readFileSync(paths.authTokenPath, 'utf8')
+    writeFileSync(paths.daemonInfoPath, JSON.stringify({ pid: process.pid, port: 43123 }), { mode: 0o600 })
+    rmSync(paths.authTokenPath, { force: true })
+    try {
+      await assert.rejects(
+        () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'on', '--home', homeDir], { encoding: 'utf8' }),
+        /缺少 auth\.token.*禁止离线改写路由策略/,
+      )
+      const hookMissingToken = await runHook({
+        host: 'agy',
+        event: 'PreInvocation',
+        homeDir,
+        payload: { conversationId: 'slash-missing-tok', invocationNum: 0, workspacePaths: [workspace], lastUserInput: '/sa off' },
+      })
+      const missingTokMsg = String((hookMissingToken.injectSteps as Array<{ systemMessage?: { systemMessage?: string } }>)[0]?.systemMessage?.systemMessage ?? '')
+      assert.match(missingTokMsg, /状态未知/)
+      assert.equal(readFileSync(paths.autoRoutePolicyPath, 'utf8'), beforeUnknownPolicy)
+    } finally {
+      writeFileSync(paths.authTokenPath, savedAuthForMissing, { mode: 0o600 })
+      rmSync(paths.daemonInfoPath, { force: true })
+    }
+
+    const hangingPolicyServer = createServer(() => {})
+    await new Promise<void>(resolveListen => hangingPolicyServer.listen(0, '127.0.0.1', () => resolveListen()))
+    const hangPolicyAddr = hangingPolicyServer.address()
+    assert.ok(hangPolicyAddr && typeof hangPolicyAddr !== 'string')
+    writeFileSync(paths.daemonInfoPath, JSON.stringify({ pid: process.pid, port: hangPolicyAddr.port }), { mode: 0o600 })
+    try {
+      const hookTimeout = await runHook({
+        host: 'codex',
+        event: 'UserPromptSubmit',
+        homeDir,
+        env: { SA_HOOK_POLICY_TIMEOUT_MS: '150' },
+        payload: { session_id: 'slash-timeout', cwd: workspace, prompt: '/sa off' },
+      })
+      const timeoutMsg = String((hookTimeout.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+      assert.match(timeoutMsg, /切换结果未知，请用 \/sa status 核实/)
+      assert.equal(timeoutMsg.includes('原策略保持未改'), false, '无法重查确认时禁止无依据宣称原策略保持未改')
+      assert.equal(timeoutMsg.includes('已切换完成'), false)
+    } finally {
+      hangingPolicyServer.close()
+      rmSync(paths.daemonInfoPath, { force: true })
     }
   })
 })
@@ -878,10 +949,84 @@ test('P0.2-3 super-agent backup 在线/离线边界、Origin 403、严禁离线�
       await assert.rejects(
         () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--home', homeDir], {
           encoding: 'utf8',
-          env: { ...process.env, SA_WORKER_HOST: 'agy-cli' },
+          env: { ...process.env, SA_WORKER_HOST: '1' },
         }),
         /禁止后台 Worker/,
       )
+
+      const codexSandboxHookAllow = await runHook({
+        host: 'codex',
+        event: 'PreToolUse',
+        homeDir,
+        env: { CODEX_SANDBOX: 'seatbelt' },
+        payload: {
+          session_id: 'codex-sandbox-router',
+          cwd: workspace,
+          tool_name: 'Bash',
+          tool_input: { command: `${TRUSTED_NODE} ${CLI_SCRIPT} backup --reason codex-router-ok --home ${homeDir}` },
+        },
+      })
+      assert.notEqual(codexSandboxHookAllow.decision, 'block', '前台 Codex Router 携带 CODEX_SANDBOX=seatbelt 时 Hook 必须放行可信 backup')
+
+      const codexSandboxCliOut = await execFile(
+        TRUSTED_NODE,
+        [CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'codex-sandbox-online'],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            CODEX_SANDBOX: 'seatbelt',
+            SA_WORKER_HOST: '',
+            SA_ASSIGNMENT_ID: '',
+            SA_TICKET_ID: '',
+          },
+        },
+      )
+      const codexSandboxJson = JSON.parse(codexSandboxCliOut.stdout) as { ok: boolean; reason: string; integrityCheck: string }
+      assert.equal(codexSandboxJson.ok, true, 'CODEX_SANDBOX=seatbelt 且无 SA_WORKER_* 时前台 Router 主动 backup 必须正常通过')
+      assert.equal(codexSandboxJson.reason, 'codex-sandbox-online')
+      assert.equal(codexSandboxJson.integrityCheck, 'ok')
+
+      await assert.rejects(
+        () => execFile(
+          TRUSTED_NODE,
+          [CLI_SCRIPT, 'cancel', 'T-01', '--confirm-no-active-execution', '--assignment', 'asgn-1', '--home', homeDir],
+          {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              CODEX_SANDBOX: 'seatbelt',
+              SA_WORKER_HOST: '',
+              SA_ASSIGNMENT_ID: '',
+              SA_TICKET_ID: '',
+            },
+          },
+        ),
+        /CODEX_SANDBOX/,
+        '人工核销管理员通道仍必须拦截 CODEX_SANDBOX',
+      )
+
+      for (const workerEnv of [
+        { SA_WORKER_HOST: '1', SA_ASSIGNMENT_ID: '', SA_TICKET_ID: '' },
+        { SA_WORKER_HOST: '', SA_ASSIGNMENT_ID: 'asgn-bg-1', SA_TICKET_ID: '' },
+        { SA_WORKER_HOST: '', SA_ASSIGNMENT_ID: '', SA_TICKET_ID: 'T-01' },
+      ]) {
+        for (const cmdArgs of [
+          [CLI_SCRIPT, 'backup', '--home', homeDir],
+          [CLI_SCRIPT, 'on', '--home', homeDir],
+          [CLI_SCRIPT, 'off', '--home', homeDir],
+          [CLI_SCRIPT, 'policy', 'set', 'passthrough', '--home', homeDir],
+          [CLI_SCRIPT, 'install-hooks', '--dry-run', '--home', homeDir],
+        ]) {
+          await assert.rejects(
+            () => execFile(TRUSTED_NODE, cmdArgs, {
+              encoding: 'utf8',
+              env: { ...process.env, ...workerEnv },
+            }),
+            /禁止后台 Worker/,
+          )
+        }
+      }
 
       const backupFileInside = join(paths.backupsDir, onlineJson.backupId, 'state.sqlite')
       const denyReadBackup = await runHook({
@@ -930,7 +1075,7 @@ test('P0.2-3 super-agent backup 在线/离线边界、Origin 403、严禁离线�
           env: { ...process.env, SA_BACKUP_HTTP_TIMEOUT_MS: '150' },
         }),
       )
-      assert.equal(listBackups(paths.backupsDir).length, 1, '在线请求超时严禁离线本地回退')
+      assert.equal(listBackups(paths.backupsDir).length, 2, '在线请求超时严禁离线本地回退')
     } finally {
       hangingServer.close()
       rmSync(paths.daemonInfoPath, { force: true })
@@ -942,7 +1087,7 @@ test('P0.2-3 super-agent backup 在线/离线边界、Origin 403、严禁离线�
         () => execFile(TRUSTED_NODE, [CLI_SCRIPT, 'backup', '--home', homeDir, '--reason', 'corrupt-daemon'], { encoding: 'utf8' }),
         /daemon\.json 解析失败/,
       )
-      assert.equal(listBackups(paths.backupsDir).length, 1, '损坏 daemon.json 禁止静默本地回退')
+      assert.equal(listBackups(paths.backupsDir).length, 2, '损坏 daemon.json 禁止静默本地回退')
     } finally {
       rmSync(paths.daemonInfoPath, { force: true })
     }
@@ -972,7 +1117,7 @@ test('P0.2-3 super-agent backup 在线/离线边界、Origin 403、严禁离线�
     assert.equal(offlineJson.reason, 'manual-offline')
     assert.equal(offlineJson.integrityCheck, 'ok')
     assert.ok(offlineJson.files.includes('state.sqlite'))
-    assert.equal(listBackups(paths.backupsDir).length, 3)
+    assert.equal(listBackups(paths.backupsDir).length, 4)
   })
 })
 
@@ -1259,6 +1404,159 @@ test('P0.2-4 取消工单受管 worktree 与 -d 分支自动回收、保护矩�
       assert.equal(orphanReclaim.branchDeleted, false, 'git branch -d 失败时禁止使用 -D 强制删除分支')
       assert.ok(orphanReclaim.branchDeleteError && orphanReclaim.branchDeleteError.length > 0)
       assert.ok(git(['show-ref', '--verify', `refs/heads/${orphanTree.branchName}`], orphanRepo), 'branch -d 失败后原分支必须保留')
+
+      const pruneGuardRepo = initGitRepo(join(dir, 'prune-guard-repo'))
+      const externalWt = join(dir, 'external-offline-wt')
+      git(['worktree', 'add', '-b', 'feat/external-offline', externalWt, 'HEAD'], pruneGuardRepo)
+      const pruneGuardGitDir = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], pruneGuardRepo)
+      const externalAdminName = readdirSync(join(pruneGuardGitDir, 'worktrees')).find(n => n.includes('external-offline'))!
+      assert.ok(externalAdminName)
+      rmSync(externalWt, { recursive: true, force: true })
+      const pruneManagedTree = wm.allocateWorktree(pruneGuardRepo, {
+        ticketId: 'T-95',
+        generation: 1,
+        branchType: 'feat',
+        slug: 'no-repo-prune',
+      })
+      const pruneReclaim = wm.reclaimCancelledWorktree({
+        tree: pruneManagedTree,
+        ticketId: 'T-95',
+        repoCommonDir: pruneManagedTree.repoCommonDir,
+        expectedGeneration: 1,
+      })
+      assert.equal(pruneReclaim.removed, true)
+      assert.equal(existsSync(join(pruneGuardGitDir, 'worktrees', externalAdminName)), true, 'reclaimCancelledWorktree 禁止执行仓库级 git worktree prune')
+
+      const pruneCleanupTree = wm.allocateWorktree(pruneGuardRepo, {
+        ticketId: 'T-96',
+        generation: 1,
+        branchType: 'feat',
+        slug: 'no-repo-prune-cleanup',
+      })
+      const pruneCleanupRes = wm.cleanupWorktree(pruneCleanupTree.worktreePath, { outcome: 'cancelled', deleteBranch: true })
+      assert.equal(pruneCleanupRes.removed, true)
+      assert.equal(existsSync(join(pruneGuardGitDir, 'worktrees', externalAdminName)), true, 'cleanupWorktree 禁止执行仓库级 git worktree prune')
+
+      const cfgRepo = initGitRepo(join(dir, 'show-untracked-no-repo'))
+      git(['config', 'status.showUntrackedFiles', 'no'], cfgRepo)
+      const cfgUntrackedTree = wm.allocateWorktree(cfgRepo, {
+        ticketId: 'T-97',
+        generation: 1,
+        branchType: 'feat',
+        slug: 'cfg-untracked',
+      })
+      writeFileSync(join(cfgUntrackedTree.worktreePath, 'untracked-secret.txt'), 'keep\n', 'utf8')
+      const cfgUntrackedReclaim = wm.reclaimCancelledWorktree({
+        tree: cfgUntrackedTree,
+        ticketId: 'T-97',
+        repoCommonDir: cfgUntrackedTree.repoCommonDir,
+        expectedGeneration: 1,
+      })
+      assert.equal(cfgUntrackedReclaim.removed, false)
+      assert.equal(cfgUntrackedReclaim.preserved, true)
+      assert.equal(cfgUntrackedReclaim.dirty, true, 'status.showUntrackedFiles=no 下未跟踪文件仍须阻止自动回收')
+      assert.equal(existsSync(cfgUntrackedTree.worktreePath), true)
+      const cfgUntrackedCleanup = wm.cleanupWorktree(cfgUntrackedTree.worktreePath, { outcome: 'completed' })
+      assert.equal(cfgUntrackedCleanup.removed, false)
+      assert.equal(cfgUntrackedCleanup.dirty, true, 'status.showUntrackedFiles=no 下 cleanupWorktree 亦须检出未跟踪文件')
+
+      const cfgIgnoredTree = wm.allocateWorktree(cfgRepo, {
+        ticketId: 'T-98',
+        generation: 1,
+        branchType: 'feat',
+        slug: 'cfg-ignored',
+      })
+      writeFileSync(join(cfgIgnoredTree.worktreePath, 'cache.tmpbuild'), 'keep-ignored\n', 'utf8')
+      const cfgIgnoredReclaim = wm.reclaimCancelledWorktree({
+        tree: cfgIgnoredTree,
+        ticketId: 'T-98',
+        repoCommonDir: cfgIgnoredTree.repoCommonDir,
+        expectedGeneration: 1,
+      })
+      assert.equal(cfgIgnoredReclaim.removed, false)
+      assert.equal(cfgIgnoredReclaim.preserved, true)
+      assert.equal(cfgIgnoredReclaim.dirty, true, 'status.showUntrackedFiles=no 下被忽略文件仍须阻止自动回收')
+      assert.equal(existsSync(cfgIgnoredTree.worktreePath), true)
+
+      const errCountBefore = domain.store.listAfterCommitErrors().length
+      assert.doesNotThrow(() => {
+        domain.store.onAfterCommit(() => {
+          throw new Error('immediate-after-commit-error')
+        })
+      })
+      assert.ok(domain.store.listAfterCommitErrors().some(e => e.message === 'immediate-after-commit-error'))
+
+      let secondCallbackRan = false
+      const txVal = domain.store.atomic(() => {
+        domain.store.onAfterCommit(() => {
+          throw new Error('batch-first-callback-error')
+        })
+        domain.store.onAfterCommit(() => {
+          secondCallbackRan = true
+        })
+        return 'committed-ok'
+      })
+      assert.equal(txVal, 'committed-ok', '提交后回调异常不得导致已提交业务返回值抛错')
+      assert.equal(secondCallbackRan, true, '首回调抛错不得阻断同一事务后续清理回调执行')
+      assert.ok(domain.store.listAfterCommitErrors().length >= errCountBefore + 2)
+      assert.ok(domain.store.listAfterCommitErrors().some(e => e.message === 'batch-first-callback-error'))
+
+      const wtPort = await server.start()
+      domain.submit({
+        opId: 'wt-token-rollback-safety',
+        workspace: repoDir,
+        message: '验证事务回滚后 Worker Token 在内存与磁盘均完好保留',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt-rollback' },
+        tasks: [{ title: '令牌回滚保护单', instructions: '只读核查', mode: 'live_read', role: 'worker' }],
+      })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      const tTok = domain.get('T-14')!
+      const tTokPath = domain.workerTokenPathFor('T-14', tTok.assignmentId!, tTok.generation)
+      assert.equal(existsSync(tTokPath), true)
+      const rawWorkerToken = readFileSync(tTokPath, 'utf8').trim()
+
+      assert.throws(() => {
+        domain.store.atomic(() => {
+          domain.needsReconcile('T-14', '模拟事务中途失败回滚', tTok.assignmentId!, tTok.generation)
+          throw new Error('force-outer-tx-rollback')
+        })
+      }, /force-outer-tx-rollback/)
+      assert.equal(domain.get('T-14')?.status, 'running', '回滚后工单须保持 running')
+      assert.equal(existsSync(tTokPath), true, '事务回滚后磁盘 Worker Token 必须完好保留')
+
+      const progressAfterRollback = await fetch(`http://127.0.0.1:${wtPort}/mcp/worker`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${rawWorkerToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'sa_worker_progress', arguments: { checkpoint: '回滚后令牌仍有效' } },
+        }),
+      })
+      assert.equal(progressAfterRollback.status, 200, '事务回滚后内存 Worker Token 仍须可正常鉴权')
+
+      domain.control({ opId: 'cancel-t14-commit', id: 'T-14', action: 'cancel' })
+      await domain.dispatchTick(makeMemoryAdapters(adapter))
+      assert.equal(domain.get('T-14')?.status, 'cancelled')
+      assert.equal(existsSync(tTokPath), false, '事务真实提交后磁盘 Worker Token 必须清理')
+      const progressAfterCommit = await fetch(`http://127.0.0.1:${wtPort}/mcp/worker`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${rawWorkerToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'sa_worker_progress', arguments: { checkpoint: '提交后令牌应失效' } },
+        }),
+      })
+      assert.equal(progressAfterCommit.status, 401, '事务真实提交后内存 Worker Token 必须失效')
     } finally {
       await server.stop()
     }

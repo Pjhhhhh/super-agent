@@ -271,7 +271,58 @@ function loadDaemonConnection(homeOverride?: string): DaemonConnection | null {
   return authToken ? { port, authToken } : null
 }
 
+type CoordinatorState =
+  | { readonly state: 'online'; readonly pid: number; readonly conn: DaemonConnection }
+  | { readonly state: 'confirmed_offline' }
+  | { readonly state: 'unknown'; readonly reason: string }
+
+function inspectCoordinatorState(paths: ReturnType<typeof resolvePaths>): CoordinatorState {
+  if (!existsSync(paths.daemonInfoPath)) {
+    return { state: 'confirmed_offline' }
+  }
+  let info: unknown
+  try {
+    info = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8'))
+  } catch {
+    return { state: 'unknown', reason: 'daemon.json 解析失败，无法确认 Coordinator 离线状态' }
+  }
+  if (typeof info !== 'object' || info === null || Array.isArray(info)) {
+    return { state: 'unknown', reason: 'daemon.json 格式无效，无法确认 Coordinator 离线状态' }
+  }
+  const obj = info as { pid?: unknown; port?: unknown }
+  const pid = typeof obj.pid === 'number' ? obj.pid : Number(obj.pid)
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return { state: 'unknown', reason: 'daemon.json 中的 pid 无效，无法确认 Coordinator 离线状态' }
+  }
+  if (!isPidAlive(pid)) {
+    return { state: 'confirmed_offline' }
+  }
+  const port = typeof obj.port === 'number' ? obj.port : Number(obj.port)
+  if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
+    return { state: 'unknown', reason: `Coordinator 正在运行（PID ${pid}），但 daemon.json 端口无效` }
+  }
+  if (!existsSync(paths.authTokenPath)) {
+    return { state: 'unknown', reason: `Coordinator 正在运行（PID ${pid}），但缺少 auth.token` }
+  }
+  const authToken = readFileSync(paths.authTokenPath, 'utf8').trim()
+  if (!authToken) {
+    return { state: 'unknown', reason: `Coordinator 正在运行（PID ${pid}），但 auth.token 为空` }
+  }
+  return { state: 'online', pid, conn: { port, authToken } }
+}
+
 const WORKER_ADMIN_BLOCK_ENV_KEYS = ['SA_WORKER_HOST', 'SA_ASSIGNMENT_ID', 'SA_TICKET_ID', 'CODEX_SANDBOX'] as const
+const BACKGROUND_WORKER_ENV_KEYS = ['SA_WORKER_HOST', 'SA_ASSIGNMENT_ID', 'SA_TICKET_ID'] as const
+
+function assertNotBackgroundWorkerEnvironment(commandName: string): void {
+  const detected = BACKGROUND_WORKER_ENV_KEYS.filter(key => {
+    const val = process.env[key]
+    return typeof val === 'string' && val.trim().length > 0
+  })
+  if (detected.length > 0) {
+    throw new Error(`禁止后台 Worker 执行 ${commandName} 命令（检测到标记: ${detected.join(', ')}）`)
+  }
+}
 
 function assertNotWorkerEnvironmentForAdmin(): void {
   const detected = WORKER_ADMIN_BLOCK_ENV_KEYS.filter(key => {
@@ -884,6 +935,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'install-hooks') {
+    assertNotBackgroundWorkerEnvironment('install-hooks')
     if (parsed.flags.has('--home') && !homeOverride?.trim()) {
       throw new Error('--home 不能为空')
     }
@@ -902,13 +954,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (parsed.flags.has('--home') && !homeOverride?.trim()) {
       throw new Error('--home 不能为空')
     }
-    const workerDetected = ['SA_WORKER_HOST', 'SA_ASSIGNMENT_ID', 'SA_TICKET_ID'].filter(key => {
-      const val = process.env[key]
-      return typeof val === 'string' && val.trim().length > 0
-    })
-    if (workerDetected.length > 0) {
-      throw new Error(`禁止后台 Worker 执行 backup 命令（检测到标记: ${workerDetected.join(', ')}）`)
-    }
+    assertNotBackgroundWorkerEnvironment('backup')
     if (parsed.positionals.length > 0) {
       throw new Error(`backup 不接受位置参数: ${parsed.positionals.join(' ')}`)
     }
@@ -932,58 +978,39 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const reason = rawReason?.trim() || 'manual'
     const paths = resolvePaths({ homeDir: homeOverride })
+    const daemonState = inspectCoordinatorState(paths)
 
-    if (existsSync(paths.daemonInfoPath)) {
-      let info: { pid?: unknown; port?: unknown }
-      try {
-        info = JSON.parse(readFileSync(paths.daemonInfoPath, 'utf8')) as { pid?: unknown; port?: unknown }
-      } catch {
-        throw new Error('daemon.json 解析失败，无法确认 Coordinator 离线状态，禁止本地回退备份')
+    if (daemonState.state === 'unknown') {
+      throw new Error(`${daemonState.reason}，禁止本地回退备份`)
+    }
+    if (daemonState.state === 'online') {
+      const envTimeout = Number(process.env.SA_BACKUP_HTTP_TIMEOUT_MS)
+      const timeoutMs = Number.isFinite(envTimeout) && envTimeout >= 50 && envTimeout <= 60_000
+        ? Math.trunc(envTimeout)
+        : 15_000
+      const res = await fetch(`http://127.0.0.1:${daemonState.conn.port}/backup`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemonState.conn.authToken}`,
+        },
+        body: JSON.stringify(isList ? { list: true } : { reason }),
+      })
+      if (!res.ok) {
+        const text = (await res.text().catch(() => '')).trim()
+        let detail = text
+        if (text) {
+          try {
+            const errBody = JSON.parse(text) as { error?: unknown }
+            if (typeof errBody.error === 'string' && errBody.error.trim()) detail = errBody.error.trim()
+          } catch {}
+        }
+        throw new Error(detail ? `在线备份请求失败 (HTTP ${res.status}): ${detail}` : `在线备份请求失败 (HTTP ${res.status})`)
       }
-      const pid = typeof info.pid === 'number' ? info.pid : Number(info.pid)
-      if (!Number.isSafeInteger(pid) || pid <= 0) {
-        throw new Error('daemon.json 中的 pid 无效，无法确认 Coordinator 离线状态，禁止本地回退备份')
-      }
-      if (isPidAlive(pid)) {
-        const port = typeof info.port === 'number' ? info.port : Number(info.port)
-        if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
-          throw new Error(`Coordinator 正在运行（PID ${pid}），但 daemon.json 端口无效，禁止离线回退`)
-        }
-        if (!existsSync(paths.authTokenPath)) {
-          throw new Error(`Coordinator 正在运行（PID ${pid}），但缺少 auth.token，禁止离线回退`)
-        }
-        const authToken = readFileSync(paths.authTokenPath, 'utf8').trim()
-        if (!authToken) {
-          throw new Error(`Coordinator 正在运行（PID ${pid}），但 auth.token 为空，禁止离线回退`)
-        }
-        const envTimeout = Number(process.env.SA_BACKUP_HTTP_TIMEOUT_MS)
-        const timeoutMs = Number.isFinite(envTimeout) && envTimeout >= 50 && envTimeout <= 60_000
-          ? Math.trunc(envTimeout)
-          : 15_000
-        const res = await fetch(`http://127.0.0.1:${port}/backup`, {
-          method: 'POST',
-          signal: AbortSignal.timeout(timeoutMs),
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify(isList ? { list: true } : { reason }),
-        })
-        if (!res.ok) {
-          const text = (await res.text().catch(() => '')).trim()
-          let detail = text
-          if (text) {
-            try {
-              const errBody = JSON.parse(text) as { error?: unknown }
-              if (typeof errBody.error === 'string' && errBody.error.trim()) detail = errBody.error.trim()
-            } catch {}
-          }
-          throw new Error(detail ? `在线备份请求失败 (HTTP ${res.status}): ${detail}` : `在线备份请求失败 (HTTP ${res.status})`)
-        }
-        const payload = await res.json()
-        process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
-        return
-      }
+      const payload = await res.json()
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
+      return
     }
 
     if (isList) {
@@ -1007,13 +1034,21 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   if (command === 'on' || command === 'off' || command === 'policy') {
     const paths = resolvePaths({ homeDir: homeOverride })
-    const conn = loadDaemonConnection(homeOverride)
-    const applyPatchOffline = (patch: {
+    const daemonState = inspectCoordinatorState(paths)
+    const conn = daemonState.state === 'online' ? daemonState.conn : null
+    const applyPatchWithStateGuard = async (patch: {
       defaultMode?: AutoRouteDecisionMode
       surface?: PoolKey
       mode?: AutoRouteMode
       resetSurfaces?: boolean
-    }): AutoRoutePolicy => {
+    }): Promise<AutoRoutePolicy> => {
+      if (daemonState.state === 'unknown') {
+        throw new Error(`${daemonState.reason}，禁止离线改写路由策略`)
+      }
+      if (daemonState.state === 'online') {
+        const res = await callRouterMcpTool(daemonState.conn, 'sa_policy', { action: 'set', ...patch }) as { policy: AutoRoutePolicy }
+        return res.policy
+      }
       const dbNonEmpty = inspectExistingSqliteStartupSha(paths.dbPath).nonEmpty
       const hasPolicyFile = existsSync(paths.autoRoutePolicyPath)
       if (dbNonEmpty || hasPolicyFile) {
@@ -1061,34 +1096,32 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         return
       }
       if (sub === 'set') {
+        assertNotBackgroundWorkerEnvironment('policy set')
         const modeRaw = parsed.positionals[1] ?? parsed.flags.get('--mode')
         const surfaceRaw = parsed.flags.get('--surface')
         const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
         const patch = surface
           ? { surface, mode: parseAutoRouteMode(modeRaw) }
           : { defaultMode: parseAutoRouteDecisionMode(modeRaw), resetSurfaces: true }
-        const policy = conn
-          ? ((await callRouterMcpTool(conn, 'sa_policy', { action: 'set', ...patch })) as { policy: AutoRoutePolicy }).policy
-          : applyPatchOffline(patch)
+        const policy = await applyPatchWithStateGuard(patch)
         process.stdout.write(`${JSON.stringify(formatPolicySummary(policy), null, 2)}\n`)
         return
       }
       throw new Error(`policy 未知子参数: ${sub}`)
     }
 
+    assertNotBackgroundWorkerEnvironment(command)
     const decision: AutoRouteDecisionMode = command === 'on' ? 'auto-route' : 'passthrough'
     const surfaceRaw = parsed.flags.get('--surface')
     const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
     const patch = surface
       ? { surface, mode: decision }
       : { defaultMode: decision, resetSurfaces: true }
-    const policy = conn
-      ? ((await callRouterMcpTool(conn, 'sa_policy', { action: 'set', ...patch })) as { policy: AutoRoutePolicy }).policy
-      : applyPatchOffline(patch)
+    const policy = await applyPatchWithStateGuard(patch)
     const notice = command === 'on'
       ? '已启用自动路由（新发话进入只读 Router；Coordinator 常驻不变）'
       : '已切回原生直通（新发话由宿主直接执行；在途 Ticket 与显式 sa_submit 不受影响）'
-    process.stdout.write(`${JSON.stringify({ notice, ...formatPolicySummary(policy), offline: !conn }, null, 2)}\n`)
+    process.stdout.write(`${JSON.stringify({ notice, ...formatPolicySummary(policy), offline: daemonState.state === 'confirmed_offline' }, null, 2)}\n`)
     return
   }
 

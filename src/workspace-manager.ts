@@ -560,7 +560,7 @@ export class WorkspaceManager {
     }
 
     const inspection = this.inspectWorkspace(normalizedPath)
-    const statusProbe = this.tryExecGit(['-C', normalizedPath, 'status', '--porcelain'])
+    const statusProbe = this.tryExecGit(['-C', normalizedPath, 'status', '--porcelain', '--untracked-files=all'])
     if (!statusProbe.ok) {
       return {
         removed: false,
@@ -620,8 +620,6 @@ export class WorkspaceManager {
         repoCommonDir: inspection.repoCommonDir,
       }
     }
-
-    this.tryExecGit(['--git-dir', inspection.repoCommonDir, 'worktree', 'prune'])
 
     let branchDeleted: boolean | undefined
     let branchDeleteError: string | undefined
@@ -780,7 +778,7 @@ export class WorkspaceManager {
       }
     }
 
-    const statusProbe = this.tryExecGit(['-C', normalizedPath, 'status', '--porcelain', '--ignored'])
+    const statusProbe = this.tryExecGit(['-C', normalizedPath, 'status', '--porcelain', '--ignored', '--untracked-files=all'])
     if (!statusProbe.ok) {
       return {
         removed: false,
@@ -827,7 +825,6 @@ export class WorkspaceManager {
         repoCommonDir: expectedRepoCommonDir,
       }
     }
-    this.tryExecGit(['--git-dir', expectedRepoCommonDir, 'worktree', 'prune'])
 
     const delRes = this.tryExecGit(['--git-dir', expectedRepoCommonDir, 'branch', '-d', tree.branchName])
     if (!delRes.ok) {

@@ -311,6 +311,57 @@ function resolveEffectiveMode(policy, surface) {
   return override === 'inherit' ? policy.defaultMode : override
 }
 
+function isPidAliveHook(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+function inspectDaemonState(homeDir) {
+  const daemonPath = join(homeDir, 'daemon.json')
+  const tokenPath = join(homeDir, 'auth.token')
+  if (!existsSync(daemonPath)) {
+    return { state: 'confirmed_offline' }
+  }
+  let info
+  try {
+    info = JSON.parse(readFileSync(daemonPath, 'utf8'))
+  } catch {
+    return { state: 'unknown', reason: 'daemon.json 解析失败' }
+  }
+  if (!info || typeof info !== 'object' || Array.isArray(info)) {
+    return { state: 'unknown', reason: 'daemon.json 格式无效' }
+  }
+  const pid = typeof info.pid === 'number' ? info.pid : Number(info.pid)
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return { state: 'unknown', reason: 'daemon.json 中的 pid 无效' }
+  }
+  if (!isPidAliveHook(pid)) {
+    return { state: 'confirmed_offline' }
+  }
+  const port = typeof info.port === 'number' ? info.port : Number(info.port)
+  if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
+    return { state: 'unknown', reason: `Coordinator 进程存活（PID ${pid}）但端口无效` }
+  }
+  if (!existsSync(tokenPath)) {
+    return { state: 'unknown', reason: `Coordinator 进程存活（PID ${pid}）但缺少 auth.token` }
+  }
+  let authToken = ''
+  try {
+    authToken = readFileSync(tokenPath, 'utf8').trim()
+  } catch {
+    return { state: 'unknown', reason: `Coordinator 进程存活（PID ${pid}）但无法读取 auth.token` }
+  }
+  if (!authToken) {
+    return { state: 'unknown', reason: `Coordinator 进程存活（PID ${pid}）但 auth.token 为空` }
+  }
+  return { state: 'online', pid, port, authToken }
+}
+
 function readLiveDaemon(homeDir) {
   try {
     const daemonPath = join(homeDir, 'daemon.json')
@@ -1191,6 +1242,63 @@ async function postCoordinator(daemon, path, body, timeoutMs = 800) {
   return await res.json()
 }
 
+async function postCoordinatorPolicy(daemon, patch, timeoutMs) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${daemon.port}/policy`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${daemon.authToken}`,
+      },
+      body: JSON.stringify(patch),
+    })
+    if (!res.ok) {
+      let detail = ''
+      try {
+        const raw = (await res.text()).trim()
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw)
+            detail = typeof parsed?.error === 'string' ? parsed.error : raw
+          } catch {
+            detail = raw
+          }
+        }
+      } catch {}
+      return { ok: false, status: res.status, error: detail, timedOut: false, policy: null }
+    }
+    const data = await res.json()
+    return { ok: Boolean(data?.policy), status: res.status, error: '', timedOut: false, policy: data?.policy ?? null }
+  } catch (error) {
+    const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+    return {
+      ok: false,
+      status: 0,
+      error: error instanceof Error ? error.message : String(error),
+      timedOut: isTimeout,
+      policy: null,
+    }
+  }
+}
+
+async function getCoordinatorPolicy(daemon, timeoutMs) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${daemon.port}/policy`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        Authorization: `Bearer ${daemon.authToken}`,
+      },
+    })
+    if (!res.ok) return null
+    const data = await res.json()
+    return data?.policy ?? null
+  } catch {
+    return null
+  }
+}
+
 function buildRouterDirective({ host, surface, sessionId, homeDir, workspace, workspaces, hb }) {
   const tickets = Array.isArray(hb?.activeTickets) ? hb.activeTickets : []
   const recentTerminal = Array.isArray(hb?.recentTerminalTickets) ? hb.recentTerminalTickets : []
@@ -1330,11 +1438,21 @@ async function runHook() {
     const cmd = (slashMatch[1] || 'status').toLowerCase()
     const targetSurface = slashMatch[2]?.toLowerCase()
     const policy = loadPolicy(homeDir)
-    const daemon = readLiveDaemon(homeDir)
+    const daemonState = inspectDaemonState(homeDir)
     if (cmd === 'status') {
-      const cur = resolveEffectiveMode(policy, surface)
+      let activePolicy = policy
+      if (daemonState.state === 'online') {
+        const livePolicy = await getCoordinatorPolicy(daemonState, 1200)
+        if (livePolicy) activePolicy = livePolicy
+      }
+      const cur = resolveEffectiveMode(activePolicy, surface)
+      const daemonLabel = daemonState.state === 'online'
+        ? 'online'
+        : daemonState.state === 'confirmed_offline'
+          ? 'offline'
+          : `unknown（${daemonState.reason}）`
       return formatHostOutput(host, event, {
-        context: `[Super Agent Auto-Route Policy] 当前接入端 ${surface} 生效模式=${cur}（default=${policy.defaultMode}, override=${policy.surfaces[surface]}, daemon=${daemon ? 'online' : 'offline'}）。请直接向用户一句话确认上述状态，不要调用其他工具。`,
+        context: `[Super Agent Auto-Route Policy] 当前接入端 ${surface} 生效模式=${cur}（default=${activePolicy.defaultMode}, override=${activePolicy.surfaces[surface]}, daemon=${daemonLabel}）。请直接向用户一句话确认上述状态，不要调用其他工具。`,
       })
     }
     const nextDecision = (cmd === 'on' || cmd === 'auto-route') ? 'auto-route' : 'passthrough'
@@ -1343,22 +1461,36 @@ async function runHook() {
       : (targetSurface === 'inherit'
           ? { surface, mode: 'inherit' }
           : { defaultMode: nextDecision, resetSurfaces: true })
+    if (daemonState.state === 'unknown') {
+      return formatHostOutput(host, event, {
+        context: `[Super Agent Auto-Route Policy] Coordinator 状态未知（${daemonState.reason}），已中止离线策略改写，请用 /sa status 核实。请如实告知用户切换未执行，不要调用其他工具。`,
+      })
+    }
     let nextPolicy = policy
-    if (daemon) {
-      let updated = null
-      try {
-        updated = await postCoordinator(daemon, '/policy', patch, 4000)
-      } catch {
-        updated = null
-      }
-      if (!updated?.policy) {
+    if (daemonState.state === 'online') {
+      const envTimeout = Number(process.env.SA_HOOK_POLICY_TIMEOUT_MS)
+      const postTimeoutMs = Number.isFinite(envTimeout) && envTimeout >= 50 && envTimeout <= 10_000
+        ? Math.trunc(envTimeout)
+        : 4000
+      const postRes = await postCoordinatorPolicy(daemonState, patch, postTimeoutMs)
+      if (!postRes.ok || !postRes.policy) {
+        const livePolicy = await getCoordinatorPolicy(daemonState, Math.min(1500, postTimeoutMs))
+        if (livePolicy) {
+          const liveEff = resolveEffectiveMode(livePolicy, surface)
+          const failHeader = postRes.timedOut
+            ? '策略切换请求超时'
+            : (postRes.status ? `策略切换失败（HTTP ${postRes.status}${postRes.error ? `: ${postRes.error.slice(0, 120)}` : ''}）` : '策略切换请求异常')
+          return formatHostOutput(host, event, {
+            context: `[Super Agent Auto-Route Policy] ${failHeader}；重查确认当前生效策略：default=${livePolicy.defaultMode}，当前 ${surface} 生效=${liveEff}。请如实告知用户当前生效策略，不要调用其他工具。`,
+          })
+        }
         return formatHostOutput(host, event, {
-          context: '[Super Agent Auto-Route Policy] 策略切换失败（Coordinator 返回异常或变更前自动备份中止），原策略保持未改。请如实告知用户切换失败，不要调用其他工具。',
+          context: `[Super Agent Auto-Route Policy] 策略切换请求${postRes.timedOut ? '超时' : '失败'}且无法重查确认，切换结果未知，请用 /sa status 核实。请如实告知用户，不要调用其他工具。`,
         })
       }
-      nextPolicy = updated.policy
+      nextPolicy = postRes.policy
     }
-    if (!daemon) {
+    if (daemonState.state === 'confirmed_offline') {
       const dbPath = join(homeDir, 'state.sqlite')
       const walPath = `${dbPath}-wal`
       const policyPath = join(homeDir, 'auto-route-policy.json')

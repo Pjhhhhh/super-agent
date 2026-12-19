@@ -969,7 +969,9 @@ export class CoordinatorServer {
       tokenDir: this.paths.workerTokenDir,
       onLaunchPrepared: ctx => this.issueWorkerToken(ctx),
       onWorkerHandleSaved: handle => this.syncWorkerSessionsMirror(handle),
-      onGenerationEnded: (assignmentId, generation) => this.revokeWorkerToken(assignmentId, generation),
+      onGenerationEnded: (assignmentId, generation) => {
+        this.domain.store.onAfterCommit(() => this.revokeWorkerToken(assignmentId, generation))
+      },
     })
     if (this.paths.dbPath !== ':memory:') {
       this.domain.store.saveDoc('runtime_meta', 'startup_git_sha', {
