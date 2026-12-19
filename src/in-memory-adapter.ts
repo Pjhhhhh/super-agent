@@ -37,6 +37,7 @@ export class InMemoryExecutorAdapter implements HostWorkerAdapter {
       canCollectMissedResult: false,
       supportsAttentionBridge: false,
       isolation: 'none',
+      canEnforceReadOnly: true,
       ...options.capabilities,
     }
   }

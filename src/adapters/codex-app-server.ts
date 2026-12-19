@@ -745,6 +745,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     canCollectMissedResult: true,
     supportsAttentionBridge: true,
     isolation: 'seatbelt',
+    canEnforceReadOnly: true,
   }
   readonly codexSocketPath: string
   readonly superAgentHome: string

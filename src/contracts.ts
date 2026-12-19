@@ -243,6 +243,9 @@ export interface TaskInput {
   readonly account?: string
   readonly reviewRequired?: boolean
   readonly reviewTargetTicketId?: string
+  readonly autoReview?: boolean
+  readonly reviewerCount?: number
+  readonly maxReworkRounds?: number
 }
 
 export interface LaunchContext {
@@ -374,6 +377,7 @@ export interface ExecutorCapabilities {
   readonly canCollectMissedResult: boolean
   readonly supportsAttentionBridge: boolean
   readonly isolation: 'seatbelt' | 'process_group' | 'app_policy' | 'none'
+  readonly canEnforceReadOnly?: boolean
 }
 
 export interface MissedResultCandidate {
@@ -517,6 +521,11 @@ export interface ReviewReportPayload {
   readonly targetRequirementsVersion?: number
   readonly targetArtifactDigest?: string | null
   readonly summary?: string
+  readonly batchId?: string
+  readonly tests?: readonly unknown[]
+  readonly evidence?: readonly unknown[]
+  readonly blocking?: readonly unknown[]
+  readonly nonBlocking?: readonly unknown[]
 }
 
 export function parseReviewVerdict(value: unknown): ReviewVerdict {
@@ -565,6 +574,9 @@ export interface LandingGateContext {
   readonly summary: string
   readonly evidence: readonly unknown[]
   readonly skipRemoteDelivery?: boolean
+  readonly requireCleanWorktree?: boolean
+  readonly baseCommit?: string
+  readonly expectedVerifyCommands?: readonly (readonly string[])[]
 }
 
 export interface LandingGateResult {
@@ -575,6 +587,17 @@ export interface LandingGateResult {
   readonly needsReconcile?: boolean
   readonly satisfied?: readonly string[]
   readonly missing?: readonly string[]
+  readonly testsConfigured?: boolean
+  readonly expectedVerifyCommands?: readonly (readonly string[])[]
+  readonly verifyCommands?: readonly {
+    readonly command: readonly string[]
+    readonly cwd: string
+    readonly exitCode: number
+    readonly stdout: string
+    readonly stderr: string
+    readonly truncated: boolean
+  }[]
+  readonly workspaceInspection?: Record<string, unknown>
 }
 
 export type LandingGateCheck = (ctx: LandingGateContext) => Promise<LandingGateResult> | LandingGateResult
@@ -719,6 +742,12 @@ export interface TicketSummaryView {
   readonly childBlockers?: readonly ChildBlockerView[]
   readonly verification?: VerificationFinding | null
   readonly reviewRequired?: boolean
+  readonly autoReview?: boolean
+  readonly reviewerCount?: number | null
+  readonly maxReworkRounds?: number | null
+  readonly reviewRound?: number | null
+  readonly reworksUsed?: number
+  readonly activeReviewBatchId?: string | null
   readonly reviewStatus?: ReviewStatus
   readonly reviewVerdict?: ReviewVerdict | null
   readonly reviewerTicketId?: string | null

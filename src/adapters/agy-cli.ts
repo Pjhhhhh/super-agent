@@ -341,6 +341,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     canCollectMissedResult: true,
     supportsAttentionBridge: true,
     isolation: 'process_group',
+    canEnforceReadOnly: true,
   }
   private readonly sessions = new Map<string, ManagedAgyCliSession>()
   private readonly agyBin: string

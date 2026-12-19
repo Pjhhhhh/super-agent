@@ -10,6 +10,7 @@ import { readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest, type CodexApprovalBridgeDecision } from './adapters/codex-app-server.ts'
 import { WorkspaceManager, createWorkspaceLandingGate } from './workspace-manager.ts'
 import { ForgeChannel, type DeliverResult } from './forge-channel.ts'
+import { parseAutoReviewInputFields } from './auto-review.ts'
 import { collectCodexResult } from './codex-result.ts'
 import { parseDeliveryProof, type DeliveryProof } from './delivery-ledger.ts'
 import { readCodexRolloutUsage } from './adapters/codex-transcript.ts'
@@ -163,6 +164,7 @@ export interface CoordinatorServerOptions {
   readonly notificationsEnabled?: boolean
   readonly desktopNotifier?: (event: DesktopNotificationEvent) => void
   readonly gitShaOverride?: string
+  readonly forge?: Pick<ForgeChannel, 'deliver' | 'reconcileExistingDelivery'>
 }
 
 const RECENT_OUTBOX_LIMIT = 20
@@ -173,7 +175,7 @@ const ROUTER_TOOLS = [
   decisionMemoryTool,
   {
     name: 'sa_submit',
-    description: '向 Coordinator 提交新工单并按来源入口分池拆单',
+    description: '向 Coordinator 提交新工单并按来源入口分池拆单。在自动路由模式下，面向 Git 仓库内符合条件的开发或修改工作应显式传 mode="write" 与 autoReview: true（用户明确免审时关闭，指定单审沿用 reviewRequired: true；只读、试修、非 Git 不套用默认值；服务端不从提示词推断）',
     inputSchema: {
       type: 'object',
       required: ['message', 'tasks'],
@@ -235,7 +237,23 @@ const ROUTER_TOOLS = [
                 description: 'Git 交付策略',
               },
               reviewRequired: { type: 'boolean', description: '是否在本地验收后绑定当前版本人工/独立复核' },
-              reviewTargetTicketId: { type: 'string', description: '复核工单指向的目标工单 ID' },
+              reviewTargetTicketId: { type: 'string', description: '复核工单指向的目标工单 ID（仅用于外部单审，不产生自动复核内部绑定）' },
+              autoReview: {
+                type: 'boolean',
+                description: '仅接受布尔值。自动路由模式下对 Git 仓库内开发写工单（mode="write", role="worker"）默认显式传 true 启用独立多审与自动返修（初审不占返修额度，默认 2 审、最多返修 3 次）；免审传 false，指定单审用 reviewRequired: true，只读/试修/非 Git 不启用',
+              },
+              reviewerCount: {
+                type: 'integer',
+                minimum: 2,
+                maximum: 4,
+                description: '仅 autoReview=true 时可用：独立 Reviewer 数量（默认 2，整数 2-4）',
+              },
+              maxReworkRounds: {
+                type: 'integer',
+                minimum: 1,
+                maximum: 3,
+                description: '仅 autoReview=true 时可用：最大自动返修次数（默认 3，整数 1-3；初审不占额度）',
+              },
               threads: {
                 type: 'array',
                 items: { type: 'string' },
@@ -330,6 +348,9 @@ const ROUTER_TOOLS = [
         isolateWorktree: { type: 'boolean' },
         reviewRequired: { type: 'boolean' },
         reviewTargetTicketId: { type: 'string' },
+        autoReview: { type: 'boolean' },
+        reviewerCount: { type: 'integer', minimum: 2, maximum: 4 },
+        maxReworkRounds: { type: 'integer', minimum: 1, maximum: 3 },
         targetPool: { type: 'string', enum: ['agy-cli', 'codex-cli'] },
         priority: { type: 'integer' },
         budgetTokens: { type: 'integer', minimum: 1 },
@@ -526,6 +547,11 @@ const WORKER_TOOLS = [
             targetRequirementsVersion: { type: 'integer', minimum: 1 },
             targetArtifactDigest: { type: 'string' },
             summary: { type: 'string' },
+            batchId: { type: 'string' },
+            tests: { type: 'array' },
+            evidence: { type: 'array' },
+            blocking: { type: 'array' },
+            nonBlocking: { type: 'array' },
           },
         },
       },
@@ -710,6 +736,14 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     ...(ticket.childTicketIds !== undefined ? { childTicketIds: ticket.childTicketIds } : {}),
     ...(ticket.deliveryStage !== undefined ? { deliveryStage: ticket.deliveryStage } : {}),
     ...(ticket.reviewRequired ? { reviewRequired: true } : {}),
+    ...(ticket.autoReview ? {
+      autoReview: true,
+      reviewerCount: ticket.reviewerCount ?? 2,
+      maxReworkRounds: ticket.maxReworkRounds ?? 3,
+      reworksUsed: ticket.reworksUsed ?? 0,
+      reviewRound: ticket.reviewRound ?? 1,
+      activeReviewBatchId: ticket.activeReviewBatchId ?? null,
+    } : {}),
     ...(ticket.reviewStatus && ticket.reviewStatus !== 'not_required' ? { reviewStatus: ticket.reviewStatus } : {}),
     ...(ticket.childBlockers?.length ? { childBlockers: ticket.childBlockers } : {}),
     ...(ticket.verification ? { verification: ticket.verification } : {}),
@@ -758,12 +792,17 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
     const reasoningEffort = parseOptionalEffort(obj.reasoningEffort)
     const account = typeof obj.account === 'string' && obj.account.trim() ? obj.account.trim() : undefined
+    const reviewTargetTicketIdRaw = obj.reviewTargetTicketId
     let reviewTargetTicketId: string | undefined
-    if (obj.reviewTargetTicketId !== undefined && obj.reviewTargetTicketId !== null) {
-      if (typeof obj.reviewTargetTicketId !== 'string' || !/^T-\d+$/i.test(obj.reviewTargetTicketId.trim())) {
+    if (reviewTargetTicketIdRaw !== undefined && reviewTargetTicketIdRaw !== null) {
+      if (typeof reviewTargetTicketIdRaw !== 'string' || !/^T-\d+$/i.test(reviewTargetTicketIdRaw.trim())) {
         throw new Error('reviewTargetTicketId 必须为合法工单编号')
       }
-      reviewTargetTicketId = obj.reviewTargetTicketId.trim().toUpperCase()
+      reviewTargetTicketId = reviewTargetTicketIdRaw.trim().toUpperCase()
+    }
+    const autoReviewFields = parseAutoReviewInputFields(obj)
+    if (obj.reviewRequired !== undefined && typeof obj.reviewRequired !== 'boolean') {
+      throw new Error('reviewRequired 必须为布尔值')
     }
     return {
       ...(typeof obj.key === 'string' ? { key: obj.key } : {}),
@@ -785,8 +824,9 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(typeof obj.modelLocked === 'boolean' ? { modelLocked: obj.modelLocked } : {}),
       ...(account !== undefined ? { account } : {}),
-      ...(typeof obj.reviewRequired === 'boolean' ? { reviewRequired: obj.reviewRequired } : {}),
+      ...(obj.reviewRequired !== undefined ? { reviewRequired: obj.reviewRequired } : {}),
       ...(reviewTargetTicketId !== undefined ? { reviewTargetTicketId } : {}),
+      ...autoReviewFields,
     }
   })
 }
@@ -826,6 +866,7 @@ export class CoordinatorServer {
   private readonly sourcePoller: SourcePoller
   private sourcePollerTimer: ReturnType<typeof setInterval> | null = null
   private sourcePollerInFlight: Promise<SourcePollerReport> | null = null
+  private autoReviewDeadlineTimer: ReturnType<typeof setTimeout> | null = null
   private readonly poolActiveDispatch = new Map<HostWorkerAdapter | PoolKey, Promise<DispatchSummary>>()
   private readonly poolQueuedDispatch = new Map<HostWorkerAdapter | PoolKey, Promise<DispatchSummary>>()
   private readonly deliveryDispatches = new Set<Promise<DispatchSummary>>()
@@ -886,7 +927,7 @@ export class CoordinatorServer {
 
     const initialPort = options.port ?? settings.listenPort ?? 0
     const workspaces = new WorkspaceManager({paths:this.paths})
-    const forge = new ForgeChannel({settings, workspaceManager:workspaces})
+    const forge = options.forge ?? new ForgeChannel({settings, workspaceManager:workspaces})
     const currentGitSha = this.buildInfo.gitSha ?? 'unknown'
     const preOpenSqlite = inspectExistingSqliteStartupSha(this.paths.dbPath)
     if (preOpenSqlite.nonEmpty && preOpenSqlite.recordedGitSha !== currentGitSha) {
@@ -907,7 +948,8 @@ export class CoordinatorServer {
       landingGate: async ctx => {
         if (ctx.accessMode === 'live_read') return { passed: true, satisfied: ['只读任务无需工作区交付'] }
         const remote = ctx.gitDeliveryMode !== 'local_only' && !ctx.skipRemoteDelivery
-        const verify = createWorkspaceLandingGate({ workspaceManager: workspaces, requireCleanWorktree: remote,
+        const requireClean = ctx.requireCleanWorktree ?? remote
+        const verify = createWorkspaceLandingGate({ workspaceManager: workspaces, requireCleanWorktree: requireClean,
           verification: settings.verification, originalWorkspaceDir: this.domain.store.getTicketIndex(ctx.ticketId)?.workspaceDir })
         const checked = await verify(ctx)
         if (!checked.passed || !remote) return checked
@@ -940,8 +982,10 @@ export class CoordinatorServer {
               this.domain.store.saveDoc('forge_result', deliveryKey, reconciled.result)
               return { passed: true, summary: reconciled.result.summary, evidence: [...(checked.evidence ?? []), reconciled.result] }
             }
-            const reason = reconciled.reason ?? '远端交付状态未确认，需人工核对后决定'
-            return { passed: false, needsReconcile: true, summary: reason, missing: [reason] }
+            if (reconciled.uncertain !== false) {
+              const reason = reconciled.reason ?? '远端交付状态未确认，需人工核对后决定'
+              return { passed: false, needsReconcile: true, summary: reason, missing: [reason] }
+            }
           }
           const result = await forge.deliver({ workspaceDir: ctx.workspaceDir, title: ticket.title,
             gitDeliveryMode: ctx.gitDeliveryMode, body: ctx.summary, expectedCommit: checked.verifiedCommit,
@@ -1543,7 +1587,8 @@ export class CoordinatorServer {
       this.syncLegacyAgyAppDrainAdapter()
       await this.domain.reconcileStartup(this.adapters)
       this.syncLegacyAgyAppDrainAdapter()
-      if (this.domain.store.listTicketIndices({status:'queued'}).length) this.scheduleDispatch()
+      this.refreshAutoReviewDeadlineTimer()
+      if (this.domain.store.listTicketIndices({status:'queued'}).length || this.domain.hasPendingReconcileWork()) this.scheduleDispatch()
       for (const item of this.domain.store.listPendingAttentions()) {
         if (this.domain.store.getDoc('native_request',item.id)) this.domain.expireAttention(item.id)
       }
@@ -1618,6 +1663,10 @@ export class CoordinatorServer {
       try { await this.sourcePollerInFlight } catch {}
     }
     this.outboxRelay.stop()
+    if (this.autoReviewDeadlineTimer) {
+      clearTimeout(this.autoReviewDeadlineTimer)
+      this.autoReviewDeadlineTimer = null
+    }
     for (const adapter of Object.values(this.adapters)) {
       if (adapter instanceof AgyCliAdapter) adapter.close()
     }
@@ -1766,9 +1815,36 @@ export class CoordinatorServer {
     return Promise.race([dispatched, new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true })))])
   }
 
+  private refreshAutoReviewDeadlineTimer(): void {
+    if (this.autoReviewDeadlineTimer) {
+      clearTimeout(this.autoReviewDeadlineTimer)
+      this.autoReviewDeadlineTimer = null
+    }
+    if (this.stopped) return
+    const nextMs = this.domain.nextAutoReviewDeadlineMs()
+    if (nextMs === null) return
+    const delay = Math.max(0, Math.min(2_147_483_647, nextMs - Date.now()))
+    this.autoReviewDeadlineTimer = setTimeout(() => {
+      this.autoReviewDeadlineTimer = null
+      if (!this.stopped) void this.scheduleDispatch()
+    }, delay)
+    this.autoReviewDeadlineTimer.unref?.()
+  }
+
   private async scheduleDispatch() {
     this.domain.evaluateDue()
     const runs: Array<Promise<unknown>> = []
+    runs.push(
+      this.domain.processAutoReviewWork(this.adapters).then(() => {
+        if (!this.stopped) {
+          this.refreshAutoReviewDeadlineTimer()
+          this.drainOutbox()
+          this.evaluateWaiters()
+        }
+      }).catch(error => {
+        if (!this.stopped) this.notifyChange('dispatch.tick', { errors: [String(error)] })
+      }),
+    )
     const queuedPools = new Set(
       this.domain.store.listTicketIndices({ status: 'queued' }).map(row => resolveEffectiveExecutionPool(row.poolKey)),
     )
@@ -1832,6 +1908,8 @@ export class CoordinatorServer {
     ])
     const controls = await this.domain.dispatchStops(this.adapters)
     await Promise.all(this.collectReadyParentVerifications())
+    await this.domain.processAutoReviewWork(this.adapters)
+    this.refreshAutoReviewDeadlineTimer()
     const summary: DispatchSummary = {
       launched: poolResults.flatMap(r => r.launched),
       delivered: deliveries.delivered,
@@ -1868,7 +1946,8 @@ export class CoordinatorServer {
         this.drainOutbox()
         this.notifyChange('worker.report', view)
         this.notifyTerminalDesktop(view)
-        if (view.status !== 'verifying' || this.domain.listReadyWaitingParents().length > 0) void this.scheduleDispatch()
+        this.refreshAutoReviewDeadlineTimer()
+        if (view.status !== 'verifying' || this.domain.listReadyWaitingParents().length > 0 || this.domain.hasPendingReconcileWork()) void this.scheduleDispatch()
       }
       return view
     }).finally(()=>this.pendingVerifications.delete(key))
@@ -1991,6 +2070,10 @@ export class CoordinatorServer {
 
     if (urlPath === '/mcp/worker') {
       await this.handleWorkerEndpoint(req, res)
+      return
+    }
+    if (urlPath === '/worker/snapshot') {
+      await this.handleWorkerSnapshotEndpoint(req, res)
       return
     }
     if (urlPath === '/mcp') {
@@ -4295,6 +4378,13 @@ export class CoordinatorServer {
         }
         reviewTargetTicketId = args.reviewTargetTicketId.trim().toUpperCase()
       }
+      const autoReviewFields = parseAutoReviewInputFields(args)
+      if (args.reviewRequired !== undefined && typeof args.reviewRequired !== 'boolean') {
+        throw new Error('reviewRequired 必须为布尔值')
+      }
+      if (args.isolateWorktree !== undefined && typeof args.isolateWorktree !== 'boolean') {
+        throw new Error('isolateWorktree 必须为布尔值')
+      }
       const child = this.domain.spawnChildTicket({
         opId: typeof args.opId === 'string' && args.opId.trim() ? args.opId.trim() : randomUUID(),
         parentTicketId: String(args.parentTicketId ?? '').trim().toUpperCase(),
@@ -4304,7 +4394,7 @@ export class CoordinatorServer {
         ...(args.role !== undefined ? { role: parseAgentRole(args.role) } : {}),
         ...(typeof args.workspace === 'string' && args.workspace.trim() ? { workspace: args.workspace.trim() } : {}),
         ...(args.gitDeliveryMode !== undefined ? { gitDeliveryMode: parseGitDeliveryMode(args.gitDeliveryMode) } : {}),
-        ...(typeof args.isolateWorktree === 'boolean' ? { isolateWorktree: args.isolateWorktree } : {}),
+        ...(args.isolateWorktree !== undefined ? { isolateWorktree: args.isolateWorktree } : {}),
         ...(typeof args.priority === 'number' ? { priority: args.priority } : {}),
         ...(typeof args.budgetTokens === 'number' ? { budgetTokens: args.budgetTokens } : {}),
         ...(args.complexity === 'simple' || args.complexity === 'standard' || args.complexity === 'complex'
@@ -4312,8 +4402,9 @@ export class CoordinatorServer {
         ...(childModel !== undefined ? { model: childModel } : {}),
         ...(childEffort !== undefined ? { reasoningEffort: childEffort } : {}),
         ...(typeof args.modelLocked === 'boolean' ? { modelLocked: args.modelLocked } : {}),
-        ...(typeof args.reviewRequired === 'boolean' ? { reviewRequired: args.reviewRequired } : {}),
+        ...(args.reviewRequired !== undefined ? { reviewRequired: args.reviewRequired } : {}),
         ...(reviewTargetTicketId !== undefined ? { reviewTargetTicketId } : {}),
+        ...autoReviewFields,
         ...(args.targetPool !== undefined ? { targetPool: parseExecutionPoolKey(args.targetPool, 'targetPool') } : {}),
       })
       void this.scheduleDispatch()
@@ -4514,7 +4605,9 @@ export class CoordinatorServer {
         ...(decision !== undefined ? { decision } : {}),
         ...(targetTicketId !== undefined ? { targetTicketId } : {}),
         ...(holder ? { callerChannel: holder } : {}),
-        ...(ambigCaller?.workspace !== undefined ? { callerWorkspace: ambigCaller.workspace } : {}),
+        ...(ambigCaller?.workspace !== undefined
+          ? { callerWorkspace: ambigCaller.workspace }
+          : (session.workspaceBound && session.defaultWorkspace ? { callerWorkspace: session.defaultWorkspace } : {})),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       })
       respond?.({allow:args.allow === true, ...(typeof args.reply === 'string' ? {reply:args.reply} : {})})
@@ -4677,6 +4770,21 @@ export class CoordinatorServer {
           if (rv.summary !== undefined && typeof rv.summary !== 'string') {
             throw new Error('reviewVerdict.summary 必须为字符串')
           }
+          if (rv.batchId !== undefined && (typeof rv.batchId !== 'string' || !rv.batchId.trim())) {
+            throw new Error('reviewVerdict.batchId 必须为非空字符串')
+          }
+          if (rv.tests !== undefined && !Array.isArray(rv.tests)) {
+            throw new Error('reviewVerdict.tests 必须为数组')
+          }
+          if (rv.evidence !== undefined && !Array.isArray(rv.evidence)) {
+            throw new Error('reviewVerdict.evidence 必须为数组')
+          }
+          if (rv.blocking !== undefined && !Array.isArray(rv.blocking)) {
+            throw new Error('reviewVerdict.blocking 必须为数组')
+          }
+          if (rv.nonBlocking !== undefined && !Array.isArray(rv.nonBlocking)) {
+            throw new Error('reviewVerdict.nonBlocking 必须为数组')
+          }
           let artifactDigestField: { targetArtifactDigest?: string | null } = {}
           if (typeof rv.targetArtifactDigest === 'string') {
             artifactDigestField = { targetArtifactDigest: rv.targetArtifactDigest.trim() }
@@ -4689,6 +4797,11 @@ export class CoordinatorServer {
             ...(typeof rv.targetRequirementsVersion === 'number' ? { targetRequirementsVersion: rv.targetRequirementsVersion } : {}),
             ...artifactDigestField,
             ...(typeof rv.summary === 'string' ? { summary: rv.summary } : {}),
+            ...(typeof rv.batchId === 'string' ? { batchId: rv.batchId.trim() } : {}),
+            ...(Array.isArray(rv.tests) ? { tests: rv.tests } : {}),
+            ...(Array.isArray(rv.evidence) ? { evidence: rv.evidence } : {}),
+            ...(Array.isArray(rv.blocking) ? { blocking: rv.blocking } : {}),
+            ...(Array.isArray(rv.nonBlocking) ? { nonBlocking: rv.nonBlocking } : {}),
           }
         }
         const reportInput: ReportInput = {
@@ -4722,6 +4835,30 @@ export class CoordinatorServer {
       sendJson(res, 200, rpcErr(id, -32601, `Worker 回调面不暴露工具: ${toolName}`))
     } catch (error) {
       sendJson(res, 200, rpcErr(id, -32000, error instanceof Error ? error.message : String(error)))
+    }
+  }
+
+  private async handleWorkerSnapshotEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { error: '仅支持 GET' })
+      return
+    }
+    const tokenRecord = this.resolveActiveWorkerToken(readBearerToken(req))
+    if (!tokenRecord) {
+      sendJson(res, 401, { error: 'Worker 令牌无效或已撤销' })
+      return
+    }
+    const parsedUrl = new URL(req.url ?? '/worker/snapshot', 'http://127.0.0.1')
+    const ref = parsedUrl.searchParams.get('ref')?.trim() ?? ''
+    const offsetRaw = parsedUrl.searchParams.get('offset')
+    const limitRaw = parsedUrl.searchParams.get('limit')
+    const offset = offsetRaw !== null ? Number(offsetRaw) : 0
+    const limit = limitRaw !== null ? Number(limitRaw) : 1
+    try {
+      const page = this.domain.readForWorker(tokenRecord.ticketId, ref, { offset, limit })
+      sendJson(res, 200, page)
+    } catch (error) {
+      sendJson(res, 403, { error: error instanceof Error ? error.message : String(error) })
     }
   }
 
