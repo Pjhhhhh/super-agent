@@ -9,6 +9,7 @@ import {
   type SurfaceKey,
   type TicketStatus,
 } from './contracts.ts'
+import { parseAutoReviewInputFields } from './auto-review.ts'
 import { isPathInsideOrSame } from './paths.ts'
 import type { Store, TicketIndexRow } from './store.ts'
 
@@ -25,6 +26,20 @@ export interface TicketSchedulingMeta {
   readonly originSurface?: SurfaceKey | null
   readonly reviewRequired?: boolean
   readonly reviewTargetTicketId?: string | null
+  readonly autoReview?: boolean
+  readonly reviewerCount?: number | null
+  readonly maxReworkRounds?: number | null
+  readonly autoReviewReworksUsed?: number
+  readonly autoReviewRequirementBaseVersion?: number
+  readonly autoReviewBatchId?: string | null
+  readonly autoReviewSeatIndex?: number | null
+  readonly autoReviewTargetWorktreePath?: string | null
+  readonly autoReviewTargetRepoCommonDir?: string | null
+  readonly autoReviewBaseCommit?: string | null
+  readonly autoReviewVerifiedCommit?: string | null
+  readonly autoReviewTargetGeneration?: number | null
+  readonly autoReviewWorktreeDev?: string | null
+  readonly autoReviewWorktreeIno?: string | null
   readonly explicitPool?: ExecutionPoolKey | null
   readonly explicitOldPoolReauthorizedAt?: string | null
   readonly previousModelLock?: {
@@ -72,8 +87,14 @@ export function assertCanSpawnChild(
     readonly budgetTokens?: number | null
   },
   parentMeta: TicketSchedulingMeta,
+  options?: {
+    readonly allowedWorktreePath?: string
+  },
 ): void {
-  if (SPAWN_BLOCKED_STATUSES.has(parent.status) || parent.stopTarget !== null) {
+  const blockedAutoReviewVerifying = parent.status === 'verifying'
+    && parentMeta.autoReview === true
+    && options?.allowedWorktreePath === undefined
+  if (SPAWN_BLOCKED_STATUSES.has(parent.status) || blockedAutoReviewVerifying || parent.stopTarget !== null) {
     throw new Error(`父工单 ${parent.id} 当前状态 (${parent.status}) 不允许派生子工单`)
   }
   if (ACCESS_MODE_RANK[child.accessMode] > ACCESS_MODE_RANK[parent.accessMode]) {
@@ -86,8 +107,13 @@ export function assertCanSpawnChild(
     if (!isNoWorkspace(child.workspace) || child.accessMode !== 'live_read') {
       throw new Error('无目录父工单仅能派生无目录只读子工单')
     }
-  } else if (isNoWorkspace(child.workspace) || !isInsideOrSame(child.workspace, parent.workspaceDir)) {
-    throw new Error(`子工单目录必须位于父工单目录 (${parent.workspaceDir}) 范围之内`)
+  } else {
+    const exactAllowedWorktree = options?.allowedWorktreePath !== undefined
+      && child.accessMode === 'live_read'
+      && child.workspace === options.allowedWorktreePath
+    if (isNoWorkspace(child.workspace) || (!exactAllowedWorktree && !isInsideOrSame(child.workspace, parent.workspaceDir))) {
+      throw new Error(`子工单目录必须位于父工单目录 (${parent.workspaceDir}) 范围之内`)
+    }
   }
   if (
     parentMeta.budgetTokens !== undefined && parentMeta.budgetTokens !== null
@@ -126,6 +152,17 @@ function parseOptionalText(value: unknown): string | null {
 
 export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingMeta {
   const raw = store.getDoc<Partial<TicketSchedulingMeta>>('ticket_meta', ticketId)
+  const autoParsed = (() => {
+    try {
+      return parseAutoReviewInputFields({
+        autoReview: raw?.autoReview === true ? true : undefined,
+        ...(raw?.autoReview === true && raw?.reviewerCount !== null && raw?.reviewerCount !== undefined ? { reviewerCount: raw.reviewerCount } : {}),
+        ...(raw?.autoReview === true && raw?.maxReworkRounds !== null && raw?.maxReworkRounds !== undefined ? { maxReworkRounds: raw.maxReworkRounds } : {}),
+      })
+    } catch {
+      return { autoReview: false, reviewerCount: null, maxReworkRounds: null }
+    }
+  })()
   return {
     priority: normalizePriority(raw?.priority),
     budgetTokens: typeof raw?.budgetTokens === 'number' && Number.isFinite(raw.budgetTokens) ? Math.trunc(raw.budgetTokens) : null,
@@ -140,6 +177,24 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
     originSurface: isSurfaceKey(raw?.originSurface) ? raw.originSurface : null,
     reviewRequired: raw?.reviewRequired === true,
     reviewTargetTicketId: parseOptionalText(raw?.reviewTargetTicketId)?.toUpperCase() ?? null,
+    autoReview: autoParsed.autoReview,
+    reviewerCount: autoParsed.reviewerCount,
+    maxReworkRounds: autoParsed.maxReworkRounds,
+    autoReviewReworksUsed: typeof raw?.autoReviewReworksUsed === 'number' && Number.isSafeInteger(raw.autoReviewReworksUsed) && raw.autoReviewReworksUsed >= 0
+      ? raw.autoReviewReworksUsed : 0,
+    autoReviewRequirementBaseVersion: typeof raw?.autoReviewRequirementBaseVersion === 'number' && Number.isSafeInteger(raw.autoReviewRequirementBaseVersion) && raw.autoReviewRequirementBaseVersion >= 1
+      ? raw.autoReviewRequirementBaseVersion : 1,
+    autoReviewBatchId: parseOptionalText(raw?.autoReviewBatchId),
+    autoReviewSeatIndex: typeof raw?.autoReviewSeatIndex === 'number' && Number.isSafeInteger(raw.autoReviewSeatIndex) && raw.autoReviewSeatIndex >= 0
+      ? raw.autoReviewSeatIndex : null,
+    autoReviewTargetWorktreePath: parseOptionalText(raw?.autoReviewTargetWorktreePath),
+    autoReviewTargetRepoCommonDir: parseOptionalText(raw?.autoReviewTargetRepoCommonDir),
+    autoReviewBaseCommit: parseOptionalText(raw?.autoReviewBaseCommit),
+    autoReviewVerifiedCommit: parseOptionalText(raw?.autoReviewVerifiedCommit),
+    autoReviewTargetGeneration: typeof raw?.autoReviewTargetGeneration === 'number' && Number.isSafeInteger(raw.autoReviewTargetGeneration)
+      ? raw.autoReviewTargetGeneration : null,
+    autoReviewWorktreeDev: parseOptionalText(raw?.autoReviewWorktreeDev),
+    autoReviewWorktreeIno: parseOptionalText(raw?.autoReviewWorktreeIno),
     explicitPool: raw?.explicitPool === 'agy-cli' || raw?.explicitPool === 'codex-cli' ? raw.explicitPool : null,
     explicitOldPoolReauthorizedAt: parseOptionalText(raw?.explicitOldPoolReauthorizedAt),
     previousModelLock: raw?.previousModelLock && (raw.previousModelLock.poolKey === 'agy-cli' || raw.previousModelLock.poolKey === 'codex-cli')
@@ -155,6 +210,24 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
 
 export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<TicketSchedulingMeta>): void {
   const current = getTicketMeta(store, ticketId)
+  const nextAutoReview = meta.autoReview !== undefined ? meta.autoReview : current.autoReview
+  const nextReviewerCount = meta.reviewerCount !== undefined ? meta.reviewerCount : current.reviewerCount
+  const nextMaxReworkRounds = meta.maxReworkRounds !== undefined ? meta.maxReworkRounds : current.maxReworkRounds
+  const validatedAuto = (
+    meta.autoReview !== undefined
+    || meta.reviewerCount !== undefined
+    || meta.maxReworkRounds !== undefined
+  )
+    ? parseAutoReviewInputFields({
+        autoReview: nextAutoReview,
+        ...(nextReviewerCount !== null && nextReviewerCount !== undefined ? { reviewerCount: nextReviewerCount } : {}),
+        ...(nextMaxReworkRounds !== null && nextMaxReworkRounds !== undefined ? { maxReworkRounds: nextMaxReworkRounds } : {}),
+      })
+    : {
+        autoReview: current.autoReview ?? false,
+        reviewerCount: current.reviewerCount ?? null,
+        maxReworkRounds: current.maxReworkRounds ?? null,
+      }
   store.saveDoc('ticket_meta', ticketId, {
     priority: meta.priority !== undefined ? normalizePriority(meta.priority) : current.priority,
     budgetTokens: meta.budgetTokens !== undefined ? meta.budgetTokens : current.budgetTokens,
@@ -168,6 +241,26 @@ export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<Tic
     originSurface: meta.originSurface !== undefined ? meta.originSurface : current.originSurface,
     reviewRequired: meta.reviewRequired !== undefined ? meta.reviewRequired : current.reviewRequired,
     reviewTargetTicketId: meta.reviewTargetTicketId !== undefined ? meta.reviewTargetTicketId : current.reviewTargetTicketId,
+    autoReview: validatedAuto.autoReview,
+    reviewerCount: validatedAuto.reviewerCount,
+    maxReworkRounds: validatedAuto.maxReworkRounds,
+    autoReviewReworksUsed: meta.autoReviewReworksUsed !== undefined ? meta.autoReviewReworksUsed : current.autoReviewReworksUsed,
+    autoReviewRequirementBaseVersion: meta.autoReviewRequirementBaseVersion !== undefined
+      ? meta.autoReviewRequirementBaseVersion
+      : current.autoReviewRequirementBaseVersion,
+    autoReviewBatchId: meta.autoReviewBatchId !== undefined ? meta.autoReviewBatchId : current.autoReviewBatchId,
+    autoReviewSeatIndex: meta.autoReviewSeatIndex !== undefined ? meta.autoReviewSeatIndex : current.autoReviewSeatIndex,
+    autoReviewTargetWorktreePath: meta.autoReviewTargetWorktreePath !== undefined
+      ? meta.autoReviewTargetWorktreePath
+      : current.autoReviewTargetWorktreePath,
+    autoReviewTargetRepoCommonDir: meta.autoReviewTargetRepoCommonDir !== undefined
+      ? meta.autoReviewTargetRepoCommonDir
+      : current.autoReviewTargetRepoCommonDir,
+    autoReviewBaseCommit: meta.autoReviewBaseCommit !== undefined ? meta.autoReviewBaseCommit : current.autoReviewBaseCommit,
+    autoReviewVerifiedCommit: meta.autoReviewVerifiedCommit !== undefined ? meta.autoReviewVerifiedCommit : current.autoReviewVerifiedCommit,
+    autoReviewTargetGeneration: meta.autoReviewTargetGeneration !== undefined ? meta.autoReviewTargetGeneration : current.autoReviewTargetGeneration,
+    autoReviewWorktreeDev: meta.autoReviewWorktreeDev !== undefined ? meta.autoReviewWorktreeDev : current.autoReviewWorktreeDev,
+    autoReviewWorktreeIno: meta.autoReviewWorktreeIno !== undefined ? meta.autoReviewWorktreeIno : current.autoReviewWorktreeIno,
     explicitPool: meta.explicitPool !== undefined ? meta.explicitPool : current.explicitPool,
     explicitOldPoolReauthorizedAt: meta.explicitOldPoolReauthorizedAt !== undefined
       ? meta.explicitOldPoolReauthorizedAt

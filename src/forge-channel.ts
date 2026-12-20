@@ -72,6 +72,24 @@ export interface ForgeChannelOptions {
   readonly commandTimeoutMs?: number
 }
 
+export type ForgeStepName = 'push' | 'create_pr' | 'merge'
+
+export interface ForgeStepRecord {
+  readonly step: ForgeStepName
+  readonly status: 'in_flight' | 'done'
+  readonly repoCommonDir: string
+  readonly branchName: string
+  readonly baseBranch: string
+  readonly targetCommit: string
+  readonly opId: string
+  readonly gitDeliveryMode: GitDeliveryMode
+  readonly prNumber?: number
+  readonly prUrl?: string
+  readonly via?: 'gh' | 'tea' | 'gitea-rest'
+  readonly startedAt: string
+  readonly completedAt?: string
+}
+
 export interface DeliverInput {
   readonly workspaceDir: string
   readonly gitDeliveryMode: GitDeliveryMode
@@ -81,6 +99,10 @@ export interface DeliverInput {
   readonly baseBranch?: string
   readonly remoteName?: string
   readonly expectedCommit?: string
+  readonly opId?: string
+  readonly initialStepState?: readonly ForgeStepRecord[]
+  readonly onStepStart?: (step: ForgeStepRecord) => void
+  readonly onStepDone?: (step: ForgeStepRecord) => void
   readonly beforeMutation?: () => void
 }
 
@@ -726,6 +748,46 @@ export class ForgeChannel {
     }
   }
 
+  private async readRemoteBranchSha(
+    workspaceDir: string,
+    remoteName: string,
+    branchName: string,
+  ): Promise<{ readonly state: 'found'; readonly sha: string } | { readonly state: 'none' } | { readonly state: 'uncertain'; readonly reason: string }> {
+    const res = await this.runExec(this.gitBin, ['ls-remote', '--heads', remoteName, `refs/heads/${branchName}`], workspaceDir)
+    if (!res.ok) {
+      return { state: 'uncertain', reason: `查询远端分支 ${remoteName}/${branchName} 失败: ${res.stderr.trim() || res.stdout.trim() || String(res.code)}` }
+    }
+    const line = res.stdout.trim().split('\n').map(l => l.trim()).find(Boolean)
+    if (!line) return { state: 'none' }
+    const sha = line.split(/\s+/)[0]?.trim()
+    if (!sha) return { state: 'uncertain', reason: `解析远端分支 ${remoteName}/${branchName} SHA 失败` }
+    return { state: 'found', sha }
+  }
+
+  private findMatchingStep(
+    steps: readonly ForgeStepRecord[] | undefined,
+    step: ForgeStepName,
+    ctx: {
+      readonly repoCommonDir: string
+      readonly branchName: string
+      readonly baseBranch: string
+      readonly targetCommit: string
+      readonly gitDeliveryMode: GitDeliveryMode
+    },
+  ): ForgeStepRecord | undefined {
+    if (!steps?.length) return undefined
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const item = steps[i]!
+      if (item.step !== step) continue
+      if (item.repoCommonDir !== ctx.repoCommonDir) continue
+      if (item.branchName !== ctx.branchName || item.baseBranch !== ctx.baseBranch) continue
+      if (item.targetCommit !== ctx.targetCommit) continue
+      if (step === 'merge' && item.gitDeliveryMode !== ctx.gitDeliveryMode) continue
+      return item
+    }
+    return undefined
+  }
+
   async reconcileExistingDelivery(input: {
     readonly workspaceDir: string
     readonly gitDeliveryMode: GitDeliveryMode
@@ -733,14 +795,20 @@ export class ForgeChannel {
     readonly baseBranch?: string
     readonly remoteName?: string
     readonly expectedCommit?: string
+    readonly steps?: readonly ForgeStepRecord[]
   }): Promise<{
     readonly found: boolean
     readonly result?: DeliverResult
     readonly uncertain?: boolean
+    readonly stage?: 'none' | 'pushed' | 'pr_created' | 'merged'
+    readonly prNumber?: number
+    readonly prUrl?: string
+    readonly branchName?: string
+    readonly baseBranch?: string
     readonly reason?: string
   }> {
     if (isNoWorkspace(input.workspaceDir) || input.gitDeliveryMode === 'local_only') {
-      return { found: false, reason: '本地交付无需核对远端' }
+      return { found: false, stage: 'none', reason: '本地交付无需核对远端' }
     }
     const inspection = this.workspaceManager.inspectWorkspace(input.workspaceDir)
     if (!inspection.isGitRepo) return { found: false, uncertain: true, reason: '非 Git 仓库，无法核对远端' }
@@ -757,6 +825,40 @@ export class ForgeChannel {
       return { found: false, uncertain: true, reason: existing.reason }
     }
     if (existing.state === 'none') {
+      if (input.steps && expectedCommit) {
+        const remoteBranch = await this.readRemoteBranchSha(inspection.workspaceDir, remoteName, branchName)
+        if (remoteBranch.state === 'found' && remoteBranch.sha === expectedCommit) {
+          return {
+            found: false,
+            uncertain: false,
+            stage: 'pushed',
+            branchName,
+            baseBranch,
+            reason: '远端分支已推送但 PR 尚未创建，可从 create_pr 断点继续',
+          }
+        }
+        if (remoteBranch.state === 'found' && remoteBranch.sha !== expectedCommit) {
+          return {
+            found: false,
+            uncertain: true,
+            reason: `远端分支 ${branchName} 提交 (${remoteBranch.sha}) 与验收提交 (${expectedCommit}) 不一致`,
+          }
+        }
+        if (remoteBranch.state === 'none') {
+          return {
+            found: false,
+            uncertain: false,
+            stage: 'none',
+            branchName,
+            baseBranch,
+            reason: '远端确认尚未推送也未创建 PR',
+          }
+        }
+        if (remoteBranch.state === 'uncertain') {
+          return { found: false, uncertain: true, reason: remoteBranch.reason }
+        }
+        return { found: false, uncertain: true, reason: '远端分支状态异常，请人工核对后再决定' }
+      }
       return { found: false, uncertain: true, reason: '远端未查到匹配当前提交的 PR，请人工核对后再决定' }
     }
     if (expectedCommit && existing.headSha && existing.headSha !== expectedCommit) {
@@ -764,10 +866,27 @@ export class ForgeChannel {
     }
     const autoMergeAllowed = this.isAutoMergeAllowed(inspection.repoCommonDir, input.gitDeliveryMode)
     if (input.gitDeliveryMode === 'auto_merge_authorized' && autoMergeAllowed && !existing.merged) {
+      if (input.steps) {
+        return {
+          found: false,
+          uncertain: false,
+          stage: 'pr_created',
+          prNumber: existing.prNumber,
+          ...(existing.prUrl ? { prUrl: existing.prUrl } : {}),
+          branchName,
+          baseBranch,
+          reason: `远端 PR #${existing.prNumber} 已创建但尚未合并，可从 merge 断点继续`,
+        }
+      }
       return { found: false, uncertain: true, reason: `远端 PR #${existing.prNumber} 尚未合并，请核对是否继续合并` }
     }
     return {
       found: true,
+      stage: existing.merged ? 'merged' : 'pr_created',
+      prNumber: existing.prNumber,
+      ...(existing.prUrl ? { prUrl: existing.prUrl } : {}),
+      branchName,
+      baseBranch,
       result: {
         status: existing.merged ? 'merged' : 'pr_created',
         platform: target.kind,
@@ -806,47 +925,104 @@ export class ForgeChannel {
     target: Extract<ForgeTarget, { kind: 'github' }>,
     workspaceDir: string,
     repoCommonDir: string,
-    input: DeliverInput & {branchName:string, baseBranch:string},
+    input: DeliverInput & { branchName: string; baseBranch: string; opId: string; targetCommit: string },
   ): Promise<DeliverResult> {
-    let prNumber: number | undefined
-    let prUrl: string | undefined
-    input.beforeMutation?.()
-    const createRes = await this.runExec(
-      this.ghBin,
-      [
-        'pr',
-        'create',
-        '--repo', target.host + '/' + target.owner + '/' + target.repo,
-        '--base',
-        input.baseBranch,
-        '--head',
-        input.branchName,
-        '--title',
-        input.title,
-        '--body',
-        input.body,
-      ],
-      workspaceDir,
-    )
-    if (!createRes.ok) {
-      const errText = createRes.stderr.trim() || createRes.stdout.trim()
-      if (/already exists/i.test(errText)) {
-        const recovered = await this.tryRecoverExistingPr(target, workspaceDir, input.branchName, input.baseBranch, input.expectedCommit)
-        if (recovered) {
-          prNumber = recovered.prNumber
-          prUrl = recovered.prUrl
+    const stepCtx = {
+      repoCommonDir,
+      branchName: input.branchName,
+      baseBranch: input.baseBranch,
+      targetCommit: input.targetCommit,
+      gitDeliveryMode: input.gitDeliveryMode,
+    }
+    const priorCreate = this.findMatchingStep(input.initialStepState, 'create_pr', stepCtx)
+    let prNumber: number | undefined = priorCreate?.status === 'done' ? priorCreate.prNumber : undefined
+    let prUrl: string | undefined = priorCreate?.status === 'done' ? priorCreate.prUrl : undefined
+    if (priorCreate?.status !== 'done') {
+      if (priorCreate?.status === 'in_flight') {
+        const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
+        if (existing.state === 'uncertain') {
+          throw new Error(`核对已有 GitHub PR 失败: ${existing.reason}`)
+        }
+        if (existing.state === 'found') {
+          if (existing.headSha && existing.headSha !== input.targetCommit) {
+            throw new Error(`远端 PR #${existing.prNumber} 提交 (${existing.headSha}) 与当前提交 (${input.targetCommit}) 不一致`)
+          }
+          prNumber = existing.prNumber
+          prUrl = existing.prUrl
+          input.onStepDone?.({
+            ...priorCreate,
+            status: 'done',
+            prNumber,
+            ...(prUrl !== undefined ? { prUrl } : {}),
+            via: 'gh',
+            completedAt: new Date().toISOString(),
+          })
         }
       }
-      if (!prNumber) {
-        throw new Error(`gh 创建 PR 失败: ${errText}`)
+      if (prNumber === undefined) {
+        input.beforeMutation?.()
+        const createRecord: ForgeStepRecord = {
+          step: 'create_pr',
+          status: 'in_flight',
+          ...stepCtx,
+          opId: input.opId,
+          via: 'gh',
+          startedAt: new Date().toISOString(),
+        }
+        input.onStepStart?.(createRecord)
+        const createRes = await this.runExec(
+          this.ghBin,
+          [
+            'pr',
+            'create',
+            '--repo', target.host + '/' + target.owner + '/' + target.repo,
+            '--base',
+            input.baseBranch,
+            '--head',
+            input.branchName,
+            '--title',
+            input.title,
+            '--body',
+            input.body,
+          ],
+          workspaceDir,
+        )
+        if (!createRes.ok) {
+          const errText = createRes.stderr.trim() || createRes.stdout.trim()
+          if (/already exists/i.test(errText)) {
+            const recovered = await this.tryRecoverExistingPr(target, workspaceDir, input.branchName, input.baseBranch, input.expectedCommit)
+            if (recovered) {
+              prNumber = recovered.prNumber
+              prUrl = recovered.prUrl
+            }
+          }
+          if (!prNumber) {
+            throw new Error(`gh 创建 PR 失败: ${errText}`)
+          }
+        } else {
+          const parsed = extractPrFromText(`${createRes.stdout}\n${createRes.stderr}`)
+          prNumber = parsed.prNumber
+          prUrl = parsed.prUrl
+        }
+        await this.confirmPr(target, workspaceDir, input, prNumber, false)
+        input.onStepDone?.({
+          ...createRecord,
+          status: 'done',
+          ...(prNumber !== undefined ? { prNumber } : {}),
+          ...(prUrl !== undefined ? { prUrl } : {}),
+          completedAt: new Date().toISOString(),
+        })
       }
     } else {
-      const parsed = extractPrFromText(`${createRes.stdout}\n${createRes.stderr}`)
-      prNumber = parsed.prNumber
-      prUrl = parsed.prUrl
+      await this.confirmPr(target, workspaceDir, input, prNumber, false).catch(async err => {
+        const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
+        if (existing.state === 'found' && existing.merged && (!existing.headSha || existing.headSha === input.targetCommit)) {
+          return
+        }
+        throw err
+      })
     }
 
-    await this.confirmPr(target, workspaceDir, input, prNumber, false)
     if (input.gitDeliveryMode !== 'auto_merge_authorized') {
       return {
         status: 'pr_created',
@@ -882,19 +1058,57 @@ export class ForgeChannel {
       }
     }
 
-    const mergeRef = prNumber !== undefined ? String(prNumber) : (prUrl ?? input.branchName)
-    input.beforeMutation?.()
-    const mergeRes = await this.runExec(
-      this.ghBin,
-      ['pr', 'merge', mergeRef, '--squash', '--delete-branch',
-        ...(input.expectedCommit ? ['--repo', target.host + '/' + target.owner + '/' + target.repo, '--match-head-commit', input.expectedCommit] : [])],
-      workspaceDir,
-    )
-    if (!mergeRes.ok) {
-      throw new Error(`gh 合并 PR 失败 (${target.owner}/${target.repo} ${mergeRef}): ${mergeRes.stderr.trim() || mergeRes.stdout.trim()}`)
+    const priorMerge = this.findMatchingStep(input.initialStepState, 'merge', stepCtx)
+    let alreadyMerged = priorMerge?.status === 'done'
+    if (!alreadyMerged && priorMerge?.status === 'in_flight') {
+      const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
+      if (existing.state === 'uncertain') {
+        throw new Error(`核对 GitHub PR 合并状态失败: ${existing.reason}`)
+      }
+      if (existing.state === 'found' && existing.merged && (!existing.headSha || existing.headSha === input.targetCommit)) {
+        alreadyMerged = true
+        input.onStepDone?.({
+          ...priorMerge,
+          status: 'done',
+          ...(prNumber !== undefined ? { prNumber } : {}),
+          ...(prUrl !== undefined ? { prUrl } : {}),
+          completedAt: new Date().toISOString(),
+        })
+      }
+    }
+    if (!alreadyMerged) {
+      const mergeRef = prNumber !== undefined ? String(prNumber) : (prUrl ?? input.branchName)
+      input.beforeMutation?.()
+      const mergeRecord: ForgeStepRecord = {
+        step: 'merge',
+        status: 'in_flight',
+        ...stepCtx,
+        opId: input.opId,
+        via: 'gh',
+        ...(prNumber !== undefined ? { prNumber } : {}),
+        ...(prUrl !== undefined ? { prUrl } : {}),
+        startedAt: new Date().toISOString(),
+      }
+      input.onStepStart?.(mergeRecord)
+      const mergeRes = await this.runExec(
+        this.ghBin,
+        ['pr', 'merge', mergeRef, '--squash', '--delete-branch',
+          ...(input.expectedCommit ? ['--repo', target.host + '/' + target.owner + '/' + target.repo, '--match-head-commit', input.expectedCommit] : [])],
+        workspaceDir,
+      )
+      if (!mergeRes.ok) {
+        throw new Error(`gh 合并 PR 失败 (${target.owner}/${target.repo} ${mergeRef}): ${mergeRes.stderr.trim() || mergeRes.stdout.trim()}`)
+      }
+      await this.confirmPr(target, workspaceDir, input, prNumber, true)
+      input.onStepDone?.({
+        ...mergeRecord,
+        status: 'done',
+        completedAt: new Date().toISOString(),
+      })
+    } else {
+      await this.confirmPr(target, workspaceDir, input, prNumber, true)
     }
 
-    await this.confirmPr(target, workspaceDir, input, prNumber, true)
     return {
       status: 'merged',
       platform: 'github',
@@ -914,62 +1128,83 @@ export class ForgeChannel {
     target: Extract<ForgeTarget, { kind: 'gitea' }>,
     workspaceDir: string,
     repoCommonDir: string,
-    input: DeliverInput & {branchName:string, baseBranch:string},
+    input: DeliverInput & { branchName: string; baseBranch: string; opId: string; targetCommit: string },
   ): Promise<DeliverResult> {
     const repoSlug = `${target.owner}/${target.repo}`
     const login = this.readTeaLogins().find(item => item.url && stripTrailingSlash(item.url) === target.baseUrl)
     const selectLogin = login?.name ? ['--login', login.name] : ['--remote', input.remoteName ?? 'origin']
-    let via: 'tea' | 'gitea-rest' = 'tea'
-    let prNumber: number | undefined
-    let prUrl: string | undefined
-    input.beforeMutation?.()
-    const teaCreateRes = await this.runExec(
-      this.teaBin,
-      [
-        'pulls',
-        'create',
-        '--repo',
-        repoSlug,
-        ...selectLogin,
-        '--head',
-        input.branchName,
-        '--base',
-        input.baseBranch,
-        '--title',
-        input.title,
-        '--description',
-        input.body,
-      ],
-      workspaceDir,
-    )
+    const stepCtx = {
+      repoCommonDir,
+      branchName: input.branchName,
+      baseBranch: input.baseBranch,
+      targetCommit: input.targetCommit,
+      gitDeliveryMode: input.gitDeliveryMode,
+    }
+    const priorCreate = this.findMatchingStep(input.initialStepState, 'create_pr', stepCtx)
+    let via: 'tea' | 'gitea-rest' = priorCreate?.via === 'gitea-rest' ? 'gitea-rest' : 'tea'
+    let prNumber: number | undefined = priorCreate?.status === 'done' ? priorCreate.prNumber : undefined
+    let prUrl: string | undefined = priorCreate?.status === 'done' ? priorCreate.prUrl : undefined
 
-    if (teaCreateRes.ok) {
-      const parsed = extractPrFromText(`${teaCreateRes.stdout}\n${teaCreateRes.stderr}`)
-      prNumber = parsed.prNumber
-      prUrl = parsed.prUrl
-    } else {
-      const teaErr = teaCreateRes.stderr.trim() || teaCreateRes.stdout.trim()
-      if (/already exists/i.test(teaErr)) {
-        const recovered = await this.tryRecoverExistingPr(target, workspaceDir, input.branchName, input.baseBranch, input.expectedCommit)
-        if (recovered) {
-          prNumber = recovered.prNumber
-          prUrl = recovered.prUrl
+    if (priorCreate?.status !== 'done') {
+      if (priorCreate?.status === 'in_flight') {
+        const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
+        if (existing.state === 'uncertain') {
+          throw new Error(`核对已有 Gitea PR 失败: ${existing.reason}`)
+        }
+        if (existing.state === 'found') {
+          if (existing.headSha && existing.headSha !== input.targetCommit) {
+            throw new Error(`远端 PR #${existing.prNumber} 提交 (${existing.headSha}) 与当前提交 (${input.targetCommit}) 不一致`)
+          }
+          prNumber = existing.prNumber
+          prUrl = existing.prUrl
+          input.onStepDone?.({
+            ...priorCreate,
+            status: 'done',
+            prNumber,
+            ...(prUrl !== undefined ? { prUrl } : {}),
+            via,
+            completedAt: new Date().toISOString(),
+          })
         }
       }
-      if (!prNumber) {
-        if (teaCreateRes.code !== 'ENOENT' && !/no logins configured|not logged in/i.test(teaCreateRes.stderr)) {
-          throw new Error('tea 创建 PR 结果不明，请先核对远端')
-        }
+      if (prNumber === undefined) {
         input.beforeMutation?.()
-        via = 'gitea-rest'
-        try {
-          const restCreated = await this.createGiteaPrViaRest(target, input)
-          prNumber = restCreated.prNumber
-          prUrl = restCreated.prUrl
-        } catch (restError) {
-          const teaMsg = teaErr || String(teaCreateRes.code)
-          const restMsg = restError instanceof Error ? restError.message : String(restError)
-          if (/409|already exists/i.test(restMsg)) {
+        const createRecord: ForgeStepRecord = {
+          step: 'create_pr',
+          status: 'in_flight',
+          ...stepCtx,
+          opId: input.opId,
+          via: 'tea',
+          startedAt: new Date().toISOString(),
+        }
+        input.onStepStart?.(createRecord)
+        const teaCreateRes = await this.runExec(
+          this.teaBin,
+          [
+            'pulls',
+            'create',
+            '--repo',
+            repoSlug,
+            ...selectLogin,
+            '--head',
+            input.branchName,
+            '--base',
+            input.baseBranch,
+            '--title',
+            input.title,
+            '--description',
+            input.body,
+          ],
+          workspaceDir,
+        )
+
+        if (teaCreateRes.ok) {
+          const parsed = extractPrFromText(`${teaCreateRes.stdout}\n${teaCreateRes.stderr}`)
+          prNumber = parsed.prNumber
+          prUrl = parsed.prUrl
+        } else {
+          const teaErr = teaCreateRes.stderr.trim() || teaCreateRes.stdout.trim()
+          if (/already exists/i.test(teaErr)) {
             const recovered = await this.tryRecoverExistingPr(target, workspaceDir, input.branchName, input.baseBranch, input.expectedCommit)
             if (recovered) {
               prNumber = recovered.prNumber
@@ -977,13 +1212,51 @@ export class ForgeChannel {
             }
           }
           if (!prNumber) {
-            throw new Error(`Gitea PR 创建失败（tea: ${teaMsg}；REST 回退: ${restMsg}）`)
+            if (teaCreateRes.code !== 'ENOENT' && !/no logins configured|not logged in/i.test(teaCreateRes.stderr)) {
+              throw new Error('tea 创建 PR 结果不明，请先核对远端')
+            }
+            input.beforeMutation?.()
+            via = 'gitea-rest'
+            try {
+              const restCreated = await this.createGiteaPrViaRest(target, input)
+              prNumber = restCreated.prNumber
+              prUrl = restCreated.prUrl
+            } catch (restError) {
+              const teaMsg = teaErr || String(teaCreateRes.code)
+              const restMsg = restError instanceof Error ? restError.message : String(restError)
+              if (/409|already exists/i.test(restMsg)) {
+                const recovered = await this.tryRecoverExistingPr(target, workspaceDir, input.branchName, input.baseBranch, input.expectedCommit)
+                if (recovered) {
+                  prNumber = recovered.prNumber
+                  prUrl = recovered.prUrl
+                }
+              }
+              if (!prNumber) {
+                throw new Error(`Gitea PR 创建失败（tea: ${teaMsg}；REST 回退: ${restMsg}）`)
+              }
+            }
           }
         }
+        await this.confirmPr(target, workspaceDir, input, prNumber, false)
+        input.onStepDone?.({
+          ...createRecord,
+          status: 'done',
+          via,
+          ...(prNumber !== undefined ? { prNumber } : {}),
+          ...(prUrl !== undefined ? { prUrl } : {}),
+          completedAt: new Date().toISOString(),
+        })
       }
+    } else {
+      await this.confirmPr(target, workspaceDir, input, prNumber, false).catch(async err => {
+        const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
+        if (existing.state === 'found' && existing.merged && (!existing.headSha || existing.headSha === input.targetCommit)) {
+          return
+        }
+        throw err
+      })
     }
 
-    await this.confirmPr(target, workspaceDir, input, prNumber, false)
     if (input.gitDeliveryMode !== 'auto_merge_authorized') {
       return {
         status: 'pr_created',
@@ -1023,19 +1296,57 @@ export class ForgeChannel {
       throw new Error('Gitea PR 创建输出缺少 PR 编号，无法执行自动合并')
     }
 
-    input.beforeMutation?.()
-    if (via === 'tea') {
-      const teaMergeRes = await this.runExec(
-        this.teaBin,
-        ['pulls', 'merge', String(prNumber), '--repo', repoSlug, ...selectLogin, '--style', 'squash'],
-        workspaceDir,
-      )
-      if (!teaMergeRes.ok) throw new Error('tea 合并结果不明，请先核对远端')
+    const priorMerge = this.findMatchingStep(input.initialStepState, 'merge', stepCtx)
+    let alreadyMerged = priorMerge?.status === 'done'
+    if (!alreadyMerged && priorMerge?.status === 'in_flight') {
+      const existing = await this.findExistingPr(target, workspaceDir, input.branchName, input.baseBranch)
+      if (existing.state === 'uncertain') {
+        throw new Error(`核对 Gitea PR 合并状态失败: ${existing.reason}`)
+      }
+      if (existing.state === 'found' && existing.merged && (!existing.headSha || existing.headSha === input.targetCommit)) {
+        alreadyMerged = true
+        input.onStepDone?.({
+          ...priorMerge,
+          status: 'done',
+          prNumber,
+          ...(prUrl !== undefined ? { prUrl } : {}),
+          completedAt: new Date().toISOString(),
+        })
+      }
+    }
+    if (!alreadyMerged) {
+      input.beforeMutation?.()
+      const mergeRecord: ForgeStepRecord = {
+        step: 'merge',
+        status: 'in_flight',
+        ...stepCtx,
+        opId: input.opId,
+        via,
+        prNumber,
+        ...(prUrl !== undefined ? { prUrl } : {}),
+        startedAt: new Date().toISOString(),
+      }
+      input.onStepStart?.(mergeRecord)
+      if (via === 'tea') {
+        const teaMergeRes = await this.runExec(
+          this.teaBin,
+          ['pulls', 'merge', String(prNumber), '--repo', repoSlug, ...selectLogin, '--style', 'squash'],
+          workspaceDir,
+        )
+        if (!teaMergeRes.ok) throw new Error('tea 合并结果不明，请先核对远端')
+      } else {
+        await this.mergeGiteaPrViaRest(target, prNumber)
+      }
+      await this.confirmPr(target, workspaceDir, input, prNumber, true)
+      input.onStepDone?.({
+        ...mergeRecord,
+        status: 'done',
+        completedAt: new Date().toISOString(),
+      })
     } else {
-      await this.mergeGiteaPrViaRest(target, prNumber)
+      await this.confirmPr(target, workspaceDir, input, prNumber, true)
     }
 
-    await this.confirmPr(target, workspaceDir, input, prNumber, true)
     return {
       status: 'merged',
       platform: 'gitea',
@@ -1108,17 +1419,59 @@ export class ForgeChannel {
     const commit = this.workspaceManager.currentCommit(inspection.workspaceDir)
     if (!commit || (input.expectedCommit && input.expectedCommit !== commit)) throw new Error('当前提交与验收提交不匹配')
     if (this.workspaceManager.inspectWorktreeStatus(inspection.workspaceDir).dirty) throw new Error('交付前工作树已变化')
-    input.beforeMutation?.()
-    const pushRes = await this.runExec(
-      this.gitBin,
-      ['push', remoteName, commit + ':refs/heads/' + branchName],
-      inspection.workspaceDir,
-    )
-    if (!pushRes.ok) {
-      throw new Error(`推送分支 ${branchName} 至 ${remoteName} 失败: ${pushRes.stderr.trim() || pushRes.stdout.trim()}`)
+    const opId = input.opId?.trim() || `deliver:${branchName}:${commit.slice(0, 12)}`
+    const stepCtx = {
+      repoCommonDir: inspection.repoCommonDir,
+      branchName,
+      baseBranch,
+      targetCommit: commit,
+      gitDeliveryMode: input.gitDeliveryMode,
+    }
+    const priorPush = this.findMatchingStep(input.initialStepState, 'push', stepCtx)
+    let alreadyPushed = priorPush?.status === 'done'
+    if (!alreadyPushed && priorPush?.status === 'in_flight') {
+      const remoteBranch = await this.readRemoteBranchSha(inspection.workspaceDir, remoteName, branchName)
+      if (remoteBranch.state === 'uncertain') {
+        throw new Error(remoteBranch.reason)
+      }
+      if (remoteBranch.state === 'found') {
+        if (remoteBranch.sha !== commit) {
+          throw new Error(`远端分支 ${branchName} 提交 (${remoteBranch.sha}) 与当前验收提交 (${commit}) 不一致`)
+        }
+        alreadyPushed = true
+        input.onStepDone?.({
+          ...priorPush,
+          status: 'done',
+          completedAt: new Date().toISOString(),
+        })
+      }
+    }
+    if (!alreadyPushed) {
+      input.beforeMutation?.()
+      const pushRecord: ForgeStepRecord = {
+        step: 'push',
+        status: 'in_flight',
+        ...stepCtx,
+        opId,
+        startedAt: new Date().toISOString(),
+      }
+      input.onStepStart?.(pushRecord)
+      const pushRes = await this.runExec(
+        this.gitBin,
+        ['push', remoteName, commit + ':refs/heads/' + branchName],
+        inspection.workspaceDir,
+      )
+      if (!pushRes.ok) {
+        throw new Error(`推送分支 ${branchName} 至 ${remoteName} 失败: ${pushRes.stderr.trim() || pushRes.stdout.trim()}`)
+      }
+      input.onStepDone?.({
+        ...pushRecord,
+        status: 'done',
+        completedAt: new Date().toISOString(),
+      })
     }
 
-    const request = { ...input, branchName, baseBranch }
+    const request = { ...input, branchName, baseBranch, opId, targetCommit: commit }
     const result = target.kind === 'github'
       ? await this.deliverGitHub(target, inspection.workspaceDir, inspection.repoCommonDir, request)
       : await this.deliverGitea(target, inspection.workspaceDir, inspection.repoCommonDir, request)

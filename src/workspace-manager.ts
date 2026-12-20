@@ -923,8 +923,18 @@ export class WorkspaceManager {
     if (isNoWorkspace(workspaceDir)) {
       return { dirty: false, files: [], conflicts: [] }
     }
-    const output = this.execGit(['-C', workspaceDir, 'status', '--porcelain'])
+    const output = this.execGit(['-C', workspaceDir, 'status', '--porcelain', '--untracked-files=all'])
     return parsePorcelainStatus(output)
+  }
+
+  diffFilesBetween(workspaceDir: string, baseCommit: string, headCommit: string): readonly string[] {
+    const out = this.execGit(['-C', workspaceDir, 'diff', '--no-renames', '--name-only', '-z', `${baseCommit}..${headCommit}`])
+    return [...new Set(out.split('\0').filter(Boolean))].sort()
+  }
+
+  isAncestorCommit(workspaceDir: string, baseCommit: string, headCommit: string): boolean {
+    const res = this.tryExecGit(['-C', workspaceDir, 'merge-base', '--is-ancestor', baseCommit, headCommit])
+    return res.ok
   }
 }
 
@@ -954,6 +964,12 @@ async function defaultRunCommand(
   }
 }
 
+function assertValidVerifyCommand(cmd: unknown): asserts cmd is readonly string[] {
+  if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every(part => typeof part === 'string' && part.trim().length > 0)) {
+    throw new Error('项目验收命令配置无效')
+  }
+}
+
 function verificationCommands(
   options: WorkspaceLandingGateOptions, original: WorkspaceInspection, actual: WorkspaceInspection,
 ): readonly (readonly string[])[] {
@@ -973,11 +989,19 @@ function verificationCommands(
   }
   for (const [dir, group] of Object.entries(options.verification ?? {})) {
     if (keys.has(normalizeExistingOrResolved(dir))) {
-      if (!group.length) throw new Error('项目验收命令为空')
+      if (!Array.isArray(group) || !group.length) throw new Error('项目验收命令为空')
+      for (const cmd of group) assertValidVerifyCommand(cmd)
       commands.push(...group)
     }
   }
+  for (const cmd of commands) assertValidVerifyCommand(cmd)
   return commands
+}
+
+export function resolveVerificationCommands(
+  options: WorkspaceLandingGateOptions, original: WorkspaceInspection, actual: WorkspaceInspection,
+): readonly (readonly string[])[] {
+  return verificationCommands(options, original, actual)
 }
 
 export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions = {}): LandingGateCheck {
@@ -1004,10 +1028,13 @@ export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions 
         !== relative(inspection.topLevelDir ?? inspection.workspaceDir, inspection.workspaceDir)) {
       return { passed: false, summary: '验收目录与派单目录的仓库或相对路径不一致' }
     }
-    const requireClean = options.requireCleanWorktree ?? (ctx.accessMode === 'write')
+    const requireClean = ctx.requireCleanWorktree ?? options.requireCleanWorktree ?? (ctx.accessMode === 'write')
     const commit = inspection.isGitRepo ? manager.currentCommit(inspection.workspaceDir) : undefined
-    if (ctx.gitDeliveryMode !== 'local_only' && !commit) return { passed: false, summary: '缺少可核验的 Git 提交' }
+    if ((ctx.gitDeliveryMode !== 'local_only' || ctx.baseCommit !== undefined) && !commit) {
+      return { passed: false, summary: '缺少可核验的 Git 提交' }
+    }
     const evidence: unknown[] = []
+    let workspaceInspectionRecord: Record<string, unknown> | undefined
 
     if (inspection.isGitRepo) {
       if (
@@ -1038,42 +1065,121 @@ export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions 
           evidence: [{ kind: 'git_dirty', files: status.files }],
         }
       }
-      evidence.push({
+      if (ctx.baseCommit !== undefined) {
+        if (!commit || commit === ctx.baseCommit) {
+          return {
+            passed: false,
+            summary: '受管分支相对基线尚无新提交，请先提交本次改动再报验',
+            evidence: [{ kind: 'git_no_new_commit', baseCommit: ctx.baseCommit, commit: commit ?? null }],
+          }
+        }
+        if (!manager.isAncestorCommit(inspection.workspaceDir, ctx.baseCommit, commit)) {
+          return {
+            passed: false,
+            summary: `当前提交 ${commit} 不继承自基线提交 ${ctx.baseCommit}`,
+            evidence: [{ kind: 'git_base_mismatch', baseCommit: ctx.baseCommit, commit }],
+          }
+        }
+        const changedFiles = manager.diffFilesBetween(inspection.workspaceDir, ctx.baseCommit, commit)
+        if (changedFiles.length === 0) {
+          return {
+            passed: false,
+            summary: '新提交相对基线无实际文件差异（空提交），禁止进入复核',
+            evidence: [{ kind: 'git_empty_diff', baseCommit: ctx.baseCommit, commit }],
+          }
+        }
+      }
+      workspaceInspectionRecord = {
         kind: 'workspace_inspection',
         originalWorkspaceDir: original.workspaceDir,
         projectRoot: original.topLevelDir,
         commit,
+        ...(ctx.baseCommit ? { baseCommit: ctx.baseCommit } : {}),
         repoCommonDir: inspection.repoCommonDir,
         workspaceDir: inspection.workspaceDir,
         isLinkedWorktree: inspection.isLinkedWorktree ?? false,
         dirty: status.dirty,
-      })
+      }
+      evidence.push(workspaceInspectionRecord)
     }
 
-    const commands = verificationCommands(options, original, inspection)
+    let commands: readonly (readonly string[])[]
+    try {
+      commands = ctx.expectedVerifyCommands !== undefined
+        ? ctx.expectedVerifyCommands.map(cmd => {
+            assertValidVerifyCommand(cmd)
+            return [...cmd]
+          })
+        : verificationCommands(options, original, inspection)
+    } catch (error) {
+      return {
+        passed: false,
+        summary: error instanceof Error ? error.message : String(error),
+        evidence,
+      }
+    }
+    const testsConfigured = commands.length > 0
+    const verifyCommands: {
+      readonly command: readonly string[]
+      readonly cwd: string
+      readonly exitCode: number
+      readonly stdout: string
+      readonly stderr: string
+      readonly truncated: boolean
+    }[] = []
     for (const command of commands) {
-      const result = await runCommand(command, inspection.workspaceDir, timeoutMs)
-      evidence.push({
-        kind: 'verify_command',
-        cwd: inspection.workspaceDir,
+      let result: CommandRunResult
+      try {
+        result = await runCommand(command, inspection.workspaceDir, timeoutMs)
+      } catch (error) {
+        return {
+          passed: false,
+          summary: `验收命令配置或执行异常 (${command.join(' ')}): ${error instanceof Error ? error.message : String(error)}`,
+          evidence,
+          testsConfigured,
+          verifyCommands,
+          ...(workspaceInspectionRecord ? { workspaceInspection: workspaceInspectionRecord } : {}),
+        }
+      }
+      const truncated = result.stdout.length > 2000 || result.stderr.length > 2000
+      const rec = {
         command: [...command],
+        cwd: inspection.workspaceDir,
         exitCode: result.exitCode,
         stdout: result.stdout.slice(0, 2000),
         stderr: result.stderr.slice(0, 2000),
+        truncated,
+      }
+      verifyCommands.push(rec)
+      evidence.push({
+        kind: 'verify_command',
+        ...rec,
       })
       if (result.exitCode !== 0) {
         return {
           passed: false,
           summary: `验收命令执行失败 (${command.join(' ')}): exit ${result.exitCode}`,
           evidence,
+          testsConfigured,
+          expectedVerifyCommands: commands,
+          verifyCommands,
+          ...(workspaceInspectionRecord ? { workspaceInspection: workspaceInspectionRecord } : {}),
         }
       }
     }
 
-    if (inspection.isGitRepo && commands.length) {
+    if (inspection.isGitRepo && (commands.length > 0 || requireClean)) {
       const latest = manager.inspectWorktreeStatus(inspection.workspaceDir)
       if ((requireClean && latest.dirty) || latest.conflicts.length || manager.currentCommit(inspection.workspaceDir) !== commit) {
-        return { passed: false, summary: '验收期间 Git 提交或工作树状态已变化', evidence }
+        return {
+          passed: false,
+          summary: '验收期间 Git 提交或工作树状态已变化',
+          evidence,
+          testsConfigured,
+          expectedVerifyCommands: commands,
+          verifyCommands,
+          ...(workspaceInspectionRecord ? { workspaceInspection: workspaceInspectionRecord } : {}),
+        }
       }
     }
     return {
@@ -1081,6 +1187,10 @@ export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions 
       ...(commit ? { verifiedCommit: commit } : {}),
       summary: '工作区一致性与验收检查通过',
       evidence,
+      testsConfigured,
+      expectedVerifyCommands: commands,
+      verifyCommands,
+      ...(workspaceInspectionRecord ? { workspaceInspection: workspaceInspectionRecord } : {}),
     }
   }
 }

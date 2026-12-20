@@ -149,6 +149,7 @@ export class AgyAppAdapter implements HostWorkerAdapter {
       canCollectMissedResult: false,
       supportsAttentionBridge: false,
       isolation: 'app_policy',
+      canEnforceReadOnly: false,
     }
   }
 
