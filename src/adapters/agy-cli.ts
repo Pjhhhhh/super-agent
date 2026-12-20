@@ -255,7 +255,7 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
     '[执行纪律]',
     '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
     '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
-    `- 请通过已挂载的 super-agent-worker MCP 工具（sa_worker_progress、sa_worker_attention、sa_worker_report）向 ${ctx.workerMcpUrl} 上报进展与完工结论。`,
+    `- 请通过已挂载的 super-agent-worker MCP 工具（sa_worker_progress、sa_worker_attention、sa_worker_read_snapshot、sa_worker_report）向 ${ctx.workerMcpUrl} 上报进展与完工结论。`,
     '',
     '[工作区边界]',
     workspaceSection,
@@ -304,7 +304,7 @@ function selectPermissionOutcome(
 
 const READ_ONLY_KINDS = new Set(['read', 'search', 'fetch'])
 const WRITE_OR_EXEC_PATTERN = /(write|edit|delete|remove|create|patch|apply|exec|shell|bash|command|terminal|run_|mkdir|touch|chmod|chown|mv|rm)/i
-const WORKER_TOOL_PATTERN = /(super-agent-worker|sa_worker_progress|sa_worker_attention|sa_worker_report)/i
+const WORKER_TOOL_PATTERN = /(super-agent-worker|sa_worker_progress|sa_worker_attention|sa_worker_read_snapshot|sa_worker_report)/i
 
 function firstNonEmptyString(...candidates: readonly unknown[]): string {
   for (const candidate of candidates) {
@@ -315,7 +315,7 @@ function firstNonEmptyString(...candidates: readonly unknown[]): string {
   return ''
 }
 
-function isReadOnlyPermissionAllowed(params: Record<string, unknown>): boolean {
+export function isReadOnlyPermissionAllowed(params: Record<string, unknown>): boolean {
   const toolCall = asRecord(params.toolCall)
   const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
   const title = typeof toolCall.title === 'string' ? toolCall.title : ''

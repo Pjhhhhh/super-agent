@@ -9,7 +9,7 @@ import { AgyCliAdapter, type AgyCliAsyncError } from './adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest, type CodexApprovalBridgeDecision } from './adapters/codex-app-server.ts'
 import { WorkspaceManager, createWorkspaceLandingGate } from './workspace-manager.ts'
-import { ForgeChannel, type DeliverResult } from './forge-channel.ts'
+import { ForgeChannel, type DeliverResult, type ForgeStepRecord } from './forge-channel.ts'
 import { parseAutoReviewInputFields } from './auto-review.ts'
 import { collectCodexResult } from './codex-result.ts'
 import { parseDeliveryProof, type DeliveryProof } from './delivery-ledger.ts'
@@ -525,6 +525,20 @@ const WORKER_TOOLS = [
     },
   },
   {
+    name: 'sa_worker_read_snapshot',
+    description: '受限只读分页读取当前自动复核盲审快照',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['ref'],
+      properties: {
+        ref: { type: 'string' },
+        offset: { type: 'integer', minimum: 0 },
+        limit: { type: 'integer', minimum: 1, maximum: 50 },
+      },
+    },
+  },
+  {
     name: 'sa_worker_report',
     description: '提交当前执行代次的结构化完工报告触发有序静默与门禁验收',
     annotations: { destructiveHint: false, openWorldHint: false },
@@ -948,14 +962,34 @@ export class CoordinatorServer {
       landingGate: async ctx => {
         if (ctx.accessMode === 'live_read') return { passed: true, satisfied: ['只读任务无需工作区交付'] }
         const remote = ctx.gitDeliveryMode !== 'local_only' && !ctx.skipRemoteDelivery
+        const deliveryKey = ctx.assignmentId + ':' + ctx.generation
+        const existingResult = remote
+          ? this.domain.store.getDoc<DeliverResult>('forge_result', deliveryKey)
+          : undefined
+        const existingRequested = remote
+          ? this.domain.store.getDoc<{ readonly commit?: string; readonly ticketId?: string; readonly verificationEvidence?: readonly unknown[] }>('forge_requested', deliveryKey)
+          : undefined
+        const existingSteps = remote
+          ? (this.domain.store.getDoc<readonly ForgeStepRecord[]>('forge_steps', deliveryKey) ?? [])
+          : []
+        if (
+          remote
+          && existingResult
+          && existingResult.pushed
+          && existingResult.prCreated
+          && existingResult.prNumber
+          && (ctx.gitDeliveryMode !== 'auto_merge_authorized' || existingResult.merged)
+        ) {
+          return {
+            passed: true,
+            verifiedCommit: existingResult.verifiedCommit ?? existingRequested?.commit,
+            summary: existingResult.summary,
+            evidence: [...(existingRequested?.verificationEvidence ?? []), existingResult],
+          }
+        }
         const requireClean = ctx.requireCleanWorktree ?? remote
         const verify = createWorkspaceLandingGate({ workspaceManager: workspaces, requireCleanWorktree: requireClean,
           verification: settings.verification, originalWorkspaceDir: this.domain.store.getTicketIndex(ctx.ticketId)?.workspaceDir })
-        const checked = await verify(ctx)
-        if (!checked.passed || !remote) return checked
-        const combinedEvidence = [...ctx.evidence, ...(checked.evidence ?? [])]
-        if (ctx.accessMode !== 'write' || !combinedEvidence.length) return {passed:false,summary:'远端交付需要写入授权和验收证据'}
-        if (!checked.verifiedCommit) return {passed:false,summary:'缺少验收提交'}
         const current = () => {
           const row = this.domain.store.getTicketIndex(ctx.ticketId)
           if (!row || row.status !== 'verifying' || row.activeAssignmentId !== ctx.assignmentId || row.stopTarget
@@ -964,41 +998,141 @@ export class CoordinatorServer {
               || !this.domain.dependenciesCurrent(ctx.ticketId)) throw new Error('验收已过期或原事件已撤回，跳过远端交付')
           return row
         }
-        const ticket = current()
-        const deliveryKey = ctx.assignmentId + ':' + ctx.generation
-        const existingResult = this.domain.store.getDoc<DeliverResult>('forge_result', deliveryKey)
-        if (existingResult && existingResult.pushed && existingResult.prCreated && existingResult.prNumber
-            && (ctx.gitDeliveryMode !== 'auto_merge_authorized' || existingResult.merged)) {
-          return { passed: true, summary: existingResult.summary, evidence: [...(checked.evidence ?? []), existingResult] }
-        }
-        try {
-          if (this.domain.store.getDoc('forge_requested', deliveryKey)) {
+        const resumeFromRemoteEvidence = Boolean(remote && (existingRequested || existingSteps.length > 0))
+        let checked: Awaited<ReturnType<typeof verify>>
+        if (resumeFromRemoteEvidence) {
+          const frozenCommit = existingRequested?.commit ?? existingSteps[0]?.targetCommit
+          const ticketForCheck = current()
+          if (ctx.accessMode !== 'write') return { passed: false, summary: '远端交付需要写入授权' }
+          if (!frozenCommit) return { passed: false, needsReconcile: true, summary: '既有远端交付记录缺少验收提交，请核对', missing: ['缺少验收提交'] }
+          checked = {
+            passed: true,
+            verifiedCommit: frozenCommit,
+            evidence: existingRequested?.verificationEvidence ?? [],
+          }
+          try {
             const reconciled = await forge.reconcileExistingDelivery({
               workspaceDir: ctx.workspaceDir,
               gitDeliveryMode: ctx.gitDeliveryMode,
-              expectedCommit: checked.verifiedCommit,
+              expectedCommit: frozenCommit,
+              ...(existingSteps.length > 0 ? { steps: existingSteps } : {}),
             })
             if (reconciled.found && reconciled.result) {
               this.domain.store.saveDoc('forge_result', deliveryKey, reconciled.result)
-              return { passed: true, summary: reconciled.result.summary, evidence: [...(checked.evidence ?? []), reconciled.result] }
+              return { passed: true, verifiedCommit: frozenCommit, summary: reconciled.result.summary, evidence: [...(checked.evidence ?? []), reconciled.result] }
             }
             if (reconciled.uncertain !== false) {
               const reason = reconciled.reason ?? '远端交付状态未确认，需人工核对后决定'
               return { passed: false, needsReconcile: true, summary: reason, missing: [reason] }
             }
+            const nextSteps = [...existingSteps]
+            const upsertStep = (rec: ForgeStepRecord) => {
+              const idx = nextSteps.findIndex(s => s.step === rec.step && s.targetCommit === rec.targetCommit)
+              if (idx >= 0) nextSteps[idx] = rec
+              else nextSteps.push(rec)
+              this.domain.store.saveDoc('forge_steps', deliveryKey, nextSteps)
+            }
+            if (reconciled.stage === 'pushed' || reconciled.stage === 'pr_created') {
+              const insp = workspaces.inspectWorkspace(ctx.workspaceDir)
+              upsertStep({
+                step: 'push',
+                status: 'done',
+                repoCommonDir: insp.repoCommonDir,
+                branchName: reconciled.branchName ?? '',
+                baseBranch: reconciled.baseBranch ?? '',
+                targetCommit: frozenCommit,
+                opId: deliveryKey,
+                gitDeliveryMode: ctx.gitDeliveryMode,
+                startedAt: new Date().toISOString(),
+                completedAt: new Date().toISOString(),
+              })
+            }
+            if (reconciled.stage === 'pr_created' && reconciled.prNumber !== undefined) {
+              const insp = workspaces.inspectWorkspace(ctx.workspaceDir)
+              upsertStep({
+                step: 'create_pr',
+                status: 'done',
+                repoCommonDir: insp.repoCommonDir,
+                branchName: reconciled.branchName ?? '',
+                baseBranch: reconciled.baseBranch ?? '',
+                targetCommit: frozenCommit,
+                opId: deliveryKey,
+                gitDeliveryMode: ctx.gitDeliveryMode,
+                prNumber: reconciled.prNumber,
+                ...(reconciled.prUrl ? { prUrl: reconciled.prUrl } : {}),
+                startedAt: new Date().toISOString(),
+                completedAt: new Date().toISOString(),
+              })
+            }
+            const result = await forge.deliver({
+              workspaceDir: ctx.workspaceDir,
+              title: ticketForCheck.title,
+              gitDeliveryMode: ctx.gitDeliveryMode,
+              body: ctx.summary,
+              expectedCommit: frozenCommit,
+              opId: deliveryKey,
+              initialStepState: nextSteps,
+              onStepStart: upsertStep,
+              onStepDone: upsertStep,
+              beforeMutation: () => {
+                current()
+                this.domain.store.saveDoc('forge_requested', deliveryKey, {
+                  commit: frozenCommit,
+                  ticketId: ticketForCheck.id,
+                  verificationEvidence: checked.evidence ?? [],
+                })
+              },
+            })
+            this.domain.store.saveDoc('forge_result', deliveryKey, result)
+            if (!result.pushed || !result.prCreated || !result.prNumber ||
+                (ctx.gitDeliveryMode === 'auto_merge_authorized' && !result.merged)) {
+              return { passed: false, needsReconcile: true, summary: '远端交付结果不完整，请核对', missing: ['远端交付结果不完整'] }
+            }
+            return { passed: true, verifiedCommit: frozenCommit, summary: result.summary, evidence: [...(checked.evidence ?? []), result] }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            return { passed: false, needsReconcile: true, summary: msg, missing: [msg] }
           }
-          const result = await forge.deliver({ workspaceDir: ctx.workspaceDir, title: ticket.title,
-            gitDeliveryMode: ctx.gitDeliveryMode, body: ctx.summary, expectedCommit: checked.verifiedCommit,
+        }
+        checked = await verify(ctx)
+        if (!checked.passed || !remote) return checked
+        const combinedEvidence = [...ctx.evidence, ...(checked.evidence ?? [])]
+        if (ctx.accessMode !== 'write' || !combinedEvidence.length) return {passed:false,summary:'远端交付需要写入授权和验收证据'}
+        if (!checked.verifiedCommit) return {passed:false,summary:'缺少验收提交'}
+        const ticket = current()
+        try {
+          const nextSteps = [...existingSteps]
+          const upsertStep = (rec: ForgeStepRecord) => {
+            const idx = nextSteps.findIndex(s => s.step === rec.step && s.targetCommit === rec.targetCommit)
+            if (idx >= 0) nextSteps[idx] = rec
+            else nextSteps.push(rec)
+            this.domain.store.saveDoc('forge_steps', deliveryKey, nextSteps)
+          }
+          const result = await forge.deliver({
+            workspaceDir: ctx.workspaceDir,
+            title: ticket.title,
+            gitDeliveryMode: ctx.gitDeliveryMode,
+            body: ctx.summary,
+            expectedCommit: checked.verifiedCommit,
+            opId: deliveryKey,
+            initialStepState: nextSteps,
+            onStepStart: upsertStep,
+            onStepDone: upsertStep,
             beforeMutation: () => {
               current()
-              this.domain.store.saveDoc('forge_requested', deliveryKey, {commit:checked.verifiedCommit, ticketId:ticket.id})
-            } })
+              this.domain.store.saveDoc('forge_requested', deliveryKey, {
+                commit: checked.verifiedCommit,
+                ticketId: ticket.id,
+                verificationEvidence: checked.evidence ?? [],
+              })
+            },
+          })
           this.domain.store.saveDoc('forge_result', deliveryKey, result)
           if (!result.pushed || !result.prCreated || !result.prNumber ||
               (ctx.gitDeliveryMode === 'auto_merge_authorized' && !result.merged)) {
             return { passed: false, needsReconcile: true, summary: '远端交付结果不完整，请核对', missing: ['远端交付结果不完整'] }
           }
-          return {passed:true, summary:result.summary, evidence:[...(checked.evidence ?? []), result]}
+          return {passed:true, verifiedCommit: checked.verifiedCommit, summary:result.summary, evidence:[...(checked.evidence ?? []), result]}
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error)
           if (this.domain.store.getDoc('forge_requested', deliveryKey)) {
@@ -4733,6 +4867,33 @@ export class CoordinatorServer {
         this.notifyChange('worker.attention', { ...record, ticket: attentionTicket })
         this.notifyAttentionDesktop(record, attentionTicket)
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(record) }], structuredContent: record }))
+        return
+      }
+
+      if (toolName === 'sa_worker_read_snapshot') {
+        const ref = typeof args.ref === 'string' ? args.ref.trim() : ''
+        if (!ref) throw new Error('sa_worker_read_snapshot 需要提供非空 ref')
+        let offset = 0
+        if (args.offset !== undefined) {
+          if (typeof args.offset !== 'number' || !Number.isSafeInteger(args.offset) || args.offset < 0) {
+            throw new Error('sa_worker_read_snapshot.offset 必须为非负整数')
+          }
+          offset = args.offset
+        }
+        let limit = 1
+        if (args.limit !== undefined) {
+          if (typeof args.limit !== 'number' || !Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 50) {
+            throw new Error('sa_worker_read_snapshot.limit 必须为 1 到 50 之间的整数')
+          }
+          limit = args.limit
+        }
+        const page = this.domain.readForWorker(tokenRecord.ticketId, ref, {
+          offset,
+          limit,
+          assignmentId: tokenRecord.assignmentId,
+          generation: tokenRecord.generation,
+        })
+        sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(page) }], structuredContent: page }))
         return
       }
 

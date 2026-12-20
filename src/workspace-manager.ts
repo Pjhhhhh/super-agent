@@ -964,6 +964,12 @@ async function defaultRunCommand(
   }
 }
 
+function assertValidVerifyCommand(cmd: unknown): asserts cmd is readonly string[] {
+  if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every(part => typeof part === 'string' && part.trim().length > 0)) {
+    throw new Error('项目验收命令配置无效')
+  }
+}
+
 function verificationCommands(
   options: WorkspaceLandingGateOptions, original: WorkspaceInspection, actual: WorkspaceInspection,
 ): readonly (readonly string[])[] {
@@ -984,19 +990,11 @@ function verificationCommands(
   for (const [dir, group] of Object.entries(options.verification ?? {})) {
     if (keys.has(normalizeExistingOrResolved(dir))) {
       if (!Array.isArray(group) || !group.length) throw new Error('项目验收命令为空')
-      for (const cmd of group) {
-        if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every(part => typeof part === 'string' && part.trim().length > 0)) {
-          throw new Error('项目验收命令配置无效')
-        }
-      }
+      for (const cmd of group) assertValidVerifyCommand(cmd)
       commands.push(...group)
     }
   }
-  for (const cmd of commands) {
-    if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every(part => typeof part === 'string' && part.trim().length > 0)) {
-      throw new Error('项目验收命令配置无效')
-    }
-  }
+  for (const cmd of commands) assertValidVerifyCommand(cmd)
   return commands
 }
 
@@ -1109,9 +1107,7 @@ export function createWorkspaceLandingGate(options: WorkspaceLandingGateOptions 
     try {
       commands = ctx.expectedVerifyCommands !== undefined
         ? ctx.expectedVerifyCommands.map(cmd => {
-            if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every(part => typeof part === 'string' && part.trim().length > 0)) {
-              throw new Error('项目验收命令配置无效')
-            }
+            assertValidVerifyCommand(cmd)
             return [...cmd]
           })
         : verificationCommands(options, original, inspection)

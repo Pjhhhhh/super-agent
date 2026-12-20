@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile as execFileCb, execFileSync, spawn } from 'node:child_process'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -40,8 +41,9 @@ import {
   type RoleModel,
   type WorkerHandle,
 } from '../src/contracts.ts'
+import { isReadOnlyPermissionAllowed } from '../src/adapters/agy-cli.ts'
 import { Domain } from '../src/domain.ts'
-import type { DeliverInput, DeliverResult, ForgeChannel } from '../src/forge-channel.ts'
+import { ForgeChannel, type DeliverInput, type DeliverResult } from '../src/forge-channel.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { ensurePaths, resolvePaths, saveAutoRoutePolicyFile } from '../src/paths.ts'
@@ -145,6 +147,7 @@ class FakeForge implements Pick<ForgeChannel, 'deliver' | 'reconcileExistingDeli
   mode: 'ok' | 'crash_after_before_mutation' = 'ok'
   reconcileMode: 'found' | 'not_executed' | 'uncertain' = 'found'
   lastResult: DeliverResult | null = null
+  onBeforeReturn?: () => void
 
   async deliver(input: DeliverInput): Promise<DeliverResult> {
     this.deliverCount++
@@ -165,6 +168,7 @@ class FakeForge implements Pick<ForgeChannel, 'deliver' | 'reconcileExistingDeli
     if (this.mode === 'crash_after_before_mutation') {
       throw new Error('模拟远端已受理但本地写回执前进程中断')
     }
+    this.onBeforeReturn?.()
     return result
   }
 
@@ -754,16 +758,31 @@ test('P1-2 预审门禁、跨池模型隔离、盲审只读工作树校验与多
       assert.equal(r1Launch.ctx.instructions.includes('SECRET-DEV-SUMMARY-MUST-NOT-LEAK-TO-REVIEWER'), false)
 
       const r0Token = readWorkerToken(server1, r0.id, r0.assignmentId!, r0.generation)
-      const okSnapRes = await fetch(`http://127.0.0.1:${port1}/worker/snapshot?ref=${encodeURIComponent(batch.snapshotId)}&offset=0&limit=1`, {
-        headers: { Authorization: `Bearer ${r0Token}` },
+      const listToolsRes = await fetch(`http://127.0.0.1:${port1}/mcp/worker`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${r0Token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1001, method: 'tools/list' }),
       })
-      assert.equal(okSnapRes.status, 200)
+      const listToolsJson = await listToolsRes.json() as { result?: { tools?: { name: string }[] } }
+      assert.ok(listToolsJson.result?.tools?.some(t => t.name === 'sa_worker_read_snapshot'))
+      const okSnapRes = await callWorkerMcp(port1, r0Token, 'sa_worker_read_snapshot', {
+        ref: batch.snapshotId,
+        offset: 0,
+        limit: 1,
+      })
+      assert.equal(okSnapRes.error, undefined)
       for (const forbiddenRef of [`ticket:${dev!.id}`, `review-batch:${batchKey}`, `report:fake`]) {
-        const deniedRes = await fetch(`http://127.0.0.1:${port1}/worker/snapshot?ref=${encodeURIComponent(forbiddenRef)}`, {
-          headers: { Authorization: `Bearer ${r0Token}` },
-        })
-        assert.equal(deniedRes.status, 403, `盲审 Worker 读取接口必须拒绝 ${forbiddenRef}`)
+        const deniedRes = await callWorkerMcp(port1, r0Token, 'sa_worker_read_snapshot', { ref: forbiddenRef })
+        assert.ok(deniedRes.error, `盲审 Worker MCP 读取接口必须拒绝 ${forbiddenRef}`)
       }
+      assert.equal(
+        isReadOnlyPermissionAllowed({ toolCall: { kind: 'other', name: 'sa_worker_read_snapshot', title: 'super-agent-worker/sa_worker_read_snapshot' } }),
+        true,
+      )
+      assert.equal(
+        isReadOnlyPermissionAllowed({ toolCall: { kind: 'edit', name: 'write_file', title: 'write_file' } }),
+        false,
+      )
 
       assert.throws(() => server1.domain.spawnChildTicket({
         opId: 'normal-child-escape-verifying',
@@ -1381,7 +1400,9 @@ test('P1-4 自动返修四轮上限与第4轮通过交付、暂停接管取消�
           assert.equal(attMeta.reasonCode, 'round_exhausted')
           assert.equal(attMeta.reworksUsed, 3)
 
-          assert.throws(() => server.domain.control({ opId: 'bad-direct-resume', id: dev!.id, action: 'resume' }), /sa_resolve_attention/)
+          const keptPausedRes = server.domain.control({ opId: 'resume-while-att-pending', id: dev!.id, action: 'resume' })
+          assert.equal(keptPausedRes.status, 'paused', 'settled + attention 待决时 resume 应保持等待人工决议且不恢复开发执行')
+          assert.equal(server.domain.store.getAttention(attId)?.status, 'pending')
           assert.throws(() => server.domain.resolveAttention({
             opId: 'bad-approve-no-reply',
             attentionId: attId,
@@ -2007,14 +2028,18 @@ test('P1-6 P0/P1 安全与生命周期回归：needsReconcile、重放防覆盖�
       const s2r1Token = readWorkerToken(server, s2r1.id, s2r1.assignmentId!, s2r1.generation)
 
       for (let p = 1; p < snap2.diffPages.length; p++) {
-        const pageRes0 = await fetch(`http://127.0.0.1:${port}/worker/snapshot?ref=${encodeURIComponent(b2.snapshotId)}&offset=${p}&limit=1`, {
-          headers: { Authorization: `Bearer ${s2r0Token}` },
+        const pageRes0 = await callWorkerMcp(port, s2r0Token, 'sa_worker_read_snapshot', {
+          ref: b2.snapshotId,
+          offset: p,
+          limit: 1,
         })
-        assert.equal(pageRes0.status, 200)
-        const pageRes1 = await fetch(`http://127.0.0.1:${port}/worker/snapshot?ref=${encodeURIComponent(b2.snapshotId)}&offset=${p}&limit=1`, {
-          headers: { Authorization: `Bearer ${s2r1Token}` },
+        assert.equal(pageRes0.error, undefined)
+        const pageRes1 = await callWorkerMcp(port, s2r1Token, 'sa_worker_read_snapshot', {
+          ref: b2.snapshotId,
+          offset: p,
+          limit: 1,
         })
-        assert.equal(pageRes1.status, 200)
+        assert.equal(pageRes1.error, undefined)
       }
       codex.markExited(s2r0.assignmentId!)
       agy.markExited(s2r1.assignmentId!)
@@ -2457,6 +2482,569 @@ test('P1-7 补齐第 7 节边界：needsReconcile、取消保护、未读全分�
       assert.match(unreadAtt.reason, /尚未读完全部分页/)
     } finally {
       await sT.stop()
+    }
+  })
+})
+
+test('P1-8 二审补修全量回归：全子态暂停恢复、全员停止、断裂账本、伪造证据锚点、显式只读门禁、换代句柄回收与真实 ForgeChannel 分步恢复', async () => {
+  await withTempDir(async dir => {
+    const repoEv = initGitRepo(join(dir, 'repo-p1-8-ev'), {
+      'src/app.ts': 'export const ok = 1\nexport const val = 2\n',
+    })
+    const homeEv = join(dir, 'home-p1-8-ev')
+    const agyEv = new RecordingAdapter('agy-cli')
+    const codexEv = new RecordingAdapter('codex-app-server')
+    const sEv = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: homeEv }),
+      settings: makeP1Settings({ maxWorkers: 4 }),
+      adapters: { 'agy-cli': agyEv, 'codex-app-server': codexEv },
+      port: 0,
+      watchdogIntervalMs: null,
+    })
+    const portEv = await sEv.start()
+    try {
+      const [dEv] = sEv.domain.submit({
+        opId: 'p1-8-evidence-mismatch',
+        workspace: repoEv,
+        message: '伪造证据锚点拒绝',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-ev' },
+        tasks: [{ title: '伪造证据锚点', instructions: '修改 src/app.ts', mode: 'write', role: 'worker', autoReview: true }],
+      })
+      await sEv.runDispatchTick()
+      const rEv = sEv.domain.get(dEv!.id)!
+      const wtEv = sEv.domain.store.getDoc<AllocatedWorktree>('worktree', dEv!.id)!
+      commitFile(wtEv.worktreePath, 'src/app.ts', 'export const ok = 2\nexport const val = 2\n', 'feat: update app')
+      agyEv.markExited(rEv.assignmentId!)
+      await sEv.domain.verifyAndComplete(dEv!.id, {
+        assignmentId: rEv.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '提交修改',
+        accepted: true,
+      }, { 'agy-cli': agyEv, 'codex-app-server': codexEv })
+      await sEv.runDispatchTick()
+      const bEvKey = buildAutoReviewBatchKey(dEv!.id, 1, 1)
+      const bEv = sEv.domain.store.getDoc<ReviewBatchDoc>('review_batch', reviewBatchDocId(bEvKey))!
+      const snapEv = sEv.domain.store.getDoc<ReviewInputSnapshot>('review_snapshot', bEv.snapshotId)!
+      const evR0 = sEv.domain.get(bEv.requiredReviewerTicketIds[0]!)!
+      agyEv.markExited(evR0.assignmentId!)
+      const badEvRep = await callWorkerMcp(portEv, readWorkerToken(sEv, evR0.id, evR0.assignmentId!, evR0.generation), 'sa_worker_report', {
+        summary: '试图引用不存在行号',
+        accepted: true,
+        requirementsVersion: 1,
+        reviewVerdict: buildValidReviewVerdict(bEv, snapEv, {
+          evidence: [
+            { anchor: 'missing.ts:900-901', side: 'new', claim: '不存在的文件行号', sourceRef: 'git:file:src/app.ts' },
+            { anchor: 'src/app.ts', claim: '检查工作树', sourceRef: 'workspace:inspection' },
+          ],
+        }),
+      })
+      assert.equal(badEvRep.error, undefined)
+      const bEvAfter = sEv.domain.store.getDoc<ReviewBatchDoc>('review_batch', bEv.id)!
+      assert.equal(Object.keys(bEvAfter.validResultsByReviewer).length, 0, '伪造锚点不得计入有效票')
+      const attEv = sEv.domain.store.getDoc<AutoReviewAttentionMetaDoc>('auto_review_attention_meta', autoReviewAttentionId(bEvKey))!
+      assert.equal(attEv.reasonCode, 'missing_evidence')
+      assert.match(attEv.reason, /不匹配|不存在|超出/)
+
+      const pausedWhileAtt = sEv.domain.control({ opId: 'pause-preserve-att', id: dEv!.id, action: 'pause' })
+      assert.equal(pausedWhileAtt.status, 'paused')
+      assert.equal(sEv.domain.store.getAttention(attEv.attentionId)?.status, 'pending', 'pause 不得销毁未决 auto-review-attention')
+      const resumedAtt = sEv.domain.control({ opId: 'resume-keep-att', id: dEv!.id, action: 'resume' })
+      assert.equal(resumedAtt.status, 'paused')
+      assert.equal(sEv.domain.store.getAttention(attEv.attentionId)?.status, 'pending')
+
+      const oldDevHandleBefore = sEv.domain.store.getWorkerHandle(rEv.assignmentId!)!
+      const oldDevTokenPath = join(sEv.paths.workerTokenDir, `${dEv!.id}-${oldDevHandleBefore.assignmentId}-g${oldDevHandleBefore.generation}.token`)
+      const approved = sEv.domain.resolveAttention({
+        opId: 'approve-with-reply-p1-8',
+        attentionId: attEv.attentionId,
+        allow: true,
+        reply: '按新要求补充测试并重新提交',
+        callerChannel: { surface: 'agy-cli', clientSessionId: 'win-ev' },
+        expectedRevision: sEv.domain.store.foregroundRevision(dEv!.id),
+      })
+      assert.equal(approved.status, 'queued')
+      const oldDevHandleAfter = sEv.domain.store.getWorkerHandle(oldDevHandleBefore.assignmentId)!
+      assert.equal(oldDevHandleAfter.status, 'stopped')
+      assert.ok(oldDevHandleAfter.endedAt)
+      assert.equal(existsSync(oldDevTokenPath), false, 'resolveAttention(allow=true) 换代后必须回收旧代 Worker Token')
+    } finally {
+      await sEv.stop()
+    }
+
+    const repoRo = initGitRepo(join(dir, 'repo-p1-8-ro'))
+    const roUnknownAdapter: HostWorkerAdapter = {
+      adapter: 'agy-cli',
+      capabilities: {
+        canSteerInFlight: false,
+        canDeliverWhenIdle: true,
+        canStopHard: true,
+        canResume: true,
+        canCollectMissedResult: true,
+        supportsAttentionBridge: true,
+        isolation: 'process_group',
+      },
+      startAssignment: async () => { throw new Error('不应启动未显式声明 canEnforceReadOnly 的适配器') },
+      deliverInput: async () => ({ accepted: false, attemptId: 'none' }),
+      requestStop: async () => {},
+      confirmQuiescence: async () => ({ quiescent: true, unknown: false }),
+    }
+    const devAgyRo = new RecordingAdapter('agy-cli')
+    const sRo = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home-p1-8-ro') }),
+      settings: makeP1Settings({ maxWorkers: 4 }),
+      adapters: { 'agy-cli': devAgyRo },
+      port: 0,
+      watchdogIntervalMs: null,
+    })
+    await sRo.start()
+    try {
+      const [dRo] = sRo.domain.submit({
+        opId: 'p1-8-undefined-ro',
+        workspace: repoRo,
+        message: '未显式声明 canEnforceReadOnly 拒启',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-ro' },
+        tasks: [{ title: '缺只读声明拒启', instructions: '改代码', mode: 'write', role: 'worker', autoReview: true }],
+      })
+      await sRo.runDispatchTick()
+      const rRo = sRo.domain.get(dRo!.id)!
+      const wtRo = sRo.domain.store.getDoc<AllocatedWorktree>('worktree', dRo!.id)!
+      commitFile(wtRo.worktreePath, 'src/app.ts', 'export const roCheck = true\n', 'feat: ro check')
+      devAgyRo.markExited(rRo.assignmentId!)
+      await sRo.domain.verifyAndComplete(dRo!.id, {
+        assignmentId: rRo.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '提交',
+        accepted: true,
+      }, { 'agy-cli': devAgyRo })
+      await sRo.domain.dispatchLaunches({ 'agy-cli': roUnknownAdapter })
+      await sRo.domain.processAutoReviewWork({ 'agy-cli': roUnknownAdapter })
+      const attRo = sRo.domain.store.getDoc<AutoReviewAttentionMetaDoc>('auto_review_attention_meta', autoReviewAttentionId(buildAutoReviewBatchKey(dRo!.id, 1, 1)))
+      assert.equal(attRo?.reasonCode, 'worktree_invalid', 'canEnforceReadOnly 为 undefined 时即使 isolation=process_group 也必须拒绝启动')
+    } finally {
+      await sRo.stop()
+    }
+
+    const repoStop = initGitRepo(join(dir, 'repo-p1-8-stop'))
+    const stopCalls: string[] = []
+    let releaseStuck = false
+    const makeStopTrackingAdapter = (kind: WorkerHandle['adapter'], stickFirst: boolean): HostWorkerAdapter => {
+      const inner = new RecordingAdapter(kind)
+      return {
+        adapter: kind,
+        capabilities: inner.capabilities,
+        startAssignment: (ctx, rm) => inner.startAssignment(ctx, rm),
+        deliverInput: (h, b) => inner.deliverInput(h, b),
+        requestStop: async (h, r) => {
+          stopCalls.push(h.assignmentId)
+          await inner.requestStop(h, r)
+        },
+        confirmQuiescence: async h => {
+          if (stickFirst && !releaseStuck) return { quiescent: false, unknown: true, reason: '模拟首个 Reviewer 停机超时' }
+          return { quiescent: true, unknown: false }
+        },
+      }
+    }
+    const agyStop = makeStopTrackingAdapter('agy-cli', true)
+    const codexStop = makeStopTrackingAdapter('codex-app-server', false)
+    const sStop = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home-p1-8-stop') }),
+      settings: makeP1Settings({ maxWorkers: 4 }),
+      adapters: { 'agy-cli': agyStop, 'codex-app-server': codexStop },
+      port: 0,
+      watchdogIntervalMs: null,
+    })
+    await sStop.start()
+    try {
+      const [dStop] = sStop.domain.submit({
+        opId: 'p1-8-stop-all-reviewers',
+        workspace: repoStop,
+        message: '验证全员停止不早退',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-stop' },
+        tasks: [{ title: '全员停止核验', instructions: '改代码', mode: 'write', role: 'worker', autoReview: true }],
+      })
+      releaseStuck = true
+      await sStop.runDispatchTick()
+      const rStop = sStop.domain.get(dStop!.id)!
+      const wtStop = sStop.domain.store.getDoc<AllocatedWorktree>('worktree', dStop!.id)!
+      commitFile(wtStop.worktreePath, 'src/app.ts', 'export const stopAll = true\n', 'feat: stopAll')
+      await sStop.domain.verifyAndComplete(dStop!.id, {
+        assignmentId: rStop.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '提交',
+        accepted: true,
+      }, { 'agy-cli': agyStop, 'codex-app-server': codexStop })
+      await sStop.runDispatchTick()
+      const bStopKey = buildAutoReviewBatchKey(dStop!.id, 1, 1)
+      const bStop = sStop.domain.store.getDoc<ReviewBatchDoc>('review_batch', reviewBatchDocId(bStopKey))!
+      const snapStop = sStop.domain.store.getDoc<ReviewInputSnapshot>('review_snapshot', bStop.snapshotId)!
+      const sr0 = sStop.domain.get(bStop.requiredReviewerTicketIds[0]!)!
+      const sr1 = sStop.domain.get(bStop.requiredReviewerTicketIds[1]!)!
+      releaseStuck = false
+      stopCalls.length = 0
+      sStop.domain.recordAutoReviewInvalidEvent(bStop.id, sr0.id, 'rejected', '触发人工收尾并停止全员')
+      await sStop.domain.processAutoReviewWork({ 'agy-cli': agyStop, 'codex-app-server': codexStop })
+      assert.ok(stopCalls.includes(sr0.assignmentId!), '必须请求停止首个 Reviewer')
+      assert.ok(stopCalls.includes(sr1.assignmentId!), '首个未静默时不得早退，必须继续请求停止其余 Reviewer')
+      const setInFlight = sStop.domain.store.getDoc<ReviewSettlementDoc>('review_settlement', reviewSettlementDocId(bStopKey))!
+      assert.equal(setInFlight.status, 'in_flight', '仍有未确认静默 Reviewer 时禁止将收尾标为 done')
+      assert.ok((setInFlight.unstoppedReviewerIds?.length ?? 0) > 0)
+      releaseStuck = true
+      await sStop.domain.processAutoReviewWork({ 'agy-cli': agyStop, 'codex-app-server': codexStop })
+      const setDone = sStop.domain.store.getDoc<ReviewSettlementDoc>('review_settlement', reviewSettlementDocId(bStopKey))!
+      assert.equal(setDone.status, 'done')
+      assert.equal(setDone.unstoppedReviewerIds?.length ?? 0, 0)
+      assert.ok(snapStop.verifiedCommit)
+    } finally {
+      await sStop.stop()
+    }
+
+    const repoFrac = initGitRepo(join(dir, 'repo-p1-8-frac'))
+    const agyFrac = new RecordingAdapter('agy-cli')
+    const codexFrac = new RecordingAdapter('codex-app-server')
+    const clockFrac = makeClock()
+    const sFrac = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home-p1-8-frac') }),
+      settings: makeP1Settings({ maxWorkers: 4 }),
+      adapters: { 'agy-cli': agyFrac, 'codex-app-server': codexFrac },
+      clock: clockFrac.now,
+      clockMs: clockFrac.nowMs,
+      port: 0,
+      watchdogIntervalMs: null,
+    })
+    await sFrac.start()
+    try {
+      const [dFrac] = sFrac.domain.submit({
+        opId: 'p1-8-fractured-ledger',
+        workspace: repoFrac,
+        message: '验证断裂账本脱困',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-frac' },
+        tasks: [{ title: '断裂账本', instructions: '改代码', mode: 'write', role: 'worker', autoReview: true }],
+      })
+      await sFrac.runDispatchTick()
+      const rFrac = sFrac.domain.get(dFrac!.id)!
+      const wtFrac = sFrac.domain.store.getDoc<AllocatedWorktree>('worktree', dFrac!.id)!
+      commitFile(wtFrac.worktreePath, 'src/app.ts', 'export const frac = true\n', 'feat: frac')
+      agyFrac.markExited(rFrac.assignmentId!)
+      await sFrac.domain.verifyAndComplete(dFrac!.id, {
+        assignmentId: rFrac.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '提交',
+        accepted: true,
+      }, { 'agy-cli': agyFrac, 'codex-app-server': codexFrac })
+      const bFracKey = buildAutoReviewBatchKey(dFrac!.id, 1, 1)
+      const bFracId = reviewBatchDocId(bFracKey)
+      const bFrac = sFrac.domain.store.getDoc<ReviewBatchDoc>('review_batch', bFracId)!
+      sFrac.domain.store.deleteDoc('review_snapshot', bFrac.snapshotId)
+      assert.equal(sFrac.domain.nextAutoReviewDeadlineMs(), null, '断裂批次不得继续触发 nextAutoReviewDeadlineMs 循环唤醒')
+      await sFrac.domain.reconcileStartup({ 'agy-cli': agyFrac, 'codex-app-server': codexFrac })
+      assert.equal(sFrac.domain.get(dFrac!.id)?.status, 'paused')
+      assert.ok(sFrac.domain.store.getAttention(autoReviewAttentionId(bFracKey)))
+    } finally {
+      await sFrac.stop()
+    }
+
+    const repoStep = initGitRepo(join(dir, 'repo-p1-8-forge-step'))
+    const bareRemote = join(dir, 'remote-p1-8.bare')
+    git(['init', '--bare', '-b', 'main', bareRemote], dir)
+    git(['remote', 'add', 'origin', 'https://github.com/test-org/test-repo.git'], repoStep)
+
+    const countsFile = join(dir, 'forge-counts.json')
+    const prsFile = join(dir, 'forge-prs.json')
+    writeFileSync(countsFile, JSON.stringify({ push: 0, create: 0, merge: 0 }), 'utf8')
+    writeFileSync(prsFile, JSON.stringify([]), 'utf8')
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+    const shimsDir = join(dir, 'shims')
+    mkdirSync(shimsDir, { recursive: true })
+    writeFileSync(join(shimsDir, 'package.json'), '{"private":true,"type":"module"}\n', 'utf8')
+    const gitShim = join(shimsDir, 'git-shim')
+    writeFileSync(gitShim, [
+      '#!/usr/bin/env node',
+      "import { execFileSync } from 'node:child_process'",
+      "import { readFileSync, writeFileSync } from 'node:fs'",
+      `const REAL_GIT = ${JSON.stringify(realGit)}`,
+      `const BARE = ${JSON.stringify(bareRemote)}`,
+      `const COUNTS = ${JSON.stringify(countsFile)}`,
+      'const args = process.argv.slice(2)',
+      "if (args[0] === 'push') {",
+      "  const c = JSON.parse(readFileSync(COUNTS, 'utf8')); c.push++; writeFileSync(COUNTS, JSON.stringify(c))",
+      "  const rewritten = args.map(a => a === 'origin' ? BARE : a)",
+      "  const out = execFileSync(REAL_GIT, rewritten, { encoding: 'utf8' })",
+      '  process.stdout.write(out)',
+      "  if (process.env.SA_TEST_CRASH_AFTER_PUSH === '1') { process.stderr.write('simulated crash after push\\n'); process.exit(42) }",
+      '  process.exit(0)',
+      '}',
+      "if (args[0] === 'ls-remote') {",
+      "  const rewritten = args.map(a => a === 'origin' ? BARE : a)",
+      "  const out = execFileSync(REAL_GIT, rewritten, { encoding: 'utf8' })",
+      '  process.stdout.write(out)',
+      '  process.exit(0)',
+      '}',
+      "const out = execFileSync(REAL_GIT, args, { encoding: 'utf8' })",
+      'process.stdout.write(out)',
+      '',
+    ].join('\n'), 'utf8')
+    chmodSync(gitShim, 0o755)
+
+    const ghShim = join(shimsDir, 'gh-shim')
+    writeFileSync(ghShim, [
+      '#!/usr/bin/env node',
+      "import { readFileSync, writeFileSync } from 'node:fs'",
+      `const COUNTS = ${JSON.stringify(countsFile)}`,
+      `const PRS = ${JSON.stringify(prsFile)}`,
+      'const args = process.argv.slice(2)',
+      "const readPrs = () => JSON.parse(readFileSync(PRS, 'utf8'))",
+      "const savePrs = list => writeFileSync(PRS, JSON.stringify(list))",
+      "const bump = k => { const c = JSON.parse(readFileSync(COUNTS, 'utf8')); c[k]++; writeFileSync(COUNTS, JSON.stringify(c)) }",
+      "if (args[0] === 'pr' && args[1] === 'list') {",
+      '  process.stdout.write(JSON.stringify(readPrs()))',
+      '  process.exit(0)',
+      '}',
+      "if (args[0] === 'pr' && args[1] === 'view') {",
+      '  const num = Number(args[2])',
+      '  const pr = readPrs().find(p => p.number === num)',
+      "  if (!pr) { process.stderr.write('not found\\n'); process.exit(1) }",
+      '  process.stdout.write(JSON.stringify(pr))',
+      '  process.exit(0)',
+      '}',
+      "if (args[0] === 'pr' && args[1] === 'create') {",
+      "  bump('create')",
+      "  const head = args[args.indexOf('--head') + 1]",
+      "  const base = args[args.indexOf('--base') + 1]",
+      '  const list = readPrs()',
+      '  const num = list.length + 1',
+      "  const url = 'https://github.com/test-org/test-repo/pull/' + num",
+      "  const headSha = process.env.SA_TEST_HEAD_SHA || ''",
+      "  list.push({ number: num, url, baseRefName: base, headRefName: head, headRefOid: headSha, isCrossRepository: false, state: 'OPEN' })",
+      '  savePrs(list)',
+      '  process.stdout.write(url + "\\n")',
+      "  if (process.env.SA_TEST_CRASH_AFTER_CREATE === '1') { process.stderr.write('simulated crash after create\\n'); process.exit(43) }",
+      '  process.exit(0)',
+      '}',
+      "if (args[0] === 'pr' && args[1] === 'merge') {",
+      "  bump('merge')",
+      '  const num = Number(args[2])',
+      '  const list = readPrs()',
+      '  const pr = list.find(p => p.number === num)',
+      "  if (!pr) { process.stderr.write('not found\\n'); process.exit(1) }",
+      "  pr.state = 'MERGED'",
+      '  savePrs(list)',
+      '  process.stdout.write("merged\\n")',
+      '  process.exit(0)',
+      '}',
+      "process.stderr.write('unexpected gh args: ' + args.join(' ') + '\\n')",
+      'process.exit(2)',
+      '',
+    ].join('\n'), 'utf8')
+    chmodSync(ghShim, 0o755)
+
+    const homeForge1 = join(dir, 'home-p1-8-forge-1')
+    const pathsF1 = resolvePaths({ homeDir: homeForge1 })
+    const agyF1 = new RecordingAdapter('agy-cli')
+    const codexF1 = new RecordingAdapter('codex-app-server')
+    const realForgeEnv: NodeJS.ProcessEnv = { ...process.env, SA_TEST_CRASH_AFTER_PUSH: '1', SA_TEST_CRASH_AFTER_CREATE: '0' }
+    const forge1 = new ForgeChannel({
+      gitBin: gitShim,
+      ghBin: ghShim,
+      env: realForgeEnv,
+      autoMergePolicy: { allowedRepoCommonDirs: [join(repoStep, '.git')] },
+    })
+    const sf1 = new CoordinatorServer({
+      paths: pathsF1,
+      settings: makeP1Settings({ maxWorkers: 4 }),
+      adapters: { 'agy-cli': agyF1, 'codex-app-server': codexF1 },
+      forge: forge1,
+      port: 0,
+      watchdogIntervalMs: null,
+    })
+    await sf1.start()
+    let devStepId = ''
+    let headStepSha = ''
+    try {
+      const [dStep] = sf1.domain.submit({
+        opId: 'p1-8-real-forge-push-breakpoint',
+        workspace: repoStep,
+        message: '真实 ForgeChannel push 后断电恢复',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-fs1' },
+        tasks: [{ title: 'push 断点恢复', instructions: '改代码', mode: 'write', role: 'worker', gitDeliveryMode: 'auto_merge_authorized', autoReview: true }],
+      })
+      devStepId = dStep!.id
+      await sf1.runDispatchTick()
+      const rs = sf1.domain.get(devStepId)!
+      const wts = sf1.domain.store.getDoc<AllocatedWorktree>('worktree', devStepId)!
+      headStepSha = commitFile(wts.worktreePath, 'src/app.ts', 'export const realForge = 1\n', 'feat: real forge')
+      realForgeEnv.SA_TEST_HEAD_SHA = headStepSha
+      agyF1.markExited(rs.assignmentId!)
+      await sf1.domain.verifyAndComplete(devStepId, {
+        assignmentId: rs.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '提交真实 ForgeChannel 断点测试',
+        accepted: true,
+      }, { 'agy-cli': agyF1, 'codex-app-server': codexF1 })
+      await sf1.runDispatchTick()
+      const bF1Key = buildAutoReviewBatchKey(devStepId, 1, 1)
+      const bF1 = sf1.domain.store.getDoc<ReviewBatchDoc>('review_batch', reviewBatchDocId(bF1Key))!
+      const snapF1 = sf1.domain.store.getDoc<ReviewInputSnapshot>('review_snapshot', bF1.snapshotId)!
+      const r0 = sf1.domain.get(bF1.requiredReviewerTicketIds[0]!)!
+      const r1 = sf1.domain.get(bF1.requiredReviewerTicketIds[1]!)!
+      agyF1.markExited(r0.assignmentId!)
+      codexF1.markExited(r1.assignmentId!)
+      await sf1.domain.verifyAndComplete(r0.id, {
+        assignmentId: r0.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '通过 0',
+        accepted: true,
+        reviewVerdict: buildValidReviewVerdict(bF1, snapF1),
+      }, { 'agy-cli': agyF1, 'codex-app-server': codexF1 })
+      await sf1.domain.verifyAndComplete(r1.id, {
+        assignmentId: r1.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '通过 1',
+        accepted: true,
+        reviewVerdict: buildValidReviewVerdict(bF1, snapF1),
+      }, { 'agy-cli': agyF1, 'codex-app-server': codexF1 })
+      const countsAfterPush = JSON.parse(readFileSync(countsFile, 'utf8')) as { push: number; create: number; merge: number }
+      assert.deepEqual(countsAfterPush, { push: 1, create: 0, merge: 0 })
+      const setF1 = sf1.domain.store.getDoc<ReviewSettlementDoc>('review_settlement', reviewSettlementDocId(bF1Key))!
+      sf1.domain.store.saveDoc('review_settlement', setF1.id, { ...setF1, status: 'in_flight', completedAt: null, attentionId: null, blockedReason: null })
+      const pF1 = sf1.domain.store.getTicketIndex(devStepId)!
+      sf1.domain.store.updateTicketIndex({ ...pF1, status: 'verifying' })
+    } finally {
+      await sf1.stop()
+    }
+
+    const forge2 = new ForgeChannel({
+      gitBin: gitShim,
+      ghBin: ghShim,
+      env: { ...process.env, SA_TEST_CRASH_AFTER_PUSH: '0', SA_TEST_CRASH_AFTER_CREATE: '1', SA_TEST_HEAD_SHA: headStepSha },
+      autoMergePolicy: { allowedRepoCommonDirs: [join(repoStep, '.git')] },
+    })
+    const sf2 = new CoordinatorServer({
+      paths: pathsF1,
+      settings: makeP1Settings({
+        maxWorkers: 4,
+        verification: { [repoStep]: [[process.execPath, '-e', 'process.exit(99)']] },
+      }),
+      adapters: { 'agy-cli': agyF1, 'codex-app-server': codexF1 },
+      forge: forge2,
+      port: 0,
+      watchdogIntervalMs: null,
+    })
+    await sf2.start()
+    try {
+      const countsAfterCreateCrash = JSON.parse(readFileSync(countsFile, 'utf8')) as { push: number; create: number; merge: number }
+      assert.deepEqual(countsAfterCreateCrash, { push: 1, create: 1, merge: 0 }, 'push 断点恢复即使当前验收配置变更也必须跳过重推并只建 1 次 PR')
+      const bF1Key = buildAutoReviewBatchKey(devStepId, 1, 1)
+      const setF2 = sf2.domain.store.getDoc<ReviewSettlementDoc>('review_settlement', reviewSettlementDocId(bF1Key))!
+      sf2.domain.store.saveDoc('review_settlement', setF2.id, { ...setF2, status: 'in_flight', completedAt: null, attentionId: null, blockedReason: null })
+      const pF2 = sf2.domain.store.getTicketIndex(devStepId)!
+      sf2.domain.store.updateTicketIndex({ ...pF2, status: 'verifying' })
+    } finally {
+      await sf2.stop()
+    }
+
+    const forge3 = new ForgeChannel({
+      gitBin: gitShim,
+      ghBin: ghShim,
+      env: { ...process.env, SA_TEST_CRASH_AFTER_PUSH: '0', SA_TEST_CRASH_AFTER_CREATE: '0', SA_TEST_HEAD_SHA: headStepSha },
+      autoMergePolicy: { allowedRepoCommonDirs: [join(repoStep, '.git')] },
+    })
+    const sf3 = new CoordinatorServer({
+      paths: pathsF1,
+      settings: makeP1Settings({ maxWorkers: 4 }),
+      adapters: { 'agy-cli': agyF1, 'codex-app-server': codexF1 },
+      forge: forge3,
+      port: 0,
+      watchdogIntervalMs: null,
+    })
+    await sf3.start()
+    try {
+      const countsFinal = JSON.parse(readFileSync(countsFile, 'utf8')) as { push: number; create: number; merge: number }
+      assert.deepEqual(countsFinal, { push: 1, create: 1, merge: 1 }, 'create_pr 断点恢复必须零重推零重建 PR，仅合并 1 次')
+      assert.equal(sf3.domain.get(devStepId)?.status, 'completed')
+    } finally {
+      await sf3.stop()
+    }
+
+    const repoPendingGate = initGitRepo(join(dir, 'repo-p1-8-pending-gate'))
+    const agyPg = new RecordingAdapter('agy-cli')
+    const codexPg = new RecordingAdapter('codex-app-server')
+    const fakeForgePg = new FakeForge()
+    const sPg = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home-p1-8-pending-gate') }),
+      settings: makeP1Settings({ maxWorkers: 4 }),
+      adapters: { 'agy-cli': agyPg, 'codex-app-server': codexPg },
+      forge: fakeForgePg,
+      port: 0,
+      watchdogIntervalMs: null,
+    })
+    await sPg.start()
+    try {
+      const [dPg] = sPg.domain.submit({
+        opId: 'p1-8-deliver-paused-after-remote',
+        workspace: repoPendingGate,
+        message: '验证远端成功后本地暂停恢复零重复推送',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-pg' },
+        tasks: [{ title: '交付收尾暂停恢复', instructions: '改代码', mode: 'write', role: 'worker', gitDeliveryMode: 'push_pr', autoReview: true }],
+      })
+      await sPg.runDispatchTick()
+      const rPg = sPg.domain.get(dPg!.id)!
+      const wtPg = sPg.domain.store.getDoc<AllocatedWorktree>('worktree', dPg!.id)!
+      commitFile(wtPg.worktreePath, 'src/app.ts', 'export const pg = true\n', 'feat: pg')
+      agyPg.markExited(rPg.assignmentId!)
+      await sPg.domain.verifyAndComplete(dPg!.id, {
+        assignmentId: rPg.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '提交',
+        accepted: true,
+      }, { 'agy-cli': agyPg, 'codex-app-server': codexPg })
+      await sPg.runDispatchTick()
+      const bPgKey = buildAutoReviewBatchKey(dPg!.id, 1, 1)
+      const bPg = sPg.domain.store.getDoc<ReviewBatchDoc>('review_batch', reviewBatchDocId(bPgKey))!
+      const snapPg = sPg.domain.store.getDoc<ReviewInputSnapshot>('review_snapshot', bPg.snapshotId)!
+      const pgr0 = sPg.domain.get(bPg.requiredReviewerTicketIds[0]!)!
+      const pgr1 = sPg.domain.get(bPg.requiredReviewerTicketIds[1]!)!
+      agyPg.markExited(pgr0.assignmentId!)
+      codexPg.markExited(pgr1.assignmentId!)
+      await sPg.domain.verifyAndComplete(pgr0.id, {
+        assignmentId: pgr0.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '通过 0',
+        accepted: true,
+        reviewVerdict: buildValidReviewVerdict(bPg, snapPg),
+      }, { 'agy-cli': agyPg, 'codex-app-server': codexPg })
+      fakeForgePg.onBeforeReturn = () => {
+        sPg.domain.control({ opId: 'pause-right-after-remote-ok', id: dPg!.id, action: 'pause' })
+      }
+      await sPg.domain.verifyAndComplete(pgr1.id, {
+        assignmentId: pgr1.assignmentId!,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: '通过 1',
+        accepted: true,
+        reviewVerdict: buildValidReviewVerdict(bPg, snapPg),
+      }, { 'agy-cli': agyPg, 'codex-app-server': codexPg })
+      assert.equal(fakeForgePg.deliverCount, 1)
+      assert.equal(sPg.domain.get(dPg!.id)?.status, 'paused', '远端返回前暂停必须停留在 paused，不得强行完成')
+      const setPg = sPg.domain.store.getDoc<ReviewSettlementDoc>('review_settlement', reviewSettlementDocId(bPgKey))!
+      assert.equal(setPg.status, 'in_flight')
+      assert.equal(setPg.pendingFinalGate?.passed, true, '暂停时必须保留已返回的远端验收结果 pendingFinalGate')
+      assert.ok(setPg.remoteIntent?.receipt)
+      const resumedPg = sPg.domain.control({ opId: 'resume-deliver-pending-gate', id: dPg!.id, action: 'resume' })
+      assert.equal(resumedPg.status, 'verifying')
+      await sPg.domain.processAutoReviewWork({ 'agy-cli': agyPg, 'codex-app-server': codexPg })
+      assert.equal(sPg.domain.get(dPg!.id)?.status, 'completed')
+      assert.equal(fakeForgePg.deliverCount, 1, '恢复 pendingFinalGate 交付裁决严禁重复推送或重复建 PR')
+    } finally {
+      await sPg.stop()
     }
   })
 })

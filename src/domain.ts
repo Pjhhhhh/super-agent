@@ -3918,17 +3918,27 @@ export class Domain {
           autoReviewRequirementBaseVersion: nextVersion,
         })
         if (activeAutoPending?.autoReviewBatchId && (row.status === 'verifying' || row.status === 'paused')) {
-          const coreNow = this.coreTicket(row)
-          const running = runningAssignment(coreNow)
-          if (running) {
-            this.tickets.restart(coreNow, running, 'requirements_changed', `需求版本已更新至 v${nextVersion}，按新要求继续执行。`)
-          } else {
-            this.ensurePendingAssignmentForResume(coreNow, `需求版本更新至 v${nextVersion}，重新入池`)
+          if (!activeHandle) {
+            const atFollow = this.now()
+            const oldDevHandle = row.activeAssignmentId ? this.store.getWorkerHandle(row.activeAssignmentId) : undefined
+            if (oldDevHandle && oldDevHandle.status !== 'stopped' && oldDevHandle.status !== 'completed' && oldDevHandle.status !== 'failed' && oldDevHandle.status !== 'interrupted') {
+              this.store.saveWorkerHandle({ ...oldDevHandle, status: 'stopped', endedAt: atFollow })
+            }
+            if (oldDevHandle) {
+              this.onGenerationEnded?.(oldDevHandle.assignmentId, oldDevHandle.generation)
+            }
+            const coreNow = this.coreTicket(row)
+            const running = runningAssignment(coreNow)
+            if (running) {
+              this.tickets.restart(coreNow, running, 'requirements_changed', `需求版本已更新至 v${nextVersion}，按新要求继续执行。`)
+            } else {
+              this.ensurePendingAssignmentForResume(coreNow, `需求版本更新至 v${nextVersion}，重新入池`)
+            }
+            nextStatus = 'queued'
+            stopTarget = null
+            waitReason = null
+            clearedActiveAssignment = true
           }
-          nextStatus = 'queued'
-          stopTarget = null
-          waitReason = null
-          clearedActiveAssignment = true
         }
       }
       if (
@@ -4834,7 +4844,26 @@ export class Domain {
       }
       if (action === 'resume') {
         const pendingAttList = this.store.listAttentions(row.id).filter(a => a.status === 'pending')
-        if (pendingAttList.some(a => a.id.startsWith('auto-review-attention:'))) {
+        const pendingAutoAtt = pendingAttList.find(a => a.id.startsWith('auto-review-attention:'))
+        if (this.store.getDoc('auto_review_rejected_pause', row.id)) {
+          throw new Error(`工单 ${row.id} 的自动复核人工决议已选择拒绝继续，保持暂停，请使用 sa_follow 提交新要求或取消工单`)
+        }
+        if (pendingAutoAtt && row.status === 'paused') {
+          const corePre = this.coreTicket(row)
+          if (!this.policy.revalidate(corePre.mandate)) {
+            throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
+          }
+          this.setManualPause(row.id, false)
+          this.store.updateTicketIndex({
+            ...row,
+            status: 'paused',
+            stopTarget: null,
+            waitReason: '已恢复自动复核人工决议等待，请通过 sa_resolve_attention 处理',
+            updatedAt: this.now(),
+          })
+          return ticketId
+        }
+        if (pendingAutoAtt) {
           throw new Error(`工单 ${row.id} 存在待处理的自动复核 Attention，请先通过 sa_resolve_attention 决议`)
         }
         if (activeHandle || !['paused', 'failed'].includes(row.status)) {
@@ -4866,38 +4895,75 @@ export class Domain {
         }>('pending_review', row.id)
         if (pendingAutoRev?.autoReviewBatchId && row.status === 'paused') {
           const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', pendingAutoRev.autoReviewBatchId)
-          if (!batch || batch.status !== 'collecting') {
-            throw new Error(`工单 ${row.id} 的自动复核批次已结束或已拒绝，无法直接恢复，请使用 sa_follow 提交新要求或取消工单`)
+          if (!batch) {
+            this.quarantineBrokenAutoReviewBatchInTx(row, `自动复核账本断裂：pending_review 指向缺失批次 ${pendingAutoRev.autoReviewBatchId}`)
+            return ticketId
           }
           if (batch.requirementsVersion === row.requirementsVersion && batch.targetGeneration === row.activeGeneration) {
-            this.setManualPause(row.id, false)
-            if (this.clockMs() >= Date.parse(batch.deadlineAt)) {
+            if (batch.status === 'collecting') {
+              const fracture = this.inspectAutoReviewBatchFracture(batch)
+              if (fracture) {
+                this.quarantineBrokenAutoReviewBatchInTx(row, fracture, batch.batchKey, batch)
+                return ticketId
+              }
+              this.setManualPause(row.id, false)
+              if (this.clockMs() >= Date.parse(batch.deadlineAt)) {
+                this.store.updateTicketIndex({
+                  ...row,
+                  status: 'verifying',
+                  waitReason: '恢复时自动复核已超过原截止时间，转入人工处理',
+                  updatedAt: this.now(),
+                })
+                this.adjudicateAutoReviewBatchInTx(batch.id)
+                return ticketId
+              }
               this.store.updateTicketIndex({
                 ...row,
                 status: 'verifying',
-                waitReason: '恢复时自动复核已超过原截止时间，转入人工处理',
+                waitReason: '已恢复自动独立复核等待',
                 updatedAt: this.now(),
               })
-              this.adjudicateAutoReviewBatchInTx(batch.id)
+              for (const reviewerId of batch.requiredReviewerTicketIds) {
+                const revRow = this.store.getTicketIndex(reviewerId)
+                if (revRow && revRow.status === 'paused') {
+                  this.control({ opId: key('cascade', opId, revRow.id, 'resume'), id: revRow.id, action: 'resume' })
+                }
+              }
               return ticketId
             }
-            this.store.updateTicketIndex({
-              ...row,
-              status: 'verifying',
-              waitReason: '已恢复自动独立复核等待',
-              updatedAt: this.now(),
-            })
-            for (const reviewerId of batch.requiredReviewerTicketIds) {
-              const revRow = this.store.getTicketIndex(reviewerId)
-              if (revRow && revRow.status === 'paused') {
-                this.control({ opId: key('cascade', opId, revRow.id, 'resume'), id: revRow.id, action: 'resume' })
-              }
+            const settlement = batch.settlementId
+              ? this.store.getDoc<ReviewSettlementDoc>('review_settlement', batch.settlementId)
+              : undefined
+            if (
+              settlement
+              && settlement.status !== 'done'
+              && (settlement.actionType === 'rework' || settlement.actionType === 'deliver')
+            ) {
+              this.setManualPause(row.id, false)
+              this.store.updateTicketIndex({
+                ...row,
+                status: 'verifying',
+                stopTarget: null,
+                waitReason: settlement.actionType === 'deliver'
+                  ? '已恢复自动复核交付裁决（将先核对已有远端回执与静默状态）'
+                  : '已恢复自动复核返修裁决',
+                updatedAt: this.now(),
+              })
+              return ticketId
             }
-            return ticketId
+            if (settlement?.actionType === 'attention' && settlement.status !== 'done') {
+              this.setManualPause(row.id, false)
+              this.store.updateTicketIndex({
+                ...row,
+                status: 'paused',
+                stopTarget: null,
+                waitReason: '已恢复自动复核人工决议收尾等待，请等待停止确认或通过 sa_resolve_attention 处理',
+                updatedAt: this.now(),
+              })
+              return ticketId
+            }
+            throw new Error(`工单 ${row.id} 的自动复核批次已结束或已拒绝，无法直接恢复，请使用 sa_follow 提交新要求或取消工单`)
           }
-        }
-        if (this.store.getDoc('auto_review_rejected_pause', row.id)) {
-          throw new Error(`工单 ${row.id} 的自动复核人工决议已选择拒绝继续，保持暂停，请使用 sa_follow 提交新要求或取消工单`)
         }
         if (pendingAtt) {
           this.withdrawAttention(row)
@@ -4960,7 +5026,10 @@ export class Domain {
           }
         } else {
           this.setManualPause(row.id, true)
-          this.withdrawAttention(row)
+          const pendingForPause = this.store.getPendingAttentionForTicket(row.id)
+          if (!pendingForPause?.id.startsWith('auto-review-attention:')) {
+            this.withdrawAttention(row)
+          }
         }
         const pendingAutoOnPause = target === 'paused'
           ? this.store.getDoc<{ autoReviewBatchId?: string | null }>('pending_review', row.id)
@@ -4979,7 +5048,9 @@ export class Domain {
             ...row,
             status: 'paused',
             stopTarget: null,
-            waitReason: '自动复核等待期间已暂停（保留原截止时间与工作树保护）',
+            waitReason: pauseBatch?.status === 'settled'
+              ? '自动复核裁决收尾期间已暂停（保留已有回执与工作树保护）'
+              : '自动复核等待期间已暂停（保留原截止时间与工作树保护）',
             updatedAt: this.now(),
           })
           return ticketId
@@ -6044,8 +6115,11 @@ export class Domain {
           })
           return row.id
         }
-        if (metaDoc.reasonCode === 'delivery_unknown') {
+        if (metaDoc.reasonCode === 'delivery_unknown' || this.hasUnresolvedAutoReviewRemoteDelivery(row.id)) {
           throw new Error('远端交付状态尚未核实，禁止跳过外部核对直接恢复执行')
+        }
+        if (this.activeHandle(row)) {
+          throw new Error(`工单 ${row.id} 原开发执行尚未确认静默，禁止直接换代`)
         }
         const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', metaDoc.batchId)
         if (batch) {
@@ -6063,6 +6137,13 @@ export class Domain {
         const core = this.coreTicket(row)
         if (!this.policy.revalidate(core.mandate)) {
           throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
+        }
+        const oldDevHandle = row.activeAssignmentId ? this.store.getWorkerHandle(row.activeAssignmentId) : undefined
+        if (oldDevHandle && oldDevHandle.status !== 'stopped' && oldDevHandle.status !== 'completed' && oldDevHandle.status !== 'failed' && oldDevHandle.status !== 'interrupted') {
+          this.store.saveWorkerHandle({ ...oldDevHandle, status: 'stopped', endedAt: at })
+        }
+        if (oldDevHandle) {
+          this.onGenerationEnded?.(oldDevHandle.assignmentId, oldDevHandle.generation)
         }
         this.store.saveAttention({
           ...current,
@@ -8289,14 +8370,8 @@ export class Domain {
       if (!batch || batch.status !== 'collecting') {
         throw new Error(`自动复核批次 ${meta.autoReviewBatchId} 已失效或已裁决，取消启动`)
       }
-      if (
-        adapter
-        && (
-          adapter.capabilities?.canEnforceReadOnly === false
-          || (adapter.adapter !== 'memory' && adapter.capabilities?.isolation === 'none' && adapter.capabilities?.canEnforceReadOnly !== true)
-        )
-      ) {
-        const msg = `宿主执行端 ${adapter.adapter} 无法强制只读隔离，拒绝启动自动复核 Reviewer ${row.id}`
+      if (adapter && adapter.capabilities?.canEnforceReadOnly !== true) {
+        const msg = `宿主执行端 ${adapter.adapter} 未显式声明只读隔离能力 (canEnforceReadOnly=true)，拒绝启动自动复核 Reviewer ${row.id}`
         this.recordAutoReviewInvalidEvent(batch.id, row.id, 'worktree_invalid', msg)
         throw new Error(msg)
       }
@@ -9223,9 +9298,15 @@ export class Domain {
   readForWorker(
     workerTicketId: string,
     ref: string,
-    options: { offset?: number; limit?: number } = {},
+    options: { offset?: number; limit?: number; assignmentId?: string; generation?: number } = {},
   ): ReadPage {
     const workerRow = this.requireTicket(workerTicketId)
+    if (
+      (options.assignmentId !== undefined && workerRow.activeAssignmentId !== options.assignmentId)
+      || (options.generation !== undefined && workerRow.activeGeneration !== options.generation)
+    ) {
+      throw new Error(`工单 ${workerRow.id} 的当前执行身份已变化，拒绝读取盲审快照`)
+    }
     const meta = getTicketMeta(this.store, workerRow.id)
     if (!meta.autoReviewBatchId) {
       throw new Error(`工单 ${workerRow.id} 无权通过盲审快照接口读取引用 ${ref}`)
@@ -9325,18 +9406,19 @@ export class Domain {
     if (!this.policy.revalidate(core.mandate)) {
       return []
     }
-    const hasNamedCliAdapter = Boolean(adapters['agy-cli'] || adapters['codex-app-server'])
+    const hasRealAdapter = Object.keys(adapters).some(kind => kind !== 'memory' && Boolean(adapters[kind as WorkerHandle['adapter']]))
     const pools: ExecutionPoolKey[] = []
-    for (const pool of ['agy-cli', 'codex-cli'] as const) {
-      const poolCfg = this.settings.pools[pool]
+    for (const rawPool of Object.keys(this.settings.pools)) {
+      if (rawPool !== 'agy-cli' && rawPool !== 'codex-cli') continue
+      const poolCfg = this.settings.pools[rawPool]
       if (!poolCfg || poolCfg.maxWorkers <= 0) continue
       const adapterKind = poolCfg.adapter
       if (adapterKind === 'agy-app') continue
-      const available = hasNamedCliAdapter
+      const available = hasRealAdapter
         ? Boolean(adapters[adapterKind])
         : Boolean(adapters[adapterKind] ?? adapters.memory)
       if (available) {
-        pools.push(pool)
+        pools.push(rawPool)
       }
     }
     return pools
@@ -10390,6 +10472,108 @@ export class Domain {
     }
   }
 
+  private inspectAutoReviewBatchFracture(batch: ReviewBatchDoc): string | null {
+    if (!this.store.getDoc<ReviewInputSnapshot>('review_snapshot', batch.snapshotId)) {
+      return `自动复核账本断裂：批次 ${batch.id} 缺少快照 ${batch.snapshotId}`
+    }
+    for (const rid of batch.requiredReviewerTicketIds) {
+      if (!this.store.getTicketIndex(rid)) {
+        return `自动复核账本断裂：批次 ${batch.id} 缺少必需 Reviewer 工单 ${rid}`
+      }
+    }
+    for (const [rid, resId] of Object.entries(batch.validResultsByReviewer)) {
+      const res = this.store.getDoc<ReviewResultDoc>('review_result', resId)
+      if (!res || res.batchId !== batch.id || res.reviewerTicketId !== rid) {
+        return `自动复核账本断裂：批次 ${batch.id} 的有效结果引用 ${resId} 缺失或损坏`
+      }
+    }
+    return null
+  }
+
+  private quarantineBrokenAutoReviewBatchInTx(
+    target: TicketIndexRow,
+    reason: string,
+    batchKeyHint?: string,
+    existingBatch?: ReviewBatchDoc,
+  ): string {
+    const at = this.now()
+    const meta = getTicketMeta(this.store, target.id)
+    const reviewRound = existingBatch?.reviewRound ?? ((meta.autoReviewReworksUsed ?? 0) + 1)
+    const batchKey = existingBatch?.batchKey ?? batchKeyHint ?? buildAutoReviewBatchKey(target.id, target.activeGeneration, reviewRound)
+    const bId = existingBatch?.id ?? reviewBatchDocId(batchKey)
+    const sId = existingBatch?.settlementId ?? reviewSettlementDocId(batchKey)
+    const tree = this.store.getDoc<AllocatedWorktree>('worktree', target.id)
+    const brokenBatch: ReviewBatchDoc = {
+      ...(existingBatch ?? {
+        id: bId,
+        batchKey,
+        targetTicketId: target.id,
+        targetAssignmentId: target.activeAssignmentId ?? '',
+        targetGeneration: target.activeGeneration,
+        requirementsVersion: target.requirementsVersion,
+        reviewRound,
+        reworksUsed: meta.autoReviewReworksUsed ?? 0,
+        maxReworkRounds: meta.maxReworkRounds ?? 3,
+        reviewerCount: meta.reviewerCount ?? 2,
+        baseCommit: tree?.baseCommit ?? '',
+        verifiedCommit: '',
+        targetArtifactDigest: '',
+        targetWorktreePath: tree?.worktreePath ?? target.workspaceDir,
+        targetRepoCommonDir: tree?.repoCommonDir ?? target.repoCommonDir,
+        branchName: tree?.branchName ?? '',
+        worktreeDev: '',
+        worktreeIno: '',
+        snapshotId: reviewSnapshotDocId(batchKey),
+        poolAllocations: [],
+        requiredReviewerTicketIds: [],
+        validResultsByReviewer: {},
+        createdAt: at,
+      }),
+      invalidEvents: [
+        ...(existingBatch?.invalidEvents ?? []),
+        { reviewerTicketId: target.id, reasonCode: 'missing_evidence', reason, at },
+      ],
+      status: 'settled',
+      summary: reason,
+      settlementId: sId,
+      deadlineAt: existingBatch?.deadlineAt ?? at,
+      settledAt: at,
+    }
+    this.store.saveDoc('review_batch', bId, brokenBatch)
+    const attId = this.persistAutoReviewAttentionInTx({
+      target,
+      batch: brokenBatch,
+      settlementId: sId,
+      reasonCode: 'missing_evidence',
+      reason,
+    })
+    this.store.saveDoc('review_settlement', sId, {
+      id: sId,
+      batchId: bId,
+      batchKey,
+      targetTicketId: target.id,
+      targetAssignmentId: brokenBatch.targetAssignmentId,
+      targetGeneration: brokenBatch.targetGeneration,
+      requirementsVersion: brokenBatch.requirementsVersion,
+      targetArtifactDigest: brokenBatch.targetArtifactDigest,
+      reviewRound,
+      actionType: 'attention',
+      reasonCode: 'missing_evidence',
+      reason,
+      status: 'done',
+      attempts: 1,
+      effectRef: null,
+      resultRef: null,
+      remediationNote: null,
+      attentionId: attId,
+      blockedReason: null,
+      createdAt: at,
+      updatedAt: at,
+      completedAt: at,
+    } satisfies ReviewSettlementDoc)
+    return attId
+  }
+
   private adjudicateAutoReviewBatchInTx(batchId: string, gitPrefetch?: ReviewGitPrefetch): ReviewSettlementDoc | null {
     const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', batchId)
     if (!batch) return null
@@ -10403,12 +10587,13 @@ export class Domain {
     if (parent.status === 'paused' || this.isMigrationFrozen(parent.id)) {
       return null
     }
-    const snapshot = this.store.getDoc<ReviewInputSnapshot>('review_snapshot', batch.snapshotId)
-    if (!snapshot) return null
-    const missingReviewerIds: string[] = []
-    for (const rid of batch.requiredReviewerTicketIds) {
-      if (!this.store.getTicketIndex(rid)) missingReviewerIds.push(rid)
+    const fracture = this.inspectAutoReviewBatchFracture(batch)
+    if (fracture) {
+      this.quarantineBrokenAutoReviewBatchInTx(parent, fracture, batch.batchKey, batch)
+      return this.store.getDoc<ReviewSettlementDoc>('review_settlement', reviewSettlementDocId(batch.batchKey)) ?? null
     }
+    const snapshot = this.store.getDoc<ReviewInputSnapshot>('review_snapshot', batch.snapshotId)!
+    const missingReviewerIds: string[] = []
     const validResults: ReviewResultDoc[] = []
     for (const rid of batch.requiredReviewerTicketIds) {
       const resId = batch.validResultsByReviewer[rid]
@@ -10516,6 +10701,7 @@ export class Domain {
       if (b.status !== 'collecting') continue
       const parent = this.store.getTicketIndex(b.targetTicketId)
       if (!parent || TERMINAL_STATUSES.has(parent.status) || parent.status === 'paused' || this.isMigrationFrozen(parent.id)) continue
+      if (this.inspectAutoReviewBatchFracture(b)) continue
       const ms = Date.parse(b.deadlineAt)
       if (Number.isFinite(ms) && (earliest === null || ms < earliest)) {
         earliest = ms
@@ -10541,7 +10727,12 @@ export class Domain {
     batch: ReviewBatchDoc,
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
     reason: string,
-  ): Promise<{ readonly allQuiescent: boolean; readonly failureReason?: string }> {
+  ): Promise<{
+    readonly allQuiescent: boolean
+    readonly unstoppedReviewerIds: readonly string[]
+    readonly failureReason?: string
+  }> {
+    const failures: { readonly reviewerTicketId: string; readonly reason: string }[] = []
     for (const reviewerId of batch.requiredReviewerTicketIds) {
       const revRow = this.store.getTicketIndex(reviewerId)
       if (!revRow) continue
@@ -10564,7 +10755,7 @@ export class Domain {
       if (TERMINAL_STATUSES.has(revRow.status)) {
         const activeLease = this.store.listLeases().find(l => l.ticketId === revRow.id)
         if (activeLease) {
-          return { allQuiescent: false, failureReason: `Reviewer ${revRow.id} 仍持有工作区租约` }
+          failures.push({ reviewerTicketId: revRow.id, reason: `Reviewer ${revRow.id} 仍持有工作区租约` })
         }
         continue
       }
@@ -10586,11 +10777,13 @@ export class Domain {
           })
           continue
         }
-        return { allQuiescent: false, failureReason: `Reviewer ${revRow.id} 处于 ${revRow.status} 但缺少有效执行句柄` }
+        failures.push({ reviewerTicketId: revRow.id, reason: `Reviewer ${revRow.id} 处于 ${revRow.status} 但缺少有效执行句柄` })
+        continue
       }
       const adapter = adapters[handle.adapter]
       if (!adapter) {
-        return { allQuiescent: false, failureReason: `停止 Reviewer ${revRow.id} 时缺少适配器 ${handle.adapter}` }
+        failures.push({ reviewerTicketId: revRow.id, reason: `停止 Reviewer ${revRow.id} 时缺少适配器 ${handle.adapter}` })
+        continue
       }
       if (!this.store.getDoc('stop_requested', handle.assignmentId)) {
         this.store.saveDoc('stop_requested', handle.assignmentId, true)
@@ -10602,8 +10795,10 @@ export class Domain {
         reason: String(err),
       }))
       if (q.unknown || !q.quiescent) {
+        const failReason = `Reviewer ${revRow.id} 未确认静默: ${q.reason ?? '未知'}`
         this.needsReconcile(revRow.id, `停止自动复核 Reviewer 未确认静默: ${q.reason ?? '未知'}`, handle.assignmentId, handle.generation)
-        return { allQuiescent: false, failureReason: `Reviewer ${revRow.id} 未确认静默: ${q.reason ?? '未知'}` }
+        failures.push({ reviewerTicketId: revRow.id, reason: failReason })
+        continue
       }
       this.store.atomic(() => {
         const cur = this.store.getTicketIndex(reviewerId)
@@ -10622,7 +10817,11 @@ export class Domain {
         })
       })
     }
-    return { allQuiescent: true }
+    return {
+      allQuiescent: failures.length === 0,
+      unstoppedReviewerIds: failures.map(f => f.reviewerTicketId),
+      ...(failures.length > 0 ? { failureReason: failures.map(f => f.reason).join('；') } : {}),
+    }
   }
 
   async executeAutoReviewSettlement(
@@ -10639,7 +10838,13 @@ export class Domain {
 
       const parentPre = this.store.getTicketIndex(batch.targetTicketId)
       if (!parentPre) return
-      if (parentPre.status === 'paused' || this.isMigrationFrozen(parentPre.id)) {
+      if (
+        parentPre.status === 'paused'
+        && !(initialSettlement.actionType === 'attention' && (initialSettlement.unstoppedReviewerIds?.length ?? 0) > 0)
+      ) {
+        return
+      }
+      if (this.isMigrationFrozen(parentPre.id)) {
         return
       }
       if (
@@ -10670,7 +10875,8 @@ export class Domain {
       const claimed = this.store.atomic(() => {
         const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', initialSettlement.id)
         const p = this.store.getTicketIndex(batch.targetTicketId)
-        if (!cur || cur.status === 'done' || !p || p.status === 'paused' || this.isMigrationFrozen(p.id)) return null
+        const continuingUnstoppedAttention = cur?.actionType === 'attention' && (cur.unstoppedReviewerIds?.length ?? 0) > 0
+        if (!cur || cur.status === 'done' || !p || (p.status === 'paused' && !continuingUnstoppedAttention) || this.isMigrationFrozen(p.id)) return null
         if (TERMINAL_STATUSES.has(p.status) || p.stopTarget === 'cancelled' || p.requirementsVersion !== batch.requirementsVersion) return null
         const updated: ReviewSettlementDoc = {
           ...cur,
@@ -10684,7 +10890,7 @@ export class Domain {
       if (!claimed) return
 
       if (claimed.actionType === 'attention') {
-        await this.stopBatchReviewersAndConfirmQuiescence(batch, adapters, '自动复核转人工处理，停止其余 Reviewer')
+        const stopRes = await this.stopBatchReviewersAndConfirmQuiescence(batch, adapters, '自动复核转人工处理，停止其余 Reviewer')
         this.store.atomic(() => {
           const p = this.store.getTicketIndex(batch.targetTicketId)
           const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
@@ -10697,10 +10903,23 @@ export class Domain {
             reason: cur.reason,
           })
           const at = this.now()
+          if (!stopRes.allQuiescent) {
+            this.store.saveDoc('review_settlement', cur.id, {
+              ...cur,
+              status: 'in_flight',
+              attentionId: attId,
+              unstoppedReviewerIds: stopRes.unstoppedReviewerIds,
+              blockedReason: stopRes.failureReason ?? '仍有 Reviewer 未确认静默，待后续核对',
+              updatedAt: at,
+            } satisfies ReviewSettlementDoc)
+            return
+          }
           this.store.saveDoc('review_settlement', cur.id, {
             ...cur,
             status: 'done',
             attentionId: attId,
+            unstoppedReviewerIds: [],
+            blockedReason: null,
             updatedAt: at,
             completedAt: at,
           } satisfies ReviewSettlementDoc)
@@ -10711,6 +10930,17 @@ export class Domain {
       if (claimed.actionType === 'rework') {
         const stopRes = await this.stopBatchReviewersAndConfirmQuiescence(batch, adapters, '自动复核进入返修，停止全部 Reviewer')
         if (!stopRes.allQuiescent) {
+          this.store.atomic(() => {
+            const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
+            if (!cur || cur.status === 'done') return
+            this.store.saveDoc('review_settlement', cur.id, {
+              ...cur,
+              status: 'in_flight',
+              unstoppedReviewerIds: stopRes.unstoppedReviewerIds,
+              blockedReason: stopRes.failureReason ?? '仍有 Reviewer 未确认静默，待后续核对',
+              updatedAt: this.now(),
+            } satisfies ReviewSettlementDoc)
+          })
           this.needsReconcile(
             batch.targetTicketId,
             `自动返修等待 Reviewer 静默未通过: ${stopRes.failureReason ?? '未知'}`,
@@ -10877,6 +11107,9 @@ export class Domain {
           if (prevHandle && prevHandle.status !== 'stopped' && prevHandle.status !== 'completed') {
             this.store.saveWorkerHandle({ ...prevHandle, status: 'stopped', endedAt: at })
           }
+          if (prevHandle) {
+            this.onGenerationEnded?.(prevHandle.assignmentId, prevHandle.generation)
+          }
           this.tickets.restart(core, running, 'auto_review_rework', cur.remediationNote ?? cur.reason)
           const updatedCore = this.coreTicket(p)
           const nextPending = latestAssignment(updatedCore)
@@ -10914,6 +11147,17 @@ export class Domain {
       if (claimed.actionType === 'deliver') {
         const stopRes = await this.stopBatchReviewersAndConfirmQuiescence(batch, adapters, '自动复核全部通过，停止其余 Reviewer 准备交付')
         if (!stopRes.allQuiescent) {
+          this.store.atomic(() => {
+            const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
+            if (!cur || cur.status === 'done') return
+            this.store.saveDoc('review_settlement', cur.id, {
+              ...cur,
+              status: 'in_flight',
+              unstoppedReviewerIds: stopRes.unstoppedReviewerIds,
+              blockedReason: stopRes.failureReason ?? '仍有 Reviewer 未确认静默，待后续核对',
+              updatedAt: this.now(),
+            } satisfies ReviewSettlementDoc)
+          })
           this.needsReconcile(
             batch.targetTicketId,
             `自动复核交付前 Reviewer 未确认静默: ${stopRes.failureReason ?? '未知'}`,
@@ -11068,7 +11312,10 @@ export class Domain {
         const candidateSummary = savedCandidate?.summary ?? batch.summary ?? '自动复核全部通过'
         const candidateEvidence = evidenceList(savedCandidate?.evidence)
         let finalGate: LandingGateResult
-        if (parentNow.gitDeliveryMode === 'local_only') {
+        const savedFinalGate = claimed.pendingFinalGate
+        if (savedFinalGate?.passed) {
+          finalGate = savedFinalGate
+        } else if (parentNow.gitDeliveryMode === 'local_only') {
           finalGate = {
             passed: true,
             verifiedCommit: batch.verifiedCommit,
@@ -11136,6 +11383,21 @@ export class Domain {
             })
             return
           }
+          this.store.atomic(() => {
+            const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
+            if (!cur || cur.status === 'done') return
+            this.store.saveDoc('review_settlement', cur.id, {
+              ...cur,
+              pendingFinalGate: {
+                passed: true,
+                ...(finalGate.verifiedCommit ? { verifiedCommit: finalGate.verifiedCommit } : {}),
+                ...(finalGate.summary ? { summary: finalGate.summary } : {}),
+                ...(finalGate.evidence ? { evidence: finalGate.evidence } : {}),
+              },
+              ...(cur.remoteIntent ? { remoteIntent: { ...cur.remoteIntent, step: 'done', receipt: finalGate.evidence ?? null } } : {}),
+              updatedAt: this.now(),
+            } satisfies ReviewSettlementDoc)
+          })
         }
 
         const allNonBlocking: AutoReviewFindingItem[] = []
@@ -11217,7 +11479,10 @@ export class Domain {
             ...cur,
             status: 'done',
             resultRef: reportRef(reportId),
-            ...(cur.remoteIntent ? { remoteIntent: { ...cur.remoteIntent, receipt: finalGate.evidence ?? null } } : {}),
+            pendingFinalGate: null,
+            unstoppedReviewerIds: [],
+            blockedReason: null,
+            ...(cur.remoteIntent ? { remoteIntent: { ...cur.remoteIntent, step: 'done', receipt: finalGate.evidence ?? null } } : {}),
             updatedAt: at,
             completedAt: at,
           } satisfies ReviewSettlementDoc)
@@ -11236,7 +11501,19 @@ export class Domain {
       const meta = getTicketMeta(this.store, row.id)
       if (!meta.autoReview || !row.activeAssignmentId) continue
       const pending = this.store.getDoc<{ autoReviewBatchId?: string | null }>('pending_review', row.id)
-      if (pending?.autoReviewBatchId) continue
+      if (pending?.autoReviewBatchId) {
+        const linkedBatch = this.store.getDoc<ReviewBatchDoc>('review_batch', pending.autoReviewBatchId)
+        if (!linkedBatch) {
+          this.store.atomic(() => {
+            const fresh = this.requireTicket(row.id)
+            if (fresh.status === 'verifying') {
+              this.quarantineBrokenAutoReviewBatchInTx(fresh, `启动恢复发现 pending_review 指向缺失批次 ${pending.autoReviewBatchId}`)
+            }
+          })
+          reconciled.push(row.id)
+        }
+        continue
+      }
       const reviewRound = (meta.autoReviewReworksUsed ?? 0) + 1
       const batchKey = buildAutoReviewBatchKey(row.id, row.activeGeneration, reviewRound)
       if (this.store.getDoc<ReviewBatchDoc>('review_batch', reviewBatchDocId(batchKey))) continue
@@ -11327,6 +11604,17 @@ export class Domain {
       if (batch.status !== 'collecting') continue
       const parent = this.store.getTicketIndex(batch.targetTicketId)
       if (!parent || TERMINAL_STATUSES.has(parent.status) || parent.status === 'paused' || this.isMigrationFrozen(parent.id)) {
+        continue
+      }
+      const fracture = this.inspectAutoReviewBatchFracture(batch)
+      if (fracture) {
+        this.store.atomic(() => {
+          const freshParent = this.store.getTicketIndex(batch.targetTicketId)
+          if (freshParent && !TERMINAL_STATUSES.has(freshParent.status)) {
+            this.quarantineBrokenAutoReviewBatchInTx(freshParent, fracture, batch.batchKey, batch)
+          }
+        })
+        reconciled.push(batch.targetTicketId)
         continue
       }
       for (const reviewerId of batch.requiredReviewerTicketIds) {

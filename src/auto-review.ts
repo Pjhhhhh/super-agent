@@ -177,7 +177,7 @@ export interface RemoteDeliveryIntent {
   readonly targetCommit: string
   readonly opId: string
   readonly gitDeliveryMode: string
-  readonly step: 'deliver'
+  readonly step: 'deliver' | 'push' | 'create_pr' | 'merge' | 'done'
   readonly startedAt: string
   readonly receipt?: unknown
 }
@@ -202,6 +202,13 @@ export interface ReviewSettlementDoc {
   readonly remediationNote: string | null
   readonly attentionId: string | null
   readonly blockedReason: string | null
+  readonly unstoppedReviewerIds?: readonly string[]
+  readonly pendingFinalGate?: {
+    readonly passed: true
+    readonly verifiedCommit?: string
+    readonly summary?: string
+    readonly evidence?: readonly unknown[]
+  } | null
   readonly remoteIntent?: RemoteDeliveryIntent | null
   readonly createdAt: string
   readonly updatedAt: string
@@ -818,15 +825,17 @@ export function buildAutoReviewInstructions(snapshot: ReviewInputSnapshot): stri
       targetRequirementsVersion: snapshot.requirementsVersion,
       targetArtifactDigest: snapshot.targetArtifactDigest,
       verdict: 'approved | changes_requested | rejected | inconclusive',
-      tests: snapshot.testsConfigured ? '<逐项对应本轮全部验收命令结果>' : [],
-      evidence: [{ anchor: '<规范相对路径或 path:start-end>', claim: '<核验主张>', sourceRef: '<见允许 sourceRefs>' }],
-      blocking: [],
-      nonBlocking: [],
+      tests: snapshot.testsConfigured
+        ? [{ command: ['<cmd>'], cwd: '<worktreePath>', exitCode: 0, stdout: '<原样 stdout>', stderr: '<原样 stderr>', truncated: false }]
+        : [],
+      evidence: [{ anchor: '<规范相对路径或 path:start-end>', side: 'new | old (行级锚点必填)', claim: '<核验主张>', sourceRef: '<见允许 sourceRefs>' }],
+      blocking: [{ anchor: '<规范相对路径或 path:start-end>', side: 'new | old (行级锚点必填)', action: 'modify | add | delete | must_preserve', instruction: '<明确返修指令>', desiredValue: '<可选期望文本>', sourceRef: '<见允许 sourceRefs>' }],
+      nonBlocking: [{ anchor: '<规范相对路径或 path:start-end>', side: 'new | old (行级锚点必填)', action: 'modify | add | delete | must_preserve', instruction: '<可选改进建议>', sourceRef: '<见允许 sourceRefs>' }],
       summary: '<审查结论摘要>',
     }),
     snapshot.diffTruncated
-      ? `[差异分页提示] 本次差异总长 ${snapshot.diffTotalLength} 字符，首段已截断（共 ${snapshot.diffPages.length} 页）；请使用受限引用 ${snapshotRef} 分页读取完整差异后再裁决，未读全前禁止自动批准。`
-      : `[快照引用] ${snapshotRef}`,
+      ? `[差异分页提示] 本次差异总长 ${snapshot.diffTotalLength} 字符，首段已截断（共 ${snapshot.diffPages.length} 页）；请调用 Worker MCP 工具 sa_worker_read_snapshot（参数 { ref: "${snapshotRef}", offset: 1, limit: 1 } 至 offset: ${snapshot.diffPages.length - 1}）分页读取全部差异后再裁决，未读全前禁止自动批准。`
+      : `[快照引用] ${snapshotRef}（如需重读可调用 Worker MCP 工具 sa_worker_read_snapshot，参数 { ref: "${snapshotRef}", offset: 0, limit: 1 }）`,
     '<review-input-snapshot>',
     `userGoal: ${JSON.stringify(snapshot.userGoal)}`,
     `followRequirements: ${JSON.stringify(snapshot.followRequirements)}`,
@@ -949,7 +958,7 @@ export function prefetchAutoReviewGitData(input: {
   const candidatePaths = new Set<string>(input.existingBlockingPaths ?? [])
   const rv = input.rawVerdict ? (input.rawVerdict as Record<string, unknown>) : null
   if (rv) {
-    for (const field of ['blocking', 'nonBlocking'] as const) {
+    for (const field of ['evidence', 'blocking', 'nonBlocking'] as const) {
       const list = rv[field]
       if (!Array.isArray(list)) continue
       for (const entry of list) {
@@ -1007,6 +1016,24 @@ export function prefetchAutoReviewGitData(input: {
   }
 }
 
+function resolveSnapshotLineCount(
+  side: 'old' | 'new',
+  filePath: string,
+  snapshot: ReviewInputSnapshot,
+  worktreePath: string,
+  gitPrefetch?: ReviewGitPrefetch,
+): number | null {
+  const fromSnap = side === 'old' ? snapshot.oldFileLineCounts[filePath] : snapshot.newFileLineCounts[filePath]
+  if (fromSnap !== undefined) return fromSnap
+  const prefetchedMap = side === 'old' ? gitPrefetch?.extraOldLineCounts : gitPrefetch?.extraNewLineCounts
+  if (prefetchedMap && Object.prototype.hasOwnProperty.call(prefetchedMap, filePath)) {
+    return prefetchedMap[filePath] ?? null
+  }
+  if (gitPrefetch) return null
+  const commit = side === 'old' ? snapshot.baseCommit : snapshot.verifiedCommit
+  return readGitFileLineCount(worktreePath, commit, filePath)
+}
+
 function validateFindingList(
   rawList: unknown,
   fieldName: 'blocking' | 'nonBlocking',
@@ -1040,29 +1067,18 @@ function validateFindingList(
       throw new Error(`${fieldName} 项 desiredValue 必须为字符串`)
     }
     const parsed = parseReviewAnchor(obj.anchor, obj.side)
-    const resolveLineCount = (side: 'old' | 'new', filePath: string): number | null => {
-      const fromSnap = side === 'old' ? snapshot.oldFileLineCounts[filePath] : snapshot.newFileLineCounts[filePath]
-      if (fromSnap !== undefined) return fromSnap
-      const prefetchedMap = side === 'old' ? gitPrefetch?.extraOldLineCounts : gitPrefetch?.extraNewLineCounts
-      if (prefetchedMap && Object.prototype.hasOwnProperty.call(prefetchedMap, filePath)) {
-        return prefetchedMap[filePath] ?? null
-      }
-      if (gitPrefetch) return null
-      const commit = side === 'old' ? snapshot.baseCommit : snapshot.verifiedCommit
-      return readGitFileLineCount(worktreePath, commit, filePath)
-    }
     if (parsed.startLine !== null && parsed.endLine !== null) {
       if (!parsed.side) {
         throw new Error(`${fieldName} 行级锚点必须标明旧侧或新侧 (side='old'|'new' 或 old:/new: 前缀): ${parsed.raw}`)
       }
       const commit = parsed.side === 'old' ? snapshot.baseCommit : snapshot.verifiedCommit
-      const lineCount = resolveLineCount(parsed.side, parsed.path)
+      const lineCount = resolveSnapshotLineCount(parsed.side, parsed.path, snapshot, worktreePath, gitPrefetch)
       if (lineCount === null || lineCount < 1 || parsed.endLine > lineCount) {
         throw new Error(`${fieldName} 行级锚点超出提交 ${commit.slice(0, 8)} 实际行数: ${parsed.raw}`)
       }
     } else if (action !== 'add') {
-      const existsInOld = resolveLineCount('old', parsed.path) !== null
-      const existsInNew = resolveLineCount('new', parsed.path) !== null
+      const existsInOld = resolveSnapshotLineCount('old', parsed.path, snapshot, worktreePath, gitPrefetch) !== null
+      const existsInNew = resolveSnapshotLineCount('new', parsed.path, snapshot, worktreePath, gitPrefetch) !== null
       if (!existsInOld && !existsInNew) {
         throw new Error(`${fieldName} 项锚点路径在目标提交中不存在: ${parsed.path}`)
       }
@@ -1228,8 +1244,9 @@ export function validateAutoReviewSubmission(input: {
     if (!allowedRefs.has(sourceRef)) {
       return { ok: false, reasonCode: 'missing_evidence', reason: `evidence 引用不在本快照允许范围内: ${sourceRef}` }
     }
+    let parsedAnchor: ParsedAnchor
     try {
-      parseReviewAnchor(anchor)
+      parsedAnchor = parseReviewAnchor(anchor, eObj.side)
     } catch (err) {
       return {
         ok: false,
@@ -1237,12 +1254,50 @@ export function validateAutoReviewSubmission(input: {
         reason: `evidence 锚点不规范或越界: ${err instanceof Error ? err.message : String(err)}`,
       }
     }
+    if (sourceRef.startsWith('git:file:')) {
+      const refFilePath = sourceRef.slice('git:file:'.length)
+      if (parsedAnchor.path !== refFilePath) {
+        return {
+          ok: false,
+          reasonCode: 'missing_evidence',
+          reason: `evidence 锚点路径 (${parsedAnchor.path}) 与 sourceRef (${sourceRef}) 不匹配`,
+        }
+      }
+    }
+    if (parsedAnchor.startLine !== null && parsedAnchor.endLine !== null) {
+      if (!parsedAnchor.side) {
+        return {
+          ok: false,
+          reasonCode: 'missing_evidence',
+          reason: `evidence 行级锚点必须标明旧侧或新侧 (side='old'|'new' 或 old:/new: 前缀): ${parsedAnchor.raw}`,
+        }
+      }
+      const lineCount = resolveSnapshotLineCount(parsedAnchor.side, parsedAnchor.path, input.snapshot, input.worktreePath, input.gitPrefetch)
+      const commit = parsedAnchor.side === 'old' ? input.snapshot.baseCommit : input.snapshot.verifiedCommit
+      if (lineCount === null || lineCount < 1 || parsedAnchor.endLine > lineCount) {
+        return {
+          ok: false,
+          reasonCode: 'missing_evidence',
+          reason: `evidence 行级锚点超出提交 ${commit.slice(0, 8)} 实际行数或文件不存在: ${parsedAnchor.raw}`,
+        }
+      }
+    } else if (sourceRef === 'git:diff' || sourceRef.startsWith('git:file:')) {
+      const existsInOld = resolveSnapshotLineCount('old', parsedAnchor.path, input.snapshot, input.worktreePath, input.gitPrefetch) !== null
+      const existsInNew = resolveSnapshotLineCount('new', parsedAnchor.path, input.snapshot, input.worktreePath, input.gitPrefetch) !== null
+      if (!existsInOld && !existsInNew) {
+        return {
+          ok: false,
+          reasonCode: 'missing_evidence',
+          reason: `evidence 锚点路径在目标提交中不存在: ${parsedAnchor.path}`,
+        }
+      }
+    }
     if (!input.snapshot.testsConfigured && FALSE_TEST_PASS_CLAIM.test(claim) && !NEGATED_TEST_NOTE.test(claim)) {
       return { ok: false, reasonCode: 'missing_evidence', reason: '未配置验收命令时禁止在 evidence 中声称项目测试通过' }
     }
-    const dedupKey = `${sourceRef}\0${anchor}\0${claim}`
+    const dedupKey = `${sourceRef}\0${parsedAnchor.raw}\0${parsedAnchor.side ?? ''}\0${claim}`
     if (!evidenceDedup.has(dedupKey)) {
-      evidenceDedup.set(dedupKey, { anchor, claim, sourceRef })
+      evidenceDedup.set(dedupKey, { anchor: parsedAnchor.raw, claim, sourceRef })
     }
   }
   const evidence = [...evidenceDedup.values()]
