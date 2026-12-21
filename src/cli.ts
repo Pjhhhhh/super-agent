@@ -909,7 +909,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const port = portRaw !== undefined ? parseIntFlag(portRaw, '--port', { min: 1, max: 65535 }) : undefined
     const server = new CoordinatorServer({
       paths: resolvePaths({ homeDir: homeOverride }),
-      settingsPath: settingsOverride ?? defaultSettingsPath(),
+      settingsPath: settingsOverride ?? defaultSettingsPath(homeOverride),
       ...(port !== undefined ? { port } : {}),
     })
     const boundPort = await server.start()
@@ -1164,7 +1164,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
             : [],
         })
       }
-      const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
+      const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath(homeOverride))
       const domain = new Domain({ dbPath: paths.dbPath, settings })
       try {
         const next = domain.setAutoRoutePolicy(patch)
@@ -1286,7 +1286,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return
     }
     const paths = resolvePaths({ homeDir: homeOverride })
-    const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
+    const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath(homeOverride))
     const domain = new Domain({ dbPath: paths.dbPath, settings })
     try {
       const tickets = domain.list(all ? { all: true, includeArchived } : filterArgs)
@@ -1325,7 +1325,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return
     }
     const paths = resolvePaths({ homeDir: homeOverride })
-    const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
+    const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath(homeOverride))
     const domain = new Domain({ dbPath: paths.dbPath, settings })
     try {
       const poller = new SourcePoller({ domain, settings })
@@ -1427,25 +1427,34 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const paths = resolvePaths({ homeDir: homeOverride })
     const cliSessionsPath = join(paths.homeDir, 'cli-sessions.json')
     const cliSessionKey = `${surface}\0${workspace}`
-    const loadSavedSessionId = (): string | undefined => {
+    const loadSavedSession = (): { clientSessionId: string; hostCreated: boolean } | undefined => {
       try {
         const parsedSessions = JSON.parse(readFileSync(cliSessionsPath, 'utf8')) as Record<string, unknown>
         const value = parsedSessions[cliSessionKey]
-        return typeof value === 'string' && value.trim() ? value.trim() : undefined
+        if (typeof value === 'string' && value.trim()) {
+          return { clientSessionId: value.trim(), hostCreated: true }
+        }
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const rec = value as Record<string, unknown>
+          const cid = typeof rec.clientSessionId === 'string' ? rec.clientSessionId.trim() : ''
+          if (cid) return { clientSessionId: cid, hostCreated: rec.hostCreated === true }
+        }
+        return undefined
       } catch {
         return undefined
       }
     }
-    const saveSessionId = (nextId: string): void => {
+    const saveSessionState = (nextId: string, hostCreated: boolean): void => {
       try {
-        let current: Record<string, string> = {}
+        let current: Record<string, unknown> = {}
         try {
           const parsedSessions = JSON.parse(readFileSync(cliSessionsPath, 'utf8')) as Record<string, unknown>
           for (const [k, v] of Object.entries(parsedSessions)) {
-            if (typeof v === 'string' && v.trim()) current[k] = v.trim()
+            if (typeof v === 'string' && v.trim()) current[k] = { clientSessionId: v.trim(), hostCreated: true }
+            else if (v && typeof v === 'object' && !Array.isArray(v)) current[k] = v
           }
         } catch {}
-        current[cliSessionKey] = nextId
+        current[cliSessionKey] = { clientSessionId: nextId, hostCreated }
         mkdirSync(dirname(cliSessionsPath), { recursive: true, mode: 0o700 })
         const tmpPath = `${cliSessionsPath}.${process.pid}.${randomUUID()}.tmp`
         writeFileSync(tmpPath, `${JSON.stringify(current, null, 2)}\n`, { mode: 0o600 })
@@ -1454,13 +1463,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       } catch {}
     }
     const explicitSession = parsed.flags.get('--session')?.trim()
-    const restoredSession = explicitSession ? undefined : loadSavedSessionId()
-    let sessionId = explicitSession || restoredSession || randomUUID()
-    let lockedHostSession = Boolean(explicitSession || restoredSession)
+    const restoredSession = explicitSession ? undefined : loadSavedSession()
+    let sessionId = explicitSession || restoredSession?.clientSessionId || randomUUID()
+    let lockedHostSession = Boolean(explicitSession || restoredSession?.hostCreated)
     const cwd = isNoWorkspace(workspace) ? process.cwd() : workspace
     const childEnv: NodeJS.ProcessEnv = { ...process.env }
     const codexHomeOverride = parsed.flags.get('--codex-home')?.trim()
     if (homeOverride) childEnv.SUPER_AGENT_HOME = resolve(homeOverride)
+    childEnv.SA_WRAPPER_CLIENT_SESSION_ID = sessionId
+    childEnv.SA_SURFACE = surface
     if (codexHomeOverride) {
       childEnv.CODEX_HOME = resolve(codexHomeOverride)
     } else if (command === 'codex' && homeOverride && !childEnv.CODEX_HOME?.trim()) {
@@ -1510,72 +1521,174 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         }
       })
     }
-    const runHostTurn = (line: string): Promise<{ reply: string; nextSessionId?: string }> => new Promise((resolveTurn, rejectTurn) => {
-      const bin = command === 'agy'
-        ? (process.env.SA_AGY_BIN?.trim() || 'agy')
-        : (process.env.SA_CODEX_BIN?.trim() || 'codex')
-      const args = command === 'agy'
-        ? [
-            '--no-server',
-            ...(lockedHostSession ? ['--conversation', sessionId] : []),
-            '-p',
-            line,
-            '--output-format',
-            'json',
-          ]
-        : [
-            'exec',
-            ...(lockedHostSession ? ['resume', sessionId] : []),
-            '--json',
-            '--skip-git-repo-check',
-            line,
-          ]
-      const child = spawn(bin, args, { cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] })
+    const hookScriptPath = fileURLToPath(new URL('../bin/auto-route-hook.mjs', import.meta.url))
+    const runHookPreflight = (line: string): Promise<{ intercepted: boolean; reply: string }> => new Promise(resolveHook => {
+      const hookArgs = [
+        hookScriptPath,
+        '--host',
+        command,
+        '--surface',
+        surface,
+        '--event',
+        command === 'agy' ? 'PreInvocation' : 'UserPromptSubmit',
+        ...(homeOverride ? ['--home', resolve(homeOverride)] : []),
+      ]
+      const payload = command === 'agy'
+        ? {
+            conversationId: sessionId,
+            invocationNum: 0,
+            lastUserInput: line,
+            workspacePaths: isNoWorkspace(workspace) ? [] : [workspace],
+          }
+        : {
+            session_id: sessionId,
+            prompt: line,
+            cwd,
+          }
+      const child = spawn(process.execPath, hookArgs, { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] })
       let stdout = ''
-      let stderr = ''
+      let settled = false
+      const finish = (result: { intercepted: boolean; reply: string }) => {
+        if (settled) return
+        settled = true
+        resolveHook(result)
+      }
       child.stdout.setEncoding('utf8')
-      child.stderr.setEncoding('utf8')
       child.stdout.on('data', chunk => { stdout += String(chunk) })
-      child.stderr.on('data', chunk => { stderr += String(chunk) })
-      child.once('error', rejectTurn)
+      child.once('error', () => finish({ intercepted: false, reply: '' }))
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM')
+        finish({ intercepted: false, reply: '' })
+      }, 32_000)
+      timer.unref?.()
       child.once('close', code => {
-        let nextSessionId: string | undefined
-        let reply = ''
-        if (command === 'agy') {
-          try {
-            const parsedJson = JSON.parse(stdout.trim()) as Record<string, unknown>
-            const cid = parsedJson.conversation_id ?? parsedJson.conversationId ?? parsedJson.sessionId
-            if (typeof cid === 'string' && cid.trim()) nextSessionId = cid.trim()
-            const textCandidate = parsedJson.response ?? parsedJson.result ?? parsedJson.message ?? parsedJson.text
-            reply = typeof textCandidate === 'string' ? textCandidate.trim() : stdout.trim()
-          } catch {
-            reply = stdout.trim()
-          }
-        } else {
-          const messages: string[] = []
-          for (const rawLine of stdout.split('\n')) {
-            const trimmed = rawLine.trim()
-            if (!trimmed) continue
-            try {
-              const ev = JSON.parse(trimmed) as Record<string, unknown>
-              if (ev.type === 'thread.started' && typeof ev.thread_id === 'string' && ev.thread_id.trim()) {
-                nextSessionId = ev.thread_id.trim()
-              }
-              const item = ev.item as Record<string, unknown> | undefined
-              if (ev.type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
-                messages.push(item.text.trim())
-              }
-            } catch {}
-          }
-          reply = messages.join('\n').trim() || stdout.trim()
-        }
-        if (code !== 0 && !reply) {
-          rejectTurn(new Error(stderr.trim() || `${bin} 退出码 ${String(code)}`))
+        clearTimeout(timer)
+        if (code !== 0) {
+          finish({ intercepted: false, reply: '' })
           return
         }
-        resolveTurn({ reply: reply || stderr.trim(), ...(nextSessionId ? { nextSessionId } : {}) })
+        try {
+          const parsedOut = JSON.parse(stdout.trim() || '{}') as Record<string, unknown>
+          const isTerminated = parsedOut.terminationBehavior === 'terminate' || parsedOut.decision === 'block'
+          if (!isTerminated) {
+            finish({ intercepted: false, reply: '' })
+            return
+          }
+          let reply = ''
+          if (typeof parsedOut.reason === 'string' && parsedOut.reason.trim()) {
+            reply = parsedOut.reason.trim()
+          }
+          const steps = Array.isArray(parsedOut.injectSteps) ? parsedOut.injectSteps : []
+          for (const rawStep of steps) {
+            if (!rawStep || typeof rawStep !== 'object') continue
+            const step = rawStep as Record<string, unknown>
+            const errObj = step.errorMessage as Record<string, unknown> | undefined
+            if (typeof errObj?.userMessage === 'string' && errObj.userMessage.trim()) {
+              reply = errObj.userMessage.trim()
+              break
+            }
+            const sysObj = step.systemMessage as Record<string, unknown> | undefined
+            const meta = sysObj?.metadata as Record<string, unknown> | undefined
+            if (typeof meta?.user_markdown === 'string' && meta.user_markdown.trim()) {
+              reply = meta.user_markdown.trim()
+              break
+            }
+            if (typeof sysObj?.systemMessage === 'string' && sysObj.systemMessage.trim()) {
+              reply = sysObj.systemMessage.trim()
+              break
+            }
+          }
+          finish({ intercepted: true, reply })
+        } catch {
+          finish({ intercepted: false, reply: '' })
+        }
       })
+      child.stdin.on('error', () => {})
+      child.stdin.end(JSON.stringify(payload))
     })
+    const runHostTurn = async (line: string): Promise<{ reply: string; nextSessionId?: string; bindCurrentSession?: boolean }> => {
+      const preflight = await runHookPreflight(line)
+      if (preflight.intercepted) {
+        return { reply: preflight.reply, bindCurrentSession: true }
+      }
+      return await new Promise((resolveTurn, rejectTurn) => {
+        const bin = command === 'agy'
+          ? (process.env.SA_AGY_BIN?.trim() || 'agy')
+          : (process.env.SA_CODEX_BIN?.trim() || 'codex')
+        const args = command === 'agy'
+          ? [
+              '--no-server',
+              ...(lockedHostSession ? ['--conversation', sessionId] : []),
+              '-p',
+              line,
+              '--output-format',
+              'json',
+            ]
+          : [
+              'exec',
+              ...(lockedHostSession ? ['resume', sessionId] : []),
+              '--json',
+              '--skip-git-repo-check',
+              line,
+            ]
+        const child = spawn(bin, args, { cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] })
+        let stdout = ''
+        let stderr = ''
+        child.stdout.setEncoding('utf8')
+        child.stderr.setEncoding('utf8')
+        child.stdout.on('data', chunk => { stdout += String(chunk) })
+        child.stderr.on('data', chunk => { stderr += String(chunk) })
+        child.once('error', rejectTurn)
+        child.once('close', code => {
+          let nextSessionId: string | undefined
+          let reply = ''
+          if (command === 'agy') {
+            try {
+              const parsedJson = JSON.parse(stdout.trim()) as Record<string, unknown>
+              const cid = parsedJson.conversation_id ?? parsedJson.conversationId ?? parsedJson.sessionId
+              if (typeof cid === 'string' && cid.trim()) nextSessionId = cid.trim()
+              const textCandidate = parsedJson.response ?? parsedJson.result ?? parsedJson.message ?? parsedJson.text
+              reply = typeof textCandidate === 'string' ? textCandidate.trim() : stdout.trim()
+            } catch {
+              reply = stdout.trim()
+            }
+            if (!reply && stderr.trim()) {
+              const agyErrMatch = /AGY_ERROR:\s*(\{[^\n]*\})/.exec(stderr)
+              if (agyErrMatch) {
+                try {
+                  const errParsed = JSON.parse(agyErrMatch[1]!) as Record<string, unknown>
+                  if (typeof errParsed.short_error === 'string' && errParsed.short_error.trim()) {
+                    reply = errParsed.short_error.trim()
+                  }
+                } catch {}
+              }
+            }
+          } else {
+            const messages: string[] = []
+            for (const rawLine of stdout.split('\n')) {
+              const trimmed = rawLine.trim()
+              if (!trimmed) continue
+              try {
+                const ev = JSON.parse(trimmed) as Record<string, unknown>
+                if (ev.type === 'thread.started' && typeof ev.thread_id === 'string' && ev.thread_id.trim()) {
+                  nextSessionId = ev.thread_id.trim()
+                }
+                const item = ev.item as Record<string, unknown> | undefined
+                if (ev.type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
+                  messages.push(item.text.trim())
+                }
+              } catch {}
+            }
+            reply = messages.join('\n').trim() || stdout.trim()
+          }
+          if (code !== 0 && !reply) {
+            rejectTurn(new Error(stderr.trim() || `${bin} 退出码 ${String(code)}`))
+            return
+          }
+          resolveTurn({ reply: reply || stderr.trim(), ...(nextSessionId ? { nextSessionId } : {}) })
+        })
+      })
+    }
     startInboxForSession(sessionId)
     let turnQueue: Promise<void> = Promise.resolve()
     const stopAll = () => {
@@ -1604,9 +1717,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
             const res = await runHostTurn(line)
             if (res.nextSessionId && (!lockedHostSession || res.nextSessionId !== sessionId)) {
               sessionId = res.nextSessionId
+              childEnv.SA_WRAPPER_CLIENT_SESSION_ID = sessionId
               lockedHostSession = true
-              saveSessionId(sessionId)
+              saveSessionState(sessionId, true)
               startInboxForSession(sessionId)
+            } else if (res.bindCurrentSession) {
+              saveSessionState(sessionId, lockedHostSession)
             }
             if (res.reply) {
               await writeLinePreserveInput(res.reply)
@@ -1840,7 +1956,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const role = parseAgentRole(parsed.flags.get('--role') ?? 'worker')
     const surfaceRaw = parsed.flags.get('--surface')
-    const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath())
+    const settings = loadHostRoutingSettings(settingsOverride ?? defaultSettingsPath(homeOverride))
     const surface: PoolKey = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : settings.defaultSurface
     const targetPoolRaw = parsed.flags.get('--target-pool')
     const targetPool = targetPoolRaw !== undefined ? parseExecutionPoolKey(targetPoolRaw, '--target-pool') : undefined

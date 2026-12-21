@@ -172,6 +172,8 @@ function stripInheritedHostEnv(env: NodeJS.ProcessEnv): void {
       delete env[key]
     }
   }
+  delete env.SA_WRAPPER_CLIENT_SESSION_ID
+  delete env.SA_SURFACE
 }
 
 const NON_EXEC_WRITE_TOOL_PATTERN = /^(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file)$/i

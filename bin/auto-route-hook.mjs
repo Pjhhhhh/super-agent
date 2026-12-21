@@ -126,6 +126,13 @@ const SAFE_READ_COMMANDS = new Set([
   'true', 'false', 'test', '[', 'stat', 'readlink', 'realpath', 'basename', 'dirname',
 ])
 
+function isBackgroundEnv() {
+  return process.env.SA_WORKER_HOST === '1'
+    || process.env.SA_RESIDENT_ROUTER_SELF === '1'
+    || Boolean(process.env.SA_ASSIGNMENT_ID?.trim())
+    || Boolean(process.env.SA_TICKET_ID?.trim())
+}
+
 function parseArgs(argv) {
   let host = ''
   let event = ''
@@ -141,6 +148,10 @@ function parseArgs(argv) {
     else if (a.startsWith('--home=')) homeDir = a.slice(7).trim()
     else if (a === '--surface' && argv[i + 1]) surface = argv[++i].trim().toLowerCase()
     else if (a.startsWith('--surface=')) surface = a.slice(10).trim().toLowerCase()
+  }
+  if (!surface && !isBackgroundEnv()) {
+    const envSurface = process.env.SA_SURFACE?.trim().toLowerCase() ?? ''
+    if (VALID_SURFACES.has(envSurface)) surface = envSurface
   }
   return { host, event, homeDir, surface }
 }
@@ -188,9 +199,10 @@ function detectSurface(host, input) {
 }
 
 function extractSessionId(host, input) {
-  const raw = host === 'codex'
+  const wrapperSessionId = !isBackgroundEnv() ? (process.env.SA_WRAPPER_CLIENT_SESSION_ID?.trim() ?? '') : ''
+  const raw = wrapperSessionId || (host === 'codex'
     ? (input.session_id ?? input.sessionId ?? input.thread_id ?? process.env.CODEX_THREAD_ID ?? '')
-    : (input.conversationId ?? input.session_id ?? input.sessionId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? '')
+    : (input.conversationId ?? input.session_id ?? input.sessionId ?? process.env.ANTIGRAVITY_CONVERSATION_ID ?? ''))
   return typeof raw === 'string' ? raw.trim() : ''
 }
 

@@ -919,6 +919,9 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       ...process.env,
       SA_WORKER_HOST: '1',
     }
+    delete env.SA_WRAPPER_CLIENT_SESSION_ID
+    delete env.SA_SURFACE
+    delete env.SA_RESIDENT_ROUTER_SELF
     if (this.codexHome) env.CODEX_HOME = this.codexHome
 
     const child = spawn(this.codexBin, args, {

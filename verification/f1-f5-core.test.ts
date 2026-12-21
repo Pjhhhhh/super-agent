@@ -20,7 +20,8 @@ import { CoordinatorServer } from '../src/http-mcp.ts'
 import { codexInboxDisplay, formatInboxReceiptLines } from '../src/inbox.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { ensureIsolatedAgyGeminiDir, ensurePaths, resolvePaths } from '../src/paths.ts'
-import { buildResidentRouterPrompt, type PersistedRouterTriggerDoc } from '../src/resident-router.ts'
+import { buildResidentRouterPrompt, isRouterPermissionAllowed, type PersistedRouterTriggerDoc } from '../src/resident-router.ts'
+import { defaultSettingsPath } from '../src/settings.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -928,5 +929,269 @@ process.stdout.write(JSON.stringify({ response: 'hello-no-id' }) + '\\n')
     await runWrapperCase('exit_command', argvLog)
     rmSync(argvLog, { force: true })
     await runWrapperCase('stdin_eof', argvLog)
+  })
+})
+
+test('V4: 隔离 settings 路径、AGY ACP 权限白名单与 CLI 薄包装器 Hook 预检会话对齐', async () => {
+  await withTempDir(async dir => {
+    const prevSettings = process.env.SUPER_AGENT_SETTINGS
+    const prevHome = process.env.SUPER_AGENT_HOME
+    try {
+      delete process.env.SUPER_AGENT_SETTINGS
+      delete process.env.SUPER_AGENT_HOME
+      const isoHome = join(dir, 'iso-home')
+      assert.equal(defaultSettingsPath(isoHome), join(resolve(isoHome), 'settings.json'))
+      process.env.SUPER_AGENT_HOME = isoHome
+      assert.equal(defaultSettingsPath(), join(resolve(isoHome), 'settings.json'))
+    } finally {
+      if (prevSettings === undefined) delete process.env.SUPER_AGENT_SETTINGS
+      else process.env.SUPER_AGENT_SETTINGS = prevSettings
+      if (prevHome === undefined) delete process.env.SUPER_AGENT_HOME
+      else process.env.SUPER_AGENT_HOME = prevHome
+    }
+
+    const routerHome = join(dir, 'router-home')
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_submit)',
+          title: 'super-agent-router/sa_submit',
+          rawInput: {
+            message: '统计 CSV',
+            tasks: [{ title: '核对', instructions: '严格遵守 admin/ 与 backups/ 隔离，不修改文件' }],
+          },
+        },
+      }, routerHome),
+      true,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'call_mcp_tool',
+          rawInput: { ServerName: 'super-agent-router', ToolName: 'sa_submit' },
+        },
+      }, routerHome),
+      true,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_policy)',
+          rawInput: { action: 'set' },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'call_mcp_tool',
+          rawInput: { ServerName: 'super-agent', ToolName: 'sa_submit' },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'write_file',
+          rawInput: { Path: join(dir, 'a.txt') },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_read)',
+          rawInput: { ref: join(routerHome, 'auth.token') },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_read)',
+          rawInput: { ref: join(routerHome, 'agy-app-endpoint.json') },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_read)',
+          rawInput: { ref: join(routerHome, 'auto-route-policy.json') },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_read)',
+          rawInput: { ref: join(routerHome, 'worker-sessions.json') },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_read)',
+          rawInput: { ref: join(routerHome, 'cli-sessions.json') },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_read)',
+          rawInput: { ref: `${routerHome}/./backups/snap` },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_read)',
+          rawInput: { ref: `${routerHome}//backups/snap` },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(super-agent-router/sa_read)',
+          rawInput: { ref: `file://${routerHome}/backups` },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'read_file',
+          title: 'read sa_status',
+          rawInput: { Path: join(routerHome, 'agy-app-endpoint.json') },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'call_mcp_tool',
+          rawInput: { ServerName: 'super-agent-router', ToolName: 'sa_read-evil' },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'call_mcp_tool',
+          rawInput: { ServerName: 'super-agent-router', ToolName: 'evil/sa_read' },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'other_tool',
+          rawInput: { ServerName: 'super-agent-router', ToolName: 'sa_submit' },
+        },
+      }, routerHome),
+      false,
+    )
+    assert.equal(
+      isRouterPermissionAllowed({
+        toolCall: {
+          name: 'mcp(evil-mcp/sa_submit)',
+          rawInput: {},
+        },
+      }, routerHome),
+      false,
+    )
+
+    const repo = join(dir, 'repo-v4')
+    const homeDir = join(dir, 'home-v4')
+    mkdirSync(repo, { recursive: true })
+    const seenSessions: string[] = []
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir }),
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      residentRouterHandler: async input => {
+        if (input.envelope.kind === 'window') seenSessions.push(input.envelope.clientSessionId)
+        return { reply: `router-reply:${input.items[0]?.text ?? ''}` }
+      },
+    })
+    await coord.start()
+    try {
+      const policyRes = await fetch(`http://127.0.0.1:${coord.port}/policy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({ defaultMode: 'auto-route' }),
+      })
+      assert.equal(policyRes.status, 200)
+      for (const surface of ['agy', 'codex'] as const) {
+        const subRepo = join(repo, surface)
+        mkdirSync(subRepo, { recursive: true })
+        const argvLog = join(dir, `${surface}-fallback.jsonl`)
+        const fakeBin = join(dir, `fake-${surface}-v4.mjs`)
+        writeFileSync(fakeBin, `#!/usr/bin/env node
+import fs from 'node:fs'
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + '\\n')
+${surface === 'agy'
+  ? `process.stdout.write(JSON.stringify({ response: 'fallback-agy' }) + '\\n')`
+  : `process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'thr-fb-1' }) + '\\n' + JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'fallback-codex' } }) + '\\n')`}
+`, { mode: 0o755 })
+
+        const child = spawn(process.execPath, [resolve('bin/super-agent.mjs'), surface, '--workspace', subRepo, '--home', homeDir], {
+          env: {
+            ...process.env,
+            SA_AGY_BIN: fakeBin,
+            SA_CODEX_BIN: fakeBin,
+          },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        let stdout = ''
+        let stderr = ''
+        child.stdout.setEncoding('utf8')
+        child.stderr.setEncoding('utf8')
+        child.stdout.on('data', chunk => { stdout += String(chunk) })
+        child.stderr.on('data', chunk => { stderr += String(chunk) })
+        const closed = new Promise<number | null>((resolveClose, rejectClose) => {
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL')
+            rejectClose(new Error(`v4 ${surface} 超时: ${stderr}`))
+          }, 10_000)
+          child.once('close', code => {
+            clearTimeout(timer)
+            resolveClose(code)
+          })
+        })
+        child.stdin.write('普通问答测试\n')
+        await new Promise(r => setTimeout(r, 900))
+        child.stdin.write('/exit\n')
+        const code = await closed
+        assert.equal(code, 0, stderr)
+        assert.ok(stdout.includes('router-reply:普通问答测试'), `stdout=${stdout} stderr=${stderr}`)
+        assert.equal(existsSync(argvLog), false)
+        const saved = JSON.parse(readFileSync(join(homeDir, 'cli-sessions.json'), 'utf8')) as Record<string, { clientSessionId: string; hostCreated: boolean }>
+        const surfaceKey = `${surface}-cli\0${realpathSync(subRepo)}`
+        assert.ok(saved[surfaceKey]?.clientSessionId)
+        assert.equal(saved[surfaceKey]?.hostCreated, false)
+        assert.ok(seenSessions.includes(saved[surfaceKey]!.clientSessionId))
+      }
+    } finally {
+      await coord.stop()
+    }
   })
 })
