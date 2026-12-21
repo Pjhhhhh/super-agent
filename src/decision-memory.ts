@@ -8,6 +8,7 @@ import { assertNoSecrets } from './privacy-guard.ts'
 export const decisionMemoryTool = {
   name: 'sa_memory',
   description: '仅在用户要求时记录、更正、撤回或遗忘长期决定。自动提取须用 propose 写入候选，用户 confirm 后才进入默认召回。仅供上下文参考，不能作为执行授权。',
+  annotations: { destructiveHint: false, openWorldHint: false },
   inputSchema: {
     type: 'object', required: ['action'], additionalProperties: false,
     properties: {

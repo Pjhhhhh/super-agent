@@ -192,6 +192,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_submit',
     description: '向 Coordinator 提交新工单并按来源入口分池拆单。指定单项复核时沿用 reviewRequired: true',
+    annotations: { destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['message', 'tasks'],
@@ -268,6 +269,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_follow',
     description: '向已有工单追加补充要求或切换访问模式',
+    annotations: { destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['id', 'text'],
@@ -286,6 +288,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_subscribe',
     description: '为工单订阅或退订外部/话题 Thread（如 github:owner/repo#42、topic:auth），支持后续同 Thread 事件 Fast Path 直通 Worker',
+    annotations: { destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['action', 'thread'],
@@ -304,6 +307,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_status',
     description: '查询当前工作区与接入端（或全局 --all）的工单和并发池态势',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     _meta: { ui: { visibility: ['model', 'app'] } },
     inputSchema: {
       type: 'object',
@@ -319,6 +323,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_read',
     description: '按引用链分页读取 Event / Thread / Ticket / Assignment / Report / Evidence / Attention 详情',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     _meta: { ui: { visibility: ['model', 'app'] } },
     inputSchema: {
       type: 'object',
@@ -333,6 +338,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_spawn_subtask',
     description: '在父工单作用域内派生权限单调收敛的子工单（Subagent / Agent Team）',
+    annotations: { destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['parentTicketId', 'title', 'instructions'],
@@ -362,6 +368,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_control',
     description: '暂停、取消或恢复指定工单',
+    annotations: { destructiveHint: false, openWorldHint: false },
     _meta: { ui: { visibility: ['model', 'app'] } },
     inputSchema: {
       type: 'object',
@@ -387,6 +394,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_takeover',
     description: '主动接管工单、项目或执行池未完任务并迁移至当前入口所属执行体系',
+    annotations: { destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -409,6 +417,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_resolve_attention',
     description: '回复工单挂起的 Attention 提问或安全审批',
+    annotations: { destructiveHint: false, openWorldHint: false },
     _meta: { ui: { visibility: ['model', 'app'] } },
     inputSchema: {
       type: 'object',
@@ -431,6 +440,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_diagnose',
     description: '只读调用独立 Watchdog 解释指定工单卡住原因与纠偏建议',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['id'],
@@ -442,6 +452,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_wait',
     description: '阻塞等待指定工单收敛或触发 Attention（仅在用户明确要求同步等待时调用，常规异步派单严禁使用）',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -471,6 +482,7 @@ const ROUTER_TOOLS = [
   {
     name: 'sa_open_panel',
     description: '打开 Super Agent 实时分池队列与 Attention 交互面板',
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     _meta: {
       ui: { resourceUri: 'ui://super-agent/panel.html', visibility: ['model', 'app'] },
       'com.google.antigravity/ui': {
@@ -1199,6 +1211,10 @@ export class CoordinatorServer {
       domain: this.domain,
       routerHost,
       routerModel,
+      routerModels: {
+        'agy-cli': settings.pools['agy-cli'].roles.router,
+        'codex-cli': settings.pools['codex-cli'].roles.router,
+      },
       ...(options.residentRouterSoftTimeoutMs !== undefined ? { softTimeoutMs: options.residentRouterSoftTimeoutMs } : {}),
       ...(options.residentRouterHardTimeoutMs !== undefined ? { hardTimeoutMs: options.residentRouterHardTimeoutMs } : {}),
       ...(options.residentRouterHandler ? { handler: options.residentRouterHandler } : {}),
@@ -1212,6 +1228,74 @@ export class CoordinatorServer {
         if (info.kind === 'control') await this.scheduleControls()
         else await this.scheduleDispatch()
         this.notifyChange('ticket.controlled', { kind: info.kind, ...(info.ticketId ? { ticketId: info.ticketId } : {}) })
+      },
+      onControlTicket: async req => {
+        const existing = this.domain.store.getTicketIndex(req.id)
+        let controlled: TicketView
+        if (existing?.status === 'needs_reconcile') {
+          if (req.action === 'pause') {
+            controlled = this.domain.control({ opId: req.opId, id: req.id, action: 'pause' })
+          } else if (req.action === 'resume') {
+            controlled = await this.domain.reconcile({
+              opId: req.opId,
+              id: req.id,
+              action: 'retry',
+              adapters: this.adapters,
+              confirmNoActiveExecution: false,
+              adminAuthorized: false,
+              ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
+              actor: { surface: req.surface, clientSessionId: req.clientSessionId },
+            })
+          } else {
+            const preRevision = this.domain.store.foregroundRevision(existing.id)
+            try {
+              controlled = await this.domain.reconcile({
+                opId: req.opId,
+                id: req.id,
+                action: 'cancel',
+                adapters: this.adapters,
+                confirmNoActiveExecution: false,
+                adminAuthorized: false,
+                ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
+                expectedChannel: { surface: req.surface, clientSessionId: req.clientSessionId },
+                expectedWorkspace: req.workspace,
+                actor: { surface: req.surface, clientSessionId: req.clientSessionId },
+              })
+            } catch (error) {
+              if (
+                error instanceof ReconcileError
+                && (
+                  error.code === 'active_execution'
+                  || ((error.code === 'quiescence_unconfirmed' || error.code === 'quiescence_conflict') && existing.stopTarget !== 'cancelled')
+                )
+              ) {
+                this.domain.control({
+                  opId: `${req.opId}:cancel-intent`,
+                  id: req.id,
+                  action: 'cancel',
+                  expectedState: {
+                    surface: existing.surface,
+                    clientSessionId: existing.clientSessionId,
+                    workspaceDir: existing.workspaceDir,
+                    foregroundRevision: preRevision,
+                    activeAssignmentId: existing.activeAssignmentId,
+                    activeGeneration: existing.activeGeneration,
+                    status: 'needs_reconcile',
+                  },
+                })
+                await this.scheduleControls()
+                controlled = this.domain.get(req.id)!
+              } else {
+                throw error
+              }
+            }
+          }
+        } else {
+          controlled = this.domain.control({ opId: req.opId, id: req.id, action: req.action })
+        }
+        const dispatch = req.action === 'resume' ? await this.scheduleDispatch() : await this.scheduleControls()
+        this.notifyChange('ticket.controlled', { ticket: controlled, dispatch })
+        return { status: controlled.status }
       },
       onTakeover: async req => {
         const batch = await this.domain.takeOverExecution({
@@ -1457,7 +1541,56 @@ export class CoordinatorServer {
   private async handleWorkerAsyncEvent(adapter: HostWorkerAdapter, event: WorkerAsyncEvent): Promise<void> {
     if (this.stopped || !this.matchesAsyncIdentity(adapter, event)) return
     if (event.kind === 'idle') {
-      void this.scheduleDispatch()
+      const dispatch = await this.domain.dispatchDeliveries(this.adapters)
+      if (!this.stopped) {
+        this.drainOutbox()
+        if (dispatch.delivered.length || dispatch.stopped.length || dispatch.errors.length) {
+          this.notifyChange('dispatch.tick', dispatch)
+        }
+      }
+      if (dispatch.delivered.includes(event.ticketId) || !this.matchesAsyncIdentity(adapter, event)) {
+        void this.scheduleDispatch()
+        return
+      }
+      await this.checkPendingResults()
+      if (!this.matchesAsyncIdentity(adapter, event)) {
+        return
+      }
+      const idleHandle = this.domain.store.getWorkerHandle(event.assignmentId)
+      if (!idleHandle || typeof adapter.tryRecoverPrematureIdle !== 'function') {
+        return
+      }
+      const recovery = adapter.tryRecoverPrematureIdle(idleHandle)
+      if (recovery.recovered) {
+        return
+      }
+      await adapter.requestStop(idleHandle, 'premature_idle_unreported').catch(() => {})
+      const idleQuiescence = await (adapter.confirmQuiescence(idleHandle))
+        .catch(error => ({ quiescent: false, unknown: true, reason: String(error) }))
+      if (this.stopped || !this.matchesAsyncIdentity(adapter, event)) return
+      const observedIdleFailure: WorkerAsyncEvent = idleQuiescence.quiescent
+        ? {
+            ticketId: event.ticketId,
+            assignmentId: event.assignmentId,
+            generation: event.generation,
+            kind: 'error',
+            message: recovery.reason,
+            ...(event.stopReason ? { stopReason: event.stopReason } : {}),
+          }
+        : {
+            ticketId: event.ticketId,
+            assignmentId: event.assignmentId,
+            generation: event.generation,
+            kind: 'timeout',
+            message: recovery.reason + '；无法确认整个执行进程组已静默：' + (idleQuiescence.reason ?? '状态未知'),
+            ...(event.stopReason ? { stopReason: event.stopReason } : {}),
+          }
+      const idleUpdated = this.domain.observeWorkerEvent(observedIdleFailure)
+      if (idleUpdated) {
+        this.drainOutbox()
+        this.notifyChange('ticket.controlled', { ticket: idleUpdated })
+        this.notifyTerminalDesktop(idleUpdated)
+      }
       return
     }
     if (event.kind === 'rate_limit') {
@@ -3756,6 +3889,7 @@ export class CoordinatorServer {
         mode: t.mode,
         workspace: t.workspace,
         foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
+        ...(t.waitReason ? { waitReason: truncateText(t.waitReason, 160) } : {}),
       }))
     const recentTerminalTickets = sessionTickets
       .filter(t => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled')
@@ -4457,6 +4591,9 @@ export class CoordinatorServer {
     if (name === 'sa_policy') {
       const action = typeof args.action === 'string' ? args.action : 'get'
       if (action === 'set') {
+        if (session.residentRouter) {
+          throw new Error('常驻 Router 禁止修改 Auto-Route Policy，请使用 super-agent on/off 切换')
+        }
         const patch = {
           ...(args.defaultMode !== undefined ? { defaultMode: parseAutoRouteDecisionMode(args.defaultMode) } : {}),
           ...(args.surface !== undefined ? { surface: parsePoolKey(args.surface, 'surface') } : {}),
@@ -5446,6 +5583,11 @@ export class CoordinatorServer {
     if (!this.domain.store.pendingOutbox({ source: 'local:agy-app', thread: channel.clientSessionId, workspace: normalizedWs }).length) {
       return
     }
+    const winSession = this.domain.store.getRouterSession('agy-app', channel.clientSessionId)
+    if (winSession?.status === 'active') {
+      this.scheduleAgyAppIdleRetry()
+      return
+    }
     this.pushInFlightKeys.add(key)
     let reservedAckIds: string[] = []
     let createdNonce: string | null = null
@@ -5472,7 +5614,9 @@ export class CoordinatorServer {
       const runState = typeof directState.runState === 'string' && directState.runState.trim()
         ? directState.runState.trim()
         : (typeof nestedState.runState === 'string' ? nestedState.runState.trim() : '')
-      if (runState !== 'RUN_STATE_IDLE') {
+      const hasQueuedSteps = (Array.isArray(directState.queuedSteps) && directState.queuedSteps.length > 0)
+        || (Array.isArray(nestedState.queuedSteps) && nestedState.queuedSteps.length > 0)
+      if (runState !== 'RUN_STATE_IDLE' || hasQueuedSteps) {
         this.scheduleAgyAppIdleRetry()
         return
       }

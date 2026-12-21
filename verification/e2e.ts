@@ -169,15 +169,23 @@ test('2. 三端二池隔离（AGY App/CLI 共享 agy-cli 池）、429 按 Assign
       domain.control({ opId: 'pause-l1', id: 'T-05', action: 'pause' })
       await domain.dispatchTick(adapters)
 
-      const [cross] = domain.submit({
-        opId: 'sub-explicit-cross',
+      assert.throws(() => domain.submit({
+        opId: 'sub-forbidden-cross',
         workspace: repoB,
-        message: '用户显式跨体系派单到 codex-cli',
+        message: '禁止跨体系派单到 codex-cli',
         channel: { surface: 'agy-app', clientSessionId: 'win-app-1' },
-        tasks: [{ title: 'X1', instructions: '跨池执行', mode: 'live_read', role: 'worker', targetPool: 'codex-cli' }],
+        tasks: [{ title: 'X-bad', instructions: '跨池执行', mode: 'live_read', role: 'worker', targetPool: 'codex-cli' }],
+      }), /禁止跨体系混用/)
+
+      const [samePool] = domain.submit({
+        opId: 'sub-same-pool-explicit',
+        workspace: repoB,
+        message: '同体系显式指定 agy-cli',
+        channel: { surface: 'agy-app', clientSessionId: 'win-app-1' },
+        tasks: [{ title: 'X1', instructions: '同池执行', mode: 'live_read', role: 'worker', targetPool: 'agy-cli' }],
       })
-      assert.equal(cross!.poolKey, 'codex-cli')
-      assert.equal(cross!.surface, 'agy-app')
+      assert.equal(samePool!.poolKey, 'agy-cli')
+      assert.equal(samePool!.surface, 'agy-app')
 
       domain.control({ opId: 'pause-l2', id: 'T-06', action: 'pause' })
       await domain.dispatchTick(adapters)

@@ -129,9 +129,10 @@ function extractHookUserText(surface: PoolKey, out: Record<string, unknown>): st
 test('L1.1 配置契约：显式轻量 Router 默认模型、拒绝 agy-app 作为 routerHost、Hook 超时 30s', async () => {
   await withTempDir(async dir => {
     assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.routerHost, 'agy-cli')
-    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'].roles.router.model, 'gemini-4-hydrogen-low')
-    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'].roles.router.model, 'gemini-4-hydrogen-low')
-    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli'].roles.router.model, 'gpt-5.4-mini')
+    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'].roles.router.model, 'gemini-helium-low')
+    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'].roles.router.model, 'gemini-helium-low')
+    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli'].roles.router.model, 'gpt-6.2-sol')
+    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli'].roles.router.reasoningEffort, 'low')
 
     const settingsPath = join(dir, 'settings.json')
     writeFileSync(settingsPath, JSON.stringify({
@@ -143,8 +144,9 @@ test('L1.1 配置契约：显式轻量 Router 默认模型、拒绝 agy-app 作�
     }), 'utf8')
     const loaded = loadHostRoutingSettings(settingsPath)
     assert.equal(loaded.routerHost, 'codex-cli')
-    assert.equal(loaded.pools['agy-cli'].roles.router.model, 'gemini-4-hydrogen-low')
-    assert.equal(loaded.pools['codex-cli'].roles.router.model, 'gpt-5.4-mini')
+    assert.equal(loaded.pools['agy-cli'].roles.router.model, 'gemini-helium-low')
+    assert.equal(loaded.pools['codex-cli'].roles.router.model, 'gpt-6.2-sol')
+    assert.equal(loaded.pools['codex-cli'].roles.router.reasoningEffort, 'low')
 
     const badSettingsPath = join(dir, 'bad-settings.json')
     writeFileSync(badSettingsPath, JSON.stringify({ routerHost: 'agy-app' }), 'utf8')
@@ -843,7 +845,7 @@ rl.on('line', line => {
       assert.equal(probe.hasCodexApiKey, true)
       assert.ok(probe.methods.includes('session/set_model'))
       assert.ok(probe.methods.includes('session/set_config_option'))
-      assert.equal(agyCoord.residentRouter.getModelStatus()?.confirmedModel, 'gemini-4-hydrogen-low')
+      assert.equal(agyCoord.residentRouter.getModelStatus()?.confirmedModel, 'gemini-helium-low')
       assert.equal(agyCoord.residentRouter.getModelStatus()?.modelConfirmed, true)
       assert.equal(probe.permissionReplies.find(r => r.id === 9001)?.result.outcome.optionId, 'allow-1')
       assert.equal(probe.permissionReplies.find(r => r.id === 9002)?.result.outcome.optionId, 'deny-2')
@@ -987,8 +989,9 @@ process.on('SIGTERM', () => { wss.close(); server.close(); process.exit(0) })
       assert.equal(authKey ? fsPerms[authKey] : undefined, 'none')
       assert.equal(adminKey ? fsPerms[adminKey] : undefined, 'none')
       assert.equal(backupsKey ? fsPerms[backupsKey] : undefined, 'none')
-      assert.equal(probe.threadModel, 'gpt-5.4-mini')
-      assert.equal(codexCoord.residentRouter.getModelStatus()?.confirmedModel, 'gpt-5.4-mini')
+      assert.equal(probe.threadModel, 'gpt-6.2-sol')
+      assert.equal(probe.threadConfig.model_reasoning_effort, 'low')
+      assert.equal(codexCoord.residentRouter.getModelStatus()?.confirmedModel, 'gpt-6.2-sol')
       assert.equal(codexCoord.residentRouter.getTokenUsage()?.totalTokens, 80)
 
       const failTurn = await codexCoord.residentRouter.handleTurn({
@@ -1297,7 +1300,7 @@ rl.on('line', line => {
       const recovered = await runScenario('cold_model', 'home-cold-1')
       assert.equal(recovered.spawns, 2)
       assert.equal(recovered.modelStatus?.modelConfirmed, true)
-      assert.equal(recovered.modelStatus?.confirmedModel, 'gemini-4-hydrogen-low')
+      assert.equal(recovered.modelStatus?.confirmedModel, 'gemini-helium-low')
       assert.equal(recovered.reply, 'cold-recovered')
 
       const planErr = await runScenario('plan_error_always', 'home-cold-2')

@@ -8,6 +8,7 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   realpathSync,
@@ -412,25 +413,356 @@ function readLiveDaemon(homeDir) {
   }
 }
 
-function readEnvAgyAppLsEndpoint(surface) {
-  if (surface !== 'agy-app') return null
-  const address = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
-  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
-  if (!address || !csrfToken) return null
+function isPidAlive(pid) {
   try {
-    const u = new URL(/^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(address) ? address : `http://${address}`)
-    const h = u.hostname.toLowerCase()
-    if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h)) return null
-    return {
-      address: `${u.origin}${u.pathname.replace(/\/+$/, '')}`,
-      csrfToken,
-    }
-  } catch {
-    return null
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err?.code === 'EPERM'
   }
 }
 
-function computeStableTriggerId(surface, sessionId, input, promptText, transcriptPath) {
+function collectAncestorPids(maxHops = 6) {
+  const pids = new Set([process.pid])
+  let cur = process.ppid
+  for (let i = 0; i < maxHops && Number.isSafeInteger(cur) && cur > 1; i++) {
+    if (pids.has(cur)) break
+    pids.add(cur)
+    try {
+      const out = execFileSync('ps', ['-o', 'ppid=', '-p', String(cur)], { encoding: 'utf8', timeout: 150 }).trim()
+      const next = Number(out)
+      if (!Number.isSafeInteger(next) || next <= 1) break
+      cur = next
+    } catch {
+      break
+    }
+  }
+  return pids
+}
+
+function resolveAgyAppLsEndpoint(surface, input = {}, sessionId = '') {
+  if (surface !== 'agy-app') return null
+  const address = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
+  if (address && csrfToken) {
+    try {
+      const u = new URL(/^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(address) ? address : `http://${address}`)
+      const h = u.hostname.toLowerCase()
+      if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h)) return null
+      return {
+        address: `${u.origin}${u.pathname.replace(/\/+$/, '')}`,
+        csrfToken,
+      }
+    } catch {
+      return null
+    }
+  }
+  let daemonDir = ''
+  const overrideDir = process.env.SA_AGY_DAEMON_DIR?.trim()
+  if (overrideDir) {
+    daemonDir = overrideDir
+  } else {
+    const rawTp = String(input?.transcriptPath ?? input?.transcript_path ?? input?.artifactDirectoryPath ?? '').replaceAll('\\', '/')
+    const match = /^(.*)\/brain\/([^/]+)(?:\/|$)/.exec(rawTp)
+    if (match) {
+      const appDataRoot = match[1]
+      const brainSessionId = match[2]
+      const candidate = join(appDataRoot, 'daemon')
+      if ((!sessionId || brainSessionId === sessionId) && existsSync(candidate)) {
+        daemonDir = candidate
+      }
+    }
+  }
+  if (!daemonDir || !existsSync(daemonDir)) return null
+  let files = []
+  try {
+    files = readdirSync(daemonDir).filter(name => /^hub_\d+\.json$/i.test(name))
+  } catch {
+    return null
+  }
+  const active = []
+  for (const name of files) {
+    try {
+      const obj = JSON.parse(readFileSync(join(daemonDir, name), 'utf8'))
+      const pid = obj?.pid
+      const httpPort = obj?.httpPort
+      const tok = typeof obj?.csrfToken === 'string' ? obj.csrfToken.trim() : ''
+      if (
+        typeof pid === 'number'
+        && Number.isSafeInteger(pid)
+        && pid > 1
+        && isPidAlive(pid)
+        && typeof httpPort === 'number'
+        && Number.isSafeInteger(httpPort)
+        && httpPort > 0
+        && httpPort <= 65535
+        && tok.length > 0
+      ) {
+        active.push({ pid, httpPort, csrfToken: tok })
+      }
+    } catch {}
+  }
+  if (active.length === 0) return null
+  const ancestors = collectAncestorPids(6)
+  const chosen = active.find(entry => ancestors.has(entry.pid)) ?? (active.length === 1 ? active[0] : null)
+  if (!chosen) return null
+  return {
+    address: `http://127.0.0.1:${chosen.httpPort}`,
+    csrfToken: chosen.csrfToken,
+  }
+}
+
+function hookInjectedPath(homeDir, sessionId) {
+  if (!sessionId) return null
+  return join(homeDir, 'hook-injected', `${sha256Hex(sessionId)}.json`)
+}
+
+function readHookInjectedState(homeDir, sessionId) {
+  const file = hookInjectedPath(homeDir, sessionId)
+  if (!file || !existsSync(file)) {
+    return { handledTriggerIds: [], lastInjectedQueued: null, repeatCount: 0 }
+  }
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'))
+    const handledTriggerIds = Array.isArray(raw?.handledTriggerIds)
+      ? raw.handledTriggerIds.filter(id => typeof id === 'string' && id.trim()).slice(-32)
+      : []
+    const lastInjectedQueued = raw?.lastInjectedQueued
+      && typeof raw.lastInjectedQueued === 'object'
+      && Number.isSafeInteger(raw.lastInjectedQueued.expectedUserCount)
+      && typeof raw.lastInjectedQueued.text === 'string'
+      ? {
+          expectedUserCount: raw.lastInjectedQueued.expectedUserCount,
+          text: raw.lastInjectedQueued.text,
+        }
+      : null
+    const repeatCount = Number.isSafeInteger(raw?.repeatCount) && raw.repeatCount >= 0 ? raw.repeatCount : 0
+    return { handledTriggerIds, lastInjectedQueued, repeatCount }
+  } catch {
+    return { handledTriggerIds: [], lastInjectedQueued: null, repeatCount: 0 }
+  }
+}
+
+function writeHookInjectedState(homeDir, sessionId, state) {
+  const file = hookInjectedPath(homeDir, sessionId)
+  if (!file) return
+  try {
+    const handledTriggerIds = Array.isArray(state?.handledTriggerIds)
+      ? [...new Set(state.handledTriggerIds.filter(id => typeof id === 'string' && id.trim()))].slice(-32)
+      : []
+    safeWriteAtomic(file, {
+      handledTriggerIds,
+      lastInjectedQueued: state?.lastInjectedQueued ?? null,
+      repeatCount: Number.isSafeInteger(state?.repeatCount) && state.repeatCount >= 0 ? state.repeatCount : 0,
+      updatedAt: new Date().toISOString(),
+    })
+  } catch {}
+}
+
+function clearHookInjectedState(homeDir, sessionId) {
+  const file = hookInjectedPath(homeDir, sessionId)
+  if (!file) return
+  try { unlinkSync(file) } catch {}
+}
+
+function readProtoVarint(buf, offset) {
+  let result = 0
+  let shift = 0
+  let pos = offset
+  while (pos < buf.length) {
+    const byte = buf[pos++]
+    result += (byte & 0x7f) * (2 ** shift)
+    if ((byte & 0x80) === 0) {
+      return { value: result, next: pos }
+    }
+    shift += 7
+    if (shift > 53) return null
+  }
+  return null
+}
+
+function iterProtoFields(buf) {
+  const fields = []
+  let pos = 0
+  while (pos < buf.length) {
+    const tag = readProtoVarint(buf, pos)
+    if (!tag) break
+    pos = tag.next
+    const fieldNo = Math.floor(tag.value / 8)
+    const wire = tag.value % 8
+    if (wire === 0) {
+      const val = readProtoVarint(buf, pos)
+      if (!val) break
+      pos = val.next
+      fields.push({ fieldNo, wire, value: val.value })
+    } else if (wire === 1) {
+      if (pos + 8 > buf.length) break
+      pos += 8
+    } else if (wire === 2) {
+      const len = readProtoVarint(buf, pos)
+      if (!len || len.value < 0 || len.next + len.value > buf.length) break
+      pos = len.next
+      fields.push({ fieldNo, wire, value: buf.subarray(pos, pos + len.value) })
+      pos += len.value
+    } else if (wire === 5) {
+      if (pos + 4 > buf.length) break
+      pos += 4
+    } else {
+      break
+    }
+  }
+  return fields
+}
+
+function extractUserTextFromStepPayload(stepPayloadB64) {
+  if (typeof stepPayloadB64 !== 'string' || !stepPayloadB64.trim()) return ''
+  try {
+    const raw = Buffer.from(stepPayloadB64, 'base64')
+    for (const outer of iterProtoFields(raw)) {
+      if (outer.fieldNo !== 19 || outer.wire !== 2) continue
+      const itemTexts = []
+      for (const inner of iterProtoFields(outer.value)) {
+        if (inner.fieldNo === 2 && inner.wire === 2) {
+          const text = inner.value.toString('utf8').trim()
+          if (text) return text
+        } else if (inner.fieldNo === 3 && inner.wire === 2) {
+          for (const part of iterProtoFields(inner.value)) {
+            if (part.fieldNo === 1 && part.wire === 2) {
+              itemTexts.push(part.value.toString('utf8'))
+            }
+          }
+        }
+      }
+      const joined = itemTexts.join('').trim()
+      if (joined) return joined
+    }
+  } catch {}
+  return ''
+}
+
+function resolveBrainSessionDir(input, sessionId) {
+  const rawTp = String(input?.transcriptPath ?? input?.transcript_path ?? input?.artifactDirectoryPath ?? '').replaceAll('\\', '/')
+  const match = /^(.*\/brain\/([^/]+))(?:\/|$)/.exec(rawTp)
+  if (!match) return null
+  if (sessionId && match[2] !== sessionId) return null
+  return match[1]
+}
+
+function peekEarliestUndeliveredUserMessage(input, sessionId) {
+  const brainDir = resolveBrainSessionDir(input, sessionId)
+  if (!brainDir) return null
+  const messagesDir = join(brainDir, '.system_generated', 'messages')
+  const undeliveredDir = join(messagesDir, 'undelivered')
+  if (!existsSync(undeliveredDir)) return null
+  let names = []
+  try {
+    names = readdirSync(undeliveredDir).filter(name => name && !name.startsWith('.') && !name.includes('/') && !name.includes('..'))
+  } catch {
+    return null
+  }
+  const candidates = []
+  for (const messageId of names) {
+    const file = join(messagesDir, `${messageId}.json`)
+    if (!existsSync(file)) continue
+    try {
+      const obj = JSON.parse(readFileSync(file, 'utf8'))
+      if (obj?.sender !== 'user') continue
+      if (sessionId && typeof obj?.recipient === 'string' && obj.recipient && obj.recipient !== sessionId) continue
+      const text = extractUserTextFromStepPayload(obj?.stepPayload)
+        || (typeof obj?.text === 'string' ? obj.text.trim() : '')
+      if (!text) continue
+      const ts = typeof obj?.timestamp === 'string' ? (Date.parse(obj.timestamp) || 0) : 0
+      candidates.push({ messageId, text, ts })
+    } catch {}
+  }
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => (a.ts - b.ts) || a.messageId.localeCompare(b.messageId))
+  return { messageId: candidates[0].messageId, text: candidates[0].text }
+}
+
+async function deleteAgyAgentMessage(lsEndpoint, sessionId, messageId) {
+  if (!lsEndpoint || !sessionId || !messageId) return false
+  try {
+    const res = await fetch(`${lsEndpoint.address}/exa.language_server_pb.LanguageServerService/DeleteAgentMessage`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(2_500),
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': lsEndpoint.csrfToken,
+      },
+      body: JSON.stringify({ recipient: sessionId, messageId }),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+async function cancelAgyCascadeInvocation(lsEndpoint, sessionId) {
+  if (!lsEndpoint || !sessionId) return false
+  try {
+    const res = await fetch(`${lsEndpoint.address}/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(800),
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': lsEndpoint.csrfToken,
+      },
+      body: JSON.stringify({ cascadeId: sessionId }),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+function inspectTranscriptUserTail(transcriptPath) {
+  const empty = { userCount: 0, lastUserMarker: '', hasStepAfterLastUser: false }
+  if (!transcriptPath || !existsSync(transcriptPath)) return empty
+  try {
+    const stat = statSync(transcriptPath)
+    const tailLen = Math.min(stat.size, 64 * 1024)
+    if (tailLen <= 0) return empty
+    let userCount = 0
+    let lastUserMarker = ''
+    let hasStepAfterLastUser = false
+    const fd = openSync(transcriptPath, 'r')
+    try {
+      const buf = Buffer.allocUnsafe(tailLen)
+      const start = stat.size - tailLen
+      const readLen = readSync(fd, buf, 0, tailLen, start)
+      const lines = buf.subarray(0, readLen).toString('utf8').split('\n')
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim()
+        if (!line) continue
+        try {
+          const row = JSON.parse(line)
+          const t = String(row?.type ?? '').toUpperCase()
+          if (t === 'USER_INPUT' || row?.role === 'user') {
+            userCount += 1
+            hasStepAfterLastUser = false
+            const contentRaw = typeof row?.content === 'string'
+              ? row.content
+              : (Array.isArray(row?.content) ? row.content.map(c => c?.text ?? '').join('') : String(row?.text ?? ''))
+            const contentDigest = createHash('sha256').update(contentRaw).digest('hex').slice(0, 16)
+            lastUserMarker = `${row?.step_index ?? userCount}:${userCount}:${contentDigest}`
+          } else if (userCount > 0) {
+            hasStepAfterLastUser = true
+          }
+        } catch {}
+      }
+    } finally {
+      closeSync(fd)
+    }
+    return { userCount, lastUserMarker, hasStepAfterLastUser }
+  } catch {
+    return empty
+  }
+}
+
+function computeStableTriggerId(surface, sessionId, input, promptText, transcriptPath, tailInfo = null) {
   const hostTurnId = [
     input.turn_id,
     input.turnId,
@@ -446,60 +778,22 @@ function computeStableTriggerId(surface, sessionId, input, promptText, transcrip
       .slice(0, 24)
     return `trg-${digest}`
   }
-  if (transcriptPath && existsSync(transcriptPath)) {
-    try {
-      const stat = statSync(transcriptPath)
-      const tailLen = Math.min(stat.size, 64 * 1024)
-      let userCount = 0
-      let lastUserMarker = ''
-      if (tailLen > 0) {
-        const fd = openSync(transcriptPath, 'r')
-        try {
-          const buf = Buffer.allocUnsafe(tailLen)
-          const start = stat.size - tailLen
-          const readLen = readSync(fd, buf, 0, tailLen, start)
-          const lines = buf.subarray(0, readLen).toString('utf8').split('\n')
-          for (let i = 0; i < lines.length; i++) {
-            const line = lines[i].trim()
-            if (!line) continue
-            try {
-              const row = JSON.parse(line)
-              const t = String(row?.type ?? '').toUpperCase()
-              if (t === 'USER_INPUT' || row?.role === 'user') {
-                userCount += 1
-                const contentRaw = typeof row?.content === 'string'
-                  ? row.content
-                  : (Array.isArray(row?.content) ? row.content.map(c => c?.text ?? '').join('') : String(row?.text ?? ''))
-                const contentDigest = createHash('sha256').update(contentRaw).digest('hex').slice(0, 16)
-                lastUserMarker = `${row?.step_index ?? userCount}:${userCount}:${contentDigest}`
-              }
-            } catch {}
-          }
-        } finally {
-          closeSync(fd)
-        }
-      }
-      if (userCount > 0) {
-        const digest = createHash('sha256')
-          .update(`${surface}\0${sessionId}\0tr\0${lastUserMarker}\0${promptText}`)
-          .digest('hex')
-          .slice(0, 24)
-        return `trg-${digest}`
-      }
-    } catch {}
+  const tail = tailInfo ?? inspectTranscriptUserTail(transcriptPath)
+  if (tail.userCount > 0) {
+    const digest = createHash('sha256')
+      .update(`${surface}\0${sessionId}\0tr\0${tail.lastUserMarker}\0${promptText}`)
+      .digest('hex')
+      .slice(0, 24)
+    return `trg-${digest}`
   }
   return `trg-${randomUUID()}`
 }
 
-function maybeSyncAgyAppEndpoint(homeDir, surface, workspace) {
+function maybeSyncAgyAppEndpoint(homeDir, surface, workspace, input = {}, sessionId = '') {
   if (surface !== 'agy-app') return
-  const addr = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
-  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
-  if (!addr || !csrf) return
+  const ep = resolveAgyAppLsEndpoint(surface, input, sessionId)
+  if (!ep) return
   try {
-    const u = new URL(/^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(addr) ? addr : `http://${addr}`)
-    const h = u.hostname.toLowerCase()
-    if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h)) return
     const endpointPath = join(homeDir, 'agy-app-endpoint.json')
     let projects = {}
     if (existsSync(endpointPath)) {
@@ -513,8 +807,8 @@ function maybeSyncAgyAppEndpoint(homeDir, surface, workspace) {
       projects[workspace] = projectId
     }
     safeWriteAtomic(endpointPath, {
-      address: `${u.origin}${u.pathname.replace(/\/+$/, '')}`,
-      csrfToken: csrf,
+      address: ep.address,
+      csrfToken: ep.csrfToken,
       ...(Object.keys(projects).length ? { projects } : {}),
       updatedAt: new Date().toISOString(),
     })
@@ -1394,20 +1688,21 @@ async function getCoordinatorPolicy(daemon, timeoutMs) {
   }
 }
 
-function formatTurnTerminationOutput(host, surface, text) {
+function formatTurnTerminationOutput(host, surface, text, queuedUserMessage = '') {
   if (host === 'codex') {
     if (process.env.SA_RESIDENT_ROUTER_SELF === '1') return {}
     return { decision: 'block', reason: text }
   }
+  const prefixSteps = queuedUserMessage ? [{ userMessage: queuedUserMessage }] : []
   if (surface === 'agy-app') {
     return {
       terminationBehavior: 'terminate',
-      injectSteps: [{ systemMessage: { systemMessage: '', metadata: { user_markdown: text } } }],
+      injectSteps: [...prefixSteps, { systemMessage: { systemMessage: '', metadata: { user_markdown: text } } }],
     }
   }
   return {
     terminationBehavior: 'terminate',
-    injectSteps: [{ errorMessage: { userMessage: text } }],
+    injectSteps: [...prefixSteps, { errorMessage: { userMessage: text } }],
   }
 }
 
@@ -1482,7 +1777,7 @@ async function runHook() {
   const workspace = workspaces[0] ?? NO_WORKSPACE
   const promptText = String(input.lastUserInput ?? input.prompt ?? '').trim()
 
-  maybeSyncAgyAppEndpoint(homeDir, surface, workspace)
+  maybeSyncAgyAppEndpoint(homeDir, surface, workspace, input, sessionId)
 
   if (host === 'codex' && event === 'Stop' && input.stop_hook_active === true) {
     return formatHostOutput(host, event, {})
@@ -1500,12 +1795,76 @@ async function runHook() {
     return formatHostOutput(host, event, {})
   }
 
-  const slashMatch = /^\/sa(?:\s+(on|off|status|passthrough|auto-route)(?:\s+(agy-app|agy-cli|codex-cli|inherit))?)?$/i.exec(promptText)
-  if (
-    slashMatch
-    && ((host === 'agy' && event === 'PreInvocation' && Number(input.invocationNum ?? 0) === 0)
-      || (host === 'codex' && event === 'UserPromptSubmit'))
-  ) {
+  const transcriptPath = typeof input.transcriptPath === 'string'
+    ? input.transcriptPath
+    : (typeof input.transcript_path === 'string' ? input.transcript_path : undefined)
+  const lsEndpoint = resolveAgyAppLsEndpoint(surface, input, sessionId)
+  const isPromptTurn = (host === 'agy' && event === 'PreInvocation' && Number(input.invocationNum ?? 0) === 0)
+    || (host === 'codex' && event === 'UserPromptSubmit')
+
+  let effectivePromptText = promptText
+  let queuedTriggerOverride = ''
+  let queuedUserMessage = ''
+  let agyBaseTriggerId = ''
+  let agyTailInfo = null
+  let agyInjectedState = null
+
+  if (host === 'agy' && event === 'PreInvocation' && isPromptTurn && sessionId) {
+    agyTailInfo = inspectTranscriptUserTail(transcriptPath)
+    agyBaseTriggerId = computeStableTriggerId(surface, sessionId, input, promptText, transcriptPath, agyTailInfo)
+    agyInjectedState = readHookInjectedState(homeDir, sessionId)
+    const isAlreadyInjected = agyInjectedState.handledTriggerIds.includes(agyBaseTriggerId)
+      || Boolean(
+        agyInjectedState.lastInjectedQueued
+        && agyTailInfo.hasStepAfterLastUser
+        && agyTailInfo.userCount === agyInjectedState.lastInjectedQueued.expectedUserCount
+        && promptText === agyInjectedState.lastInjectedQueued.text,
+      )
+    if (isAlreadyInjected) {
+      const queued = peekEarliestUndeliveredUserMessage(input, sessionId)
+      const deleted = queued && lsEndpoint
+        ? await deleteAgyAgentMessage(lsEndpoint, sessionId, queued.messageId)
+        : false
+      if (!deleted || !queued) {
+        const nextRepeatCount = agyInjectedState.repeatCount + 1
+        writeHookInjectedState(homeDir, sessionId, {
+          handledTriggerIds: [...agyInjectedState.handledTriggerIds, agyBaseTriggerId],
+          lastInjectedQueued: agyInjectedState.lastInjectedQueued,
+          repeatCount: nextRepeatCount,
+        })
+        if (lsEndpoint && nextRepeatCount >= 1) {
+          await cancelAgyCascadeInvocation(lsEndpoint, sessionId)
+        }
+        return { terminationBehavior: 'terminate', injectSteps: [] }
+      }
+      effectivePromptText = queued.text
+      queuedUserMessage = queued.text
+      queuedTriggerOverride = `trg-${createHash('sha256').update(`${surface}\0${sessionId}\0queued\0${queued.messageId}\0${queued.text}`).digest('hex').slice(0, 24)}`
+    }
+  }
+
+  const recordAgyTerminated = () => {
+    if (host !== 'agy' || event !== 'PreInvocation' || !isPromptTurn || !sessionId || !agyBaseTriggerId) return
+    const prevIds = agyInjectedState?.handledTriggerIds ?? []
+    const nextIds = queuedTriggerOverride
+      ? [...prevIds, agyBaseTriggerId, queuedTriggerOverride]
+      : [...prevIds, agyBaseTriggerId]
+    writeHookInjectedState(homeDir, sessionId, {
+      handledTriggerIds: nextIds,
+      lastInjectedQueued: queuedUserMessage
+        ? { expectedUserCount: (agyTailInfo?.userCount ?? 0) + 1, text: queuedUserMessage }
+        : null,
+      repeatCount: 0,
+    })
+  }
+
+  const finishTurn = (text, opts = {}) => {
+    if (opts.persistInjected !== false) recordAgyTerminated()
+    return formatTurnTerminationOutput(host, surface, text, queuedUserMessage)
+  }
+
+  const slashMatch = /^\/sa(?:\s+(on|off|status|passthrough|auto-route)(?:\s+(agy-app|agy-cli|codex-cli|inherit))?)?$/i.exec(effectivePromptText)
+  if (slashMatch && isPromptTurn) {
     const cmd = (slashMatch[1] || 'status').toLowerCase()
     const targetSurface = slashMatch[2]?.toLowerCase()
     const policy = loadPolicy(homeDir)
@@ -1522,10 +1881,9 @@ async function runHook() {
         : daemonState.state === 'confirmed_offline'
           ? 'offline'
           : `unknown（${daemonState.reason}）`
-      return formatTurnTerminationOutput(
-        host,
-        surface,
+      return finishTurn(
         `[Super Agent Auto-Route Policy] 当前接入端 ${surface} 生效模式=${cur}（default=${activePolicy.defaultMode}, override=${activePolicy.surfaces[surface]}, daemon=${daemonLabel}）。`,
+        { persistInjected: false },
       )
     }
     const nextDecision = (cmd === 'on' || cmd === 'auto-route') ? 'auto-route' : 'passthrough'
@@ -1535,10 +1893,9 @@ async function runHook() {
           ? { surface, mode: 'inherit' }
           : { defaultMode: nextDecision, resetSurfaces: true })
     if (daemonState.state === 'unknown') {
-      return formatTurnTerminationOutput(
-        host,
-        surface,
+      return finishTurn(
         `[Super Agent Auto-Route Policy] Coordinator 状态未知（${daemonState.reason}），已中止离线策略改写，请用 /sa status 核实。`,
+        { persistInjected: false },
       )
     }
     let nextPolicy = policy
@@ -1555,15 +1912,11 @@ async function runHook() {
           const failHeader = postRes.timedOut
             ? '策略切换请求超时'
             : (postRes.status ? `策略切换失败（HTTP ${postRes.status}${postRes.error ? `: ${postRes.error.slice(0, 120)}` : ''}）` : '策略切换请求异常')
-          return formatTurnTerminationOutput(
-            host,
-            surface,
+          return finishTurn(
             `[Super Agent Auto-Route Policy] ${failHeader}；重查确认当前生效策略：default=${livePolicy.defaultMode}，当前 ${surface} 生效=${liveEff}。`,
           )
         }
-        return formatTurnTerminationOutput(
-          host,
-          surface,
+        return finishTurn(
           `[Super Agent Auto-Route Policy] 策略切换请求${postRes.timedOut ? '超时' : '失败'}且无法重查确认，切换结果未知，请用 /sa status 核实。`,
         )
       }
@@ -1584,9 +1937,7 @@ async function runHook() {
           )
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
-          return formatTurnTerminationOutput(
-            host,
-            surface,
+          return finishTurn(
             `[Super Agent Auto-Route Policy] 离线策略切换前自动备份失败，已中止改写：${detail.slice(0, 160)}。`,
           )
         }
@@ -1604,19 +1955,16 @@ async function runHook() {
       safeWriteAtomic(policyPath, nextPolicy)
     }
     const eff = resolveEffectiveMode(nextPolicy, surface)
-    return formatTurnTerminationOutput(
-      host,
-      surface,
+    return finishTurn(
       `[Super Agent Auto-Route Policy] 已切换完成：default=${nextPolicy.defaultMode}，当前 ${surface} 生效=${eff}。`,
     )
   }
 
-  const isPromptTurn = (host === 'agy' && event === 'PreInvocation' && Number(input.invocationNum ?? 0) === 0)
-    || (host === 'codex' && event === 'UserPromptSubmit')
-  const directMatch = isPromptTurn ? promptText.match(/^\/direct(?:\s+([\s\S]*))?$/i) : null
+  const directMatch = isPromptTurn ? effectivePromptText.match(/^\/direct(?:\s+([\s\S]*))?$/i) : null
   if (directMatch) {
     if (sessionId) {
       grantDirectTurn(homeDir, sessionId)
+      clearHookInjectedState(homeDir, sessionId)
     }
     return formatHostOutput(host, event, {
       context: '[Super Agent Direct Turn] 本回合已通过 /direct 授权直通执行（免除 Auto-Route Gate 只读拦截，不派发 Worker，仅本回合有效）。请直接完成用户请求，不要调用 sa_submit。',
@@ -1629,12 +1977,12 @@ async function runHook() {
   const policy = loadPolicy(homeDir)
   const effectiveMode = resolveEffectiveMode(policy, surface)
   const pushClaimMatch = host === 'agy' && event === 'PreInvocation' && isPromptTurn
-    ? /^\[后台回执\]\s+([a-f0-9-]{8,64})$/i.exec(promptText)
+    ? /^\[后台回执\]\s+([a-f0-9-]{8,64})$/i.exec(effectivePromptText)
     : null
   if (pushClaimMatch) {
     const pushDaemon = readLiveDaemon(homeDir)
     if (!pushDaemon || !sessionId) {
-      return formatTurnTerminationOutput(host, surface, '[后台回执] 回执凭证无法校验当前会话，已拦截。')
+      return finishTurn('[后台回执] 回执凭证无法校验当前会话，已拦截。')
     }
     let claim = null
     try {
@@ -1655,7 +2003,7 @@ async function runHook() {
       if (res.ok) claim = await res.json()
     } catch {}
     if (!claim || typeof claim.markdown !== 'string') {
-      return formatTurnTerminationOutput(host, surface, '[后台回执] 回执凭证已失效或不属于当前会话，已拦截。')
+      return finishTurn('[后台回执] 回执凭证已失效或不属于当前会话，已拦截。')
     }
     const ackBuckets = new Map()
     if (Array.isArray(claim.acks)) {
@@ -1683,9 +2031,9 @@ async function runHook() {
         }, 1_000)),
       )
     }
-    return formatTurnTerminationOutput(host, surface, claim.markdown)
+    return finishTurn(claim.markdown)
   }
-  const takeover = effectiveMode !== 'auto-route' && isPromptTurn && /^\/sa\s+takeover\s+(T-\d+)\s+(\d+)$/i.exec(promptText)
+  const takeover = effectiveMode !== 'auto-route' && isPromptTurn && /^\/sa\s+takeover\s+(T-\d+)\s+(\d+)$/i.exec(effectivePromptText)
   if (sessionId && takeover) {
     const daemon = readLiveDaemon(homeDir)
     const id = takeover[1].toUpperCase()
@@ -1697,10 +2045,10 @@ async function runHook() {
     const receipt = !result ? '未取得确认，先用 sa_status 核对当前持有者和前台版本，禁止自动重试。'
       : takeover ? '已接管，前台版本 ' + result.foregroundRevision + '。执行位置未改变。'
       : '操作编号 ' + result.opId + '，当前状态 ' + result.status + '。'
-    return formatTurnTerminationOutput(host, surface, '[Super Agent] ' + id + ' ' + receipt)
+    return finishTurn('[Super Agent] ' + id + ' ' + receipt)
   }
 
-  const fastFollowMatch = effectiveMode !== 'auto-route' && isPromptTurn ? promptText.match(/^\/(?:sa-follow|t)\s+(T-\d+)\s+([\s\S]+)$/i) : null
+  const fastFollowMatch = effectiveMode !== 'auto-route' && isPromptTurn ? effectivePromptText.match(/^\/(?:sa-follow|t)\s+(T-\d+)\s+([\s\S]+)$/i) : null
   if (fastFollowMatch) {
     const ticketId = fastFollowMatch[1].toUpperCase()
     const versioned = /^v(\d+)\s+([\s\S]+)$/.exec(fastFollowMatch[2])
@@ -1716,9 +2064,7 @@ async function runHook() {
         human: true,
       }, 1500)
       if (res && res.route === 'fast_path_direct') {
-        return formatTurnTerminationOutput(
-          host,
-          surface,
+        return finishTurn(
           `[Super Agent Fast Path 直通] 已通过 Thread 订阅直接将补充指令送达工单 ${ticketId}（绕过 Router，0 拆单开销）。`,
         )
       }
@@ -1783,12 +2129,6 @@ async function runHook() {
     return formatHostOutput(host, event, {})
   }
 
-  const transcriptPath = typeof input.transcriptPath === 'string'
-    ? input.transcriptPath
-    : (typeof input.transcript_path === 'string' ? input.transcript_path : undefined)
-
-  const lsEndpoint = readEnvAgyAppLsEndpoint(surface)
-
   if (event === 'SessionStart') {
     if (sessionId) {
       await postCoordinator(daemon, '/router/heartbeat', {
@@ -1824,17 +2164,15 @@ async function runHook() {
   }
 
   if (isPromptTurn) {
-    if (hasRichMediaAttachment(input, promptText)) {
-      return formatTurnTerminationOutput(
-        host,
-        surface,
+    if (hasRichMediaAttachment(input, effectivePromptText)) {
+      return finishTurn(
         '检测到图片或附件上下文；请改用 /direct <指令> 由当前窗口多模态模型直接处理，避免丢失附件内容。',
       )
     }
     if (!sessionId) {
       return formatHostOutput(host, event, {})
     }
-    const triggerId = computeStableTriggerId(surface, sessionId, input, promptText, transcriptPath)
+    const triggerId = queuedTriggerOverride || agyBaseTriggerId || computeStableTriggerId(surface, sessionId, input, effectivePromptText, transcriptPath)
     let turn = null
     let turnError = null
     let turnHttpStatus = 0
@@ -1851,7 +2189,7 @@ async function runHook() {
           clientSessionId: sessionId,
           workspace,
           ...(workspaces.length > 1 ? { workspaces } : {}),
-          text: promptText,
+          text: effectivePromptText,
           triggerId,
           requireOutboxAck: true,
           transcriptPath,
@@ -1869,9 +2207,7 @@ async function runHook() {
       if (offlineNow && turnHttpStatus === 0) {
         return formatHostOutput(host, event, {})
       }
-      return formatTurnTerminationOutput(
-        host,
-        surface,
+      return finishTurn(
         turnHttpStatus > 0
           ? `[Super Agent] Router 服务异常（HTTP ${turnHttpStatus}），已拦截前台重模型以防重复执行，请稍后重试或用 /sa status 核实。`
           : '[Super Agent] Router 响应超时或暂不可用，已拦截前台重模型以防重复执行，请稍后重试或用 /sa status 核实。',
@@ -1898,7 +2234,7 @@ async function runHook() {
       }
     }
     const rendered = formatOutboxReceipts(turn.deliveredOutbox, turn.reply, surface === 'agy-app')
-    return formatTurnTerminationOutput(host, surface, rendered)
+    return finishTurn(rendered)
   }
 
   return formatHostOutput(host, event, {})

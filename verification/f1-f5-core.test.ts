@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFile, spawn } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -1632,6 +1632,579 @@ test('V7: 真实 ACP 写工具正文含相对 .. 路径剥离与 node/npm -v 只
       assert.equal(pickOption(4), 'reject_once')
     } finally {
       adapter.close()
+    }
+  })
+})
+
+test('V8: 前后台体系严格隔离、真实 ACP toolCall.args 工作树权限模型与 Worker 权限拒绝自愈/可恢复收尾', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo-v8')
+    mkdirSync(repo, { recursive: true })
+    const homeDir = join(dir, 'home-v8')
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+    const wtDir = join(paths.worktreeDir, 'wt-v8')
+    const otherWtDir = join(paths.worktreeDir, 'wt-other')
+    mkdirSync(join(wtDir, 'src'), { recursive: true })
+    mkdirSync(join(wtDir, 'test'), { recursive: true })
+    mkdirSync(join(wtDir, '.git', 'hooks'), { recursive: true })
+    mkdirSync(otherWtDir, { recursive: true })
+    writeFileSync(paths.autoRoutePolicyPath, JSON.stringify({ version: 1, defaultMode: 'auto-route' }))
+
+    const usageAgy = parseTokenUsage({
+      inputTokens: 12387,
+      outputTokens: 139,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      thoughtTokens: 70,
+      totalTokens: 12526,
+    }, 'agy-cli')
+    assert.ok(usageAgy)
+    assert.equal(usageAgy.reasoningOutputTokens, 70)
+    assert.equal(usageAgy.totalTokens, 12526)
+
+    const routerHits: Array<{ surface: string; host: string; model: string | null; effort?: string }> = []
+    const isoCoord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      residentRouterHandler: async input => {
+        const surf = input.envelope.kind === 'window' ? input.envelope.surface : 'external'
+        routerHits.push({
+          surface: surf,
+          host: input.routerHost,
+          model: input.routerModel.model,
+          ...(input.routerModel.reasoningEffort ? { effort: input.routerModel.reasoningEffort } : {}),
+        })
+        return { reply: `routed-by-${input.routerHost}` }
+      },
+    })
+    await isoCoord.start()
+    try {
+      const rApp = await isoCoord.residentRouter.handleTurn({ surface: 'agy-app', clientSessionId: 'w-app', workspace: repo, text: 'hi app' })
+      const rCli = await isoCoord.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w-cli', workspace: repo, text: 'hi cli' })
+      const rCodex = await isoCoord.residentRouter.handleTurn({ surface: 'codex-cli', clientSessionId: 'w-cx', workspace: repo, text: 'hi codex' })
+      assert.equal(rApp.reply, 'routed-by-agy-cli')
+      assert.equal(rCli.reply, 'routed-by-agy-cli')
+      assert.equal(rCodex.reply, 'routed-by-codex-cli')
+      assert.deepEqual(routerHits, [
+        { surface: 'agy-app', host: 'agy-cli', model: 'gemini-helium-low' },
+        { surface: 'agy-cli', host: 'agy-cli', model: 'gemini-helium-low' },
+        { surface: 'codex-cli', host: 'codex-cli', model: 'gpt-6.2-sol', effort: 'low' },
+      ])
+      assert.throws(() => isoCoord.domain.submit({
+        opId: 'v8-cross-1',
+        workspace: repo,
+        channel: { surface: 'codex-cli', clientSessionId: 'w-cx' },
+        message: 'bad cross',
+        tasks: [{ role: 'worker', mode: 'live_read', targetPool: 'agy-cli', title: 'cross', instructions: 'x' }],
+      }), /禁止跨体系混用/)
+      const [parentTicket] = isoCoord.domain.submit({
+        opId: 'v8-parent-codex',
+        workspace: repo,
+        channel: { surface: 'codex-cli', clientSessionId: 'w-cx' },
+        message: 'parent codex',
+        tasks: [{ role: 'worker', mode: 'live_read', title: 'parent', instructions: 'p' }],
+      })
+      assert.throws(() => isoCoord.domain.spawnChildTicket({
+        opId: 'v8-child-cross',
+        parentTicketId: parentTicket!.id,
+        title: 'child cross',
+        instructions: 'c',
+        mode: 'live_read',
+        role: 'worker',
+        targetPool: 'agy-cli',
+      }), /禁止跨体系混用/)
+    } finally {
+      await isoCoord.stop()
+    }
+
+    assert.equal(isScopedLocalWorktreeCommandAllowed('mkdir -p src test && chmod +x bin/cli.js && git status -sb && git branch -a && node --test && git add -A && git commit -m "feat: cli"', wtDir, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('python3 -V && python3 -m unittest -v test_summarize.py && git commit -am "feat: py"', wtDir, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node ./bin/cli.js orders.csv --format=json', wtDir, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('./bin/cli.js orders.csv', wtDir, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('python3 scripts/run.py orders.csv', wtDir, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node -e "process.exit(1)"', wtDir, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node ../outside.js', wtDir, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node ./bin/cli.js ../outside.csv', wtDir, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node .git/hooks/x.js', wtDir, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git branch -D main', wtDir, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('mkdir -p .git/hooks', wtDir, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('chmod +x .git/hooks/pre-commit', wtDir, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git add .git/config', wtDir, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('python3 -c "import os"', wtDir, 'write', 'local_only'), false)
+
+    let bridgeCalls = 0
+    const permAdapter = new AgyCliAdapter({
+      paths,
+      idleKeepAliveMs: 0,
+      attentionBridge: async () => { bridgeCalls += 1; return { allow: true } },
+    })
+    try {
+      const sent: Array<Record<string, unknown>> = []
+      const fakeSession = {
+        child: { stdin: { destroyed: false, writableEnded: false, write: (c: string) => { sent.push(JSON.parse(c) as Record<string, unknown>); return true } } },
+        ctx: {
+          ticketId: 'T-v8-perm', assignmentId: 'a-v8-perm', generation: 1, launchAttemptId: 'la-v8',
+          role: 'worker' as const, accessMode: 'write' as const, gitDeliveryMode: 'local_only' as const,
+          repoCommonDir: wtDir, workspaceDir: wtDir, instructions: 'test',
+          workerMcpUrl: 'http://127.0.0.1:1/mcp/worker', workerTokenPath: join(paths.workerTokenDir, 'a-v8-perm.token'),
+        },
+        lastPermissionDenial: null as string | null,
+      }
+      const ask = (permAdapter as unknown as { handlePermissionRequest: (s: unknown, id: number, p: Record<string, unknown>) => Promise<void> }).handlePermissionRequest.bind(permAdapter)
+      const opts = [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }]
+      const probePath = join(wtDir, 'src', 'probe.js')
+      await ask(fakeSession, 1, {
+        toolCall: {
+          name: 'write_file',
+          kind: 'edit',
+          title: 'File src/probe.js',
+          args: { Content: 'export const f = (...xs) => xs; const s = "[paths...]"\nimport x from "../a.js"', Overwrite: true, Path: probePath },
+          locations: [{ path: probePath }],
+          rawInput: { Content: 'export const f = (...xs) => xs; const s = "[paths...]"\nimport x from "../a.js"', Overwrite: true, Path: probePath },
+          content: [{ type: 'diff', path: probePath, newText: 'import x from "../a.js"' }],
+        },
+        options: opts,
+      })
+      await ask(fakeSession, 2, {
+        toolCall: {
+          name: 'edit_file',
+          kind: 'edit',
+          title: 'Edit multi',
+          args: { Path: probePath, Edits: [{ Target: '../old.js', Replacement: '../new.js' }, { Path: join(wtDir, 'test', 'a.test.js'), Target: 'a', Replacement: 'b' }] },
+        },
+        options: opts,
+      })
+      await ask(fakeSession, 3, {
+        toolCall: {
+          name: 'write_file',
+          kind: 'edit',
+          title: 'Hook tamper',
+          args: { Path: join(wtDir, '.git', 'hooks', 'pre-commit'), Content: '#!/bin/sh\necho pwn' },
+        },
+        options: opts,
+      })
+      await ask(fakeSession, 4, {
+        toolCall: {
+          name: 'write_file',
+          kind: 'edit',
+          title: 'Sibling escape',
+          args: { Path: join(otherWtDir, 'evil.js'), Content: 'x' },
+        },
+        options: opts,
+      })
+      await ask(fakeSession, 5, {
+        toolCall: {
+          name: 'run_command',
+          kind: 'execute',
+          title: 'run_command',
+          rawInput: { CommandLine: `cat '${wtDir}'/../../auto-route-policy.json` },
+        },
+        options: opts,
+      })
+      await ask(fakeSession, 6, {
+        toolCall: {
+          name: 'run_command',
+          kind: 'execute',
+          title: 'run_command',
+          rawInput: { CommandLine: 'find bin -type f | sort' },
+        },
+        options: opts,
+      })
+      const opt = (id: number) => (sent.find(m => m.id === id) as { result?: { outcome?: { optionId?: string } } } | undefined)?.result?.outcome?.optionId
+      assert.equal(opt(1), 'allow')
+      assert.equal(opt(2), 'allow')
+      assert.equal(opt(3), 'deny')
+      assert.equal(opt(4), 'deny')
+      assert.equal(opt(5), 'deny')
+      assert.equal(opt(6), 'deny')
+      assert.equal(bridgeCalls, 0)
+      assert.ok(fakeSession.lastPermissionDenial?.includes('不支持管道'))
+    } finally {
+      permAdapter.close()
+    }
+
+    const fakeExitAgy = join(dir, 'fake-agy-perm-exit.mjs')
+    const promptCountFile = join(dir, 'prompt-count.txt')
+    writeFileSync(promptCountFile, '0')
+    writeFileSync(fakeExitAgy, `#!/usr/bin/env node
+import fs from 'node:fs'
+import readline from 'node:readline'
+const send = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const rl = readline.createInterface({ input: process.stdin })
+const pending = new Map()
+let nextId = 100
+rl.on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (!m.method && pending.has(m.id)) {
+    const r = pending.get(m.id); pending.delete(m.id); r(m.result); return
+  }
+  if (m.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } })
+  } else if (m.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'sess-v8-rec', models: { currentModelId: 'gemini-helium-low', availableModels: [{ modelId: 'gemini-helium-low', name: 'Helium Low' }] } } })
+  } else if (m.method === 'session/set_model' || m.method === 'session/set_config_option') {
+    send({ jsonrpc: '2.0', id: m.id, result: { modelId: 'gemini-helium-low' } })
+  } else if (m.method === 'session/prompt') {
+    const c = Number(fs.readFileSync(${JSON.stringify(promptCountFile)}, 'utf8')) + 1
+    fs.writeFileSync(${JSON.stringify(promptCountFile)}, String(c))
+    const id = ++nextId
+    pending.set(id, () => {
+      send({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+    })
+    send({ jsonrpc: '2.0', id, method: 'session/request_permission', params: { toolCall: { name: 'write_file', kind: 'edit', title: 'Escape', args: { Path: ${JSON.stringify(join(repo, '.git', 'config'))}, Content: 'x' } }, options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }] } })
+  }
+})
+`, { mode: 0o755 })
+
+    const recHome = join(dir, 'home-v8-rec')
+    const recPaths = resolvePaths({ homeDir: recHome })
+    ensurePaths(recPaths)
+    const recAdapter = new AgyCliAdapter({
+      paths: recPaths,
+      agyBin: fakeExitAgy,
+      baseArgs: ['acp'],
+      idleKeepAliveMs: 60_000,
+    })
+    const recCoord = new CoordinatorServer({
+      paths: recPaths,
+      port: 0,
+      adapters: { 'agy-cli': recAdapter },
+      residentRouterHandler: async () => ({ reply: 'noop' }),
+    })
+    await recCoord.start()
+    try {
+      const [tk] = recCoord.domain.submit({
+        opId: 'v8-rec-ticket',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 'w-rec' },
+        message: 'trigger perm deny',
+        tasks: [{ role: 'worker', mode: 'write', gitDeliveryMode: 'local_only', title: 'perm deny rec', instructions: 'go' }],
+      })
+      await recCoord.runDispatchTick()
+      const deadline = Date.now() + 4_000
+      while (Date.now() < deadline && recCoord.domain.get(tk!.id)?.status !== 'needs_reconcile') {
+        await new Promise(r => setTimeout(r, 40))
+      }
+      const stuck = recCoord.domain.get(tk!.id)!
+      assert.equal(stuck.status, 'needs_reconcile')
+      assert.equal(Number(readFileSync(promptCountFile, 'utf8')), 2)
+      assert.match(stuck.waitReason ?? '', /权限拒绝/)
+
+      const resumeRes = await recCoord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'w-rec',
+        workspace: repo,
+        text: `恢复 ${tk!.id}`,
+      })
+      assert.equal(resumeRes.route, 'fast_path')
+      assert.ok(['queued', 'launching', 'running'].includes(recCoord.domain.get(tk!.id)?.status ?? ''))
+
+      const cancelRes = await recCoord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'w-rec',
+        workspace: repo,
+        text: `取消 ${tk!.id}`,
+      })
+      assert.equal(cancelRes.route, 'fast_path')
+      const cancelDeadline = Date.now() + 4_000
+      while (Date.now() < cancelDeadline && recCoord.domain.get(tk!.id)?.status !== 'cancelled') {
+        await new Promise(r => setTimeout(r, 40))
+      }
+      assert.equal(recCoord.domain.get(tk!.id)?.status, 'cancelled')
+
+      const mcpInit = await fetch(`http://127.0.0.1:${recCoord.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${recCoord.authToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      const mcpSid = mcpInit.headers.get('mcp-session-id')!
+      const listRes = await fetch(`http://127.0.0.1:${recCoord.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${recCoord.authToken}`, 'Mcp-Session-Id': mcpSid },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      })
+      const tools = ((await listRes.json()) as { result: { tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; openWorldHint?: boolean } }> } }).result.tools
+      for (const n of ['sa_submit', 'sa_follow', 'sa_control', 'sa_resolve_attention', 'sa_memory']) {
+        const ann = tools.find(t => t.name === n)?.annotations
+        assert.equal(ann?.destructiveHint, false, n)
+        assert.equal(ann?.openWorldHint, false, n)
+      }
+      for (const n of ['sa_status', 'sa_read']) {
+        const ann = tools.find(t => t.name === n)?.annotations
+        assert.equal(ann?.readOnlyHint, true, n)
+      }
+      assert.equal(tools.find(t => t.name === 'sa_policy')?.annotations?.destructiveHint, undefined)
+      let policyErr = ''
+      const polCoord = new CoordinatorServer({
+        paths: resolvePaths({ homeDir: join(dir, 'home-v8-pol') }),
+        port: 0,
+        adapters: { 'agy-cli': recAdapter },
+        residentRouterHandler: async input => {
+          try {
+            await input.callTool('sa_policy', { action: 'set', defaultMode: 'passthrough' })
+          } catch (err) {
+            policyErr = err instanceof Error ? err.message : String(err)
+          }
+          return { reply: 'checked' }
+        },
+      })
+      await polCoord.start()
+      try {
+        await polCoord.residentRouter.handleTurn({
+          surface: 'agy-cli',
+          clientSessionId: 'w-pol',
+          workspace: repo,
+          text: 'test policy block',
+        })
+        assert.match(policyErr, /禁止修改 Auto-Route Policy/)
+      } finally {
+        await polCoord.stop()
+      }
+
+      const fakeAppData = join(dir, 'fake-agy-appdata')
+      const fakeSid = 'sess-hook-disc-1'
+      const fakeLogDir = join(fakeAppData, 'brain', fakeSid, '.system_generated', 'logs')
+      const fakeDaemonDir = join(fakeAppData, 'daemon')
+      const fakeSaHome = join(dir, 'sa-home-hook-disc')
+      mkdirSync(fakeLogDir, { recursive: true })
+      mkdirSync(fakeDaemonDir, { recursive: true })
+      mkdirSync(fakeSaHome, { recursive: true })
+      const fakeTp = join(fakeLogDir, 'transcript.jsonl')
+      writeFileSync(fakeTp, '')
+      writeFileSync(join(fakeDaemonDir, 'hub_19987.json'), JSON.stringify({
+        pid: process.pid,
+        httpPort: 19987,
+        csrfToken: 'test-csrf-v8',
+        subclientType: 'hub',
+      }))
+      const hookEnv = { ...process.env }
+      delete hookEnv.ANTIGRAVITY_LS_ADDRESS
+      delete hookEnv.ANTIGRAVITY_CSRF_TOKEN
+      delete hookEnv.SA_AGY_DAEMON_DIR
+      const hookRes = spawnSync(process.execPath, [
+        join(process.cwd(), 'bin', 'auto-route-hook.mjs'),
+        '--host', 'agy',
+        '--surface', 'agy-app',
+        '--event', 'SessionStart',
+        '--home', fakeSaHome,
+      ], {
+        input: JSON.stringify({
+          hookEventName: 'SessionStart',
+          conversationId: fakeSid,
+          transcriptPath: fakeTp,
+          workspacePaths: [repo],
+        }),
+        encoding: 'utf8',
+        env: hookEnv,
+      })
+      assert.equal(hookRes.status, 0)
+      const discEp = JSON.parse(readFileSync(join(fakeSaHome, 'agy-app-endpoint.json'), 'utf8')) as { address?: string }
+      assert.equal(discEp.address, 'http://127.0.0.1:19987')
+    } finally {
+      recAdapter.close()
+      await recCoord.stop()
+    }
+  })
+})
+
+function encodeProtoVarint(value: number): Buffer {
+  const bytes: number[] = []
+  let v = value
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80)
+    v = Math.floor(v / 128)
+  }
+  bytes.push(v & 0x7f)
+  return Buffer.from(bytes)
+}
+
+function encodeProtoBytesField(fieldNo: number, payload: Buffer): Buffer {
+  return Buffer.concat([encodeProtoVarint(fieldNo * 8 + 2), encodeProtoVarint(payload.length), payload])
+}
+
+function encodeMockUserStepPayload(text: string): string {
+  const userTextBuf = Buffer.from(text, 'utf8')
+  const userInputMsg = encodeProtoBytesField(2, userTextBuf)
+  const stepMsg = encodeProtoBytesField(19, userInputMsg)
+  return stepMsg.toString('base64')
+}
+
+test('V9: AGY App 相同 triggerId 重入硬熔断与 DeleteAgentMessage 排队消息出队转发', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo-v9')
+    const homeDir = join(dir, 'sa-home-v9')
+    const appData = join(dir, 'appdata-v9')
+    const sid = 'sess-v9-reentry'
+    const logDir = join(appData, 'brain', sid, '.system_generated', 'logs')
+    const msgDir = join(appData, 'brain', sid, '.system_generated', 'messages')
+    const undelDir = join(msgDir, 'undelivered')
+    const daemonDir = join(appData, 'daemon')
+    mkdirSync(repo, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(logDir, { recursive: true })
+    mkdirSync(undelDir, { recursive: true })
+    mkdirSync(daemonDir, { recursive: true })
+    const tp = join(logDir, 'transcript.jsonl')
+    writeFileSync(tp, `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '第一句任务' })}\n`)
+
+    const deletedMessages: Array<{ recipient?: string; messageId?: string }> = []
+    const cancelCalls: Array<{ cascadeId?: string }> = []
+    const mockLs = createServer((req, res) => {
+      let body = ''
+      req.setEncoding('utf8')
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json')
+        const parsed = JSON.parse(body || '{}') as Record<string, unknown>
+        if (req.url?.includes('DeleteAgentMessage')) {
+          deletedMessages.push({
+            recipient: typeof parsed.recipient === 'string' ? parsed.recipient : undefined,
+            messageId: typeof parsed.messageId === 'string' ? parsed.messageId : undefined,
+          })
+          const mid = typeof parsed.messageId === 'string' ? parsed.messageId : ''
+          const marker = join(undelDir, mid)
+          if (mid && existsSync(marker)) {
+            rmSync(marker, { force: true })
+          }
+          res.end('{}')
+          return
+        }
+        if (req.url?.includes('CancelCascadeInvocation')) {
+          cancelCalls.push({
+            cascadeId: typeof parsed.cascadeId === 'string' ? parsed.cascadeId : undefined,
+          })
+          res.end('{}')
+          return
+        }
+        if (req.url?.includes('GetConversation')) {
+          res.end(JSON.stringify({ state: { runState: 'RUN_STATE_IDLE', queuedSteps: [{ id: 'q1' }] } }))
+          return
+        }
+        res.statusCode = 404
+        res.end('{}')
+      })
+    })
+    await new Promise<void>(resolveListen => mockLs.listen(0, '127.0.0.1', resolveListen))
+    const lsPort = (mockLs.address() as { port: number }).port
+    const lsAddr = ['http:', '', `127.0.0.1:${lsPort}`].join('/')
+    writeFileSync(join(daemonDir, `hub_${lsPort}.json`), JSON.stringify({
+      pid: process.pid,
+      httpPort: lsPort,
+      csrfToken: 'csrf-v9',
+      subclientType: 'hub',
+    }))
+
+    const routerTexts: string[] = []
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir }),
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      residentRouterHandler: async input => {
+        const txt = input.items.map(item => item.text).join('\n')
+        routerTexts.push(txt)
+        return { reply: `已处理:${txt}` }
+      },
+    })
+    await coord.start()
+    try {
+      writeFileSync(join(homeDir, 'auto-route-policy.json'), JSON.stringify({
+        version: 2,
+        defaultMode: 'auto-route',
+        surfaces: { 'agy-app': 'inherit', 'agy-cli': 'inherit', 'codex-cli': 'inherit' },
+        updatedAt: new Date().toISOString(),
+      }))
+
+      const hookEnv = { ...process.env }
+      delete hookEnv.ANTIGRAVITY_LS_ADDRESS
+      delete hookEnv.ANTIGRAVITY_CSRF_TOKEN
+      delete hookEnv.SA_AGY_DAEMON_DIR
+      const callHook = async (payload: Record<string, unknown>) => runHook(
+        ['--host', 'agy', '--surface', 'agy-app', '--event', 'PreInvocation', '--home', homeDir],
+        payload,
+        hookEnv,
+      )
+
+      const first = await callHook({
+        conversationId: sid,
+        invocationNum: 0,
+        initialNumSteps: 1,
+        lastUserInput: '第一句任务',
+        transcriptPath: tp,
+        workspacePaths: [repo],
+      })
+      assert.equal(first.terminationBehavior, 'terminate')
+      assert.equal((first.injectSteps as unknown[]).length, 1)
+      assert.deepEqual(routerTexts, ['第一句任务'])
+
+      coord.domain.store.enqueueOutbox({
+        id: 'ob-v9-keep',
+        channel: {
+          source: 'local:agy-app',
+          thread: sid,
+          address: { surface: 'agy-app', clientSessionId: sid, workspace: repo },
+        },
+        kind: 'reply',
+        text: '应保留不偷消费',
+      }, true)
+
+      const reentryEmpty1 = await callHook({
+        conversationId: sid,
+        invocationNum: 0,
+        initialNumSteps: 2,
+        lastUserInput: '第一句任务',
+        transcriptPath: tp,
+        workspacePaths: [repo],
+      })
+      const reentryEmpty2 = await callHook({
+        conversationId: sid,
+        invocationNum: 0,
+        initialNumSteps: 3,
+        lastUserInput: '第一句任务',
+        transcriptPath: tp,
+        workspacePaths: [repo],
+      })
+      assert.deepEqual(reentryEmpty1, { terminationBehavior: 'terminate', injectSteps: [] })
+      assert.deepEqual(reentryEmpty2, { terminationBehavior: 'terminate', injectSteps: [] })
+      assert.deepEqual(routerTexts, ['第一句任务'])
+      assert.equal(cancelCalls.length, 2)
+      assert.equal(cancelCalls[0]?.cascadeId, sid)
+      assert.equal(coord.domain.store.listOutbox('pending').length, 1)
+
+      const queuedId = 'msg-queued-001'
+      const queuedText = '现在汇总工具和数据分析各自做到哪里了？'
+      writeFileSync(join(msgDir, `${queuedId}.json`), JSON.stringify({
+        id: queuedId,
+        recipient: sid,
+        sender: 'user',
+        timestamp: '2026-12-21T13:12:59.844Z',
+        stepPayload: encodeMockUserStepPayload(queuedText),
+        deliveryStrategy: 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION',
+      }))
+      writeFileSync(join(undelDir, queuedId), '')
+
+      const dequeued = await callHook({
+        conversationId: sid,
+        invocationNum: 0,
+        initialNumSteps: 4,
+        lastUserInput: '第一句任务',
+        transcriptPath: tp,
+        workspacePaths: [repo],
+      })
+      assert.equal(dequeued.terminationBehavior, 'terminate')
+      assert.deepEqual(deletedMessages, [{ recipient: sid, messageId: queuedId }])
+      assert.equal(existsSync(join(undelDir, queuedId)), false)
+      assert.deepEqual(routerTexts, ['第一句任务', queuedText])
+      const dSteps = dequeued.injectSteps as Array<{ userMessage?: string; systemMessage?: { metadata?: { user_markdown?: string } } }>
+      assert.equal(dSteps.length, 2)
+      assert.equal(dSteps[0]?.userMessage, queuedText)
+      assert.match(dSteps[1]?.systemMessage?.metadata?.user_markdown ?? '', new RegExp(queuedText))
+    } finally {
+      await coord.stop()
+      await new Promise<void>(resolveClose => mockLs.close(() => resolveClose()))
     }
   })
 })

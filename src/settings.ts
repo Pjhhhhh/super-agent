@@ -67,7 +67,7 @@ function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false)
   const parsedModel = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : null
   const model = parsedModel ?? (requireModel ? fallback.model : null)
   const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
-  const reasoningEffort = parseReasoningEffort(obj.reasoningEffort)
+  const reasoningEffort = parseReasoningEffort(obj.reasoningEffort) ?? (requireModel && !parsedModel ? fallback.reasoningEffort : undefined)
   const fallbacks = Array.isArray(obj.fallbacks)
     ? obj.fallbacks
         .map(item => {

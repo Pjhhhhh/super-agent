@@ -1494,6 +1494,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       config['mcp_servers.super-agent-worker.env.SA_WORKER_MCP_URL'] = ctx.workerMcpUrl
       config['mcp_servers.super-agent-worker.env.SA_WORKER_TOKEN_PATH'] = ctx.workerTokenPath
       config['mcp_servers.super-agent-worker.enabled'] = true
+      config['mcp_servers.super-agent-worker.default_tools_approval_mode'] = 'approve'
     }
     if (roleModel.reasoningEffort !== undefined) {
       config.model_reasoning_effort = roleModel.reasoningEffort
