@@ -302,13 +302,24 @@ function expandPathVariants(targetPath: string): string[] {
 }
 
 export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
-  const workspaceSection = isNoWorkspace(ctx.workspaceDir)
+  const noWs = isNoWorkspace(ctx.workspaceDir)
+  const workspaceSection = noWs
     ? '无目录只读会话（sa:no-workspace，accessMode=live_read），严禁创建、修改或删除任何本地文件，严禁执行写命令。'
     : [
         `workspaceDir: ${ctx.workspaceDir}`,
         `repoCommonDir: ${ctx.repoCommonDir}`,
         `accessMode: ${ctx.accessMode}`,
       ].join('\n')
+
+  const modeRules = ctx.accessMode === 'live_read'
+    ? [
+        noWs
+          ? '- 当前为无目录只读模式（sa:no-workspace，accessMode=live_read），禁止调用 run_command 或任何 Shell 命令，完成后调用 sa_worker_report 提交结果。'
+          : '- 当前为只读模式（accessMode=live_read），可使用 read_file 或通过 run_command 执行工作区内只读检查命令（ls、pwd、find、cat、head、tail、wc、grep、rg、git status/diff/log/show/rev-parse）；严禁任何写入、删除、改权限或网络命令，完成后调用 sa_worker_report 提交完整结果。',
+      ]
+    : [
+        '- 当前为写模式（accessMode=write），已按工作区范围自动授权 write_file/edit_file、工作区内只读目录检查、node --test / npm test / npm run typecheck 与本地 git status/diff/log/add/commit -m；建议编写单元测试并通过 node --test 验证模块与 CLI 输出行为，结束后调用 sa_worker_report。',
+      ]
 
   return [
     '[Super Agent Worker Assignment]',
@@ -320,9 +331,8 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
     '',
     '[执行纪律]',
     '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
-    ...(ctx.accessMode === 'live_read'
-      ? ['- 当前为只读模式（accessMode=live_read），禁止调用 run_command 或任何 Shell 命令（会被权限拦截并取消同轮工具调用）；请仅使用 list_dir、find_by_name、grep_search、read_file 等只读文件工具检查目录与文件，并在完成分析后调用 sa_worker_report 提交完整结果。']
-      : []),
+    '- 禁止调用 invoke_subagent、define_subagent、run_workflow 或 swarm 委派子代理（会导致当前执行轮在子代理返回前提前结束）；所有目录检查、文件读写、测试与 sa_worker_report 必须在当前会话内直接完成。',
+    ...modeRules,
     '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
     `- 请通过已挂载的 super-agent-worker MCP 工具（sa_worker_progress、sa_worker_attention、sa_worker_report）向 ${ctx.workerMcpUrl} 上报进展与完工结论。`,
     '',
@@ -374,6 +384,19 @@ function selectPermissionOutcome(
 const READ_ONLY_KINDS = new Set(['read', 'search', 'fetch'])
 const WRITE_OR_EXEC_PATTERN = /(write|edit|delete|remove|create|patch|apply|exec|shell|bash|command|terminal|run_|mkdir|touch|chmod|chown|mv|rm)/i
 const WORKER_TOOL_PATTERN = /(super-agent-worker|sa_worker_progress|sa_worker_attention|sa_worker_report)/i
+const SUBAGENT_DELEGATION_TOOL_PATTERN = /(?:^|[^a-z0-9_])(invoke_subagent|define_subagent|manage_subagents|run_workflow|swarm)(?:[^a-z0-9_]|$)/i
+const READ_ONLY_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'rev-parse'])
+const FORBIDDEN_FIND_FLAGS = new Set([
+  '-exec', '-execdir', '-ok', '-okdir', '-delete',
+  '-fprint', '-fprint0', '-fprintf', '-fls', '-files0-from',
+])
+const ALLOWED_FIND_SIMPLE_FLAGS = new Set([
+  '-not', '!', '-a', '-and', '-o', '-or', '-print', '-print0', '-prune', '-empty',
+])
+const ALLOWED_SEARCH_LONG_FLAGS = new Set([
+  '--line-number', '--ignore-case', '--fixed-strings', '--files-with-matches',
+  '--count', '--only-matching', '--hidden', '--no-ignore', '--files',
+])
 
 function firstNonEmptyString(...candidates: readonly unknown[]): string {
   for (const candidate of candidates) {
@@ -662,6 +685,211 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
   return false
 }
 
+function isSafeReadOnlyPathArg(rawArg: string, workspaceDir: string): boolean {
+  if (!rawArg || rawArg.includes('\0') || rawArg.includes('..') || rawArg.startsWith('~') || rawArg.startsWith('-')) {
+    return false
+  }
+  const globMatch = /[*?[]/.exec(rawArg)
+  if (globMatch) {
+    if (rawArg.startsWith('/')) return false
+    const beforeGlob = rawArg.slice(0, globMatch.index)
+    const slashIdx = beforeGlob.lastIndexOf('/')
+    const prefix = slashIdx >= 0 ? beforeGlob.slice(0, slashIdx) : '.'
+    return isTokenSafeInsideWorkspace(prefix || '.', workspaceDir)
+  }
+  return isTokenSafeInsideWorkspace(rawArg, workspaceDir)
+}
+
+function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: string): boolean {
+  const cmd = tokens[0] ?? ''
+  const rest = tokens.slice(1)
+  if (cmd === 'pwd') {
+    return rest.length === 0 || (rest.length === 1 && (rest[0] === '-L' || rest[0] === '-P'))
+  }
+  if (cmd === 'ls') {
+    let sawDoubleDash = false
+    for (const arg of rest) {
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
+        continue
+      }
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (/^-[1alhFRrtSdCGp@]+$/.test(arg) || arg === '--color=never' || arg === '--color=auto') {
+          continue
+        }
+        return false
+      }
+      if (!isSafeReadOnlyPathArg(arg, workspaceDir)) return false
+    }
+    return true
+  }
+  if (cmd === 'find') {
+    let idx = 0
+    while (idx < rest.length) {
+      const arg = rest[idx]!
+      if (arg.startsWith('-') || arg === '!') break
+      if (/[*?[]/.test(arg) || !isTokenSafeInsideWorkspace(arg, workspaceDir)) return false
+      idx++
+    }
+    while (idx < rest.length) {
+      const arg = rest[idx]!
+      const lower = arg.toLowerCase()
+      if (FORBIDDEN_FIND_FLAGS.has(lower)) return false
+      if (lower === '-maxdepth' || lower === '-mindepth') {
+        const next = rest[idx + 1] ?? ''
+        if (!/^\d+$/.test(next)) return false
+        idx += 2
+        continue
+      }
+      if (lower === '-type') {
+        const next = rest[idx + 1] ?? ''
+        if (!/^[fdl]$/.test(next)) return false
+        idx += 2
+        continue
+      }
+      if (lower === '-name' || lower === '-iname' || lower === '-path' || lower === '-ipath') {
+        const next = rest[idx + 1] ?? ''
+        if (!next || next.includes('\0')) return false
+        idx += 2
+        continue
+      }
+      if (ALLOWED_FIND_SIMPLE_FLAGS.has(lower)) {
+        idx++
+        continue
+      }
+      return false
+    }
+    return true
+  }
+  if (cmd === 'cat' || cmd === 'head' || cmd === 'tail' || cmd === 'wc') {
+    let sawDoubleDash = false
+    let pathCount = 0
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
+        continue
+      }
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (cmd === 'cat') {
+          if (/^-[nbsetv]+$/.test(arg)) continue
+          return false
+        }
+        if (cmd === 'wc') {
+          if (/^-[lwcLm]+$/.test(arg)) continue
+          return false
+        }
+        if (arg === '-n' || arg === '-c') {
+          const next = rest[i + 1] ?? ''
+          if (!/^\d+$/.test(next)) return false
+          i++
+          continue
+        }
+        if (/^-[1-9]\d*$/.test(arg) || arg === '-q' || arg === '-v') continue
+        return false
+      }
+      if (!isSafeReadOnlyPathArg(arg, workspaceDir)) return false
+      pathCount++
+    }
+    return pathCount >= 1
+  }
+  if (cmd === 'grep' || cmd === 'rg') {
+    let sawDoubleDash = false
+    let hasExplicitPattern = false
+    let hasFilesFlag = false
+    const positionals: string[] = []
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
+        continue
+      }
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (
+          arg === '-f'
+          || arg.startsWith('--file')
+          || arg === '--pre'
+          || arg.startsWith('--pre=')
+          || arg === '--pre-glob'
+          || arg.startsWith('--pre-glob=')
+        ) {
+          return false
+        }
+        if (arg === '-e') {
+          const next = rest[i + 1] ?? ''
+          if (!next || next.includes('\0')) return false
+          hasExplicitPattern = true
+          i++
+          continue
+        }
+        if (arg === '-g' || arg === '--glob') {
+          const next = rest[i + 1] ?? ''
+          if (!next || next.includes('\0') || next.includes('..') || next.startsWith('/') || next.startsWith('~')) return false
+          i++
+          continue
+        }
+        if (arg.startsWith('--glob=')) {
+          const value = arg.slice('--glob='.length)
+          if (!value || value.includes('\0') || value.includes('..') || value.startsWith('/') || value.startsWith('~')) return false
+          continue
+        }
+        if (arg === '-A' || arg === '-B' || arg === '-C' || arg === '-m') {
+          const next = rest[i + 1] ?? ''
+          if (!/^\d+$/.test(next)) return false
+          i++
+          continue
+        }
+        if (arg.startsWith('--max-count=')) {
+          if (!/^\d+$/.test(arg.slice('--max-count='.length))) return false
+          continue
+        }
+        if (arg === '-t') {
+          const next = rest[i + 1] ?? ''
+          if (!/^[a-z0-9]+$/i.test(next)) return false
+          i++
+          continue
+        }
+        if (arg.startsWith('--type=')) {
+          if (!/^[a-z0-9]+$/i.test(arg.slice('--type='.length))) return false
+          continue
+        }
+        if (arg === '--files') {
+          hasFilesFlag = true
+          continue
+        }
+        if (/^-[inIrHnEFPvcoqlwU]+$/.test(arg) || ALLOWED_SEARCH_LONG_FLAGS.has(arg)) {
+          continue
+        }
+        return false
+      }
+      positionals.push(arg)
+    }
+    const pathArgs = hasExplicitPattern || (cmd === 'rg' && hasFilesFlag) ? positionals : positionals.slice(1)
+    if (!hasExplicitPattern && !(cmd === 'rg' && hasFilesFlag) && positionals.length < 1) return false
+    if (cmd === 'grep' && pathArgs.length < 1) return false
+    return pathArgs.every(p => isSafeReadOnlyPathArg(p, workspaceDir))
+  }
+  if (cmd === 'git') {
+    const sub = rest[0] ?? ''
+    if (!READ_ONLY_GIT_SUBCOMMANDS.has(sub)) return false
+    return isAllowedGitSegment(rest, workspaceDir)
+  }
+  return false
+}
+
+export function isScopedReadOnlyWorkspaceCommandAllowed(
+  commandLine: string,
+  workspaceDir: string,
+): boolean {
+  if (!workspaceDir || isNoWorkspace(workspaceDir)) return false
+  if (/[\n\r\0]/.test(commandLine)) return false
+  const trimmed = commandLine.trim()
+  if (!trimmed) return false
+  const segments = splitAndTokens(trimmed)
+  if (!segments || segments.length === 0) return false
+  return segments.every(tokens => isAllowedReadOnlySegment(tokens, workspaceDir))
+}
+
 export function isScopedLocalWorktreeCommandAllowed(
   commandLine: string,
   workspaceDir: string,
@@ -676,6 +904,7 @@ export function isScopedLocalWorktreeCommandAllowed(
   const segments = splitAndTokens(trimmed)
   if (!segments || segments.length === 0) return false
   for (const tokens of segments) {
+    if (isAllowedReadOnlySegment(tokens, workspaceDir)) continue
     const cmd = tokens[0] ?? ''
     const rest = tokens.slice(1)
     if (cmd === 'npm') {
@@ -720,6 +949,9 @@ export function isReadOnlyPermissionAllowed(params: Record<string, unknown>): bo
   const name = firstNonEmptyString(toolCall.name, params.toolName)
   const combinedLabel = `${name} ${title}`.trim()
 
+  if (SUBAGENT_DELEGATION_TOOL_PATTERN.test(combinedLabel)) {
+    return false
+  }
   if (WORKER_TOOL_PATTERN.test(combinedLabel)) {
     return true
   }
@@ -1029,16 +1261,27 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const options = parsePermissionOptions(params.options)
     let allow = false
 
-    if (!touchesSensitive) {
+    const toolCall = asRecord(params.toolCall)
+    const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
+    const title = typeof toolCall.title === 'string' ? toolCall.title : ''
+    const name = firstNonEmptyString(toolCall.name, params.toolName)
+    const combinedLabel = `${name} ${title}`.trim()
+    const rawInput = asRecord(toolCall.rawInput ?? params.rawInput)
+    const isExecCommand = /(exec|shell|bash|command|terminal)/i.test(`${kind} ${combinedLabel}`)
+    const cmdLine = firstNonEmptyString(rawInput.CommandLine, rawInput.command, rawInput.cmd)
+    const isSubagentTool = SUBAGENT_DELEGATION_TOOL_PATTERN.test(combinedLabel)
+
+    if (!touchesSensitive && !isSubagentTool) {
       if (isReadOnlyPermissionAllowed(params)) {
         allow = true
+      } else if (
+        isExecCommand
+        && cmdLine
+        && !isNoWorkspace(session.ctx.workspaceDir)
+        && isScopedReadOnlyWorkspaceCommandAllowed(cmdLine, session.ctx.workspaceDir)
+      ) {
+        allow = true
       } else if (!readOnlyMode) {
-        const toolCall = asRecord(params.toolCall)
-        const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
-        const title = typeof toolCall.title === 'string' ? toolCall.title : ''
-        const name = firstNonEmptyString(toolCall.name, params.toolName)
-        const combinedLabel = `${name} ${title}`.trim()
-        const rawInput = asRecord(toolCall.rawInput ?? params.rawInput)
         const writePathCandidates = [
           rawInput.Path,
           rawInput.file_path,
@@ -1053,8 +1296,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
           .map(v => v.trim())
         const rawPath = writePathCandidates[0] ?? ''
-        const isExecCommand = /(exec|shell|bash|command|terminal)/i.test(`${kind} ${combinedLabel}`)
-        const cmdLine = firstNonEmptyString(rawInput.CommandLine, rawInput.command, rawInput.cmd)
         const isPatchTool = /(?:^|[^a-z0-9_])apply_patch(?:[^a-z0-9_]|$)/i.test(combinedLabel)
         const isKnownWriteTool = /(?:^|[^a-z0-9_])(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file)(?:[^a-z0-9_]|$)/i.test(combinedLabel)
         if (
@@ -1958,6 +2199,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const lines = raw.split('\n')
     let lastReply = ''
     let sawTrailingStepFailure = false
+    let pendingSubagentReply = false
     let transcriptStopReason: string | null = null
     for (const line of lines) {
       const trimmed = line.trim()
@@ -1974,8 +2216,16 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       const rowSource = typeof row.source === 'string' ? row.source.toUpperCase() : ''
       const rowStatus = typeof row.status === 'string' ? row.status.toUpperCase() : ''
       const isFailedStep = rowStatus === 'ERROR' || rowStatus === 'CANCELED' || rowStatus === 'CANCELLED'
+      if (rowType === 'SYSTEM_MESSAGE') {
+        pendingSubagentReply = false
+        continue
+      }
       if (rowType === 'GENERIC') {
         if (isFailedStep) sawTrailingStepFailure = true
+        const genericText = firstNonEmptyString(row.content, row.text)
+        if (genericText.includes('Created the following subagent:')) {
+          pendingSubagentReply = true
+        }
         continue
       }
       if (rowType !== 'PLANNER_RESPONSE' && (rowType || rowSource !== 'MODEL')) continue
@@ -1995,7 +2245,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const incompleteByStop = Boolean(stopReason && stopReason !== 'end_turn')
     const incompleteByExit = Boolean(exitCode !== null && exitCode !== 0 && stopReason !== 'end_turn')
     const requirementsVersion = handle.requirementsVersion ?? 1
-    if (incompleteByStop || incompleteByExit || sawTrailingStepFailure) {
+    if (incompleteByStop || incompleteByExit || sawTrailingStepFailure || pendingSubagentReply) {
       return {
         assignmentId: handle.assignmentId,
         generation: handle.generation,

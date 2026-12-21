@@ -11,6 +11,7 @@ import {
   AgyCliAdapter,
   buildAgyCliWorkerPrompt,
   isScopedLocalWorktreeCommandAllowed,
+  isScopedReadOnlyWorkspaceCommandAllowed,
 } from '../src/adapters/agy-cli.ts'
 import { listenInbox } from '../src/inbox.ts'
 import {
@@ -1219,7 +1220,21 @@ test('V5: handleTurn 返回后释放 idle 并主动推送非 immediate 完工回
       workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
       workerTokenPath: join(dir, 'tok'),
     })
-    assert.match(readOnlyPrompt, /禁止调用 run_command/)
+    assert.match(readOnlyPrompt, /只读检查命令/)
+    const noWsPrompt = buildAgyCliWorkerPrompt({
+      ticketId: 'T-01',
+      assignmentId: 'asgn-ro',
+      generation: 1,
+      launchAttemptId: 'l-ro',
+      role: 'worker',
+      accessMode: 'live_read',
+      repoCommonDir: 'sa:no-workspace',
+      workspaceDir: 'sa:no-workspace',
+      instructions: 'check',
+      workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+      workerTokenPath: join(dir, 'tok'),
+    })
+    assert.match(noWsPrompt, /禁止调用 run_command/)
 
     const canceledOnlySid = 'sess-canceled-only'
     const canceledOnlyDir = join(brainDir, canceledOnlySid, '.system_generated', 'logs')
@@ -1319,6 +1334,172 @@ test('V5: handleTurn 返回后释放 idle 并主动推送非 immediate 完工回
     } finally {
       abort.abort()
       await inboxPromise?.catch(() => {})
+      await coord.stop()
+    }
+  })
+})
+
+test('V6: 只读工作区命令白名单、子代理未完成拦截与 Fast Path 原生审批解锁', async () => {
+  await withTempDir(async dir => {
+    const ws = join(dir, 'repo')
+    mkdirSync(join(ws, 'src'), { recursive: true })
+    writeFileSync(join(ws, 'orders.csv'), 'color,qty\nred,10\nblue,6\n')
+    writeFileSync(join(ws, 'src', 'app.ts'), 'export const ok = true\n')
+    const outsideFile = join(dir, 'outside.txt')
+    writeFileSync(outsideFile, 'secret')
+    symlinkSync(outsideFile, join(ws, 'escape.txt'))
+
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('ls -la', ws), true)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('pwd && ls *.csv', ws), true)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('find . -maxdepth 3 -name "*.csv" -print', ws), true)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('head -n 20 orders.csv && wc -l orders.csv', ws), true)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('rg -n red orders.csv', ws), true)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('git status && git log -n 3 --oneline', ws), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('ls -la && git status && node --test verification/a.test.ts', ws, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git status', ws, 'live_read', 'local_only'), false)
+
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('ls -la', 'sa:no-workspace'), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('find . -exec id ;', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('find . -delete', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('find . -fprint out.txt', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('cat ../outside.txt', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('cat escape.txt', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('tail -f orders.csv', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('grep foo', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('rg --pre=sh foo orders.csv', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('ls -la | cat', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('ls -la > out.txt', ws), false)
+
+    const promptRead = buildAgyCliWorkerPrompt({
+      ticketId: 'T-1',
+      assignmentId: 'a-1',
+      generation: 1,
+      launchAttemptId: 'la-1',
+      role: 'worker',
+      accessMode: 'live_read',
+      repoCommonDir: ws,
+      workspaceDir: ws,
+      instructions: 'check csv',
+      workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+      workerTokenPath: join(dir, 'tok'),
+    })
+    assert.match(promptRead, /禁止调用 invoke_subagent/)
+    assert.match(promptRead, /只读检查命令/)
+
+    const brainDir = join(dir, 'brain')
+    const subSid = 'subagent-pending-sid'
+    const logDir = join(brainDir, subSid, '.system_generated', 'logs')
+    mkdirSync(logDir, { recursive: true })
+    writeFileSync(
+      join(logDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\n{"conversationId":"child-1"}' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待子代理返回' }),
+      ].join('\n') + '\n',
+    )
+    const homeDir = join(dir, 'home-v6')
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+    const adapter = new AgyCliAdapter({ paths, transcriptBrainDir: brainDir, idleKeepAliveMs: 0 })
+    try {
+      const res = adapter.collectMissedResult({
+        assignmentId: 'a-sub',
+        generation: 1,
+        adapter: 'agy-cli',
+        hostSessionId: subSid,
+        hostTurnId: null,
+        pgid: null,
+      }, { ticketId: 'T-sub', accessMode: 'live_read', gitDeliveryMode: 'local_only', workspaceDir: ws })
+      assert.ok(res)
+      assert.equal(res.accepted, false)
+    } finally {
+      adapter.close()
+    }
+
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      residentRouterHandler: async () => ({ reply: 'router-unused' }),
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'op-v6-att',
+        workspace: ws,
+        channel: { surface: 'agy-cli', clientSessionId: 'win-v6-att' },
+        message: 'run approval',
+        tasks: [{ role: 'worker', mode: 'write', gitDeliveryMode: 'local_only', targetPool: 'agy-cli', title: '审批测试', instructions: 'test' }],
+      })
+      const row = coord.domain.store.getTicketIndex(ticket!.id)!
+      const assignmentId = 'asgn-v6-1'
+      coord.domain.store.updateTicketIndex({
+        ...row,
+        status: 'running',
+        activeAssignmentId: assignmentId,
+        activeGeneration: 1,
+      })
+      coord.domain.store.saveWorkerHandle({
+        assignmentId,
+        ticketId: ticket!.id,
+        generation: 1,
+        adapter: 'agy-cli',
+        hostSessionId: 'host-v6-1',
+        hostTurnId: 'turn-v6-1',
+        pgid: null,
+        launchAttemptId: 'la-v6-1',
+        requirementsVersion: 1,
+        accessMode: 'write',
+        workspaceDir: ws,
+        dependencyReports: {},
+        status: 'running',
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+      })
+      const nativePromise = (coord as unknown as {
+        requestCodexAttention: (req: {
+          method: string
+          requestId: string
+          ticketId: string
+          assignmentId: string
+          generation: number
+          threadId: string
+          turnId: string
+          itemId: string
+          rawParams: Record<string, unknown>
+          kind: 'approval'
+          prompt: string
+          options: string[]
+        }) => Promise<{ allow: boolean; reply?: string }>
+      }).requestCodexAttention({
+        method: 'item/commandExecution/requestApproval',
+        requestId: 'req-v6-1',
+        ticketId: ticket!.id,
+        assignmentId,
+        generation: 1,
+        threadId: 'host-v6-1',
+        turnId: 'turn-v6-1',
+        itemId: '',
+        rawParams: {},
+        kind: 'approval',
+        prompt: '请求执行权限',
+        options: ['allow_once', 'reject_once'],
+      })
+      const turn = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'win-v6-att',
+        workspace: ws,
+        text: '同意',
+      })
+      assert.equal(turn.route, 'fast_path')
+      assert.equal(turn.fastPathKind, 'attention_reply')
+      const decision = await Promise.race([
+        nativePromise,
+        new Promise<null>(r => setTimeout(() => r(null), 1500)),
+      ])
+      assert.ok(decision)
+      assert.equal(decision.allow, true)
+    } finally {
       await coord.stop()
     }
   })
