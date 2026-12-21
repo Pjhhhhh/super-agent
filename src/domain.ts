@@ -2003,17 +2003,16 @@ export class Domain {
 
   private resolveTargetPool(
     surface: PoolKey,
-    role: AgentRole,
-    accessMode: AccessMode,
+    _role: AgentRole,
+    _accessMode: AccessMode,
     targetPool?: PoolKey,
-    allowExplicitCrossPool = false,
+    _allowExplicitCrossPool = false,
   ): ExecutionPoolKey {
     const defaultPool = resolveDefaultExecutionPool(surface)
     if (!targetPool) return defaultPool
     const requested = parseExecutionPoolKey(targetPool, 'targetPool')
-    if (requested === defaultPool) return requested
-    if (!allowExplicitCrossPool && (role !== 'reviewer' || accessMode !== 'live_read')) {
-      throw new Error('仅用户显式跨池或 live_read 模式的 reviewer 工单支持跨池调度')
+    if (requested !== defaultPool) {
+      throw new Error(`当前前台 ${surface} 仅允许使用 ${defaultPool} 后台执行池，禁止跨体系混用 ${requested}`)
     }
     return requested
   }
@@ -2576,7 +2575,11 @@ export class Domain {
         text: input.instructions,
         at: this.now(),
       }, [])
-      const effectiveTargetPool = input.targetPool ?? resolveEffectiveExecutionPool(freshParent.poolKey)
+      const parentPool = resolveEffectiveExecutionPool(freshParent.poolKey)
+      if (input.targetPool !== undefined && input.targetPool !== parentPool) {
+        throw new Error(`子工单禁止跨体系混用执行池（父工单为 ${parentPool}，请求为 ${input.targetPool}）`)
+      }
+      const effectiveTargetPool = input.targetPool ?? parentPool
       const parentIsolateMode = this.resolveIsolateWorktreeMode(freshParent, parentMeta)
       const isolateOpt = input.isolateWorktree !== undefined
         ? input.isolateWorktree

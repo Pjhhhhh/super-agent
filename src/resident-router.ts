@@ -12,6 +12,7 @@ import {
   isNoWorkspace,
   NO_WORKSPACE_SCOPE,
   parseTokenUsage,
+  resolveDefaultExecutionPool,
   type ChannelContext,
   type ControlAction,
   type ExecutionPoolKey,
@@ -151,6 +152,7 @@ export interface ResidentRouterContextSnapshot {
     readonly mode: string
     readonly workspace: string
     readonly foregroundRevision: number
+    readonly waitReason?: string | null
   }[]
   readonly recentTerminalTickets: readonly {
     readonly id: string
@@ -231,6 +233,7 @@ export interface ResidentRouterOptions {
   readonly domain: Domain
   readonly routerHost?: ExecutionPoolKey
   readonly routerModel?: RoleModel
+  readonly routerModels?: Partial<Record<ExecutionPoolKey, RoleModel>>
   readonly softTimeoutMs?: number
   readonly hardTimeoutMs?: number
   readonly stopGraceMs?: number
@@ -255,6 +258,15 @@ export interface ResidentRouterOptions {
     readonly workspace: string
     readonly expectedRevision: number
   }) => Promise<{ readonly outcome: string; readonly foregroundRevision?: number; readonly reason?: string }>
+  readonly onControlTicket?: (req: {
+    readonly opId: string
+    readonly id: string
+    readonly action: ControlAction
+    readonly surface: PoolKey
+    readonly clientSessionId: string
+    readonly workspace: string
+    readonly expectedRevision?: number
+  }) => Promise<{ readonly status: string }>
   readonly onResolveAttention?: (req: {
     readonly opId: string
     readonly attentionId: string
@@ -297,7 +309,37 @@ interface PersistedResidentRouterState {
   readonly handledTurnCount: number
   readonly hostSessionId?: string | null
   readonly modelStatus?: ResidentRouterModelStatus | null
+  readonly hostStates?: Partial<Record<ExecutionPoolKey, {
+    readonly hostSessionId?: string | null
+    readonly modelStatus?: ResidentRouterModelStatus | null
+    readonly currentSessionTokenUsage?: TokenUsageSummary | null
+  }>>
   readonly updatedAt: string
+}
+
+interface LiveRouterHostSlot {
+  readonly host: ExecutionPoolKey
+  readonly model: RoleModel
+  activeSessionToken: string | null
+  activeSessionTokenHash: string | null
+  currentSessionTokenUsage: TokenUsageSummary | null
+  agyTurnInFlight: boolean
+  latestAgyTurnUsage: TokenUsageSummary | null
+  hostSessionId: string | null
+  modelStatus: ResidentRouterModelStatus | null
+  liveChild: ChildProcess | null
+  livePgid: number | null
+  liveStderrTail: string
+  liveNextRpcId: number
+  readonly livePending: Map<number, PendingRpcCall>
+  liveBuffer: string
+  liveReplyText: string
+  liveAgyTurnError: string | null
+  liveAgyModelsObj: Record<string, unknown>
+  liveWs: WebSocket | null
+  liveCodexSocketPath: string | null
+  liveCodexTurnResolve: ((text: string) => void) | null
+  liveCodexTurnReject: ((err: Error) => void) | null
 }
 
 interface FastPathMatch {
@@ -457,6 +499,8 @@ function extractUsageCandidate(payload: unknown): unknown {
   if (update.tokenUsage) return update.tokenUsage
   if (update.token_usage) return update.token_usage
   if (update.usage) return update.usage
+  const agyTurnUsage = asRecord(asRecord(update._meta).antigravity).turnUsage
+  if (agyTurnUsage) return agyTurnUsage
   if (update.sessionUpdate === 'usage_update' || update.sessionUpdate === 'token_usage') {
     return update
   }
@@ -733,6 +777,8 @@ export function buildResidentRouterPrompt(input: {
     '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。',
     '前置确认与立即建单约束：凡用户交办具体分析、核对、开发、修改等任务，即使附带“开始前先确认输出格式/方案”等前置确认要求，也必须立即调用 sa_submit 创建后台工单，并将前置确认要求写入工单 instructions（由后台 Worker 启动后发起 sa_worker_attention 提问），严禁 Router 留在对话层反问而不建单。',
     '多意图协调约束：若用户输入同时包含多意图（如答复挂起问题并补充新要求，或暂停/取消某任务并保持另一任务继续/查询进度），同一回合内按顺序调用对应工具（如 sa_resolve_attention + sa_follow，或对目标工单调 sa_control + sa_status），按工作目标语义识别目标（无需编号）。',
+    '执行体系隔离约束：codex-cli 前台仅允许使用 codex-cli 后台池，agy-app 与 agy-cli 前台仅允许使用 agy-cli 后台池；调用 sa_submit 或 sa_spawn_subtask 时省略 targetPool，严禁跨体系指定 targetPool。',
+    '可恢复控制约定：状态为 paused、failed 或已静默 needs_reconcile 的工单，用户要求恢复/重试或取消时均可调用 sa_control(action="resume" | "cancel") 处理。',
     '工具调用约定：只读任务传 mode="live_read"；写码或本地提交任务传 mode="write"、gitDeliveryMode="local_only"，省略 isolateWorktree 由系统按冲突自动隔离。',
     '追问活跃工单调 sa_follow；答复挂起 Attention 调 sa_resolve_attention；暂停/恢复/取消调 sa_control；除非用户明确要求同步等待，否则绝不调 sa_wait。',
   ]
@@ -767,8 +813,6 @@ export class ResidentRouter {
   readonly routerToken: string
   readonly routerEmptyCwd: string
   private readonly routerTokenHash: string
-  private activeSessionToken: string | null = null
-  private activeSessionTokenHash: string | null = null
   private readonly softTimeoutMs: number
   private readonly hardTimeoutMs: number
   private readonly stopGraceMs: number
@@ -777,6 +821,9 @@ export class ResidentRouter {
   private readonly inFlightTurns = new Map<string, Promise<ResidentRouterTurnResponse>>()
   private readonly activeWindowTurnCounts = new Map<string, number>()
   private readonly reconciledTriggerIds = new Set<string>()
+  private readonly hostSlots: Record<ExecutionPoolKey, LiveRouterHostSlot>
+  private lastActiveHost: ExecutionPoolKey
+  private activeTurnHost: ExecutionPoolKey | null = null
   private running = false
   private activeEnvelope: TurnEnvelope | null = null
   private activeTurnText = ''
@@ -784,31 +831,20 @@ export class ResidentRouter {
   private activeBatchItems: QueuedTurnItem[] = []
   private activeBatchAppliedOps: AppliedRouterOp[] = []
   private archivedTokenUsage: TokenUsageSummary | null = null
-  private currentSessionTokenUsage: TokenUsageSummary | null = null
-  private agyTurnInFlight = false
-  private latestAgyTurnUsage: TokenUsageSummary | null = null
   private handledTurnCount = 0
-  private hostSessionId: string | null = null
-  private modelStatus: ResidentRouterModelStatus | null = null
-  private liveChild: ChildProcess | null = null
-  private livePgid: number | null = null
-  private liveStderrTail = ''
-  private liveNextRpcId = 1
-  private readonly livePending = new Map<number, PendingRpcCall>()
-  private liveBuffer = ''
-  private liveReplyText = ''
-  private liveAgyTurnError: string | null = null
-  private liveAgyModelsObj: Record<string, unknown> = {}
-  private liveWs: WebSocket | null = null
-  private liveCodexSocketPath: string | null = null
-  private liveCodexTurnResolve: ((text: string) => void) | null = null
-  private liveCodexTurnReject: ((err: Error) => void) | null = null
   private closed = false
 
   constructor(options: ResidentRouterOptions) {
     this.options = options
     this.routerHost = options.routerHost ?? 'agy-cli'
-    this.routerModel = resolveDefaultRouterModel(this.routerHost, options.routerModel)
+    const agyModel = resolveDefaultRouterModel('agy-cli', options.routerModels?.['agy-cli'] ?? (this.routerHost === 'agy-cli' ? options.routerModel : undefined))
+    const codexModel = resolveDefaultRouterModel('codex-cli', options.routerModels?.['codex-cli'] ?? (this.routerHost === 'codex-cli' ? options.routerModel : undefined))
+    this.hostSlots = {
+      'agy-cli': this.createHostSlot('agy-cli', agyModel),
+      'codex-cli': this.createHostSlot('codex-cli', codexModel),
+    }
+    this.routerModel = this.hostSlots[this.routerHost].model
+    this.lastActiveHost = this.routerHost
     this.softTimeoutMs = options.softTimeoutMs ?? parseSoftTimeoutEnv() ?? DEFAULT_SOFT_TIMEOUT_MS
     this.hardTimeoutMs = options.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS
     this.stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
@@ -818,11 +854,62 @@ export class ResidentRouter {
     const persisted = options.domain.store.getDoc<PersistedResidentRouterState>('resident_router_state', 'self')
     if (persisted) {
       this.archivedTokenUsage = persisted.archivedTokenUsage ?? persisted.tokenUsage ?? null
-      this.currentSessionTokenUsage = persisted.currentSessionTokenUsage ?? null
       this.handledTurnCount = typeof persisted.handledTurnCount === 'number' ? persisted.handledTurnCount : 0
-      this.hostSessionId = persisted.hostSessionId ?? null
-      this.modelStatus = persisted.modelStatus ?? null
+      const agySaved = persisted.hostStates?.['agy-cli']
+      const codexSaved = persisted.hostStates?.['codex-cli']
+      if (agySaved) {
+        this.hostSlots['agy-cli'].hostSessionId = agySaved.hostSessionId ?? null
+        this.hostSlots['agy-cli'].modelStatus = agySaved.modelStatus ?? null
+        this.hostSlots['agy-cli'].currentSessionTokenUsage = agySaved.currentSessionTokenUsage ?? null
+      } else if (this.routerHost === 'agy-cli') {
+        this.hostSlots['agy-cli'].hostSessionId = persisted.hostSessionId ?? null
+        this.hostSlots['agy-cli'].modelStatus = persisted.modelStatus ?? null
+        this.hostSlots['agy-cli'].currentSessionTokenUsage = persisted.currentSessionTokenUsage ?? null
+      }
+      if (codexSaved) {
+        this.hostSlots['codex-cli'].hostSessionId = codexSaved.hostSessionId ?? null
+        this.hostSlots['codex-cli'].modelStatus = codexSaved.modelStatus ?? null
+        this.hostSlots['codex-cli'].currentSessionTokenUsage = codexSaved.currentSessionTokenUsage ?? null
+      } else if (this.routerHost === 'codex-cli') {
+        this.hostSlots['codex-cli'].hostSessionId = persisted.hostSessionId ?? null
+        this.hostSlots['codex-cli'].modelStatus = persisted.modelStatus ?? null
+        this.hostSlots['codex-cli'].currentSessionTokenUsage = persisted.currentSessionTokenUsage ?? null
+      }
     }
+  }
+
+  private createHostSlot(host: ExecutionPoolKey, model: RoleModel): LiveRouterHostSlot {
+    return {
+      host,
+      model,
+      activeSessionToken: null,
+      activeSessionTokenHash: null,
+      currentSessionTokenUsage: null,
+      agyTurnInFlight: false,
+      latestAgyTurnUsage: null,
+      hostSessionId: null,
+      modelStatus: null,
+      liveChild: null,
+      livePgid: null,
+      liveStderrTail: '',
+      liveNextRpcId: 1,
+      livePending: new Map(),
+      liveBuffer: '',
+      liveReplyText: '',
+      liveAgyTurnError: null,
+      liveAgyModelsObj: {},
+      liveWs: null,
+      liveCodexSocketPath: null,
+      liveCodexTurnResolve: null,
+      liveCodexTurnReject: null,
+    }
+  }
+
+  private resolveRouterHostForEnvelope(envelope: TurnEnvelope): ExecutionPoolKey {
+    if (envelope.kind === 'window') {
+      return resolveDefaultExecutionPool(envelope.surface)
+    }
+    return this.routerHost
   }
 
   private ensureEmptyCwd(): string {
@@ -831,23 +918,25 @@ export class ResidentRouter {
     return this.routerEmptyCwd
   }
 
-  private rotateSessionToken(): string {
+  private rotateSessionToken(slot: LiveRouterHostSlot): string {
     const token = randomBytes(24).toString('hex')
-    this.activeSessionToken = token
-    this.activeSessionTokenHash = sha256Hex(token)
+    slot.activeSessionToken = token
+    slot.activeSessionTokenHash = sha256Hex(token)
     return token
   }
 
-  private invalidateSessionToken(): void {
-    this.activeSessionToken = null
-    this.activeSessionTokenHash = null
+  private invalidateSessionToken(slot: LiveRouterHostSlot): void {
+    slot.activeSessionToken = null
+    slot.activeSessionTokenHash = null
   }
 
   verifyToken(candidate: string | undefined): boolean {
     if (!candidate || !candidate.trim()) return false
     const hash = sha256Hex(candidate.trim())
-    if (this.activeSessionTokenHash !== null && timingSafeHexEqual(hash, this.activeSessionTokenHash)) {
-      return true
+    for (const slot of [this.hostSlots['agy-cli'], this.hostSlots['codex-cli']]) {
+      if (slot.activeSessionTokenHash !== null && timingSafeHexEqual(hash, slot.activeSessionTokenHash)) {
+        return true
+      }
     }
     return timingSafeHexEqual(hash, this.routerTokenHash)
   }
@@ -855,7 +944,8 @@ export class ResidentRouter {
   verifyActiveTurnToken(candidate: string | undefined): boolean {
     if (!candidate || !candidate.trim() || !this.activeTurnExecutionId) return false
     const hash = sha256Hex(candidate.trim())
-    if (this.activeSessionTokenHash !== null && timingSafeHexEqual(hash, this.activeSessionTokenHash)) {
+    const activeSlot = this.activeTurnHost ? this.hostSlots[this.activeTurnHost] : null
+    if (activeSlot && activeSlot.activeSessionTokenHash !== null && timingSafeHexEqual(hash, activeSlot.activeSessionTokenHash)) {
       return true
     }
     return timingSafeHexEqual(hash, this.routerTokenHash)
@@ -928,11 +1018,15 @@ export class ResidentRouter {
   }
 
   getTokenUsage(): TokenUsageSummary | null {
-    return aggregateTokenUsage([this.archivedTokenUsage, this.currentSessionTokenUsage])
+    return aggregateTokenUsage([
+      this.archivedTokenUsage,
+      this.hostSlots['agy-cli'].currentSessionTokenUsage,
+      this.hostSlots['codex-cli'].currentSessionTokenUsage,
+    ])
   }
 
-  getModelStatus(): ResidentRouterModelStatus | null {
-    return this.modelStatus
+  getModelStatus(host?: ExecutionPoolKey): ResidentRouterModelStatus | null {
+    return this.hostSlots[host ?? this.lastActiveHost].modelStatus
   }
 
   hasHandledTurn(): boolean {
@@ -943,12 +1037,14 @@ export class ResidentRouter {
     return typeof this.options.handler === 'function'
   }
 
-  getHostSessionId(): string | null {
-    return this.hostSessionId
+  getHostSessionId(host?: ExecutionPoolKey): string | null {
+    return this.hostSlots[host ?? this.lastActiveHost].hostSessionId
   }
 
   isActiveResidentSession(sessionId: string): boolean {
-    return Boolean(sessionId && this.hostSessionId && sessionId === this.hostSessionId)
+    if (!sessionId) return false
+    return sessionId === this.hostSlots['agy-cli'].hostSessionId
+      || sessionId === this.hostSlots['codex-cli'].hostSessionId
   }
 
   recordTokenUsage(usage: TokenUsageSummary): void {
@@ -956,32 +1052,32 @@ export class ResidentRouter {
     this.persistState()
   }
 
-  private archiveCurrentSessionUsage(): void {
-    if (this.currentSessionTokenUsage) {
-      this.archivedTokenUsage = aggregateTokenUsage([this.archivedTokenUsage, this.currentSessionTokenUsage])
-      this.currentSessionTokenUsage = null
+  private archiveCurrentSessionUsage(slot: LiveRouterHostSlot): void {
+    if (slot.currentSessionTokenUsage) {
+      this.archivedTokenUsage = aggregateTokenUsage([this.archivedTokenUsage, slot.currentSessionTokenUsage])
+      slot.currentSessionTokenUsage = null
     }
   }
 
-  private recordUsageFromPayload(payload: unknown, source: 'agy-cli' | 'codex-app-server'): void {
+  private recordUsageFromPayload(slot: LiveRouterHostSlot, payload: unknown, source: 'agy-cli' | 'codex-app-server'): void {
     const candidate = extractUsageCandidate(payload)
     if (!candidate) return
     const parsed = parseTokenUsage(candidate, source)
     if (!parsed || parsed.totalTokens <= 0) return
     if (source === 'codex-app-server') {
-      this.currentSessionTokenUsage = parsed
+      slot.currentSessionTokenUsage = parsed
       this.persistState()
       return
     }
     const candidateRec = asRecord(candidate)
     const isCumulative = typeof candidateRec.total === 'object' && candidateRec.total !== null && !Array.isArray(candidateRec.total)
     if (isCumulative) {
-      this.currentSessionTokenUsage = parsed
+      slot.currentSessionTokenUsage = parsed
       this.persistState()
       return
     }
-    if (this.agyTurnInFlight) {
-      this.latestAgyTurnUsage = parsed
+    if (slot.agyTurnInFlight) {
+      slot.latestAgyTurnUsage = parsed
       return
     }
     this.recordTokenUsage(parsed)
@@ -989,13 +1085,26 @@ export class ResidentRouter {
 
   private persistState(): void {
     try {
+      const currentSlot = this.hostSlots[this.lastActiveHost]
       this.options.domain.store.saveDoc('resident_router_state', 'self', {
         archivedTokenUsage: this.archivedTokenUsage,
-        currentSessionTokenUsage: this.currentSessionTokenUsage,
+        currentSessionTokenUsage: currentSlot.currentSessionTokenUsage,
         tokenUsage: this.getTokenUsage(),
         handledTurnCount: this.handledTurnCount,
-        hostSessionId: this.hostSessionId,
-        modelStatus: this.modelStatus,
+        hostSessionId: currentSlot.hostSessionId,
+        modelStatus: currentSlot.modelStatus,
+        hostStates: {
+          'agy-cli': {
+            hostSessionId: this.hostSlots['agy-cli'].hostSessionId,
+            modelStatus: this.hostSlots['agy-cli'].modelStatus,
+            currentSessionTokenUsage: this.hostSlots['agy-cli'].currentSessionTokenUsage,
+          },
+          'codex-cli': {
+            hostSessionId: this.hostSlots['codex-cli'].hostSessionId,
+            modelStatus: this.hostSlots['codex-cli'].modelStatus,
+            currentSessionTokenUsage: this.hostSlots['codex-cli'].currentSessionTokenUsage,
+          },
+        },
         updatedAt: new Date().toISOString(),
       } satisfies PersistedResidentRouterState)
     } catch {}
@@ -1126,13 +1235,27 @@ export class ResidentRouter {
         const expectedRev = explicitRev !== undefined ? explicitRev : (currentRev > 0 ? undefined : 0)
         this.checkHolderAndRevision(id, channel, expectedRev)
         const opId = randomUUID()
-        const result = domain.control({ opId, id, action })
-        await this.options.onAfterFastPath?.({ kind: 'control', ticketId: id })
-        const latest = domain.get(id)?.status ?? result.status
+        let latestStatus: string
+        if (this.options.onControlTicket) {
+          const controlled = await this.options.onControlTicket({
+            opId,
+            id,
+            action,
+            surface: envelope.surface,
+            clientSessionId: envelope.clientSessionId,
+            workspace: envelope.workspace,
+            ...(expectedRev !== undefined ? { expectedRevision: expectedRev } : {}),
+          })
+          latestStatus = domain.get(id)?.status ?? controlled.status
+        } else {
+          const result = domain.control({ opId, id, action })
+          await this.options.onAfterFastPath?.({ kind: 'control', ticketId: id })
+          latestStatus = domain.get(id)?.status ?? result.status
+        }
         return {
           kind: 'control',
           ticketId: id,
-          reply: `${id} 操作编号 ${opId}，当前状态 ${latest}。`,
+          reply: `${id} 操作编号 ${opId}，当前状态 ${latestStatus}。`,
         }
       } catch (error) {
         return {
@@ -1591,6 +1714,10 @@ export class ResidentRouter {
     batch: readonly QueuedTurnItem[],
     snapshot: ResidentRouterContextSnapshot,
   ): Promise<void> {
+    const targetHost = this.resolveRouterHostForEnvelope(envelope)
+    const targetSlot = this.hostSlots[targetHost]
+    this.lastActiveHost = targetHost
+    this.activeTurnHost = targetHost
     const turnExecutionId = randomUUID()
     this.activeEnvelope = envelope
     this.activeTurnText = batch.map(item => item.text.trim()).filter(Boolean).join('\n\n')
@@ -1628,8 +1755,8 @@ export class ResidentRouter {
       snapshot,
       routerToken: this.routerToken,
       mcpUrl,
-      routerHost: this.routerHost,
-      routerModel: this.routerModel,
+      routerHost: targetHost,
+      routerModel: targetSlot.model,
       callTool,
       recordTokenUsage: usage => this.recordTokenUsage(usage),
     }
@@ -1637,7 +1764,7 @@ export class ResidentRouter {
     try {
       const raw = this.options.handler
         ? await this.options.handler(handlerInput)
-        : await this.executeWithHostSession(handlerInput)
+        : await this.executeWithHostSession(handlerInput, targetSlot)
       const normalized = typeof raw === 'string'
         ? { reply: raw }
         : {
@@ -1700,6 +1827,7 @@ export class ResidentRouter {
         }
       }
     } finally {
+      this.activeTurnHost = null
       this.activeTurnExecutionId = null
       this.activeBatchItems = []
       this.activeBatchAppliedOps = []
@@ -1723,66 +1851,66 @@ export class ResidentRouter {
     }, true)
   }
 
-  private rejectAllPending(reason: string): void {
-    for (const pending of this.livePending.values()) {
+  private rejectAllPending(slot: LiveRouterHostSlot, reason: string): void {
+    for (const pending of slot.livePending.values()) {
       clearTimeout(pending.timer)
       pending.reject(new Error(reason))
     }
-    this.livePending.clear()
-    if (this.liveCodexTurnReject) {
-      const rejectTurn = this.liveCodexTurnReject
-      this.liveCodexTurnResolve = null
-      this.liveCodexTurnReject = null
+    slot.livePending.clear()
+    if (slot.liveCodexTurnReject) {
+      const rejectTurn = slot.liveCodexTurnReject
+      slot.liveCodexTurnResolve = null
+      slot.liveCodexTurnReject = null
       rejectTurn(new Error(reason))
     }
   }
 
-  private sendLiveJsonRpcMessage(payload: Record<string, unknown>): void {
+  private sendLiveJsonRpcMessage(slot: LiveRouterHostSlot, payload: Record<string, unknown>): void {
     const serialized = `${JSON.stringify(payload)}\n`
-    if (this.liveWs && this.liveWs.readyState === WebSocket.OPEN) {
-      this.liveWs.send(JSON.stringify(payload))
+    if (slot.liveWs && slot.liveWs.readyState === WebSocket.OPEN) {
+      slot.liveWs.send(JSON.stringify(payload))
       return
     }
-    const stdin = this.liveChild?.stdin
+    const stdin = slot.liveChild?.stdin
     if (!stdin || stdin.destroyed || stdin.writableEnded) {
       throw new Error('常驻 Router 标准输入已关闭')
     }
     stdin.write(serialized)
   }
 
-  private sendLiveRpc(method: string, params: Record<string, unknown>, timeoutMs = 20_000): Promise<unknown> {
-    if (this.routerHost === 'agy-cli') {
-      const stdin = this.liveChild?.stdin
-      if (!this.liveChild || !stdin || stdin.destroyed || stdin.writableEnded) {
+  private sendLiveRpc(slot: LiveRouterHostSlot, method: string, params: Record<string, unknown>, timeoutMs = 20_000): Promise<unknown> {
+    if (slot.host === 'agy-cli') {
+      const stdin = slot.liveChild?.stdin
+      if (!slot.liveChild || !stdin || stdin.destroyed || stdin.writableEnded) {
         return Promise.reject(new Error('常驻 Router 宿主进程未运行或输入流已关闭'))
       }
-    } else if (!this.liveWs || this.liveWs.readyState !== WebSocket.OPEN) {
+    } else if (!slot.liveWs || slot.liveWs.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('Codex 常驻 Router 连接未就绪'))
     }
-    const id = this.liveNextRpcId++
+    const id = slot.liveNextRpcId++
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.livePending.delete(id)
+        slot.livePending.delete(id)
         reject(new Error(`常驻 Router RPC 超时: ${method}`))
       }, timeoutMs)
       timer.unref?.()
-      this.livePending.set(id, { resolve, reject, timer })
+      slot.livePending.set(id, { resolve, reject, timer })
       try {
-        this.sendLiveJsonRpcMessage({ jsonrpc: '2.0', id, method, params })
+        this.sendLiveJsonRpcMessage(slot, { jsonrpc: '2.0', id, method, params })
       } catch (error) {
         clearTimeout(timer)
-        this.livePending.delete(id)
+        slot.livePending.delete(id)
         reject(error instanceof Error ? error : new Error(String(error)))
       }
     })
   }
 
-  private handleIncomingProtocolMessage(msg: Record<string, unknown>): void {
+  private handleIncomingProtocolMessage(slot: LiveRouterHostSlot, msg: Record<string, unknown>): void {
     const hasMethod = typeof msg.method === 'string' && msg.method.length > 0
     const hasId = msg.id !== undefined
-    if (!hasMethod && typeof msg.id === 'number' && this.livePending.has(msg.id)) {
-      const pending = this.livePending.get(msg.id)!
-      this.livePending.delete(msg.id)
+    if (!hasMethod && typeof msg.id === 'number' && slot.livePending.has(msg.id)) {
+      const pending = slot.livePending.get(msg.id)!
+      slot.livePending.delete(msg.id)
       clearTimeout(pending.timer)
       if (msg.error !== undefined) {
         const errMsg = firstNonEmptyString(asRecord(msg.error).message, JSON.stringify(msg.error))
@@ -1795,14 +1923,14 @@ export class ResidentRouter {
     if (hasMethod && !hasId) {
       const params = asRecord(msg.params)
       if (msg.method === 'session/update') {
-        this.recordUsageFromPayload(params, 'agy-cli')
+        this.recordUsageFromPayload(slot, params, 'agy-cli')
         const update = asRecord(params.update)
         if (update.sessionUpdate === 'agent_message_chunk') {
           const text = asRecord(update.content).text
-          if (typeof text === 'string') this.liveReplyText += text
+          if (typeof text === 'string') slot.liveReplyText += text
         } else if (update.sessionUpdate === 'error') {
           const errObj = asRecord(update.error ?? update)
-          this.liveAgyTurnError = firstNonEmptyString(
+          slot.liveAgyTurnError = firstNonEmptyString(
             errObj.message,
             typeof update.error === 'string' ? update.error : '',
             update.message,
@@ -1811,29 +1939,29 @@ export class ResidentRouter {
         }
       } else if (msg.method === 'session/error' || msg.method === 'error') {
         const errObj = asRecord(params.error ?? params)
-        this.liveAgyTurnError = firstNonEmptyString(
+        slot.liveAgyTurnError = firstNonEmptyString(
           errObj.message,
           typeof params.error === 'string' ? params.error : '',
           params.message,
           JSON.stringify(params),
         )
       } else if (msg.method === 'thread/tokenUsage/updated') {
-        this.recordUsageFromPayload(params, 'codex-app-server')
+        this.recordUsageFromPayload(slot, params, 'codex-app-server')
       } else if (msg.method === 'item/agentMessage/delta') {
-        if (typeof params.delta === 'string') this.liveReplyText += params.delta
+        if (typeof params.delta === 'string') slot.liveReplyText += params.delta
       } else if (msg.method === 'item/completed') {
         const item = asRecord(params.item)
-        if (item.type === 'agentMessage' && typeof item.text === 'string' && !this.liveReplyText) {
-          this.liveReplyText = item.text
+        if (item.type === 'agentMessage' && typeof item.text === 'string' && !slot.liveReplyText) {
+          slot.liveReplyText = item.text
         }
       } else if (msg.method === 'turn/completed') {
         const turn = asRecord(params.turn)
         const turnStatus = firstNonEmptyString(turn.status).toLowerCase()
         const turnError = turn.error
-        const resolveTurn = this.liveCodexTurnResolve
-        const rejectTurn = this.liveCodexTurnReject
-        this.liveCodexTurnResolve = null
-        this.liveCodexTurnReject = null
+        const resolveTurn = slot.liveCodexTurnResolve
+        const rejectTurn = slot.liveCodexTurnReject
+        slot.liveCodexTurnResolve = null
+        slot.liveCodexTurnReject = null
         if (turnStatus === 'failed' || turnStatus === 'interrupted' || (turnError !== undefined && turnError !== null)) {
           const detail = firstNonEmptyString(
             asRecord(turnError).message,
@@ -1842,7 +1970,7 @@ export class ResidentRouter {
           )
           rejectTurn?.(new Error(`Codex 常驻 Router 回合失败: ${detail}`))
         } else {
-          resolveTurn?.(this.liveReplyText.trim())
+          resolveTurn?.(slot.liveReplyText.trim())
         }
       }
       return
@@ -1853,7 +1981,7 @@ export class ResidentRouter {
       if (msg.method === 'session/request_permission') {
         const allow = isRouterPermissionAllowed(params, this.options.paths.homeDir)
         try {
-          this.sendLiveJsonRpcMessage({
+          this.sendLiveJsonRpcMessage(slot, {
             jsonrpc: '2.0',
             id: rpcId,
             result: selectAgyPermissionOutcome(params.options, allow),
@@ -1863,7 +1991,7 @@ export class ResidentRouter {
       }
       if (String(msg.method).includes('requestApproval')) {
         try {
-          this.sendLiveJsonRpcMessage({
+          this.sendLiveJsonRpcMessage(slot, {
             jsonrpc: '2.0',
             id: rpcId,
             result: { decision: 'decline' },
@@ -1872,7 +2000,7 @@ export class ResidentRouter {
         return
       }
       try {
-        this.sendLiveJsonRpcMessage({
+        this.sendLiveJsonRpcMessage(slot, {
           jsonrpc: '2.0',
           id: rpcId,
           error: { code: -32601, message: `常驻 Router 不支持客户端方法: ${String(msg.method)}` },
@@ -1881,28 +2009,29 @@ export class ResidentRouter {
     }
   }
 
-  private handleLiveStdoutChunk(chunk: string): void {
-    this.liveBuffer += chunk
-    let nl = this.liveBuffer.indexOf('\n')
+  private handleLiveStdoutChunk(slot: LiveRouterHostSlot, chunk: string): void {
+    slot.liveBuffer += chunk
+    let nl = slot.liveBuffer.indexOf('\n')
     while (nl !== -1) {
-      const raw = this.liveBuffer.slice(0, nl).trim()
-      this.liveBuffer = this.liveBuffer.slice(nl + 1)
-      nl = this.liveBuffer.indexOf('\n')
+      const raw = slot.liveBuffer.slice(0, nl).trim()
+      slot.liveBuffer = slot.liveBuffer.slice(nl + 1)
+      nl = slot.liveBuffer.indexOf('\n')
       if (!raw) continue
       try {
-        this.handleIncomingProtocolMessage(JSON.parse(raw) as Record<string, unknown>)
+        this.handleIncomingProtocolMessage(slot, JSON.parse(raw) as Record<string, unknown>)
       } catch {}
     }
   }
 
   private async applyAgyRouterModel(
+    slot: LiveRouterHostSlot,
     sessionId: string,
     currentModelId: string | null,
     modelsObj: Record<string, unknown> = {},
   ): Promise<ResidentRouterModelStatus & { readonly explicitModelMismatch: boolean }> {
-    const requestedModelId = this.routerModel.model?.trim() || null
+    const requestedModelId = slot.model.model?.trim() || null
     const modelId = requestedModelId ? resolveAgyAvailableModelId(requestedModelId, modelsObj) : null
-    const requestedEffort = this.routerModel.reasoningEffort ?? null
+    const requestedEffort = slot.model.reasoningEffort ?? null
     let confirmedModel: string | null = null
     let modelApplied = !modelId
     let modelConfirmed = false
@@ -1938,11 +2067,11 @@ export class ResidentRouter {
     }
     if (modelId) {
       try {
-        const res = await this.sendLiveRpc('session/set_model', { sessionId, modelId })
+        const res = await this.sendLiveRpc(slot, 'session/set_model', { sessionId, modelId })
         recordModelReply(res, 'session/set_model')
       } catch (err) {
         try {
-          const fallbackRes = await this.sendLiveRpc('session/set_config_option', {
+          const fallbackRes = await this.sendLiveRpc(slot, 'session/set_config_option', {
             sessionId,
             configId: 'model',
             value: modelId,
@@ -1962,7 +2091,7 @@ export class ResidentRouter {
     if (requestedEffort && !explicitModelMismatch) {
       const mapped = requestedEffort === 'max' ? 'xhigh' : requestedEffort
       try {
-        const res = await this.sendLiveRpc('session/set_config_option', {
+        const res = await this.sendLiveRpc(slot, 'session/set_config_option', {
           sessionId,
           configId: 'thought_level',
           value: mapped,
@@ -1998,36 +2127,36 @@ export class ResidentRouter {
     }
   }
 
-  private attachChildLifecycle(child: ChildProcess, label: string): void {
-    this.liveChild = child
-    this.livePgid = child.pid ?? null
-    this.liveStderrTail = ''
+  private attachChildLifecycle(slot: LiveRouterHostSlot, child: ChildProcess, label: string): void {
+    slot.liveChild = child
+    slot.livePgid = child.pid ?? null
+    slot.liveStderrTail = ''
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', chunk => {
-      this.liveStderrTail = `${this.liveStderrTail}${String(chunk)}`.slice(-4096)
+      slot.liveStderrTail = `${slot.liveStderrTail}${String(chunk)}`.slice(-4096)
     })
     child.stdin?.on('error', () => {})
     child.once('error', error => {
-      if (this.liveChild === child) {
-        this.archiveCurrentSessionUsage()
-        this.liveChild = null
-        this.livePgid = null
-        this.hostSessionId = null
-        this.liveAgyModelsObj = {}
+      if (slot.liveChild === child) {
+        this.archiveCurrentSessionUsage(slot)
+        slot.liveChild = null
+        slot.livePgid = null
+        slot.hostSessionId = null
+        slot.liveAgyModelsObj = {}
         this.persistState()
       }
-      this.rejectAllPending(`${label} 启动失败: ${error.message}`)
+      this.rejectAllPending(slot, `${label} 启动失败: ${error.message}`)
     })
     child.once('exit', (code, signal) => {
-      if (this.liveChild === child) {
-        this.archiveCurrentSessionUsage()
-        this.liveChild = null
-        this.livePgid = null
-        this.hostSessionId = null
-        this.liveAgyModelsObj = {}
+      if (slot.liveChild === child) {
+        this.archiveCurrentSessionUsage(slot)
+        slot.liveChild = null
+        slot.livePgid = null
+        slot.hostSessionId = null
+        slot.liveAgyModelsObj = {}
         this.persistState()
       }
-      this.rejectAllPending(`${label} 已退出 (code=${String(code)}, signal=${String(signal)})${this.liveStderrTail ? `: ${this.liveStderrTail.trim()}` : ''}`)
+      this.rejectAllPending(slot, `${label} 已退出 (code=${String(code)}, signal=${String(signal)})${slot.liveStderrTail ? `: ${slot.liveStderrTail.trim()}` : ''}`)
     })
   }
 
@@ -2053,34 +2182,35 @@ export class ResidentRouter {
     return filesystem
   }
 
-  private async ensureLiveAgySession(mcpUrl: string): Promise<string> {
+  private async ensureLiveAgySession(slot: LiveRouterHostSlot, mcpUrl: string): Promise<string> {
     if (this.closed) throw new Error('ResidentRouter 已关闭')
-    if (this.liveChild && this.liveChild.exitCode === null && !this.liveChild.killed && this.hostSessionId) {
-      if (Boolean(this.routerModel.model?.trim()) && !this.modelStatus?.modelApplied && !this.modelStatus?.modelConfirmed) {
+    if (slot.liveChild && slot.liveChild.exitCode === null && !slot.liveChild.killed && slot.hostSessionId) {
+      if (Boolean(slot.model.model?.trim()) && !slot.modelStatus?.modelApplied && !slot.modelStatus?.modelConfirmed) {
         const applied = await this.applyAgyRouterModel(
-          this.hostSessionId,
-          this.modelStatus?.confirmedModel ?? null,
-          this.liveAgyModelsObj,
+          slot,
+          slot.hostSessionId,
+          slot.modelStatus?.confirmedModel ?? null,
+          slot.liveAgyModelsObj,
         )
         const { explicitModelMismatch, ...status } = applied
-        this.modelStatus = status
+        slot.modelStatus = status
         if (this.closed) throw new Error('ResidentRouter 已关闭')
         this.persistState()
         if (explicitModelMismatch) {
-          await this.terminateLiveProcess()
+          await this.terminateLiveProcess(slot)
           throw new Error(status.warning || `AGY Router 模型不匹配: ${status.confirmedModel}`)
         }
       }
-      return this.hostSessionId
+      return slot.hostSessionId
     }
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.closed) throw new Error('ResidentRouter 已关闭')
-      if (this.liveChild || this.liveWs || this.liveCodexSocketPath) {
-        await this.terminateLiveProcess()
+      if (slot.liveChild || slot.liveWs || slot.liveCodexSocketPath) {
+        await this.terminateLiveProcess(slot)
       }
       if (this.closed) throw new Error('ResidentRouter 已关闭')
-      this.archiveCurrentSessionUsage()
+      this.archiveCurrentSessionUsage(slot)
       const emptyCwd = this.ensureEmptyCwd()
       const isolatedGeminiDir = ensureIsolatedAgyGeminiDir(this.options.paths.homeDir)
       const agyBin = this.options.agyBin?.trim() || 'agy'
@@ -2090,17 +2220,17 @@ export class ResidentRouter {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: buildSanitizedRouterEnv(),
       })
-      this.liveBuffer = ''
-      const sessionToken = this.rotateSessionToken()
-      this.attachChildLifecycle(child, 'AGY 常驻 Router')
+      slot.liveBuffer = ''
+      const sessionToken = this.rotateSessionToken(slot)
+      this.attachChildLifecycle(slot, child, 'AGY 常驻 Router')
       child.stdout?.setEncoding('utf8')
-      child.stdout?.on('data', chunk => this.handleLiveStdoutChunk(String(chunk)))
+      child.stdout?.on('data', chunk => this.handleLiveStdoutChunk(slot, String(chunk)))
       try {
-        await this.sendLiveRpc('initialize', {
+        await this.sendLiveRpc(slot, 'initialize', {
           protocolVersion: 1,
           clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
         })
-        const created = asRecord(await this.sendLiveRpc('session/new', {
+        const created = asRecord(await this.sendLiveRpc(slot, 'session/new', {
           cwd: emptyCwd,
           mcpServers: [
             {
@@ -2115,23 +2245,23 @@ export class ResidentRouter {
         }))
         const sessionId = firstNonEmptyString(created.sessionId)
         if (!sessionId) throw new Error('常驻 Router session/new 未返回 sessionId')
-        this.hostSessionId = sessionId
+        slot.hostSessionId = sessionId
         const modelsObj = asRecord(created.models)
-        this.liveAgyModelsObj = modelsObj
+        slot.liveAgyModelsObj = modelsObj
         const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
-        const applied = await this.applyAgyRouterModel(sessionId, currentModelId, modelsObj)
+        const applied = await this.applyAgyRouterModel(slot, sessionId, currentModelId, modelsObj)
         const { explicitModelMismatch, ...status } = applied
-        this.modelStatus = status
+        slot.modelStatus = status
         this.persistState()
         if (
           attempt < maxAttempts
           && !this.closed
-          && Boolean(this.routerModel.model?.trim())
-          && !this.modelStatus.modelApplied
-          && !this.modelStatus.modelConfirmed
-          && isColdBootModelCatalogError(this.modelStatus.warning ?? '')
+          && Boolean(slot.model.model?.trim())
+          && !slot.modelStatus.modelApplied
+          && !slot.modelStatus.modelConfirmed
+          && isColdBootModelCatalogError(slot.modelStatus.warning ?? '')
         ) {
-          await this.terminateLiveProcess()
+          await this.terminateLiveProcess(slot)
           await sleep(500)
           continue
         }
@@ -2140,35 +2270,35 @@ export class ResidentRouter {
         }
         return sessionId
       } catch (error) {
-        await this.terminateLiveProcess()
+        await this.terminateLiveProcess(slot)
         throw error
       }
     }
     throw new Error('AGY 常驻 Router 冷启动失败')
   }
 
-  private async ensureLiveCodexSession(mcpUrl: string): Promise<string> {
+  private async ensureLiveCodexSession(slot: LiveRouterHostSlot, mcpUrl: string): Promise<string> {
     if (
-      this.liveChild
-      && this.liveChild.exitCode === null
-      && !this.liveChild.killed
-      && this.liveWs?.readyState === WebSocket.OPEN
-      && this.hostSessionId
+      slot.liveChild
+      && slot.liveChild.exitCode === null
+      && !slot.liveChild.killed
+      && slot.liveWs?.readyState === WebSocket.OPEN
+      && slot.hostSessionId
     ) {
-      return this.hostSessionId
+      return slot.hostSessionId
     }
-    if (this.liveChild || this.liveWs || this.liveCodexSocketPath) {
-      await this.terminateLiveProcess()
+    if (slot.liveChild || slot.liveWs || slot.liveCodexSocketPath) {
+      await this.terminateLiveProcess(slot)
     }
-    this.archiveCurrentSessionUsage()
+    this.archiveCurrentSessionUsage(slot)
     const emptyCwd = this.ensureEmptyCwd()
     const codexBin = this.options.codexBin?.trim() || 'codex'
     const sockPath = join(this.options.paths.socketDir, `router-${randomUUID().slice(0, 8)}.sock`)
     if (existsSync(sockPath)) {
       try { unlinkSync(sockPath) } catch {}
     }
-    this.liveCodexSocketPath = sockPath
-    const sessionToken = this.rotateSessionToken()
+    slot.liveCodexSocketPath = sockPath
+    const sessionToken = this.rotateSessionToken(slot)
     const disabledMcpNames = discoverConfiguredMcpServers(process.env.CODEX_HOME)
       .filter(name => name !== RESIDENT_ROUTER_MCP_NAME)
     const args = [
@@ -2180,9 +2310,13 @@ export class ResidentRouter {
       '-c',
       'features.hooks=false',
       '-c',
+      'project_doc_max_bytes=0',
+      '-c',
       `mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.url=${JSON.stringify(mcpUrl)}`,
       '-c',
       `mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.http_headers.${formatTomlKeySegment(RESIDENT_ROUTER_TOKEN_HEADER)}=${JSON.stringify(sessionToken)}`,
+      '-c',
+      `mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.default_tools_approval_mode="approve"`,
     ]
     for (const serverName of disabledMcpNames) {
       args.push('-c', `mcp_servers.${formatTomlKeySegment(serverName)}.enabled=false`)
@@ -2193,11 +2327,11 @@ export class ResidentRouter {
       stdio: ['ignore', 'ignore', 'pipe'],
       env: buildSanitizedRouterEnv(),
     })
-    this.attachChildLifecycle(child, 'Codex 常驻 Router')
+    this.attachChildLifecycle(slot, child, 'Codex 常驻 Router')
     try {
       const deadline = Date.now() + 10_000
       while (Date.now() < deadline) {
-        if (!this.liveChild) throw new Error(`Codex 常驻 Router 提前退出${this.liveStderrTail ? `: ${this.liveStderrTail.trim()}` : ''}`)
+        if (!slot.liveChild) throw new Error(`Codex 常驻 Router 提前退出${slot.liveStderrTail ? `: ${slot.liveStderrTail.trim()}` : ''}`)
         if (existsSync(sockPath)) break
         await sleep(25)
       }
@@ -2211,28 +2345,30 @@ export class ResidentRouter {
         ws.once('open', () => { clearTimeout(timer); resolve() })
         ws.once('error', err => { clearTimeout(timer); reject(err) })
       })
-      this.liveWs = ws
+      slot.liveWs = ws
       ws.on('message', raw => {
         try {
-          this.handleIncomingProtocolMessage(JSON.parse(String(raw)) as Record<string, unknown>)
+          this.handleIncomingProtocolMessage(slot, JSON.parse(String(raw)) as Record<string, unknown>)
         } catch {}
       })
       ws.on('error', err => {
-        if (this.liveWs === ws) this.liveWs = null
-        this.rejectAllPending(`Codex 常驻 Router WebSocket 错误: ${err.message}`)
-        if (!this.closed) void this.terminateLiveProcess()
+        if (slot.liveWs === ws) slot.liveWs = null
+        this.rejectAllPending(slot, `Codex 常驻 Router WebSocket 错误: ${err.message}`)
+        if (!this.closed) void this.terminateLiveProcess(slot)
       })
       ws.once('close', () => {
-        if (this.liveWs === ws) this.liveWs = null
-        this.rejectAllPending('Codex 常驻 Router WebSocket 已关闭')
-        if (!this.closed) void this.terminateLiveProcess()
+        if (slot.liveWs === ws) slot.liveWs = null
+        this.rejectAllPending(slot, 'Codex 常驻 Router WebSocket 已关闭')
+        if (!this.closed) void this.terminateLiveProcess(slot)
       })
-      await this.sendLiveRpc('initialize', {
+      await this.sendLiveRpc(slot, 'initialize', {
         clientInfo: { name: 'super-agent-resident-router', title: 'Super Agent Resident Router', version: '0.1.0' },
         capabilities: { experimentalApi: true, requestAttestation: false },
       })
-      this.sendLiveJsonRpcMessage({ jsonrpc: '2.0', method: 'initialized', params: {} })
+      this.sendLiveJsonRpcMessage(slot, { jsonrpc: '2.0', method: 'initialized', params: {} })
       const threadConfig: Record<string, unknown> = {
+        project_doc_max_bytes: 0,
+        [`mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.default_tools_approval_mode`]: 'approve',
         default_permissions: 'sa_router',
         permissions: {
           sa_router: {
@@ -2240,128 +2376,130 @@ export class ResidentRouter {
             network: { enabled: false },
           },
         },
+        ...(slot.model.reasoningEffort ? { model_reasoning_effort: slot.model.reasoningEffort } : {}),
       }
       for (const serverName of disabledMcpNames) {
         threadConfig[`mcp_servers.${formatTomlKeySegment(serverName)}.enabled`] = false
       }
-      const started = asRecord(await this.sendLiveRpc('thread/start', {
+      const started = asRecord(await this.sendLiveRpc(slot, 'thread/start', {
         cwd: emptyCwd,
         sandbox: 'read-only',
         approvalPolicy: 'never',
         config: threadConfig,
-        ...(this.routerModel.model ? { model: this.routerModel.model } : {}),
-        ...(this.routerModel.provider ? { modelProvider: this.routerModel.provider } : {}),
+        ...(slot.model.model ? { model: slot.model.model } : {}),
+        ...(slot.model.provider ? { modelProvider: slot.model.provider } : {}),
       }))
       const threadId = firstNonEmptyString(asRecord(started.thread).id)
       if (!threadId) throw new Error('Codex 常驻 Router thread/start 未返回 thread.id')
-      this.hostSessionId = threadId
+      slot.hostSessionId = threadId
       const confirmedModel = firstNonEmptyString(started.model, asRecord(started.thread).model) || null
-      const modelMismatch = Boolean(this.routerModel.model && confirmedModel && confirmedModel !== this.routerModel.model)
-      this.modelStatus = {
-        requestedModel: this.routerModel.model ?? null,
+      const modelMismatch = Boolean(slot.model.model && confirmedModel && confirmedModel !== slot.model.model)
+      slot.modelStatus = {
+        requestedModel: slot.model.model ?? null,
         confirmedModel,
         modelApplied: !modelMismatch,
-        modelConfirmed: Boolean(this.routerModel.model && confirmedModel === this.routerModel.model),
+        modelConfirmed: Boolean(slot.model.model && confirmedModel === slot.model.model),
         modelMismatch,
-        requestedReasoningEffort: this.routerModel.reasoningEffort ?? null,
+        requestedReasoningEffort: slot.model.reasoningEffort ?? null,
         confirmedReasoningEffort: null,
-        reasoningConfirmed: !this.routerModel.reasoningEffort,
+        reasoningConfirmed: !slot.model.reasoningEffort,
         reasoningMismatch: false,
         warning: modelMismatch
-          ? `Codex thread/start 返回模型 ${confirmedModel} 与请求 ${this.routerModel.model} 不一致`
+          ? `Codex thread/start 返回模型 ${confirmedModel} 与请求 ${slot.model.model} 不一致`
           : null,
       }
       this.persistState()
       if (modelMismatch) {
-        throw new Error(this.modelStatus.warning || `Codex Router 模型不匹配: ${confirmedModel}`)
+        throw new Error(slot.modelStatus.warning || `Codex Router 模型不匹配: ${confirmedModel}`)
       }
       return threadId
     } catch (error) {
-      await this.terminateLiveProcess()
+      await this.terminateLiveProcess(slot)
       throw error
     }
   }
 
-  private async executeWithHostSession(input: ResidentRouterHandlerInput): Promise<ResidentRouterHandlerResult> {
+  private async executeWithHostSession(input: ResidentRouterHandlerInput, slot: LiveRouterHostSlot): Promise<ResidentRouterHandlerResult> {
     const prompt = buildResidentRouterPrompt({
       envelope: input.envelope,
       items: input.items,
       snapshot: input.snapshot,
-      routerHost: this.routerHost,
+      routerHost: slot.host,
     })
-    if (this.routerHost === 'codex-cli') {
-      const threadId = await this.ensureLiveCodexSession(input.mcpUrl)
-      this.liveReplyText = ''
+    if (slot.host === 'codex-cli') {
+      const threadId = await this.ensureLiveCodexSession(slot, input.mcpUrl)
+      slot.liveReplyText = ''
       let timer: ReturnType<typeof setTimeout> | undefined
       const completion = new Promise<string>((resolve, reject) => {
         timer = setTimeout(() => {
-          this.liveCodexTurnResolve = null
-          this.liveCodexTurnReject = null
+          slot.liveCodexTurnResolve = null
+          slot.liveCodexTurnReject = null
           reject(new Error('Codex 常驻 Router 回合超时'))
         }, this.hardTimeoutMs)
         timer.unref?.()
-        this.liveCodexTurnResolve = text => {
+        slot.liveCodexTurnResolve = text => {
           if (timer) clearTimeout(timer)
           resolve(text)
         }
-        this.liveCodexTurnReject = err => {
+        slot.liveCodexTurnReject = err => {
           if (timer) clearTimeout(timer)
           reject(err)
         }
       })
       completion.catch(() => {})
       try {
-        await this.sendLiveRpc('turn/start', {
+        await this.sendLiveRpc(slot, 'turn/start', {
           threadId,
           input: [{ type: 'text', text: prompt, text_elements: [] }],
+          ...(slot.model.reasoningEffort ? { effort: slot.model.reasoningEffort } : {}),
         }, this.hardTimeoutMs)
         const text = await completion
         return { reply: text || '已完成处理。' }
       } catch (error) {
-        await this.terminateLiveProcess()
+        await this.terminateLiveProcess(slot)
         throw error
       } finally {
         if (timer) clearTimeout(timer)
-        this.liveCodexTurnResolve = null
-        this.liveCodexTurnReject = null
+        slot.liveCodexTurnResolve = null
+        slot.liveCodexTurnReject = null
       }
     }
     for (let attempt = 0; attempt < 2; attempt++) {
       if (this.closed) throw new Error('ResidentRouter 已关闭')
-      const sessionId = await this.ensureLiveAgySession(input.mcpUrl)
-      this.liveReplyText = ''
-      this.liveAgyTurnError = null
-      this.agyTurnInFlight = true
-      this.latestAgyTurnUsage = null
+      const sessionId = await this.ensureLiveAgySession(slot, input.mcpUrl)
+      slot.liveReplyText = ''
+      slot.liveAgyTurnError = null
+      slot.agyTurnInFlight = true
+      slot.latestAgyTurnUsage = null
       try {
-        const promptResult = await this.sendLiveRpc('session/prompt', {
+        const promptResult = await this.sendLiveRpc(slot, 'session/prompt', {
           sessionId,
           prompt: [{ type: 'text', text: prompt }],
         }, this.hardTimeoutMs)
-        this.recordUsageFromPayload(promptResult, 'agy-cli')
-        if (this.liveAgyTurnError) {
-          throw new Error(this.liveAgyTurnError)
+        this.recordUsageFromPayload(slot, promptResult, 'agy-cli')
+        if (slot.liveAgyTurnError) {
+          throw new Error(slot.liveAgyTurnError)
         }
         const resRec = asRecord(promptResult)
         const stopReason = firstNonEmptyString(resRec.stopReason, resRec.stop_reason)
         if (stopReason && stopReason !== 'end_turn') {
           throw new Error(`AGY 常驻 Router 回合未正常结束 (stopReason=${stopReason})`)
         }
-        return { reply: this.liveReplyText.trim() || '已完成处理。' }
+        return { reply: slot.liveReplyText.trim() || '已完成处理。' }
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error)
-        if (attempt === 0 && !this.closed && !this.liveReplyText && isColdBootModelCatalogError(errMsg)) {
-          await this.terminateLiveProcess()
+        if (attempt === 0 && !this.closed && !slot.liveReplyText && isColdBootModelCatalogError(errMsg)) {
+          await this.terminateLiveProcess(slot)
           await sleep(500)
           continue
         }
-        await this.terminateLiveProcess()
+        await this.terminateLiveProcess(slot)
         throw error
       } finally {
-        this.agyTurnInFlight = false
-        if (this.latestAgyTurnUsage) {
-          const usage = this.latestAgyTurnUsage
-          this.latestAgyTurnUsage = null
+        slot.agyTurnInFlight = false
+        if (slot.latestAgyTurnUsage) {
+          const usage = slot.latestAgyTurnUsage
+          slot.latestAgyTurnUsage = null
           this.recordTokenUsage(usage)
         }
       }
@@ -2369,24 +2507,24 @@ export class ResidentRouter {
     throw new Error('AGY 常驻 Router 回合失败')
   }
 
-  private async terminateLiveProcess(): Promise<void> {
-    this.archiveCurrentSessionUsage()
-    const ws = this.liveWs
-    this.liveWs = null
+  private async terminateLiveProcess(slot: LiveRouterHostSlot): Promise<void> {
+    this.archiveCurrentSessionUsage(slot)
+    const ws = slot.liveWs
+    slot.liveWs = null
     if (ws) {
       try { ws.close() } catch {}
     }
-    const child = this.liveChild
-    const pgid = this.livePgid
-    this.liveChild = null
-    this.livePgid = null
-    this.invalidateSessionToken()
-    this.hostSessionId = null
-    this.liveAgyModelsObj = {}
-    this.liveBuffer = ''
-    this.liveReplyText = ''
-    this.liveAgyTurnError = null
-    this.rejectAllPending('常驻 Router 会话已终止')
+    const child = slot.liveChild
+    const pgid = slot.livePgid
+    slot.liveChild = null
+    slot.livePgid = null
+    this.invalidateSessionToken(slot)
+    slot.hostSessionId = null
+    slot.liveAgyModelsObj = {}
+    slot.liveBuffer = ''
+    slot.liveReplyText = ''
+    slot.liveAgyTurnError = null
+    this.rejectAllPending(slot, '常驻 Router 会话已终止')
     if (child && !child.killed) {
       try { child.stdin?.end() } catch {}
     }
@@ -2400,9 +2538,9 @@ export class ResidentRouter {
         try { process.kill(-pgid, 'SIGKILL') } catch {}
       }
     }
-    if (this.liveCodexSocketPath) {
-      const sock = this.liveCodexSocketPath
-      this.liveCodexSocketPath = null
+    if (slot.liveCodexSocketPath) {
+      const sock = slot.liveCodexSocketPath
+      slot.liveCodexSocketPath = null
       if (existsSync(sock)) {
         try { unlinkSync(sock) } catch {}
       }
@@ -2412,8 +2550,12 @@ export class ResidentRouter {
 
   async close(): Promise<void> {
     this.closed = true
-    this.rejectAllPending('ResidentRouter 正在关闭')
-    await this.terminateLiveProcess()
+    this.rejectAllPending(this.hostSlots['agy-cli'], 'ResidentRouter 正在关闭')
+    this.rejectAllPending(this.hostSlots['codex-cli'], 'ResidentRouter 正在关闭')
+    await Promise.all([
+      this.terminateLiveProcess(this.hostSlots['agy-cli']),
+      this.terminateLiveProcess(this.hostSlots['codex-cli']),
+    ])
     if (existsSync(this.routerEmptyCwd)) {
       try { chmodSync(this.routerEmptyCwd, 0o700) } catch {}
     }

@@ -324,15 +324,17 @@ test('W1-02: 三入口两执行池路由、共享 AGY CLI 池、显式跨池、�
       assert.equal(cliT!.poolKey, 'agy-cli')
       assert.equal(codexT!.poolKey, 'codex-cli')
 
-      const [crossRev] = domain.submit({
-        opId: 's-cross-rev',
-        workspace: repo,
-        message: 'codex dev + agy review',
-        channel: { surface: 'codex-cli', clientSessionId: 'cx-win-1' },
-        tasks: [{ title: 'AgyReview', instructions: 'rev', mode: 'live_read', role: 'reviewer', targetPool: 'agy-cli' }],
-      })
-      assert.equal(crossRev!.poolKey, 'agy-cli')
-      assert.equal(crossRev!.surface, 'codex-cli')
+      assert.throws(
+        () =>
+          domain.submit({
+            opId: 's-cross-rev',
+            workspace: repo,
+            message: 'codex dev + agy review forbidden',
+            channel: { surface: 'codex-cli', clientSessionId: 'cx-win-1' },
+            tasks: [{ title: 'AgyReview', instructions: 'rev', mode: 'live_read', role: 'reviewer', targetPool: 'agy-cli' }],
+          }),
+        /禁止跨体系混用/,
+      )
 
       assert.throws(() =>
         domain.submit({

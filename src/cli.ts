@@ -1960,7 +1960,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const surface: PoolKey = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : settings.defaultSurface
     const targetPoolRaw = parsed.flags.get('--target-pool')
     const targetPool = targetPoolRaw !== undefined ? parseExecutionPoolKey(targetPoolRaw, '--target-pool') : undefined
-    const effectivePool = targetPool ?? resolveDefaultExecutionPool(surface)
+    const defaultPool = resolveDefaultExecutionPool(surface)
+    if (targetPool !== undefined && targetPool !== defaultPool) {
+      throw new Error(`当前前台 ${surface} 仅允许使用 ${defaultPool} 后台执行池，禁止跨体系混用 ${targetPool}`)
+    }
+    const effectivePool = targetPool ?? defaultPool
     if (isNoWs && !executionPoolSupportsNoWorkspace(effectivePool)) {
       throw new Error(`无目录会话仅支持 AGY CLI 只读执行；当前目标池为 ${effectivePool}（Codex CLI 不支持无目录工单）`)
     }

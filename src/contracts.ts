@@ -192,8 +192,8 @@ export interface HostRoutingSettings {
 }
 
 const DEFAULT_ROLE_MODEL: RoleModel = { model: null }
-export const DEFAULT_AGY_ROUTER_MODEL: RoleModel = { model: 'gemini-4-hydrogen-low' }
-export const DEFAULT_CODEX_ROUTER_MODEL: RoleModel = { model: 'gpt-5.4-mini' }
+export const DEFAULT_AGY_ROUTER_MODEL: RoleModel = { model: 'gemini-helium-low' }
+export const DEFAULT_CODEX_ROUTER_MODEL: RoleModel = { model: 'gpt-6.2-sol', reasoningEffort: 'low' }
 
 export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {
   schemaVersion: 2,
@@ -487,6 +487,7 @@ export interface HostWorkerAdapter {
   deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck>
   requestStop(handle: WorkerHandle, reason: string): Promise<void>
   probeQuiescenceOnce?(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState>
+  tryRecoverPrematureIdle?(handle: WorkerHandle): { readonly recovered: boolean; readonly reason: string }
   confirmQuiescence(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState>
   checkInputInHistory?(
     handle: WorkerHandle,
@@ -937,6 +938,8 @@ export function parseTokenUsage(
     'cache_read_input_tokens',
     'cacheReadTokens',
     'cache_read_tokens',
+    'cachedReadTokens',
+    'cached_read_tokens',
   )
   const cacheWriteRaw = readTokenCounter(
     obj,
@@ -946,6 +949,8 @@ export function parseTokenUsage(
     'cache_creation_input_tokens',
     'cacheWriteTokens',
     'cache_write_tokens',
+    'cachedWriteTokens',
+    'cached_write_tokens',
   )
   const outputRaw = readTokenCounter(obj, 'outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens')
   const reasoningRaw = readTokenCounter(
@@ -956,6 +961,8 @@ export function parseTokenUsage(
     'reasoning_tokens',
     'thinkingTokens',
     'thinking_tokens',
+    'thoughtTokens',
+    'thought_tokens',
   )
 
   if (
