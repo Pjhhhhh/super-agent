@@ -633,9 +633,10 @@ test('R2-2 (T30): 单窗并发两项工作、普通交流不干扰、定向追�
         },
       )
       assert.equal(chatHook.code, 0)
-      const chatParsed = JSON.parse(chatHook.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      const chatParsed = JSON.parse(chatHook.stdout) as { terminationBehavior?: string; errorMessage?: unknown; injectSteps?: Array<{ errorMessage?: { userMessage?: string } }> }
       assert.equal(chatParsed.terminationBehavior, 'terminate')
-      const chatDirective = chatParsed.errorMessage?.userMessage ?? ''
+      assert.equal(chatParsed.errorMessage, undefined)
+      const chatDirective = chatParsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''
       assert.ok(chatDirective.includes('排查登录 401 根因') && chatDirective.includes('调整前端表单并补充测试'))
       assert.equal(coord.domain.listSummaries({ all: true }).length, 2, '普通交流不得新建额外工单')
 
@@ -864,9 +865,10 @@ test('R2-2 (T30): 单窗并发两项工作、普通交流不干扰、定向追�
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         { conversationId: 'win-main', invocationNum: 0, lastUserInput: '刚完成的那项工作结果是什么？', workspacePaths: [realWs] },
       )
-      const followupParsed = JSON.parse(followupHook.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      const followupParsed = JSON.parse(followupHook.stdout) as { terminationBehavior?: string; errorMessage?: unknown; injectSteps?: Array<{ errorMessage?: { userMessage?: string } }> }
       assert.equal(followupParsed.terminationBehavior, 'terminate')
-      const followupDir = followupParsed.errorMessage?.userMessage ?? ''
+      assert.equal(followupParsed.errorMessage, undefined)
+      const followupDir = followupParsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''
       assert.ok(followupDir.includes('梳理缓存命中率报告'))
       assert.equal(coord.domain.listSummaries({ all: true }).length, countBeforeFollowup, '只读追问绝不重新建单')
       assert.equal(agy.launched.length, launchesBeforeFollowup, '只读追问绝不恢复执行')
@@ -1310,9 +1312,10 @@ test('R2-4 (T13 + T30 + R1.5): 桥接目录绑定拒绝跨目录、同窗获权�
           workspacePaths: [realA, realB, realC],
         },
       )
-      const multiParsed = JSON.parse(multiHookActive.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      const multiParsed = JSON.parse(multiHookActive.stdout) as { terminationBehavior?: string; errorMessage?: unknown; injectSteps?: Array<{ errorMessage?: { userMessage?: string } }> }
       assert.equal(multiParsed.terminationBehavior, 'terminate')
-      const multiDirText = multiParsed.errorMessage?.userMessage ?? ''
+      assert.equal(multiParsed.errorMessage, undefined)
+      const multiDirText = multiParsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''
       assert.ok(multiDirText.includes('核查项目 A 接口性能') && multiDirText.includes('核查项目 B 鉴权规则'), '同窗获权 A、B 两项目标均须进入上下文')
       assert.equal(multiDirText.includes('他窗项目 B 机密工作'), false, '持有 B 一张工单不得暴露同目录他窗工作')
       assert.equal(multiDirText.includes('未授权目录 C 机密工作'), false, '未授权目录 C 标题不得泄露')
@@ -1394,9 +1397,10 @@ test('R2-4 (T13 + T30 + R1.5): 桥接目录绑定拒绝跨目录、同窗获权�
           workspacePaths: [realA, realB, realC],
         },
       )
-      const receiptParsed = JSON.parse(multiReceiptHook.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      const receiptParsed = JSON.parse(multiReceiptHook.stdout) as { terminationBehavior?: string; errorMessage?: unknown; injectSteps?: Array<{ errorMessage?: { userMessage?: string } }> }
       assert.equal(receiptParsed.terminationBehavior, 'terminate')
-      const receiptDir = receiptParsed.errorMessage?.userMessage ?? ''
+      assert.equal(receiptParsed.errorMessage, undefined)
+      const receiptDir = receiptParsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''
       assert.ok(receiptDir.includes('项目 A 性能核查完成') && receiptDir.includes('项目 B 鉴权核查完成'), '多目录 A、B 完结回执须全部送达原窗')
       assert.equal(receiptDir.includes('BODY_SECRET_C'), false, '未授权目录 C 回执正文绝不能泄露')
       assert.equal(receiptDir.includes('BODY_SECRET_B_OTHER'), false, '同目录他窗回执正文绝不能泄露')

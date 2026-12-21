@@ -163,9 +163,10 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
         },
         { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49999' },
       )
-      const agyCliParsed = JSON.parse(agyCliPrompt.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      const agyCliParsed = JSON.parse(agyCliPrompt.stdout) as { terminationBehavior?: string; errorMessage?: unknown; injectSteps?: Array<{ errorMessage?: { userMessage?: string } }> }
       assert.equal(agyCliParsed.terminationBehavior, 'terminate')
-      const injectedText = agyCliParsed.errorMessage?.userMessage ?? ''
+      assert.equal(agyCliParsed.errorMessage, undefined)
+      const injectedText = agyCliParsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''
       assert.ok(injectedText.includes('agy-cli:conv-cli-nows'))
       assert.ok(injectedText.includes(NO_WORKSPACE))
 

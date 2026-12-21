@@ -192,7 +192,7 @@ export interface HostRoutingSettings {
 }
 
 const DEFAULT_ROLE_MODEL: RoleModel = { model: null }
-export const DEFAULT_AGY_ROUTER_MODEL: RoleModel = { model: 'flash' }
+export const DEFAULT_AGY_ROUTER_MODEL: RoleModel = { model: 'gemini-4-hydrogen-low' }
 export const DEFAULT_CODEX_ROUTER_MODEL: RoleModel = { model: 'gpt-5.4-mini' }
 
 export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {

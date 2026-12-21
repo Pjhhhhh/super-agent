@@ -10,6 +10,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { createServer, type Server } from 'node:http'
@@ -857,7 +858,18 @@ async function onMessage(msg) {
           { optionId: 'reject_once', kind: 'reject_once' },
         ],
       })
-      writeFileSync(${JSON.stringify(writeTraceFile)}, JSON.stringify({ authPerm, normalWritePerm }))
+      const capitalPathWritePerm = await callClient('session/request_permission', {
+        toolCall: {
+          title: 'write_file',
+          name: 'write_file',
+          rawInput: { Path: ${JSON.stringify(join(writeRepo, 'cap.txt'))} },
+        },
+        options: [
+          { optionId: 'allow_once', kind: 'allow_once' },
+          { optionId: 'reject_once', kind: 'reject_once' },
+        ],
+      })
+      writeFileSync(${JSON.stringify(writeTraceFile)}, JSON.stringify({ authPerm, normalWritePerm, capitalPathWritePerm }))
       await fetch(mcpUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: authHeader },
@@ -1051,6 +1063,7 @@ async function onMessage(msg) {
       const writeTrace = JSON.parse(readFileSync(writeTraceFile, 'utf8')) as {
         authPerm: { outcome?: { optionId?: string } }
         normalWritePerm: { outcome?: { optionId?: string } }
+        capitalPathWritePerm: { outcome?: { optionId?: string } }
       }
       assert.equal(
         writeTrace.authPerm.outcome?.optionId,
@@ -1062,6 +1075,94 @@ async function onMessage(msg) {
         'allow_once',
         'write 模式下目标工作区内合法写请求应放行',
       )
+      assert.equal(
+        writeTrace.capitalPathWritePerm.outcome?.optionId,
+        'allow_once',
+        'write 模式下 rawInput.Path 且 kind 为空的 write_file 写请求应放行',
+      )
+
+      const nestedWs = join(dir, 'nested-ws')
+      const nestedHome = join(nestedWs, '.sa-home')
+      const outsideDir = join(dir, 'outside-target')
+      mkdirSync(join(nestedHome, 'backups'), { recursive: true })
+      mkdirSync(outsideDir, { recursive: true })
+      symlinkSync(outsideDir, join(nestedWs, 'link-out'))
+      const nestedPaths = resolvePaths({ homeDir: nestedHome })
+      const nestedTok = join(nestedHome, 'worker-tokens', 'nested.token')
+      mkdirSync(join(nestedHome, 'worker-tokens'), { recursive: true })
+      writeFileSync(nestedTok, 'nested-tok', { mode: 0o600 })
+      const nestedTraceFile = join(dir, 'nested-perm-trace.json')
+      const nestedMockScript = join(dir, 'nested-mock-acp.mjs')
+      writeFileSync(nestedMockScript, `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs'
+let seq = 1
+const pending = new Map()
+const send = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const ask = params => new Promise(res => {
+  const id = ++seq
+  pending.set(id, res)
+  send({ jsonrpc: '2.0', id, method: 'session/request_permission', params })
+})
+const opts = [{ optionId: 'allow_once', kind: 'allow_once' }, { optionId: 'reject_once', kind: 'reject_once' }]
+let buf = ''
+process.stdin.on('data', chunk => {
+  buf += chunk.toString('utf8')
+  let idx = buf.indexOf('\\n')
+  while (idx !== -1) {
+    const line = buf.slice(0, idx).trim()
+    buf = buf.slice(idx + 1)
+    if (!line) { idx = buf.indexOf('\\n'); continue }
+    const msg = JSON.parse(line)
+    if (msg.id && pending.has(msg.id)) {
+      const r = pending.get(msg.id)
+      pending.delete(msg.id)
+      r(msg.result)
+    } else if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+    } else if (msg.method === 'session/new') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'nested-sess' } })
+    } else if (msg.method === 'session/prompt') {
+      void (async () => {
+        const relPolicy = await ask({ toolCall: { name: 'write_file', title: 'write_file', rawInput: { Path: '.sa-home/auto-route-policy.json' } }, options: opts })
+        const relBackup = await ask({ toolCall: { name: 'write_file', title: 'write_file', rawInput: { file_path: '.sa-home/backups/x' } }, options: opts })
+        const multiEscape = await ask({ toolCall: { name: 'write_file', title: 'write_file', rawInput: { Path: ${JSON.stringify(join(nestedWs, 'safe.txt'))}, TargetFile: '/etc/passwd' } }, options: opts })
+        const patchNoBridge = await ask({ toolCall: { name: 'apply_patch', title: 'apply_patch', rawInput: { Path: ${JSON.stringify(join(nestedWs, 'a.ts'))} } }, options: opts })
+        const deepSymlink = await ask({ toolCall: { name: 'write_file', title: 'write_file', rawInput: { Path: 'link-out/sub1/sub2/evil.txt' } }, options: opts })
+        const safeNested = await ask({ toolCall: { name: 'write_file', title: 'write_file', rawInput: { Path: 'src/ok.ts' } }, options: opts })
+        writeFileSync(${JSON.stringify(nestedTraceFile)}, JSON.stringify({ relPolicy, relBackup, multiEscape, patchNoBridge, deepSymlink, safeNested }))
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      })()
+    }
+    idx = buf.indexOf('\\n')
+  }
+})
+`, { mode: 0o755 })
+      const nestedAdapter = new AgyCliAdapter({ paths: nestedPaths, agyBin: nestedMockScript, baseArgs: ['acp'] })
+      const nestedHandle = await nestedAdapter.startAssignment({
+        ticketId: 'T-NESTED',
+        assignmentId: 'asgn-nested',
+        generation: 1,
+        launchAttemptId: 'l-nested',
+        role: 'worker',
+        accessMode: 'write',
+        repoCommonDir: nestedWs,
+        workspaceDir: nestedWs,
+        instructions: 'nested perm check',
+        workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+        workerTokenPath: nestedTok,
+      }, { model: null })
+      const nestedDeadline = Date.now() + 5_000
+      while (!existsSync(nestedTraceFile) && Date.now() < nestedDeadline) {
+        await new Promise(r => setTimeout(r, 20))
+      }
+      await nestedAdapter.requestStop(nestedHandle, 'done')
+      const nestedTrace = JSON.parse(readFileSync(nestedTraceFile, 'utf8')) as Record<string, { outcome?: { optionId?: string } }>
+      assert.equal(nestedTrace.relPolicy?.outcome?.optionId, 'reject_once')
+      assert.equal(nestedTrace.relBackup?.outcome?.optionId, 'reject_once')
+      assert.equal(nestedTrace.multiEscape?.outcome?.optionId, 'reject_once')
+      assert.equal(nestedTrace.patchNoBridge?.outcome?.optionId, 'reject_once')
+      assert.equal(nestedTrace.deepSymlink?.outcome?.optionId, 'reject_once')
+      assert.equal(nestedTrace.safeNested?.outcome?.optionId, 'allow_once')
     } finally {
       for (const pgid of orphanPgidsToClean) {
         try { process.kill(-pgid, 'SIGKILL') } catch {}

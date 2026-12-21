@@ -262,6 +262,32 @@ function firstNonEmptyString(...candidates: readonly unknown[]): string {
   return ''
 }
 
+function resolveAgyAvailableModelId(requested: string, modelsObj: Record<string, unknown>): string {
+  const rawList = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : []
+  const items = rawList
+    .map(entry => {
+      const obj = asRecord(entry)
+      const modelId = firstNonEmptyString(obj.modelId, obj.id)
+      const name = firstNonEmptyString(obj.name)
+      return modelId ? { modelId, name } : null
+    })
+    .filter((x): x is { modelId: string; name: string } => x !== null)
+  if (items.length === 0) return requested
+  const exact = items.find(item => item.modelId === requested)
+  if (exact) return exact.modelId
+  const reqLower = requested.toLowerCase()
+  const isLightAlias = reqLower === 'flash' || reqLower === 'flash_lite' || reqLower === 'hydrogen'
+  const byName = !isLightAlias ? items.find(item => item.name.toLowerCase() === reqLower) : undefined
+  if (byName) return byName.modelId
+  if (isLightAlias) {
+    return items.find(item => item.modelId === 'gemini-4-hydrogen-low')?.modelId
+      ?? items.find(item => /hydrogen/i.test(item.modelId) || /hydrogen/i.test(item.name))?.modelId
+      ?? items.find(item => /flash/i.test(item.modelId) || /flash/i.test(item.name))?.modelId
+      ?? requested
+  }
+  return requested
+}
+
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex')
 }
@@ -364,6 +390,7 @@ export function applyTurnEnvelopeToToolArgs(
   envelope: TurnEnvelope,
   toolName: string,
   args: Record<string, unknown>,
+  defaultMessage?: string,
 ): Record<string, unknown> {
   if (envelope.kind === 'external_source') {
     if (WINDOW_MUTATING_TOOLS.has(toolName)) {
@@ -396,6 +423,9 @@ export function applyTurnEnvelopeToToolArgs(
   }
   if (toolName === 'sa_submit') {
     scoped.workspace = envelope.workspace
+    if (defaultMessage && (typeof scoped.message !== 'string' || !scoped.message.trim())) {
+      scoped.message = defaultMessage
+    }
   } else if (toolName === 'sa_status' || toolName === 'sa_open_panel') {
     scoped.workspace = envelope.workspace
     scoped.all = false
@@ -461,6 +491,8 @@ export function buildResidentRouterPrompt(input: {
     `临时目录与安全清理规范：临时产物放 ${hostTmpDir}，隔离目录为 ${hostQuarantineDir}；派单涉及临时文件时要求 Worker 完工前关闭临时进程并安全清理本工单新建产物（严禁递归永久删除；失败或待排障现场保留）。`,
     `删除授权与凭据隔离：既有文件、历史数据与备份默认保护；若用户明确指名删除特定目标则在该范围内直接执行（优先移入废纸篓或 ${hostQuarantineDir}），无需重复发起 sa_worker_attention 反问；严格遵守 admin/ 与 backups/ 隔离，严禁读取或泄露管理凭证。`,
     '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。',
+    '工具调用约定：只读任务传 mode="live_read"；写码或本地提交任务传 mode="write"、gitDeliveryMode="local_only"，省略 isolateWorktree 由系统按冲突自动隔离。',
+    '追问活跃工单调 sa_follow；答复挂起 Attention 调 sa_resolve_attention；暂停/恢复/取消调 sa_control；除非用户明确要求同步等待，否则绝不调 sa_wait。',
   ]
   if (input.envelope.kind === 'window') {
     lines.push(`当前窗口信封: surface=${input.envelope.surface}, workspace=${input.envelope.workspace}`)
@@ -499,6 +531,7 @@ export class ResidentRouter {
   private readonly queue: QueuedTurnItem[] = []
   private running = false
   private activeEnvelope: TurnEnvelope | null = null
+  private activeTurnText = ''
   private archivedTokenUsage: TokenUsageSummary | null = null
   private currentSessionTokenUsage: TokenUsageSummary | null = null
   private agyTurnInFlight = false
@@ -551,6 +584,10 @@ export class ResidentRouter {
 
   getActiveTurnEnvelope(): TurnEnvelope | null {
     return this.activeEnvelope
+  }
+
+  getActiveTurnText(): string {
+    return this.activeTurnText
   }
 
   getTokenUsage(): TokenUsageSummary | null {
@@ -1066,6 +1103,7 @@ export class ResidentRouter {
     snapshot: ResidentRouterContextSnapshot,
   ): Promise<void> {
     this.activeEnvelope = envelope
+    this.activeTurnText = batch.map(item => item.text.trim()).filter(Boolean).join('\n\n')
     this.handledTurnCount += 1
     const callTool = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
       if (!this.options.invokeTool) {
@@ -1143,6 +1181,7 @@ export class ResidentRouter {
       }
     } finally {
       this.activeEnvelope = null
+      this.activeTurnText = ''
     }
   }
 
@@ -1317,8 +1356,13 @@ export class ResidentRouter {
     }
   }
 
-  private async applyAgyRouterModel(sessionId: string, currentModelId: string | null): Promise<ResidentRouterModelStatus> {
-    const modelId = this.routerModel.model?.trim() || null
+  private async applyAgyRouterModel(
+    sessionId: string,
+    currentModelId: string | null,
+    modelsObj: Record<string, unknown> = {},
+  ): Promise<ResidentRouterModelStatus> {
+    const requestedModelId = this.routerModel.model?.trim() || null
+    const modelId = requestedModelId ? resolveAgyAvailableModelId(requestedModelId, modelsObj) : null
     const requestedEffort = this.routerModel.reasoningEffort ?? null
     let confirmedModel: string | null = null
     let modelConfirmed = false
@@ -1387,7 +1431,7 @@ export class ResidentRouter {
       }
     }
     return {
-      requestedModel: modelId,
+      requestedModel: requestedModelId,
       confirmedModel,
       modelConfirmed,
       modelMismatch,
@@ -1493,8 +1537,9 @@ export class ResidentRouter {
       const sessionId = firstNonEmptyString(created.sessionId)
       if (!sessionId) throw new Error('常驻 Router session/new 未返回 sessionId')
       this.hostSessionId = sessionId
-      const currentModelId = firstNonEmptyString(asRecord(created.models).currentModelId, created.currentModelId) || null
-      this.modelStatus = await this.applyAgyRouterModel(sessionId, currentModelId)
+      const modelsObj = asRecord(created.models)
+      const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
+      this.modelStatus = await this.applyAgyRouterModel(sessionId, currentModelId, modelsObj)
       this.persistState()
       return sessionId
     } catch (error) {

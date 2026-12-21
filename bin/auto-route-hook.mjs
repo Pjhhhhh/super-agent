@@ -130,6 +130,7 @@ function parseArgs(argv) {
   let host = ''
   let event = ''
   let homeDir = ''
+  let surface = ''
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--host' && argv[i + 1]) host = argv[++i].trim()
@@ -138,8 +139,10 @@ function parseArgs(argv) {
     else if (a.startsWith('--event=')) event = a.slice(8).trim()
     else if (a === '--home' && argv[i + 1]) homeDir = argv[++i].trim()
     else if (a.startsWith('--home=')) homeDir = a.slice(7).trim()
+    else if (a === '--surface' && argv[i + 1]) surface = argv[++i].trim().toLowerCase()
+    else if (a.startsWith('--surface=')) surface = a.slice(10).trim().toLowerCase()
   }
-  return { host, event, homeDir }
+  return { host, event, homeDir, surface }
 }
 
 function resolveHomeDir(override) {
@@ -1313,7 +1316,7 @@ function formatTurnTerminationOutput(host, surface, text) {
   }
   return {
     terminationBehavior: 'terminate',
-    errorMessage: { userMessage: text },
+    injectSteps: [{ errorMessage: { userMessage: text } }],
   }
 }
 
@@ -1382,7 +1385,7 @@ async function runHook() {
     : (input.hook_event_name || input.session_id || input.cwd ? 'codex' : 'agy')
   const event = opts.event || (typeof input.hook_event_name === 'string' ? input.hook_event_name : input.hookEventName) || ''
   const homeDir = resolveHomeDir(opts.homeDir)
-  const surface = detectSurface(host, input)
+  const surface = VALID_SURFACES.has(opts.surface) ? opts.surface : detectSurface(host, input)
   const sessionId = extractSessionId(host, input)
   const workspaces = extractWorkspaces(host, input)
   const workspace = workspaces[0] ?? NO_WORKSPACE
@@ -1402,7 +1405,7 @@ async function runHook() {
     }
   }
 
-  if (isWorker) {
+  if (isWorker || process.env.SA_RESIDENT_ROUTER_SELF === '1') {
     return formatHostOutput(host, event, {})
   }
 
@@ -1677,9 +1680,6 @@ async function runHook() {
       )
     }
     if (!sessionId) {
-      return formatHostOutput(host, event, {})
-    }
-    if (process.env.SA_RESIDENT_ROUTER_SELF === '1') {
       return formatHostOutput(host, event, {})
     }
     let turn = null

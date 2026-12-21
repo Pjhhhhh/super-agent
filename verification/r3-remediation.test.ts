@@ -728,9 +728,10 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
         env,
       )
       assert.equal(preInv.code, 0)
-      const preJson = JSON.parse(preInv.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      const preJson = JSON.parse(preInv.stdout) as { terminationBehavior?: string; errorMessage?: unknown; injectSteps?: Array<{ errorMessage?: { userMessage?: string } }> }
       assert.equal(preJson.terminationBehavior, 'terminate')
-      assert.ok((preJson.errorMessage?.userMessage ?? '').includes('agy-cli'))
+      assert.equal(preJson.errorMessage, undefined)
+      assert.ok((preJson.injectSteps?.[0]?.errorMessage?.userMessage ?? '').includes('agy-cli'))
 
       const agyAppPre = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
