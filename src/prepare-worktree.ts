@@ -5,15 +5,18 @@ import { WorkspaceManager, type PrepareWriteRequest, type WorkspaceManagerOption
 
 function prepare(request: PrepareWriteRequest, manager: WorkspaceManager) {
   const {workspaceDir, existing} = request
+  const mode = request.isolateMode ?? (request.isolate === true ? 'always' : request.isolate === false ? 'never' : 'auto')
   const inspection = manager.inspectWorkspace(workspaceDir)
   const {repoCommonDir, topLevelDir} = inspection
-  const sameRepo = topLevelDir && request.otherWrites.some(other =>
+  if (!existing && mode === 'never') return {repoCommonDir, workspaceDir}
+  const others = request.otherOccupations ?? request.otherWrites ?? []
+  const sameRepo = Boolean(topLevelDir) && others.some(other =>
     other.repoCommonDir === repoCommonDir || other.workspaceDir === topLevelDir ||
     other.workspaceDir.startsWith(topLevelDir + sep) ||
     manager.inspectWorkspace(other.workspaceDir).repoCommonDir === repoCommonDir)
-  if (!existing && !request.isolate && !sameRepo) return {repoCommonDir, workspaceDir}
+  if (!existing && mode !== 'always' && !sameRepo) return {repoCommonDir, workspaceDir}
   if (!topLevelDir) {
-    if (request.isolate) throw new Error('隔离写入需要可检出的 Git 仓库')
+    if (mode === 'always') throw new Error('隔离写入需要可检出的 Git 仓库')
     return { repoCommonDir, workspaceDir }
   }
   if (!existing && request.requireCleanBase && manager.inspectWorktreeStatus(workspaceDir).dirty) {

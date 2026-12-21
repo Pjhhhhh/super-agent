@@ -1332,7 +1332,6 @@ function buildRouterDirective({ host, surface, sessionId, homeDir, workspace, wo
     `- 删除授权边界：既有文件、历史数据、历史备份与交付物默认保护；当用户指令已明确指名删除特定目标时，在该明确范围内视为已获授权，向 Worker 明确传达授权目标并要求其按安全删除规范（校验规范化绝对路径、优先移入废纸篓或 ${hostQuarantineDir}、禁止扩大范围）直接执行，无需重复发起 sa_worker_attention 反问；继续严格遵守现有安全 Hook、Seatbelt 与 admin/、backups/ 隔离。`,
     '- 纯概念问答/简单只读解释可直接秒回，不建工单；',
     '- 涉及改码、写文档、测试构建或多步调研时，禁止主会话预先通读待改源码或跑构建/测试命令；仅按用户诉求（最多 1 次轻量路径确认）直接调 sa_submit（或 sa_follow 复用活跃工单），原样携带 surface、clientSessionId、workspace；',
-    '- 自动复核默认派单规则：在自动路由模式下，面向 Git 仓库内符合开发写工单条件的开发或修改工作，调用 sa_submit 时应显式传 mode="write" 且 autoReview: true（初审不占返修额度，默认 2 名独立 Reviewer、最多自动返修 3 次）；用户明确要求免审时关闭 autoReview（不传或传 false），指定单审时沿用 reviewRequired: true；只读、试修、非 Git 工作不套用此默认值；直通模式或 /direct 时不自动派单；服务端不会从提示词推断启用状态；',
     host === 'agy'
       ? '- 默认全双工异步立即返回：不调 sa_wait 死等；严禁使用 schedule 或反复 read_file / run_command 盯梢 Worker 日志；仅当用户明确要求同步等结果时，才调一次长 sa_wait（如 timeoutMs: 110000）；'
       : '- 默认全双工异步立即返回：sa_submit 成功后立即结束本轮交还主会话，不调 sa_wait 死等；严禁使用 schedule 或反复 read_file / run_command 盯梢 Worker 日志；仅当用户明确要求同步等结果时，才调一次长 sa_wait（如 timeoutMs: 110000）；',

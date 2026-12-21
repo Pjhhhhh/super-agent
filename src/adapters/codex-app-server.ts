@@ -563,7 +563,7 @@ function buildWorkerDeveloperInstructions(
     `[Super Agent Worker 契约]`,
     `ticketId=${ctx.ticketId} assignmentId=${ctx.assignmentId} generation=${ctx.generation} requirementsVersion=${ctx.requirementsVersion ?? 1} role=${ctx.role} accessMode=${ctx.accessMode}`,
     modeRule,
-    '结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 和实际处理的 requirementsVersion。仅在处理完追加要求后上报对应版本。收到 verifying 后立即结束本轮。由 Coordinator 负责授权后的 PR 交付。自动复核分页快照请通过 sa_worker_read_snapshot 按 ref/offset/limit 只读获取。',
+    '结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 和实际处理的 requirementsVersion。仅在处理完追加要求后上报对应版本。收到 verifying 后立即结束本轮。由 Coordinator 负责授权后的 PR 交付。',
     `进度与完工回报端点: ${ctx.workerMcpUrl}`,
     `短期凭证只读文件路径: ${ctx.workerTokenPath}（严禁通过命令行参数传递令牌，严禁读取 auth.token）`,
     `隔离环境变量: SA_ASSIGNMENT_ID=${ctx.assignmentId}`,

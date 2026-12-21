@@ -105,8 +105,6 @@ const BOOLEAN_FLAGS = new Set([
   '--allow-all-workspaces',
   '--confirm-no-active-execution',
   '--ack-dirty-lease',
-  '--auto-review',
-  '--no-auto-review',
   '--review-required',
   '--isolate-worktree',
   '--list',
@@ -177,8 +175,6 @@ const VALUE_FLAGS = new Set([
   '--progress',
   '--decision',
   '--assignment',
-  '--reviewer-count',
-  '--max-rework-rounds',
   '--review-verdict',
   '--generation',
 ])
@@ -1628,13 +1624,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       throw new Error(`--effort 无效: ${rawEffort}`)
     }
     const clientSessionId = parsed.flags.get('--session') ?? `cli-${process.pid}`
-    const hasAutoReview = parsed.booleans.has('--auto-review')
-    const hasNoAutoReview = parsed.booleans.has('--no-auto-review')
-    if (hasAutoReview && hasNoAutoReview) {
-      throw new Error('--auto-review 与 --no-auto-review 不能同时指定')
-    }
-    const reviewerCountRaw = parsed.flags.get('--reviewer-count')
-    const maxReworkRaw = parsed.flags.get('--max-rework-rounds')
     const task: TaskInput = {
       title,
       instructions: message,
@@ -1645,10 +1634,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(parsed.booleans.has('--review-required') ? { reviewRequired: true } : {}),
       ...(parsed.booleans.has('--isolate-worktree') ? { isolateWorktree: true } : {}),
-      ...(hasAutoReview ? { autoReview: true } : {}),
-      ...(hasNoAutoReview ? { autoReview: false } : {}),
-      ...(reviewerCountRaw !== undefined ? { reviewerCount: parseIntFlag(reviewerCountRaw, '--reviewer-count', { min: 2, max: 4 }) } : {}),
-      ...(maxReworkRaw !== undefined ? { maxReworkRounds: parseIntFlag(maxReworkRaw, '--max-rework-rounds', { min: 1, max: 3 }) } : {}),
     }
     const result = await callRouterMcpTool(
       conn,
@@ -1762,13 +1747,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const modeRaw = parsed.flags.get('--mode')
     const roleRaw = parsed.flags.get('--role')
     const workspace = parsed.flags.get('--workspace')
-    const hasAutoReview = parsed.booleans.has('--auto-review')
-    const hasNoAutoReview = parsed.booleans.has('--no-auto-review')
-    if (hasAutoReview && hasNoAutoReview) {
-      throw new Error('--auto-review 与 --no-auto-review 不能同时指定')
-    }
-    const reviewerCountRaw = parsed.flags.get('--reviewer-count')
-    const maxReworkRaw = parsed.flags.get('--max-rework-rounds')
     const result = await callRouterMcpTool(conn, 'sa_spawn_subtask', {
       ...foreground(),
       opId: randomUUID(),
@@ -1783,10 +1761,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ...(complexity ? { complexity } : {}),
       ...(parsed.booleans.has('--review-required') ? { reviewRequired: true } : {}),
       ...(parsed.booleans.has('--isolate-worktree') ? { isolateWorktree: true } : {}),
-      ...(hasAutoReview ? { autoReview: true } : {}),
-      ...(hasNoAutoReview ? { autoReview: false } : {}),
-      ...(reviewerCountRaw !== undefined ? { reviewerCount: parseIntFlag(reviewerCountRaw, '--reviewer-count', { min: 2, max: 4 }) } : {}),
-      ...(maxReworkRaw !== undefined ? { maxReworkRounds: parseIntFlag(maxReworkRaw, '--max-rework-rounds', { min: 1, max: 3 }) } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return

@@ -2,36 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, sep } from 'node:path'
-import { resolveVerificationCommands, type AllocatedWorktree, type TrialBase, type WorktreeCleanupResult, type WorkspaceManager } from './workspace-manager.ts'
-import {
-  AUTO_REVIEW_DEADLINE_MS,
-  adjudicateAutoReviewBatch,
-  allocateAutoReviewPools,
-  autoReviewAttentionId,
-  buildAutoReviewBatchKey,
-  buildAutoReviewInstructions,
-  collectReviewInputSnapshot,
-  inspectVerifiedWorktreeIdentity,
-  prefetchAutoReviewGitData,
-  rejectForbiddenAutoReviewFields,
-  reviewBatchDocId,
-  reviewResultDocId,
-  reviewSettlementDocId,
-  reviewSnapshotDocId,
-  reviewerSpawnOpId,
-  validateAutoReviewEligibility,
-  validateAutoReviewSubmission,
-  type AutoReviewAttentionMetaDoc,
-  type AutoReviewAttentionReasonCode,
-  type AutoReviewFindingItem,
-  type AutoReviewTestRecord,
-  type DiffHunkRange,
-  type ReviewBatchDoc,
-  type ReviewGitPrefetch,
-  type ReviewInputSnapshot,
-  type ReviewResultDoc,
-  type ReviewSettlementDoc,
-} from './auto-review.ts'
+import { type AllocatedWorktree, type TrialBase, type WorktreeCleanupResult, type WorkspaceManager } from './workspace-manager.ts'
 import { resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
@@ -531,7 +502,6 @@ export class Domain {
   private readonly activeTakeoverOps = new Map<string, Promise<TakeoverBatchResult>>()
   private readonly manualPoolBackoff = new Map<PoolKey, number>()
   private readonly verifyingInFlight = new Set<string>()
-  private readonly autoReviewSettlementInFlight = new Set<string>()
   private settings: HostRoutingSettings
   private policy: Policy
 
@@ -1021,9 +991,6 @@ export class Domain {
     const terminalBlockers: ChildBlockerView[] = []
     for (const cid of childIds) {
       const child = this.store.getTicketIndex(cid)
-      if (child && getTicketMeta(this.store, child.id).autoReviewBatchId) {
-        continue
-      }
       if (!child) {
         const entry: ChildBlockerView = { id: cid, title: cid, status: 'failed', reason: '子工单记录缺失' }
         blockers.push(entry)
@@ -1262,27 +1229,6 @@ export class Domain {
         reviewedArtifactDigest: null,
       }
     }
-    if (meta.autoReview) {
-      const activePending = this.store.getDoc<{ autoReviewBatchId?: string | null }>('pending_review', row.id)
-      if (activePending?.autoReviewBatchId) {
-        const activeBatch = this.store.getDoc<ReviewBatchDoc>('review_batch', activePending.autoReviewBatchId)
-        if (
-          activeBatch
-          && activeBatch.status === 'collecting'
-          && activeBatch.requirementsVersion === row.requirementsVersion
-          && activeBatch.targetGeneration === row.activeGeneration
-        ) {
-          return {
-            reviewRequired: true,
-            reviewStatus: 'pending_review',
-            reviewVerdict: null,
-            reviewerTicketId: null,
-            reviewedRequirementsVersion: null,
-            reviewedArtifactDigest: null,
-          }
-        }
-      }
-    }
     const review = this.store.getDoc<{
       targetTicketId?: string
       reviewerTicketId?: string | null
@@ -1388,9 +1334,8 @@ export class Domain {
       generation: number
       requirementsVersion: number
       artifactDigest?: string | null
-      autoReviewBatchId?: string | null
     }>('pending_review', row.id)
-    if (!pending || pending.autoReviewBatchId || pending.assignmentId !== row.activeAssignmentId || pending.generation !== row.activeGeneration) {
+    if (!pending || pending.assignmentId !== row.activeAssignmentId || pending.generation !== row.activeGeneration) {
       return false
     }
     const state = this.evaluateReviewState(row)
@@ -1622,14 +1567,6 @@ export class Domain {
         reviewerTicketId: rev.reviewerTicketId,
         reviewedRequirementsVersion: rev.reviewedRequirementsVersion,
         reviewedArtifactDigest: rev.reviewedArtifactDigest,
-      } : {}),
-      ...(meta.autoReview ? {
-        autoReview: true,
-        reviewerCount: meta.reviewerCount ?? 2,
-        maxReworkRounds: meta.maxReworkRounds ?? 3,
-        reworksUsed: meta.autoReviewReworksUsed ?? 0,
-        reviewRound: (meta.autoReviewReworksUsed ?? 0) + 1,
-        activeReviewBatchId: this.store.getDoc<{ autoReviewBatchId?: string | null }>('pending_review', row.id)?.autoReviewBatchId ?? null,
       } : {}),
       deliveryStage: this.computeDeliveryStage(row, rev.reviewStatus),
       dependencies: row.dependencies,
@@ -2111,11 +2048,6 @@ export class Domain {
     const ids = tasks.map((_task, index) => `T-${String(firstSeq + index).padStart(2, '0')}`)
     const aliases = new Map<string, string>()
     const noWorkspace = isNoWorkspace(workspaceDir)
-    const isGitRepo = !noWorkspace && (
-      this.workspaces
-        ? this.workspaces.inspectWorkspace(workspaceDir).isGitRepo
-        : (existsSync(join(repoCommonDir, 'HEAD')) || existsSync(join(workspaceDir, '.git')))
-    )
     const parsedTasks = tasks.map((task, index) => {
       requiredText(task.instructions, '工单要求')
       const normalizedTitle = normalizeWorkTitle(task.title, task.instructions)
@@ -2126,22 +2058,13 @@ export class Domain {
       if ((precheck || role === 'reviewer' || role === 'router' || role === 'watchdog') && accessMode !== 'live_read') {
         throw new Error('只读角色仅允许创建 live_read 工单')
       }
-      rejectForbiddenAutoReviewFields(task)
-      const autoRev = validateAutoReviewEligibility({
-        autoReview: task.autoReview,
-        reviewerCount: task.reviewerCount,
-        maxReworkRounds: task.maxReworkRounds,
-        role,
-        accessMode,
-        workspaceDir,
-        isGitRepo,
-        reviewRequired: task.reviewRequired,
-        isolateWorktree: task.isolateWorktree,
-        reviewTargetTicketId: task.reviewTargetTicketId,
-      })
+      if (task.reviewRequired !== undefined && typeof task.reviewRequired !== 'boolean') {
+        throw new Error('reviewRequired 必须为布尔值')
+      }
       const poolKey = this.resolveTargetPool(surface, role, accessMode, task.targetPool, origin.kind === 'user')
       let gitDeliveryMode
       let isolateWorktree: boolean
+      let isolateWorktreeMode: 'auto' | 'always' | 'never'
       if (noWorkspace) {
         if (!executionPoolSupportsNoWorkspace(poolKey)) {
           throw new Error(`执行池 ${poolKey} 不支持无目录会话（仅支持 agy-cli）`)
@@ -2159,10 +2082,12 @@ export class Domain {
           throw new Error('无目录工单仅支持 local_only 交付模式')
         }
         isolateWorktree = false
+        isolateWorktreeMode = 'never'
       } else {
         gitDeliveryMode = task.gitDeliveryMode === undefined ? 'local_only' : parseGitDeliveryMode(task.gitDeliveryMode)
         if (gitDeliveryMode !== 'local_only' && accessMode !== 'write') throw new Error('远端交付需要 write 权限')
-        isolateWorktree = autoRev.isolateWorktree
+        isolateWorktreeMode = task.isolateWorktree === true ? 'always' : task.isolateWorktree === false ? 'never' : 'auto'
+        isolateWorktree = task.isolateWorktree === true
       }
       if (task.key !== undefined) {
         requiredText(task.key, '批内工单标识')
@@ -2182,7 +2107,7 @@ export class Domain {
         poolKey,
         gitDeliveryMode,
         isolateWorktree,
-        autoRev,
+        isolateWorktreeMode,
         rawDependencies,
       }
     })
@@ -2299,14 +2224,8 @@ export class Domain {
         ...(specifiedReasoningEffort !== null ? { specifiedReasoningEffort } : {}),
         ...(modelLocked ? { modelLocked: true } : {}),
         ...(account !== null ? { account } : {}),
-        ...(entry.autoRev.reviewRequired ? { reviewRequired: true } : {}),
-        ...(entry.autoRev.autoReview ? {
-          autoReview: true,
-          reviewerCount: entry.autoRev.reviewerCount,
-          maxReworkRounds: entry.autoRev.maxReworkRounds,
-          autoReviewReworksUsed: 0,
-          autoReviewRequirementBaseVersion: 1,
-        } : {}),
+        ...(entry.task.reviewRequired === true ? { reviewRequired: true } : {}),
+        isolateWorktreeMode: entry.isolateWorktreeMode,
         ...(entry.task.reviewTargetTicketId?.trim()
           ? { reviewTargetTicketId: entry.task.reviewTargetTicketId.trim().toUpperCase() }
           : {}),
@@ -2336,40 +2255,94 @@ export class Domain {
     ).length
   }
 
-  private resolveBoundAutoReviewWorktreePath(row: TicketIndexRow, meta: TicketSchedulingMeta): string | null {
-    if (!meta.autoReviewBatchId || !meta.autoReviewTargetWorktreePath) return null
-    const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', meta.autoReviewBatchId)
-    if (!batch) return null
-    const parentId = getParentTicketId(this.store, row.id)
-    if (parentId !== batch.targetTicketId) return null
-    if (!batch.requiredReviewerTicketIds.includes(row.id)) return null
-    if (meta.autoReviewTargetWorktreePath !== batch.targetWorktreePath) return null
-    if (meta.autoReviewTargetGeneration !== batch.targetGeneration) return null
-    if (meta.autoReviewVerifiedCommit !== batch.verifiedCommit) return null
-    const tree = this.store.getDoc<AllocatedWorktree>('worktree', batch.targetTicketId)
-    if (!tree || tree.worktreePath !== batch.targetWorktreePath) return null
-    return batch.targetWorktreePath
+  private resolveIsolateWorktreeMode(
+    row: TicketIndexRow,
+    meta: TicketSchedulingMeta = getTicketMeta(this.store, row.id),
+  ): 'auto' | 'always' | 'never' {
+    if (meta.isolateWorktreeMode === 'auto' || meta.isolateWorktreeMode === 'always' || meta.isolateWorktreeMode === 'never') {
+      return meta.isolateWorktreeMode
+    }
+    return row.isolateWorktree ? 'always' : 'auto'
+  }
+
+  private ticketTransitivelyDependsOn(candidateId: string, targetId: string): boolean {
+    if (candidateId === targetId) return false
+    const visited = new Set<string>()
+    const stack = [candidateId]
+    while (stack.length > 0) {
+      const currentId = stack.pop()!
+      if (visited.has(currentId)) continue
+      visited.add(currentId)
+      const current = this.store.getTicketIndex(currentId)
+      if (!current) continue
+      for (const depId of current.dependencies) {
+        if (depId === targetId) return true
+        if (!visited.has(depId)) stack.push(depId)
+      }
+    }
+    return false
+  }
+
+  private findRepoOccupations(row: TicketIndexRow): { workspaceDir: string; repoCommonDir: string; accessMode: AccessMode }[] {
+    if (!this.workspaces || isNoWorkspace(row.workspaceDir)) return []
+    const inspection = this.workspaces.inspectWorkspace(row.workspaceDir)
+    if (!inspection.isGitRepo) return []
+    const matchesRepo = (otherWorkspaceDir: string, otherRepoCommonDir: string): boolean => {
+      if (isNoWorkspace(otherWorkspaceDir)) return false
+      if (otherRepoCommonDir === row.repoCommonDir || otherRepoCommonDir === inspection.repoCommonDir) return true
+      if (this.isSameOrSubpath(otherWorkspaceDir, row.workspaceDir)) return true
+      if (inspection.topLevelDir && (otherWorkspaceDir === inspection.topLevelDir || otherWorkspaceDir.startsWith(inspection.topLevelDir + sep))) {
+        return true
+      }
+      return false
+    }
+    const occupations: { workspaceDir: string; repoCommonDir: string; accessMode: AccessMode }[] = []
+    const activeStatuses = new Set<TicketStatus>([
+      'queued',
+      'launching',
+      'running',
+      'waiting',
+      'verifying',
+      'pause_requested',
+      'cancel_requested',
+      'needs_reconcile',
+    ])
+    for (const other of this.store.listTicketIndices()) {
+      if (other.id === row.id) continue
+      if (!activeStatuses.has(other.status)) continue
+      if (this.ticketTransitivelyDependsOn(other.id, row.id)) continue
+      if (matchesRepo(other.workspaceDir, other.repoCommonDir)) {
+        occupations.push({ workspaceDir: other.workspaceDir, repoCommonDir: other.repoCommonDir, accessMode: other.accessMode })
+      }
+    }
+    for (const lease of this.store.listLeases()) {
+      if (lease.ticketId === row.id) continue
+      const owner = this.store.getTicketIndex(lease.ticketId)
+      if (owner && this.ticketTransitivelyDependsOn(owner.id, row.id)) continue
+      if (matchesRepo(lease.workspaceDir, lease.repoCommonDir)) {
+        occupations.push({ workspaceDir: lease.workspaceDir, repoCommonDir: lease.repoCommonDir, accessMode: lease.mode })
+      }
+    }
+    return occupations
+  }
+
+  private shouldUseIsolatedWorktree(row: TicketIndexRow): boolean {
+    if (isNoWorkspace(row.workspaceDir) || row.accessMode !== 'write' || !this.workspaces) return false
+    if (this.store.getDoc<AllocatedWorktree>('worktree', row.id)) return true
+    const mode = this.resolveIsolateWorktreeMode(row)
+    if (mode === 'always') return true
+    if (mode === 'never') return false
+    if (!this.workspaces.inspectWorkspace(row.workspaceDir).isGitRepo) return false
+    return this.findRepoOccupations(row).length > 0
   }
 
   private effectiveLeaseWorkspace(row: TicketIndexRow): string {
-    const meta = getTicketMeta(this.store, row.id)
-    if (meta.autoReviewBatchId) {
-      return this.resolveBoundAutoReviewWorktreePath(row, meta) ?? row.workspaceDir
-    }
-    if (this.workspaces && row.accessMode === 'write' && !isNoWorkspace(row.workspaceDir)) {
+    if (this.shouldUseIsolatedWorktree(row)) {
       const existing = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
       if (existing) return existing.worktreePath
-      if (row.isolateWorktree) return `sa:worktree-pending:${row.id}`
+      return `sa:worktree-pending:${row.id}`
     }
     return row.workspaceDir
-  }
-
-  private isRequiredSeatForBatch(candidate: TicketIndexRow, candidateMeta: TicketSchedulingMeta, parentId: string, batchId: string): boolean {
-    if (candidate.accessMode !== 'live_read') return false
-    if (!candidateMeta.autoReviewBatchId || candidateMeta.autoReviewBatchId !== batchId) return false
-    if (getParentTicketId(this.store, candidate.id) !== parentId) return false
-    const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', batchId)
-    return Boolean(batch && batch.targetTicketId === parentId && batch.requiredReviewerTicketIds.includes(candidate.id))
   }
 
   private canAcquireLease(
@@ -2384,27 +2357,8 @@ export class Domain {
       a === b || a.startsWith(b === '/' ? '/' : b + '/') || b.startsWith(a === '/' ? '/' : a + '/')
     )
     const overlaps = (dir: string) => pathsOverlap(base, dir)
-    const candidateMeta = getTicketMeta(this.store, candidate.id)
-    const candidateParentId = getParentTicketId(this.store, candidate.id)
-    if (candidateMeta.autoReviewBatchId && !this.resolveBoundAutoReviewWorktreePath(candidate, candidateMeta)) {
-      return false
-    }
     const previous = currentLeases.find(lease => lease.ticketId === candidate.id)
     if (previous && this.store.getWorkerHandle(previous.assignmentId)?.status !== 'failed') return false
-
-    const autoProtections = this.store.listDocs<{
-      workspaceDir: string
-      batchId?: string | null
-    }>('auto_review_protection')
-    for (const entry of autoProtections) {
-      if (entry.id === candidate.id) continue
-      if (!entry.value.workspaceDir || !overlaps(entry.value.workspaceDir)) continue
-      const isRequiredSeatForThisParent = Boolean(entry.value.batchId)
-        && this.isRequiredSeatForBatch(candidate, candidateMeta, entry.id, entry.value.batchId!)
-      if (!isRequiredSeatForThisParent) {
-        return false
-      }
-    }
 
     for (const parentRow of this.store.listTicketIndices({ status: 'verifying' })) {
       if (parentRow.id === candidate.id) continue
@@ -2415,17 +2369,10 @@ export class Domain {
       const pendingReview = this.store.getDoc<{
         workspaceDir?: string
         workspaceProtected?: boolean
-        autoReviewBatchId?: string | null
       }>('pending_review', parentRow.id)
       if (pendingReview?.workspaceProtected && pendingReview.workspaceDir && overlaps(pendingReview.workspaceDir)) {
         if (candidate.accessMode !== 'live_read') {
           return false
-        }
-        if (pendingReview.autoReviewBatchId) {
-          const isSeatForThisBatch = this.isRequiredSeatForBatch(candidate, candidateMeta, parentRow.id, pendingReview.autoReviewBatchId)
-          if (!isSeatForThisBatch) {
-            return false
-          }
         }
       }
     }
@@ -2438,29 +2385,10 @@ export class Domain {
 
     if (candidate.accessMode === 'live_read') {
       if (hasWriteOrExclusive) return false
-      let ownParentPendingProtectedDir: string | null = null
-      if (candidateMeta.autoReviewBatchId && candidateParentId) {
-        const ownParentRow = this.store.getTicketIndex(candidateParentId)
-        const ownPending = ownParentRow?.status === 'verifying'
-          ? this.store.getDoc<{ workspaceDir?: string; workspaceProtected?: boolean; autoReviewBatchId?: string | null }>('pending_review', candidateParentId)
-          : undefined
-        if (
-          ownPending?.workspaceProtected
-          && ownPending.workspaceDir
-          && ownPending.autoReviewBatchId
-          && this.isRequiredSeatForBatch(candidate, candidateMeta, candidateParentId, ownPending.autoReviewBatchId)
-        ) {
-          ownParentPendingProtectedDir = ownPending.workspaceDir
-        }
-      }
       const olderWriterWaiting = pendingExclusiveQueue.some(other => {
         if (other.seq >= candidate.seq) return false
         const otherDir = this.effectiveLeaseWorkspace(other)
-        if (!overlaps(otherDir)) return false
-        if (ownParentPendingProtectedDir && pathsOverlap(otherDir, ownParentPendingProtectedDir)) {
-          return false
-        }
-        return true
+        return overlaps(otherDir)
       })
       return !olderWriterWaiting
     }
@@ -2497,6 +2425,14 @@ export class Domain {
     })
     const pendingExclusiveQueue = runnableUnblocked.filter(row => row.accessMode !== 'live_read')
 
+    const waitingParentRows = this.store.listTicketIndices({ status: 'verifying' })
+      .filter(parentRow => {
+        if (!parentRow.activeAssignmentId) return false
+        const join = this.store.getDoc<{ assignmentId: string; generation: number }>('parent_join', parentRow.id)
+        return Boolean(join && join.assignmentId === parentRow.activeAssignmentId && join.generation === parentRow.activeGeneration)
+      })
+    const unblocksWaitingParent = (candidate: TicketIndexRow) =>
+      waitingParentRows.some(parentRow => isDescendantOf(this.store, candidate.id, parentRow.id))
     const reservedWorkspaces = new Map<string, Set<AccessMode>>()
     const selected: TicketIndexRow[] = []
     const hasAdmissibleWriter = (poolKey: ExecutionPoolKey) => runnableUnblocked.some(other =>
@@ -2507,7 +2443,7 @@ export class Domain {
       const execPool = resolveEffectiveExecutionPool(candidate.poolKey)
       if (poolFree[execPool] <= 0) continue
       if (candidate.accessMode === 'live_read' && poolFree[execPool] <= 1
-        && hasAdmissibleWriter(execPool)) continue
+        && !unblocksWaitingParent(candidate) && hasAdmissibleWriter(execPool)) continue
       if (candidate.accessMode === 'exclusive_exec' && exclusiveExecFree <= 0) continue
       if (!this.canAcquireLease(candidate, currentLeases, pendingExclusiveQueue, reservedWorkspaces)) continue
 
@@ -2565,7 +2501,7 @@ export class Domain {
     const runnableUnblocked = allRows.filter(r => r.status === 'queued' && !this.blockedReason(r) && !this.isRateLimited(r))
     const pendingExclusiveQueue = runnableUnblocked.filter(r => r.accessMode !== 'live_read')
     if (!this.canAcquireLease(row, currentLeases, pendingExclusiveQueue, new Map())) {
-      return '等待目录或父子目录写入租约释放'
+      return '等待目录或父子目录租约占用释放'
     }
     return '就绪待派发'
   }
@@ -2589,53 +2525,8 @@ export class Domain {
     dependencies?: readonly string[]
     reviewRequired?: boolean
     reviewTargetTicketId?: string
-    autoReview?: boolean
-    reviewerCount?: number
-    maxReworkRounds?: number
     targetPool?: ExecutionPoolKey
     threads?: readonly string[]
-  }): TicketView {
-    return this.spawnChildTicketInternal(input)
-  }
-
-  private spawnChildTicketInternal(input: {
-    opId: string
-    parentTicketId: string
-    title: string
-    instructions: string
-    mode?: AccessMode | 'read'
-    role?: AgentRole | 'analysis'
-    workspace?: string
-    gitDeliveryMode?: GitDeliveryMode
-    isolateWorktree?: boolean
-    priority?: number
-    budgetTokens?: number
-    complexity?: 'simple' | 'standard' | 'complex'
-    model?: string | null
-    reasoningEffort?: ReasoningEffort
-    modelLocked?: boolean
-    dependencies?: readonly string[]
-    reviewRequired?: boolean
-    reviewTargetTicketId?: string
-    autoReview?: boolean
-    reviewerCount?: number
-    maxReworkRounds?: number
-    targetPool?: ExecutionPoolKey
-    threads?: readonly string[]
-    internalAutoReview?: {
-      readonly batchId: string
-      readonly batchKey: string
-      readonly seatIndex: number
-      readonly targetWorktreePath: string
-      readonly targetRepoCommonDir: string
-      readonly baseCommit: string
-      readonly verifiedCommit: string
-      readonly targetGeneration: number
-      readonly targetRequirementsVersion: number
-      readonly worktreeDev: string
-      readonly worktreeIno: string
-      readonly targetPool: ExecutionPoolKey
-    }
   }): TicketView {
     requiredText(input.opId, '操作编号')
     requiredText(input.parentTicketId, '父工单编号')
@@ -2646,61 +2537,20 @@ export class Domain {
     if (this.isMigrationFrozen(parentRow.id)) {
       throw new Error(`工单 ${parentRow.id} 正在执行体系迁移中，冻结期间禁止旧代派生子工单`)
     }
-    const autoSeat = input.internalAutoReview
     const parentMeta = getTicketMeta(this.store, parentRow.id)
-    if (!autoSeat && parentMeta.autoReviewBatchId) {
-      throw new Error(`自动复核 Reviewer ${parentRow.id} 无下派子工单权限`)
-    }
-    const accessMode: AccessMode = autoSeat ? 'live_read' : parseAccessMode(input.mode ?? parentRow.accessMode)
-    const role: AgentRole = autoSeat ? 'reviewer' : parseAgentRole(input.role ?? (accessMode === 'live_read' ? 'reviewer' : 'worker'))
-    let gitDeliveryMode: GitDeliveryMode
-    if (autoSeat) {
-      gitDeliveryMode = 'local_only'
-    } else if (input.gitDeliveryMode !== undefined) {
-      gitDeliveryMode = parseGitDeliveryMode(input.gitDeliveryMode)
-    } else {
-      gitDeliveryMode = accessMode === 'write' ? parentRow.gitDeliveryMode : 'local_only'
-    }
-    const workspace = autoSeat
-      ? autoSeat.targetWorktreePath
-      : (input.workspace ? this.normalizeWorkspace(input.workspace) : parentRow.workspaceDir)
-    if (!autoSeat) {
-      rejectForbiddenAutoReviewFields(input)
-    }
-    const isGitRepo = autoSeat
-      ? true
-      : (!isNoWorkspace(workspace) && (
-          this.workspaces
-            ? this.workspaces.inspectWorkspace(workspace).isGitRepo
-            : (existsSync(join(parentRow.repoCommonDir, 'HEAD')) || existsSync(join(workspace, '.git')))
-        ))
-    const autoRev = autoSeat
-      ? { autoReview: false, reviewerCount: null, maxReworkRounds: null, reviewRequired: false, isolateWorktree: false }
-      : validateAutoReviewEligibility({
-          autoReview: input.autoReview,
-          reviewerCount: input.reviewerCount,
-          maxReworkRounds: input.maxReworkRounds,
-          role,
-          accessMode,
-          workspaceDir: workspace,
-          isGitRepo,
-          reviewRequired: input.reviewRequired,
-          isolateWorktree: input.isolateWorktree,
-          reviewTargetTicketId: input.reviewTargetTicketId,
-          isTrial: Boolean(this.trialFor(parentRow.id)),
-          parentIsReviewer: parentRow.role === 'reviewer' || Boolean(parentMeta.autoReviewBatchId),
-        })
+    const accessMode: AccessMode = parseAccessMode(input.mode ?? parentRow.accessMode)
+    const role: AgentRole = parseAgentRole(input.role ?? (accessMode === 'live_read' ? 'reviewer' : 'worker'))
+    const gitDeliveryMode: GitDeliveryMode = input.gitDeliveryMode !== undefined
+      ? parseGitDeliveryMode(input.gitDeliveryMode)
+      : (accessMode === 'write' ? parentRow.gitDeliveryMode : 'local_only')
+    const workspace = input.workspace ? this.normalizeWorkspace(input.workspace) : parentRow.workspaceDir
     const priority = input.priority !== undefined ? normalizePriority(input.priority) : parentMeta.priority
     const budgetTokens = input.budgetTokens !== undefined ? Math.trunc(input.budgetTokens) : parentMeta.budgetTokens
-    const inheritedModel = autoSeat
-      ? null
-      : (input.model !== undefined ? (input.model?.trim() || null) : (parentMeta.specifiedModel ?? null))
-    const inheritedProvider = autoSeat ? undefined : (parentMeta.specifiedProvider ?? undefined)
-    const inheritedEffort = autoSeat ? undefined : (input.reasoningEffort ?? parentMeta.specifiedReasoningEffort ?? undefined)
-    const inheritedLocked = autoSeat ? false : (input.modelLocked ?? parentMeta.modelLocked ?? false)
-    const inheritedAccount = autoSeat
-      ? (this.settings.pools[autoSeat.targetPool].account?.trim() || undefined)
-      : (parentMeta.account ?? undefined)
+    const inheritedModel = input.model !== undefined ? (input.model?.trim() || null) : (parentMeta.specifiedModel ?? null)
+    const inheritedProvider = parentMeta.specifiedProvider ?? undefined
+    const inheritedEffort = input.reasoningEffort ?? parentMeta.specifiedReasoningEffort ?? undefined
+    const inheritedLocked = input.modelLocked ?? parentMeta.modelLocked ?? false
+    const inheritedAccount = parentMeta.account ?? undefined
     const dependencies = (input.dependencies ?? []).map(d => d.trim()).filter(Boolean)
     const childId = this.operation(input.opId, `spawn-child:${parentRow.id}`, () => {
       const freshParent = this.requireTicket(parentRow.id)
@@ -2715,7 +2565,6 @@ export class Domain {
         freshParent,
         { workspace, accessMode, gitDeliveryMode, budgetTokens },
         parentMeta,
-        autoSeat ? { allowedWorktreePath: autoSeat.targetWorktreePath } : undefined,
       )
       for (const depId of dependencies) this.requireTicket(depId)
       const eventId = key('subtask-event', freshParent.id, input.opId)
@@ -2727,14 +2576,16 @@ export class Domain {
         text: input.instructions,
         at: this.now(),
       }, [])
-      const effectiveTargetPool = autoSeat
-        ? autoSeat.targetPool
-        : (input.targetPool ?? resolveEffectiveExecutionPool(freshParent.poolKey))
+      const effectiveTargetPool = input.targetPool ?? resolveEffectiveExecutionPool(freshParent.poolKey)
+      const parentIsolateMode = this.resolveIsolateWorktreeMode(freshParent, parentMeta)
+      const isolateOpt = input.isolateWorktree !== undefined
+        ? input.isolateWorktree
+        : (parentIsolateMode === 'always' ? true : parentIsolateMode === 'never' ? false : undefined)
       const [id] = this.createTickets({
         surface: freshParent.surface,
         clientSessionId: freshParent.clientSessionId,
         workspaceDir: workspace,
-        repoCommonDir: autoSeat ? autoSeat.targetRepoCommonDir : freshParent.repoCommonDir,
+        repoCommonDir: freshParent.repoCommonDir,
         channelRef: buildChannelRef({ surface: freshParent.surface, clientSessionId: freshParent.clientSessionId }, workspace),
         eventId,
         origin: { kind: 'user' },
@@ -2745,7 +2596,7 @@ export class Domain {
           role,
           targetPool: effectiveTargetPool,
           gitDeliveryMode,
-          isolateWorktree: autoSeat ? false : (autoRev.autoReview ? true : (input.isolateWorktree ?? freshParent.isolateWorktree)),
+          ...(isolateOpt !== undefined ? { isolateWorktree: isolateOpt } : {}),
           priority,
           ...(dependencies.length > 0 ? { dependencies } : {}),
           ...(budgetTokens !== null && budgetTokens !== undefined ? { budgetTokens } : {}),
@@ -2755,51 +2606,15 @@ export class Domain {
           ...(inheritedEffort !== undefined ? { reasoningEffort: inheritedEffort } : {}),
           ...(inheritedLocked ? { modelLocked: true } : {}),
           ...(inheritedAccount ? { account: inheritedAccount } : {}),
-          ...(autoRev.reviewRequired ? { reviewRequired: true } : {}),
-          ...(autoRev.autoReview ? {
-            autoReview: true,
-            ...(autoRev.reviewerCount !== null ? { reviewerCount: autoRev.reviewerCount } : {}),
-            ...(autoRev.maxReworkRounds !== null ? { maxReworkRounds: autoRev.maxReworkRounds } : {}),
-          } : {}),
-          ...(autoSeat
-            ? { reviewTargetTicketId: freshParent.id }
-            : (input.reviewTargetTicketId?.trim()
-                ? { reviewTargetTicketId: input.reviewTargetTicketId.trim().toUpperCase() }
-                : {})),
+          ...(input.reviewRequired === true ? { reviewRequired: true } : {}),
+          ...(input.reviewTargetTicketId?.trim()
+            ? { reviewTargetTicketId: input.reviewTargetTicketId.trim().toUpperCase() }
+            : {}),
           ...(input.threads ? { threads: input.threads } : {}),
         }],
       })
       assertNoDependencyCycle(this.store, id!, dependencies, freshParent.id)
-      if (autoSeat) {
-        saveTicketMeta(this.store, id!, {
-          specifiedModel: null,
-          specifiedProvider: null,
-          specifiedReasoningEffort: null,
-          modelLocked: false,
-          account: this.settings.pools[autoSeat.targetPool].account?.trim() || null,
-          explicitPool: autoSeat.targetPool,
-          autoReviewBatchId: autoSeat.batchId,
-          autoReviewSeatIndex: autoSeat.seatIndex,
-          autoReviewTargetWorktreePath: autoSeat.targetWorktreePath,
-          autoReviewTargetRepoCommonDir: autoSeat.targetRepoCommonDir,
-          autoReviewBaseCommit: autoSeat.baseCommit,
-          autoReviewVerifiedCommit: autoSeat.verifiedCommit,
-          autoReviewTargetGeneration: autoSeat.targetGeneration,
-          autoReviewWorktreeDev: autoSeat.worktreeDev,
-          autoReviewWorktreeIno: autoSeat.worktreeIno,
-          reviewTargetTicketId: freshParent.id,
-        })
-        this.store.saveDoc('review_binding', id!, {
-          targetTicketId: freshParent.id,
-          targetRequirementsVersion: autoSeat.targetRequirementsVersion,
-          targetArtifactDigest: autoSeat.verifiedCommit,
-          targetAssignmentId: freshParent.activeAssignmentId,
-          targetGeneration: autoSeat.targetGeneration,
-          targetAccessMode: freshParent.accessMode,
-          reviewerTicketId: id!,
-          boundAt: this.now(),
-        })
-      } else if (input.targetPool === undefined) {
+      if (input.targetPool === undefined) {
         saveTicketMeta(this.store, id!, { explicitPool: null })
       }
       linkChildTicket(this.store, freshParent.id, id!)
@@ -2869,21 +2684,8 @@ export class Domain {
     hostKind: 'agy' | 'codex' = 'agy',
   ): string {
     const meta = getTicketMeta(this.store, row.id)
-    if (meta.autoReviewBatchId) {
-      const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', meta.autoReviewBatchId)
-      const snapshot = batch ? this.store.getDoc<ReviewInputSnapshot>('review_snapshot', batch.snapshotId) : undefined
-      if (snapshot) {
-        return buildAutoReviewInstructions(snapshot)
-      }
-    }
     const base = this.resolveRequirementsWithText(row.id).map(item => item.text).join('\n\n')
     const parts = [base]
-    if (meta.autoReview === true && row.accessMode === 'write') {
-      parts.push([
-        '[自动复核提交规范]',
-        '本工单已启用自动独立复核：调用 sa_worker_report 报验前，必须在当前受管隔离分支上提交本次全部改动（保持工作树完全干净，无未提交、未跟踪文件，且相对基线存在非空实际文件差异）。',
-      ].join('\n'))
-    }
     const tempDir = hostKind === 'codex' ? `.codex/tmp/${row.id}/` : `.gemini/tmp/${row.id}/`
     const quarantineDir = hostKind === 'codex' ? '.codex/quarantine/' : '.gemini/quarantine/'
     parts.push([
@@ -2999,17 +2801,7 @@ export class Domain {
         return null
       }
       const generation = row.activeGeneration + 1
-      if (meta.autoReviewBatchId) {
-        const frozenBinding = this.store.getDoc<ReviewBindingDoc>('review_binding', row.id)
-        if (frozenBinding) {
-          this.store.saveDoc('review_binding_assignment', `${assignment.id}:${generation}`, {
-            ...frozenBinding,
-            reviewerTicketId: row.id,
-            reviewerAssignmentId: assignment.id,
-            reviewerGeneration: generation,
-          })
-        }
-      } else if (meta.reviewTargetTicketId) {
+      if (meta.reviewTargetTicketId) {
         this.refreshReviewerLaunchBinding(row, meta.reviewTargetTicketId, assignment.id, generation)
       }
       const launchAttemptId = randomUUID()
@@ -3046,13 +2838,7 @@ export class Domain {
         || (adapterName !== 'agy-cli' && execPool === 'codex-cli')
         ? 'codex'
         : 'agy'
-      const launchInstructions = meta.autoReviewBatchId
-        ? this.buildLaunchInstructions(row, dependencyReports, hostKind)
-        : [this.buildLaunchInstructions(row, dependencyReports, hostKind), ...notes].join('\n\n')
-      const boundAutoWorktree = meta.autoReviewBatchId ? this.resolveBoundAutoReviewWorktreePath(row, meta) : null
-      if (meta.autoReviewBatchId && !boundAutoWorktree) {
-        throw new Error(`自动复核 Reviewer ${row.id} 工作树绑定校验失败，拒绝启动`)
-      }
+      const launchInstructions = [this.buildLaunchInstructions(row, dependencyReports, hostKind), ...notes].join('\n\n')
       const ctx: LaunchContext = {
         ticketId: row.id,
         assignmentId: assignment.id,
@@ -3062,7 +2848,7 @@ export class Domain {
         requirementsVersion: row.requirementsVersion,
         accessMode: row.accessMode,
         repoCommonDir: row.repoCommonDir,
-        workspaceDir: boundAutoWorktree ?? row.workspaceDir,
+        workspaceDir: row.workspaceDir,
         instructions: launchInstructions,
         workerMcpUrl: this.workerMcpUrl,
         workerTokenPath: this.workerTokenPathFor(row.id, assignment.id, generation),
@@ -3394,15 +3180,6 @@ export class Domain {
           waitReason: reason,
           updatedAt: this.now(),
         })
-        const abortedMeta = getTicketMeta(this.store, row.id)
-        if (abortedMeta.autoReviewBatchId) {
-          this.recordAutoReviewInvalidEventInTx(
-            abortedMeta.autoReviewBatchId,
-            row.id,
-            reason.includes('只读工作树校验失败') ? 'worktree_invalid' : 'abnormal',
-            `自动复核 Reviewer ${row.id} 启动失败: ${reason}`,
-          )
-        }
       }
       return this.view(this.requireTicket(row.id))
     })
@@ -3646,10 +3423,6 @@ export class Domain {
         if (changed) reconciled.push(row.id)
       }
     }
-    const autoReconciled = await this.reconcileAutoReviewStartup(adapters)
-    for (const id of autoReconciled) {
-      if (!reconciled.includes(id)) reconciled.push(id)
-    }
     return reconciled
   }
 
@@ -3846,21 +3619,9 @@ export class Domain {
       if ((nextMode === 'write' && scope !== 'write') || (nextMode === 'exclusive_exec' && scope === 'live_read')) {
         throw new Error('追加要求不能超出原工单授权，请另建工单')
       }
-      const rowMeta = getTicketMeta(this.store, row.id)
-      const activeAutoPending = this.store.getDoc<{ autoReviewBatchId?: string | null; workspaceDir?: string }>('pending_review', row.id)
-      if (rowMeta.autoReview && this.hasUnresolvedAutoReviewRemoteDelivery(row.id)) {
-        throw new Error(`工单 ${row.id} 存在未决的远端交付动作或 delivery_unknown 核对，请先核实外部交付结果后再变更需求`)
-      }
-      if (rowMeta.autoReview) {
-        const existingReqs = this.resolveRequirementsWithText(row.id)
-        const latestReqText = existingReqs.at(-1)?.text.trim() ?? ''
-        if (latestReqText && latestReqText === text.trim() && nextMode === row.accessMode) {
-          return row.id
-        }
-      }
       const activeHandle = this.activeHandle(row)
       const needsRestart = !activeHandle || row.status === 'failed'
-      if (needsRestart && !(rowMeta.autoReview && activeAutoPending?.autoReviewBatchId)) {
+      if (needsRestart) {
         this.ensurePendingAssignmentForResume(core, '补充要求触发重新入池')
       }
       const eventId = key('follow', opId)
@@ -3908,42 +3669,8 @@ export class Domain {
       let nextStatus = row.status
       let stopTarget: TicketIndexRow['stopTarget'] = row.stopTarget
       let waitReason = row.waitReason
-      let clearedActiveAssignment = false
-      if (rowMeta.autoReview) {
-        this.invalidateAutoReviewBatchesForTicket(row.id, `需求版本升级至 v${nextVersion}，冻结并作废旧自动复核批次`, opId)
-        this.store.deleteDoc('pending_review', row.id)
-        this.store.deleteDoc('auto_review_rejected_pause', row.id)
-        saveTicketMeta(this.store, row.id, {
-          autoReviewReworksUsed: 0,
-          autoReviewRequirementBaseVersion: nextVersion,
-        })
-        if (activeAutoPending?.autoReviewBatchId && (row.status === 'verifying' || row.status === 'paused')) {
-          if (!activeHandle) {
-            const atFollow = this.now()
-            const oldDevHandle = row.activeAssignmentId ? this.store.getWorkerHandle(row.activeAssignmentId) : undefined
-            if (oldDevHandle && oldDevHandle.status !== 'stopped' && oldDevHandle.status !== 'completed' && oldDevHandle.status !== 'failed' && oldDevHandle.status !== 'interrupted') {
-              this.store.saveWorkerHandle({ ...oldDevHandle, status: 'stopped', endedAt: atFollow })
-            }
-            if (oldDevHandle) {
-              this.onGenerationEnded?.(oldDevHandle.assignmentId, oldDevHandle.generation)
-            }
-            const coreNow = this.coreTicket(row)
-            const running = runningAssignment(coreNow)
-            if (running) {
-              this.tickets.restart(coreNow, running, 'requirements_changed', `需求版本已更新至 v${nextVersion}，按新要求继续执行。`)
-            } else {
-              this.ensurePendingAssignmentForResume(coreNow, `需求版本更新至 v${nextVersion}，重新入池`)
-            }
-            nextStatus = 'queued'
-            stopTarget = null
-            waitReason = null
-            clearedActiveAssignment = true
-          }
-        }
-      }
       if (
-        !clearedActiveAssignment
-        && activeHandle
+        activeHandle
         && (row.status === 'running' || row.status === 'verifying' || row.status === 'launching')
         && (activeHandle.accessMode !== nextMode || row.status === 'verifying')
         && !STOP_REQUESTED_STATUSES.has(row.status)
@@ -3951,7 +3678,7 @@ export class Domain {
         nextStatus = 'pause_requested'
         stopTarget = 'queued'
         waitReason = '等待旧执行退出并按新访问模式重新入池'
-      } else if (!clearedActiveAssignment && (waitingForThreads(row) || ['completed', 'failed'].includes(row.status))) {
+      } else if (waitingForThreads(row) || ['completed', 'failed'].includes(row.status)) {
         nextStatus = 'queued'
         waitReason = null
       }
@@ -3969,7 +3696,6 @@ export class Domain {
         ...row,
         accessMode: nextMode,
         status: nextStatus,
-        ...(clearedActiveAssignment ? { activeAssignmentId: null, launchAttemptId: null } : {}),
         requirementsVersion: nextVersion,
         stopTarget,
         waitReason,
@@ -4844,28 +4570,6 @@ export class Domain {
       }
       if (action === 'resume') {
         const pendingAttList = this.store.listAttentions(row.id).filter(a => a.status === 'pending')
-        const pendingAutoAtt = pendingAttList.find(a => a.id.startsWith('auto-review-attention:'))
-        if (this.store.getDoc('auto_review_rejected_pause', row.id)) {
-          throw new Error(`工单 ${row.id} 的自动复核人工决议已选择拒绝继续，保持暂停，请使用 sa_follow 提交新要求或取消工单`)
-        }
-        if (pendingAutoAtt && row.status === 'paused') {
-          const corePre = this.coreTicket(row)
-          if (!this.policy.revalidate(corePre.mandate)) {
-            throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
-          }
-          this.setManualPause(row.id, false)
-          this.store.updateTicketIndex({
-            ...row,
-            status: 'paused',
-            stopTarget: null,
-            waitReason: '已恢复自动复核人工决议等待，请通过 sa_resolve_attention 处理',
-            updatedAt: this.now(),
-          })
-          return ticketId
-        }
-        if (pendingAutoAtt) {
-          throw new Error(`工单 ${row.id} 存在待处理的自动复核 Attention，请先通过 sa_resolve_attention 决议`)
-        }
         if (activeHandle || !['paused', 'failed'].includes(row.status)) {
           if (row.status === 'queued' || row.status === 'running' || row.status === 'launching') return ticketId
           throw new Error(`工单 ${row.id} 当前无法继续，状态为 ${row.status}`)
@@ -4886,84 +4590,6 @@ export class Domain {
           || pendingAttList.some(a => a.assignmentId.startsWith('event-approval:'))
         ) {
           throw new Error(`工单 ${row.id} 存在未审批的外部输入或待澄清事件，请先通过 Attention 决议后再恢复`)
-        }
-        const pendingAutoRev = this.store.getDoc<{
-          autoReviewBatchId?: string | null
-          assignmentId?: string
-          generation?: number
-          requirementsVersion?: number
-        }>('pending_review', row.id)
-        if (pendingAutoRev?.autoReviewBatchId && row.status === 'paused') {
-          const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', pendingAutoRev.autoReviewBatchId)
-          if (!batch) {
-            this.quarantineBrokenAutoReviewBatchInTx(row, `自动复核账本断裂：pending_review 指向缺失批次 ${pendingAutoRev.autoReviewBatchId}`)
-            return ticketId
-          }
-          if (batch.requirementsVersion === row.requirementsVersion && batch.targetGeneration === row.activeGeneration) {
-            if (batch.status === 'collecting') {
-              const fracture = this.inspectAutoReviewBatchFracture(batch)
-              if (fracture) {
-                this.quarantineBrokenAutoReviewBatchInTx(row, fracture, batch.batchKey, batch)
-                return ticketId
-              }
-              this.setManualPause(row.id, false)
-              if (this.clockMs() >= Date.parse(batch.deadlineAt)) {
-                this.store.updateTicketIndex({
-                  ...row,
-                  status: 'verifying',
-                  waitReason: '恢复时自动复核已超过原截止时间，转入人工处理',
-                  updatedAt: this.now(),
-                })
-                this.adjudicateAutoReviewBatchInTx(batch.id)
-                return ticketId
-              }
-              this.store.updateTicketIndex({
-                ...row,
-                status: 'verifying',
-                waitReason: '已恢复自动独立复核等待',
-                updatedAt: this.now(),
-              })
-              for (const reviewerId of batch.requiredReviewerTicketIds) {
-                const revRow = this.store.getTicketIndex(reviewerId)
-                if (revRow && revRow.status === 'paused') {
-                  this.control({ opId: key('cascade', opId, revRow.id, 'resume'), id: revRow.id, action: 'resume' })
-                }
-              }
-              return ticketId
-            }
-            const settlement = batch.settlementId
-              ? this.store.getDoc<ReviewSettlementDoc>('review_settlement', batch.settlementId)
-              : undefined
-            if (
-              settlement
-              && settlement.status !== 'done'
-              && (settlement.actionType === 'rework' || settlement.actionType === 'deliver')
-            ) {
-              this.setManualPause(row.id, false)
-              this.store.updateTicketIndex({
-                ...row,
-                status: 'verifying',
-                stopTarget: null,
-                waitReason: settlement.actionType === 'deliver'
-                  ? '已恢复自动复核交付裁决（将先核对已有远端回执与静默状态）'
-                  : '已恢复自动复核返修裁决',
-                updatedAt: this.now(),
-              })
-              return ticketId
-            }
-            if (settlement?.actionType === 'attention' && settlement.status !== 'done') {
-              this.setManualPause(row.id, false)
-              this.store.updateTicketIndex({
-                ...row,
-                status: 'paused',
-                stopTarget: null,
-                waitReason: '已恢复自动复核人工决议收尾等待，请等待停止确认或通过 sa_resolve_attention 处理',
-                updatedAt: this.now(),
-              })
-              return ticketId
-            }
-            throw new Error(`工单 ${row.id} 的自动复核批次已结束或已拒绝，无法直接恢复，请使用 sa_follow 提交新要求或取消工单`)
-          }
         }
         if (pendingAtt) {
           this.withdrawAttention(row)
@@ -4998,22 +4624,8 @@ export class Domain {
         const target = action === 'cancel' ? 'cancelled' : 'paused'
         if (row.stopTarget === 'cancelled') return ticketId
         if (target === 'cancelled') {
-          const rowMetaCancel = getTicketMeta(this.store, row.id)
-          if (rowMetaCancel.autoReview && this.hasInFlightAutoReviewRemoteDelivery(row.id)) {
-            throw new Error(`工单 ${row.id} 存在执行中的远端交付动作，无法直接取消，请先核对外部交付状态`)
-          }
           this.setManualPause(row.id, false)
-          this.store.deleteDoc('auto_review_rejected_pause', row.id)
           this.withdrawAllAttentions(row, 'withdrawn', false)
-          if (rowMetaCancel.autoReview) {
-            this.invalidateAutoReviewBatchesForTicket(row.id, '目标工单已取消，撤销未执行的自动复核动作', opId)
-            this.store.deleteDoc('pending_review', row.id)
-            const hasUnquiescedReviewer = this.hasActiveAutoReviewReaders(row.id)
-            const hasUnresolvedRemote = this.hasUnresolvedAutoReviewRemoteDelivery(row.id)
-            if (!hasUnquiescedReviewer && !hasUnresolvedRemote) {
-              this.store.deleteDoc('auto_review_protection', row.id)
-            }
-          }
           const extItems = this.getPendingExternalInputs(row.id)
           if (extItems.some(i => i.status === 'pending' || i.status === 'approved_pending_stop')) {
             const nowAt = this.now()
@@ -5026,50 +4638,10 @@ export class Domain {
           }
         } else {
           this.setManualPause(row.id, true)
-          const pendingForPause = this.store.getPendingAttentionForTicket(row.id)
-          if (!pendingForPause?.id.startsWith('auto-review-attention:')) {
-            this.withdrawAttention(row)
-          }
-        }
-        const pendingAutoOnPause = target === 'paused'
-          ? this.store.getDoc<{ autoReviewBatchId?: string | null }>('pending_review', row.id)
-          : undefined
-        if (pendingAutoOnPause?.autoReviewBatchId && row.status === 'verifying') {
-          const pauseBatch = this.store.getDoc<ReviewBatchDoc>('review_batch', pendingAutoOnPause.autoReviewBatchId)
-          if (pauseBatch) {
-            for (const reviewerId of pauseBatch.requiredReviewerTicketIds) {
-              const revRow = this.store.getTicketIndex(reviewerId)
-              if (revRow && !TERMINAL_STATUSES.has(revRow.status) && revRow.status !== 'paused') {
-                this.control({ opId: key('cascade', opId, revRow.id, 'pause'), id: revRow.id, action: 'pause' })
-              }
-            }
-          }
-          this.store.updateTicketIndex({
-            ...row,
-            status: 'paused',
-            stopTarget: null,
-            waitReason: pauseBatch?.status === 'settled'
-              ? '自动复核裁决收尾期间已暂停（保留已有回执与工作树保护）'
-              : '自动复核等待期间已暂停（保留原截止时间与工作树保护）',
-            updatedAt: this.now(),
-          })
-          return ticketId
+          this.withdrawAttention(row)
         }
         for (const child of listActiveChildren(this.store, row.id)) {
           this.control({ opId: key('cascade', opId, child.id, action), id: child.id, action })
-        }
-        const cancelMeta = target === 'cancelled' ? getTicketMeta(this.store, row.id) : null
-        if (cancelMeta?.autoReviewBatchId) {
-          const parentId = getParentTicketId(this.store, row.id)
-          const parentRow = parentId ? this.store.getTicketIndex(parentId) : undefined
-          if (parentRow && !TERMINAL_STATUSES.has(parentRow.status) && parentRow.stopTarget !== 'cancelled') {
-            this.recordAutoReviewInvalidEventInTx(
-              cancelMeta.autoReviewBatchId,
-              row.id,
-              'abnormal',
-              `自动复核 Reviewer ${row.id} 被单独取消`,
-            )
-          }
         }
         if (row.status === 'launching' && row.launchAttemptId && !activeHandle) {
           if (this.store.getDoc('launch_requested', row.launchAttemptId)) {
@@ -5181,12 +4753,6 @@ export class Domain {
             updatedAt: this.now(),
           })
         }
-      } else {
-        const stoppedMeta = getTicketMeta(this.store, row.id)
-        if (stoppedMeta.autoReviewBatchId) {
-          const parentId = getParentTicketId(this.store, row.id)
-          if (parentId) this.maybeClearAutoReviewProtectionForCancelledParent(parentId)
-        }
       }
       return this.view(this.requireTicket(row.id))
     })
@@ -5223,16 +4789,6 @@ export class Domain {
         reason = `${baseReason} [${event.errorCategory}]`
       }
       if (event.kind === 'exit' && row.accessMode !== 'write' && !row.stopTarget) {
-        const revMeta = getTicketMeta(this.store, row.id)
-        if (revMeta.autoReviewBatchId) {
-          this.recordAutoReviewInvalidEventInTx(
-            revMeta.autoReviewBatchId,
-            row.id,
-            'abnormal',
-            `Reviewer ${row.id} 未提交合法复核结果即异常退出: ${reason}`,
-          )
-          return this.fail(row.id, reason, event.assignmentId, event.generation)
-        }
         this.confirmInterrupted(row.id, event.assignmentId, event.generation, reason)
         return this.view(this.requireTicket(row.id))
       }
@@ -6041,8 +5597,8 @@ export class Domain {
         }
         return targetRow.id
       }
-      if (input.defer === true && !current.id.startsWith('auto-review-attention:')) {
-        throw new Error('仅多义事件澄清或自动复核 Attention 支持 defer=true 暂缓操作')
+      if (input.defer === true) {
+        throw new Error('仅多义事件澄清支持 defer=true 暂缓操作')
       }
       if (input.targetTicketId?.trim()) {
         throw new Error('仅多义事件澄清支持 targetTicketId 参数')
@@ -6050,154 +5606,6 @@ export class Domain {
       const row = this.requireTicket(current.ticketId)
       if (this.isMigrationFrozen(row.id)) {
         throw new Error(`工单 ${row.id} 正在执行体系迁移，冻结期间禁止处理 Attention`)
-      }
-      if (current.id.startsWith('auto-review-attention:')) {
-        const metaDoc = this.store.getDoc<AutoReviewAttentionMetaDoc>('auto_review_attention_meta', current.id)
-        if (!metaDoc || metaDoc.targetTicketId !== row.id) {
-          throw new Error(`自动复核 Attention ${current.id} 批次绑定已失效`)
-        }
-        if (TERMINAL_STATUSES.has(row.status) || row.stopTarget === 'cancelled') {
-          throw new Error(`工单 ${row.id} 已处于终态或已取消，自动复核 Attention 已失效`)
-        }
-        if (input.callerChannel) {
-          if (input.callerChannel.surface !== row.surface || input.callerChannel.clientSessionId !== row.clientSessionId) {
-            throw new Error(`无权在非当前持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 处理自动复核 Attention，请在 ${row.surface}:${row.clientSessionId} 操作`)
-          }
-        }
-        if (input.callerWorkspace !== undefined) {
-          const normWs = this.normalizeWorkspaceScope(input.callerWorkspace)
-          if (normWs !== row.workspaceDir) {
-            throw new Error('目标不属于当前工作区')
-          }
-        }
-        const revNow = this.store.foregroundRevision(row.id)
-        if (input.expectedRevision !== undefined && input.expectedRevision !== revNow) {
-          throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，当前 ${revNow}），请刷新后重试`)
-        }
-        if (input.expectedRevision === undefined && revNow > 0) {
-          throw new Error(`工单 ${row.id} 前台版本已更新（当前 ${revNow}），请提供 foregroundRevision 后重试`)
-        }
-        if (input.defer === true) {
-          const prevResp = (current.response ?? {}) as { deferredChannels?: readonly string[] }
-          const nextChannels = new Set<string>(Array.isArray(prevResp.deferredChannels) ? prevResp.deferredChannels : [])
-          if (input.callerChannel) nextChannels.add(`${input.callerChannel.surface}:${input.callerChannel.clientSessionId}`)
-          this.store.saveAttention({
-            ...current,
-            response: {
-              defer: true,
-              deferredChannels: [...nextChannels],
-              reply: input.reply?.trim() || '暂缓处理',
-              deferredAt: at,
-            },
-          })
-          return row.id
-        }
-        if (typeof input.allow !== 'boolean') {
-          throw new Error('自动复核 Attention 需要明确 allow=true / allow=false 或 defer=true')
-        }
-        if (!input.allow) {
-          this.store.saveAttention({
-            ...current,
-            status: 'resolved',
-            response: { allow: false, reply: input.reply?.trim() || '拒绝继续，保持暂停并保留现场' },
-            resolvedAt: at,
-          })
-          this.store.saveDoc('auto_review_rejected_pause', row.id, {
-            attentionId: current.id,
-            batchId: metaDoc.batchId,
-            rejectedAt: at,
-          })
-          this.store.updateTicketIndex({
-            ...row,
-            status: 'paused',
-            waitReason: '用户拒绝自动复核继续，已保持暂停并保留现场',
-            updatedAt: at,
-          })
-          return row.id
-        }
-        if (metaDoc.reasonCode === 'delivery_unknown' || this.hasUnresolvedAutoReviewRemoteDelivery(row.id)) {
-          throw new Error('远端交付状态尚未核实，禁止跳过外部核对直接恢复执行')
-        }
-        if (this.activeHandle(row)) {
-          throw new Error(`工单 ${row.id} 原开发执行尚未确认静默，禁止直接换代`)
-        }
-        const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', metaDoc.batchId)
-        if (batch) {
-          for (const reviewerId of batch.requiredReviewerTicketIds) {
-            const revRow = this.store.getTicketIndex(reviewerId)
-            if (revRow && !TERMINAL_STATUSES.has(revRow.status) && revRow.status !== 'paused') {
-              throw new Error(`自动复核 Reviewer ${reviewerId} 尚未确认静默 (${revRow.status})，禁止继续`)
-            }
-          }
-        }
-        const followText = input.reply?.trim() ?? ''
-        if (!followText) {
-          throw new Error('批准继续自动复核工单必须提供用户补充的有效要求（reply），批准不等于复核通过')
-        }
-        const core = this.coreTicket(row)
-        if (!this.policy.revalidate(core.mandate)) {
-          throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
-        }
-        const oldDevHandle = row.activeAssignmentId ? this.store.getWorkerHandle(row.activeAssignmentId) : undefined
-        if (oldDevHandle && oldDevHandle.status !== 'stopped' && oldDevHandle.status !== 'completed' && oldDevHandle.status !== 'failed' && oldDevHandle.status !== 'interrupted') {
-          this.store.saveWorkerHandle({ ...oldDevHandle, status: 'stopped', endedAt: at })
-        }
-        if (oldDevHandle) {
-          this.onGenerationEnded?.(oldDevHandle.assignmentId, oldDevHandle.generation)
-        }
-        this.store.saveAttention({
-          ...current,
-          status: 'resolved',
-          response: { allow: true, reply: followText },
-          resolvedAt: at,
-        })
-        const nextVersion = row.requirementsVersion + 1
-        const eventId = key('auto-review-attention-follow', input.opId)
-        const originTrigger = this.store.triggers.get(core.origin.triggerId)
-        const thread = localThread(row.id)
-        const trigger = this.makeTrigger({
-          id: key('trigger', eventId),
-          threads: [thread],
-          text: '',
-          eventId,
-          human: true,
-          channel: originTrigger?.channel ?? core.channels[0],
-        })
-        this.saveEventRecord({
-          id: eventId,
-          workspace: row.workspaceDir,
-          source: 'user',
-          summary: bounded(followText),
-          text: followText,
-          at,
-        }, [thread])
-        this.engine.receive(trigger)
-        this.appendRequirement(row.id, { version: nextVersion, triggerId: trigger.id, mode: row.accessMode })
-        const coreAfter = this.coreTicket(row)
-        const running = runningAssignment(coreAfter)
-        if (running) {
-          this.tickets.restart(coreAfter, running, 'auto_review_attention_continued', `用户已人工决议并补充要求（v${nextVersion}）：${followText}`)
-        } else {
-          this.ensurePendingAssignmentForResume(coreAfter, `用户已人工决议并补充要求（v${nextVersion}）：${followText}`)
-        }
-        this.store.deleteDoc('pending_review', row.id)
-        this.store.deleteDoc('auto_review_rejected_pause', row.id)
-        saveTicketMeta(this.store, row.id, {
-          humanPriority: 1,
-        })
-        this.store.updateTicketIndex({
-          ...row,
-          status: 'queued',
-          activeAssignmentId: null,
-          launchAttemptId: null,
-          requirementsVersion: nextVersion,
-          stopTarget: null,
-          waitReason: null,
-          summary: null,
-          latestReportId: null,
-          updatedAt: at,
-        })
-        return row.id
       }
       if (current.kind === 'takeover_review_conflict') {
         const conflict = this.store.getDoc<TakeoverReviewConflictDoc>('takeover_review_conflict', current.id)
@@ -6554,80 +5962,6 @@ export class Domain {
       if (previous && !(previous.state === 'stale' && valid)) return { proceed: false, row }
       const storedId = previous ? key('reconciled-report', reportId) : reportId
 
-      const rowMetaForAuto = getTicketMeta(this.store, row.id)
-      if (rowMetaForAuto.autoReviewBatchId) {
-        const autoBatch = this.store.getDoc<ReviewBatchDoc>('review_batch', rowMetaForAuto.autoReviewBatchId)
-        if (autoBatch && autoBatch.requiredReviewerTicketIds.includes(row.id)) {
-          const seatResId = reviewResultDocId(autoBatch.batchKey, row.id, handle.assignmentId)
-          const existingRes = this.store.getDoc<ReviewResultDoc>('review_result', seatResId)
-          if (existingRes && !existingRes.stale) {
-            const incomingRv = report.reviewVerdict
-            const sameSummary = existingRes.summary === report.summary.trim()
-              || (incomingRv?.summary !== undefined && (
-                existingRes.summary === incomingRv.summary.trim()
-                || (existingRes.testsNote && existingRes.summary === `${incomingRv.summary.trim()}${incomingRv.summary.trim() ? '；' : ''}${existingRes.testsNote}`)
-              ))
-              || (existingRes.testsNote !== null && existingRes.testsNote !== undefined && existingRes.summary === `${report.summary.trim()}${report.summary.trim() ? '；' : ''}${existingRes.testsNote}`)
-            const incomingVerdict = incomingRv?.verdict
-            const samePayload = Boolean(incomingRv)
-              && incomingVerdict === existingRes.verdict
-              && (incomingRv?.batchId === undefined || incomingRv.batchId === existingRes.batchId)
-              && (incomingRv?.targetTicketId === undefined || incomingRv.targetTicketId.trim().toUpperCase() === existingRes.targetTicketId)
-              && (incomingRv?.targetArtifactDigest === undefined || incomingRv.targetArtifactDigest === existingRes.targetArtifactDigest)
-              && sameSummary
-              && JSON.stringify(incomingRv?.blocking ?? []) === JSON.stringify(existingRes.blocking)
-              && JSON.stringify(incomingRv?.nonBlocking ?? []) === JSON.stringify(existingRes.nonBlocking)
-              && JSON.stringify(incomingRv?.evidence ?? []) === JSON.stringify(existingRes.evidence)
-              && (!Array.isArray(incomingRv?.tests) || incomingRv.tests.length === existingRes.tests.length)
-            if (samePayload) {
-              return { proceed: false, row }
-            }
-            throw new Error(`Reviewer ${row.id} 已有生效复核结果，禁止用不同内容覆盖`)
-          }
-          if (!valid) {
-            if (!existingRes) {
-              this.store.saveDoc('review_result', seatResId, {
-                id: seatResId,
-                batchId: autoBatch.id,
-                batchKey: autoBatch.batchKey,
-                targetTicketId: autoBatch.targetTicketId,
-                targetAssignmentId: autoBatch.targetAssignmentId,
-                targetGeneration: autoBatch.targetGeneration,
-                requirementsVersion: autoBatch.requirementsVersion,
-                targetArtifactDigest: autoBatch.targetArtifactDigest,
-                reviewRound: autoBatch.reviewRound,
-                reviewerTicketId: row.id,
-                reviewerAssignmentId: handle.assignmentId,
-                reviewerGeneration: handle.generation,
-                verdict: report.reviewVerdict?.verdict ?? 'inconclusive',
-                summary: report.summary,
-                blocking: [],
-                nonBlocking: [],
-                evidence: [],
-                tests: [],
-                receivedAt: this.now(),
-                stale: true,
-                invalidReason: '迟到或旧执行记录复核回报，仅记录 stale',
-              } satisfies ReviewResultDoc)
-            }
-            this.saveReport({
-              id: storedId,
-              ticketId: row.id,
-              assignmentId: handle.assignmentId,
-              generation: report.generation,
-              threadId: effectiveThreadId,
-              turnId: effectiveTurnId,
-              requirementsVersion: report.requirementsVersion,
-              summary: report.summary,
-              accepted: false,
-              state: 'stale',
-              at: this.now(),
-            }, evidence)
-            return { proceed: false, row: this.requireTicket(row.id) }
-          }
-        }
-      }
-
       if (!valid) {
         this.saveReport({
           id: storedId,
@@ -6819,9 +6153,6 @@ export class Domain {
       evidence,
     }
     const ticketMeta = getTicketMeta(this.store, stillVerifying.id)
-    if (ticketMeta.autoReviewBatchId) {
-      return await this.finishAutoReviewReviewerVerification(stillVerifying, handle, ticketMeta, report, reportSource, adapters)
-    }
     let reviewSubmissionError: string | null = null
     if (report.accepted) {
       if (ticketMeta.reviewTargetTicketId) {
@@ -6835,8 +6166,6 @@ export class Domain {
           reviewSubmissionError = `工单 ${stillVerifying.id} 角色为 ${stillVerifying.role}，无权提交复核结论`
         } else if (!target || !targetMeta?.reviewRequired) {
           reviewSubmissionError = `复核目标 ${ticketMeta.reviewTargetTicketId} 不存在或未启用 reviewRequired`
-        } else if (targetMeta.autoReview) {
-          reviewSubmissionError = `目标工单 ${target.id} 已启用自动复核，外部 reviewTargetTicketId 不具备内部批次席位权限`
         } else if (!isNoWorkspace(target.workspaceDir) && target.workspaceDir !== stillVerifying.workspaceDir && target.repoCommonDir !== stillVerifying.repoCommonDir) {
           reviewSubmissionError = `Reviewer ${stillVerifying.id} 与目标 ${target.id} 工作区范围不一致`
         } else if (!report.reviewVerdict) {
@@ -6871,96 +6200,6 @@ export class Domain {
       } else if (report.reviewVerdict) {
         reviewSubmissionError = `工单 ${stillVerifying.id} 未绑定 reviewTargetTicketId，禁止提交未经授权的 reviewVerdict`
       }
-    }
-    if (report.accepted && ticketMeta.autoReview) {
-      const autoRes = await this.finishAutoReviewDeveloperVerification(stillVerifying, handle, ticketMeta, report, reportSource, ctx, adapters)
-      if (autoRes.handled) {
-        return autoRes.view
-      }
-      const failedGate = autoRes.failedGate
-      return this.store.atomic(() => {
-        const fresh = this.requireTicket(stillVerifying.id)
-        const currentHandle = this.store.getWorkerHandle(handle.assignmentId)
-        if (
-          fresh.status !== 'verifying'
-          || fresh.activeAssignmentId !== handle.assignmentId
-          || fresh.activeGeneration !== handle.generation
-          || fresh.requirementsVersion !== report.requirementsVersion
-          || fresh.stopTarget !== null
-          || this.isMigrationFrozen(fresh.id)
-          || !currentHandle
-        ) {
-          return this.view(fresh)
-        }
-        const at = this.now()
-        const mergedEvidence = [...evidence, ...(failedGate.evidence ?? [])]
-        const tree = this.store.getDoc<AllocatedWorktree>('worktree', fresh.id)
-        const finalSummary = [report.summary, failedGate.summary, tree ? '工作树 ' + tree.worktreePath + ' 分支 ' + tree.branchName : ''].filter(Boolean).join('\n')
-        const reportId = key(
-          'report',
-          currentHandle.assignmentId,
-          String(currentHandle.generation),
-          report.threadId ?? currentHandle.hostSessionId,
-          report.turnId ?? currentHandle.hostTurnId ?? '',
-          String(report.requirementsVersion),
-          finalSummary,
-          'false',
-        )
-        const missing = failedGate.missing?.length ? failedGate.missing : [failedGate.summary ?? '本地验收门禁未通过']
-        this.saveVerificationFinding(fresh.id, {
-          passed: false,
-          source: reportSource,
-          satisfied: failedGate.satisfied ?? [],
-          missing,
-          at,
-        })
-        if (failedGate.needsReconcile === true) {
-          return this.needsReconcile(fresh.id, finalSummary, currentHandle.assignmentId, currentHandle.generation)
-        }
-        this.saveReport({
-          id: reportId,
-          ticketId: fresh.id,
-          assignmentId: currentHandle.assignmentId,
-          generation: currentHandle.generation,
-          threadId: report.threadId ?? currentHandle.hostSessionId,
-          turnId: report.turnId ?? currentHandle.hostTurnId,
-          requirementsVersion: report.requirementsVersion,
-          summary: finalSummary,
-          accepted: false,
-          state: 'rejected',
-          at,
-        }, mergedEvidence)
-        this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'failed', finalSummary)
-        this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
-        const canAutoRetry = !trial && report.accepted && fresh.gateRetries < this.maxGateRetries
-        if (!canAutoRetry) this.finishAssessment(fresh, '')
-        if (fresh.accessMode === 'write' && canAutoRetry) {
-          this.store.markLeaseDirty(fresh.id, currentHandle.assignmentId, currentHandle.generation, true)
-        } else {
-          this.store.releaseLease(fresh.id, currentHandle.assignmentId)
-        }
-        const core = this.coreTicket(fresh)
-        if (!canAutoRetry && core.channels[0]) {
-          this.store.enqueueOutbox({
-            id: key('gate-failed-alert', fresh.id, currentHandle.assignmentId, String(currentHandle.generation)),
-            channel: core.channels[0],
-            kind: 'notice',
-            ticketId: fresh.id,
-            text: `[验收未通过] ${fresh.id}: ${missing.join('；')}`,
-          }, true)
-        }
-        this.store.updateTicketIndex({
-          ...fresh,
-          status: canAutoRetry ? 'queued' : 'failed',
-          gateRetries: fresh.gateRetries + 1,
-          waitReason: canAutoRetry ? `验收门禁未通过，已安排升代重试: ${finalSummary}` : `验收门禁未通过: ${finalSummary}`,
-          summary: bounded(finalSummary),
-          latestReportId: reportId,
-          checkpointAt: at,
-          updatedAt: at,
-        })
-        return this.view(this.requireTicket(fresh.id))
-      })
     }
     if (report.accepted && ticketMeta.reviewRequired) {
       const localGate = trial
@@ -7348,9 +6587,6 @@ export class Domain {
       if (!targetMeta.reviewRequired) {
         throw new Error(`工单 ${target.id} 未启用 reviewRequired`)
       }
-      if (targetMeta.autoReview) {
-        throw new Error(`工单 ${target.id} 已启用自动复核，禁止通过手动 recordReviewVerdict 替代自动批次裁决`)
-      }
       let recordedReviewerAssignmentId: string | null = null
       let recordedReviewerGeneration: number | undefined
       if (resolvedVerdict === 'approved' && !input.artifactDigest?.trim()) {
@@ -7441,9 +6677,6 @@ export class Domain {
     }
     return this.store.atomic(() => {
       const row = this.requireTicket(id)
-      if (getTicketMeta(this.store, row.id).autoReviewBatchId) {
-        throw new Error('自动复核 Reviewer 禁止通过只读漏报补收替代结构化复核回报')
-      }
       const handle = this.store.getWorkerHandle(row.activeAssignmentId)
       if (!handle || handle.accessMode !== 'live_read'
         || this.isMigrationFrozen(row.id)
@@ -7518,9 +6751,6 @@ export class Domain {
     }
     const prepared = this.store.atomic(() => {
       const row = this.requireTicket(id)
-      if (getTicketMeta(this.store, row.id).autoReviewBatchId) {
-        return { proceed: false as const, row, view: this.view(row) }
-      }
       const handle = this.store.getWorkerHandle(row.activeAssignmentId)
       if (!handle
         || this.isMigrationFrozen(row.id)
@@ -7555,8 +6785,6 @@ export class Domain {
 
   async resumeVerification(id: string, adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>) {
     const row = this.requireTicket(id)
-    const pendingAuto = this.store.getDoc<{ autoReviewBatchId?: string | null }>('pending_review', row.id)
-    if (pendingAuto?.autoReviewBatchId) return
     const handle = this.store.getWorkerHandle(row.activeAssignmentId)
     if (row.status !== 'verifying' || !handle || row.activeGeneration !== handle.generation) return
     const report = this.store.getDoc<ReportInput>('candidate_report', handle.assignmentId)
@@ -7592,16 +6820,7 @@ export class Domain {
       this.store.releaseLease(row.id, assignmentId)
       this.onGenerationEnded?.(assignmentId, generation)
       const core = this.coreTicket(row)
-      const revMeta = getTicketMeta(this.store, row.id)
-      if (revMeta.autoReviewBatchId) {
-        this.recordAutoReviewInvalidEventInTx(
-          revMeta.autoReviewBatchId,
-          row.id,
-          'abnormal',
-          `自动复核 Reviewer ${row.id} 执行失败: ${reason}`,
-        )
-      }
-      if (core.channels[0] && !revMeta.autoReviewBatchId) {
+      if (core.channels[0]) {
         this.store.enqueueOutbox({
           id: key('failed-alert', row.id, assignmentId, String(generation)),
           channel: core.channels[0],
@@ -7637,24 +6856,13 @@ export class Domain {
         waitReason: reason,
         updatedAt: this.now(),
       })
-      const revMeta = getTicketMeta(this.store, row.id)
-      if (revMeta.autoReviewBatchId) {
-        this.recordAutoReviewInvalidEventInTx(
-          revMeta.autoReviewBatchId,
-          row.id,
-          'abnormal',
-          `自动复核 Reviewer ${row.id} 进入 needs_reconcile: ${reason}`,
-        )
-      }
-      if (!revMeta.autoReviewBatchId) {
-        this.store.enqueueOutbox({
-          id: key('reconcile-alert', row.id, assignmentId, String(generation)),
-          channel: buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir),
-          kind: 'notice',
-          ticketId: row.id,
-          text: `工单 ${row.id} 需人工核对 (${reason})`,
-        }, true)
-      }
+      this.store.enqueueOutbox({
+        id: key('reconcile-alert', row.id, assignmentId, String(generation)),
+        channel: buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir),
+        kind: 'notice',
+        ticketId: row.id,
+        text: `工单 ${row.id} 需人工核对 (${reason})`,
+      }, true)
       return this.view(this.requireTicket(row.id))
     })
   }
@@ -8183,21 +7391,6 @@ export class Domain {
     if (leases.some(lease => lease.ticketId === row.id)) return
     const tree = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
     if (!tree) return
-    const hasAutoProtection = Boolean(this.store.getDoc('auto_review_protection', row.id))
-    const hasAutoBatch = this.store.listDocs<ReviewBatchDoc>('review_batch').some(e => e.value.targetTicketId === row.id)
-    const hasAutoAttention = this.store.listDocs<AutoReviewAttentionMetaDoc>('auto_review_attention_meta').some(e => e.value.targetTicketId === row.id)
-    if (hasAutoProtection || hasAutoBatch || hasAutoAttention) {
-      this.store.saveDoc('worktree_cleanup', row.id, {
-        removed: false,
-        preserved: true,
-        dirty: false,
-        reason: '工单存在自动复核保护、复核批次或人工处理现场，已保留工作树',
-        worktreePath: tree.worktreePath,
-        repoCommonDir: tree.repoCommonDir,
-        at: this.now(),
-      })
-      return
-    }
     const occupiedByOtherLease = leases.some(lease => this.isSameOrSubpath(lease.workspaceDir, tree.worktreePath))
     if (occupiedByOtherLease) {
       this.store.saveDoc('worktree_cleanup', row.id, {
@@ -8358,49 +7551,9 @@ export class Domain {
   private async prepareExecution(
     ctx: LaunchContext,
     row: TicketIndexRow,
-    adapter?: HostWorkerAdapter,
+    _adapter?: HostWorkerAdapter,
   ): Promise<LaunchContext> {
     const manager = this.workspaces
-    const meta = getTicketMeta(this.store, row.id)
-    if (meta.autoReviewBatchId) {
-      if (row.role !== 'reviewer' || ctx.accessMode !== 'live_read') {
-        throw new Error(`自动复核 Reviewer ${row.id} 必须以 live_read 只读模式运行`)
-      }
-      const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', meta.autoReviewBatchId)
-      if (!batch || batch.status !== 'collecting') {
-        throw new Error(`自动复核批次 ${meta.autoReviewBatchId} 已失效或已裁决，取消启动`)
-      }
-      if (adapter && adapter.capabilities?.canEnforceReadOnly !== true) {
-        const msg = `宿主执行端 ${adapter.adapter} 未显式声明只读隔离能力 (canEnforceReadOnly=true)，拒绝启动自动复核 Reviewer ${row.id}`
-        this.recordAutoReviewInvalidEvent(batch.id, row.id, 'worktree_invalid', msg)
-        throw new Error(msg)
-      }
-      const boundWorktree = this.resolveBoundAutoReviewWorktreePath(row, meta)
-      const ownerTree = this.store.getDoc<AllocatedWorktree>('worktree', batch.targetTicketId) ?? null
-      if (!manager || !boundWorktree || !meta.autoReviewTargetRepoCommonDir || !meta.autoReviewBaseCommit || !meta.autoReviewVerifiedCommit) {
-        this.recordAutoReviewInvalidEvent(batch.id, row.id, 'worktree_invalid', `Reviewer ${row.id} 缺少完整只读工作树绑定，拒绝启动`)
-        throw new Error(`自动复核 Reviewer ${row.id} 缺少完整工作树绑定`)
-      }
-      try {
-        const identity = inspectVerifiedWorktreeIdentity({
-          worktreesRootDir: manager.paths.worktreeDir,
-          worktreePath: boundWorktree,
-          expectedRepoCommonDir: meta.autoReviewTargetRepoCommonDir,
-          expectedBranchName: batch.branchName,
-          expectedBaseCommit: meta.autoReviewBaseCommit,
-          expectedVerifiedCommit: meta.autoReviewVerifiedCommit,
-          expectedDev: meta.autoReviewWorktreeDev ?? batch.worktreeDev,
-          expectedIno: meta.autoReviewWorktreeIno ?? batch.worktreeIno,
-          expectedOwnerWorktree: ownerTree,
-          requireClean: true,
-        })
-        return { ...ctx, repoCommonDir: identity.repoCommonDir, workspaceDir: identity.worktreePath }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        this.recordAutoReviewInvalidEvent(batch.id, row.id, 'worktree_invalid', `启动前只读工作树校验失败: ${msg}`)
-        throw new Error(`只读工作树校验失败: ${msg}`)
-      }
-    }
     if (manager && row.role === 'reviewer' && this.getEventRecord(row.eventId)?.source === 'event') {
       const base = await manager.trialBase(row.workspaceDir, this.settings.verification).catch(() => undefined)
       if (base) this.store.saveDoc('review_base', ctx.launchAttemptId, base)
@@ -8415,16 +7568,28 @@ export class Domain {
       if (current.status !== 'launching' || current.launchAttemptId !== ctx.launchAttemptId) throw new Error('试修已撤回')
     }
     if (!manager || isNoWorkspace(row.workspaceDir) || ctx.accessMode !== 'write') return ctx
-    const otherWrites = this.store.listTicketIndices().filter(other =>
-      other.id !== row.id && other.accessMode === 'write' &&
-      (other.status === 'queued' || this.ticketHoldsSlot(other)))
-      .map(({workspaceDir,repoCommonDir}) => ({workspaceDir,repoCommonDir}))
+    const rawIsolateMode = this.resolveIsolateWorktreeMode(row)
+    const hasPendingVirtualLease = this.store.listLeases().some(
+      lease => lease.ticketId === row.id && lease.workspaceDir === `sa:worktree-pending:${row.id}`,
+    )
+    const isolateMode = (
+      hasPendingVirtualLease
+      && rawIsolateMode !== 'never'
+      && manager.inspectWorkspace(row.workspaceDir).isGitRepo
+    )
+      ? 'always'
+      : rawIsolateMode
+    const otherOccupations = this.findRepoOccupations(row)
     const existing = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
     this.store.saveDoc('prepare_workspace_started', ctx.launchAttemptId, true)
     const {tree, workspaceDir, repoCommonDir} = await manager.prepareWrite({
-      workspaceDir:row.workspaceDir, ticketId:row.id, generation:ctx.generation, isolate:row.isolateWorktree,
+      workspaceDir: row.workspaceDir,
+      ticketId: row.id,
+      generation: ctx.generation,
+      isolateMode,
       requireCleanBase: Boolean(trial),
-      ...(existing ? {existing} : {}), otherWrites,
+      ...(existing ? { existing } : {}),
+      otherOccupations,
     })
     if (trial) {
       if (!tree) throw new Error('缺少隔离试修工作树')
@@ -8434,12 +7599,37 @@ export class Domain {
     this.store.atomic(() => {
       const current = this.requireTicket(row.id)
       if (current.launchAttemptId !== ctx.launchAttemptId || current.status !== 'launching') throw new Error('工单已变更')
+      if (!tree) {
+        const overlapsWorkspace = (otherDir: string) =>
+          !otherDir.startsWith('sa:worktree-pending:')
+          && (this.isSameOrSubpath(otherDir, workspaceDir) || this.isSameOrSubpath(workspaceDir, otherDir))
+        const overlappingLease = this.store.listLeases().find(
+          lease => lease.ticketId !== row.id && overlapsWorkspace(lease.workspaceDir),
+        )
+        if (overlappingLease) {
+          throw new Error(`回退原工作目录失败：目录 ${workspaceDir} 已被工单 ${overlappingLease.ticketId} 租约占用`)
+        }
+        for (const parentRow of this.store.listTicketIndices({ status: 'verifying' })) {
+          if (parentRow.id === row.id) continue
+          const join = this.store.getDoc<{ workspaceDir?: string; workspaceProtected?: boolean }>('parent_join', parentRow.id)
+          if (join?.workspaceProtected && join.workspaceDir && overlapsWorkspace(join.workspaceDir) && !isDescendantOf(this.store, row.id, parentRow.id)) {
+            throw new Error(`回退原工作目录失败：目录 ${workspaceDir} 受父工单 ${parentRow.id} 汇聚保护`)
+          }
+          const pendingReview = this.store.getDoc<{ workspaceDir?: string; workspaceProtected?: boolean }>('pending_review', parentRow.id)
+          if (pendingReview?.workspaceProtected && pendingReview.workspaceDir && overlapsWorkspace(pendingReview.workspaceDir)) {
+            throw new Error(`回退原工作目录失败：目录 ${workspaceDir} 受工单 ${parentRow.id} 复核保护`)
+          }
+        }
+      }
       if (tree) this.store.saveDoc('worktree', row.id, tree)
-      this.store.updateTicketIndex({...current, repoCommonDir})
+      this.store.updateTicketIndex({
+        ...current,
+        repoCommonDir,
+        ...(tree ? { isolateWorktree: true } : {}),
+      })
       this.store.releaseLease(row.id, ctx.assignmentId)
       this.store.acquireLease({workspaceDir, repoCommonDir, ticketId: row.id,
         assignmentId:ctx.assignmentId, generation:ctx.generation, mode:ctx.accessMode, dirty:false, acquiredAt:this.now()})
-      this.store.deleteDoc('auto_review_protection', row.id)
     })
     return {...ctx, repoCommonDir, workspaceDir, instructions: tree
       ? ctx.instructions + '\n只在隔离目录 ' + workspaceDir + ' 工作。分支 ' + tree.branchName + '。'
@@ -8472,22 +7662,6 @@ export class Domain {
     if (this.store.threads.active().some(t => t.pending.length > 0 || t.evaluating !== undefined)) return true
     if (this.store.listEffects('delivery').length > 0) return true
     if (this.listReadyWaitingParents().length > 0) return true
-    const nowMs = this.clockMs()
-    for (const entry of this.store.listDocs<ReviewBatchDoc>('review_batch')) {
-      const b = entry.value
-      if (b.status !== 'collecting') continue
-      const parent = this.store.getTicketIndex(b.targetTicketId)
-      if (!parent || TERMINAL_STATUSES.has(parent.status) || parent.status === 'paused' || this.isMigrationFrozen(parent.id)) continue
-      if (nowMs >= Date.parse(b.deadlineAt)) return true
-      if (Object.keys(b.validResultsByReviewer).length >= b.requiredReviewerTicketIds.length || b.invalidEvents.length > 0) return true
-    }
-    for (const entry of this.store.listDocs<ReviewSettlementDoc>('review_settlement')) {
-      const s = entry.value
-      if (s.status === 'done') continue
-      const parent = this.store.getTicketIndex(s.targetTicketId)
-      if (!parent || parent.status === 'paused' || this.isMigrationFrozen(parent.id)) continue
-      return true
-    }
     return this.store.listTicketIndices().some(t =>
       (t.status === 'queued' && !this.isRateLimited(t))
       || t.status === 'pause_requested'
@@ -8858,14 +8032,12 @@ export class Domain {
   }
 
   async dispatchTick(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
-    await this.processAutoReviewWork(adapters)
     const launches = await this.dispatchLaunches(adapters)
     const deliveries = await this.dispatchDeliveries(adapters)
     const controls = await this.dispatchStops(adapters)
     for (const parentId of this.listReadyWaitingParents()) {
       await this.resumeVerification(parentId, adapters).catch(() => {})
     }
-    await this.processAutoReviewWork(adapters)
     return {
       launched: launches.launched,
       delivered: deliveries.delivered,
@@ -8990,14 +8162,6 @@ export class Domain {
         return !!(thread.subscriptions.length || timeline.length) &&
           thread.subscriptions.every(ticket) && timeline.every(trigger)
       }
-      case 'review-snapshot':
-        return ticket(this.store.getDoc<ReviewInputSnapshot>('review_snapshot', `review-snapshot:${id}`)?.targetTicketId)
-      case 'review-batch':
-        return ticket(this.store.getDoc<ReviewBatchDoc>('review_batch', `review-batch:${id}`)?.targetTicketId)
-      case 'review-result':
-        return ticket(this.store.getDoc<ReviewResultDoc>('review_result', `review-result:${id}`)?.targetTicketId)
-      case 'review-settlement':
-        return ticket(this.store.getDoc<ReviewSettlementDoc>('review_settlement', `review-settlement:${id}`)?.targetTicketId)
       default: return false
     }
   }
@@ -9245,46 +8409,6 @@ export class Domain {
         items = audit ? [{ kind: 'delivery', ref: `delivery:${id}`, ...audit }] : undefined
         break
       }
-      case 'review-snapshot': {
-        const snap = this.store.getDoc<ReviewInputSnapshot>('review_snapshot', `review-snapshot:${id}`)
-        if (snap) {
-          items = snap.diffPages.map((page, idx) => ({
-            kind: 'review_snapshot_page',
-            ref: `review-snapshot:${id}`,
-            page: idx + 1,
-            totalPages: snap.diffPages.length,
-            batchKey: snap.batchKey,
-            targetTicketId: snap.targetTicketId,
-            targetGeneration: snap.targetGeneration,
-            requirementsVersion: snap.requirementsVersion,
-            targetArtifactDigest: snap.targetArtifactDigest,
-            baseCommit: snap.baseCommit,
-            verifiedCommit: snap.verifiedCommit,
-            files: snap.files,
-            workspaceInspection: snap.workspaceInspection,
-            testsConfigured: snap.testsConfigured,
-            tests: snap.tests,
-            sourceRefs: snap.sourceRefs,
-            unifiedDiffPage: page,
-          }))
-        }
-        break
-      }
-      case 'review-batch': {
-        const b = this.store.getDoc<ReviewBatchDoc>('review_batch', `review-batch:${id}`)
-        items = b ? [{ kind: 'review_batch', ref: `review-batch:${id}`, ...b }] : undefined
-        break
-      }
-      case 'review-result': {
-        const r = this.store.getDoc<ReviewResultDoc>('review_result', `review-result:${id}`)
-        items = r ? [{ kind: 'review_result', ref: `review-result:${id}`, ...r }] : undefined
-        break
-      }
-      case 'review-settlement': {
-        const s = this.store.getDoc<ReviewSettlementDoc>('review_settlement', `review-settlement:${id}`)
-        items = s ? [{ kind: 'review_settlement', ref: `review-settlement:${id}`, ...s }] : undefined
-        break
-      }
       default: return undefined
     }
     if (!items) return undefined
@@ -9293,2374 +8417,6 @@ export class Domain {
       items: items.slice(offset, offset + limit),
       nextOffset: offset + limit < items.length ? offset + limit : null,
     }
-  }
-
-  readForWorker(
-    workerTicketId: string,
-    ref: string,
-    options: { offset?: number; limit?: number; assignmentId?: string; generation?: number } = {},
-  ): ReadPage {
-    const workerRow = this.requireTicket(workerTicketId)
-    if (
-      (options.assignmentId !== undefined && workerRow.activeAssignmentId !== options.assignmentId)
-      || (options.generation !== undefined && workerRow.activeGeneration !== options.generation)
-    ) {
-      throw new Error(`工单 ${workerRow.id} 的当前执行身份已变化，拒绝读取盲审快照`)
-    }
-    const meta = getTicketMeta(this.store, workerRow.id)
-    if (!meta.autoReviewBatchId) {
-      throw new Error(`工单 ${workerRow.id} 无权通过盲审快照接口读取引用 ${ref}`)
-    }
-    const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', meta.autoReviewBatchId)
-    if (!batch || !batch.requiredReviewerTicketIds.includes(workerRow.id)) {
-      throw new Error(`工单 ${workerRow.id} 不属于有效自动复核批次`)
-    }
-    const expectedRef = reviewSnapshotDocId(batch.batchKey)
-    if (ref.trim() !== expectedRef) {
-      throw new Error(`自动复核盲审隔离：禁止读取非本快照引用 (${ref})`)
-    }
-    if (this.workspaces) {
-      const ownerTree = this.store.getDoc<AllocatedWorktree>('worktree', batch.targetTicketId) ?? null
-      inspectVerifiedWorktreeIdentity({
-        worktreesRootDir: this.workspaces.paths.worktreeDir,
-        worktreePath: batch.targetWorktreePath,
-        expectedRepoCommonDir: batch.targetRepoCommonDir,
-        expectedBranchName: batch.branchName,
-        expectedBaseCommit: batch.baseCommit,
-        expectedVerifiedCommit: batch.verifiedCommit,
-        expectedDev: batch.worktreeDev,
-        expectedIno: batch.worktreeIno,
-        expectedOwnerWorktree: ownerTree,
-        requireClean: true,
-      })
-    }
-    const page = this.read(expectedRef, options)
-    if (!page) throw new Error(`找不到盲审快照 ${expectedRef}`)
-    const assignmentKey = `${batch.id}:${workerRow.id}:${workerRow.activeAssignmentId ?? 'none'}`
-    const prevRead = this.store.getDoc<{ readonly pages: readonly number[] }>('review_snapshot_reads', assignmentKey)
-    const nextPages = new Set<number>(prevRead?.pages ?? [])
-    for (const item of page.items) {
-      const p = (item as { page?: unknown }).page
-      if (typeof p === 'number' && Number.isSafeInteger(p) && p >= 1) {
-        nextPages.add(p)
-      }
-    }
-    this.store.saveDoc('review_snapshot_reads', assignmentKey, {
-      pages: [...nextPages].sort((a, b) => a - b),
-      updatedAt: this.now(),
-    })
-    return page
-  }
-
-  private hasInFlightAutoReviewRemoteDelivery(ticketId: string): boolean {
-    return this.store.listDocs<ReviewSettlementDoc>('review_settlement').some(e =>
-      e.value.targetTicketId === ticketId
-      && e.value.actionType === 'deliver'
-      && Boolean(e.value.remoteIntent)
-      && e.value.status === 'in_flight',
-    )
-  }
-
-  private hasUnresolvedAutoReviewRemoteDelivery(ticketId: string): boolean {
-    const hasSettlementBlock = this.store.listDocs<ReviewSettlementDoc>('review_settlement').some(e =>
-      e.value.targetTicketId === ticketId
-      && e.value.actionType === 'deliver'
-      && Boolean(e.value.remoteIntent)
-      && (e.value.status === 'in_flight' || (e.value.status === 'done' && Boolean(e.value.blockedReason))),
-    )
-    if (hasSettlementBlock) return true
-    const pendingUnknownAtt = this.store.listDocs<AutoReviewAttentionMetaDoc>('auto_review_attention_meta').some(e => {
-      if (e.value.targetTicketId !== ticketId || e.value.reasonCode !== 'delivery_unknown') return false
-      const att = this.store.getAttention(e.value.attentionId)
-      return !att || att.status === 'pending'
-    })
-    return pendingUnknownAtt
-  }
-
-  private hasActiveAutoReviewReaders(targetTicketId: string): boolean {
-    const batches = this.store.listDocs<ReviewBatchDoc>('review_batch')
-      .map(e => e.value)
-      .filter(b => b.targetTicketId === targetTicketId)
-    for (const b of batches) {
-      for (const rid of b.requiredReviewerTicketIds) {
-        const revRow = this.store.getTicketIndex(rid)
-        if (!revRow) continue
-        if (!TERMINAL_STATUSES.has(revRow.status) || Boolean(this.activeHandle(revRow))) return true
-      }
-    }
-    return false
-  }
-
-  private maybeClearAutoReviewProtectionForCancelledParent(parentId: string): void {
-    const parentRow = this.store.getTicketIndex(parentId)
-    if (!parentRow || parentRow.status !== 'cancelled') return
-    if (this.hasActiveAutoReviewReaders(parentId) || this.hasUnresolvedAutoReviewRemoteDelivery(parentId)) return
-    this.store.deleteDoc('auto_review_protection', parentId)
-  }
-
-  private resolveAvailableAutoReviewPools(
-    targetRow: TicketIndexRow,
-    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
-  ): ExecutionPoolKey[] {
-    const core = this.coreTicket(targetRow)
-    if (!this.policy.revalidate(core.mandate)) {
-      return []
-    }
-    const hasRealAdapter = Object.keys(adapters).some(kind => kind !== 'memory' && Boolean(adapters[kind as WorkerHandle['adapter']]))
-    const pools: ExecutionPoolKey[] = []
-    for (const rawPool of Object.keys(this.settings.pools)) {
-      if (rawPool !== 'agy-cli' && rawPool !== 'codex-cli') continue
-      const poolCfg = this.settings.pools[rawPool]
-      if (!poolCfg || poolCfg.maxWorkers <= 0) continue
-      const adapterKind = poolCfg.adapter
-      if (adapterKind === 'agy-app') continue
-      const available = hasRealAdapter
-        ? Boolean(adapters[adapterKind])
-        : Boolean(adapters[adapterKind] ?? adapters.memory)
-      if (available) {
-        pools.push(rawPool)
-      }
-    }
-    return pools
-  }
-
-  private collectBlockingHistoryForTarget(targetTicketId: string, requirementsVersion: number): {
-    readonly reviewRound: number
-    readonly items: readonly AutoReviewFindingItem[]
-  }[] {
-    const batches = this.store
-      .listDocs<ReviewBatchDoc>('review_batch')
-      .map(d => d.value)
-      .filter(b => b.targetTicketId === targetTicketId && b.requirementsVersion === requirementsVersion)
-      .sort((a, b) => a.reviewRound - b.reviewRound)
-    const history: { readonly reviewRound: number; readonly items: readonly AutoReviewFindingItem[] }[] = []
-    for (const b of batches) {
-      const roundItems: AutoReviewFindingItem[] = []
-      for (const resId of Object.values(b.validResultsByReviewer)) {
-        const res = this.store.getDoc<ReviewResultDoc>('review_result', resId)
-        if (res && !res.stale && res.blocking.length > 0) {
-          roundItems.push(...res.blocking)
-        }
-      }
-      if (roundItems.length > 0) {
-        history.push({ reviewRound: b.reviewRound, items: roundItems })
-      }
-    }
-    return history
-  }
-
-  private getPreviousRoundContext(batch: ReviewBatchDoc): {
-    readonly findings: readonly AutoReviewFindingItem[]
-    readonly verifiedCommit: string
-    readonly baseCommit: string
-    readonly diffHunks: Readonly<Record<string, readonly DiffHunkRange[]>>
-  } | null {
-    if (batch.reviewRound <= 1) return null
-    const prevBatch = this.store
-      .listDocs<ReviewBatchDoc>('review_batch')
-      .map(d => d.value)
-      .filter(b =>
-        b.targetTicketId === batch.targetTicketId
-        && b.requirementsVersion === batch.requirementsVersion
-        && b.reviewRound === batch.reviewRound - 1)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
-    if (!prevBatch) return null
-    const findings: AutoReviewFindingItem[] = []
-    for (const resId of Object.values(prevBatch.validResultsByReviewer)) {
-      const res = this.store.getDoc<ReviewResultDoc>('review_result', resId)
-      if (res && !res.stale && res.blocking.length > 0) {
-        findings.push(...res.blocking)
-      }
-    }
-    if (findings.length === 0) return null
-    const prevSnapshot = this.store.getDoc<ReviewInputSnapshot>('review_snapshot', prevBatch.snapshotId)
-    return {
-      findings,
-      verifiedCommit: prevBatch.verifiedCommit,
-      baseCommit: prevBatch.baseCommit,
-      diffHunks: prevSnapshot?.diffHunks ?? {},
-    }
-  }
-
-  private prefetchCrossRoundForBatch(batch: ReviewBatchDoc, rawVerdict?: ReportInput['reviewVerdict'] | null): ReviewGitPrefetch | undefined {
-    const snapshot = this.store.getDoc<ReviewInputSnapshot>('review_snapshot', batch.snapshotId)
-    if (!snapshot) return undefined
-    const existingBlockingPaths: string[] = []
-    for (const resId of Object.values(batch.validResultsByReviewer)) {
-      const doc = this.store.getDoc<ReviewResultDoc>('review_result', resId)
-      if (!doc || doc.stale || doc.invalidReason) continue
-      for (const f of doc.blocking) {
-        const colon = f.anchor.indexOf(':')
-        existingBlockingPaths.push(colon > 0 ? f.anchor.slice(0, colon) : f.anchor)
-      }
-    }
-    return prefetchAutoReviewGitData({
-      rawVerdict: rawVerdict ?? null,
-      snapshot,
-      previousRound: this.getPreviousRoundContext(batch),
-      existingBlockingPaths,
-      worktreePath: batch.targetWorktreePath,
-    })
-  }
-
-  private persistAutoReviewAttentionInTx(input: {
-    readonly target: TicketIndexRow
-    readonly batch: ReviewBatchDoc
-    readonly settlementId: string
-    readonly reasonCode: AutoReviewAttentionReasonCode
-    readonly reason: string
-  }): string {
-    const at = this.now()
-    const attId = autoReviewAttentionId(input.batch.batchKey)
-    const existingAtt = this.store.getAttention(attId)
-    const existingMeta = this.store.getDoc<AutoReviewAttentionMetaDoc>('auto_review_attention_meta', attId)
-    const evidenceRefs = new Set<string>(existingMeta?.evidenceRefs ?? [input.batch.snapshotId, input.batch.id])
-    for (const resId of Object.values(input.batch.validResultsByReviewer)) {
-      evidenceRefs.add(resId)
-    }
-    const snapshot = this.store.getDoc<ReviewInputSnapshot>('review_snapshot', input.batch.snapshotId)
-    const testRefs = snapshot
-      ? snapshot.tests.map((_t, idx) => `test:${idx}`)
-      : (existingMeta?.testRefs ?? [])
-    const blockingHistory = this.collectBlockingHistoryForTarget(input.target.id, input.batch.requirementsVersion)
-    const metaDoc: AutoReviewAttentionMetaDoc = {
-      attentionId: attId,
-      batchId: input.batch.id,
-      batchKey: input.batch.batchKey,
-      settlementId: input.settlementId,
-      targetTicketId: input.target.id,
-      targetAssignmentId: input.batch.targetAssignmentId,
-      targetGeneration: input.batch.targetGeneration,
-      requirementsVersion: input.batch.requirementsVersion,
-      reviewRound: input.batch.reviewRound,
-      reworksUsed: input.batch.reworksUsed,
-      maxReworkRounds: input.batch.maxReworkRounds,
-      reasonCode: existingMeta?.reasonCode ?? input.reasonCode,
-      reason: existingMeta?.reason ?? input.reason,
-      targetWorktreePath: input.batch.targetWorktreePath,
-      targetRepoCommonDir: input.batch.targetRepoCommonDir,
-      branchName: input.batch.branchName,
-      baseCommit: input.batch.baseCommit,
-      verifiedCommit: input.batch.verifiedCommit,
-      worktreeDev: input.batch.worktreeDev,
-      worktreeIno: input.batch.worktreeIno,
-      workspaceProtected: true,
-      evidenceRefs: [...evidenceRefs],
-      blockingHistory,
-      testRefs: [...testRefs],
-      createdAt: existingMeta?.createdAt ?? at,
-      updatedAt: at,
-    }
-    this.store.saveDoc('auto_review_attention_meta', attId, metaDoc)
-    this.store.saveDoc('auto_review_protection', input.target.id, {
-      workspaceDir: input.batch.targetWorktreePath,
-      batchId: null,
-      reason: `自动复核人工处理保护 (${metaDoc.reasonCode})`,
-      protectedAt: at,
-    })
-    const promptText = [
-      `[自动复核需人工决定:${metaDoc.reasonCode}] 工单 ${input.target.id}（v${input.batch.requirementsVersion}，第 ${input.batch.reviewRound} 轮，已用返修 ${input.batch.reworksUsed}/${input.batch.maxReworkRounds}）`,
-      `原因：${metaDoc.reason}`,
-      `提交差异：${input.batch.baseCommit.slice(0, 12)}..${input.batch.verifiedCommit.slice(0, 12)}（快照 ${input.batch.snapshotId}）`,
-      `测试引用：${testRefs.length > 0 ? testRefs.join(', ') : '未配置验收命令，未运行项目测试'}`,
-      `历史阻塞轮次：${blockingHistory.length}`,
-      '请选择：暂缓（defer=true）、拒绝保持暂停（allow=false），或批准并附带有效补充要求（allow=true + reply）。',
-    ].join('\n')
-    if (!existingAtt) {
-      this.store.saveAttention({
-        id: attId,
-        coreAttentionId: null,
-        ticketId: input.target.id,
-        assignmentId: input.batch.targetAssignmentId,
-        generation: input.batch.targetGeneration,
-        kind: 'approval',
-        prompt: promptText,
-        options: ['approve_with_reply', 'reject_keep_paused', 'defer'],
-        status: 'pending',
-        response: null,
-        createdAt: at,
-        resolvedAt: null,
-        expiresAt: null,
-      })
-      const core = this.coreTicket(input.target)
-      if (core.channels[0]) {
-        this.store.enqueueOutbox({
-          id: key('auto-review-attention-notice', input.batch.batchKey),
-          channel: core.channels[0],
-          kind: 'notice',
-          ticketId: input.target.id,
-          text: promptText,
-        }, true)
-      }
-    } else if (existingAtt.status === 'pending') {
-      this.store.saveAttention({
-        ...existingAtt,
-        prompt: promptText,
-      })
-    }
-    this.store.updateTicketIndex({
-      ...input.target,
-      status: 'paused',
-      stopTarget: null,
-      waitReason: `自动复核停驻等待人工决定 (${metaDoc.reasonCode}): ${metaDoc.reason}`,
-      updatedAt: at,
-    })
-    return attId
-  }
-
-  private async finishAutoReviewDeveloperVerification(
-    stillVerifying: TicketIndexRow,
-    handle: WorkerHandleRow,
-    ticketMeta: TicketSchedulingMeta,
-    report: ReportInput,
-    reportSource: 'report' | 'missed_recovery' | 'resume_verification',
-    ctx: LandingGateContext,
-    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
-  ): Promise<{ readonly handled: true; readonly view: TicketView } | { readonly handled: false; readonly failedGate: LandingGateResult }> {
-    const tree = this.store.getDoc<AllocatedWorktree>('worktree', stillVerifying.id)
-    if (!tree || !tree.baseCommit || !this.workspaces) {
-      const reason = '自动复核开发工单缺少受管隔离工作树或不可变 baseCommit，禁止进入复核'
-      return { handled: false, failedGate: { passed: false, summary: reason, missing: [reason] } }
-    }
-
-    const frozenVerifyKey = `${stillVerifying.id}:${handle.assignmentId}:${handle.generation}`
-    const persistedFrozen = this.store.getDoc<{ readonly commands: readonly (readonly string[])[] }>(
-      'auto_review_verify_commands',
-      frozenVerifyKey,
-    )
-    let expectedVerifyCommands: readonly (readonly string[])[]
-    if (persistedFrozen) {
-      expectedVerifyCommands = persistedFrozen.commands.map(cmd => [...cmd])
-    } else {
-      try {
-        const originalInsp = this.workspaces.inspectWorkspace(stillVerifying.workspaceDir)
-        const actualInsp = this.workspaces.inspectWorkspace(ctx.workspaceDir)
-        expectedVerifyCommands = resolveVerificationCommands(
-          { verification: this.settings.verification },
-          originalInsp,
-          actualInsp,
-        )
-        this.store.saveDoc('auto_review_verify_commands', frozenVerifyKey, {
-          commands: expectedVerifyCommands.map(cmd => [...cmd]),
-          frozenAt: this.now(),
-        })
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err)
-        return { handled: false, failedGate: { passed: false, summary: reason, missing: [reason] } }
-      }
-    }
-
-    const localGate = await this.landingGate({
-      ...ctx,
-      repoCommonDir: tree.repoCommonDir,
-      skipRemoteDelivery: true,
-      requireCleanWorktree: true,
-      baseCommit: tree.baseCommit,
-      expectedVerifyCommands,
-    })
-    if (!localGate.passed) {
-      return { handled: false, failedGate: localGate }
-    }
-
-    const reworksUsed = ticketMeta.autoReviewReworksUsed ?? 0
-    const reviewRound = reworksUsed + 1
-    const batchKey = buildAutoReviewBatchKey(stillVerifying.id, handle.generation, reviewRound)
-    const reviewerCount = ticketMeta.reviewerCount ?? 2
-    const maxReworkRounds = ticketMeta.maxReworkRounds ?? 3
-
-    let identity: ReturnType<typeof inspectVerifiedWorktreeIdentity> | null = null
-    let snapshot: ReviewInputSnapshot | null = null
-    let worktreeInvalidReason: string | null = null
-    try {
-      const checkedIdentity = inspectVerifiedWorktreeIdentity({
-        worktreesRootDir: this.workspaces.paths.worktreeDir,
-        worktreePath: tree.worktreePath,
-        expectedRepoCommonDir: tree.repoCommonDir,
-        expectedBranchName: tree.branchName,
-        expectedBaseCommit: tree.baseCommit,
-        expectedVerifiedCommit: localGate.verifiedCommit,
-        expectedOwnerWorktree: tree,
-        requireClean: true,
-      })
-      const reqItems = this.resolveRequirementsWithText(stillVerifying.id)
-      const userGoal = reqItems[0]?.text ?? stillVerifying.title
-      const followRequirements = reqItems.slice(1).map(item => item.text)
-      const testsConfigured = localGate.testsConfigured ?? (expectedVerifyCommands.length > 0)
-      const testsFromGate: AutoReviewTestRecord[] = localGate.verifyCommands
-        ? localGate.verifyCommands.map(c => ({
-            command: [...c.command],
-            cwd: c.cwd,
-            exitCode: c.exitCode,
-            stdout: c.stdout,
-            stderr: c.stderr,
-            truncated: c.truncated,
-          }))
-        : (localGate.evidence ?? [])
-            .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object' && (e as Record<string, unknown>).kind === 'verify_command'))
-            .map(e => ({
-              command: Array.isArray(e.command) ? e.command.map(String) : [],
-              cwd: typeof e.cwd === 'string' ? e.cwd : checkedIdentity.worktreePath,
-              exitCode: typeof e.exitCode === 'number' ? e.exitCode : 0,
-              stdout: typeof e.stdout === 'string' ? e.stdout : '',
-              stderr: typeof e.stderr === 'string' ? e.stderr : '',
-              truncated: e.truncated === true,
-            }))
-      const collectedSnapshot = collectReviewInputSnapshot({
-        batchKey,
-        userGoal,
-        followRequirements,
-        targetTicketId: stillVerifying.id,
-        targetGeneration: handle.generation,
-        requirementsVersion: report.requirementsVersion,
-        identity: checkedIdentity,
-        testsConfigured,
-        expectedVerifyCommands,
-        tests: testsFromGate,
-      })
-      const postOwnerTree = this.store.getDoc<AllocatedWorktree>('worktree', stillVerifying.id) ?? null
-      inspectVerifiedWorktreeIdentity({
-        worktreesRootDir: this.workspaces.paths.worktreeDir,
-        worktreePath: tree.worktreePath,
-        expectedRepoCommonDir: tree.repoCommonDir,
-        expectedBranchName: tree.branchName,
-        expectedBaseCommit: tree.baseCommit,
-        expectedVerifiedCommit: checkedIdentity.verifiedCommit,
-        expectedDev: checkedIdentity.dev,
-        expectedIno: checkedIdentity.ino,
-        expectedOwnerWorktree: postOwnerTree,
-        requireClean: true,
-      })
-      identity = checkedIdentity
-      snapshot = collectedSnapshot
-    } catch (err) {
-      worktreeInvalidReason = err instanceof Error ? err.message : String(err)
-      identity = null
-      snapshot = null
-    }
-
-    const availablePools = this.resolveAvailableAutoReviewPools(stillVerifying, adapters)
-    const parentExecPool = resolveEffectiveExecutionPool(stillVerifying.poolKey)
-    const poolAlloc = allocateAutoReviewPools({
-      parentPool: parentExecPool,
-      reviewerCount,
-      availablePools,
-    })
-
-    const hasWorkspaceInspection = Boolean(
-      localGate.workspaceInspection
-      || (localGate.evidence ?? []).some(e => e && typeof e === 'object' && (e as Record<string, unknown>).kind === 'workspace_inspection'),
-    )
-    const missingConfiguredTests = Boolean(
-      snapshot
-      && snapshot.testsConfigured
-      && snapshot.tests.length !== snapshot.expectedVerifyCommands.length,
-    )
-
-    this.ensureAutoReviewBatch({
-      ticketId: stillVerifying.id,
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-      requirementsVersion: report.requirementsVersion,
-      reviewRound,
-      reworksUsed,
-      maxReworkRounds,
-      reviewerCount,
-      reportSource,
-      tree,
-      identity,
-      snapshot,
-      poolAlloc,
-      worktreeInvalidReason,
-      missingEvidenceReason: !hasWorkspaceInspection
-        ? '候选缺少 workspace_inspection 证据，禁止进入交付'
-        : missingConfiguredTests
-          ? '已配置验收命令但缺少完整命令执行证据，禁止降级为未配置'
-          : null,
-      satisfied: localGate.satisfied ?? ['本地验收通过'],
-    })
-
-    return { handled: true, view: this.view(this.requireTicket(stillVerifying.id)) }
-  }
-
-  private ensureAutoReviewBatch(input: {
-    readonly ticketId: string
-    readonly assignmentId: string
-    readonly generation: number
-    readonly requirementsVersion: number
-    readonly reviewRound: number
-    readonly reworksUsed: number
-    readonly maxReworkRounds: number
-    readonly reviewerCount: number
-    readonly reportSource: 'report' | 'missed_recovery' | 'resume_verification'
-    readonly tree: AllocatedWorktree
-    readonly identity: ReturnType<typeof inspectVerifiedWorktreeIdentity> | null
-    readonly snapshot: ReviewInputSnapshot | null
-    readonly poolAlloc: ReturnType<typeof allocateAutoReviewPools>
-    readonly worktreeInvalidReason: string | null
-    readonly missingEvidenceReason: string | null
-    readonly satisfied: readonly string[]
-  }): string | null {
-    return this.store.atomic(() => {
-      const fresh = this.requireTicket(input.ticketId)
-      if (
-        fresh.status !== 'verifying'
-        || fresh.activeAssignmentId !== input.assignmentId
-        || fresh.activeGeneration !== input.generation
-        || fresh.requirementsVersion !== input.requirementsVersion
-        || fresh.stopTarget !== null
-        || this.isMigrationFrozen(fresh.id)
-      ) {
-        return null
-      }
-      const batchKey = buildAutoReviewBatchKey(fresh.id, input.generation, input.reviewRound)
-      const batchId = reviewBatchDocId(batchKey)
-      const existingBatch = this.store.getDoc<ReviewBatchDoc>('review_batch', batchId)
-      if (existingBatch) {
-        return existingBatch.id
-      }
-      const at = this.now()
-      const deadlineAt = new Date(this.clockMs() + AUTO_REVIEW_DEADLINE_MS).toISOString()
-      const snapshotId = reviewSnapshotDocId(batchKey)
-
-      if (input.worktreeInvalidReason || input.missingEvidenceReason || !input.identity || !input.snapshot || !input.poolAlloc.ok) {
-        const reasonCode: AutoReviewAttentionReasonCode = input.worktreeInvalidReason
-          ? 'worktree_invalid'
-          : input.missingEvidenceReason
-            ? 'missing_evidence'
-            : 'abnormal'
-        const reason = input.worktreeInvalidReason
-          ?? input.missingEvidenceReason
-          ?? (!input.poolAlloc.ok ? input.poolAlloc.reason : '无法构建自动复核候选快照')
-        const fallbackBatch: ReviewBatchDoc = {
-          id: batchId,
-          batchKey,
-          targetTicketId: fresh.id,
-          targetAssignmentId: input.assignmentId,
-          targetGeneration: input.generation,
-          requirementsVersion: input.requirementsVersion,
-          reviewRound: input.reviewRound,
-          reworksUsed: input.reworksUsed,
-          maxReworkRounds: input.maxReworkRounds,
-          reviewerCount: input.reviewerCount,
-          baseCommit: input.tree.baseCommit ?? '',
-          verifiedCommit: input.identity?.verifiedCommit ?? '',
-          targetArtifactDigest: input.identity?.verifiedCommit ?? '',
-          targetWorktreePath: input.tree.worktreePath,
-          targetRepoCommonDir: input.tree.repoCommonDir,
-          branchName: input.tree.branchName,
-          worktreeDev: input.identity?.dev ?? '',
-          worktreeIno: input.identity?.ino ?? '',
-          snapshotId,
-          poolAllocations: [],
-          requiredReviewerTicketIds: [],
-          validResultsByReviewer: {},
-          invalidEvents: [{ reviewerTicketId: fresh.id, reasonCode, reason, at }],
-          status: 'settled',
-          summary: reason,
-          settlementId: reviewSettlementDocId(batchKey),
-          createdAt: at,
-          deadlineAt,
-          settledAt: at,
-        }
-        if (input.snapshot) {
-          this.store.saveDoc('review_snapshot', snapshotId, input.snapshot)
-        }
-        this.store.saveDoc('review_batch', batchId, fallbackBatch)
-        const settlementId = reviewSettlementDocId(batchKey)
-        const fallbackDevHandle = this.store.getWorkerHandle(input.assignmentId)
-        if (fallbackDevHandle && fallbackDevHandle.status !== 'stopped' && fallbackDevHandle.status !== 'completed') {
-          this.store.saveWorkerHandle({ ...fallbackDevHandle, status: 'stopped', endedAt: at })
-        }
-        this.store.releaseLease(fresh.id, input.assignmentId)
-        this.onGenerationEnded?.(input.assignmentId, input.generation)
-        const attId = this.persistAutoReviewAttentionInTx({
-          target: fresh,
-          batch: fallbackBatch,
-          settlementId,
-          reasonCode,
-          reason,
-        })
-        this.store.saveDoc('review_settlement', settlementId, {
-          id: settlementId,
-          batchId,
-          batchKey,
-          targetTicketId: fresh.id,
-          targetAssignmentId: input.assignmentId,
-          targetGeneration: input.generation,
-          requirementsVersion: input.requirementsVersion,
-          targetArtifactDigest: fallbackBatch.targetArtifactDigest,
-          reviewRound: input.reviewRound,
-          actionType: 'attention',
-          reasonCode,
-          reason,
-          status: 'done',
-          attempts: 1,
-          effectRef: null,
-          resultRef: null,
-          remediationNote: null,
-          attentionId: attId,
-          blockedReason: null,
-          createdAt: at,
-          updatedAt: at,
-          completedAt: at,
-        } satisfies ReviewSettlementDoc)
-        return batchId
-      }
-
-      const identity = input.identity
-      const snapshot = input.snapshot
-      this.store.saveDoc('review_snapshot', snapshotId, snapshot)
-      this.store.saveDoc('pending_review', fresh.id, {
-        assignmentId: input.assignmentId,
-        generation: input.generation,
-        requirementsVersion: input.requirementsVersion,
-        artifactDigest: identity.verifiedCommit,
-        workspaceDir: identity.worktreePath,
-        workspaceProtected: true,
-        autoReviewBatchId: batchId,
-        baseCommit: identity.baseCommit,
-        verifiedCommit: identity.verifiedCommit,
-        dev: identity.dev,
-        ino: identity.ino,
-        at,
-      })
-      this.store.saveDoc('auto_review_protection', fresh.id, {
-        workspaceDir: identity.worktreePath,
-        batchId,
-        reason: `自动复核第 ${input.reviewRound} 轮工作树只读保护`,
-        protectedAt: at,
-      })
-      const devHandle = this.store.getWorkerHandle(input.assignmentId)
-      if (devHandle && devHandle.status !== 'stopped' && devHandle.status !== 'completed') {
-        this.store.saveWorkerHandle({ ...devHandle, status: 'stopped', endedAt: at })
-      }
-      this.store.releaseLease(fresh.id, input.assignmentId)
-      this.onGenerationEnded?.(input.assignmentId, input.generation)
-      this.saveVerificationFinding(fresh.id, {
-        passed: false,
-        source: input.reportSource,
-        satisfied: input.satisfied,
-        missing: [`等待第 ${input.reviewRound} 轮 ${input.reviewerCount} 名独立 Reviewer 复核`],
-        at,
-      })
-      this.store.updateTicketIndex({
-        ...fresh,
-        waitReason: `已通过本地验收，等待第 ${input.reviewRound} 轮自动独立复核（${input.reviewerCount} 席）`,
-        updatedAt: at,
-      })
-
-      const initialBatch: ReviewBatchDoc = {
-        id: batchId,
-        batchKey,
-        targetTicketId: fresh.id,
-        targetAssignmentId: input.assignmentId,
-        targetGeneration: input.generation,
-        requirementsVersion: input.requirementsVersion,
-        reviewRound: input.reviewRound,
-        reworksUsed: input.reworksUsed,
-        maxReworkRounds: input.maxReworkRounds,
-        reviewerCount: input.reviewerCount,
-        baseCommit: identity.baseCommit,
-        verifiedCommit: identity.verifiedCommit,
-        targetArtifactDigest: identity.verifiedCommit,
-        targetWorktreePath: identity.worktreePath,
-        targetRepoCommonDir: identity.repoCommonDir,
-        branchName: identity.branchName,
-        worktreeDev: identity.dev,
-        worktreeIno: identity.ino,
-        snapshotId,
-        poolAllocations: [...input.poolAlloc.pools],
-        requiredReviewerTicketIds: [],
-        validResultsByReviewer: {},
-        invalidEvents: [],
-        status: 'collecting',
-        summary: null,
-        settlementId: null,
-        createdAt: at,
-        deadlineAt,
-        settledAt: null,
-      }
-      this.store.saveDoc('review_batch', batchId, initialBatch)
-
-      const requiredReviewerTicketIds: string[] = []
-      for (let i = 0; i < input.poolAlloc.pools.length; i++) {
-        const seatPool = input.poolAlloc.pools[i]!
-        const spawned = this.spawnChildTicketInternal({
-          opId: reviewerSpawnOpId(batchKey, i),
-          parentTicketId: fresh.id,
-          title: `独立复核 ${fresh.id}（第 ${input.reviewRound} 轮·席位 ${i + 1}）`,
-          instructions: `独立盲审目标工单 ${fresh.id} 的候选提交 ${identity.verifiedCommit.slice(0, 12)}`,
-          mode: 'live_read',
-          role: 'reviewer',
-          workspace: identity.worktreePath,
-          gitDeliveryMode: 'local_only',
-          isolateWorktree: false,
-          targetPool: seatPool,
-          internalAutoReview: {
-            batchId,
-            batchKey,
-            seatIndex: i,
-            targetWorktreePath: identity.worktreePath,
-            targetRepoCommonDir: identity.repoCommonDir,
-            baseCommit: identity.baseCommit,
-            verifiedCommit: identity.verifiedCommit,
-            targetGeneration: input.generation,
-            targetRequirementsVersion: input.requirementsVersion,
-            worktreeDev: identity.dev,
-            worktreeIno: identity.ino,
-            targetPool: seatPool,
-          },
-        })
-        requiredReviewerTicketIds.push(spawned.id)
-      }
-
-      this.store.saveDoc('review_batch', batchId, {
-        ...initialBatch,
-        requiredReviewerTicketIds,
-      } satisfies ReviewBatchDoc)
-      return batchId
-    })
-  }
-
-  private async finishAutoReviewReviewerVerification(
-    stillVerifying: TicketIndexRow,
-    handle: WorkerHandleRow,
-    ticketMeta: TicketSchedulingMeta,
-    report: ReportInput,
-    reportSource: 'report' | 'missed_recovery' | 'resume_verification',
-    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
-  ): Promise<TicketView> {
-    const batchId = ticketMeta.autoReviewBatchId!
-    if (!report.accepted) {
-      const reason = `Reviewer ${stillVerifying.id} 提交 accepted=false: ${report.summary || '未完成审查'}`
-      this.store.atomic(() => {
-        this.recordAutoReviewInvalidEventInTx(batchId, stillVerifying.id, 'abnormal', reason)
-      })
-      const view = this.fail(stillVerifying.id, reason, handle.assignmentId, handle.generation)
-      await this.executeAutoReviewSettlement(batchId, adapters)
-      return view
-    }
-
-    const batchBefore = this.store.getDoc<ReviewBatchDoc>('review_batch', batchId)
-    let worktreeError: string | null = null
-    if (batchBefore && this.workspaces) {
-      try {
-        const ownerTree = this.store.getDoc<AllocatedWorktree>('worktree', batchBefore.targetTicketId) ?? null
-        inspectVerifiedWorktreeIdentity({
-          worktreesRootDir: this.workspaces.paths.worktreeDir,
-          worktreePath: batchBefore.targetWorktreePath,
-          expectedRepoCommonDir: batchBefore.targetRepoCommonDir,
-          expectedBranchName: batchBefore.branchName,
-          expectedBaseCommit: batchBefore.baseCommit,
-          expectedVerifiedCommit: batchBefore.verifiedCommit,
-          expectedDev: batchBefore.worktreeDev,
-          expectedIno: batchBefore.worktreeIno,
-          expectedOwnerWorktree: ownerTree,
-          requireClean: true,
-        })
-      } catch (err) {
-        worktreeError = err instanceof Error ? err.message : String(err)
-      }
-    }
-    const gitPrefetch = batchBefore && !worktreeError
-      ? this.prefetchCrossRoundForBatch(batchBefore, report.reviewVerdict ?? null)
-      : undefined
-
-    let shouldExecuteSettlement = false
-    const view = this.store.atomic(() => {
-      const fresh = this.requireTicket(stillVerifying.id)
-      const currentHandle = this.store.getWorkerHandle(handle.assignmentId)
-      if (
-        fresh.status !== 'verifying'
-        || fresh.activeAssignmentId !== handle.assignmentId
-        || fresh.activeGeneration !== handle.generation
-        || !currentHandle
-      ) {
-        return this.view(fresh)
-      }
-      const at = this.now()
-      const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', batchId)
-      const snapshot = batch ? this.store.getDoc<ReviewInputSnapshot>('review_snapshot', batch.snapshotId) : undefined
-      const parentRow = batch ? this.store.getTicketIndex(batch.targetTicketId) : undefined
-
-      const reportId = key(
-        'report',
-        currentHandle.assignmentId,
-        String(currentHandle.generation),
-        report.threadId ?? currentHandle.hostSessionId,
-        report.turnId ?? currentHandle.hostTurnId ?? '',
-        String(report.requirementsVersion),
-        report.summary,
-        'auto_review_seat',
-      )
-      this.saveReport({
-        id: reportId,
-        ticketId: fresh.id,
-        assignmentId: currentHandle.assignmentId,
-        generation: currentHandle.generation,
-        threadId: report.threadId ?? currentHandle.hostSessionId,
-        turnId: report.turnId ?? currentHandle.hostTurnId,
-        requirementsVersion: report.requirementsVersion,
-        summary: report.summary,
-        accepted: true,
-        state: 'completed',
-        at,
-      }, evidenceList(report.evidence))
-      this.saveVerificationFinding(fresh.id, {
-        passed: true,
-        source: reportSource,
-        satisfied: ['独立复核回报已登记'],
-        missing: [],
-        at,
-      })
-      this.store.deleteDoc('report_source', currentHandle.assignmentId)
-      this.engine.report(fresh.coreId, { state: 'ready', summary: report.summary })
-      this.store.saveWorkerHandle({ ...currentHandle, status: 'completed', endedAt: at })
-      this.store.releaseLease(fresh.id, currentHandle.assignmentId)
-      this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
-      this.store.updateTicketIndex({
-        ...fresh,
-        status: 'completed',
-        summary: bounded(report.summary),
-        waitReason: null,
-        latestReportId: reportId,
-        checkpointAt: at,
-        updatedAt: at,
-      })
-
-      if (!batch || !snapshot) {
-        return this.view(this.requireTicket(fresh.id))
-      }
-      if (!batch.requiredReviewerTicketIds.includes(fresh.id)) {
-        throw new Error(`工单 ${fresh.id} 不属于批次 ${batch.id} 的必需 Reviewer 席位`)
-      }
-
-      const resId = reviewResultDocId(batch.batchKey, fresh.id, currentHandle.assignmentId)
-      const isTargetInactive = !parentRow
-        || TERMINAL_STATUSES.has(parentRow.status)
-        || parentRow.stopTarget === 'cancelled'
-        || parentRow.requirementsVersion !== batch.requirementsVersion
-        || parentRow.activeGeneration !== batch.targetGeneration
-        || parentRow.activeAssignmentId !== batch.targetAssignmentId
-      const isBatchClosed = batch.status === 'settled'
-      const isExpired = this.clockMs() >= Date.parse(batch.deadlineAt)
-
-      if (isTargetInactive || isBatchClosed) {
-        const staleDoc: ReviewResultDoc = {
-          id: resId,
-          batchId: batch.id,
-          batchKey: batch.batchKey,
-          targetTicketId: batch.targetTicketId,
-          targetAssignmentId: batch.targetAssignmentId,
-          targetGeneration: batch.targetGeneration,
-          requirementsVersion: batch.requirementsVersion,
-          targetArtifactDigest: batch.targetArtifactDigest,
-          reviewRound: batch.reviewRound,
-          reviewerTicketId: fresh.id,
-          reviewerAssignmentId: currentHandle.assignmentId,
-          reviewerGeneration: currentHandle.generation,
-          verdict: report.reviewVerdict?.verdict ?? 'inconclusive',
-          summary: report.summary,
-          blocking: [],
-          nonBlocking: [],
-          evidence: [],
-          tests: [],
-          receivedAt: at,
-          stale: true,
-        }
-        if (!this.store.getDoc('review_result', resId)) {
-          this.store.saveDoc('review_result', resId, staleDoc)
-        }
-        return this.view(this.requireTicket(fresh.id))
-      }
-
-      if (isExpired) {
-        const expiredDoc: ReviewResultDoc = {
-          id: resId,
-          batchId: batch.id,
-          batchKey: batch.batchKey,
-          targetTicketId: batch.targetTicketId,
-          targetAssignmentId: batch.targetAssignmentId,
-          targetGeneration: batch.targetGeneration,
-          requirementsVersion: batch.requirementsVersion,
-          targetArtifactDigest: batch.targetArtifactDigest,
-          reviewRound: batch.reviewRound,
-          reviewerTicketId: fresh.id,
-          reviewerAssignmentId: currentHandle.assignmentId,
-          reviewerGeneration: currentHandle.generation,
-          verdict: report.reviewVerdict?.verdict ?? 'inconclusive',
-          summary: report.summary,
-          blocking: [],
-          nonBlocking: [],
-          evidence: [],
-          tests: [],
-          receivedAt: at,
-          stale: true,
-          invalidReason: '回报到达时已超过批次截止时间',
-          invalidReasonCode: 'timeout',
-        }
-        this.store.saveDoc('review_result', resId, expiredDoc)
-        const settled = this.adjudicateAutoReviewBatchInTx(batch.id)
-        if (settled) shouldExecuteSettlement = true
-        return this.view(this.requireTicket(fresh.id))
-      }
-
-      const rawVerdict = report.reviewVerdict ?? null
-      if (worktreeError) {
-        this.store.saveDoc('review_result', resId, {
-          id: resId,
-          batchId: batch.id,
-          batchKey: batch.batchKey,
-          targetTicketId: batch.targetTicketId,
-          targetAssignmentId: batch.targetAssignmentId,
-          targetGeneration: batch.targetGeneration,
-          requirementsVersion: batch.requirementsVersion,
-          targetArtifactDigest: batch.targetArtifactDigest,
-          reviewRound: batch.reviewRound,
-          reviewerTicketId: fresh.id,
-          reviewerAssignmentId: currentHandle.assignmentId,
-          reviewerGeneration: currentHandle.generation,
-          verdict: 'inconclusive',
-          summary: report.summary,
-          blocking: [],
-          nonBlocking: [],
-          evidence: [],
-          tests: [],
-          receivedAt: at,
-          stale: false,
-          invalidReason: `回报前只读工作树复核失败: ${worktreeError}`,
-          invalidReasonCode: 'worktree_invalid',
-        } satisfies ReviewResultDoc)
-        this.recordAutoReviewInvalidEventInTx(batch.id, fresh.id, 'worktree_invalid', `回报前只读工作树复核失败: ${worktreeError}`)
-        shouldExecuteSettlement = true
-        return this.view(this.requireTicket(fresh.id))
-      }
-
-      if (!rawVerdict) {
-        const msg = `Reviewer ${fresh.id} 缺少结构化 reviewVerdict`
-        this.store.saveDoc('review_result', resId, {
-          id: resId,
-          batchId: batch.id,
-          batchKey: batch.batchKey,
-          targetTicketId: batch.targetTicketId,
-          targetAssignmentId: batch.targetAssignmentId,
-          targetGeneration: batch.targetGeneration,
-          requirementsVersion: batch.requirementsVersion,
-          targetArtifactDigest: batch.targetArtifactDigest,
-          reviewRound: batch.reviewRound,
-          reviewerTicketId: fresh.id,
-          reviewerAssignmentId: currentHandle.assignmentId,
-          reviewerGeneration: currentHandle.generation,
-          verdict: 'inconclusive',
-          summary: report.summary,
-          blocking: [],
-          nonBlocking: [],
-          evidence: [],
-          tests: [],
-          receivedAt: at,
-          stale: false,
-          invalidReason: msg,
-          invalidReasonCode: 'missing_evidence',
-        } satisfies ReviewResultDoc)
-        this.recordAutoReviewInvalidEventInTx(batch.id, fresh.id, 'missing_evidence', msg)
-        shouldExecuteSettlement = true
-        return this.view(this.requireTicket(fresh.id))
-      }
-
-      let allDiffPagesRead = !snapshot.diffTruncated
-      if (snapshot.diffTruncated) {
-        const readKey = `${batch.id}:${fresh.id}:${currentHandle.assignmentId}`
-        const readRec = this.store.getDoc<{ readonly pages: readonly number[] }>('review_snapshot_reads', readKey)
-        const readSet = new Set<number>(readRec?.pages ?? [])
-        allDiffPagesRead = true
-        for (let p = 2; p <= snapshot.diffPages.length; p++) {
-          if (!readSet.has(p)) {
-            allDiffPagesRead = false
-            break
-          }
-        }
-      }
-
-      const validated = validateAutoReviewSubmission({
-        rawVerdict,
-        fallbackSummary: report.summary,
-        batch,
-        snapshot,
-        worktreePath: batch.targetWorktreePath,
-        allDiffPagesRead,
-        gitPrefetch,
-      })
-      if (!validated.ok) {
-        this.store.saveDoc('review_result', resId, {
-          id: resId,
-          batchId: batch.id,
-          batchKey: batch.batchKey,
-          targetTicketId: batch.targetTicketId,
-          targetAssignmentId: batch.targetAssignmentId,
-          targetGeneration: batch.targetGeneration,
-          requirementsVersion: batch.requirementsVersion,
-          targetArtifactDigest: batch.targetArtifactDigest,
-          reviewRound: batch.reviewRound,
-          reviewerTicketId: fresh.id,
-          reviewerAssignmentId: currentHandle.assignmentId,
-          reviewerGeneration: currentHandle.generation,
-          verdict: 'inconclusive',
-          summary: report.summary,
-          blocking: [],
-          nonBlocking: [],
-          evidence: [],
-          tests: [],
-          receivedAt: at,
-          stale: false,
-          invalidReason: validated.reason,
-          invalidReasonCode: validated.reasonCode,
-        } satisfies ReviewResultDoc)
-        this.recordAutoReviewInvalidEventInTx(batch.id, fresh.id, validated.reasonCode, validated.reason)
-        shouldExecuteSettlement = true
-        return this.view(this.requireTicket(fresh.id))
-      }
-
-      const existingSeatResId = batch.validResultsByReviewer[fresh.id]
-      if (existingSeatResId) {
-        const existingRes = this.store.getDoc<ReviewResultDoc>('review_result', existingSeatResId)
-        if (existingRes) {
-          const sameContent = existingRes.verdict === validated.verdict
-            && existingRes.summary === validated.summary
-            && JSON.stringify(existingRes.blocking) === JSON.stringify(validated.blocking)
-            && JSON.stringify(existingRes.nonBlocking) === JSON.stringify(validated.nonBlocking)
-            && JSON.stringify(existingRes.evidence) === JSON.stringify(validated.evidence)
-            && JSON.stringify(existingRes.tests) === JSON.stringify(validated.tests)
-          if (sameContent) {
-            return this.view(this.requireTicket(fresh.id))
-          }
-          throw new Error(`Reviewer ${fresh.id} 已有生效复核结果，禁止用不同内容覆盖`)
-        }
-      }
-
-      const resultDoc: ReviewResultDoc = {
-        id: resId,
-        batchId: batch.id,
-        batchKey: batch.batchKey,
-        targetTicketId: batch.targetTicketId,
-        targetAssignmentId: batch.targetAssignmentId,
-        targetGeneration: batch.targetGeneration,
-        requirementsVersion: batch.requirementsVersion,
-        targetArtifactDigest: batch.targetArtifactDigest,
-        reviewRound: batch.reviewRound,
-        reviewerTicketId: fresh.id,
-        reviewerAssignmentId: currentHandle.assignmentId,
-        reviewerGeneration: currentHandle.generation,
-        verdict: validated.verdict,
-        summary: validated.summary,
-        blocking: validated.blocking,
-        nonBlocking: validated.nonBlocking,
-        evidence: validated.evidence,
-        tests: validated.tests,
-        testsNote: validated.testsNote,
-        receivedAt: at,
-        stale: false,
-      }
-      this.store.saveDoc('review_result', resId, resultDoc)
-      const updatedBatch: ReviewBatchDoc = {
-        ...batch,
-        validResultsByReviewer: {
-          ...batch.validResultsByReviewer,
-          [fresh.id]: resId,
-        },
-      }
-      this.store.saveDoc('review_batch', batch.id, updatedBatch)
-      const settled = this.adjudicateAutoReviewBatchInTx(batch.id, gitPrefetch)
-      if (settled) shouldExecuteSettlement = true
-      return this.view(this.requireTicket(fresh.id))
-    })
-
-    if (shouldExecuteSettlement) {
-      await this.executeAutoReviewSettlement(batchId, adapters)
-    }
-    return view
-  }
-
-  recordAutoReviewInvalidEvent(
-    batchId: string,
-    reviewerTicketId: string,
-    reasonCode: AutoReviewAttentionReasonCode,
-    reason: string,
-  ): void {
-    this.store.atomic(() => {
-      this.recordAutoReviewInvalidEventInTx(batchId, reviewerTicketId, reasonCode, reason)
-    })
-  }
-
-  private recordAutoReviewInvalidEventInTx(
-    batchId: string,
-    reviewerTicketId: string,
-    reasonCode: AutoReviewAttentionReasonCode,
-    reason: string,
-  ): void {
-    const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', batchId)
-    if (!batch || batch.status === 'settled') return
-    const parent = this.store.getTicketIndex(batch.targetTicketId)
-    if (!parent || TERMINAL_STATUSES.has(parent.status) || parent.stopTarget === 'cancelled' || parent.requirementsVersion !== batch.requirementsVersion) {
-      return
-    }
-    const at = this.now()
-    const updated: ReviewBatchDoc = {
-      ...batch,
-      invalidEvents: [...batch.invalidEvents, { reviewerTicketId, reasonCode, reason, at }],
-    }
-    this.store.saveDoc('review_batch', batch.id, updated)
-    this.adjudicateAutoReviewBatchInTx(batch.id)
-  }
-
-  private invalidateAutoReviewBatchesForTicket(targetTicketId: string, reason: string, opId: string): void {
-    const at = this.now()
-    for (const entry of this.store.listDocs<ReviewBatchDoc>('review_batch')) {
-      const batch = entry.value
-      if (batch.targetTicketId !== targetTicketId) continue
-      if (batch.status === 'collecting') {
-        const settlementId = reviewSettlementDocId(batch.batchKey)
-        this.store.saveDoc('review_settlement', settlementId, {
-          id: settlementId,
-          batchId: batch.id,
-          batchKey: batch.batchKey,
-          targetTicketId: batch.targetTicketId,
-          targetAssignmentId: batch.targetAssignmentId,
-          targetGeneration: batch.targetGeneration,
-          requirementsVersion: batch.requirementsVersion,
-          targetArtifactDigest: batch.targetArtifactDigest,
-          reviewRound: batch.reviewRound,
-          actionType: 'invalidate',
-          reasonCode: null,
-          reason,
-          status: 'done',
-          attempts: 1,
-          effectRef: null,
-          resultRef: null,
-          remediationNote: null,
-          attentionId: null,
-          blockedReason: null,
-          createdAt: at,
-          updatedAt: at,
-          completedAt: at,
-        } satisfies ReviewSettlementDoc)
-        this.store.saveDoc('review_batch', batch.id, {
-          ...batch,
-          status: 'settled',
-          summary: reason,
-          settlementId,
-          settledAt: at,
-        } satisfies ReviewBatchDoc)
-      } else if (batch.settlementId) {
-        const settlement = this.store.getDoc<ReviewSettlementDoc>('review_settlement', batch.settlementId)
-        if (settlement && settlement.status !== 'done' && !(settlement.actionType === 'deliver' && settlement.remoteIntent)) {
-          this.store.saveDoc('review_settlement', settlement.id, {
-            ...settlement,
-            actionType: 'invalidate',
-            reason,
-            status: 'done',
-            updatedAt: at,
-            completedAt: at,
-          } satisfies ReviewSettlementDoc)
-        }
-      }
-      for (const reviewerId of batch.requiredReviewerTicketIds) {
-        const revRow = this.store.getTicketIndex(reviewerId)
-        if (revRow && !TERMINAL_STATUSES.has(revRow.status)) {
-          this.control({ opId: key('auto-rev-invalidate', opId, revRow.id), id: revRow.id, action: 'cancel' })
-        }
-      }
-    }
-  }
-
-  private inspectAutoReviewBatchFracture(batch: ReviewBatchDoc): string | null {
-    if (!this.store.getDoc<ReviewInputSnapshot>('review_snapshot', batch.snapshotId)) {
-      return `自动复核账本断裂：批次 ${batch.id} 缺少快照 ${batch.snapshotId}`
-    }
-    for (const rid of batch.requiredReviewerTicketIds) {
-      if (!this.store.getTicketIndex(rid)) {
-        return `自动复核账本断裂：批次 ${batch.id} 缺少必需 Reviewer 工单 ${rid}`
-      }
-    }
-    for (const [rid, resId] of Object.entries(batch.validResultsByReviewer)) {
-      const res = this.store.getDoc<ReviewResultDoc>('review_result', resId)
-      if (!res || res.batchId !== batch.id || res.reviewerTicketId !== rid) {
-        return `自动复核账本断裂：批次 ${batch.id} 的有效结果引用 ${resId} 缺失或损坏`
-      }
-    }
-    return null
-  }
-
-  private quarantineBrokenAutoReviewBatchInTx(
-    target: TicketIndexRow,
-    reason: string,
-    batchKeyHint?: string,
-    existingBatch?: ReviewBatchDoc,
-  ): string {
-    const at = this.now()
-    const meta = getTicketMeta(this.store, target.id)
-    const reviewRound = existingBatch?.reviewRound ?? ((meta.autoReviewReworksUsed ?? 0) + 1)
-    const batchKey = existingBatch?.batchKey ?? batchKeyHint ?? buildAutoReviewBatchKey(target.id, target.activeGeneration, reviewRound)
-    const bId = existingBatch?.id ?? reviewBatchDocId(batchKey)
-    const sId = existingBatch?.settlementId ?? reviewSettlementDocId(batchKey)
-    const tree = this.store.getDoc<AllocatedWorktree>('worktree', target.id)
-    const brokenBatch: ReviewBatchDoc = {
-      ...(existingBatch ?? {
-        id: bId,
-        batchKey,
-        targetTicketId: target.id,
-        targetAssignmentId: target.activeAssignmentId ?? '',
-        targetGeneration: target.activeGeneration,
-        requirementsVersion: target.requirementsVersion,
-        reviewRound,
-        reworksUsed: meta.autoReviewReworksUsed ?? 0,
-        maxReworkRounds: meta.maxReworkRounds ?? 3,
-        reviewerCount: meta.reviewerCount ?? 2,
-        baseCommit: tree?.baseCommit ?? '',
-        verifiedCommit: '',
-        targetArtifactDigest: '',
-        targetWorktreePath: tree?.worktreePath ?? target.workspaceDir,
-        targetRepoCommonDir: tree?.repoCommonDir ?? target.repoCommonDir,
-        branchName: tree?.branchName ?? '',
-        worktreeDev: '',
-        worktreeIno: '',
-        snapshotId: reviewSnapshotDocId(batchKey),
-        poolAllocations: [],
-        requiredReviewerTicketIds: [],
-        validResultsByReviewer: {},
-        createdAt: at,
-      }),
-      invalidEvents: [
-        ...(existingBatch?.invalidEvents ?? []),
-        { reviewerTicketId: target.id, reasonCode: 'missing_evidence', reason, at },
-      ],
-      status: 'settled',
-      summary: reason,
-      settlementId: sId,
-      deadlineAt: existingBatch?.deadlineAt ?? at,
-      settledAt: at,
-    }
-    this.store.saveDoc('review_batch', bId, brokenBatch)
-    const attId = this.persistAutoReviewAttentionInTx({
-      target,
-      batch: brokenBatch,
-      settlementId: sId,
-      reasonCode: 'missing_evidence',
-      reason,
-    })
-    this.store.saveDoc('review_settlement', sId, {
-      id: sId,
-      batchId: bId,
-      batchKey,
-      targetTicketId: target.id,
-      targetAssignmentId: brokenBatch.targetAssignmentId,
-      targetGeneration: brokenBatch.targetGeneration,
-      requirementsVersion: brokenBatch.requirementsVersion,
-      targetArtifactDigest: brokenBatch.targetArtifactDigest,
-      reviewRound,
-      actionType: 'attention',
-      reasonCode: 'missing_evidence',
-      reason,
-      status: 'done',
-      attempts: 1,
-      effectRef: null,
-      resultRef: null,
-      remediationNote: null,
-      attentionId: attId,
-      blockedReason: null,
-      createdAt: at,
-      updatedAt: at,
-      completedAt: at,
-    } satisfies ReviewSettlementDoc)
-    return attId
-  }
-
-  private adjudicateAutoReviewBatchInTx(batchId: string, gitPrefetch?: ReviewGitPrefetch): ReviewSettlementDoc | null {
-    const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', batchId)
-    if (!batch) return null
-    if (batch.status === 'settled') {
-      return batch.settlementId ? (this.store.getDoc<ReviewSettlementDoc>('review_settlement', batch.settlementId) ?? null) : null
-    }
-    const parent = this.store.getTicketIndex(batch.targetTicketId)
-    if (!parent || TERMINAL_STATUSES.has(parent.status) || parent.stopTarget === 'cancelled' || parent.requirementsVersion !== batch.requirementsVersion) {
-      return null
-    }
-    if (parent.status === 'paused' || this.isMigrationFrozen(parent.id)) {
-      return null
-    }
-    const fracture = this.inspectAutoReviewBatchFracture(batch)
-    if (fracture) {
-      this.quarantineBrokenAutoReviewBatchInTx(parent, fracture, batch.batchKey, batch)
-      return this.store.getDoc<ReviewSettlementDoc>('review_settlement', reviewSettlementDocId(batch.batchKey)) ?? null
-    }
-    const snapshot = this.store.getDoc<ReviewInputSnapshot>('review_snapshot', batch.snapshotId)!
-    const missingReviewerIds: string[] = []
-    const validResults: ReviewResultDoc[] = []
-    for (const rid of batch.requiredReviewerTicketIds) {
-      const resId = batch.validResultsByReviewer[rid]
-      if (!resId) continue
-      const doc = this.store.getDoc<ReviewResultDoc>('review_result', resId)
-      if (doc && !doc.stale && !doc.invalidReason) {
-        validResults.push(doc)
-      }
-    }
-    const previousRound = this.getPreviousRoundContext(batch)
-    const adjudication = adjudicateAutoReviewBatch({
-      batch,
-      snapshot,
-      validResults,
-      missingReviewerIds,
-      nowMs: this.clockMs(),
-      previousRound,
-      worktreePath: batch.targetWorktreePath,
-      gitPrefetch,
-    })
-    if (adjudication.decision === 'collecting') {
-      return null
-    }
-    const at = this.now()
-    const settlementId = reviewSettlementDocId(batch.batchKey)
-    const summaryText = adjudication.decision === 'attention' ? adjudication.reason : adjudication.summary
-    const settlement: ReviewSettlementDoc = {
-      id: settlementId,
-      batchId: batch.id,
-      batchKey: batch.batchKey,
-      targetTicketId: batch.targetTicketId,
-      targetAssignmentId: batch.targetAssignmentId,
-      targetGeneration: batch.targetGeneration,
-      requirementsVersion: batch.requirementsVersion,
-      targetArtifactDigest: batch.targetArtifactDigest,
-      reviewRound: batch.reviewRound,
-      actionType: adjudication.decision,
-      reasonCode: adjudication.decision === 'attention' ? adjudication.reasonCode : null,
-      reason: summaryText,
-      status: 'pending',
-      attempts: 0,
-      effectRef: null,
-      resultRef: null,
-      remediationNote: adjudication.decision === 'rework' ? adjudication.remediationNote : null,
-      attentionId: null,
-      blockedReason: null,
-      remoteIntent: null,
-      createdAt: at,
-      updatedAt: at,
-      completedAt: null,
-    }
-    this.store.saveDoc('review_settlement', settlementId, settlement)
-    this.store.saveDoc('review_batch', batch.id, {
-      ...batch,
-      status: 'settled',
-      summary: summaryText,
-      settlementId,
-      settledAt: at,
-    } satisfies ReviewBatchDoc)
-    const settledVerdict: ReviewVerdict = adjudication.decision === 'deliver'
-      ? 'approved'
-      : adjudication.decision === 'rework'
-        ? 'changes_requested'
-        : adjudication.reasonCode === 'rejected'
-          ? 'rejected'
-          : 'inconclusive'
-    this.saveReviewVerdictRecord(parent, {
-      targetTicketId: parent.id,
-      reviewerTicketId: null,
-      requirementsVersion: batch.requirementsVersion,
-      artifactDigest: batch.targetArtifactDigest,
-      verdict: settledVerdict,
-      approved: adjudication.decision === 'deliver',
-      summary: summaryText,
-      at,
-    })
-    return settlement
-  }
-
-  checkAutoReviewDeadlines(): string[] {
-    const settledBatchIds: string[] = []
-    const collectingBatches = this.store.listDocs<ReviewBatchDoc>('review_batch')
-      .map(e => e.value)
-      .filter(b => b.status === 'collecting')
-    const prefetches = new Map<string, ReviewGitPrefetch>()
-    for (const batch of collectingBatches) {
-      if (Object.keys(batch.validResultsByReviewer).length >= batch.requiredReviewerTicketIds.length) {
-        const pre = this.prefetchCrossRoundForBatch(batch)
-        if (pre) prefetches.set(batch.id, pre)
-      }
-    }
-    this.store.atomic(() => {
-      for (const batch of collectingBatches) {
-        const settled = this.adjudicateAutoReviewBatchInTx(batch.id, prefetches.get(batch.id))
-        if (settled) settledBatchIds.push(batch.id)
-      }
-    })
-    return settledBatchIds
-  }
-
-  nextAutoReviewDeadlineMs(): number | null {
-    let earliest: number | null = null
-    for (const entry of this.store.listDocs<ReviewBatchDoc>('review_batch')) {
-      const b = entry.value
-      if (b.status !== 'collecting') continue
-      const parent = this.store.getTicketIndex(b.targetTicketId)
-      if (!parent || TERMINAL_STATUSES.has(parent.status) || parent.status === 'paused' || this.isMigrationFrozen(parent.id)) continue
-      if (this.inspectAutoReviewBatchFracture(b)) continue
-      const ms = Date.parse(b.deadlineAt)
-      if (Number.isFinite(ms) && (earliest === null || ms < earliest)) {
-        earliest = ms
-      }
-    }
-    return earliest
-  }
-
-  async processAutoReviewWork(
-    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
-  ): Promise<void> {
-    this.checkAutoReviewDeadlines()
-    const pendingSettlements = this.store
-      .listDocs<ReviewSettlementDoc>('review_settlement')
-      .map(e => e.value)
-      .filter(s => s.status !== 'done')
-    for (const s of pendingSettlements) {
-      await this.executeAutoReviewSettlement(s.batchId, adapters)
-    }
-  }
-
-  private async stopBatchReviewersAndConfirmQuiescence(
-    batch: ReviewBatchDoc,
-    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
-    reason: string,
-  ): Promise<{
-    readonly allQuiescent: boolean
-    readonly unstoppedReviewerIds: readonly string[]
-    readonly failureReason?: string
-  }> {
-    const failures: { readonly reviewerTicketId: string; readonly reason: string }[] = []
-    for (const reviewerId of batch.requiredReviewerTicketIds) {
-      const revRow = this.store.getTicketIndex(reviewerId)
-      if (!revRow) continue
-      if (revRow.status === 'queued') {
-        this.store.atomic(() => {
-          const cur = this.store.getTicketIndex(reviewerId)
-          if (!cur || cur.status !== 'queued') return
-          this.engine.stopTicket(cur.coreId, reason)
-          this.store.releaseLease(cur.id)
-          this.store.updateTicketIndex({
-            ...cur,
-            status: 'cancelled',
-            stopTarget: null,
-            waitReason: reason,
-            updatedAt: this.now(),
-          })
-        })
-        continue
-      }
-      if (TERMINAL_STATUSES.has(revRow.status)) {
-        const activeLease = this.store.listLeases().find(l => l.ticketId === revRow.id)
-        if (activeLease) {
-          failures.push({ reviewerTicketId: revRow.id, reason: `Reviewer ${revRow.id} 仍持有工作区租约` })
-        }
-        continue
-      }
-      const handle = this.activeHandle(revRow)
-      if (!handle) {
-        if (revRow.status === 'paused') {
-          this.store.atomic(() => {
-            const cur = this.store.getTicketIndex(reviewerId)
-            if (!cur || cur.status !== 'paused') return
-            this.engine.stopTicket(cur.coreId, reason)
-            this.store.releaseLease(cur.id)
-            this.store.updateTicketIndex({
-              ...cur,
-              status: 'cancelled',
-              stopTarget: null,
-              waitReason: reason,
-              updatedAt: this.now(),
-            })
-          })
-          continue
-        }
-        failures.push({ reviewerTicketId: revRow.id, reason: `Reviewer ${revRow.id} 处于 ${revRow.status} 但缺少有效执行句柄` })
-        continue
-      }
-      const adapter = adapters[handle.adapter]
-      if (!adapter) {
-        failures.push({ reviewerTicketId: revRow.id, reason: `停止 Reviewer ${revRow.id} 时缺少适配器 ${handle.adapter}` })
-        continue
-      }
-      if (!this.store.getDoc('stop_requested', handle.assignmentId)) {
-        this.store.saveDoc('stop_requested', handle.assignmentId, true)
-        await adapter.requestStop(handle, reason).catch(() => {})
-      }
-      const q = await adapter.confirmQuiescence(handle).catch(err => ({
-        quiescent: false,
-        unknown: true,
-        reason: String(err),
-      }))
-      if (q.unknown || !q.quiescent) {
-        const failReason = `Reviewer ${revRow.id} 未确认静默: ${q.reason ?? '未知'}`
-        this.needsReconcile(revRow.id, `停止自动复核 Reviewer 未确认静默: ${q.reason ?? '未知'}`, handle.assignmentId, handle.generation)
-        failures.push({ reviewerTicketId: revRow.id, reason: failReason })
-        continue
-      }
-      this.store.atomic(() => {
-        const cur = this.store.getTicketIndex(reviewerId)
-        const curH = this.store.getWorkerHandle(handle.assignmentId)
-        if (!cur || !curH || TERMINAL_STATUSES.has(cur.status)) return
-        this.engine.stopTicket(cur.coreId, reason)
-        this.store.saveWorkerHandle({ ...curH, status: 'stopped', endedAt: this.now() })
-        this.store.releaseLease(cur.id, curH.assignmentId)
-        this.onGenerationEnded?.(curH.assignmentId, curH.generation)
-        this.store.updateTicketIndex({
-          ...cur,
-          status: 'cancelled',
-          stopTarget: null,
-          waitReason: reason,
-          updatedAt: this.now(),
-        })
-      })
-    }
-    return {
-      allQuiescent: failures.length === 0,
-      unstoppedReviewerIds: failures.map(f => f.reviewerTicketId),
-      ...(failures.length > 0 ? { failureReason: failures.map(f => f.reason).join('；') } : {}),
-    }
-  }
-
-  async executeAutoReviewSettlement(
-    batchId: string,
-    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
-  ): Promise<void> {
-    if (this.autoReviewSettlementInFlight.has(batchId)) return
-    this.autoReviewSettlementInFlight.add(batchId)
-    try {
-      const batch = this.store.getDoc<ReviewBatchDoc>('review_batch', batchId)
-      if (!batch || !batch.settlementId) return
-      const initialSettlement = this.store.getDoc<ReviewSettlementDoc>('review_settlement', batch.settlementId)
-      if (!initialSettlement || initialSettlement.status === 'done') return
-
-      const parentPre = this.store.getTicketIndex(batch.targetTicketId)
-      if (!parentPre) return
-      if (
-        parentPre.status === 'paused'
-        && !(initialSettlement.actionType === 'attention' && (initialSettlement.unstoppedReviewerIds?.length ?? 0) > 0)
-      ) {
-        return
-      }
-      if (this.isMigrationFrozen(parentPre.id)) {
-        return
-      }
-      if (
-        TERMINAL_STATUSES.has(parentPre.status)
-        || parentPre.stopTarget === 'cancelled'
-        || parentPre.requirementsVersion !== batch.requirementsVersion
-        || parentPre.activeGeneration !== batch.targetGeneration
-      ) {
-        if (initialSettlement.actionType === 'deliver' && initialSettlement.remoteIntent) {
-          return
-        }
-        this.store.atomic(() => {
-          const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', initialSettlement.id)
-          if (!cur || cur.status === 'done') return
-          const at = this.now()
-          this.store.saveDoc('review_settlement', cur.id, {
-            ...cur,
-            actionType: 'invalidate',
-            reason: '目标工单已撤销或需求版本已变更，取消未执行的自动复核裁决',
-            status: 'done',
-            updatedAt: at,
-            completedAt: at,
-          } satisfies ReviewSettlementDoc)
-        })
-        return
-      }
-
-      const claimed = this.store.atomic(() => {
-        const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', initialSettlement.id)
-        const p = this.store.getTicketIndex(batch.targetTicketId)
-        const continuingUnstoppedAttention = cur?.actionType === 'attention' && (cur.unstoppedReviewerIds?.length ?? 0) > 0
-        if (!cur || cur.status === 'done' || !p || (p.status === 'paused' && !continuingUnstoppedAttention) || this.isMigrationFrozen(p.id)) return null
-        if (TERMINAL_STATUSES.has(p.status) || p.stopTarget === 'cancelled' || p.requirementsVersion !== batch.requirementsVersion) return null
-        const updated: ReviewSettlementDoc = {
-          ...cur,
-          status: 'in_flight',
-          attempts: cur.attempts + 1,
-          updatedAt: this.now(),
-        }
-        this.store.saveDoc('review_settlement', cur.id, updated)
-        return updated
-      })
-      if (!claimed) return
-
-      if (claimed.actionType === 'attention') {
-        const stopRes = await this.stopBatchReviewersAndConfirmQuiescence(batch, adapters, '自动复核转人工处理，停止其余 Reviewer')
-        this.store.atomic(() => {
-          const p = this.store.getTicketIndex(batch.targetTicketId)
-          const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-          if (!p || !cur || cur.status === 'done' || TERMINAL_STATUSES.has(p.status)) return
-          const attId = this.persistAutoReviewAttentionInTx({
-            target: p,
-            batch,
-            settlementId: cur.id,
-            reasonCode: cur.reasonCode ?? 'abnormal',
-            reason: cur.reason,
-          })
-          const at = this.now()
-          if (!stopRes.allQuiescent) {
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              status: 'in_flight',
-              attentionId: attId,
-              unstoppedReviewerIds: stopRes.unstoppedReviewerIds,
-              blockedReason: stopRes.failureReason ?? '仍有 Reviewer 未确认静默，待后续核对',
-              updatedAt: at,
-            } satisfies ReviewSettlementDoc)
-            return
-          }
-          this.store.saveDoc('review_settlement', cur.id, {
-            ...cur,
-            status: 'done',
-            attentionId: attId,
-            unstoppedReviewerIds: [],
-            blockedReason: null,
-            updatedAt: at,
-            completedAt: at,
-          } satisfies ReviewSettlementDoc)
-        })
-        return
-      }
-
-      if (claimed.actionType === 'rework') {
-        const stopRes = await this.stopBatchReviewersAndConfirmQuiescence(batch, adapters, '自动复核进入返修，停止全部 Reviewer')
-        if (!stopRes.allQuiescent) {
-          this.store.atomic(() => {
-            const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-            if (!cur || cur.status === 'done') return
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              status: 'in_flight',
-              unstoppedReviewerIds: stopRes.unstoppedReviewerIds,
-              blockedReason: stopRes.failureReason ?? '仍有 Reviewer 未确认静默，待后续核对',
-              updatedAt: this.now(),
-            } satisfies ReviewSettlementDoc)
-          })
-          this.needsReconcile(
-            batch.targetTicketId,
-            `自动返修等待 Reviewer 静默未通过: ${stopRes.failureReason ?? '未知'}`,
-            batch.targetAssignmentId,
-            batch.targetGeneration,
-          )
-          return
-        }
-        const devHandle = this.store.getWorkerHandle(batch.targetAssignmentId)
-        if (devHandle) {
-          const devAdapter = adapters[devHandle.adapter]
-          if (devAdapter) {
-            const dq = await devAdapter.confirmQuiescence(devHandle).catch(err => ({
-              quiescent: false,
-              unknown: true,
-              reason: String(err),
-            }))
-            if (dq.unknown || !dq.quiescent) {
-              this.needsReconcile(
-                batch.targetTicketId,
-                `自动返修确认开发宿主静默失败: ${dq.reason ?? '未知'}`,
-                batch.targetAssignmentId,
-                batch.targetGeneration,
-              )
-              return
-            }
-          }
-        }
-        let wtErr: string | null = null
-        if (this.workspaces) {
-          try {
-            const ownerTree = this.store.getDoc<AllocatedWorktree>('worktree', batch.targetTicketId) ?? null
-            inspectVerifiedWorktreeIdentity({
-              worktreesRootDir: this.workspaces.paths.worktreeDir,
-              worktreePath: batch.targetWorktreePath,
-              expectedRepoCommonDir: batch.targetRepoCommonDir,
-              expectedBranchName: batch.branchName,
-              expectedBaseCommit: batch.baseCommit,
-              expectedVerifiedCommit: batch.verifiedCommit,
-              expectedDev: batch.worktreeDev,
-              expectedIno: batch.worktreeIno,
-              expectedOwnerWorktree: ownerTree,
-              requireClean: true,
-            })
-          } catch (err) {
-            wtErr = err instanceof Error ? err.message : String(err)
-          }
-        }
-        this.store.atomic(() => {
-          const p = this.requireTicket(batch.targetTicketId)
-          const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-          if (!cur || cur.status === 'done') return
-          if (
-            p.status !== 'verifying'
-            || p.stopTarget !== null
-            || this.isMigrationFrozen(p.id)
-            || p.requirementsVersion !== batch.requirementsVersion
-            || p.activeAssignmentId !== batch.targetAssignmentId
-            || p.activeGeneration !== batch.targetGeneration
-          ) {
-            return
-          }
-          const corePre = this.coreTicket(p)
-          const authFailure = !this.policy.revalidate(corePre.mandate)
-            ? `工单 ${p.id} 的 Mandate 已不再受当前 Policy 授权，拒绝自动返修`
-            : this.isEventRetracted(p.eventId)
-              ? `工单 ${p.id} 的源事件已撤回，拒绝自动返修`
-              : !this.dependenciesCurrent(p.id)
-                ? `工单 ${p.id} 的上游依赖已失效，拒绝自动返修`
-                : null
-          if (authFailure) {
-            const attId = this.persistAutoReviewAttentionInTx({
-              target: p,
-              batch,
-              settlementId: cur.id,
-              reasonCode: 'abnormal',
-              reason: authFailure,
-            })
-            const at = this.now()
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              actionType: 'attention',
-              reasonCode: 'abnormal',
-              reason: authFailure,
-              status: 'done',
-              attentionId: attId,
-              updatedAt: at,
-              completedAt: at,
-            } satisfies ReviewSettlementDoc)
-            return
-          }
-          if (wtErr) {
-            const attId = this.persistAutoReviewAttentionInTx({
-              target: p,
-              batch,
-              settlementId: cur.id,
-              reasonCode: 'worktree_invalid',
-              reason: `自动返修前工作树身份校验失败: ${wtErr}`,
-            })
-            const at = this.now()
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              actionType: 'attention',
-              reasonCode: 'worktree_invalid',
-              reason: `自动返修前工作树身份校验失败: ${wtErr}`,
-              status: 'done',
-              attentionId: attId,
-              updatedAt: at,
-              completedAt: at,
-            } satisfies ReviewSettlementDoc)
-            return
-          }
-          const conflictingLease = this.store.listLeases().find(l =>
-            this.isSameOrSubpath(l.workspaceDir, batch.targetWorktreePath)
-            || this.isSameOrSubpath(batch.targetWorktreePath, l.workspaceDir),
-          )
-          if (conflictingLease) {
-            const attId = this.persistAutoReviewAttentionInTx({
-              target: p,
-              batch,
-              settlementId: cur.id,
-              reasonCode: 'worktree_invalid',
-              reason: `自动返修前检测到冲突工作区租约 (${conflictingLease.ticketId})`,
-            })
-            const at = this.now()
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              actionType: 'attention',
-              reasonCode: 'worktree_invalid',
-              reason: `自动返修前检测到冲突工作区租约 (${conflictingLease.ticketId})`,
-              status: 'done',
-              attentionId: attId,
-              updatedAt: at,
-              completedAt: at,
-            } satisfies ReviewSettlementDoc)
-            return
-          }
-          const core = this.coreTicket(p)
-          const running = runningAssignment(core)
-          if (core.ended || !running || running.id !== batch.targetAssignmentId) {
-            const mismatchReason = `Core Assignment 状态失配：预期开放且 runningAssignment=${batch.targetAssignmentId}，实际 ${running?.id ?? 'null'}`
-            const attId = this.persistAutoReviewAttentionInTx({
-              target: p,
-              batch,
-              settlementId: cur.id,
-              reasonCode: 'core_mismatch',
-              reason: mismatchReason,
-            })
-            const at = this.now()
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              actionType: 'attention',
-              reasonCode: 'core_mismatch',
-              reason: mismatchReason,
-              status: 'done',
-              attentionId: attId,
-              updatedAt: at,
-              completedAt: at,
-            } satisfies ReviewSettlementDoc)
-            return
-          }
-          const at = this.now()
-          const prevHandle = this.store.getWorkerHandle(batch.targetAssignmentId)
-          if (prevHandle && prevHandle.status !== 'stopped' && prevHandle.status !== 'completed') {
-            this.store.saveWorkerHandle({ ...prevHandle, status: 'stopped', endedAt: at })
-          }
-          if (prevHandle) {
-            this.onGenerationEnded?.(prevHandle.assignmentId, prevHandle.generation)
-          }
-          this.tickets.restart(core, running, 'auto_review_rework', cur.remediationNote ?? cur.reason)
-          const updatedCore = this.coreTicket(p)
-          const nextPending = latestAssignment(updatedCore)
-          this.store.deleteDoc('pending_review', p.id)
-          this.store.deleteDoc('candidate_report', batch.targetAssignmentId)
-          this.store.saveDoc('auto_review_protection', p.id, {
-            workspaceDir: batch.targetWorktreePath,
-            batchId: null,
-            reason: `自动返修第 ${batch.reworksUsed + 1} 次交接保护`,
-            protectedAt: at,
-          })
-          saveTicketMeta(this.store, p.id, {
-            autoReviewReworksUsed: batch.reworksUsed + 1,
-            humanPriority: 1,
-          })
-          this.store.updateTicketIndex({
-            ...p,
-            status: 'queued',
-            activeAssignmentId: null,
-            launchAttemptId: null,
-            waitReason: `自动复核第 ${batch.reviewRound} 轮阻塞，已进入第 ${batch.reworksUsed + 1}/${batch.maxReworkRounds} 次自动返修`,
-            updatedAt: at,
-          })
-          this.store.saveDoc('review_settlement', cur.id, {
-            ...cur,
-            status: 'done',
-            effectRef: nextPending?.id ?? null,
-            updatedAt: at,
-            completedAt: at,
-          } satisfies ReviewSettlementDoc)
-        })
-        return
-      }
-
-      if (claimed.actionType === 'deliver') {
-        const stopRes = await this.stopBatchReviewersAndConfirmQuiescence(batch, adapters, '自动复核全部通过，停止其余 Reviewer 准备交付')
-        if (!stopRes.allQuiescent) {
-          this.store.atomic(() => {
-            const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-            if (!cur || cur.status === 'done') return
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              status: 'in_flight',
-              unstoppedReviewerIds: stopRes.unstoppedReviewerIds,
-              blockedReason: stopRes.failureReason ?? '仍有 Reviewer 未确认静默，待后续核对',
-              updatedAt: this.now(),
-            } satisfies ReviewSettlementDoc)
-          })
-          this.needsReconcile(
-            batch.targetTicketId,
-            `自动复核交付前 Reviewer 未确认静默: ${stopRes.failureReason ?? '未知'}`,
-            batch.targetAssignmentId,
-            batch.targetGeneration,
-          )
-          return
-        }
-        let wtErr: string | null = null
-        if (this.workspaces) {
-          try {
-            const ownerTree = this.store.getDoc<AllocatedWorktree>('worktree', batch.targetTicketId) ?? null
-            inspectVerifiedWorktreeIdentity({
-              worktreesRootDir: this.workspaces.paths.worktreeDir,
-              worktreePath: batch.targetWorktreePath,
-              expectedRepoCommonDir: batch.targetRepoCommonDir,
-              expectedBranchName: batch.branchName,
-              expectedBaseCommit: batch.baseCommit,
-              expectedVerifiedCommit: batch.verifiedCommit,
-              expectedDev: batch.worktreeDev,
-              expectedIno: batch.worktreeIno,
-              expectedOwnerWorktree: ownerTree,
-              requireClean: true,
-            })
-          } catch (err) {
-            wtErr = err instanceof Error ? err.message : String(err)
-          }
-        }
-        if (wtErr) {
-          this.store.atomic(() => {
-            const p = this.requireTicket(batch.targetTicketId)
-            const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-            if (!cur || cur.status === 'done') return
-            const attId = this.persistAutoReviewAttentionInTx({
-              target: p,
-              batch,
-              settlementId: cur.id,
-              reasonCode: 'worktree_invalid',
-              reason: `交付前工作树身份复核失败: ${wtErr}`,
-            })
-            const at = this.now()
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              actionType: 'attention',
-              reasonCode: 'worktree_invalid',
-              reason: `交付前工作树身份复核失败: ${wtErr}`,
-              status: 'done',
-              attentionId: attId,
-              updatedAt: at,
-              completedAt: at,
-            } satisfies ReviewSettlementDoc)
-          })
-          return
-        }
-
-        const parentNow = this.requireTicket(batch.targetTicketId)
-        const devHandle = this.store.getWorkerHandle(batch.targetAssignmentId)
-        const savedCandidate = this.store.getDoc<ReportInput>('candidate_report', batch.targetAssignmentId)
-        if (!devHandle) {
-          this.store.atomic(() => {
-            const p = this.requireTicket(batch.targetTicketId)
-            const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-            if (!cur || cur.status === 'done') return
-            const attId = this.persistAutoReviewAttentionInTx({
-              target: p,
-              batch,
-              settlementId: cur.id,
-              reasonCode: 'core_mismatch',
-              reason: '交付前找不到原开发执行句柄',
-            })
-            const at = this.now()
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              actionType: 'attention',
-              reasonCode: 'core_mismatch',
-              reason: '交付前找不到原开发执行句柄',
-              status: 'done',
-              attentionId: attId,
-              updatedAt: at,
-              completedAt: at,
-            } satisfies ReviewSettlementDoc)
-          })
-          return
-        }
-
-        const acquiredLease = this.store.atomic(() => {
-          const p = this.requireTicket(batch.targetTicketId)
-          const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-          if (
-            !cur
-            || cur.status === 'done'
-            || p.status !== 'verifying'
-            || p.stopTarget !== null
-            || this.isMigrationFrozen(p.id)
-            || p.requirementsVersion !== batch.requirementsVersion
-            || p.activeAssignmentId !== batch.targetAssignmentId
-            || p.activeGeneration !== batch.targetGeneration
-          ) {
-            return false
-          }
-          const coreDeliver = this.coreTicket(p)
-          const deliverAuthFailure = !this.policy.revalidate(coreDeliver.mandate)
-            ? `工单 ${p.id} 的 Mandate 已不再受当前 Policy 授权，拒绝最终交付`
-            : this.isEventRetracted(p.eventId)
-              ? `工单 ${p.id} 的源事件已撤回，拒绝最终交付`
-              : !this.dependenciesCurrent(p.id)
-                ? `工单 ${p.id} 的上游依赖已失效，拒绝最终交付`
-                : null
-          if (deliverAuthFailure) {
-            const attId = this.persistAutoReviewAttentionInTx({
-              target: p,
-              batch,
-              settlementId: cur.id,
-              reasonCode: 'abnormal',
-              reason: deliverAuthFailure,
-            })
-            const at = this.now()
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              actionType: 'attention',
-              reasonCode: 'abnormal',
-              reason: deliverAuthFailure,
-              status: 'done',
-              attentionId: attId,
-              updatedAt: at,
-              completedAt: at,
-            } satisfies ReviewSettlementDoc)
-            return false
-          }
-          const conflicting = this.store.listLeases().find(l =>
-            l.ticketId !== p.id
-            && (
-              this.isSameOrSubpath(l.workspaceDir, batch.targetWorktreePath)
-              || this.isSameOrSubpath(batch.targetWorktreePath, l.workspaceDir)
-            ),
-          )
-          if (conflicting) return false
-          this.store.acquireLease({
-            workspaceDir: batch.targetWorktreePath,
-            ticketId: p.id,
-            repoCommonDir: batch.targetRepoCommonDir,
-            assignmentId: batch.targetAssignmentId,
-            generation: batch.targetGeneration,
-            mode: 'write',
-            dirty: false,
-            acquiredAt: this.now(),
-          })
-          return true
-        })
-        if (!acquiredLease) return
-
-        const candidateSummary = savedCandidate?.summary ?? batch.summary ?? '自动复核全部通过'
-        const candidateEvidence = evidenceList(savedCandidate?.evidence)
-        let finalGate: LandingGateResult
-        const savedFinalGate = claimed.pendingFinalGate
-        if (savedFinalGate?.passed) {
-          finalGate = savedFinalGate
-        } else if (parentNow.gitDeliveryMode === 'local_only') {
-          finalGate = {
-            passed: true,
-            verifiedCommit: batch.verifiedCommit,
-            summary: `本地自动复核通过（${batch.verifiedCommit.slice(0, 12)}）`,
-            evidence: [{ kind: 'auto_review_approved', batchId: batch.id, verifiedCommit: batch.verifiedCommit }],
-          }
-        } else {
-          const deliveryOpId = key('auto-review-deliver', batch.batchKey)
-          this.store.atomic(() => {
-            const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-            if (!cur || cur.remoteIntent) return
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              remoteIntent: {
-                repoCommonDir: batch.targetRepoCommonDir,
-                branchName: batch.branchName,
-                targetCommit: batch.verifiedCommit,
-                opId: deliveryOpId,
-                gitDeliveryMode: parentNow.gitDeliveryMode,
-                step: 'deliver',
-                startedAt: this.now(),
-              },
-              updatedAt: this.now(),
-            } satisfies ReviewSettlementDoc)
-          })
-          finalGate = await this.landingGate({
-            ticketId: parentNow.id,
-            requirementsVersion: batch.requirementsVersion,
-            assignmentId: batch.targetAssignmentId,
-            generation: batch.targetGeneration,
-            accessMode: 'write',
-            gitDeliveryMode: parentNow.gitDeliveryMode,
-            repoCommonDir: batch.targetRepoCommonDir,
-            workspaceDir: devHandle.workspaceDir,
-            summary: candidateSummary,
-            evidence: candidateEvidence,
-            skipRemoteDelivery: false,
-            requireCleanWorktree: true,
-            baseCommit: batch.baseCommit,
-          })
-          if (!finalGate.passed) {
-            const reasonCode: AutoReviewAttentionReasonCode = finalGate.needsReconcile ? 'delivery_unknown' : 'worktree_invalid'
-            const reason = finalGate.summary ?? '最终远端交付门禁未通过或状态未知'
-            this.store.atomic(() => {
-              const p = this.requireTicket(batch.targetTicketId)
-              const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-              this.store.releaseLease(p.id, batch.targetAssignmentId)
-              if (!cur || cur.status === 'done') return
-              const attId = this.persistAutoReviewAttentionInTx({
-                target: p,
-                batch,
-                settlementId: cur.id,
-                reasonCode,
-                reason,
-              })
-              const at = this.now()
-              this.store.saveDoc('review_settlement', cur.id, {
-                ...cur,
-                blockedReason: reason,
-                attentionId: attId,
-                status: 'done',
-                updatedAt: at,
-                completedAt: at,
-              } satisfies ReviewSettlementDoc)
-            })
-            return
-          }
-          this.store.atomic(() => {
-            const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-            if (!cur || cur.status === 'done') return
-            this.store.saveDoc('review_settlement', cur.id, {
-              ...cur,
-              pendingFinalGate: {
-                passed: true,
-                ...(finalGate.verifiedCommit ? { verifiedCommit: finalGate.verifiedCommit } : {}),
-                ...(finalGate.summary ? { summary: finalGate.summary } : {}),
-                ...(finalGate.evidence ? { evidence: finalGate.evidence } : {}),
-              },
-              ...(cur.remoteIntent ? { remoteIntent: { ...cur.remoteIntent, step: 'done', receipt: finalGate.evidence ?? null } } : {}),
-              updatedAt: this.now(),
-            } satisfies ReviewSettlementDoc)
-          })
-        }
-
-        const allNonBlocking: AutoReviewFindingItem[] = []
-        for (const resId of Object.values(batch.validResultsByReviewer)) {
-          const doc = this.store.getDoc<ReviewResultDoc>('review_result', resId)
-          if (doc && !doc.stale && doc.nonBlocking.length > 0) {
-            allNonBlocking.push(...doc.nonBlocking)
-          }
-        }
-        const nonBlockingText = allNonBlocking.length > 0
-          ? `非阻塞建议：${allNonBlocking.map(nb => `${nb.anchor}: ${nb.instruction}`).join('；')}`
-          : ''
-
-        this.store.atomic(() => {
-          const fresh = this.requireTicket(batch.targetTicketId)
-          const currentHandle = this.store.getWorkerHandle(batch.targetAssignmentId)
-          const cur = this.store.getDoc<ReviewSettlementDoc>('review_settlement', claimed.id)
-          if (
-            !cur
-            || cur.status === 'done'
-            || !currentHandle
-            || fresh.status !== 'verifying'
-            || fresh.activeAssignmentId !== batch.targetAssignmentId
-            || fresh.activeGeneration !== batch.targetGeneration
-            || fresh.requirementsVersion !== batch.requirementsVersion
-            || fresh.stopTarget !== null
-            || this.isMigrationFrozen(fresh.id)
-          ) {
-            this.store.releaseLease(batch.targetTicketId, batch.targetAssignmentId)
-            return
-          }
-          const at = this.now()
-          const tree = this.store.getDoc<AllocatedWorktree>('worktree', fresh.id)
-          const snapshot = this.store.getDoc<ReviewInputSnapshot>('review_snapshot', batch.snapshotId)
-          const noTestsNote = snapshot && !snapshot.testsConfigured ? '未配置验收命令，未运行项目测试' : ''
-          const mergedEvidence = [...candidateEvidence, ...(finalGate.evidence ?? [])]
-          const finalSummary = [
-            candidateSummary,
-            finalGate.summary,
-            batch.summary,
-            noTestsNote,
-            nonBlockingText,
-            tree ? `工作树 ${tree.worktreePath} 分支 ${tree.branchName}` : '',
-          ].filter(Boolean).join('\n')
-          const reportId = key(
-            'report',
-            currentHandle.assignmentId,
-            String(currentHandle.generation),
-            savedCandidate?.threadId ?? currentHandle.hostSessionId,
-            savedCandidate?.turnId ?? currentHandle.hostTurnId ?? '',
-            String(batch.requirementsVersion),
-            finalSummary,
-            'true',
-          )
-          this.store.deleteDoc('auto_review_protection', fresh.id)
-          this.store.deleteDoc('candidate_report', currentHandle.assignmentId)
-          this.saveVerificationFinding(fresh.id, {
-            passed: true,
-            source: 'report',
-            satisfied: ['本地验收通过', `第 ${batch.reviewRound} 轮自动独立复核全部通过`],
-            missing: [],
-            at,
-          })
-          this.commitResult(
-            fresh,
-            currentHandle,
-            savedCandidate ?? {
-              assignmentId: currentHandle.assignmentId,
-              generation: currentHandle.generation,
-              requirementsVersion: batch.requirementsVersion,
-              summary: candidateSummary,
-              accepted: true,
-            },
-            reportId,
-            finalSummary,
-            mergedEvidence,
-          )
-          this.store.saveDoc('review_settlement', cur.id, {
-            ...cur,
-            status: 'done',
-            resultRef: reportRef(reportId),
-            pendingFinalGate: null,
-            unstoppedReviewerIds: [],
-            blockedReason: null,
-            ...(cur.remoteIntent ? { remoteIntent: { ...cur.remoteIntent, step: 'done', receipt: finalGate.evidence ?? null } } : {}),
-            updatedAt: at,
-            completedAt: at,
-          } satisfies ReviewSettlementDoc)
-        })
-      }
-    } finally {
-      this.autoReviewSettlementInFlight.delete(batchId)
-    }
-  }
-
-  private async reconcileAutoReviewStartup(
-    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
-  ): Promise<string[]> {
-    const reconciled: string[] = []
-    for (const row of this.store.listTicketIndices({ status: 'verifying' })) {
-      const meta = getTicketMeta(this.store, row.id)
-      if (!meta.autoReview || !row.activeAssignmentId) continue
-      const pending = this.store.getDoc<{ autoReviewBatchId?: string | null }>('pending_review', row.id)
-      if (pending?.autoReviewBatchId) {
-        const linkedBatch = this.store.getDoc<ReviewBatchDoc>('review_batch', pending.autoReviewBatchId)
-        if (!linkedBatch) {
-          this.store.atomic(() => {
-            const fresh = this.requireTicket(row.id)
-            if (fresh.status === 'verifying') {
-              this.quarantineBrokenAutoReviewBatchInTx(fresh, `启动恢复发现 pending_review 指向缺失批次 ${pending.autoReviewBatchId}`)
-            }
-          })
-          reconciled.push(row.id)
-        }
-        continue
-      }
-      const reviewRound = (meta.autoReviewReworksUsed ?? 0) + 1
-      const batchKey = buildAutoReviewBatchKey(row.id, row.activeGeneration, reviewRound)
-      if (this.store.getDoc<ReviewBatchDoc>('review_batch', reviewBatchDocId(batchKey))) continue
-      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-      const savedReport = this.store.getDoc<ReportInput>('candidate_report', row.activeAssignmentId)
-      if (handle && savedReport && savedReport.generation === handle.generation && savedReport.requirementsVersion === row.requirementsVersion) {
-        await this.finishVerification({ proceed: true, row, handle, view: this.view(row) }, savedReport, adapters)
-        reconciled.push(row.id)
-      } else {
-        const tree = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
-        const at = this.now()
-        const bId = reviewBatchDocId(batchKey)
-        const sId = reviewSettlementDocId(batchKey)
-        const reason = '启动恢复发现 verifying 自动复核工单缺少可恢复候选验收输入，转人工处理并保留现场'
-        this.store.atomic(() => {
-          const fresh = this.requireTicket(row.id)
-          if (fresh.status !== 'verifying') return
-          const brokenBatch: ReviewBatchDoc = {
-            id: bId,
-            batchKey,
-            targetTicketId: fresh.id,
-            targetAssignmentId: fresh.activeAssignmentId ?? '',
-            targetGeneration: fresh.activeGeneration,
-            requirementsVersion: fresh.requirementsVersion,
-            reviewRound,
-            reworksUsed: meta.autoReviewReworksUsed ?? 0,
-            maxReworkRounds: meta.maxReworkRounds ?? 3,
-            reviewerCount: meta.reviewerCount ?? 2,
-            baseCommit: tree?.baseCommit ?? '',
-            verifiedCommit: '',
-            targetArtifactDigest: '',
-            targetWorktreePath: tree?.worktreePath ?? fresh.workspaceDir,
-            targetRepoCommonDir: tree?.repoCommonDir ?? fresh.repoCommonDir,
-            branchName: tree?.branchName ?? '',
-            worktreeDev: '',
-            worktreeIno: '',
-            snapshotId: reviewSnapshotDocId(batchKey),
-            poolAllocations: [],
-            requiredReviewerTicketIds: [],
-            validResultsByReviewer: {},
-            invalidEvents: [{ reviewerTicketId: fresh.id, reasonCode: 'missing_evidence', reason, at }],
-            status: 'settled',
-            summary: reason,
-            settlementId: sId,
-            createdAt: at,
-            deadlineAt: at,
-            settledAt: at,
-          }
-          this.store.saveDoc('review_batch', bId, brokenBatch)
-          const attId = this.persistAutoReviewAttentionInTx({
-            target: fresh,
-            batch: brokenBatch,
-            settlementId: sId,
-            reasonCode: 'missing_evidence',
-            reason,
-          })
-          this.store.saveDoc('review_settlement', sId, {
-            id: sId,
-            batchId: bId,
-            batchKey,
-            targetTicketId: fresh.id,
-            targetAssignmentId: brokenBatch.targetAssignmentId,
-            targetGeneration: brokenBatch.targetGeneration,
-            requirementsVersion: brokenBatch.requirementsVersion,
-            targetArtifactDigest: '',
-            reviewRound,
-            actionType: 'attention',
-            reasonCode: 'missing_evidence',
-            reason,
-            status: 'done',
-            attempts: 1,
-            effectRef: null,
-            resultRef: null,
-            remediationNote: null,
-            attentionId: attId,
-            blockedReason: null,
-            createdAt: at,
-            updatedAt: at,
-            completedAt: at,
-          } satisfies ReviewSettlementDoc)
-        })
-        reconciled.push(row.id)
-      }
-    }
-
-    for (const entry of this.store.listDocs<ReviewBatchDoc>('review_batch')) {
-      const batch = entry.value
-      if (batch.status !== 'collecting') continue
-      const parent = this.store.getTicketIndex(batch.targetTicketId)
-      if (!parent || TERMINAL_STATUSES.has(parent.status) || parent.status === 'paused' || this.isMigrationFrozen(parent.id)) {
-        continue
-      }
-      const fracture = this.inspectAutoReviewBatchFracture(batch)
-      if (fracture) {
-        this.store.atomic(() => {
-          const freshParent = this.store.getTicketIndex(batch.targetTicketId)
-          if (freshParent && !TERMINAL_STATUSES.has(freshParent.status)) {
-            this.quarantineBrokenAutoReviewBatchInTx(freshParent, fracture, batch.batchKey, batch)
-          }
-        })
-        reconciled.push(batch.targetTicketId)
-        continue
-      }
-      for (const reviewerId of batch.requiredReviewerTicketIds) {
-        if (batch.validResultsByReviewer[reviewerId]) continue
-        const revRow = this.store.getTicketIndex(reviewerId)
-        if (!revRow) {
-          this.recordAutoReviewInvalidEvent(batch.id, reviewerId, 'abnormal', `启动恢复缺失必需 Reviewer 工单 ${reviewerId}`)
-          reconciled.push(batch.targetTicketId)
-          break
-        }
-        if (revRow.status === 'queued') continue
-        if (revRow.status === 'failed' || revRow.status === 'cancelled' || revRow.status === 'completed') {
-          this.recordAutoReviewInvalidEvent(batch.id, reviewerId, 'abnormal', `启动恢复发现 Reviewer ${reviewerId} 已结束 (${revRow.status}) 但缺少有效复核结果`)
-          reconciled.push(batch.targetTicketId)
-          break
-        }
-        const handle = this.store.getWorkerHandle(revRow.activeAssignmentId)
-        if (handle) {
-          const adapter = adapters[handle.adapter]
-          if (adapter) {
-            const q = await adapter.confirmQuiescence(handle).catch(() => ({ quiescent: false, unknown: true, reason: '启动探测异常' }))
-            if (!q.unknown && q.quiescent) {
-              this.recordAutoReviewInvalidEvent(batch.id, reviewerId, 'abnormal', `启动恢复探测到 Reviewer ${reviewerId} 已异常终止且无有效复核结果`)
-              reconciled.push(batch.targetTicketId)
-              break
-            }
-          }
-        }
-      }
-      const startupPrefetch = Object.keys(batch.validResultsByReviewer).length >= batch.requiredReviewerTicketIds.length
-        ? this.prefetchCrossRoundForBatch(batch)
-        : undefined
-      this.store.atomic(() => {
-        const settled = this.adjudicateAutoReviewBatchInTx(batch.id, startupPrefetch)
-        if (settled) reconciled.push(batch.targetTicketId)
-      })
-    }
-
-    for (const entry of this.store.listDocs<ReviewSettlementDoc>('review_settlement')) {
-      const s = entry.value
-      if (s.status === 'done') continue
-      await this.executeAutoReviewSettlement(s.batchId, adapters)
-      reconciled.push(s.targetTicketId)
-    }
-
-    return reconciled
   }
 
   async takeOverExecution(
@@ -11892,7 +8648,6 @@ export class Domain {
         globalSeen.add(id)
         nodeIds.push(id)
         for (const childId of listChildTicketIds(this.store, id)) {
-          if (getTicketMeta(this.store, childId).autoReviewBatchId) continue
           visit(childId)
         }
       }
@@ -11965,10 +8720,6 @@ export class Domain {
         let blockReason: string | null = null
         if (existingMig && existingMig.opId !== params.opId) {
           blockReason = `工单 ${row.id} 正在执行其他迁移操作 (${existingMig.opId})，请稍后重试`
-        } else if (meta.autoReviewBatchId) {
-          blockReason = `自动复核内部 Reviewer 席位 ${row.id} 受批次分池绑定约束，禁止单独接管或跨池改派`
-        } else if (meta.autoReview && this.hasUnresolvedAutoReviewRemoteDelivery(row.id)) {
-          blockReason = `工单 ${row.id} 存在未决远端交付或 delivery_unknown 核对，禁止接管`
         } else if (params.normalizedWorkspace && row.workspaceDir !== params.normalizedWorkspace) {
           blockReason = '工单工作区与接管目录不匹配'
         } else if (isNoWorkspace(row.workspaceDir) && !executionPoolSupportsNoWorkspace(params.targetPool)) {
@@ -12301,7 +9052,6 @@ export class Domain {
     fromPool: ExecutionPoolKey,
     targetPool: ExecutionPoolKey,
   ): boolean {
-    if (meta.autoReviewBatchId) return false
     return fromPool !== targetPool && (row.role === 'reviewer' || Boolean(meta.reviewTargetTicketId)) && meta.explicitPool === fromPool
   }
 
