@@ -288,6 +288,30 @@ test('3. 同仓并发写自动分配多 worktree、LandingGate 核验与干净�
           { id: 'T-02', repoCommonDir: repoInspection.repoCommonDir, accessMode: 'write', status: 'queued' },
         ],
       }),
+      false,
+    )
+    assert.equal(
+      manager.shouldIsolateWorktree({
+        workspaceDir: repoDir,
+        accessMode: 'write',
+        ticketId: 'T-02',
+        activeTickets: [
+          { id: 'T-01', repoCommonDir: repoInspection.repoCommonDir, accessMode: 'write', status: 'running' },
+          { id: 'T-02', repoCommonDir: repoInspection.repoCommonDir, accessMode: 'write', status: 'queued' },
+        ],
+      }),
+      true,
+    )
+    assert.equal(
+      manager.shouldIsolateWorktree({
+        workspaceDir: repoDir,
+        accessMode: 'write',
+        ticketId: 'T-02',
+        activeTickets: [
+          { id: 'T-01', repoCommonDir: repoInspection.repoCommonDir, accessMode: 'live_read', status: 'running' },
+          { id: 'T-02', repoCommonDir: repoInspection.repoCommonDir, accessMode: 'write', status: 'queued' },
+        ],
+      }),
       true,
     )
 

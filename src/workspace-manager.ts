@@ -87,10 +87,12 @@ export interface PrepareWriteRequest {
   workspaceDir: string
   ticketId: string
   generation: number
-  isolate: boolean
+  isolate?: boolean
+  isolateMode?: 'auto' | 'always' | 'never'
   requireCleanBase?: boolean
   existing?: AllocatedWorktree
-  otherWrites: {workspaceDir:string, repoCommonDir:string}[]
+  otherOccupations?: {workspaceDir:string, repoCommonDir:string, accessMode?: AccessMode}[]
+  otherWrites?: {workspaceDir:string, repoCommonDir:string}[]
 }
 
 export interface AllocatedWorktree {
@@ -433,6 +435,7 @@ export class WorkspaceManager {
     const inspection = this.inspectWorkspace(input.workspaceDir)
     if (!inspection.isGitRepo) return false
     if (input.isolateWorktree === true) return true
+    if (input.isolateWorktree === false) return false
     if (input.accessMode !== 'write') return false
 
     if (input.activeWriteTicketsOnRepo !== undefined) {
@@ -440,16 +443,14 @@ export class WorkspaceManager {
     }
 
     if (input.activeTickets) {
-      const writeTicketIds = new Set<string>()
       for (const ticket of input.activeTickets) {
-        if (ticket.accessMode !== 'write') continue
+        if (input.ticketId && ticket.id === input.ticketId) continue
         if (ticket.status !== undefined && INACTIVE_TICKET_STATUSES.has(ticket.status)) continue
         const matchesRepo = ticket.repoCommonDir === inspection.repoCommonDir
           || (inspection.topLevelDir !== undefined && ticket.repoCommonDir === inspection.topLevelDir)
-        if (matchesRepo) writeTicketIds.add(ticket.id)
+        if (matchesRepo) return true
       }
-      if (input.ticketId) writeTicketIds.add(input.ticketId)
-      return writeTicketIds.size >= 2
+      return false
     }
 
     return false

@@ -265,7 +265,7 @@ test('6. /mcp 环回 Host/Origin 防护、404 断线重握、/mcp/worker 分权�
       const workerTools = await workerToolsRes.json() as { result: { tools: { name: string }[] } }
       assert.deepEqual(
         workerTools.result.tools.map(t => t.name),
-        ['sa_worker_progress', 'sa_worker_attention', 'sa_worker_read_snapshot', 'sa_worker_report'],
+        ['sa_worker_progress', 'sa_worker_attention', 'sa_worker_report'],
       )
 
       const forbiddenCall = await fetch(`http://127.0.0.1:${port}/mcp/worker`, {
