@@ -2,7 +2,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from 'node:path'
 import {
   formatWorkerInputEnvelope,
   isNoWorkspace,
@@ -610,7 +610,7 @@ function isAllowedTestNamePattern(pattern: string): boolean {
 }
 
 function isAllowedNodeTestArg(rawArg: string, workspaceDir: string): boolean {
-  if (!isTokenSafeInsideWorkspace(rawArg, workspaceDir)) return false
+  if (!isTokenSafeInsideWorkspace(rawArg, workspaceDir) || isDotGitRelativePath(rawArg, workspaceDir)) return false
   if (ALLOWED_NODE_TEST_EXT.test(rawArg)) return true
   const resolvedTarget = isAbsolute(rawArg) ? resolvePath(rawArg) : resolvePath(workspaceDir, rawArg)
   try {
@@ -627,12 +627,51 @@ function isSafeLocalScriptArg(rawArg: string, workspaceDir: string): boolean {
   if (/^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._,:-]+)?$/.test(rawArg) || /^-[A-Za-z0-9]+$/.test(rawArg)) {
     return true
   }
-  return !isDotGitRelativePath(rawArg) && isRelativeSafeWorkspacePath(rawArg, workspaceDir)
+  return !isDotGitRelativePath(rawArg, workspaceDir) && isRelativeSafeWorkspacePath(rawArg, workspaceDir)
 }
 
-function isDotGitRelativePath(rawArg: string): boolean {
-  const normalized = rawArg.replace(/\\/g, '/').replace(/^\.\//, '')
-  return normalized === '.git' || normalized.startsWith('.git/')
+function normalizeForPlatformPathCompare(p: string): string {
+  return process.platform === 'darwin' || process.platform === 'win32' ? p.toLowerCase() : p
+}
+
+function isInsideDotGitDir(realTarget: string, realWs: string): boolean {
+  const gitDir = normalizeForPlatformPathCompare(join(realWs, '.git'))
+  const target = normalizeForPlatformPathCompare(realTarget)
+  return target === gitDir || target.startsWith(gitDir + sep)
+}
+
+function resolveRealPathWithAncestors(rawPath: string, workspaceDir: string): string {
+  const resolvedWs = resolvePath(workspaceDir)
+  const target = isAbsolute(rawPath) ? resolvePath(rawPath) : resolvePath(resolvedWs, rawPath)
+  let realTarget = target
+  const missing: string[] = []
+  let cursor = target
+  while (true) {
+    try {
+      const resolvedCursor = realpathSync(cursor)
+      realTarget = missing.length > 0 ? join(resolvedCursor, ...missing.reverse()) : resolvedCursor
+      break
+    } catch {
+      const parent = dirname(cursor)
+      if (parent === cursor) break
+      missing.push(basename(cursor))
+      cursor = parent
+    }
+  }
+  return realTarget
+}
+
+function isDotGitRelativePath(rawArg: string, workspaceDir?: string): boolean {
+  const normalized = posix.normalize(rawArg.replace(/\\/g, '/'))
+  if (normalized.split('/').some(seg => seg.toLowerCase() === '.git')) return true
+  if (workspaceDir && !isNoWorkspace(workspaceDir)) {
+    const resolvedWs = resolvePath(workspaceDir)
+    let realWs = resolvedWs
+    try { realWs = realpathSync(resolvedWs) } catch {}
+    const realTarget = resolveRealPathWithAncestors(rawArg, workspaceDir)
+    if (isInsideDotGitDir(realTarget, realWs)) return true
+  }
+  return false
 }
 
 function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boolean {
@@ -779,7 +818,7 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
         if (arg === '-u' || arg === '-A' || arg === '--all') continue
         return false
       }
-      if (isDotGitRelativePath(arg) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+      if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
     }
     return true
   }
@@ -1067,7 +1106,7 @@ export function isScopedLocalWorktreeCommandAllowed(
         script.startsWith('-')
         || !/\.(?:js|mjs|cjs)$/i.test(script)
         || /[*?[{]/.test(script)
-        || isDotGitRelativePath(script)
+        || isDotGitRelativePath(script, workspaceDir)
         || !isRelativeSafeWorkspacePath(script, workspaceDir)
         || !rest.slice(1).every(a => isSafeLocalScriptArg(a, workspaceDir))
       ) {
@@ -1082,7 +1121,7 @@ export function isScopedLocalWorktreeCommandAllowed(
           if (arg === '-v' || arg === 'discover') continue
           if (arg === '-s') {
             const dirArg = rest[i + 1] ?? ''
-            if (!isRelativeSafeWorkspacePath(dirArg, workspaceDir)) return false
+            if (isDotGitRelativePath(dirArg, workspaceDir) || !isRelativeSafeWorkspacePath(dirArg, workspaceDir)) return false
             i++
             continue
           }
@@ -1093,7 +1132,7 @@ export function isScopedLocalWorktreeCommandAllowed(
             continue
           }
           if (arg.startsWith('-')) return false
-          if (!/\.py$/i.test(arg) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+          if (!/\.py$/i.test(arg) || isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
         }
         continue
       }
@@ -1103,7 +1142,7 @@ export function isScopedLocalWorktreeCommandAllowed(
         || pyScript.startsWith('-')
         || !/\.py$/i.test(pyScript)
         || /[*?[{]/.test(pyScript)
-        || isDotGitRelativePath(pyScript)
+        || isDotGitRelativePath(pyScript, workspaceDir)
         || !isRelativeSafeWorkspacePath(pyScript, workspaceDir)
         || !rest.slice(1).every(a => isSafeLocalScriptArg(a, workspaceDir))
       ) {
@@ -1115,7 +1154,7 @@ export function isScopedLocalWorktreeCommandAllowed(
       cmd.startsWith('./')
       && /\.(?:js|mjs|cjs|py)$/i.test(cmd)
       && !/[*?[{]/.test(cmd)
-      && !isDotGitRelativePath(cmd)
+      && !isDotGitRelativePath(cmd, workspaceDir)
       && isRelativeSafeWorkspacePath(cmd, workspaceDir)
       && rest.every(a => isSafeLocalScriptArg(a, workspaceDir))
     ) {
@@ -1126,7 +1165,7 @@ export function isScopedLocalWorktreeCommandAllowed(
       for (const arg of rest) {
         if (arg === '-p' || arg === '-v' || arg === '-pv' || arg === '-vp') continue
         if (arg.startsWith('-')) return false
-        if (isDotGitRelativePath(arg) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+        if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
         pathCount += 1
       }
       if (pathCount < 1) return false
@@ -1138,7 +1177,7 @@ export function isScopedLocalWorktreeCommandAllowed(
       if (!new Set(['+x', 'u+x', 'a+x', '755', '0755']).has(mode)) return false
       for (let i = 1; i < rest.length; i++) {
         const arg = rest[i]!
-        if (isDotGitRelativePath(arg) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+        if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
       }
       continue
     }
@@ -1495,8 +1534,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const resolvedWs = resolvePath(workspaceDir)
     let realWs = resolvedWs
     try { realWs = realpathSync(resolvedWs) } catch {}
-    const realTarget = this.resolveRealTargetPath(rawPath, workspaceDir)
-    return realTarget === realWs || realTarget.startsWith(realWs + sep)
+    const normWs = normalizeForPlatformPathCompare(realWs)
+    const normTarget = normalizeForPlatformPathCompare(this.resolveRealTargetPath(rawPath, workspaceDir))
+    return normTarget === normWs || normTarget.startsWith(normWs + sep)
   }
 
   private isWritablePathInsideWorkspace(rawPath: string, workspaceDir: string): boolean {
@@ -1505,8 +1545,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     let realWs = resolvedWs
     try { realWs = realpathSync(resolvedWs) } catch {}
     const realTarget = this.resolveRealTargetPath(rawPath, workspaceDir)
-    const gitDir = join(realWs, '.git')
-    return realTarget !== gitDir && !realTarget.startsWith(gitDir + sep)
+    return !isInsideDotGitDir(realTarget, realWs)
   }
 
   private async handlePermissionRequest(
@@ -1540,7 +1579,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       p => this.isPathInsideWorkspace(p, session.ctx.workspaceDir) && !this.isWritablePathInsideWorkspace(p, session.ctx.workspaceDir),
     )
     const hasUnsupportedShellSyntax = isExecCommand && Boolean(cmdLine) && (
-      /(?:[|;><`]|[$]\()/.test(cmdLine) || /(?:^|[^&])&(?:[^&]|$)/.test(cmdLine)
+      /(?:[|;><`\r\n]|[$]\()/.test(cmdLine) || /(?:^|[^&])&(?:[^&]|$)/.test(cmdLine)
     )
 
     if (!touchesSensitive && !isSubagentTool) {

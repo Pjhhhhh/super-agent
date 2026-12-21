@@ -1813,6 +1813,24 @@ test('V8: 前后台体系严格隔离、真实 ACP toolCall.args 工作树权限
         },
         options: opts,
       })
+      await ask(fakeSession, 7, {
+        toolCall: {
+          name: 'write_file',
+          kind: 'edit',
+          title: 'Case tamper',
+          args: { Path: join(wtDir, '.GIT', 'config'), Content: 'x' },
+        },
+        options: opts,
+      })
+      await ask(fakeSession, 8, {
+        toolCall: {
+          name: 'run_command',
+          kind: 'execute',
+          title: 'run_command',
+          rawInput: { CommandLine: 'git status\nid' },
+        },
+        options: opts,
+      })
       const opt = (id: number) => (sent.find(m => m.id === id) as { result?: { outcome?: { optionId?: string } } } | undefined)?.result?.outcome?.optionId
       assert.equal(opt(1), 'allow')
       assert.equal(opt(2), 'allow')
@@ -1820,8 +1838,46 @@ test('V8: 前后台体系严格隔离、真实 ACP toolCall.args 工作树权限
       assert.equal(opt(4), 'deny')
       assert.equal(opt(5), 'deny')
       assert.equal(opt(6), 'deny')
+      assert.equal(opt(7), 'deny')
+      assert.equal(opt(8), 'deny')
       assert.equal(bridgeCalls, 0)
       assert.ok(fakeSession.lastPermissionDenial?.includes('不支持管道'))
+
+      mkdirSync(join(wtDir, '.git', 'hooks'), { recursive: true })
+      const gitLink = join(wtDir, 'gitlink')
+      symlinkSync(join(wtDir, '.git'), gitLink)
+      const doubleSlashGit = ['.', '', '.git'].join('/')
+      for (const blockedCmd of [
+        'git add .GIT/config',
+        'git status && git add .Git/config',
+        'git add ././.git/config',
+        `git add ${doubleSlashGit}/config`,
+        'git add gitlink/config',
+        'mkdir -p .GIT/hooks/x',
+        'mkdir -p ././.git/hooks/x',
+        `mkdir -p ${doubleSlashGit}/x`,
+        'mkdir -p gitlink/x',
+        'chmod +x .GIT/hooks/pre-commit',
+        'chmod +x ././.git/hooks/pre-commit',
+        `chmod +x ${doubleSlashGit}/hooks/pre-commit`,
+        'chmod +x gitlink/hooks/pre-commit',
+        'node .GIT/hooks/evil.js',
+        'node ././.git/hooks/evil.js',
+        `node ${doubleSlashGit}/hooks/evil.js`,
+        'node gitlink/hooks/evil.js',
+        'node --test .GIT/hooks/evil.test.js',
+        'node --test gitlink/hooks/evil.test.js',
+        'python3 .GIT/hooks/evil.py',
+        'python3 ././.git/hooks/evil.py',
+        'python3 gitlink/hooks/evil.py',
+        'python3 -m unittest discover -s gitlink',
+        '././.git/hooks/evil.py',
+        'git status\nid',
+      ]) {
+        assert.equal(isScopedLocalWorktreeCommandAllowed(blockedCmd, wtDir, 'write', 'local_only'), false, blockedCmd)
+      }
+      assert.equal(isScopedLocalWorktreeCommandAllowed('git add .', wtDir, 'write', 'local_only'), true)
+      assert.equal(isScopedLocalWorktreeCommandAllowed('mkdir -p src/utils && chmod +x bin/csv-summary.js', wtDir, 'write', 'local_only'), true)
     } finally {
       permAdapter.close()
     }
