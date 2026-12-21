@@ -176,12 +176,20 @@ function stripInheritedHostEnv(env: NodeJS.ProcessEnv): void {
   delete env.SA_SURFACE
 }
 
-const NON_EXEC_WRITE_TOOL_PATTERN = /^(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file)$/i
+const NON_EXEC_WRITE_TOOL_PATTERN = /(?:^|[^a-z0-9_])(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file)(?:[^a-z0-9_]|$)/i
+
+function extractToolCallLocationPaths(toolCall: Record<string, unknown>): string[] {
+  if (!Array.isArray(toolCall.locations)) return []
+  return toolCall.locations
+    .map(loc => asRecord(loc).path)
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map(v => v.trim())
+}
 
 function cloneWithoutWriteBodyFields(params: Record<string, unknown>): Record<string, unknown> {
   const stripBody = (obj: Record<string, unknown>): Record<string, unknown> => {
     const out: Record<string, unknown> = { ...obj }
-    for (const key of ['Content', 'CodeContent', 'content', 'ReplacementContent', 'TargetContent', 'old_string', 'new_string']) {
+    for (const key of ['Content', 'CodeContent', 'content', 'ReplacementContent', 'TargetContent', 'old_string', 'new_string', 'Target', 'Replacement', 'oldText', 'newText']) {
       if (typeof out[key] === 'string') {
         delete out[key]
       } else if (key === 'content' && Array.isArray(out[key])) {
@@ -189,7 +197,15 @@ function cloneWithoutWriteBodyFields(params: Record<string, unknown>): Record<st
           if (typeof item !== 'object' || item === null || Array.isArray(item)) return item
           const copy: Record<string, unknown> = { ...asRecord(item) }
           for (const k of ['oldText', 'newText', 'text', 'content']) {
-            if (typeof copy[k] === 'string') delete copy[k]
+            if (typeof copy[k] === 'string') {
+              delete copy[k]
+            } else if (k === 'content' && typeof copy[k] === 'object' && copy[k] !== null && !Array.isArray(copy[k])) {
+              const nested: Record<string, unknown> = { ...asRecord(copy[k]) }
+              for (const nk of ['text', 'oldText', 'newText']) {
+                if (typeof nested[nk] === 'string') delete nested[nk]
+              }
+              copy[k] = nested
+            }
           }
           return copy
         })
@@ -198,7 +214,16 @@ function cloneWithoutWriteBodyFields(params: Record<string, unknown>): Record<st
     if (Array.isArray(out.ReplacementChunks)) {
       out.ReplacementChunks = out.ReplacementChunks.map(chunk => {
         const copy: Record<string, unknown> = { ...asRecord(chunk) }
-        for (const k of ['ReplacementContent', 'TargetContent', 'content', 'Content']) {
+        for (const k of ['ReplacementContent', 'TargetContent', 'content', 'Content', 'Target', 'Replacement']) {
+          if (typeof copy[k] === 'string') delete copy[k]
+        }
+        return copy
+      })
+    }
+    if (Array.isArray(out.Edits)) {
+      out.Edits = out.Edits.map(chunk => {
+        const copy: Record<string, unknown> = { ...asRecord(chunk) }
+        for (const k of ['Target', 'Replacement', 'old_string', 'new_string', 'content', 'Content', 'ReplacementContent', 'TargetContent']) {
           if (typeof copy[k] === 'string') delete copy[k]
         }
         return copy
@@ -702,6 +727,9 @@ function isSafeReadOnlyPathArg(rawArg: string, workspaceDir: string): boolean {
 function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: string): boolean {
   const cmd = tokens[0] ?? ''
   const rest = tokens.slice(1)
+  if ((cmd === 'node' || cmd === 'npm') && rest.length === 1 && (rest[0] === '-v' || rest[0] === '--version')) {
+    return true
+  }
   if (cmd === 'pwd') {
     return rest.length === 0 || (rest.length === 1 && (rest[0] === '-L' || rest[0] === '-P'))
   }
@@ -1177,11 +1205,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (params && workspaceDir) {
       const toolCall = asRecord(params.toolCall)
       const rawInput = asRecord(toolCall.rawInput ?? params.rawInput)
+      const locationPaths = extractToolCallLocationPaths(toolCall)
       const candidates = [
         rawInput.Path, rawInput.file_path, rawInput.filePath, rawInput.TargetFile,
         rawInput.AbsolutePath, rawInput.path, rawInput.file, rawInput.targetPath,
         rawInput.DirectoryPath, rawInput.SearchPath, rawInput.Directory, rawInput.File,
         rawInput.cwd, rawInput.Cwd, toolCall.path, params.path,
+        ...locationPaths,
       ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
       for (const candidate of candidates) {
         const realTarget = this.resolveRealTargetPath(candidate, workspaceDir)
@@ -1199,13 +1229,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       const rawInput = asRecord(toolCall.rawInput ?? params.rawInput)
       const toolName = firstNonEmptyString(toolCall.name, params.toolName)
       const toolTitle = firstNonEmptyString(toolCall.title)
-      const isExecTool = /(exec|shell|bash|command|terminal)/i.test(`${firstNonEmptyString(toolCall.kind)} ${toolName} ${toolTitle}`)
-      const isWriteTool = NON_EXEC_WRITE_TOOL_PATTERN.test(toolName) || NON_EXEC_WRITE_TOOL_PATTERN.test(toolTitle)
+      const toolKind = firstNonEmptyString(toolCall.kind).toLowerCase()
+      const isExecTool = /(exec|shell|bash|command|terminal)/i.test(`${toolKind} ${toolName} ${toolTitle}`)
+      const isPatchTool = /(?:^|[^a-z0-9_])apply_patch(?:[^a-z0-9_]|$)/i.test(`${toolName} ${toolTitle}`)
+      const isWriteTool = !isPatchTool && (
+        toolKind === 'edit'
+        || toolKind === 'write'
+        || NON_EXEC_WRITE_TOOL_PATTERN.test(toolName)
+        || NON_EXEC_WRITE_TOOL_PATTERN.test(toolTitle)
+      )
       const hasCommandLine = typeof rawInput.CommandLine === 'string' || typeof rawInput.command === 'string' || typeof rawInput.cmd === 'string'
       const writeCandidates = [
         rawInput.Path, rawInput.file_path, rawInput.filePath, rawInput.TargetFile,
         rawInput.AbsolutePath, rawInput.path, rawInput.file, rawInput.targetPath,
         toolCall.path,
+        ...extractToolCallLocationPaths(toolCall),
       ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(v => v.trim())
       if (
         !isExecTool
@@ -1292,6 +1330,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           rawInput.file,
           rawInput.targetPath,
           toolCall.path,
+          ...extractToolCallLocationPaths(toolCall),
         ]
           .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
           .map(v => v.trim())

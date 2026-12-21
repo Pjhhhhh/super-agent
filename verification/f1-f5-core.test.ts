@@ -1515,3 +1515,123 @@ test('V6: 只读工作区命令白名单、子代理未完成拦截与 Fast Path
     }
   })
 })
+
+test('V7: 真实 ACP 写工具正文含相对 .. 路径剥离与 node/npm -v 只读版本查询放行', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home-v7')
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+    const wtDir = join(paths.worktreeDir, 'wt-1')
+    const otherWtDir = join(paths.worktreeDir, 'wt-2')
+    mkdirSync(join(wtDir, 'test'), { recursive: true })
+    mkdirSync(otherWtDir, { recursive: true })
+    writeFileSync(paths.autoRoutePolicyPath, JSON.stringify({ version: 1, defaultMode: 'auto-route' }))
+
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('node -v && npm -v', wtDir), true)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('node --version && npm --version', wtDir), true)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('node evil.js', wtDir), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('npm install', wtDir), false)
+
+    const adapter = new AgyCliAdapter({ paths, idleKeepAliveMs: 0 })
+    try {
+      const sent: Array<Record<string, unknown>> = []
+      const fakeSession = {
+        child: {
+          stdin: {
+            destroyed: false,
+            writableEnded: false,
+            write: (chunk: string) => {
+              sent.push(JSON.parse(chunk) as Record<string, unknown>)
+              return true
+            },
+          },
+        },
+        ctx: {
+          ticketId: 'T-v7',
+          assignmentId: 'a-v7',
+          generation: 1,
+          launchAttemptId: 'la-v7',
+          role: 'worker' as const,
+          accessMode: 'write' as const,
+          gitDeliveryMode: 'local_only' as const,
+          repoCommonDir: wtDir,
+          workspaceDir: wtDir,
+          instructions: 'test',
+          workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+          workerTokenPath: join(paths.workerTokenDir, 'a-v7.token'),
+        },
+      }
+      const req = (adapter as unknown as {
+        handlePermissionRequest: (s: unknown, id: number, p: Record<string, unknown>) => Promise<void>
+      }).handlePermissionRequest.bind(adapter)
+      const opts = [
+        { optionId: 'allow_once', kind: 'allow_once' },
+        { optionId: 'reject_once', kind: 'reject_once' },
+      ]
+      const targetFile = join(wtDir, 'test', 'csv-summary.test.js')
+      await req(fakeSession, 1, {
+        toolCall: {
+          kind: 'edit',
+          title: `write_file "${targetFile}"`,
+          locations: [{ path: targetFile }],
+          content: [{
+            type: 'diff',
+            path: targetFile,
+            newText: "import { x } from '../src/csv-summary.js'\nconst r = path.resolve(__dirname, '..')",
+          }],
+          rawInput: {
+            Path: targetFile,
+            Content: "import { x } from '../src/csv-summary.js'\nconst r = path.resolve(__dirname, '..')",
+          },
+        },
+        options: opts,
+      })
+      await req(fakeSession, 2, {
+        toolCall: {
+          kind: 'edit',
+          title: `edit_file "${targetFile}"`,
+          locations: [{ path: targetFile }],
+          rawInput: {
+            Path: targetFile,
+            Edits: [{ Target: '../old.js', Replacement: '../new.js' }],
+          },
+        },
+        options: opts,
+      })
+      await req(fakeSession, 3, {
+        toolCall: {
+          kind: 'edit',
+          title: `write_file "${join(otherWtDir, 'evil.js')}"`,
+          locations: [{ path: join(otherWtDir, 'evil.js') }],
+          rawInput: {
+            Path: join(otherWtDir, 'evil.js'),
+            Content: 'export const bad = true',
+          },
+        },
+        options: opts,
+      })
+      await req(fakeSession, 4, {
+        toolCall: {
+          kind: 'edit',
+          title: `write_file "${targetFile}"`,
+          locations: [{ path: targetFile }],
+          rawInput: {
+            Path: targetFile,
+            Content: `const p = ${JSON.stringify(paths.autoRoutePolicyPath)}`,
+          },
+        },
+        options: opts,
+      })
+      const pickOption = (id: number) => {
+        const msg = sent.find(m => m.id === id) as { result?: { outcome?: { optionId?: string } } } | undefined
+        return msg?.result?.outcome?.optionId
+      }
+      assert.equal(pickOption(1), 'allow_once')
+      assert.equal(pickOption(2), 'allow_once')
+      assert.equal(pickOption(3), 'reject_once')
+      assert.equal(pickOption(4), 'reject_once')
+    } finally {
+      adapter.close()
+    }
+  })
+})
