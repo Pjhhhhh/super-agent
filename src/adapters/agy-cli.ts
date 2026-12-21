@@ -686,16 +686,15 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
 }
 
 function isSafeReadOnlyPathArg(rawArg: string, workspaceDir: string): boolean {
-  if (!rawArg || rawArg.includes('\0') || rawArg.includes('..') || rawArg.startsWith('~') || rawArg.startsWith('-')) {
+  if (
+    !rawArg
+    || rawArg.includes('\0')
+    || rawArg.includes('..')
+    || rawArg.startsWith('~')
+    || rawArg.startsWith('-')
+    || /[*?[{]/.test(rawArg)
+  ) {
     return false
-  }
-  const globMatch = /[*?[]/.exec(rawArg)
-  if (globMatch) {
-    if (rawArg.startsWith('/')) return false
-    const beforeGlob = rawArg.slice(0, globMatch.index)
-    const slashIdx = beforeGlob.lastIndexOf('/')
-    const prefix = slashIdx >= 0 ? beforeGlob.slice(0, slashIdx) : '.'
-    return isTokenSafeInsideWorkspace(prefix || '.', workspaceDir)
   }
   return isTokenSafeInsideWorkspace(rawArg, workspaceDir)
 }
@@ -807,7 +806,8 @@ function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: strin
       if (!sawDoubleDash && arg.startsWith('-')) {
         if (
           arg === '-f'
-          || arg.startsWith('--file')
+          || arg === '--file'
+          || arg.startsWith('--file=')
           || arg === '--pre'
           || arg.startsWith('--pre=')
           || arg === '--pre-glob'
@@ -866,7 +866,7 @@ function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: strin
     }
     const pathArgs = hasExplicitPattern || (cmd === 'rg' && hasFilesFlag) ? positionals : positionals.slice(1)
     if (!hasExplicitPattern && !(cmd === 'rg' && hasFilesFlag) && positionals.length < 1) return false
-    if (cmd === 'grep' && pathArgs.length < 1) return false
+    if (!(cmd === 'rg' && hasFilesFlag) && pathArgs.length < 1) return false
     return pathArgs.every(p => isSafeReadOnlyPathArg(p, workspaceDir))
   }
   if (cmd === 'git') {
