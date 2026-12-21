@@ -320,6 +320,9 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
     '',
     '[执行纪律]',
     '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
+    ...(ctx.accessMode === 'live_read'
+      ? ['- 当前为只读模式（accessMode=live_read），禁止调用 run_command 或任何 Shell 命令（会被权限拦截并取消同轮工具调用）；请仅使用 list_dir、find_by_name、grep_search、read_file 等只读文件工具检查目录与文件，并在完成分析后调用 sa_worker_report 提交完整结果。']
+      : []),
     '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
     `- 请通过已挂载的 super-agent-worker MCP 工具（sa_worker_progress、sa_worker_attention、sa_worker_report）向 ${ctx.workerMcpUrl} 上报进展与完工结论。`,
     '',
@@ -1954,6 +1957,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
     const lines = raw.split('\n')
     let lastReply = ''
+    let sawTrailingStepFailure = false
     let transcriptStopReason: string | null = null
     for (const line of lines) {
       const trimmed = line.trim()
@@ -1968,9 +1972,22 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       if (rawStop) transcriptStopReason = rawStop
       const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
       const rowSource = typeof row.source === 'string' ? row.source.toUpperCase() : ''
-      if (rowType !== 'PLANNER_RESPONSE' && rowSource !== 'MODEL') continue
+      const rowStatus = typeof row.status === 'string' ? row.status.toUpperCase() : ''
+      const isFailedStep = rowStatus === 'ERROR' || rowStatus === 'CANCELED' || rowStatus === 'CANCELLED'
+      if (rowType === 'GENERIC') {
+        if (isFailedStep) sawTrailingStepFailure = true
+        continue
+      }
+      if (rowType !== 'PLANNER_RESPONSE' && (rowType || rowSource !== 'MODEL')) continue
+      if (isFailedStep) {
+        sawTrailingStepFailure = true
+        continue
+      }
       const text = firstNonEmptyString(row.content, row.text, asRecord(row.message).content)
-      if (text) lastReply = text
+      if (text) {
+        lastReply = text
+        sawTrailingStepFailure = false
+      }
     }
     if (!lastReply) return null
     const stopReason = active?.lastStopReason ?? transcriptStopReason
@@ -1978,7 +1995,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const incompleteByStop = Boolean(stopReason && stopReason !== 'end_turn')
     const incompleteByExit = Boolean(exitCode !== null && exitCode !== 0 && stopReason !== 'end_turn')
     const requirementsVersion = handle.requirementsVersion ?? 1
-    if (incompleteByStop || incompleteByExit) {
+    if (incompleteByStop || incompleteByExit || sawTrailingStepFailure) {
       return {
         assignmentId: handle.assignmentId,
         generation: handle.generation,

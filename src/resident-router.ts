@@ -256,6 +256,7 @@ export interface ResidentRouterOptions {
     readonly expectedRevision: number
   }) => Promise<{ readonly outcome: string; readonly foregroundRevision?: number; readonly reason?: string }>
   readonly onAsyncReply?: (envelope: TurnEnvelope, triggerId: string, reply: string, ticketId?: string) => void
+  readonly onWindowTurnSettled?: (surface: PoolKey, clientSessionId: string) => void
   readonly onExternalEventDecision?: (
     eventRefs: readonly string[],
     decision: { readonly action: string; readonly reason: string; readonly reply: string },
@@ -765,6 +766,7 @@ export class ResidentRouter {
   private readonly options: ResidentRouterOptions
   private readonly queue: QueuedTurnItem[] = []
   private readonly inFlightTurns = new Map<string, Promise<ResidentRouterTurnResponse>>()
+  private readonly activeWindowTurnCounts = new Map<string, number>()
   private readonly reconciledTriggerIds = new Set<string>()
   private running = false
   private activeEnvelope: TurnEnvelope | null = null
@@ -1282,140 +1284,152 @@ export class ResidentRouter {
       }
     }
 
-    const prior = this.options.domain.store.getDoc<PersistedRouterTriggerDoc>('router_trigger', triggerId)
-    const priorAppliedOps = Array.isArray(prior?.appliedOps) ? prior.appliedOps : []
-    const isPriorDedupable = Boolean(prior) && (
-      prior!.status === 'completed_router'
-      || prior!.status === 'completed_fast_path'
-      || prior!.status === 'accepted_async'
-      || prior!.status === 'reconciled_after_restart'
-      || prior!.status === 'needs_reconcile'
-      || prior!.status === 'in_progress'
-      || (prior!.status === 'failed_router' && priorAppliedOps.length > 0)
-    )
-    if (prior && isPriorDedupable) {
-      const isFast = prior.status === 'completed_fast_path'
-      const isAsync = prior.status === 'accepted_async' || prior.status === 'in_progress'
-      const fallbackReply = prior.status === 'accepted_async' || prior.status === 'in_progress'
-        ? '已受理并交由 Router 后台处理，结果将自动回投本窗口。'
-        : prior.status === 'needs_reconcile'
-          ? '该请求正在等待人工核对，已避免重复执行。'
-          : prior.status === 'reconciled_after_restart'
-            ? '该请求已完成重启对账，未重复执行。'
-            : prior.status === 'failed_router'
-              ? (prior.error ?? '该请求已有已生效操作，已避免重复执行。')
-              : '该请求已处理完成。'
-      return {
-        status: isAsync ? 'accepted_async' : 'completed',
-        route: isFast ? 'fast_path' : 'resident_router',
-        ...(prior.fastPathKind ? { fastPathKind: prior.fastPathKind } : {}),
-        reply: prior.reply ?? fallbackReply,
-        deliveredOutbox: windowInfo.deliveredOutbox,
-        ackIds: windowInfo.ackIds,
-        triggerId,
-        ...(prior.ticketId ? { ticketId: prior.ticketId } : {}),
-        ...(prior.attentionId ? { attentionId: prior.attentionId } : {}),
-        routerInvoked: !isFast,
-      }
-    }
-
-    const turnPromise = (async (): Promise<ResidentRouterTurnResponse> => {
-      this.persistTrigger(triggerId, envelope, req.text, 'received', { appliedOps: [] })
-      const fast = await this.tryFastPath(envelope, req.text, windowInfo.snapshot)
-      if (fast) {
-        this.persistTrigger(triggerId, envelope, req.text, 'completed_fast_path', {
-          fastPathKind: fast.kind,
-          reply: fast.reply,
-          ...(fast.ticketId ? { ticketId: fast.ticketId } : {}),
-          ...(fast.attentionId ? { attentionId: fast.attentionId } : {}),
-        })
+    const windowKey = `${req.surface}\0${req.clientSessionId}`
+    this.activeWindowTurnCounts.set(windowKey, (this.activeWindowTurnCounts.get(windowKey) ?? 0) + 1)
+    try {
+      const prior = this.options.domain.store.getDoc<PersistedRouterTriggerDoc>('router_trigger', triggerId)
+      const priorAppliedOps = Array.isArray(prior?.appliedOps) ? prior.appliedOps : []
+      const isPriorDedupable = Boolean(prior) && (
+        prior!.status === 'completed_router'
+        || prior!.status === 'completed_fast_path'
+        || prior!.status === 'accepted_async'
+        || prior!.status === 'reconciled_after_restart'
+        || prior!.status === 'needs_reconcile'
+        || prior!.status === 'in_progress'
+        || (prior!.status === 'failed_router' && priorAppliedOps.length > 0)
+      )
+      if (prior && isPriorDedupable) {
+        const isFast = prior.status === 'completed_fast_path'
+        const isAsync = prior.status === 'accepted_async' || prior.status === 'in_progress'
+        const fallbackReply = prior.status === 'accepted_async' || prior.status === 'in_progress'
+          ? '已受理并交由 Router 后台处理，结果将自动回投本窗口。'
+          : prior.status === 'needs_reconcile'
+            ? '该请求正在等待人工核对，已避免重复执行。'
+            : prior.status === 'reconciled_after_restart'
+              ? '该请求已完成重启对账，未重复执行。'
+              : prior.status === 'failed_router'
+                ? (prior.error ?? '该请求已有已生效操作，已避免重复执行。')
+                : '该请求已处理完成。'
         return {
-          status: 'completed',
-          route: 'fast_path',
-          fastPathKind: fast.kind,
-          reply: fast.reply,
+          status: isAsync ? 'accepted_async' : 'completed',
+          route: isFast ? 'fast_path' : 'resident_router',
+          ...(prior.fastPathKind ? { fastPathKind: prior.fastPathKind } : {}),
+          reply: prior.reply ?? fallbackReply,
           deliveredOutbox: windowInfo.deliveredOutbox,
           ackIds: windowInfo.ackIds,
           triggerId,
-          ...(fast.ticketId ? { ticketId: fast.ticketId } : {}),
-          ...(fast.attentionId ? { attentionId: fast.attentionId } : {}),
-          routerInvoked: false,
+          ...(prior.ticketId ? { ticketId: prior.ticketId } : {}),
+          ...(prior.attentionId ? { attentionId: prior.attentionId } : {}),
+          routerInvoked: !isFast,
         }
       }
 
-      const softTimeoutMs = req.softTimeoutMs ?? this.softTimeoutMs
-      let queuedItem: QueuedTurnItem | null = null
-      const workPromise = new Promise<{
-        readonly reply: string
-        readonly ticketId?: string
-        readonly attentionId?: string
-      }>((resolve, reject) => {
-        queuedItem = {
-          envelope,
-          envelopeKey: turnEnvelopeKey(envelope),
-          triggerId,
-          text: req.text,
-          receivedAt: new Date().toISOString(),
-          snapshot: windowInfo.snapshot,
-          resolve,
-          reject,
-          timedOut: false,
-        }
-        this.queue.push(queuedItem)
-        this.persistTrigger(triggerId, envelope, req.text, 'queued', { appliedOps: [] })
-        void this.drain()
-      })
-
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const timeoutSentinel = Symbol('soft_timeout')
-      try {
-        const winner = await Promise.race([
-          workPromise,
-          new Promise<typeof timeoutSentinel>(resolve => {
-            timer = setTimeout(() => resolve(timeoutSentinel), softTimeoutMs)
-            timer.unref?.()
-          }),
-        ])
-        if (winner === timeoutSentinel) {
-          if (queuedItem) (queuedItem as QueuedTurnItem).timedOut = true
-          const existingDoc = this.options.domain.store.getDoc<PersistedRouterTriggerDoc>('router_trigger', triggerId)
-          if (!existingDoc || existingDoc.status === 'queued' || existingDoc.status === 'received') {
-            this.persistTrigger(triggerId, envelope, req.text, 'accepted_async', {
-              reply: '已受理并交由 Router 后台处理，结果将自动回投本窗口。',
-              appliedOps: existingDoc?.appliedOps ?? [],
-            })
-          }
+      const turnPromise = (async (): Promise<ResidentRouterTurnResponse> => {
+        this.persistTrigger(triggerId, envelope, req.text, 'received', { appliedOps: [] })
+        const fast = await this.tryFastPath(envelope, req.text, windowInfo.snapshot)
+        if (fast) {
+          this.persistTrigger(triggerId, envelope, req.text, 'completed_fast_path', {
+            fastPathKind: fast.kind,
+            reply: fast.reply,
+            ...(fast.ticketId ? { ticketId: fast.ticketId } : {}),
+            ...(fast.attentionId ? { attentionId: fast.attentionId } : {}),
+          })
           return {
-            status: 'accepted_async',
-            route: 'resident_router',
-            reply: '已受理并交由 Router 后台处理，结果将自动回投本窗口。',
+            status: 'completed',
+            route: 'fast_path',
+            fastPathKind: fast.kind,
+            reply: fast.reply,
             deliveredOutbox: windowInfo.deliveredOutbox,
             ackIds: windowInfo.ackIds,
             triggerId,
-            routerInvoked: true,
+            ...(fast.ticketId ? { ticketId: fast.ticketId } : {}),
+            ...(fast.attentionId ? { attentionId: fast.attentionId } : {}),
+            routerInvoked: false,
           }
         }
-        return {
-          status: 'completed',
-          route: 'resident_router',
-          reply: winner.reply,
-          deliveredOutbox: windowInfo.deliveredOutbox,
-          ackIds: windowInfo.ackIds,
-          triggerId,
-          ...(winner.ticketId ? { ticketId: winner.ticketId } : {}),
-          ...(winner.attentionId ? { attentionId: winner.attentionId } : {}),
-          routerInvoked: true,
-        }
-      } finally {
-        if (timer) clearTimeout(timer)
-      }
-    })()
 
-    this.inFlightTurns.set(triggerId, turnPromise)
-    try {
-      return await turnPromise
+        const softTimeoutMs = req.softTimeoutMs ?? this.softTimeoutMs
+        let queuedItem: QueuedTurnItem | null = null
+        const workPromise = new Promise<{
+          readonly reply: string
+          readonly ticketId?: string
+          readonly attentionId?: string
+        }>((resolve, reject) => {
+          queuedItem = {
+            envelope,
+            envelopeKey: turnEnvelopeKey(envelope),
+            triggerId,
+            text: req.text,
+            receivedAt: new Date().toISOString(),
+            snapshot: windowInfo.snapshot,
+            resolve,
+            reject,
+            timedOut: false,
+          }
+          this.queue.push(queuedItem)
+          this.persistTrigger(triggerId, envelope, req.text, 'queued', { appliedOps: [] })
+          void this.drain()
+        })
+
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timeoutSentinel = Symbol('soft_timeout')
+        try {
+          const winner = await Promise.race([
+            workPromise,
+            new Promise<typeof timeoutSentinel>(resolve => {
+              timer = setTimeout(() => resolve(timeoutSentinel), softTimeoutMs)
+              timer.unref?.()
+            }),
+          ])
+          if (winner === timeoutSentinel) {
+            if (queuedItem) (queuedItem as QueuedTurnItem).timedOut = true
+            const existingDoc = this.options.domain.store.getDoc<PersistedRouterTriggerDoc>('router_trigger', triggerId)
+            if (!existingDoc || existingDoc.status === 'queued' || existingDoc.status === 'received') {
+              this.persistTrigger(triggerId, envelope, req.text, 'accepted_async', {
+                reply: '已受理并交由 Router 后台处理，结果将自动回投本窗口。',
+                appliedOps: existingDoc?.appliedOps ?? [],
+              })
+            }
+            return {
+              status: 'accepted_async',
+              route: 'resident_router',
+              reply: '已受理并交由 Router 后台处理，结果将自动回投本窗口。',
+              deliveredOutbox: windowInfo.deliveredOutbox,
+              ackIds: windowInfo.ackIds,
+              triggerId,
+              routerInvoked: true,
+            }
+          }
+          return {
+            status: 'completed',
+            route: 'resident_router',
+            reply: winner.reply,
+            deliveredOutbox: windowInfo.deliveredOutbox,
+            ackIds: windowInfo.ackIds,
+            triggerId,
+            ...(winner.ticketId ? { ticketId: winner.ticketId } : {}),
+            ...(winner.attentionId ? { attentionId: winner.attentionId } : {}),
+            routerInvoked: true,
+          }
+        } finally {
+          if (timer) clearTimeout(timer)
+        }
+      })()
+
+      this.inFlightTurns.set(triggerId, turnPromise)
+      try {
+        return await turnPromise
+      } finally {
+        this.inFlightTurns.delete(triggerId)
+      }
     } finally {
-      this.inFlightTurns.delete(triggerId)
+      const remaining = (this.activeWindowTurnCounts.get(windowKey) ?? 1) - 1
+      if (remaining <= 0) {
+        this.activeWindowTurnCounts.delete(windowKey)
+        this.options.onWindowTurnSettled?.(req.surface, req.clientSessionId)
+      } else {
+        this.activeWindowTurnCounts.set(windowKey, remaining)
+      }
     }
   }
 

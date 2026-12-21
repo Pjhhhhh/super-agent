@@ -9,8 +9,10 @@ import test from 'node:test'
 import { promisify } from 'node:util'
 import {
   AgyCliAdapter,
+  buildAgyCliWorkerPrompt,
   isScopedLocalWorktreeCommandAllowed,
 } from '../src/adapters/agy-cli.ts'
+import { listenInbox } from '../src/inbox.ts'
 import {
   DEFAULT_HOST_ROUTING_SETTINGS,
   parseTokenUsage,
@@ -1191,6 +1193,132 @@ ${surface === 'agy'
         assert.ok(seenSessions.includes(saved[surfaceKey]!.clientSessionId))
       }
     } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('V5: handleTurn 返回后释放 idle 并主动推送非 immediate 完工回执；AGY collectMissedResult 拒绝 GENERIC 取消输出', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo-v5')
+    const homeDir = join(dir, 'home-v5')
+    const brainDir = join(dir, 'brain-v5')
+    mkdirSync(repo, { recursive: true })
+    mkdirSync(brainDir, { recursive: true })
+
+    const readOnlyPrompt = buildAgyCliWorkerPrompt({
+      ticketId: 'T-01',
+      assignmentId: 'asgn-ro',
+      generation: 1,
+      launchAttemptId: 'l-ro',
+      role: 'worker',
+      accessMode: 'live_read',
+      repoCommonDir: repo,
+      workspaceDir: repo,
+      instructions: 'check csv',
+      workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+      workerTokenPath: join(dir, 'tok'),
+    })
+    assert.match(readOnlyPrompt, /禁止调用 run_command/)
+
+    const canceledOnlySid = 'sess-canceled-only'
+    const canceledOnlyDir = join(brainDir, canceledOnlySid, '.system_generated', 'logs')
+    mkdirSync(canceledOnlyDir, { recursive: true })
+    writeFileSync(join(canceledOnlyDir, 'transcript.jsonl'), [
+      JSON.stringify({ source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'permission denied' }),
+      JSON.stringify({ source: 'MODEL', type: 'GENERIC', status: 'CANCELED', content: 'Step was canceled' }),
+    ].join('\n') + '\n')
+
+    const partialSid = 'sess-partial-canceled'
+    const partialDir = join(brainDir, partialSid, '.system_generated', 'logs')
+    mkdirSync(partialDir, { recursive: true })
+    writeFileSync(join(partialDir, 'transcript.jsonl'), [
+      JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'partial result' }),
+      JSON.stringify({ source: 'MODEL', type: 'GENERIC', status: 'CANCELED', content: 'Step was canceled' }),
+    ].join('\n') + '\n')
+
+    const paths = resolvePaths({ homeDir })
+    const adapter = new AgyCliAdapter({ paths, transcriptBrainDir: brainDir })
+    try {
+      const ctx = { ticketId: 'T-01', accessMode: 'live_read' as const, gitDeliveryMode: 'local_only' as const, workspaceDir: repo }
+      const noneRes = adapter.collectMissedResult({
+        assignmentId: 'a-1',
+        generation: 1,
+        adapter: 'agy-cli',
+        hostSessionId: canceledOnlySid,
+        hostTurnId: null,
+        pgid: null,
+      }, ctx)
+      assert.equal(noneRes, null)
+
+      const partialRes = adapter.collectMissedResult({
+        assignmentId: 'a-2',
+        generation: 1,
+        adapter: 'agy-cli',
+        hostSessionId: partialSid,
+        hostTurnId: null,
+        pgid: null,
+      }, ctx)
+      assert.ok(partialRes)
+      assert.equal(partialRes.accepted, false)
+      assert.equal(partialRes.summary, 'partial result')
+    } finally {
+      adapter.close()
+    }
+
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      residentRouterHandler: async () => ({ reply: '已收到请求' }),
+    })
+    await coord.start()
+    const abort = new AbortController()
+    const received: string[] = []
+    let inboxPromise: Promise<void> | null = null
+    try {
+      const turn = await coord.residentRouter.handleTurn({
+        surface: 'codex-cli',
+        clientSessionId: 'win-idle-push',
+        workspace: repo,
+        text: 'hello',
+      })
+      assert.equal(turn.reply, '已收到请求')
+      assert.equal(coord.domain.store.getRouterSession('codex-cli', 'win-idle-push')?.status, 'idle')
+
+      inboxPromise = listenInbox({
+        surface: 'codex-cli',
+        clientSessionId: 'win-idle-push',
+        workspace: repo,
+        once: true,
+        signal: abort.signal,
+        connect: () => ({ port: coord.port, authToken: coord.authToken }),
+        display: async items => {
+          for (const item of items) received.push(item.text)
+          return { kind: 'stdout_sink', at: new Date().toISOString() }
+        },
+      })
+      await new Promise(r => setTimeout(r, 150))
+      coord.domain.store.enqueueOutbox({
+        id: 'ob-non-immediate',
+        channel: {
+          source: 'local:codex-cli',
+          thread: 'win-idle-push',
+          address: { surface: 'codex-cli', clientSessionId: 'win-idle-push', workspace: repo },
+        },
+        kind: 'reply',
+        text: 'orders.csv 总计 18',
+      }, false)
+      coord.drainOutbox()
+
+      const deadline = Date.now() + 4000
+      while (Date.now() < deadline && received.length === 0) {
+        await new Promise(r => setTimeout(r, 50))
+      }
+      assert.deepEqual(received, ['orders.csv 总计 18'])
+    } finally {
+      abort.abort()
+      await inboxPromise?.catch(() => {})
       await coord.stop()
     }
   })

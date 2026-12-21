@@ -876,6 +876,7 @@ export class CoordinatorServer {
     readonly expiresAt: number
   }>()
   private readonly pushInFlightKeys = new Set<string>()
+  private agyAppIdleRetryTimer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
   private server: Server | null = null
   private boundPort = 0
@@ -1206,6 +1207,7 @@ export class CoordinatorServer {
       getMcpUrl: () => (this.boundPort ? `http://127.0.0.1:${this.boundPort}/mcp` : ''),
       invokeTool: async (name, args, envelope) => await this.invokeToolForResidentRouter(name, args, envelope),
       registerWindow: req => this.registerWindowForRouterTurn(req),
+      onWindowTurnSettled: (surface, clientSessionId) => this.markWindowRouterSessionIdle(surface, clientSessionId),
       onAfterFastPath: async info => {
         if (info.kind === 'control') await this.scheduleControls()
         else await this.scheduleDispatch()
@@ -1846,6 +1848,10 @@ export class CoordinatorServer {
       try { await this.sourcePollerInFlight } catch {}
     }
     this.outboxRelay.stop()
+    if (this.agyAppIdleRetryTimer) {
+      clearTimeout(this.agyAppIdleRetryTimer)
+      this.agyAppIdleRetryTimer = null
+    }
     this.pendingPushClaims.clear()
     this.pushInFlightKeys.clear()
     for (const adapter of Object.values(this.adapters)) {
@@ -5363,6 +5369,26 @@ export class CoordinatorServer {
     })
   }
 
+  private markWindowRouterSessionIdle(surface: PoolKey, clientSessionId: string): void {
+    const existing = this.domain.store.getRouterSession(surface, clientSessionId)
+    if (!existing || existing.status !== 'active') return
+    this.domain.store.upsertRouterSession({
+      ...existing,
+      status: 'idle',
+      updatedAt: new Date().toISOString(),
+    })
+    if (!this.stopped) this.drainOutbox()
+  }
+
+  private scheduleAgyAppIdleRetry(): void {
+    if (this.stopped || this.agyAppIdleRetryTimer) return
+    this.agyAppIdleRetryTimer = setTimeout(() => {
+      this.agyAppIdleRetryTimer = null
+      if (!this.stopped) this.scheduleAgyAppIdlePushes()
+    }, 1_200)
+    this.agyAppIdleRetryTimer.unref?.()
+  }
+
   private scheduleAgyAppIdlePushes(): void {
     const seen = new Set<string>()
     for (const item of this.domain.store.listOutbox('pending')) {
@@ -5413,7 +5439,10 @@ export class CoordinatorServer {
         },
         body: JSON.stringify({ conversationId: channel.clientSessionId }),
       })
-      if (!stateRes.ok) return
+      if (!stateRes.ok) {
+        this.scheduleAgyAppIdleRetry()
+        return
+      }
       const stateBody = asObj(await stateRes.json().catch(() => ({})))
       const directState = asObj(stateBody.state)
       const nestedConv = asObj(stateBody.conversation)
@@ -5421,7 +5450,10 @@ export class CoordinatorServer {
       const runState = typeof directState.runState === 'string' && directState.runState.trim()
         ? directState.runState.trim()
         : (typeof nestedState.runState === 'string' ? nestedState.runState.trim() : '')
-      if (runState !== 'RUN_STATE_IDLE') return
+      if (runState !== 'RUN_STATE_IDLE') {
+        this.scheduleAgyAppIdleRetry()
+        return
+      }
       const allIndexRows = this.domain.store.listTicketIndices()
       const idByCoreId = new Map(allIndexRows.map(t => [t.coreId, t.id]))
       const titleByTicketId = new Map(allIndexRows.map(t => [t.id, t.title]))
