@@ -1,8 +1,10 @@
 /** @author Pjh */
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
+import { clearLine, createInterface, cursorTo } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -48,7 +50,7 @@ import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRex
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { SourcePoller } from './source-poller.ts'
 import { socketDisplay } from './codex-inbox.ts'
-import { listenInbox } from './inbox.ts'
+import { formatInboxReceiptLines, listenInbox } from './inbox.ts'
 import { runLocalExchange } from './local-exchange.ts'
 import {
   IndependentWatchdog,
@@ -107,6 +109,7 @@ const BOOLEAN_FLAGS = new Set([
   '--ack-dirty-lease',
   '--review-required',
   '--isolate-worktree',
+  '--allow-model-turn',
   '--list',
   '--help',
   '-h',
@@ -146,6 +149,7 @@ const VALUE_FLAGS = new Set([
   '--revision',
   '--report',
   '--codex-socket',
+  '--codex-home',
   '--input',
   '--thread',
   '--actor',
@@ -660,7 +664,9 @@ function usage(): string {
     '',
     '命令:',
     '  exchange offer|accept|read|revoke|audit ... --home D  本机双实例报告引用授权',
-    '  inbox --surface S --session S --workspace D [--once] [--codex-socket P]  空闲时接收后台回执，写出后确认',
+    '  inbox --surface S --session S --workspace D [--once] [--codex-socket P] [--allow-model-turn]  空闲时接收后台回执，完整写出后确认',
+    '  agy [--workspace D | --no-workspace] [--session ID] [--home D]  交互式 AGY CLI 薄包装器，空闲时实时回投后台回执',
+    '  codex [--workspace D | --no-workspace] [--session ID] [--home D] [--codex-home D]  交互式 Codex CLI 薄包装器，空闲时实时回投后台回执',
     '  takeover T-01 --surface S --session S --workspace D --revision N  仅转交前台与未确认回执',
     '  trial T-01 --surface S --session S --workspace D --revision N --report R --text 要求 --allow  本地独立工作树试修',
     '  event --input <JSON文件或->  提交一条本机来源记录',
@@ -1386,22 +1392,247 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const stop = () => abort.abort()
     process.once('SIGINT', stop)
     process.once('SIGTERM', stop)
+    const allowModelTurn = parsed.booleans.has('--allow-model-turn')
     try {
       await listenInbox({
         surface, clientSessionId, workspace, once: parsed.booleans.has('--once'), signal: abort.signal,
         connect: () => loadDaemonConnection(homeOverride),
-        display: socket ? socketDisplay(socket, clientSessionId, workspace, abort.signal) : items => new Promise((resolve, reject) => {
-          const lines = items.map(item => {
-            const text = item.text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim()
-            return '[' + (item.ticketId ?? item.kind) + '] ' + text.slice(0, 260)
-          })
-          process.stdout.write(lines.join('\n') + '\n', error => error ? reject(error) : resolve())
-        }),
+        display: socket
+          ? socketDisplay(socket, clientSessionId, workspace, abort.signal, { allowModelTurn })
+          : items => new Promise((resolve, reject) => {
+              const rendered = formatInboxReceiptLines(items)
+              process.stdout.write(`${rendered}\n`, error => error ? reject(error) : resolve())
+            }),
       })
     } finally {
       process.off('SIGINT', stop)
       process.off('SIGTERM', stop)
     }
+    return
+  }
+
+  if (command === 'agy' || command === 'codex') {
+    const surface: PoolKey = command === 'agy' ? 'agy-cli' : 'codex-cli'
+    const noWorkspace = parsed.booleans.has('--no-workspace')
+    const rawWorkspace = parsed.flags.get('--workspace')
+    if (noWorkspace && rawWorkspace !== undefined) {
+      throw new Error('--no-workspace 与 --workspace 不能同时指定')
+    }
+    const workspace = noWorkspace || (rawWorkspace !== undefined && isNoWorkspace(rawWorkspace))
+      ? NO_WORKSPACE_SCOPE
+      : realpathSync(rawWorkspace ?? process.cwd())
+    if (isNoWorkspace(workspace) && !poolSupportsNoWorkspace(surface)) {
+      throw new Error(`入口 ${surface} 不支持无目录会话`)
+    }
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const cliSessionsPath = join(paths.homeDir, 'cli-sessions.json')
+    const cliSessionKey = `${surface}\0${workspace}`
+    const loadSavedSessionId = (): string | undefined => {
+      try {
+        const parsedSessions = JSON.parse(readFileSync(cliSessionsPath, 'utf8')) as Record<string, unknown>
+        const value = parsedSessions[cliSessionKey]
+        return typeof value === 'string' && value.trim() ? value.trim() : undefined
+      } catch {
+        return undefined
+      }
+    }
+    const saveSessionId = (nextId: string): void => {
+      try {
+        let current: Record<string, string> = {}
+        try {
+          const parsedSessions = JSON.parse(readFileSync(cliSessionsPath, 'utf8')) as Record<string, unknown>
+          for (const [k, v] of Object.entries(parsedSessions)) {
+            if (typeof v === 'string' && v.trim()) current[k] = v.trim()
+          }
+        } catch {}
+        current[cliSessionKey] = nextId
+        mkdirSync(dirname(cliSessionsPath), { recursive: true, mode: 0o700 })
+        const tmpPath = `${cliSessionsPath}.${process.pid}.${randomUUID()}.tmp`
+        writeFileSync(tmpPath, `${JSON.stringify(current, null, 2)}\n`, { mode: 0o600 })
+        chmodSync(tmpPath, 0o600)
+        renameSync(tmpPath, cliSessionsPath)
+      } catch {}
+    }
+    const explicitSession = parsed.flags.get('--session')?.trim()
+    const restoredSession = explicitSession ? undefined : loadSavedSessionId()
+    let sessionId = explicitSession || restoredSession || randomUUID()
+    let lockedHostSession = Boolean(explicitSession || restoredSession)
+    const cwd = isNoWorkspace(workspace) ? process.cwd() : workspace
+    const childEnv: NodeJS.ProcessEnv = { ...process.env }
+    const codexHomeOverride = parsed.flags.get('--codex-home')?.trim()
+    if (homeOverride) childEnv.SUPER_AGENT_HOME = resolve(homeOverride)
+    if (codexHomeOverride) {
+      childEnv.CODEX_HOME = resolve(codexHomeOverride)
+    } else if (command === 'codex' && homeOverride && !childEnv.CODEX_HOME?.trim()) {
+      process.stderr.write(`[super-agent] 提示：已指定隔离 --home ${resolve(homeOverride)}，建议同时传 --codex-home 或设置 CODEX_HOME 以确保命中隔离 hooks.json。\n`)
+    }
+    const rl = createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      prompt: `${command}> `,
+    })
+    let closing = false
+    let inboxAbort = new AbortController()
+    let inboxLoop: Promise<void> = Promise.resolve()
+    const writeLinePreserveInput = (text: string): Promise<void> => new Promise((resolveWrite, rejectWrite) => {
+      if (process.stdout.isTTY) {
+        clearLine(process.stdout, 0)
+        cursorTo(process.stdout, 0)
+      }
+      process.stdout.write(`${text}\n`, error => {
+        if (error) {
+          rejectWrite(error)
+          return
+        }
+        if (!closing) rl.prompt(true)
+        resolveWrite()
+      })
+    })
+    const startInboxForSession = (targetSessionId: string) => {
+      if (closing) return
+      inboxAbort.abort()
+      const controller = new AbortController()
+      inboxAbort = controller
+      inboxLoop = listenInbox({
+        surface,
+        clientSessionId: targetSessionId,
+        workspace,
+        once: false,
+        signal: controller.signal,
+        connect: () => loadDaemonConnection(homeOverride),
+        display: async items => {
+          await writeLinePreserveInput(formatInboxReceiptLines(items))
+          return { kind: 'stdout_sink', at: new Date().toISOString() }
+        },
+      }).catch(error => {
+        if (!controller.signal.aborted) {
+          process.stderr.write(`[super-agent] inbox 监听异常退出: ${error instanceof Error ? error.message : String(error)}\n`)
+        }
+      })
+    }
+    const runHostTurn = (line: string): Promise<{ reply: string; nextSessionId?: string }> => new Promise((resolveTurn, rejectTurn) => {
+      const bin = command === 'agy'
+        ? (process.env.SA_AGY_BIN?.trim() || 'agy')
+        : (process.env.SA_CODEX_BIN?.trim() || 'codex')
+      const args = command === 'agy'
+        ? [
+            '--no-server',
+            ...(lockedHostSession ? ['--conversation', sessionId] : []),
+            '-p',
+            line,
+            '--output-format',
+            'json',
+          ]
+        : [
+            'exec',
+            ...(lockedHostSession ? ['resume', sessionId] : []),
+            '--json',
+            '--skip-git-repo-check',
+            line,
+          ]
+      const child = spawn(bin, args, { cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', chunk => { stdout += String(chunk) })
+      child.stderr.on('data', chunk => { stderr += String(chunk) })
+      child.once('error', rejectTurn)
+      child.once('close', code => {
+        let nextSessionId: string | undefined
+        let reply = ''
+        if (command === 'agy') {
+          try {
+            const parsedJson = JSON.parse(stdout.trim()) as Record<string, unknown>
+            const cid = parsedJson.conversation_id ?? parsedJson.conversationId ?? parsedJson.sessionId
+            if (typeof cid === 'string' && cid.trim()) nextSessionId = cid.trim()
+            const textCandidate = parsedJson.response ?? parsedJson.result ?? parsedJson.message ?? parsedJson.text
+            reply = typeof textCandidate === 'string' ? textCandidate.trim() : stdout.trim()
+          } catch {
+            reply = stdout.trim()
+          }
+        } else {
+          const messages: string[] = []
+          for (const rawLine of stdout.split('\n')) {
+            const trimmed = rawLine.trim()
+            if (!trimmed) continue
+            try {
+              const ev = JSON.parse(trimmed) as Record<string, unknown>
+              if (ev.type === 'thread.started' && typeof ev.thread_id === 'string' && ev.thread_id.trim()) {
+                nextSessionId = ev.thread_id.trim()
+              }
+              const item = ev.item as Record<string, unknown> | undefined
+              if (ev.type === 'item.completed' && item?.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
+                messages.push(item.text.trim())
+              }
+            } catch {}
+          }
+          reply = messages.join('\n').trim() || stdout.trim()
+        }
+        if (code !== 0 && !reply) {
+          rejectTurn(new Error(stderr.trim() || `${bin} 退出码 ${String(code)}`))
+          return
+        }
+        resolveTurn({ reply: reply || stderr.trim(), ...(nextSessionId ? { nextSessionId } : {}) })
+      })
+    })
+    startInboxForSession(sessionId)
+    let turnQueue: Promise<void> = Promise.resolve()
+    const stopAll = () => {
+      if (closing) return
+      closing = true
+      inboxAbort.abort()
+      rl.close()
+    }
+    process.once('SIGINT', stopAll)
+    process.once('SIGTERM', stopAll)
+    rl.prompt()
+    await new Promise<void>(resolveClosed => {
+      rl.on('line', rawLine => {
+        const line = rawLine.trim()
+        if (!line) {
+          if (!closing) rl.prompt()
+          return
+        }
+        if (line === '/exit' || line === '/quit') {
+          rl.pause()
+          turnQueue = turnQueue.then(() => { stopAll() })
+          return
+        }
+        turnQueue = turnQueue.then(async () => {
+          try {
+            const res = await runHostTurn(line)
+            if (res.nextSessionId && (!lockedHostSession || res.nextSessionId !== sessionId)) {
+              sessionId = res.nextSessionId
+              lockedHostSession = true
+              saveSessionId(sessionId)
+              startInboxForSession(sessionId)
+            }
+            if (res.reply) {
+              await writeLinePreserveInput(res.reply)
+            } else if (!closing) {
+              rl.prompt(true)
+            }
+          } catch (error) {
+            await writeLinePreserveInput(`[error] ${error instanceof Error ? error.message : String(error)}`).catch(() => {})
+          }
+        })
+      })
+      rl.once('close', () => {
+        void turnQueue.catch(() => {}).finally(() => {
+          closing = true
+          inboxAbort.abort()
+          resolveClosed()
+        })
+      })
+    })
+    await turnQueue.catch(() => {})
+    await inboxLoop.catch(() => {})
+    process.off('SIGINT', stopAll)
+    process.off('SIGTERM', stopAll)
+    process.stdin.pause()
+    process.stdin.unref?.()
+    if (!process.stdin.destroyed) process.stdin.destroy()
     return
   }
 

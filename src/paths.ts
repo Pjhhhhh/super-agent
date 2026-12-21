@@ -125,6 +125,26 @@ export function ensurePaths(paths: SuperAgentPaths): void {
   }
 }
 
+export function ensureIsolatedAgyGeminiDir(homeDir: string): string {
+  const geminiDir = join(resolve(homeDir), 'agy-gemini')
+  const configDir = join(geminiDir, 'config')
+  const mcpConfigPath = join(configDir, 'mcp_config.json')
+  mkdirSync(geminiDir, { recursive: true, mode: 0o700 })
+  mkdirSync(configDir, { recursive: true, mode: 0o700 })
+  const expected = '{"mcpServers":{}}\n'
+  let needsWrite = true
+  try {
+    needsWrite = readFileSync(mcpConfigPath, 'utf8') !== expected
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (needsWrite) {
+    writeFileSync(mcpConfigPath, expected, { mode: 0o600 })
+    chmodSync(mcpConfigPath, 0o600)
+  }
+  return geminiDir
+}
+
 export function normalizeLoopbackLsBaseUrl(rawAddress: string): string {
   const trimmed = rawAddress.trim().replace(/\/+$/, '')
   if (!trimmed) {
