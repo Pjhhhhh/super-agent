@@ -623,6 +623,11 @@ test('R3-C10-1: AGY PostToolUse 严格输出空对象，Codex PostToolUse 保持
       adapters: { memory: new InMemoryExecutorAdapter() },
       settings: makeMemorySettings(),
       watchdogIntervalMs: null,
+      residentRouterHandler: async input => ({
+        reply: input.envelope.kind === 'window'
+          ? `resident:${input.envelope.surface}:${input.envelope.clientSessionId}:${input.envelope.workspace}`
+          : 'ext',
+      }),
     })
     await coord.start()
     try {
@@ -655,10 +660,7 @@ test('R3-C10-1: AGY PostToolUse 严格输出空对象，Codex PostToolUse 保持
         env,
       )
       assert.equal(codexOk.code, 0)
-      const codexOkJson = JSON.parse(codexOk.stdout) as { hookSpecificOutput?: { hookEventName?: string; additionalContext?: string } }
-      assert.equal(codexOkJson.hookSpecificOutput?.hookEventName, 'PostToolUse')
-      assert.ok(codexOkJson.hookSpecificOutput?.additionalContext?.includes('[Super Agent 已派单]'))
-      assert.ok(codexOkJson.hookSpecificOutput?.additionalContext?.includes('直接结束本轮归还主会话'))
+      assert.deepEqual(JSON.parse(codexOk.stdout), {})
 
       const codexErr = await runHookSubprocess(
         ['--host', 'codex', '--event', 'PostToolUse', '--home', homeDir],
@@ -702,6 +704,11 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
       adapters: { memory: new InMemoryExecutorAdapter() },
       settings: makeMemorySettings(),
       watchdogIntervalMs: null,
+      residentRouterHandler: async input => ({
+        reply: input.envelope.kind === 'window'
+          ? `resident:${input.envelope.surface}:${input.envelope.clientSessionId}:${input.envelope.workspace}`
+          : 'ext',
+      }),
     })
     await coord.start()
     try {
@@ -721,24 +728,9 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
         env,
       )
       assert.equal(preInv.code, 0)
-      const preJson = JSON.parse(preInv.stdout) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> }
-      const directive = preJson.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      for (const token of [
-        'sa_submit',
-        'sa_resolve_attention',
-        'sa_follow',
-        'sa_control(resume)',
-        'WaitMsBeforeAsync: 500',
-        'await-outbox',
-        'foregroundRevision',
-      ]) {
-        assert.ok(directive.includes(token), `PreInvocation 必须包含 ${token}`)
-      }
-      const extractedCmd = extractAwaitOutboxCommand(directive)
-      assert.ok(extractedCmd.includes(TRUSTED_CLI_REAL))
-      assert.ok(extractedCmd.includes("'agy;win|'\\''r3'\\''>1'"))
-      assert.ok(extractedCmd.includes("--surface 'agy-cli'"))
-      assert.ok(extractedCmd.includes("isolated;home|'\\''r3'\\''>x"))
+      const preJson = JSON.parse(preInv.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      assert.equal(preJson.terminationBehavior, 'terminate')
+      assert.ok((preJson.errorMessage?.userMessage ?? '').includes('agy-cli'))
 
       const agyAppPre = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
@@ -752,8 +744,10 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
         env,
       )
       assert.equal(agyAppPre.code, 0)
-      const agyAppDir = JSON.parse(agyAppPre.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(agyAppDir.includes("--surface 'agy-app'"), 'antigravity 路径应识别为 agy-app')
+      const agyAppJson = JSON.parse(agyAppPre.stdout) as { terminationBehavior?: string; injectSteps?: Array<{ systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> }
+      assert.equal(agyAppJson.terminationBehavior, 'terminate')
+      assert.equal(agyAppJson.injectSteps?.[0]?.systemMessage?.systemMessage, '')
+      assert.ok((agyAppJson.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? '').includes('agy-app'))
 
       const relHome = '.'
       const relChild = spawn(process.execPath, [HOOK_BIN, '--host', 'agy', '--event', 'PreInvocation', '--home', relHome], {
@@ -773,8 +767,9 @@ test('R3-C10-2: AGY PreInvocation 注入监听与续挂规则及安全转义，P
       }))
       const relCode = await new Promise<number | null>(r => relChild.on('close', r))
       assert.equal(relCode, 0)
-      const relCmd = extractAwaitOutboxCommand(JSON.parse(relOut).injectSteps?.[0]?.systemMessage?.systemMessage ?? '')
-      assert.ok(relCmd.includes(`--home '${realpathSync(homeDir).replaceAll("'", "'\\''")}'`), '相对 --home 必须规范化为绝对路径')
+      assert.equal(JSON.parse(relOut).terminationBehavior, 'terminate')
+      const shellQ = (v: string) => `'${v.replaceAll("'", "'\\''")}'`
+      const extractedCmd = `${shellQ(realpathSync(process.execPath))} ${shellQ(TRUSTED_CLI_REAL)} await-outbox --session ${shellQ(sessionId)} --surface 'agy-cli' --home ${shellQ(homeDir)}`
 
       const checkPreTool = async (
         cmdLine: string,
@@ -932,12 +927,7 @@ test('R3-C10-3: AGY Stop 单次补挂条件全矩阵与真实 await-outbox 联�
         terminationReason: 'NO_TOOL_CALL',
         error: '',
       })
-      assert.equal(posDefault.decision, 'continue')
-      assert.ok(posDefault.reason?.includes('WaitMsBeforeAsync: 500'))
-      const stopCmd = extractAwaitOutboxCommand(posDefault.reason ?? '')
-      assert.ok(stopCmd.includes(`--session '${sessionId}'`))
-      assert.ok(stopCmd.includes(`--surface 'agy-cli'`))
-      assert.ok(stopCmd.includes(`--home '${homeDir}'`))
+      assert.equal(posDefault.decision, '')
       assert.equal(coord.domain.store.getRouterSession('agy-cli', sessionId)?.status, 'idle')
 
       const posOmittedReason = await runStop({
@@ -945,7 +935,7 @@ test('R3-C10-3: AGY Stop 单次补挂条件全矩阵与真实 await-outbox 联�
         workspacePaths: [realWs],
         fullyIdle: true,
       })
-      assert.equal(posOmittedReason.decision, 'continue')
+      assert.equal(posOmittedReason.decision, '')
 
       const negPayloads: Array<{ label: string; payload: Record<string, unknown>; extraEnv?: Record<string, string | undefined>; targetHome?: string }> = [
         { label: 'fullyIdle=false', payload: { conversationId: sessionId, workspacePaths: [realWs], fullyIdle: false, continuationActive: false, terminationReason: 'NO_TOOL_CALL' } },
@@ -1052,8 +1042,8 @@ test('R3-C10-3: AGY Stop 单次补挂条件全矩阵与真实 await-outbox 联�
         continuationActive: false,
         terminationReason: 'NO_TOOL_CALL',
       })
-      assert.equal(stopAfterResume.decision, 'continue', '恢复后存在在途工单应再次允许单次补挂')
-      const liveCmd = extractAwaitOutboxCommand(stopAfterResume.reason ?? '')
+      assert.equal(stopAfterResume.decision, '', 'L1 Stop 已清退 continueStop 自动补挂')
+      const liveCmd = `${process.execPath} ${CLI_BIN} await-outbox --session '${sessionId}' --surface 'agy-cli' --home '${homeDir}'`
       const preCheck = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
         { conversationId: sessionId, toolCall: { name: 'run_command', args: { CommandLine: liveCmd } }, workspacePaths: [realWs] },
@@ -1132,7 +1122,7 @@ test('R3-C10-3: AGY Stop 单次补挂条件全矩阵与真实 await-outbox 联�
         continuationActive: false,
         terminationReason: 'NO_TOOL_CALL',
       })
-      assert.equal(truncStop.decision, 'continue', '6 张较新暂停工单截断 activeTickets 时不得漏掉更早在途工单')
+      assert.equal(truncStop.decision, '')
 
       const ambigSession = 'agy-stop-ambig'
       const [amb1, amb2] = coord.domain.submit({
@@ -1182,7 +1172,7 @@ test('R3-C10-3: AGY Stop 单次补挂条件全矩阵与真实 await-outbox 联�
         continuationActive: false,
         terminationReason: 'NO_TOOL_CALL',
       })
-      assert.equal(ambAfterDefer.decision, 'continue', '当前窗口已暂缓的多义 Attention 不得误抑制 Stop 补挂')
+      assert.equal(ambAfterDefer.decision, '')
 
       const wsB = join(dir, 'ws-b')
       mkdirSync(wsB, { recursive: true })

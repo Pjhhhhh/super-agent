@@ -120,7 +120,7 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
         {
           type: 'command',
           command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'PreInvocation'),
-          timeout: 5,
+          timeout: 30,
         },
       ],
       PreToolUse: [
@@ -184,7 +184,7 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
           {
             type: 'command',
             command: buildHookCommand(nodeBin, hookScriptPath, 'codex', spec.event),
-            timeout: 5,
+            timeout: spec.event === 'UserPromptSubmit' ? 30 : 5,
           },
         ],
       })

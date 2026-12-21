@@ -27,6 +27,7 @@ import {
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { installHostHooks } from '../src/hooks-config.ts'
+import { buildResidentRouterPrompt } from '../src/resident-router.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { ensurePaths, resolvePaths, saveAutoRoutePolicyFile } from '../src/paths.ts'
@@ -553,7 +554,7 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
             lastUserInput: '/sa off',
           },
         })
-        const failMsg = String((hookOnlineFail.injectSteps as Array<{ systemMessage?: { systemMessage?: string } }>)[0]?.systemMessage?.systemMessage ?? '')
+        const failMsg = String((hookOnlineFail.errorMessage as { userMessage?: string } | undefined)?.userMessage ?? (hookOnlineFail.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
         assert.match(failMsg, /策略切换失败/, '在线 /sa 切换遇备份 500 必须如实报失败')
         assert.match(failMsg, /重查确认当前生效策略/, '在线 /sa 遇 500 且可重查时应按重查实情汇报')
         assert.equal(failMsg.includes('已切换完成'), false)
@@ -608,7 +609,7 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
         prompt: '/sa on',
       },
     })
-    const offlineOkMsg = String((hookOfflineOk.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+    const offlineOkMsg = String(hookOfflineOk.reason ?? '')
     assert.match(offlineOkMsg, /已切换完成/)
     assert.equal(listBackups(paths.backupsDir).length, hookOfflineCountBefore + 1, '离线 Hook /sa on 必须先备份')
 
@@ -630,7 +631,7 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
           prompt: '/sa off',
         },
       })
-      const offlineFailMsg = String((hookOfflineFail.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+      const offlineFailMsg = String(hookOfflineFail.reason ?? '')
       assert.match(offlineFailMsg, /备份失败/)
       assert.equal(readFileSync(paths.autoRoutePolicyPath, 'utf8'), beforeOfflinePolicy, '离线 Hook /sa off 备份失败必须中止改写')
     } finally {
@@ -654,7 +655,7 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
         homeDir,
         payload: { session_id: 'slash-unknown', cwd: workspace, prompt: '/sa off' },
       })
-      const unknownMsg = String((hookUnknown.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+      const unknownMsg = String(hookUnknown.reason ?? '')
       assert.match(unknownMsg, /状态未知/)
       assert.match(unknownMsg, /已中止离线策略改写/)
       assert.equal(readFileSync(paths.autoRoutePolicyPath, 'utf8'), beforeUnknownPolicy)
@@ -677,7 +678,7 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
         homeDir,
         payload: { conversationId: 'slash-missing-tok', invocationNum: 0, workspacePaths: [workspace], lastUserInput: '/sa off' },
       })
-      const missingTokMsg = String((hookMissingToken.injectSteps as Array<{ systemMessage?: { systemMessage?: string } }>)[0]?.systemMessage?.systemMessage ?? '')
+      const missingTokMsg = String((hookMissingToken.errorMessage as { userMessage?: string } | undefined)?.userMessage ?? (hookMissingToken.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
       assert.match(missingTokMsg, /状态未知/)
       assert.equal(readFileSync(paths.autoRoutePolicyPath, 'utf8'), beforeUnknownPolicy)
     } finally {
@@ -698,7 +699,7 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
         env: { SA_HOOK_POLICY_TIMEOUT_MS: '150' },
         payload: { session_id: 'slash-timeout', cwd: workspace, prompt: '/sa off' },
       })
-      const timeoutMsg = String((hookTimeout.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+      const timeoutMsg = String(hookTimeout.reason ?? '')
       assert.match(timeoutMsg, /切换结果未知，请用 \/sa status 核实/)
       assert.equal(timeoutMsg.includes('原策略保持未改'), false, '无法重查确认时禁止无依据宣称原策略保持未改')
       assert.equal(timeoutMsg.includes('已切换完成'), false)
@@ -1578,6 +1579,7 @@ test('P0.2-5 Router 与 Worker 按宿主对齐临时/隔离目录及用户显式
       port: 0,
       watchdogIntervalMs: null,
       gitShaOverride: 'sha-directive',
+      residentRouterHandler: async () => ({ reply: '已收到' }),
     })
     await server.start()
     try {
@@ -1595,14 +1597,32 @@ test('P0.2-5 Router 与 Worker 按宿主对齐临时/隔离目录及用户显式
           lastUserInput: '请帮我整理临时产物',
         },
       })
-      const agyCtx = String((agyHookOut.injectSteps as Array<{ systemMessage?: { systemMessage?: string } }>)[0]?.systemMessage?.systemMessage ?? '')
-      assert.ok(agyCtx.includes('.gemini/tmp/<ticketId>/'))
-      assert.ok(agyCtx.includes('.gemini/quarantine/'))
-      assert.equal(agyCtx.includes('.codex/tmp/<ticketId>/'), false)
-      assert.equal(agyCtx.includes('.codex/quarantine/'), false)
-      assert.ok(agyCtx.includes('无需重复发起 sa_worker_attention 反问'))
-      assert.ok(agyCtx.includes('admin/'))
-      assert.ok(agyCtx.includes('backups/'))
+      assert.equal(agyHookOut.terminationBehavior, 'terminate')
+      assert.ok(String((agyHookOut.errorMessage as { userMessage?: string } | undefined)?.userMessage ?? (agyHookOut.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '').includes('已收到'))
+
+      const agyRouterPrompt = buildResidentRouterPrompt({
+        envelope: { kind: 'window', surface: 'agy-app', clientSessionId: 'agy-router-dir', workspace, workspaces: [workspace] },
+        items: [{ triggerId: 'trg-agy', text: '请帮我整理临时产物' }],
+        snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
+      })
+      assert.ok(agyRouterPrompt.includes('.gemini/tmp/<ticketId>/'))
+      assert.ok(agyRouterPrompt.includes('.gemini/quarantine/'))
+      assert.equal(agyRouterPrompt.includes('.codex/tmp/<ticketId>/'), false)
+      assert.ok(agyRouterPrompt.includes('无需重复发起 sa_worker_attention 反问'))
+      assert.ok(agyRouterPrompt.includes('admin/'))
+      assert.ok(agyRouterPrompt.includes('backups/'))
+
+      const codexRouterPrompt = buildResidentRouterPrompt({
+        envelope: { kind: 'window', surface: 'codex-cli', clientSessionId: 'codex-router-dir', workspace, workspaces: [workspace] },
+        items: [{ triggerId: 'trg-codex', text: '请帮我整理临时产物' }],
+        snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
+      })
+      assert.ok(codexRouterPrompt.includes('.codex/tmp/<ticketId>/'))
+      assert.ok(codexRouterPrompt.includes('.codex/quarantine/'))
+      assert.equal(codexRouterPrompt.includes('.gemini/tmp/<ticketId>/'), false)
+      assert.ok(codexRouterPrompt.includes('无需重复发起 sa_worker_attention 反问'))
+      assert.ok(codexRouterPrompt.includes('admin/'))
+      assert.ok(codexRouterPrompt.includes('backups/'))
 
       const codexHookOut = await runHook({
         host: 'codex',
@@ -1614,14 +1634,8 @@ test('P0.2-5 Router 与 Worker 按宿主对齐临时/隔离目录及用户显式
           prompt: '请帮我整理临时产物',
         },
       })
-      const codexCtx = String((codexHookOut.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
-      assert.ok(codexCtx.includes('.codex/tmp/<ticketId>/'))
-      assert.ok(codexCtx.includes('.codex/quarantine/'))
-      assert.equal(codexCtx.includes('.gemini/tmp/<ticketId>/'), false)
-      assert.equal(codexCtx.includes('.gemini/quarantine/'), false)
-      assert.ok(codexCtx.includes('无需重复发起 sa_worker_attention 反问'))
-      assert.ok(codexCtx.includes('admin/'))
-      assert.ok(codexCtx.includes('backups/'))
+      assert.equal(codexHookOut.decision, 'block')
+      assert.ok(String(codexHookOut.reason ?? '').includes('已收到'))
 
       const domain = new Domain({ dbPath: ':memory:', settings: makeMemorySettings() })
       try {
@@ -1759,7 +1773,7 @@ test('P0.2-6 越界 PID 三态、纯只读 policy status、跨重启错误唯一
           homeDir: pidHome,
           payload: { session_id: `invalid-pid-codex-${String(invalidPid)}`, cwd: pidWorkspace, prompt: slashCmd },
         })
-        const codexCtx = String((codexHookRes.hookSpecificOutput as { additionalContext?: string })?.additionalContext ?? '')
+        const codexCtx = String(codexHookRes.reason ?? '')
         assert.match(codexCtx, /状态未知/)
         assert.match(codexCtx, /已中止离线策略改写/)
 
@@ -1769,7 +1783,7 @@ test('P0.2-6 越界 PID 三态、纯只读 policy status、跨重启错误唯一
           homeDir: pidHome,
           payload: { conversationId: `invalid-pid-agy-${String(invalidPid)}`, invocationNum: 0, workspacePaths: [pidWorkspace], lastUserInput: slashCmd },
         })
-        const agyCtx = String((agyHookRes.injectSteps as Array<{ systemMessage?: { systemMessage?: string } }>)[0]?.systemMessage?.systemMessage ?? '')
+        const agyCtx = String((agyHookRes.errorMessage as { userMessage?: string } | undefined)?.userMessage ?? (agyHookRes.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
         assert.match(agyCtx, /状态未知/)
         assert.match(agyCtx, /已中止离线策略改写/)
       }

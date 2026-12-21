@@ -73,6 +73,7 @@ super-agent/
 │   ├── paths.ts                     # $SUPER_AGENT_HOME 与 SUN_LEN 短路径解析
 │   ├── prepare-worktree.ts          # 独立工作树异步准备入口
 │   ├── privacy-guard.ts             # 凭据检测、脱敏与强拦截守卫
+│   ├── resident-router.ts           # 全局单常驻轻量 Router、turnEnvelope 信封与五类分流
 │   ├── rex-observer.ts              # super-agent rex 只读分屏观察器
 │   ├── settings.ts                  # HostRoutingSettings 解析与校验
 │   ├── source-poller.ts             # GitHub / Gitea 评论增量轮询

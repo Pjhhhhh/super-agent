@@ -517,10 +517,7 @@ test('R2-1 (T28): 完整表达链路按工作目标沟通、安全标题归一�
         },
         envNoHome,
       )
-      const codexPostMsg = JSON.parse(postCodex.stdout).hookSpecificOutput?.additionalContext ?? ''
-      assert.ok(codexPostMsg.includes('[Super Agent 已派单]') && codexPostMsg.includes('直接结束本轮归还主会话'))
-      assert.equal(codexPostMsg.includes('告知用户工单号'), false, 'Codex PostToolUse 必须取消强制播报编号')
-      assert.equal(codexPostMsg.includes(realWs), false, 'Codex PostToolUse 不得强制播报无关目录')
+      assert.deepEqual(JSON.parse(postCodex.stdout), {})
 
       const sentTurns: string[] = []
       const deliverCodex = codexInboxDisplay({
@@ -587,6 +584,12 @@ test('R2-2 (T30): 单窗并发两项工作、普通交流不干扰、定向追�
       coalesceMs: 20,
       watchdogIntervalMs: null,
       adapters: { 'agy-cli': agy },
+      residentRouterHandler: async input => ({
+        reply: `ok:${JSON.stringify({
+          active: input.snapshot.activeTickets.map(t => t.title),
+          recent: input.snapshot.recentTerminalTickets.map(t => t.title),
+        })}`,
+      }),
     })
     const port = await coord.start()
     try {
@@ -630,9 +633,10 @@ test('R2-2 (T30): 单窗并发两项工作、普通交流不干扰、定向追�
         },
       )
       assert.equal(chatHook.code, 0)
-      const chatDirective = JSON.parse(chatHook.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      const chatParsed = JSON.parse(chatHook.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      assert.equal(chatParsed.terminationBehavior, 'terminate')
+      const chatDirective = chatParsed.errorMessage?.userMessage ?? ''
       assert.ok(chatDirective.includes('排查登录 401 根因') && chatDirective.includes('调整前端表单并补充测试'))
-      assert.ok(chatDirective.includes(`"foregroundRevision":0`) && chatDirective.includes(`"workspace":${JSON.stringify(realWs)}`))
       assert.equal(coord.domain.listSummaries({ all: true }).length, 2, '普通交流不得新建额外工单')
 
       const followB = await mcpCall<{ ticket: { id: string; foregroundRevision: number } }>(
@@ -860,8 +864,10 @@ test('R2-2 (T30): 单窗并发两项工作、普通交流不干扰、定向追�
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
         { conversationId: 'win-main', invocationNum: 0, lastUserInput: '刚完成的那项工作结果是什么？', workspacePaths: [realWs] },
       )
-      const followupDir = JSON.parse(followupHook.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(followupDir.includes('当前窗口近期终态工作') && followupDir.includes('梳理缓存命中率报告'))
+      const followupParsed = JSON.parse(followupHook.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      assert.equal(followupParsed.terminationBehavior, 'terminate')
+      const followupDir = followupParsed.errorMessage?.userMessage ?? ''
+      assert.ok(followupDir.includes('梳理缓存命中率报告'))
       assert.equal(coord.domain.listSummaries({ all: true }).length, countBeforeFollowup, '只读追问绝不重新建单')
       assert.equal(agy.launched.length, launchesBeforeFollowup, '只读追问绝不恢复执行')
     } finally {
@@ -1162,6 +1168,12 @@ test('R2-4 (T13 + T30 + R1.5): 桥接目录绑定拒绝跨目录、同窗获权�
       coalesceMs: 20,
       watchdogIntervalMs: null,
       adapters: { 'agy-cli': agy },
+      residentRouterHandler: async input => ({
+        reply: `ok:${JSON.stringify({
+          active: input.snapshot.activeTickets.map(t => t.title),
+          recent: input.snapshot.recentTerminalTickets.map(t => t.title),
+        })}`,
+      }),
     })
     const port = await coord.start()
     try {
@@ -1298,7 +1310,9 @@ test('R2-4 (T13 + T30 + R1.5): 桥接目录绑定拒绝跨目录、同窗获权�
           workspacePaths: [realA, realB, realC],
         },
       )
-      const multiDirText = JSON.parse(multiHookActive.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      const multiParsed = JSON.parse(multiHookActive.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      assert.equal(multiParsed.terminationBehavior, 'terminate')
+      const multiDirText = multiParsed.errorMessage?.userMessage ?? ''
       assert.ok(multiDirText.includes('核查项目 A 接口性能') && multiDirText.includes('核查项目 B 鉴权规则'), '同窗获权 A、B 两项目标均须进入上下文')
       assert.equal(multiDirText.includes('他窗项目 B 机密工作'), false, '持有 B 一张工单不得暴露同目录他窗工作')
       assert.equal(multiDirText.includes('未授权目录 C 机密工作'), false, '未授权目录 C 标题不得泄露')
@@ -1380,7 +1394,9 @@ test('R2-4 (T13 + T30 + R1.5): 桥接目录绑定拒绝跨目录、同窗获权�
           workspacePaths: [realA, realB, realC],
         },
       )
-      const receiptDir = JSON.parse(multiReceiptHook.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+      const receiptParsed = JSON.parse(multiReceiptHook.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      assert.equal(receiptParsed.terminationBehavior, 'terminate')
+      const receiptDir = receiptParsed.errorMessage?.userMessage ?? ''
       assert.ok(receiptDir.includes('项目 A 性能核查完成') && receiptDir.includes('项目 B 鉴权核查完成'), '多目录 A、B 完结回执须全部送达原窗')
       assert.equal(receiptDir.includes('BODY_SECRET_C'), false, '未授权目录 C 回执正文绝不能泄露')
       assert.equal(receiptDir.includes('BODY_SECRET_B_OTHER'), false, '同目录他窗回执正文绝不能泄露')

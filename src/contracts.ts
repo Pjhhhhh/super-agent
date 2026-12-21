@@ -176,6 +176,7 @@ export interface HostRoutingSettings {
   readonly schemaVersion: number
   readonly listenPort?: number
   readonly defaultSurface: PoolKey
+  readonly routerHost?: ExecutionPoolKey
   readonly routing: 'same-surface'
   readonly guardrails: {
     readonly maxExclusiveExec: number
@@ -191,10 +192,13 @@ export interface HostRoutingSettings {
 }
 
 const DEFAULT_ROLE_MODEL: RoleModel = { model: null }
+export const DEFAULT_AGY_ROUTER_MODEL: RoleModel = { model: 'flash' }
+export const DEFAULT_CODEX_ROUTER_MODEL: RoleModel = { model: 'gpt-5.4-mini' }
 
 export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {
   schemaVersion: 2,
   defaultSurface: 'codex-cli',
+  routerHost: 'agy-cli',
   routing: 'same-surface',
   guardrails: { maxExclusiveExec: 4 },
   archiveRetentionDays: 14,
@@ -202,17 +206,17 @@ export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {
     'agy-app': {
       maxWorkers: 8,
       adapter: 'agy-cli',
-      roles: { router: DEFAULT_ROLE_MODEL, worker: DEFAULT_ROLE_MODEL, watchdog: DEFAULT_ROLE_MODEL },
+      roles: { router: DEFAULT_AGY_ROUTER_MODEL, worker: DEFAULT_ROLE_MODEL, watchdog: DEFAULT_ROLE_MODEL },
     },
     'agy-cli': {
       maxWorkers: 8,
       adapter: 'agy-cli',
-      roles: { router: DEFAULT_ROLE_MODEL, worker: DEFAULT_ROLE_MODEL, watchdog: DEFAULT_ROLE_MODEL },
+      roles: { router: DEFAULT_AGY_ROUTER_MODEL, worker: DEFAULT_ROLE_MODEL, watchdog: DEFAULT_ROLE_MODEL },
     },
     'codex-cli': {
       maxWorkers: 8,
       adapter: 'codex-app-server',
-      roles: { router: DEFAULT_ROLE_MODEL, worker: DEFAULT_ROLE_MODEL, watchdog: DEFAULT_ROLE_MODEL },
+      roles: { router: DEFAULT_CODEX_ROUTER_MODEL, worker: DEFAULT_ROLE_MODEL, watchdog: DEFAULT_ROLE_MODEL },
     },
   },
 }

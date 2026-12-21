@@ -104,7 +104,15 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
     const realWorkspace = realpathSync(workspace)
     const paths = resolvePaths({ homeDir })
     const adapter = new InMemoryExecutorAdapter()
-    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 50 })
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: adapter },
+      coalesceMs: 50,
+      residentRouterHandler: async input => ({
+        reply: `ok:${input.envelope.kind === 'window' ? `${input.envelope.surface}:${input.envelope.clientSessionId}:${input.envelope.workspace}` : 'ext'}`,
+      }),
+    })
     await coordinator.start()
 
     try {
@@ -121,7 +129,10 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
         },
       )
       assert.equal(defaultPrompt.code, 0)
-      assert.ok(JSON.parse(defaultPrompt.stdout).injectSteps?.[0]?.systemMessage?.systemMessage?.includes('[Super Agent Auto-Route Gate: ON]'))
+      const defaultParsed = JSON.parse(defaultPrompt.stdout)
+      assert.equal(defaultParsed.terminationBehavior, 'terminate')
+      assert.equal(defaultParsed.injectSteps?.[0]?.systemMessage?.systemMessage, '')
+      assert.ok(defaultParsed.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown?.includes('agy-app:conv-native-1'))
 
       await execFile(CLI_BIN, ['off', '--home', homeDir], { encoding: 'utf8' })
       const passPrompt = await runHookSubprocess(
@@ -152,11 +163,11 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
         },
         { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49999' },
       )
-      const agyCliParsed = JSON.parse(agyCliPrompt.stdout) as { injectSteps?: { systemMessage: { systemMessage: string } }[] }
-      const injectedText = agyCliParsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(injectedText.includes('surface="agy-cli"'))
-      assert.ok(injectedText.includes(`workspace="${NO_WORKSPACE}"`))
-      assert.ok(injectedText.includes('clientSessionId="conv-cli-nows"'))
+      const agyCliParsed = JSON.parse(agyCliPrompt.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string } }
+      assert.equal(agyCliParsed.terminationBehavior, 'terminate')
+      const injectedText = agyCliParsed.errorMessage?.userMessage ?? ''
+      assert.ok(injectedText.includes('agy-cli:conv-cli-nows'))
+      assert.ok(injectedText.includes(NO_WORKSPACE))
 
       const inv1 = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
@@ -253,7 +264,7 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
         ['--host', 'codex', '--event', 'UserPromptSubmit', '--home', homeDir],
         { session_id: 'thr-codex-1', cwd: workspace, prompt: '/sa off' },
       )
-      assert.ok(JSON.parse(slashOff.stdout).hookSpecificOutput.additionalContext.includes('passthrough'))
+      assert.ok(JSON.parse(slashOff.stdout).reason.includes('passthrough'))
       assert.equal(coordinator.domain.getAutoRoutePolicy().defaultMode, 'passthrough')
     } finally {
       await coordinator.stop()
@@ -411,7 +422,15 @@ test('4. 双宿主转录 Token 采集与会前基线扣除、Router/Worker 严�
     const workspace = join(dir, 'repo-acct')
     mkdirSync(workspace, { recursive: true })
     const paths = resolvePaths({ homeDir })
-    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() }, coalesceMs: 40 })
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      coalesceMs: 40,
+      residentRouterHandler: async input => ({
+        reply: `resident-ok:${input.items.map(i => i.text).join('|')}`,
+      }),
+    })
     await coordinator.start()
     try {
       const routerRollout = join(dir, 'router-rollout.jsonl')
@@ -427,6 +446,12 @@ test('4. 双宿主转录 Token 采集与会前基线扣除、Router/Worker 严�
         body: JSON.stringify({ surface: 'codex-cli', clientSessionId: 'thr-router-1', workspace, status: 'active', transcriptPath: routerRollout }),
       })
       assert.equal(hb1.status, 200)
+      coordinator.domain.setAutoRoutePolicy({ defaultMode: 'auto-route', resetSurfaces: true })
+      await fetch(`http://127.0.0.1:${coordinator.port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coordinator.authToken}` },
+        body: JSON.stringify({ surface: 'codex-cli', clientSessionId: 'thr-router-1', workspace, status: 'active', transcriptPath: routerRollout }),
+      })
 
       writeFileSync(routerRollout, [
         JSON.stringify({
@@ -569,7 +594,15 @@ test('6. sa_wait 120s 上限、sa_submit tasks Schema 与全双工异步 Router 
     const workspace = join(dir, 'repo-wait-schema')
     mkdirSync(workspace, { recursive: true })
     const paths = resolvePaths({ homeDir })
-    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() }, coalesceMs: 40 })
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      coalesceMs: 40,
+      residentRouterHandler: async input => ({
+        reply: `resident-ok:${input.items.map(i => i.text).join('|')}`,
+      }),
+    })
     await coordinator.start()
 
     try {
@@ -604,13 +637,10 @@ test('6. sa_wait 120s 上限、sa_submit tasks Schema 与全双工异步 Router 
           transcriptPath: join(dir, '.gemini', 'antigravity', 'brain', 'conv-pinned-router', 'transcript.jsonl'),
         },
       )
-      const parsed = JSON.parse(hookOut.stdout) as { injectSteps?: { systemMessage: { systemMessage: string } }[] }
-      const directive = parsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(directive.includes('默认全双工异步立即返回') && directive.includes('不调 sa_wait 死等'), 'Router 应默认全双工异步立即返回')
-      assert.ok(directive.includes('禁止主会话预先通读待改源码'), 'Router 应禁止预先通读待改源码')
-      assert.ok(directive.includes('timeoutMs: 110000'), '显式同步等待时应建议长 sa_wait (110000ms)')
-      assert.ok(directive.includes('schedule') && directive.includes('read_file') && directive.includes('run_command'), '应禁止使用 schedule 或反复读日志/跑命令盯梢')
-      assert.ok(directive.includes('sa_follow') && directive.includes('复用活跃工单'), '应提示同一会话追问优先复用 sa_follow')
+      const parsed = JSON.parse(hookOut.stdout) as { terminationBehavior?: string; injectSteps?: { systemMessage: { systemMessage: string; metadata?: { user_markdown?: string } } }[] }
+      assert.equal(parsed.terminationBehavior, 'terminate')
+      assert.equal(parsed.injectSteps?.[0]?.systemMessage?.systemMessage, '')
+      assert.equal(parsed.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown, 'resident-ok:继续优化刚才的工单')
     } finally {
       await coordinator.stop()
     }
@@ -624,7 +654,13 @@ test('7. /router/heartbeat 仅在 active 发话时顺风车回投 pending Outbox
     mkdirSync(workspace, { recursive: true })
     const paths = resolvePaths({ homeDir })
     const adapter = new InMemoryExecutorAdapter()
-    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 20 })
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: adapter },
+      coalesceMs: 20,
+      residentRouterHandler: async () => ({ reply: '已收到' }),
+    })
     await coordinator.start()
 
     try {
@@ -697,11 +733,12 @@ test('7. /router/heartbeat 仅在 active 发话时顺风车回投 pending Outbox
           transcriptPath,
         },
       )
-      const parsed = JSON.parse(activeHook.stdout) as { injectSteps?: { systemMessage: { systemMessage: string } }[] }
-      const directive = parsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(directive.includes('刚送达的后台工单回执 (Outbox'), 'active 心跳应注入 deliveredOutbox')
+      const parsed = JSON.parse(activeHook.stdout) as { terminationBehavior?: string; injectSteps?: { systemMessage: { metadata?: { user_markdown?: string } } }[] }
+      assert.equal(parsed.terminationBehavior, 'terminate')
+      const directive = parsed.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? ''
+      assert.ok(directive.includes('后台回执'), 'active 回合应内联回投 deliveredOutbox')
       assert.ok(directive.includes(ticket.id), '应映射人类可读工单号')
-      assert.equal(coordinator.domain.store.listOutbox('pending').length, 0, 'active 心跳应原子标为 sent')
+      assert.equal(coordinator.domain.store.listOutbox('pending').length, 0, 'active 回合确认后应原子标为 sent')
 
       const secondHook = await runHookSubprocess(
         ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
@@ -713,8 +750,8 @@ test('7. /router/heartbeat 仅在 active 发话时顺风车回投 pending Outbox
           transcriptPath,
         },
       )
-      const secondDirective = (JSON.parse(secondHook.stdout) as { injectSteps?: { systemMessage: { systemMessage: string } }[] }).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(!secondDirective.includes('刚送达的后台工单回执'), '已消费的 Outbox 不应重复回投')
+      const secondDirective = (JSON.parse(secondHook.stdout) as { injectSteps?: { systemMessage: { metadata?: { user_markdown?: string } } }[] }).injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? ''
+      assert.ok(!secondDirective.includes('后台回执'), '已消费的 Outbox 不应重复回投')
     } finally {
       await coordinator.stop()
     }
@@ -784,7 +821,13 @@ test('9. super-agent worker-progress / worker-report CLI 真实入口与 SSRF �
     mkdirSync(workspace, { recursive: true })
     const paths = resolvePaths({ homeDir })
     const adapter = new InMemoryExecutorAdapter()
-    const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 20 })
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: adapter },
+      coalesceMs: 20,
+      residentRouterHandler: async () => ({ reply: '已收到' }),
+    })
     await coordinator.start()
 
     try {

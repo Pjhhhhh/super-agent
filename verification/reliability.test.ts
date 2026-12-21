@@ -22,7 +22,8 @@ async function isolated(run: (c: CoordinatorServer, a: InMemoryExecutorAdapter, 
   mkdirSync(work)
   const a = new InMemoryExecutorAdapter()
   const c = new CoordinatorServer({paths:resolvePaths({homeDir:join(root,'state')}), settings:DEFAULT_HOST_ROUTING_SETTINGS,
-    port:0, adapters:codex ? {'codex-app-server':a} : {memory:a}, watchdogIntervalMs:null})
+    port:0, adapters:codex ? {'codex-app-server':a} : {memory:a}, watchdogIntervalMs:null,
+    residentRouterHandler: async () => ({ reply: '已收到' })})
   try { await c.start(); await run(c,a,work) }
   finally { await c.stop(); rmSync(root,{recursive:true,force:true}) }
 }
@@ -86,7 +87,8 @@ test('十单监听只返回一次，慢启动不阻塞派单，新窗口可找�
     child.stdin.end(JSON.stringify({conversationId,appDataDir:'antigravity',workspacePaths:[work],lastUserInput:'进展'}))
     let result=''
     for await (const data of child.stdout) result+=data
-    return JSON.parse(result).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+    const parsed = JSON.parse(result)
+    return parsed.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? parsed.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
   }
   assert.equal(await invokeHook('initial'), '')
   await execFile(resolve('bin/super-agent.mjs'),['on','--home',c.paths.homeDir])
@@ -129,12 +131,27 @@ test('十单监听只返回一次，慢启动不阻塞派单，新窗口可找�
   const newWindow=await heartbeat('next',work)
   assert.ok(newWindow.workspaceResults.length>0)
   assert.equal(newWindow.deliveredOutbox.length,0)
-  const fromNewWindow = await invokeHook('next')
   const fromOriginal = await invokeHook(session)
   for (const {id} of tickets) {
     assert.ok(fromOriginal.includes(id), '原窗口漏掉 '+id)
-    assert.ok(fromNewWindow.includes(id), '新窗口漏掉 '+id)
   }
+  const initNext = await post('/mcp', { jsonrpc: '2.0', id: 10, method: 'initialize', params: {} }, {
+    'x-super-agent-surface': surface,
+    'x-super-agent-client-session': 'next',
+    'x-super-agent-workspace': work,
+  })
+  const sidNext = initNext.headers.get('mcp-session-id')!
+  const nextStatus = await (await post('/mcp', {
+    jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'sa_status', arguments: { workspace: work } },
+  }, { 'Mcp-Session-Id': sidNext })).json() as { result: { structuredContent: { tickets: Array<{ id: string }> } } }
+  for (const {id} of tickets) {
+    assert.ok(nextStatus.result.structuredContent.tickets.some(t => t.id === id), '新窗口 sa_status 漏掉 '+id)
+  }
+  const firstRead = await (await post('/mcp', {
+    jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'sa_read', arguments: { ref: 'ticket:T-01' } },
+  }, { 'Mcp-Session-Id': sidNext })).json() as { error?: unknown; result?: { content?: Array<{ text: string }> } }
+  assert.equal(firstRead.error, undefined)
+  assert.ok(firstRead.result?.content?.[0]?.text.includes('T-01'))
   assert.ok(!fromOriginal.includes('结束标记'))
   assert.equal((await heartbeat(session,work)).deliveredOutbox.length,0)
 }))

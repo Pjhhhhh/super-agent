@@ -1,0 +1,1747 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import WebSocket from 'ws'
+import { discoverConfiguredMcpServers } from './adapters/codex-app-server.ts'
+import { canonicalizeSandboxPath } from './adapters/seatbelt.ts'
+import {
+  aggregateTokenUsage,
+  DEFAULT_AGY_ROUTER_MODEL,
+  DEFAULT_CODEX_ROUTER_MODEL,
+  isNoWorkspace,
+  NO_WORKSPACE_SCOPE,
+  parseTokenUsage,
+  type ChannelContext,
+  type ControlAction,
+  type ExecutionPoolKey,
+  type PoolKey,
+  type RoleModel,
+  type TokenUsageSummary,
+} from './contracts.ts'
+import type { Domain } from './domain.ts'
+import { IndependentWatchdog } from './independent-watchdog.ts'
+import type { HeartbeatOutboxItem } from './outbox-relay.ts'
+import type { SuperAgentPaths } from './paths.ts'
+
+function buildLocalChannelRef(channel: ChannelContext, workspaceDir: string) {
+  return {
+    source: `local:${channel.surface}`,
+    thread: channel.clientSessionId,
+    address: {
+      surface: channel.surface,
+      clientSessionId: channel.clientSessionId,
+      workspace: workspaceDir,
+    },
+  }
+}
+
+export const RESIDENT_ROUTER_TOKEN_HEADER = 'x-super-agent-resident-router-token'
+const DEFAULT_SOFT_TIMEOUT_MS = 8_000
+const DEFAULT_STOP_GRACE_MS = 1_500
+const APPROVAL_ALLOW_TERMS = new Set(['allow', 'approve', 'approved', 'yes', '批准', '允许', '同意'])
+const APPROVAL_DENY_TERMS = new Set(['deny', 'reject', 'rejected', 'no', '拒绝', '不同意', '否决', '不允许'])
+const WINDOW_MUTATING_TOOLS = new Set([
+  'sa_submit',
+  'sa_follow',
+  'sa_control',
+  'sa_resolve_attention',
+  'sa_wait',
+  'sa_subscribe',
+  'sa_spawn_subtask',
+  'sa_takeover',
+  'sa_policy',
+])
+const READ_ONLY_MEMORY_ACTIONS = new Set(['recall', 'history'])
+const ROUTER_MCP_ALLOW_PATTERN = /(?:^|__|\s)sa_(?:submit|follow|status|read|control|resolve_attention|wait|subscribe|spawn_subtask|takeover|memory|diagnose|open_panel)(?:\b|$)/i
+const ROUTER_WRITE_OR_SHELL_PATTERN = /(?:write_file|edit_file|write_to_file|replace_file_content|create_file|delete_file|move_file|run_command|apply_patch|\bbash\b|\bshell\b|\bexec_command\b|terminal)/i
+const STRIPPED_ROUTER_ENV_KEYS = [
+  'ANTIGRAVITY_LS_ADDRESS',
+  'ANTIGRAVITY_CSRF_TOKEN',
+  'ANTIGRAVITY_CONVERSATION_ID',
+  'ANTIGRAVITY_PROJECT_ID',
+  'CODEX_THREAD_ID',
+  'CODEX_SANDBOX',
+] as const
+
+export type TurnEnvelope =
+  | {
+      readonly kind: 'window'
+      readonly surface: PoolKey
+      readonly clientSessionId: string
+      readonly workspace: string
+      readonly workspaces: readonly string[]
+    }
+  | {
+      readonly kind: 'external_source'
+      readonly sourceScope: string
+      readonly workspace: string
+    }
+
+export interface ResidentRouterModelStatus {
+  readonly requestedModel: string | null
+  readonly confirmedModel: string | null
+  readonly modelConfirmed: boolean
+  readonly modelMismatch: boolean
+  readonly requestedReasoningEffort: string | null
+  readonly confirmedReasoningEffort: string | null
+  readonly reasoningConfirmed: boolean
+  readonly reasoningMismatch: boolean
+  readonly warning: string | null
+}
+
+export interface ResidentRouterContextSnapshot {
+  readonly activeTickets: readonly {
+    readonly id: string
+    readonly title: string
+    readonly status: string
+    readonly mode: string
+    readonly workspace: string
+    readonly foregroundRevision: number
+  }[]
+  readonly recentTerminalTickets: readonly {
+    readonly id: string
+    readonly title: string
+    readonly status: string
+    readonly workspace: string
+    readonly foregroundRevision: number
+    readonly summary: string | null
+    readonly updatedAt: string
+  }[]
+  readonly pendingAttentions: readonly {
+    readonly id: string
+    readonly ticketId: string
+    readonly title: string
+    readonly kind: string
+    readonly prompt: string
+    readonly options: readonly string[] | null
+    readonly workspace: string
+    readonly foregroundRevision: number
+    readonly deferred?: boolean
+  }[]
+}
+
+export interface ResidentRouterTurnRequest {
+  readonly surface: PoolKey
+  readonly clientSessionId: string
+  readonly workspace: string
+  readonly workspaces?: readonly string[]
+  readonly text: string
+  readonly transcriptPath?: string
+  readonly triggerId?: string
+  readonly requireOutboxAck?: boolean
+  readonly softTimeoutMs?: number
+}
+
+export interface ResidentRouterTurnResponse {
+  readonly status: 'completed' | 'accepted_async'
+  readonly route: 'fast_path' | 'resident_router'
+  readonly fastPathKind?: 'command' | 'control' | 'explain' | 'thread_direct' | 'attention_reply'
+  readonly reply: string
+  readonly deliveredOutbox: readonly HeartbeatOutboxItem[]
+  readonly ackIds: readonly string[]
+  readonly triggerId: string
+  readonly ticketId?: string
+  readonly attentionId?: string
+  readonly routerInvoked: boolean
+}
+
+export interface ResidentRouterHandlerInput {
+  readonly envelope: TurnEnvelope
+  readonly items: readonly {
+    readonly triggerId: string
+    readonly text: string
+    readonly receivedAt: string
+  }[]
+  readonly snapshot: ResidentRouterContextSnapshot
+  readonly routerToken: string
+  readonly mcpUrl: string
+  readonly routerHost: ExecutionPoolKey
+  readonly routerModel: RoleModel
+  readonly callTool: (name: string, args: Record<string, unknown>) => Promise<unknown>
+  readonly recordTokenUsage: (usage: TokenUsageSummary) => void
+}
+
+export type ResidentRouterHandlerResult =
+  | string
+  | {
+      readonly reply: string
+      readonly tokenUsage?: TokenUsageSummary | null
+      readonly ticketId?: string
+      readonly attentionId?: string
+    }
+
+export type ResidentRouterHandler = (input: ResidentRouterHandlerInput) => Promise<ResidentRouterHandlerResult>
+
+export interface ResidentRouterOptions {
+  readonly paths: SuperAgentPaths
+  readonly domain: Domain
+  readonly routerHost?: ExecutionPoolKey
+  readonly routerModel?: RoleModel
+  readonly softTimeoutMs?: number
+  readonly stopGraceMs?: number
+  readonly handler?: ResidentRouterHandler
+  readonly invokeTool?: (name: string, args: Record<string, unknown>, envelope: TurnEnvelope) => Promise<unknown>
+  readonly getMcpUrl?: () => string
+  readonly registerWindow?: (req: ResidentRouterTurnRequest) => {
+    readonly deliveredOutbox: readonly HeartbeatOutboxItem[]
+    readonly ackIds: readonly string[]
+    readonly snapshot: ResidentRouterContextSnapshot
+    readonly isWorker: boolean
+  }
+  readonly onAfterFastPath?: (info: {
+    readonly kind: 'command' | 'control' | 'explain' | 'thread_direct' | 'attention_reply'
+    readonly ticketId?: string
+  }) => Promise<void> | void
+  readonly onTakeover?: (req: {
+    readonly opId: string
+    readonly ticketId: string
+    readonly surface: PoolKey
+    readonly clientSessionId: string
+    readonly workspace: string
+    readonly expectedRevision: number
+  }) => Promise<{ readonly outcome: string; readonly foregroundRevision?: number; readonly reason?: string }>
+  readonly onAsyncReply?: (envelope: TurnEnvelope, triggerId: string, reply: string, ticketId?: string) => void
+  readonly onExternalEventDecision?: (
+    eventRefs: readonly string[],
+    decision: { readonly action: string; readonly reason: string; readonly reply: string },
+  ) => void
+  readonly agyBin?: string
+  readonly codexBin?: string
+}
+
+interface QueuedTurnItem {
+  readonly envelope: TurnEnvelope
+  readonly envelopeKey: string
+  readonly triggerId: string
+  readonly text: string
+  readonly receivedAt: string
+  readonly snapshot: ResidentRouterContextSnapshot
+  readonly resolve: (value: {
+    readonly reply: string
+    readonly ticketId?: string
+    readonly attentionId?: string
+  }) => void
+  readonly reject: (reason: unknown) => void
+  timedOut: boolean
+}
+
+interface PersistedResidentRouterState {
+  readonly archivedTokenUsage?: TokenUsageSummary | null
+  readonly currentSessionTokenUsage?: TokenUsageSummary | null
+  readonly tokenUsage?: TokenUsageSummary | null
+  readonly handledTurnCount: number
+  readonly hostSessionId?: string | null
+  readonly modelStatus?: ResidentRouterModelStatus | null
+  readonly updatedAt: string
+}
+
+interface FastPathMatch {
+  readonly kind: 'command' | 'control' | 'explain' | 'thread_direct' | 'attention_reply'
+  readonly reply: string
+  readonly ticketId?: string
+  readonly attentionId?: string
+}
+
+interface PendingRpcCall {
+  readonly resolve: (value: unknown) => void
+  readonly reject: (error: Error) => void
+  readonly timer: ReturnType<typeof setTimeout>
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function firstNonEmptyString(...candidates: readonly unknown[]): string {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+  }
+  return ''
+}
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length) return false
+  return timingSafeEqual(bufA, bufB)
+}
+
+function parseSoftTimeoutEnv(): number | undefined {
+  const raw = Number(process.env.SA_ROUTER_TURN_SOFT_TIMEOUT_MS)
+  if (!Number.isFinite(raw) || raw < 20 || raw > 25_000) return undefined
+  return Math.trunc(raw)
+}
+
+function isPgidAlive(pgid: number): boolean {
+  if (!Number.isSafeInteger(pgid) || pgid <= 0) return false
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function buildSanitizedRouterEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  for (const key of STRIPPED_ROUTER_ENV_KEYS) {
+    delete env[key]
+  }
+  env.SA_RESIDENT_ROUTER_SELF = '1'
+  return env
+}
+
+function extractUsageCandidate(payload: unknown): unknown {
+  const rec = asRecord(payload)
+  if (rec.tokenUsage) return rec.tokenUsage
+  if (rec.token_usage) return rec.token_usage
+  if (rec.usage) return rec.usage
+  const update = asRecord(rec.update)
+  if (update.tokenUsage) return update.tokenUsage
+  if (update.token_usage) return update.token_usage
+  if (update.usage) return update.usage
+  if (update.sessionUpdate === 'usage_update' || update.sessionUpdate === 'token_usage') {
+    return update
+  }
+  return null
+}
+
+function selectAgyPermissionOutcome(rawOptions: unknown, allow: boolean): Record<string, unknown> {
+  const options = Array.isArray(rawOptions)
+    ? rawOptions
+        .map(item => {
+          const obj = asRecord(item)
+          const optionId = firstNonEmptyString(obj.optionId)
+          return optionId ? { optionId, kind: firstNonEmptyString(obj.kind).toLowerCase() } : null
+        })
+        .filter((x): x is { optionId: string; kind: string } => x !== null)
+    : []
+  if (allow) {
+    const chosen = options.find(opt => opt.kind === 'allow_once') ?? options.find(opt => opt.kind.includes('allow'))
+    return chosen ? { outcome: { outcome: 'selected', optionId: chosen.optionId } } : { outcome: { outcome: 'cancelled' } }
+  }
+  const rejected = options.find(opt => opt.kind.includes('reject') || opt.kind.includes('deny'))
+  return rejected ? { outcome: { outcome: 'selected', optionId: rejected.optionId } } : { outcome: { outcome: 'cancelled' } }
+}
+
+function isRouterPermissionAllowed(params: Record<string, unknown>, homeDir: string): boolean {
+  const serialized = JSON.stringify(params)
+  if (
+    serialized.includes(homeDir)
+    || /(?:auth\.token|admin\.token|state\.sqlite|backups\/|admin\/|\bsa_policy\b)/i.test(serialized)
+  ) {
+    return false
+  }
+  const toolCall = asRecord(params.toolCall)
+  const label = `${firstNonEmptyString(toolCall.name, params.toolName)} ${firstNonEmptyString(toolCall.title)}`.trim()
+  if (ROUTER_WRITE_OR_SHELL_PATTERN.test(label)) return false
+  return ROUTER_MCP_ALLOW_PATTERN.test(label)
+}
+
+function formatTomlKeySegment(value: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(value) ? value : JSON.stringify(value)
+}
+
+export function turnEnvelopeKey(envelope: TurnEnvelope): string {
+  if (envelope.kind === 'external_source') {
+    return `external:${envelope.sourceScope}\0${envelope.workspace}`
+  }
+  return `window:${envelope.surface}\0${envelope.clientSessionId}\0${envelope.workspace}`
+}
+
+export function applyTurnEnvelopeToToolArgs(
+  envelope: TurnEnvelope,
+  toolName: string,
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  if (envelope.kind === 'external_source') {
+    if (WINDOW_MUTATING_TOOLS.has(toolName)) {
+      throw new Error(`external_source 信封禁止调用窗口变更工具 ${toolName} 或伪装用户窗口身份`)
+    }
+    if (toolName === 'sa_memory') {
+      const action = typeof args.action === 'string' ? args.action.trim() : ''
+      if (!READ_ONLY_MEMORY_ACTIONS.has(action)) {
+        throw new Error(`external_source 信封禁止执行写入型 sa_memory(${action || 'unknown'})`)
+      }
+    }
+    if (args.surface !== undefined || args.clientSessionId !== undefined) {
+      throw new Error('external_source 信封禁止传入或伪装用户窗口身份')
+    }
+    const scoped: Record<string, unknown> = { ...args }
+    delete scoped.surface
+    delete scoped.clientSessionId
+    if (toolName === 'sa_status') {
+      scoped.workspace = envelope.workspace
+      scoped.all = false
+    } else if (toolName === 'sa_read' && scoped.workspace !== undefined) {
+      scoped.workspace = envelope.workspace
+    }
+    return scoped
+  }
+  const scoped: Record<string, unknown> = {
+    ...args,
+    surface: envelope.surface,
+    clientSessionId: envelope.clientSessionId,
+  }
+  if (toolName === 'sa_submit') {
+    scoped.workspace = envelope.workspace
+  } else if (toolName === 'sa_status' || toolName === 'sa_open_panel') {
+    scoped.workspace = envelope.workspace
+    scoped.all = false
+  } else if (scoped.workspace !== undefined) {
+    scoped.workspace = envelope.workspace
+  }
+  return scoped
+}
+
+function isQuestionLikeOrAmbiguousForAttention(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return true
+  if (/[?？]/.test(trimmed)) return true
+  return /(?:是什么|什么是|为什么|为何|怎么|如何|进度|状态|汇报|总结|查询|暂停|取消|停止|恢复|吗$)/.test(trimmed)
+}
+
+function parseExplicitOptionMatch(
+  text: string,
+  kind: string,
+  options: readonly string[] | null,
+): { readonly allow?: boolean; readonly reply: string } | null {
+  const trimmed = text.trim()
+  const lower = trimmed.toLowerCase()
+  if (Array.isArray(options) && options.length > 0) {
+    const matched = options.find(opt => opt.trim().toLowerCase() === lower)
+    if (matched) {
+      if (kind === 'approval') {
+        const optLower = matched.trim().toLowerCase()
+        if (APPROVAL_ALLOW_TERMS.has(optLower)) return { allow: true, reply: trimmed }
+        if (APPROVAL_DENY_TERMS.has(optLower)) return { allow: false, reply: trimmed }
+      }
+      return { reply: matched.trim() }
+    }
+  }
+  if (kind === 'approval') {
+    if (APPROVAL_ALLOW_TERMS.has(lower)) return { allow: true, reply: trimmed }
+    if (APPROVAL_DENY_TERMS.has(lower)) return { allow: false, reply: trimmed }
+  }
+  return null
+}
+
+function resolveDefaultRouterModel(host: ExecutionPoolKey, candidate?: RoleModel): RoleModel {
+  const fallback = host === 'codex-cli' ? DEFAULT_CODEX_ROUTER_MODEL : DEFAULT_AGY_ROUTER_MODEL
+  if (!candidate || !candidate.model || !candidate.model.trim()) return fallback
+  return { ...candidate, model: candidate.model.trim() }
+}
+
+export function buildResidentRouterPrompt(input: {
+  readonly envelope: TurnEnvelope
+  readonly items: readonly { readonly triggerId: string; readonly text: string }[]
+  readonly snapshot: ResidentRouterContextSnapshot
+  readonly routerHost?: ExecutionPoolKey
+}): string {
+  const isCodexTarget = input.envelope.kind === 'window'
+    ? input.envelope.surface === 'codex-cli'
+    : input.routerHost === 'codex-cli'
+  const hostTmpDir = isCodexTarget ? '.codex/tmp/<ticketId>/' : '.gemini/tmp/<ticketId>/'
+  const hostQuarantineDir = isCodexTarget ? '.codex/quarantine/' : '.gemini/quarantine/'
+  const lines = [
+    '你是 Super Agent 全局常驻轻量只读 Router。',
+    '你仅能通过 sa_* MCP 协调工具查询状态、派单、追加、控制工单与答复 Attention；严禁修改文件或执行 Shell。',
+    '服务端已通过单轮请求信封锁死当前窗口身份与工作目录，调用工具时无需也禁止试图切换到其他窗口或目录。',
+    `临时目录与安全清理规范：临时产物放 ${hostTmpDir}，隔离目录为 ${hostQuarantineDir}；派单涉及临时文件时要求 Worker 完工前关闭临时进程并安全清理本工单新建产物（严禁递归永久删除；失败或待排障现场保留）。`,
+    `删除授权与凭据隔离：既有文件、历史数据与备份默认保护；若用户明确指名删除特定目标则在该范围内直接执行（优先移入废纸篓或 ${hostQuarantineDir}），无需重复发起 sa_worker_attention 反问；严格遵守 admin/ 与 backups/ 隔离，严禁读取或泄露管理凭证。`,
+    '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。',
+  ]
+  if (input.envelope.kind === 'window') {
+    lines.push(`当前窗口信封: surface=${input.envelope.surface}, workspace=${input.envelope.workspace}`)
+  } else {
+    lines.push(`当前外部来源信封: sourceScope=${input.envelope.sourceScope}, workspace=${input.envelope.workspace}`)
+  }
+  if (input.snapshot.activeTickets.length > 0) {
+    lines.push(`活跃工单快照: ${JSON.stringify(input.snapshot.activeTickets)}`)
+  }
+  if (input.snapshot.recentTerminalTickets.length > 0) {
+    lines.push(`近期终态快照: ${JSON.stringify(input.snapshot.recentTerminalTickets)}`)
+  }
+  if (input.snapshot.pendingAttentions.length > 0) {
+    lines.push(`待决 Attention 快照: ${JSON.stringify(input.snapshot.pendingAttentions)}`)
+  }
+  if (input.items.length === 1) {
+    lines.push(`用户输入:\n${input.items[0]!.text}`)
+  } else {
+    lines.push(`同信封忙时合批输入 (${input.items.length} 条):`)
+    for (let i = 0; i < input.items.length; i++) {
+      lines.push(`[${i + 1}] ${input.items[i]!.text}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+export class ResidentRouter {
+  readonly routerHost: ExecutionPoolKey
+  readonly routerModel: RoleModel
+  readonly routerToken: string
+  readonly routerEmptyCwd: string
+  private readonly routerTokenHash: string
+  private readonly softTimeoutMs: number
+  private readonly stopGraceMs: number
+  private readonly options: ResidentRouterOptions
+  private readonly queue: QueuedTurnItem[] = []
+  private running = false
+  private activeEnvelope: TurnEnvelope | null = null
+  private archivedTokenUsage: TokenUsageSummary | null = null
+  private currentSessionTokenUsage: TokenUsageSummary | null = null
+  private agyTurnInFlight = false
+  private latestAgyTurnUsage: TokenUsageSummary | null = null
+  private handledTurnCount = 0
+  private hostSessionId: string | null = null
+  private modelStatus: ResidentRouterModelStatus | null = null
+  private liveChild: ChildProcess | null = null
+  private livePgid: number | null = null
+  private liveStderrTail = ''
+  private liveNextRpcId = 1
+  private readonly livePending = new Map<number, PendingRpcCall>()
+  private liveBuffer = ''
+  private liveReplyText = ''
+  private liveWs: WebSocket | null = null
+  private liveCodexSocketPath: string | null = null
+  private liveCodexTurnResolve: ((text: string) => void) | null = null
+  private liveCodexTurnReject: ((err: Error) => void) | null = null
+  private closed = false
+
+  constructor(options: ResidentRouterOptions) {
+    this.options = options
+    this.routerHost = options.routerHost ?? 'agy-cli'
+    this.routerModel = resolveDefaultRouterModel(this.routerHost, options.routerModel)
+    this.softTimeoutMs = options.softTimeoutMs ?? parseSoftTimeoutEnv() ?? DEFAULT_SOFT_TIMEOUT_MS
+    this.stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
+    this.routerEmptyCwd = join(options.paths.homeDir, 'router-empty-cwd')
+    this.routerToken = randomBytes(24).toString('hex')
+    this.routerTokenHash = sha256Hex(this.routerToken)
+    const persisted = options.domain.store.getDoc<PersistedResidentRouterState>('resident_router_state', 'self')
+    if (persisted) {
+      this.archivedTokenUsage = persisted.archivedTokenUsage ?? persisted.tokenUsage ?? null
+      this.currentSessionTokenUsage = persisted.currentSessionTokenUsage ?? null
+      this.handledTurnCount = typeof persisted.handledTurnCount === 'number' ? persisted.handledTurnCount : 0
+      this.hostSessionId = persisted.hostSessionId ?? null
+      this.modelStatus = persisted.modelStatus ?? null
+    }
+  }
+
+  private ensureEmptyCwd(): string {
+    mkdirSync(this.routerEmptyCwd, { recursive: true, mode: 0o700 })
+    chmodSync(this.routerEmptyCwd, 0o555)
+    return this.routerEmptyCwd
+  }
+
+  verifyToken(candidate: string | undefined): boolean {
+    if (!candidate || !candidate.trim()) return false
+    return timingSafeHexEqual(sha256Hex(candidate.trim()), this.routerTokenHash)
+  }
+
+  getActiveTurnEnvelope(): TurnEnvelope | null {
+    return this.activeEnvelope
+  }
+
+  getTokenUsage(): TokenUsageSummary | null {
+    return aggregateTokenUsage([this.archivedTokenUsage, this.currentSessionTokenUsage])
+  }
+
+  getModelStatus(): ResidentRouterModelStatus | null {
+    return this.modelStatus
+  }
+
+  hasHandledTurn(): boolean {
+    return this.handledTurnCount > 0 || this.getTokenUsage() !== null
+  }
+
+  hasCustomHandler(): boolean {
+    return typeof this.options.handler === 'function'
+  }
+
+  getHostSessionId(): string | null {
+    return this.hostSessionId
+  }
+
+  isActiveResidentSession(sessionId: string): boolean {
+    return Boolean(sessionId && this.hostSessionId && sessionId === this.hostSessionId)
+  }
+
+  recordTokenUsage(usage: TokenUsageSummary): void {
+    this.archivedTokenUsage = aggregateTokenUsage([this.archivedTokenUsage, usage])
+    this.persistState()
+  }
+
+  private archiveCurrentSessionUsage(): void {
+    if (this.currentSessionTokenUsage) {
+      this.archivedTokenUsage = aggregateTokenUsage([this.archivedTokenUsage, this.currentSessionTokenUsage])
+      this.currentSessionTokenUsage = null
+    }
+  }
+
+  private recordUsageFromPayload(payload: unknown, source: 'agy-cli' | 'codex-app-server'): void {
+    const candidate = extractUsageCandidate(payload)
+    if (!candidate) return
+    const parsed = parseTokenUsage(candidate, source)
+    if (!parsed || parsed.totalTokens <= 0) return
+    if (source === 'codex-app-server') {
+      this.currentSessionTokenUsage = parsed
+      this.persistState()
+      return
+    }
+    const candidateRec = asRecord(candidate)
+    const isCumulative = typeof candidateRec.total === 'object' && candidateRec.total !== null && !Array.isArray(candidateRec.total)
+    if (isCumulative) {
+      this.currentSessionTokenUsage = parsed
+      this.persistState()
+      return
+    }
+    if (this.agyTurnInFlight) {
+      this.latestAgyTurnUsage = parsed
+      return
+    }
+    this.recordTokenUsage(parsed)
+  }
+
+  private persistState(): void {
+    try {
+      this.options.domain.store.saveDoc('resident_router_state', 'self', {
+        archivedTokenUsage: this.archivedTokenUsage,
+        currentSessionTokenUsage: this.currentSessionTokenUsage,
+        tokenUsage: this.getTokenUsage(),
+        handledTurnCount: this.handledTurnCount,
+        hostSessionId: this.hostSessionId,
+        modelStatus: this.modelStatus,
+        updatedAt: new Date().toISOString(),
+      } satisfies PersistedResidentRouterState)
+    } catch {}
+  }
+
+  private persistTrigger(triggerId: string, envelope: TurnEnvelope, text: string, status: string, extra?: Record<string, unknown>): void {
+    try {
+      this.options.domain.store.saveDoc('router_trigger', triggerId, {
+        triggerId,
+        envelopeKey: turnEnvelopeKey(envelope),
+        envelope,
+        text,
+        status,
+        ...extra,
+        updatedAt: new Date().toISOString(),
+      })
+    } catch {}
+  }
+
+  private normalizeWorkspace(raw: string): string {
+    const trimmed = raw.trim()
+    if (!trimmed || isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
+    try {
+      return this.options.domain.normalizeWorkspaceScope(trimmed)
+    } catch {
+      return trimmed
+    }
+  }
+
+  private checkHolderAndRevision(ticketId: string, channel: ChannelContext, expectedRevision: unknown): void {
+    const row = this.options.domain.store.getTicketIndex(ticketId)
+    if (!row) throw new Error(`工单 ${ticketId} 不存在`)
+    const revision = this.options.domain.store.foregroundRevision(row.id)
+    if (channel.surface !== row.surface || channel.clientSessionId !== row.clientSessionId) {
+      throw new Error('当前前台不持有该工单，请显式接管')
+    }
+    if ((revision > 0 || expectedRevision !== undefined) && expectedRevision !== revision) {
+      throw new Error('前台版本已变化，请核对当前持有者')
+    }
+  }
+
+  private async tryFastPath(
+    envelope: Extract<TurnEnvelope, { kind: 'window' }>,
+    text: string,
+    snapshot: ResidentRouterContextSnapshot,
+  ): Promise<FastPathMatch | null> {
+    const trimmed = text.trim()
+    const channel: ChannelContext = { surface: envelope.surface, clientSessionId: envelope.clientSessionId }
+    const domain = this.options.domain
+
+    const explainMatch = /^(为什么卡住|查看原因)\s*(T-\d+)$/i.exec(trimmed)
+    if (explainMatch) {
+      const id = explainMatch[2]!.toUpperCase()
+      if (!domain.canReadReference(id, envelope.workspace, channel)) {
+        return { kind: 'explain', ticketId: id, reply: `目标 ${id} 不属于当前工作区或窗口。` }
+      }
+      const info = await new IndependentWatchdog(this.options.paths).explainTicket(id)
+      const reply = info.found
+        ? `${id} 状态 ${info.status}，信号 ${info.signal}，原因：${info.reason}，建议：${info.recommendation}（证据 ${(info.evidenceRefs ?? []).join(', ')}）。`
+        : `未能读取 ${id} 的诊断结果。`
+      return { kind: 'explain', ticketId: id, reply }
+    }
+
+    const takeoverMatch = /^\/sa\s+takeover\s+(T-\d+)\s+(\d+)$/i.exec(trimmed)
+    if (takeoverMatch) {
+      const id = takeoverMatch[1]!.toUpperCase()
+      const expectedRevision = Number(takeoverMatch[2]!)
+      const row = domain.store.getTicketIndex(id)
+      if (!row || !domain.canReadReference(id, envelope.workspace, channel)) {
+        return { kind: 'command', ticketId: id, reply: `无法接管 ${id}：工单不存在或不属于当前工作区。` }
+      }
+      try {
+        const res = this.options.onTakeover
+          ? await this.options.onTakeover({
+              opId: randomUUID(),
+              ticketId: id,
+              surface: envelope.surface,
+              clientSessionId: envelope.clientSessionId,
+              workspace: envelope.workspace,
+              expectedRevision,
+            })
+          : { outcome: 'taken_over', foregroundRevision: (await domain.takeOverExecution({
+              opId: randomUUID(),
+              scope: 'ticket',
+              ticketIds: [id],
+              targetSurface: envelope.surface,
+              targetSessionId: envelope.clientSessionId,
+              workspace: envelope.workspace,
+              expectedRevision,
+            }, {})).items[0]?.foregroundRevision }
+        if (res.outcome === 'taken_over') {
+          await this.options.onAfterFastPath?.({ kind: 'command', ticketId: id })
+          return {
+            kind: 'command',
+            ticketId: id,
+            reply: `${id} 已接管，前台版本 ${res.foregroundRevision ?? expectedRevision + 1}。`,
+          }
+        }
+        return {
+          kind: 'command',
+          ticketId: id,
+          reply: `${id} 接管未完成：${res.reason ?? '请核对当前持有者与版本'}。`,
+        }
+      } catch (error) {
+        return {
+          kind: 'command',
+          ticketId: id,
+          reply: `${id} 接管失败：${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+    }
+
+    const controlMatch = /^(暂停|取消|停止|恢复)\s*(T-\d+)(?:\s+v(\d+))?$/i.exec(trimmed)
+    if (controlMatch) {
+      const verb = controlMatch[1]!
+      const id = controlMatch[2]!.toUpperCase()
+      const explicitRev = controlMatch[3] !== undefined ? Number(controlMatch[3]) : undefined
+      const action: ControlAction = verb === '暂停' ? 'pause' : (verb === '恢复' ? 'resume' : 'cancel')
+      if (!domain.canReadReference(id, envelope.workspace, channel)) {
+        return { kind: 'control', ticketId: id, reply: `无法操作 ${id}：目标不属于当前工作区。` }
+      }
+      try {
+        const row = domain.store.getTicketIndex(id)
+        const currentRev = row ? domain.store.foregroundRevision(row.id) : 0
+        const expectedRev = explicitRev !== undefined ? explicitRev : (currentRev > 0 ? undefined : 0)
+        this.checkHolderAndRevision(id, channel, expectedRev)
+        const opId = randomUUID()
+        const result = domain.control({ opId, id, action })
+        await this.options.onAfterFastPath?.({ kind: 'control', ticketId: id })
+        const latest = domain.get(id)?.status ?? result.status
+        return {
+          kind: 'control',
+          ticketId: id,
+          reply: `${id} 操作编号 ${opId}，当前状态 ${latest}。`,
+        }
+      } catch (error) {
+        return {
+          kind: 'control',
+          ticketId: id,
+          reply: `${id} 控制失败：${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+    }
+
+    const followMatch = /^\/(?:sa-follow|t)\s+(T-\d+)\s+([\s\S]+)$/i.exec(trimmed)
+    if (followMatch) {
+      const id = followMatch[1]!.toUpperCase()
+      const versioned = /^v(\d+)\s+([\s\S]+)$/.exec(followMatch[2]!)
+      const followText = (versioned?.[2] ?? followMatch[2]!).trim()
+      if (!followText) return null
+      if (!domain.canReadReference(id, envelope.workspace, channel)) {
+        return { kind: 'thread_direct', ticketId: id, reply: `无法追加 ${id}：目标不属于当前工作区。` }
+      }
+      try {
+        const row = domain.store.getTicketIndex(id)
+        const currentRev = row ? domain.store.foregroundRevision(row.id) : 0
+        if (currentRev > 0 || versioned) {
+          this.checkHolderAndRevision(id, channel, versioned ? Number(versioned[1]) : undefined)
+        }
+        const ingested = domain.ingestEvent({
+          opId: randomUUID(),
+          source: 'local',
+          thread: `local:${id}`,
+          workspace: envelope.workspace,
+          text: followText,
+          human: true,
+        })
+        if (ingested.route === 'fast_path_direct') {
+          await this.options.onAfterFastPath?.({ kind: 'thread_direct', ticketId: id })
+          return {
+            kind: 'thread_direct',
+            ticketId: id,
+            reply: `已通过 Fast Path 直通将补充指令送达工单 ${id}。`,
+          }
+        }
+        return null
+      } catch (error) {
+        return {
+          kind: 'thread_direct',
+          ticketId: id,
+          reply: `${id} 追加失败：${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+    }
+
+    const explicitAttMatch = /^(?:答复|回复)\s+(ATT-[A-Za-z0-9-]+)\s+([\s\S]+)$/i.exec(trimmed)
+    if (explicitAttMatch) {
+      const attId = explicitAttMatch[1]!
+      const replyText = explicitAttMatch[2]!.trim()
+      const att = domain.store.getAttention(attId)
+      if (!att || att.status !== 'pending') {
+        return { kind: 'attention_reply', attentionId: attId, reply: `待决事项 ${attId} 不存在或已处理。` }
+      }
+      if (!domain.canReadReference(att.ticketId, envelope.workspace, channel)) {
+        return { kind: 'attention_reply', attentionId: attId, reply: `无权答复 ${attId}：目标不属于当前窗口或工作区。` }
+      }
+      const parsed = parseExplicitOptionMatch(replyText, att.kind, att.options)
+      try {
+        const resolved = domain.resolveAttention({
+          opId: randomUUID(),
+          attentionId: att.id,
+          ...(parsed?.allow !== undefined ? { allow: parsed.allow } : {}),
+          reply: parsed?.reply ?? replyText,
+          callerChannel: channel,
+          callerWorkspace: envelope.workspace,
+        })
+        await this.options.onAfterFastPath?.({ kind: 'attention_reply', ticketId: resolved.id })
+        return {
+          kind: 'attention_reply',
+          ticketId: resolved.id,
+          attentionId: att.id,
+          reply: `已答复 ${att.id} 并推进工单 ${resolved.id}。`,
+        }
+      } catch (error) {
+        return {
+          kind: 'attention_reply',
+          attentionId: att.id,
+          reply: `答复 ${att.id} 失败：${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+    }
+
+    const blockingAttentions = snapshot.pendingAttentions.filter(a => a.deferred !== true)
+    if (blockingAttentions.length === 1 && !isQuestionLikeOrAmbiguousForAttention(trimmed)) {
+      const only = blockingAttentions[0]!
+      const matched = parseExplicitOptionMatch(trimmed, only.kind, only.options)
+      if (matched) {
+        try {
+          const resolved = domain.resolveAttention({
+            opId: randomUUID(),
+            attentionId: only.id,
+            ...(matched.allow !== undefined ? { allow: matched.allow } : {}),
+            reply: matched.reply,
+            callerChannel: channel,
+            callerWorkspace: envelope.workspace,
+            expectedRevision: only.foregroundRevision,
+          })
+          await this.options.onAfterFastPath?.({ kind: 'attention_reply', ticketId: resolved.id })
+          return {
+            kind: 'attention_reply',
+            ticketId: resolved.id,
+            attentionId: only.id,
+            reply: `已直接答复「${only.title}」的待决事项并推进 ${resolved.id}。`,
+          }
+        } catch (error) {
+          return {
+            kind: 'attention_reply',
+            attentionId: only.id,
+            reply: `答复待决事项失败：${error instanceof Error ? error.message : String(error)}`,
+          }
+        }
+      }
+    }
+
+    return null
+  }
+
+  async handleTurn(req: ResidentRouterTurnRequest): Promise<ResidentRouterTurnResponse> {
+    const workspace = this.normalizeWorkspace(req.workspace)
+    const workspaces = Array.isArray(req.workspaces) && req.workspaces.length > 0
+      ? [...new Set([workspace, ...req.workspaces.map(w => this.normalizeWorkspace(w))])]
+      : [workspace]
+    const triggerId = req.triggerId?.trim() || `trg-${randomUUID()}`
+    const envelope: Extract<TurnEnvelope, { kind: 'window' }> = {
+      kind: 'window',
+      surface: req.surface,
+      clientSessionId: req.clientSessionId,
+      workspace,
+      workspaces,
+    }
+    const windowInfo = this.options.registerWindow?.({
+      ...req,
+      workspace,
+      workspaces,
+      triggerId,
+    }) ?? {
+      deliveredOutbox: [],
+      ackIds: [],
+      snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
+      isWorker: false,
+    }
+
+    if (windowInfo.isWorker) {
+      return {
+        status: 'completed',
+        route: 'fast_path',
+        reply: '',
+        deliveredOutbox: [],
+        ackIds: [],
+        triggerId,
+        routerInvoked: false,
+      }
+    }
+
+    this.persistTrigger(triggerId, envelope, req.text, 'received')
+    const fast = await this.tryFastPath(envelope, req.text, windowInfo.snapshot)
+    if (fast) {
+      this.persistTrigger(triggerId, envelope, req.text, 'completed_fast_path', {
+        fastPathKind: fast.kind,
+        ...(fast.ticketId ? { ticketId: fast.ticketId } : {}),
+        ...(fast.attentionId ? { attentionId: fast.attentionId } : {}),
+      })
+      return {
+        status: 'completed',
+        route: 'fast_path',
+        fastPathKind: fast.kind,
+        reply: fast.reply,
+        deliveredOutbox: windowInfo.deliveredOutbox,
+        ackIds: windowInfo.ackIds,
+        triggerId,
+        ...(fast.ticketId ? { ticketId: fast.ticketId } : {}),
+        ...(fast.attentionId ? { attentionId: fast.attentionId } : {}),
+        routerInvoked: false,
+      }
+    }
+
+    const softTimeoutMs = req.softTimeoutMs ?? this.softTimeoutMs
+    let queuedItem: QueuedTurnItem | null = null
+    const workPromise = new Promise<{
+      readonly reply: string
+      readonly ticketId?: string
+      readonly attentionId?: string
+    }>((resolve, reject) => {
+      queuedItem = {
+        envelope,
+        envelopeKey: turnEnvelopeKey(envelope),
+        triggerId,
+        text: req.text,
+        receivedAt: new Date().toISOString(),
+        snapshot: windowInfo.snapshot,
+        resolve,
+        reject,
+        timedOut: false,
+      }
+      this.queue.push(queuedItem)
+      this.persistTrigger(triggerId, envelope, req.text, 'queued')
+      void this.drain()
+    })
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeoutSentinel = Symbol('soft_timeout')
+    try {
+      const winner = await Promise.race([
+        workPromise,
+        new Promise<typeof timeoutSentinel>(resolve => {
+          timer = setTimeout(() => resolve(timeoutSentinel), softTimeoutMs)
+          timer.unref?.()
+        }),
+      ])
+      if (winner === timeoutSentinel) {
+        if (queuedItem) (queuedItem as QueuedTurnItem).timedOut = true
+        this.persistTrigger(triggerId, envelope, req.text, 'accepted_async')
+        return {
+          status: 'accepted_async',
+          route: 'resident_router',
+          reply: '已受理并交由 Router 后台处理，结果将自动回投本窗口。',
+          deliveredOutbox: windowInfo.deliveredOutbox,
+          ackIds: windowInfo.ackIds,
+          triggerId,
+          routerInvoked: true,
+        }
+      }
+      return {
+        status: 'completed',
+        route: 'resident_router',
+        reply: winner.reply,
+        deliveredOutbox: windowInfo.deliveredOutbox,
+        ackIds: windowInfo.ackIds,
+        triggerId,
+        ...(winner.ticketId ? { ticketId: winner.ticketId } : {}),
+        ...(winner.attentionId ? { attentionId: winner.attentionId } : {}),
+        routerInvoked: true,
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  async evaluateExternalEvent(input: {
+    readonly sourceScope: string
+    readonly workspace: string
+    readonly eventRefs: readonly string[]
+    readonly text: string
+    readonly triggerId?: string
+  }): Promise<{ readonly status: 'completed' | 'queued'; readonly reply: string; readonly triggerId: string }> {
+    const workspace = this.normalizeWorkspace(input.workspace)
+    const triggerId = input.triggerId?.trim() || `ext-${randomUUID()}`
+    const envelope: Extract<TurnEnvelope, { kind: 'external_source' }> = {
+      kind: 'external_source',
+      sourceScope: input.sourceScope,
+      workspace,
+    }
+    this.persistTrigger(triggerId, envelope, input.text, 'queued', { eventRefs: input.eventRefs })
+    const result = await new Promise<{ readonly reply: string }>((resolve, reject) => {
+      this.queue.push({
+        envelope,
+        envelopeKey: turnEnvelopeKey(envelope),
+        triggerId,
+        text: input.text,
+        receivedAt: new Date().toISOString(),
+        snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
+        resolve,
+        reject,
+        timedOut: false,
+      })
+      void this.drain()
+    })
+    this.options.onExternalEventDecision?.(input.eventRefs, {
+      action: 'evaluated',
+      reason: result.reply,
+      reply: result.reply,
+    })
+    return { status: 'completed', reply: result.reply, triggerId }
+  }
+
+  private async drain(): Promise<void> {
+    if (this.running || this.closed) return
+    this.running = true
+    try {
+      while (this.queue.length > 0 && !this.closed) {
+        const first = this.queue.shift()!
+        const batch: QueuedTurnItem[] = [first]
+        let idx = 0
+        while (idx < this.queue.length) {
+          if (this.queue[idx]!.envelopeKey === first.envelopeKey) {
+            batch.push(this.queue.splice(idx, 1)[0]!)
+          } else {
+            idx++
+          }
+        }
+        const latestSnapshot = batch[batch.length - 1]!.snapshot
+        await this.executeBatch(first.envelope, batch, latestSnapshot)
+      }
+    } finally {
+      this.running = false
+    }
+  }
+
+  private async executeBatch(
+    envelope: TurnEnvelope,
+    batch: readonly QueuedTurnItem[],
+    snapshot: ResidentRouterContextSnapshot,
+  ): Promise<void> {
+    this.activeEnvelope = envelope
+    this.handledTurnCount += 1
+    const callTool = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
+      if (!this.options.invokeTool) {
+        throw new Error('Coordinator 未注入工具调用处理器')
+      }
+      return await this.options.invokeTool(name, args, envelope)
+    }
+    const mcpUrl = this.options.getMcpUrl?.() ?? ''
+    const handlerInput: ResidentRouterHandlerInput = {
+      envelope,
+      items: batch.map(item => ({
+        triggerId: item.triggerId,
+        text: item.text,
+        receivedAt: item.receivedAt,
+      })),
+      snapshot,
+      routerToken: this.routerToken,
+      mcpUrl,
+      routerHost: this.routerHost,
+      routerModel: this.routerModel,
+      callTool,
+      recordTokenUsage: usage => this.recordTokenUsage(usage),
+    }
+
+    try {
+      const raw = this.options.handler
+        ? await this.options.handler(handlerInput)
+        : await this.executeWithHostSession(handlerInput)
+      const normalized = typeof raw === 'string'
+        ? { reply: raw }
+        : {
+            reply: raw.reply,
+            ...(raw.tokenUsage ? { tokenUsage: raw.tokenUsage } : {}),
+            ...(raw.ticketId ? { ticketId: raw.ticketId } : {}),
+            ...(raw.attentionId ? { attentionId: raw.attentionId } : {}),
+          }
+      if (normalized.tokenUsage) {
+        this.recordTokenUsage(normalized.tokenUsage)
+      } else {
+        this.persistState()
+      }
+      let emittedAsyncOutbox = false
+      for (const item of batch) {
+        this.persistTrigger(item.triggerId, envelope, item.text, 'completed_router', {
+          ...(normalized.ticketId ? { ticketId: normalized.ticketId } : {}),
+          ...(normalized.attentionId ? { attentionId: normalized.attentionId } : {}),
+        })
+        if (item.timedOut) {
+          if (!emittedAsyncOutbox) {
+            emittedAsyncOutbox = true
+            this.enqueueAsyncReplyFallback(envelope, item.triggerId, normalized.reply, normalized.ticketId)
+          }
+        } else {
+          item.resolve({
+            reply: normalized.reply,
+            ...(normalized.ticketId ? { ticketId: normalized.ticketId } : {}),
+            ...(normalized.attentionId ? { attentionId: normalized.attentionId } : {}),
+          })
+        }
+      }
+    } catch (error) {
+      const message = `Router 处理失败：${error instanceof Error ? error.message : String(error)}`
+      this.persistState()
+      let emittedAsyncOutbox = false
+      for (const item of batch) {
+        this.persistTrigger(item.triggerId, envelope, item.text, 'failed_router', { error: message })
+        if (item.timedOut) {
+          if (!emittedAsyncOutbox) {
+            emittedAsyncOutbox = true
+            this.enqueueAsyncReplyFallback(envelope, item.triggerId, message)
+          }
+        } else {
+          item.resolve({ reply: message })
+        }
+      }
+    } finally {
+      this.activeEnvelope = null
+    }
+  }
+
+  private enqueueAsyncReplyFallback(envelope: TurnEnvelope, triggerId: string, reply: string, ticketId?: string): void {
+    if (this.options.onAsyncReply) {
+      this.options.onAsyncReply(envelope, triggerId, reply, ticketId)
+      return
+    }
+    if (envelope.kind !== 'window') return
+    this.options.domain.store.enqueueOutbox({
+      id: `router-async:${triggerId}`,
+      channel: buildLocalChannelRef({ surface: envelope.surface, clientSessionId: envelope.clientSessionId }, envelope.workspace),
+      kind: 'reply',
+      ...(ticketId ? { ticketId } : {}),
+      text: reply,
+    }, true)
+  }
+
+  private rejectAllPending(reason: string): void {
+    for (const pending of this.livePending.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(new Error(reason))
+    }
+    this.livePending.clear()
+    if (this.liveCodexTurnReject) {
+      const rejectTurn = this.liveCodexTurnReject
+      this.liveCodexTurnResolve = null
+      this.liveCodexTurnReject = null
+      rejectTurn(new Error(reason))
+    }
+  }
+
+  private sendLiveJsonRpcMessage(payload: Record<string, unknown>): void {
+    const serialized = `${JSON.stringify(payload)}\n`
+    if (this.liveWs && this.liveWs.readyState === WebSocket.OPEN) {
+      this.liveWs.send(JSON.stringify(payload))
+      return
+    }
+    const stdin = this.liveChild?.stdin
+    if (!stdin || stdin.destroyed || stdin.writableEnded) {
+      throw new Error('常驻 Router 标准输入已关闭')
+    }
+    stdin.write(serialized)
+  }
+
+  private sendLiveRpc(method: string, params: Record<string, unknown>, timeoutMs = 20_000): Promise<unknown> {
+    if (this.routerHost === 'agy-cli') {
+      const stdin = this.liveChild?.stdin
+      if (!this.liveChild || !stdin || stdin.destroyed || stdin.writableEnded) {
+        return Promise.reject(new Error('常驻 Router 宿主进程未运行或输入流已关闭'))
+      }
+    } else if (!this.liveWs || this.liveWs.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('Codex 常驻 Router 连接未就绪'))
+    }
+    const id = this.liveNextRpcId++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.livePending.delete(id)
+        reject(new Error(`常驻 Router RPC 超时: ${method}`))
+      }, timeoutMs)
+      timer.unref?.()
+      this.livePending.set(id, { resolve, reject, timer })
+      try {
+        this.sendLiveJsonRpcMessage({ jsonrpc: '2.0', id, method, params })
+      } catch (error) {
+        clearTimeout(timer)
+        this.livePending.delete(id)
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
+  }
+
+  private handleIncomingProtocolMessage(msg: Record<string, unknown>): void {
+    const hasMethod = typeof msg.method === 'string' && msg.method.length > 0
+    const hasId = msg.id !== undefined
+    if (!hasMethod && typeof msg.id === 'number' && this.livePending.has(msg.id)) {
+      const pending = this.livePending.get(msg.id)!
+      this.livePending.delete(msg.id)
+      clearTimeout(pending.timer)
+      if (msg.error !== undefined) {
+        const errMsg = firstNonEmptyString(asRecord(msg.error).message, JSON.stringify(msg.error))
+        pending.reject(new Error(errMsg || 'RPC error'))
+      } else {
+        pending.resolve(msg.result)
+      }
+      return
+    }
+    if (hasMethod && !hasId) {
+      const params = asRecord(msg.params)
+      if (msg.method === 'session/update') {
+        this.recordUsageFromPayload(params, 'agy-cli')
+        const update = asRecord(params.update)
+        if (update.sessionUpdate === 'agent_message_chunk') {
+          const text = asRecord(update.content).text
+          if (typeof text === 'string') this.liveReplyText += text
+        }
+      } else if (msg.method === 'thread/tokenUsage/updated') {
+        this.recordUsageFromPayload(params, 'codex-app-server')
+      } else if (msg.method === 'item/agentMessage/delta') {
+        if (typeof params.delta === 'string') this.liveReplyText += params.delta
+      } else if (msg.method === 'item/completed') {
+        const item = asRecord(params.item)
+        if (item.type === 'agentMessage' && typeof item.text === 'string' && !this.liveReplyText) {
+          this.liveReplyText = item.text
+        }
+      } else if (msg.method === 'turn/completed') {
+        const turn = asRecord(params.turn)
+        const turnStatus = firstNonEmptyString(turn.status).toLowerCase()
+        const turnError = turn.error
+        const resolveTurn = this.liveCodexTurnResolve
+        const rejectTurn = this.liveCodexTurnReject
+        this.liveCodexTurnResolve = null
+        this.liveCodexTurnReject = null
+        if (turnStatus === 'failed' || turnStatus === 'interrupted' || (turnError !== undefined && turnError !== null)) {
+          const detail = firstNonEmptyString(
+            asRecord(turnError).message,
+            typeof turnError === 'string' ? turnError : '',
+            turnStatus || 'failed',
+          )
+          rejectTurn?.(new Error(`Codex 常驻 Router 回合失败: ${detail}`))
+        } else {
+          resolveTurn?.(this.liveReplyText.trim())
+        }
+      }
+      return
+    }
+    if (hasMethod && hasId) {
+      const rpcId = typeof msg.id === 'string' || typeof msg.id === 'number' || msg.id === null ? msg.id : null
+      const params = asRecord(msg.params)
+      if (msg.method === 'session/request_permission') {
+        const allow = isRouterPermissionAllowed(params, this.options.paths.homeDir)
+        try {
+          this.sendLiveJsonRpcMessage({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: selectAgyPermissionOutcome(params.options, allow),
+          })
+        } catch {}
+        return
+      }
+      if (String(msg.method).includes('requestApproval')) {
+        try {
+          this.sendLiveJsonRpcMessage({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { decision: 'decline' },
+          })
+        } catch {}
+        return
+      }
+      try {
+        this.sendLiveJsonRpcMessage({
+          jsonrpc: '2.0',
+          id: rpcId,
+          error: { code: -32601, message: `常驻 Router 不支持客户端方法: ${String(msg.method)}` },
+        })
+      } catch {}
+    }
+  }
+
+  private handleLiveStdoutChunk(chunk: string): void {
+    this.liveBuffer += chunk
+    let nl = this.liveBuffer.indexOf('\n')
+    while (nl !== -1) {
+      const raw = this.liveBuffer.slice(0, nl).trim()
+      this.liveBuffer = this.liveBuffer.slice(nl + 1)
+      nl = this.liveBuffer.indexOf('\n')
+      if (!raw) continue
+      try {
+        this.handleIncomingProtocolMessage(JSON.parse(raw) as Record<string, unknown>)
+      } catch {}
+    }
+  }
+
+  private async applyAgyRouterModel(sessionId: string, currentModelId: string | null): Promise<ResidentRouterModelStatus> {
+    const modelId = this.routerModel.model?.trim() || null
+    const requestedEffort = this.routerModel.reasoningEffort ?? null
+    let confirmedModel: string | null = null
+    let modelConfirmed = false
+    let modelMismatch = false
+    let confirmedEffort: string | null = null
+    let reasoningConfirmed = !requestedEffort
+    let reasoningMismatch = false
+    const warnings: string[] = []
+    const recordModelReply = (raw: unknown, via: string) => {
+      const rec = asRecord(raw)
+      const returned = firstNonEmptyString(rec.modelId, rec.model)
+      if (!returned) return
+      confirmedModel = returned
+      if (returned === modelId) {
+        modelConfirmed = true
+        modelMismatch = false
+      } else {
+        modelConfirmed = false
+        modelMismatch = true
+        warnings.push(`${via} 返回模型 ${returned} 与请求 ${modelId} 不一致`)
+      }
+    }
+    if (modelId) {
+      try {
+        const res = await this.sendLiveRpc('session/set_model', { sessionId, modelId })
+        recordModelReply(res, 'session/set_model')
+      } catch (err) {
+        try {
+          const fallbackRes = await this.sendLiveRpc('session/set_config_option', {
+            sessionId,
+            configId: 'model',
+            value: modelId,
+          })
+          recordModelReply(fallbackRes, 'session/set_config_option(model)')
+        } catch (fallbackErr) {
+          if (currentModelId && currentModelId !== modelId) {
+            confirmedModel = currentModelId
+            modelMismatch = true
+          }
+          warnings.push(`模型设置失败(${err instanceof Error ? err.message : String(err)} / ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)})`)
+        }
+      }
+    }
+    if (requestedEffort) {
+      const mapped = requestedEffort === 'max' ? 'xhigh' : requestedEffort
+      try {
+        const res = await this.sendLiveRpc('session/set_config_option', {
+          sessionId,
+          configId: 'thought_level',
+          value: mapped,
+        })
+        const returnedEffort = firstNonEmptyString(asRecord(res).value, asRecord(res).thoughtLevel, asRecord(res).effort)
+        if (returnedEffort) {
+          confirmedEffort = returnedEffort
+          if (returnedEffort === mapped || returnedEffort === requestedEffort) {
+            reasoningConfirmed = true
+          } else {
+            reasoningConfirmed = false
+            reasoningMismatch = true
+            warnings.push(`推理档位返回 ${returnedEffort} 与请求 ${mapped} 不一致`)
+          }
+        }
+      } catch (err) {
+        reasoningConfirmed = false
+        warnings.push(`推理档位设置失败: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    return {
+      requestedModel: modelId,
+      confirmedModel,
+      modelConfirmed,
+      modelMismatch,
+      requestedReasoningEffort: requestedEffort,
+      confirmedReasoningEffort: confirmedEffort,
+      reasoningConfirmed,
+      reasoningMismatch,
+      warning: warnings.length ? warnings.join('; ') : null,
+    }
+  }
+
+  private attachChildLifecycle(child: ChildProcess, label: string): void {
+    this.liveChild = child
+    this.livePgid = child.pid ?? null
+    this.liveStderrTail = ''
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', chunk => {
+      this.liveStderrTail = `${this.liveStderrTail}${String(chunk)}`.slice(-4096)
+    })
+    child.stdin?.on('error', () => {})
+    child.once('error', error => {
+      if (this.liveChild === child) {
+        this.archiveCurrentSessionUsage()
+        this.liveChild = null
+        this.livePgid = null
+        this.hostSessionId = null
+        this.persistState()
+      }
+      this.rejectAllPending(`${label} 启动失败: ${error.message}`)
+    })
+    child.once('exit', (code, signal) => {
+      if (this.liveChild === child) {
+        this.archiveCurrentSessionUsage()
+        this.liveChild = null
+        this.livePgid = null
+        this.hostSessionId = null
+        this.persistState()
+      }
+      this.rejectAllPending(`${label} 已退出 (code=${String(code)}, signal=${String(signal)})${this.liveStderrTail ? `: ${this.liveStderrTail.trim()}` : ''}`)
+    })
+  }
+
+  private buildCodexRouterPermissions(): Record<string, 'none' | 'read' | 'write'> {
+    const filesystem: Record<string, 'none' | 'read' | 'write'> = { '/': 'read' }
+    const homeDir = this.options.paths.homeDir
+    for (const sensitiveName of [
+      'state.sqlite',
+      'state.sqlite-wal',
+      'state.sqlite-shm',
+      'daemon.json',
+      'auto-route-policy.json',
+      'worker-sessions.json',
+      'agy-app-endpoint.json',
+    ]) {
+      filesystem[canonicalizeSandboxPath(join(homeDir, sensitiveName), sensitiveName)] = 'none'
+    }
+    filesystem[canonicalizeSandboxPath(this.options.paths.authTokenPath, 'authTokenPath')] = 'none'
+    filesystem[canonicalizeSandboxPath(this.options.paths.adminTokenPath, 'adminTokenPath')] = 'none'
+    for (const dirName of ['admin', 'backups', 'worker-claims', 'worker-tokens']) {
+      filesystem[canonicalizeSandboxPath(join(homeDir, dirName), dirName)] = 'none'
+    }
+    return filesystem
+  }
+
+  private async ensureLiveAgySession(mcpUrl: string): Promise<string> {
+    if (this.liveChild && this.liveChild.exitCode === null && !this.liveChild.killed && this.hostSessionId) {
+      return this.hostSessionId
+    }
+    if (this.liveChild || this.liveWs || this.liveCodexSocketPath) {
+      await this.terminateLiveProcess()
+    }
+    this.archiveCurrentSessionUsage()
+    const emptyCwd = this.ensureEmptyCwd()
+    const agyBin = this.options.agyBin?.trim() || 'agy'
+    const child = spawn(agyBin, ['acp', '--stdio', '--gemini-dir', '.gemini', '--app-data-dir', 'antigravity-cli'], {
+      cwd: emptyCwd,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: buildSanitizedRouterEnv(),
+    })
+    this.liveBuffer = ''
+    this.attachChildLifecycle(child, 'AGY 常驻 Router')
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', chunk => this.handleLiveStdoutChunk(String(chunk)))
+    try {
+      await this.sendLiveRpc('initialize', {
+        protocolVersion: 1,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+      })
+      const created = asRecord(await this.sendLiveRpc('session/new', {
+        cwd: emptyCwd,
+        mcpServers: [
+          {
+            name: 'super-agent',
+            type: 'http',
+            url: mcpUrl,
+            headers: [
+              { name: RESIDENT_ROUTER_TOKEN_HEADER, value: this.routerToken },
+            ],
+          },
+        ],
+      }))
+      const sessionId = firstNonEmptyString(created.sessionId)
+      if (!sessionId) throw new Error('常驻 Router session/new 未返回 sessionId')
+      this.hostSessionId = sessionId
+      const currentModelId = firstNonEmptyString(asRecord(created.models).currentModelId, created.currentModelId) || null
+      this.modelStatus = await this.applyAgyRouterModel(sessionId, currentModelId)
+      this.persistState()
+      return sessionId
+    } catch (error) {
+      await this.terminateLiveProcess()
+      throw error
+    }
+  }
+
+  private async ensureLiveCodexSession(mcpUrl: string): Promise<string> {
+    if (
+      this.liveChild
+      && this.liveChild.exitCode === null
+      && !this.liveChild.killed
+      && this.liveWs?.readyState === WebSocket.OPEN
+      && this.hostSessionId
+    ) {
+      return this.hostSessionId
+    }
+    if (this.liveChild || this.liveWs || this.liveCodexSocketPath) {
+      await this.terminateLiveProcess()
+    }
+    this.archiveCurrentSessionUsage()
+    const emptyCwd = this.ensureEmptyCwd()
+    const codexBin = this.options.codexBin?.trim() || 'codex'
+    const sockPath = join(this.options.paths.socketDir, `router-${randomUUID().slice(0, 8)}.sock`)
+    if (existsSync(sockPath)) {
+      try { unlinkSync(sockPath) } catch {}
+    }
+    this.liveCodexSocketPath = sockPath
+    const disabledMcpNames = discoverConfiguredMcpServers(process.env.CODEX_HOME)
+      .filter(name => name !== 'super-agent')
+    const args = [
+      'app-server',
+      '--listen',
+      `unix://${sockPath}`,
+      '-c',
+      'features.plugins=false',
+      '-c',
+      'features.hooks=false',
+      '-c',
+      `mcp_servers.${formatTomlKeySegment('super-agent')}.url=${JSON.stringify(mcpUrl)}`,
+      '-c',
+      `mcp_servers.${formatTomlKeySegment('super-agent')}.http_headers.${formatTomlKeySegment(RESIDENT_ROUTER_TOKEN_HEADER)}=${JSON.stringify(this.routerToken)}`,
+    ]
+    for (const serverName of disabledMcpNames) {
+      args.push('-c', `mcp_servers.${formatTomlKeySegment(serverName)}.enabled=false`)
+    }
+    const child = spawn(codexBin, args, {
+      cwd: emptyCwd,
+      detached: true,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: buildSanitizedRouterEnv(),
+    })
+    this.attachChildLifecycle(child, 'Codex 常驻 Router')
+    try {
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline) {
+        if (!this.liveChild) throw new Error(`Codex 常驻 Router 提前退出${this.liveStderrTail ? `: ${this.liveStderrTail.trim()}` : ''}`)
+        if (existsSync(sockPath)) break
+        await sleep(25)
+      }
+      if (!existsSync(sockPath)) {
+        throw new Error('Codex 常驻 Router Unix Socket 未就绪')
+      }
+      const ws = new WebSocket(`ws+unix://${sockPath}:/`)
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Codex 常驻 Router WebSocket 连接超时')), 5_000)
+        timer.unref?.()
+        ws.once('open', () => { clearTimeout(timer); resolve() })
+        ws.once('error', err => { clearTimeout(timer); reject(err) })
+      })
+      this.liveWs = ws
+      ws.on('message', raw => {
+        try {
+          this.handleIncomingProtocolMessage(JSON.parse(String(raw)) as Record<string, unknown>)
+        } catch {}
+      })
+      ws.on('error', err => {
+        if (this.liveWs === ws) this.liveWs = null
+        this.rejectAllPending(`Codex 常驻 Router WebSocket 错误: ${err.message}`)
+        if (!this.closed) void this.terminateLiveProcess()
+      })
+      ws.once('close', () => {
+        if (this.liveWs === ws) this.liveWs = null
+        this.rejectAllPending('Codex 常驻 Router WebSocket 已关闭')
+        if (!this.closed) void this.terminateLiveProcess()
+      })
+      await this.sendLiveRpc('initialize', {
+        clientInfo: { name: 'super-agent-resident-router', title: 'Super Agent Resident Router', version: '0.1.0' },
+        capabilities: { experimentalApi: true, requestAttestation: false },
+      })
+      this.sendLiveJsonRpcMessage({ jsonrpc: '2.0', method: 'initialized', params: {} })
+      const threadConfig: Record<string, unknown> = {
+        default_permissions: 'sa_router',
+        permissions: {
+          sa_router: {
+            filesystem: this.buildCodexRouterPermissions(),
+            network: { enabled: false },
+          },
+        },
+      }
+      for (const serverName of disabledMcpNames) {
+        threadConfig[`mcp_servers.${formatTomlKeySegment(serverName)}.enabled`] = false
+      }
+      const started = asRecord(await this.sendLiveRpc('thread/start', {
+        cwd: emptyCwd,
+        sandbox: 'read-only',
+        approvalPolicy: 'never',
+        config: threadConfig,
+        ...(this.routerModel.model ? { model: this.routerModel.model } : {}),
+        ...(this.routerModel.provider ? { modelProvider: this.routerModel.provider } : {}),
+      }))
+      const threadId = firstNonEmptyString(asRecord(started.thread).id)
+      if (!threadId) throw new Error('Codex 常驻 Router thread/start 未返回 thread.id')
+      this.hostSessionId = threadId
+      const confirmedModel = firstNonEmptyString(started.model, asRecord(started.thread).model) || null
+      const modelMismatch = Boolean(this.routerModel.model && confirmedModel && confirmedModel !== this.routerModel.model)
+      this.modelStatus = {
+        requestedModel: this.routerModel.model ?? null,
+        confirmedModel,
+        modelConfirmed: Boolean(this.routerModel.model && confirmedModel === this.routerModel.model),
+        modelMismatch,
+        requestedReasoningEffort: this.routerModel.reasoningEffort ?? null,
+        confirmedReasoningEffort: null,
+        reasoningConfirmed: !this.routerModel.reasoningEffort,
+        reasoningMismatch: false,
+        warning: modelMismatch
+          ? `Codex thread/start 返回模型 ${confirmedModel} 与请求 ${this.routerModel.model} 不一致`
+          : null,
+      }
+      this.persistState()
+      return threadId
+    } catch (error) {
+      await this.terminateLiveProcess()
+      throw error
+    }
+  }
+
+  private async executeWithHostSession(input: ResidentRouterHandlerInput): Promise<ResidentRouterHandlerResult> {
+    const prompt = buildResidentRouterPrompt({
+      envelope: input.envelope,
+      items: input.items,
+      snapshot: input.snapshot,
+      routerHost: this.routerHost,
+    })
+    if (this.routerHost === 'codex-cli') {
+      const threadId = await this.ensureLiveCodexSession(input.mcpUrl)
+      this.liveReplyText = ''
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const completion = new Promise<string>((resolve, reject) => {
+        timer = setTimeout(() => {
+          this.liveCodexTurnResolve = null
+          this.liveCodexTurnReject = null
+          reject(new Error('Codex 常驻 Router 回合超时'))
+        }, 60_000)
+        timer.unref?.()
+        this.liveCodexTurnResolve = text => {
+          if (timer) clearTimeout(timer)
+          resolve(text)
+        }
+        this.liveCodexTurnReject = err => {
+          if (timer) clearTimeout(timer)
+          reject(err)
+        }
+      })
+      completion.catch(() => {})
+      try {
+        await this.sendLiveRpc('turn/start', {
+          threadId,
+          input: [{ type: 'text', text: prompt, text_elements: [] }],
+        }, 60_000)
+        const text = await completion
+        return { reply: text || '已完成处理。' }
+      } finally {
+        if (timer) clearTimeout(timer)
+        this.liveCodexTurnResolve = null
+        this.liveCodexTurnReject = null
+      }
+    }
+    const sessionId = await this.ensureLiveAgySession(input.mcpUrl)
+    this.liveReplyText = ''
+    this.agyTurnInFlight = true
+    this.latestAgyTurnUsage = null
+    try {
+      const promptResult = await this.sendLiveRpc('session/prompt', {
+        sessionId,
+        prompt: [{ type: 'text', text: prompt }],
+      }, 60_000)
+      this.recordUsageFromPayload(promptResult, 'agy-cli')
+    } finally {
+      this.agyTurnInFlight = false
+      if (this.latestAgyTurnUsage) {
+        const usage = this.latestAgyTurnUsage
+        this.latestAgyTurnUsage = null
+        this.recordTokenUsage(usage)
+      }
+    }
+    return { reply: this.liveReplyText.trim() || '已完成处理。' }
+  }
+
+  private async terminateLiveProcess(): Promise<void> {
+    this.archiveCurrentSessionUsage()
+    const ws = this.liveWs
+    this.liveWs = null
+    if (ws) {
+      try { ws.close() } catch {}
+    }
+    const child = this.liveChild
+    const pgid = this.livePgid
+    this.liveChild = null
+    this.livePgid = null
+    this.hostSessionId = null
+    if (child && !child.killed) {
+      try { child.stdin?.end() } catch {}
+    }
+    if (pgid && pgid > 0 && isPgidAlive(pgid)) {
+      try { process.kill(-pgid, 'SIGTERM') } catch {}
+      const deadline = Date.now() + this.stopGraceMs
+      while (Date.now() < deadline && isPgidAlive(pgid)) {
+        await sleep(25)
+      }
+      if (isPgidAlive(pgid)) {
+        try { process.kill(-pgid, 'SIGKILL') } catch {}
+      }
+    }
+    if (this.liveCodexSocketPath) {
+      const sock = this.liveCodexSocketPath
+      this.liveCodexSocketPath = null
+      if (existsSync(sock)) {
+        try { unlinkSync(sock) } catch {}
+      }
+    }
+    this.persistState()
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    this.rejectAllPending('ResidentRouter 正在关闭')
+    await this.terminateLiveProcess()
+    if (existsSync(this.routerEmptyCwd)) {
+      try { chmodSync(this.routerEmptyCwd, 0o700) } catch {}
+    }
+    while (this.queue.length > 0) {
+      const item = this.queue.shift()!
+      if (!item.timedOut) {
+        item.resolve({ reply: 'Coordinator 正在停机，请求未处理。' })
+      }
+    }
+  }
+}

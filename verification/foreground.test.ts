@@ -143,7 +143,7 @@ test('Codex Hook 只将独立明确的停单指令交给 Coordinator，原路由
     child.stdin.end(JSON.stringify({ session_id: 'A', cwd: workspace, prompt }))
     let out = ''
     for await (const chunk of child.stdout) out += chunk
-    return JSON.parse(out).hookSpecificOutput?.additionalContext
+    return JSON.parse(out).reason
   }
   await hook('如果取消 T-01 会怎样')
   assert.equal(domain.get('T-01')?.status, 'running')

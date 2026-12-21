@@ -92,6 +92,15 @@ import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { ingestLocalSource } from './local-source.ts'
 import { decisionMemoryTool, callDecisionMemory } from './decision-memory.ts'
 import { outboxWorkspace } from './store.ts'
+import {
+  applyTurnEnvelopeToToolArgs,
+  ResidentRouter,
+  RESIDENT_ROUTER_TOKEN_HEADER,
+  type ResidentRouterContextSnapshot,
+  type ResidentRouterHandler,
+  type ResidentRouterTurnRequest,
+  type TurnEnvelope,
+} from './resident-router.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { buildWorkbenchSystemTurn, takeOverWorkbenchForeground, type ProjectMapping, type WorkbenchIdentity } from './foreground-workbench.ts'
 import { getActiveWatchdogPolicy, IndependentWatchdog } from './independent-watchdog.ts'
@@ -112,6 +121,7 @@ interface RouterSession {
   readonly requireOutboxAck?: boolean
   readonly workspaceBound: boolean
   readonly whenIdle?: boolean
+  readonly residentRouter?: boolean
   channel?: ChannelContext
   defaultWorkspace?: string
   pendingClientSessionId?: string
@@ -164,6 +174,10 @@ export interface CoordinatorServerOptions {
   readonly desktopNotifier?: (event: DesktopNotificationEvent) => void
   readonly gitShaOverride?: string
   readonly forge?: Pick<ForgeChannel, 'deliver' | 'reconcileExistingDelivery'>
+  readonly residentRouterHandler?: ResidentRouterHandler
+  readonly residentRouterSoftTimeoutMs?: number
+  readonly residentRouterAgyBin?: string
+  readonly residentRouterCodexBin?: string
 }
 
 const RECENT_OUTBOX_LIMIT = 20
@@ -816,6 +830,7 @@ export class CoordinatorServer {
   readonly paths: SuperAgentPaths
   readonly domain: Domain
   readonly watchdog: Watchdog
+  readonly residentRouter: ResidentRouter
   readonly authToken: string
   readonly adminToken: string
   private readonly adapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
@@ -833,6 +848,7 @@ export class CoordinatorServer {
   private readonly outboxRelay: OutboxRelay
   private readonly waitQueue = new Set<WaitRegistration>()
   private readonly transcriptPollAt = new Map<string, number>()
+  private readonly directTurnSessions = new Set<string>()
   private readonly requestedPort?: number
   private readonly watchdogIntervalMs: number | null
   private watchdogTimer: ReturnType<typeof setInterval> | null = null
@@ -1160,6 +1176,65 @@ export class CoordinatorServer {
       settings,
       ...(options.sourcePollFetcher ? { fetcher: options.sourcePollFetcher } : {}),
       ...(options.clock ? { clock: options.clock } : {}),
+    })
+    const routerHost = settings.routerHost ?? 'agy-cli'
+    const routerModel = settings.pools[routerHost].roles.router
+    this.residentRouter = new ResidentRouter({
+      paths: this.paths,
+      domain: this.domain,
+      routerHost,
+      routerModel,
+      ...(options.residentRouterSoftTimeoutMs !== undefined ? { softTimeoutMs: options.residentRouterSoftTimeoutMs } : {}),
+      ...(options.residentRouterHandler ? { handler: options.residentRouterHandler } : {}),
+      ...(options.residentRouterAgyBin ? { agyBin: options.residentRouterAgyBin } : {}),
+      ...(options.residentRouterCodexBin ? { codexBin: options.residentRouterCodexBin } : {}),
+      getMcpUrl: () => (this.boundPort ? `http://127.0.0.1:${this.boundPort}/mcp` : ''),
+      invokeTool: async (name, args, envelope) => await this.invokeToolForResidentRouter(name, args, envelope),
+      registerWindow: req => this.registerWindowForRouterTurn(req),
+      onAfterFastPath: async info => {
+        if (info.kind === 'control') await this.scheduleControls()
+        else await this.scheduleDispatch()
+        this.notifyChange('ticket.controlled', { kind: info.kind, ...(info.ticketId ? { ticketId: info.ticketId } : {}) })
+      },
+      onTakeover: async req => {
+        const batch = await this.domain.takeOverExecution({
+          opId: req.opId,
+          scope: 'ticket',
+          ticketIds: [req.ticketId],
+          targetSurface: req.surface,
+          targetSessionId: req.clientSessionId,
+          workspace: req.workspace,
+          expectedRevision: req.expectedRevision,
+        }, this.adapters)
+        this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
+        this.drainOutbox()
+        const first = batch.items[0]
+        return {
+          outcome: first?.outcome ?? 'blocked',
+          foregroundRevision: first?.foregroundRevision,
+          reason: first?.reason,
+        }
+      },
+      onAsyncReply: (envelope, triggerId, reply, ticketId) => {
+        if (envelope.kind !== 'window') return
+        this.domain.store.enqueueOutbox({
+          id: `router-async:${triggerId}`,
+          channel: {
+            source: `local:${envelope.surface}`,
+            thread: envelope.clientSessionId,
+            address: {
+              surface: envelope.surface,
+              clientSessionId: envelope.clientSessionId,
+              workspace: envelope.workspace,
+            },
+          },
+          kind: 'reply',
+          ...(ticketId ? { ticketId } : {}),
+          text: reply,
+        }, true)
+        this.drainOutbox()
+        this.notifyChange('router.updated', { triggerId })
+      },
     })
   }
 
@@ -1782,6 +1857,7 @@ export class CoordinatorServer {
     if (this.watchdogInFlight) {
       try { await this.watchdogInFlight } catch {}
     }
+    await this.residentRouter.close()
     await this.ownedCodexAdapter?.close()
     this.domain.close()
   }
@@ -2143,6 +2219,10 @@ export class CoordinatorServer {
       return
     }
     if (urlPath === '/router/foreground') return this.handleForeground(req, res)
+    if (urlPath === '/router/turn') {
+      await this.handleRouterTurn(req, res)
+      return
+    }
     if (urlPath === '/router/heartbeat') {
       await this.handleRouterHeartbeat(req, res)
       return
@@ -2447,7 +2527,16 @@ export class CoordinatorServer {
   }
 
   private async handleRouterEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!this.verifyRouterAuth(req, res)) return
+    const residentTokenHeader = typeof req.headers[RESIDENT_ROUTER_TOKEN_HEADER] === 'string'
+      ? req.headers[RESIDENT_ROUTER_TOKEN_HEADER].trim()
+      : ''
+    const isResidentTokenPresent = residentTokenHeader.length > 0
+    const isResidentTokenValid = isResidentTokenPresent && this.residentRouter.verifyToken(residentTokenHeader)
+    if (isResidentTokenPresent && !isResidentTokenValid) {
+      sendJson(res, 401, { error: 'Resident Router Token 无效' })
+      return
+    }
+    if (!isResidentTokenValid && !this.verifyRouterAuth(req, res)) return
     const sessionHeader = typeof req.headers['mcp-session-id'] === 'string'
       ? req.headers['mcp-session-id'].trim()
       : undefined
@@ -2586,6 +2675,7 @@ export class CoordinatorServer {
         requireOutboxAck: req.headers['x-super-agent-outbox-ack'] === '1',
         workspaceBound: Boolean(headerWorkspace),
         whenIdle: req.headers['x-super-agent-inbox'] === 'idle',
+        ...(isResidentTokenValid ? { residentRouter: true } : {}),
         channel: boundChannel,
         ...(headerWorkspace ? { defaultWorkspace: this.domain.normalizeWorkspaceScope(headerWorkspace) } : {}),
         pendingClientSessionId,
@@ -2650,7 +2740,9 @@ export class CoordinatorServer {
     }
     if (method === 'tools/call') {
       try {
-        const result = await this.executeRouterTool(session, rpcReq.params ?? {}, req)
+        const result = isResidentTokenValid || session.residentRouter
+          ? await this.executeResidentRouterTool(rpcReq.params ?? {}, req)
+          : await this.executeRouterTool(session, rpcReq.params ?? {}, req)
         sendJson(res, 200, rpcOk(rpcReq.id, result))
       } catch (error) {
         sendJson(res, 200, rpcErr(rpcReq.id, -32000, error instanceof Error ? error.message : String(error)))
@@ -2777,7 +2869,10 @@ export class CoordinatorServer {
 
   private refreshTranscriptUsagesThrottled(): void {
     const nowMs = Date.now()
+    const policy = this.domain.getAutoRoutePolicy()
     for (const row of this.domain.store.listRouterSessions()) {
+      if (resolveSurfaceAutoRoute(policy, row.surface).effective === 'passthrough') continue
+      if (this.directTurnSessions.has(`${row.surface}\0${row.clientSessionId}`)) continue
       if (row.status !== 'active' && !row.transcriptPath) continue
       if (row.status !== 'active') {
         const updatedMs = Date.parse(row.updatedAt)
@@ -2896,7 +2991,10 @@ export class CoordinatorServer {
           if (filter?.workspace !== undefined && item.workspace !== filter.workspace) return false
           return true
         })
-    const routerSelfTokenUsage = aggregateTokenUsage(allRouterSessions.map(s => s.selfTokenUsage))
+    const residentUsage = this.residentRouter.getTokenUsage()
+    const routerSelfTokenUsage = this.residentRouter.hasHandledTurn()
+      ? residentUsage
+      : aggregateTokenUsage(allRouterSessions.map(s => s.selfTokenUsage))
     const workerPoolTokenUsage = aggregateTokenUsage(allTickets.map(t => t.tokenUsage))
     const totalTokenUsage = aggregateTokenUsage([routerSelfTokenUsage, workerPoolTokenUsage])
     return {
@@ -3078,12 +3176,12 @@ export class CoordinatorServer {
     tickets: readonly TicketSummaryView[],
     workspace: string,
     sessionChannel?: ChannelContext,
-  ): Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string; readonly deferred?: boolean }> {
+  ): Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly options: readonly string[] | null; readonly workspace: string; readonly foregroundRevision: number; readonly deferred?: boolean }> {
     const ticketById = new Map(tickets.map(t => [t.id, t]))
     const revisions = this.domain.store.foregroundRevisions()
     const seenIds = new Set<string>()
     const chanKey = sessionChannel ? `${sessionChannel.surface}:${sessionChannel.clientSessionId}` : null
-    const result: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string; readonly deferred?: boolean }> = []
+    const result: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly options: readonly string[] | null; readonly workspace: string; readonly foregroundRevision: number; readonly deferred?: boolean }> = []
     for (const pending of this.domain.store.listPendingAttentions()) {
       const projected = this.projectAttentionForView(pending, {
         ticketById,
@@ -3107,7 +3205,9 @@ export class CoordinatorServer {
         title: String(projected.ticketTitle ?? ticketById.get(projectedTicketId)?.title ?? projectedTicketId),
         kind: String(projected.kind),
         prompt: String(projected.prompt),
+        options: Array.isArray(pending.options) ? pending.options : null,
         workspace: String(projected.workspace ?? workspace),
+        foregroundRevision: revisions.get(projectedTicketId) ?? 0,
         ...(deferred ? { deferred: true } : {}),
       })
     }
@@ -3471,6 +3571,255 @@ export class CoordinatorServer {
     if ((revision > 0 || expected !== undefined) && (!channel || expected !== revision)) throw new Error('前台版本已变化，请核对当前持有者')
   }
 
+  private buildResidentRouterSession(envelope: TurnEnvelope): RouterSession {
+    if (envelope.kind === 'external_source') {
+      return {
+        id: 'resident-router-external',
+        multiplexed: false,
+        explicitClientSession: false,
+        workspaceBound: true,
+        residentRouter: true,
+        defaultWorkspace: envelope.workspace,
+        sseClients: new Set(),
+      }
+    }
+    return {
+      id: `resident-router:${envelope.surface}:${envelope.clientSessionId}`,
+      multiplexed: false,
+      explicitClientSession: true,
+      boundSurface: envelope.surface,
+      workspaceBound: true,
+      residentRouter: true,
+      channel: { surface: envelope.surface, clientSessionId: envelope.clientSessionId },
+      defaultWorkspace: envelope.workspace,
+      sseClients: new Set(),
+    }
+  }
+
+  private async executeResidentRouterTool(params: Record<string, unknown>, req?: IncomingMessage) {
+    const envelope = this.residentRouter.getActiveTurnEnvelope()
+    if (!envelope) {
+      throw new Error('当前没有活跃的 Resident Router 单轮信封')
+    }
+    const name = typeof params.name === 'string' ? params.name : ''
+    const rawArgs = asObj(params.arguments)
+    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, rawArgs)
+    const session = this.buildResidentRouterSession(envelope)
+    return await this.executeRouterTool(session, { ...params, name, arguments: enforcedArgs }, req)
+  }
+
+  private async invokeToolForResidentRouter(name: string, args: Record<string, unknown>, envelope: TurnEnvelope) {
+    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, args)
+    const session = this.buildResidentRouterSession(envelope)
+    return await this.executeRouterTool(session, { name, arguments: enforcedArgs })
+  }
+
+  private normalizeRouterWorkspace(raw: string): string {
+    const trimmed = raw.trim()
+    if (!trimmed || isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
+    try {
+      return this.domain.normalizeWorkspaceScope(trimmed)
+    } catch {
+      return resolvePath(trimmed)
+    }
+  }
+
+  private registerWindowForRouterTurn(req: ResidentRouterTurnRequest): {
+    readonly deliveredOutbox: readonly HeartbeatOutboxItem[]
+    readonly ackIds: readonly string[]
+    readonly snapshot: ResidentRouterContextSnapshot
+    readonly isWorker: boolean
+  } {
+    const { surface, clientSessionId } = req
+    if (
+      clientSessionId.startsWith('cli-')
+      || clientSessionId.startsWith('bridge-')
+      || this.domain.store.isKnownWorkerHostSessionId(clientSessionId)
+      || this.residentRouter.isActiveResidentSession(clientSessionId)
+    ) {
+      return {
+        deliveredOutbox: [],
+        ackIds: [],
+        snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
+        isWorker: true,
+      }
+    }
+    const workspace = this.normalizeRouterWorkspace(req.workspace)
+    const candidateWorkspaces: string[] = [workspace]
+    if (!isNoWorkspace(workspace) && Array.isArray(req.workspaces)) {
+      for (const item of req.workspaces) {
+        if (candidateWorkspaces.length >= 16) break
+        if (typeof item !== 'string' || !item.trim()) continue
+        const normalized = this.normalizeRouterWorkspace(item)
+        if (isNoWorkspace(normalized)) continue
+        if (!candidateWorkspaces.includes(normalized)) candidateWorkspaces.push(normalized)
+      }
+    }
+    const candidateSet = new Set(candidateWorkspaces)
+    const existing = this.domain.store.getRouterSession(surface, clientSessionId)
+    const nowIso = new Date().toISOString()
+    this.domain.store.upsertRouterSession({
+      surface,
+      clientSessionId,
+      workspaceDir: workspace,
+      status: 'active',
+      transcriptPath: req.transcriptPath ?? existing?.transcriptPath ?? null,
+      title: req.text.trim().slice(0, 120) || existing?.title || null,
+      baselineUsage: existing?.baselineUsage ?? null,
+      tokenUsage: existing?.tokenUsage ?? null,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    })
+    const allSurfaceTickets = this.domain.listSummaries({ surface })
+    const allHeldRows = this.domain.store.listTicketIndices({ surface })
+      .filter(row => row.clientSessionId === clientSessionId && candidateSet.has(row.workspaceDir))
+    const heldIdsByWorkspace = new Map<string, Set<string>>()
+    for (const row of allHeldRows) {
+      let bucket = heldIdsByWorkspace.get(row.workspaceDir)
+      if (!bucket) {
+        bucket = new Set<string>()
+        heldIdsByWorkspace.set(row.workspaceDir, bucket)
+      }
+      bucket.add(row.id)
+      bucket.add(row.coreId)
+    }
+    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId && candidateSet.has(t.workspace))
+    const activeTickets = sessionTickets
+      .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
+      .slice(-6)
+      .map(t => ({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        mode: t.mode,
+        workspace: t.workspace,
+        foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
+      }))
+    const recentTerminalTickets = sessionTickets
+      .filter(t => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled')
+      .sort((a, b) => {
+        const cmp = b.updatedAt.localeCompare(a.updatedAt)
+        return cmp !== 0 ? cmp : b.id.localeCompare(a.id)
+      })
+      .slice(0, 3)
+      .map(t => {
+        const rawSummary = t.summary ?? t.waitReason ?? (t.status === 'cancelled' ? '已取消' : null)
+        return {
+          id: t.id,
+          title: t.title,
+          status: t.status,
+          workspace: t.workspace,
+          foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
+          summary: rawSummary ? sanitizeCompactSummary(rawSummary, 160) : null,
+          updatedAt: t.updatedAt,
+        }
+      })
+    const authorizedWorkspaces = [
+      workspace,
+      ...candidateWorkspaces.filter(ws => ws !== workspace && heldIdsByWorkspace.has(ws)),
+    ]
+    const seenAttIds = new Set<string>()
+    const pendingAttentions: Array<{
+      readonly id: string
+      readonly ticketId: string
+      readonly title: string
+      readonly kind: string
+      readonly prompt: string
+      readonly options: readonly string[] | null
+      readonly workspace: string
+      readonly foregroundRevision: number
+      readonly deferred?: boolean
+    }> = []
+    for (const ws of authorizedWorkspaces) {
+      const wsTickets = sessionTickets.filter(t => t.workspace === ws)
+      for (const att of this.collectHeartbeatAttentions(wsTickets, ws, { surface, clientSessionId })) {
+        if (seenAttIds.has(att.id)) continue
+        seenAttIds.add(att.id)
+        pendingAttentions.push(att)
+      }
+    }
+    const allIndexRows = this.domain.store.listTicketIndices()
+    const idByCoreId = new Map(allIndexRows.map(t => [t.coreId, t.id]))
+    const titleByTicketId = new Map(allIndexRows.map(t => [t.id, t.title]))
+    const deliveredOutbox: HeartbeatOutboxItem[] = []
+    for (const ws of authorizedWorkspaces) {
+      const batch = this.outboxRelay.consumeForHeartbeat(
+        surface,
+        clientSessionId,
+        idByCoreId,
+        ws,
+        'explicit',
+        {
+          allowedTicketIds: heldIdsByWorkspace.get(ws) ?? new Set<string>(),
+          requireOwnedTicket: ws !== workspace,
+          titleByTicketId,
+        },
+      )
+      deliveredOutbox.push(...batch)
+    }
+    const ackIds = deliveredOutbox.map(item => item.ackId).filter(Boolean)
+    return {
+      deliveredOutbox,
+      ackIds,
+      snapshot: { activeTickets, recentTerminalTickets, pendingAttentions },
+      isWorker: false,
+    }
+  }
+
+  private async handleRouterTurn(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'Router turn 端点仅接受 POST' })
+      return
+    }
+    if (!this.verifyRouterAuth(req, res)) return
+    if (this.stopped) {
+      sendJson(res, 503, { error: 'Coordinator 正在停机' })
+      return
+    }
+    let body: unknown
+    try {
+      body = await readJsonBody(req)
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const obj = asObj(body)
+    let surface: PoolKey
+    try {
+      surface = parsePoolKey(obj.surface, 'surface')
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const clientSessionId = typeof obj.clientSessionId === 'string' ? obj.clientSessionId.trim() : ''
+    if (!clientSessionId) {
+      sendJson(res, 400, { error: 'clientSessionId 不能为空' })
+      return
+    }
+    const text = typeof obj.text === 'string' ? obj.text : ''
+    const workspace = typeof obj.workspace === 'string' && obj.workspace.trim()
+      ? obj.workspace.trim()
+      : NO_WORKSPACE_SCOPE
+    const workspaces = Array.isArray(obj.workspaces)
+      ? obj.workspaces.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+      : undefined
+    const softTimeoutMs = typeof obj.softTimeoutMs === 'number' && Number.isFinite(obj.softTimeoutMs) && obj.softTimeoutMs >= 20
+      ? Math.min(25_000, Math.trunc(obj.softTimeoutMs))
+      : undefined
+    const result = await this.residentRouter.handleTurn({
+      surface,
+      clientSessionId,
+      workspace,
+      ...(workspaces ? { workspaces } : {}),
+      text,
+      ...(typeof obj.transcriptPath === 'string' && obj.transcriptPath.trim() ? { transcriptPath: obj.transcriptPath.trim() } : {}),
+      ...(typeof obj.triggerId === 'string' && obj.triggerId.trim() ? { triggerId: obj.triggerId.trim() } : {}),
+      ...(obj.requireOutboxAck === true ? { requireOutboxAck: true } : {}),
+      ...(softTimeoutMs !== undefined ? { softTimeoutMs } : {}),
+    })
+    sendJson(res, 200, result)
+  }
+
   private async handleRouterHeartbeat(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.method !== 'POST') {
       sendJson(res, 405, { error: 'Heartbeat 端点仅接受 POST' })
@@ -3570,15 +3919,25 @@ export class CoordinatorServer {
     const nowIso = new Date().toISOString()
 
     const existing = this.domain.store.getRouterSession(surface, clientSessionId)
-    const cumulativeUsage = this.sampleRouterSessionUsage({
-      surface,
-      clientSessionId,
-      transcriptPath: transcriptPath ?? existing?.transcriptPath,
-    })
-    const baselineUsage = existing?.baselineUsage !== undefined
+    const policy = this.domain.getAutoRoutePolicy()
+    const resolvedPolicy = resolveSurfaceAutoRoute(policy, surface)
+    const sessionKey = `${surface}\0${clientSessionId}`
+    if (obj.isDirectTurn === true) this.directTurnSessions.add(sessionKey)
+    else if (status === 'active') this.directTurnSessions.delete(sessionKey)
+    const skipSelfUsage = obj.isDirectTurn === true || resolvedPolicy.effective === 'passthrough'
+    const cumulativeUsage = skipSelfUsage
+      ? null
+      : this.sampleRouterSessionUsage({
+          surface,
+          clientSessionId,
+          transcriptPath: transcriptPath ?? existing?.transcriptPath,
+        })
+    const baselineUsage = existing?.baselineUsage !== undefined && existing.baselineUsage !== null
       ? existing.baselineUsage
-      : (isSessionStart ? null : cumulativeUsage)
-    const selfUsage = subtractTokenUsage(cumulativeUsage, baselineUsage) ?? existing?.tokenUsage ?? null
+      : (isSessionStart || skipSelfUsage ? null : cumulativeUsage)
+    const selfUsage = skipSelfUsage
+      ? (existing?.tokenUsage ?? null)
+      : (subtractTokenUsage(cumulativeUsage, baselineUsage) ?? existing?.tokenUsage ?? null)
 
     const changed = !existing
       || existing.status !== status
@@ -3602,8 +3961,6 @@ export class CoordinatorServer {
       this.notifyChange('router.updated', { surface, clientSessionId, status })
     }
 
-    const policy = this.domain.getAutoRoutePolicy()
-    const resolvedPolicy = resolveSurfaceAutoRoute(policy, surface)
     const allSurfaceTickets = this.domain.listSummaries({ surface })
     const allHeldRows = this.domain.store.listTicketIndices({ surface })
       .filter(row => row.clientSessionId === clientSessionId && candidateSet.has(row.workspaceDir))
@@ -3827,6 +4184,17 @@ export class CoordinatorServer {
       if (result.route === 'fast_path_direct' || this.domain.hasPendingReconcileWork()) {
         await this.scheduleDispatch()
       } else if (result.route === 'slow_path_router') {
+        const policy = this.domain.getAutoRoutePolicy()
+        const autoRouteEnabled = policy.defaultMode === 'auto-route'
+          || POOL_KEYS.some(s => policy.surfaces[s] === 'auto-route')
+        if (this.residentRouter.hasCustomHandler() || autoRouteEnabled) {
+          void this.residentRouter.evaluateExternalEvent({
+            sourceScope: `${String(obj.source ?? 'external')}:${result.threadKey}`,
+            workspace: typeof obj.workspace === 'string' && obj.workspace.trim() ? obj.workspace.trim() : NO_WORKSPACE_SCOPE,
+            eventRefs: [result.eventRef],
+            text: String(obj.text ?? ''),
+          }).catch(() => {})
+        }
         this.drainOutbox()
       }
       this.notifyPendingAttentions(result.fanoutTicketIds.length ? result.fanoutTicketIds : undefined)
@@ -4300,6 +4668,9 @@ export class CoordinatorServer {
         }
       }
       if (refStr === 'outbox:pending') {
+        if (session.residentRouter && !session.channel) {
+          throw new Error('external_source 信封禁止读取用户窗口 Outbox 回执')
+        }
         const wsScope = session.defaultWorkspace ?? NO_WORKSPACE_SCOPE
         let pending: OutboxRecord[]
         if (session.channel) {
@@ -4331,6 +4702,9 @@ export class CoordinatorServer {
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
       }
       if (refStr.startsWith('outbox:')) {
+        if (session.residentRouter && !session.channel) {
+          throw new Error('external_source 信封禁止读取用户窗口 Outbox 回执')
+        }
         const outboxId = refStr.slice('outbox:'.length).trim()
         const rec = this.domain.store.getOutboxById(outboxId)
         if (!rec) throw new Error(`找不到引用 ${refStr}`)

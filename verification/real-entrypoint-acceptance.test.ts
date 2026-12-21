@@ -30,7 +30,7 @@ async function runHook(homeDir: string, workspace: string, sessionId: string, pr
   child.stdin.end(JSON.stringify({ session_id: sessionId, cwd: workspace, prompt }))
   let out = ''
   for await (const chunk of child.stdout) out += chunk
-  return JSON.parse(out).hookSpecificOutput?.additionalContext as string | undefined
+  return JSON.parse(out).reason as string | undefined
 }
 
 test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取消级联 / Hook 诊断与恢复', async t => {
@@ -79,7 +79,7 @@ test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取�
   const cliExp = await runCli(['watchdog', '--explain', parent!.id, '--home', paths.homeDir])
   assert.equal(cliExp.ticketId, parent!.id)
   const hookExp = await runHook(paths.homeDir, workspace, 'acc-s1', `为什么卡住 ${parent!.id}`)
-  assert.match(hookExp ?? '', /诊断/)
+  assert.match(hookExp ?? '', /状态|信号|诊断/)
 
   const v1 = await runCli(['watchdog', '--policy-apply', '--reason', '基线', '--hard-timeout', '500000', '--home', paths.homeDir])
   const v2 = await runCli(['watchdog', '--policy-apply', '--reason', '误改', '--hard-timeout', '100000', '--home', paths.homeDir])
@@ -91,7 +91,7 @@ test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取�
   c.domain.control({ opId: 'pause-p1', id: parent!.id, action: 'pause' })
   assert.ok(['pause_requested', 'paused'].includes(c.domain.get(child.id)!.status))
   const hookResumePremature = await runHook(paths.homeDir, workspace, 'acc-s1', `恢复 ${parent!.id}`)
-  assert.match(hookResumePremature ?? '', /未取得确认/)
+  assert.match(hookResumePremature ?? '', /控制失败：/)
   const parentPauseRow = c.domain.get(parent!.id)!
   if (parentPauseRow.assignmentId) adapter.markExited(parentPauseRow.assignmentId)
   const childPauseRow = c.domain.get(child.id)!
