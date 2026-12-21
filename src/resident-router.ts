@@ -255,6 +255,15 @@ export interface ResidentRouterOptions {
     readonly workspace: string
     readonly expectedRevision: number
   }) => Promise<{ readonly outcome: string; readonly foregroundRevision?: number; readonly reason?: string }>
+  readonly onResolveAttention?: (req: {
+    readonly opId: string
+    readonly attentionId: string
+    readonly allow?: boolean
+    readonly reply?: string
+    readonly callerChannel: ChannelContext
+    readonly callerWorkspace: string
+    readonly expectedRevision?: number
+  }) => Promise<{ readonly id: string }>
   readonly onAsyncReply?: (envelope: TurnEnvelope, triggerId: string, reply: string, ticketId?: string) => void
   readonly onWindowTurnSettled?: (surface: PoolKey, clientSessionId: string) => void
   readonly onExternalEventDecision?: (
@@ -1184,15 +1193,20 @@ export class ResidentRouter {
       }
       const parsed = parseExplicitOptionMatch(replyText, att.kind, att.options)
       try {
-        const resolved = domain.resolveAttention({
+        const resolveReq = {
           opId: randomUUID(),
           attentionId: att.id,
           ...(parsed?.allow !== undefined ? { allow: parsed.allow } : {}),
           reply: parsed?.reply ?? replyText,
           callerChannel: channel,
           callerWorkspace: envelope.workspace,
-        })
-        await this.options.onAfterFastPath?.({ kind: 'attention_reply', ticketId: resolved.id })
+        }
+        const resolved = this.options.onResolveAttention
+          ? await this.options.onResolveAttention(resolveReq)
+          : domain.resolveAttention(resolveReq)
+        if (!this.options.onResolveAttention) {
+          await this.options.onAfterFastPath?.({ kind: 'attention_reply', ticketId: resolved.id })
+        }
         return {
           kind: 'attention_reply',
           ticketId: resolved.id,
@@ -1214,7 +1228,7 @@ export class ResidentRouter {
       const matched = parseExplicitOptionMatch(trimmed, only.kind, only.options)
       if (matched) {
         try {
-          const resolved = domain.resolveAttention({
+          const resolveReq = {
             opId: randomUUID(),
             attentionId: only.id,
             ...(matched.allow !== undefined ? { allow: matched.allow } : {}),
@@ -1222,8 +1236,13 @@ export class ResidentRouter {
             callerChannel: channel,
             callerWorkspace: envelope.workspace,
             expectedRevision: only.foregroundRevision,
-          })
-          await this.options.onAfterFastPath?.({ kind: 'attention_reply', ticketId: resolved.id })
+          }
+          const resolved = this.options.onResolveAttention
+            ? await this.options.onResolveAttention(resolveReq)
+            : domain.resolveAttention(resolveReq)
+          if (!this.options.onResolveAttention) {
+            await this.options.onAfterFastPath?.({ kind: 'attention_reply', ticketId: resolved.id })
+          }
           return {
             kind: 'attention_reply',
             ticketId: resolved.id,

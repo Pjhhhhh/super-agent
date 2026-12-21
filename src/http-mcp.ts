@@ -1232,6 +1232,28 @@ export class CoordinatorServer {
           reason: first?.reason,
         }
       },
+      onResolveAttention: async req => {
+        const respond = this.nativeRequests.get(req.attentionId)
+        if (!respond && this.domain.store.getDoc('native_request', req.attentionId)
+            && this.domain.store.getAttention(req.attentionId)?.status === 'pending') {
+          this.domain.expireAttention(req.attentionId)
+          throw new Error('原生审批请求已失效')
+        }
+        const resolved = this.domain.resolveAttention({
+          native: !!respond,
+          opId: req.opId,
+          attentionId: req.attentionId,
+          ...(req.allow !== undefined ? { allow: req.allow } : {}),
+          ...(req.reply !== undefined ? { reply: req.reply } : {}),
+          callerChannel: req.callerChannel,
+          callerWorkspace: req.callerWorkspace,
+          ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
+        })
+        respond?.({ allow: req.allow === true, ...(req.reply !== undefined ? { reply: req.reply } : {}) })
+        const dispatch = await this.scheduleDispatch()
+        this.notifyChange('attention.resolved', { ticket: this.domain.get(resolved.id) ?? resolved, dispatch })
+        return { id: resolved.id }
+      },
       onAsyncReply: (envelope, triggerId, reply, ticketId) => {
         if (envelope.kind !== 'window') return
         this.domain.store.enqueueOutbox({
