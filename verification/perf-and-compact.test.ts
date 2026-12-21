@@ -307,6 +307,7 @@ test('P5. 显式开启 auto-route、目录自动继承、schedule 拦截、PostT
       settings: makeMemorySettings(),
       adapters: { memory: adapter },
       coalesceMs: 30,
+      residentRouterHandler: async () => ({ reply: '已收到' }),
     })
     await coordinator.start()
 
@@ -406,8 +407,9 @@ test('P5. 显式开启 auto-route、目录自动继承、schedule 拦截、PostT
         },
       )
       assert.equal(preAgy.code, 0)
-      const preAgyText = JSON.parse(preAgy.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(preAgyText.includes('await-outbox') && preAgyText.includes(homeDir))
+      const preAgyJson = JSON.parse(preAgy.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string }; injectSteps?: Array<{ systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> }
+      assert.equal(preAgyJson.terminationBehavior, 'terminate')
+      assert.ok(typeof (preAgyJson.errorMessage?.userMessage ?? preAgyJson.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown) === 'string')
 
       const postCodex = await runHookInput(
         ['--host', 'codex', '--event', 'PostToolUse', '--home', homeDir],
@@ -420,8 +422,7 @@ test('P5. 显式开启 auto-route、目录自动继承、schedule 拦截、PostT
         },
       )
       assert.equal(postCodex.code, 0)
-      const postCodexCtx = JSON.parse(postCodex.stdout).hookSpecificOutput?.additionalContext ?? ''
-      assert.ok(postCodexCtx.includes('[Super Agent 已派单]') && postCodexCtx.includes('直接结束本轮归还主会话'))
+      assert.deepEqual(JSON.parse(postCodex.stdout), {})
 
       const awaitProc = execFile(
         CLI_BIN,
@@ -556,6 +557,7 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
       settings: makeMemorySettings(),
       adapters: { memory: adapter },
       coalesceMs: 30,
+      residentRouterHandler: async () => ({ reply: '已收到' }),
     })
     await coordinator.start()
 
@@ -673,8 +675,8 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
         },
       )
       assert.equal(hookFast.code, 0)
-      const ctx = JSON.parse(hookFast.stdout).hookSpecificOutput?.additionalContext ?? ''
-      assert.ok(ctx.includes('Fast Path 直通') && ctx.includes(ticketId))
+      const ctx = JSON.parse(hookFast.stdout).reason ?? ''
+      assert.ok(ctx.includes('Fast Path') && ctx.includes(ticketId))
       assert.ok((adapter.inspectSession(runningTicket.assignmentId!)?.deliveredInputs ?? []).some(d => d.text.includes('请加一段单元测试')))
 
       const curLive = coordinator.domain.get(ticketId)!
@@ -985,6 +987,7 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
       settings: makeMemorySettings(),
       adapters: { memory: adapter },
       coalesceMs: 40,
+      residentRouterHandler: async () => ({ reply: '已收到' }),
     })
     await coordinator.start()
 
@@ -1013,8 +1016,10 @@ test('P10. OutboxRelay 批次合并、Heartbeat 去重、Session Rollover 工作
         },
       )
       assert.equal(hookRes.code, 0)
-      const directive = JSON.parse(hookRes.stdout).injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
-      assert.ok(directive.includes('同目录历史窗口在途工单') && directive.includes('T-01') && directive.includes('T-02'))
+      const hookJson = JSON.parse(hookRes.stdout) as { terminationBehavior?: string; injectSteps?: Array<{ systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> }
+      assert.equal(hookJson.terminationBehavior, 'terminate')
+      assert.equal(hookJson.injectSteps?.[0]?.systemMessage?.systemMessage, '')
+      assert.ok(typeof hookJson.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown === 'string')
 
       const sentPayloads: string[] = []
       const fakeSse = {
@@ -1067,6 +1072,7 @@ test('P11: /direct 单回合直通免检在 PreToolUse 放行并在 Stop 或下�
         port: 0,
         settings: makeMemorySettings(),
         adapters: { memory: new InMemoryExecutorAdapter() },
+        residentRouterHandler: async () => ({ reply: '已收到' }),
       })
       await coordinator.start()
 

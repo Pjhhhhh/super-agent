@@ -7,7 +7,9 @@ import {
   LOCAL_SOURCE_KINDS,
   type LocalSourceConfig,
   POOL_KEYS,
+  parseExecutionPoolKey,
   parsePoolKey,
+  type ExecutionPoolKey,
   type HostRoutingSettings,
   type PoolKey,
   type ReasoningEffort,
@@ -51,10 +53,11 @@ function parseReasoningEffort(value: unknown): ReasoningEffort | undefined {
   return undefined
 }
 
-function mergeRoleModel(raw: unknown, fallback: RoleModel): RoleModel {
+function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false): RoleModel {
   const obj = asRecord(raw)
   if (!obj) return fallback
-  const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : null
+  const parsedModel = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : null
+  const model = parsedModel ?? (requireModel ? fallback.model : null)
   const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
   const reasoningEffort = parseReasoningEffort(obj.reasoningEffort)
   const fallbacks = Array.isArray(obj.fallbacks)
@@ -90,7 +93,7 @@ function mergePool(raw: unknown, fallback: SurfacePoolConfig): SurfacePoolConfig
     adapter: fallback.adapter,
     ...(account !== undefined ? { account } : {}),
     roles: {
-      router: mergeRoleModel(rawRoles?.router, fallback.roles.router),
+      router: mergeRoleModel(rawRoles?.router, fallback.roles.router, true),
       worker: mergeRoleModel(rawRoles?.worker, fallback.roles.worker),
       ...(rawRoles?.reviewer !== undefined || fallback.roles.reviewer !== undefined
         ? { reviewer: mergeRoleModel(rawRoles?.reviewer, fallback.roles.reviewer ?? fallback.roles.worker) }
@@ -113,6 +116,10 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
   const defaultSurface: PoolKey = parsed.defaultSurface !== undefined
     ? parsePoolKey(parsed.defaultSurface, 'defaultSurface')
     : DEFAULT_HOST_ROUTING_SETTINGS.defaultSurface
+
+  const routerHost: ExecutionPoolKey = parsed.routerHost !== undefined
+    ? parseExecutionPoolKey(parsed.routerHost, 'routerHost')
+    : (DEFAULT_HOST_ROUTING_SETTINGS.routerHost ?? 'agy-cli')
 
   const rawGuardrails = asRecord(parsed.guardrails)
   const maxExclusiveExec = typeof rawGuardrails?.maxExclusiveExec === 'number'
@@ -190,6 +197,7 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
     schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : DEFAULT_HOST_ROUTING_SETTINGS.schemaVersion,
     ...(listenPort !== undefined ? { listenPort } : {}),
     defaultSurface,
+    routerHost,
     routing: 'same-surface',
     guardrails: { maxExclusiveExec },
     archiveRetentionDays,
