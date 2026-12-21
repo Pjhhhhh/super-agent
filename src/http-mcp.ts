@@ -893,7 +893,7 @@ export class CoordinatorServer {
       : computedBuildInfo
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
     this.adminToken = loadOrCreateAdminToken(this.paths.adminTokenPath, this.authToken)
-    const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath())
+    const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath(this.paths.homeDir))
     if (options.adapters !== undefined) {
       this.manageLegacyAgyAppDrain = false
       this.adapters = { ...options.adapters }

@@ -17,9 +17,17 @@ import {
   type SurfacePoolConfig,
 } from './contracts.ts'
 
-export function defaultSettingsPath(): string {
+export function defaultSettingsPath(homeDir?: string): string {
   const override = process.env.SUPER_AGENT_SETTINGS?.trim()
   if (override) return resolve(override)
+  const officialHome = resolve(join(homedir(), '.local', 'state', 'super-agent'))
+  const candidateHome = homeDir?.trim() || process.env.SUPER_AGENT_HOME?.trim()
+  if (candidateHome) {
+    const resolvedHome = resolve(candidateHome)
+    if (resolvedHome !== officialHome) {
+      return join(resolvedHome, 'settings.json')
+    }
+  }
   return join(homedir(), '.config', 'super-agent', 'settings.json')
 }
 
