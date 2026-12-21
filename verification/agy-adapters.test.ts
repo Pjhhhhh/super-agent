@@ -1531,3 +1531,345 @@ test('worker-report 在环回端点保留上报版本，拒绝零版本', () => 
     server.close()
   }
 }))
+
+test('L14 AgyCliAdapter: 前缀环境清理、冷启动 Unknown model ID 重试与 worktree 含 .. 内容放行/越界拦截', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'sa-home')
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+    const wtDir = join(paths.worktreeDir, 'wt-1')
+    mkdirSync(join(wtDir, 'src'), { recursive: true })
+    const tokFile = join(paths.workerTokenDir, 'tok-l14.token')
+    writeFileSync(tokFile, 'tok-l14', { mode: 0o600 })
+
+    const countFile = join(dir, 'worker-spawn-count.txt')
+    const envProbeFile = join(dir, 'worker-env-probe.json')
+    const permTraceFile = join(dir, 'worker-perm-trace.json')
+    const fakeWorkerBin = join(dir, 'fake-agy-l14.mjs')
+    writeFileSync(fakeWorkerBin, `#!/usr/bin/env node
+import fs from 'node:fs'
+const countFile = ${JSON.stringify(countFile)}
+const envProbeFile = ${JSON.stringify(envProbeFile)}
+const permTraceFile = ${JSON.stringify(permTraceFile)}
+const count = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) + 1 : 1
+fs.writeFileSync(countFile, String(count))
+fs.writeFileSync(envProbeFile, JSON.stringify({
+  hasAgyAgent: 'ANTIGRAVITY_AGENT' in process.env,
+  hasAgyAppData: 'ANTIGRAVITY_APP_DATA_DIR' in process.env,
+  hasCodexTrace: 'CODEX_TRACE_ID' in process.env,
+  codexHome: process.env.CODEX_HOME ?? null,
+  codexApiKey: process.env.CODEX_API_KEY ?? null,
+}))
+let seq = 1
+const pending = new Map()
+const send = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const ask = params => new Promise(res => {
+  const id = ++seq
+  pending.set(id, res)
+  send({ jsonrpc: '2.0', id, method: 'session/request_permission', params })
+})
+const opts = [{ optionId: 'allow_once', kind: 'allow_once' }, { optionId: 'reject_once', kind: 'reject_once' }]
+let buf = ''
+process.stdin.on('data', chunk => {
+  buf += chunk.toString('utf8')
+  let idx = buf.indexOf('\\n')
+  while (idx !== -1) {
+    const line = buf.slice(0, idx).trim()
+    buf = buf.slice(idx + 1)
+    if (!line) { idx = buf.indexOf('\\n'); continue }
+    const msg = JSON.parse(line)
+    if (msg.id && pending.has(msg.id)) {
+      const r = pending.get(msg.id)
+      pending.delete(msg.id)
+      r(msg.result)
+    } else if (msg.method === 'initialize') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+    } else if (msg.method === 'session/new') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'wt-sess-' + count, models: { currentModelId: 'fallback' } } })
+    } else if (msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+      if (count === 1) {
+        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Unknown model ID: gemini-4-hydrogen-low' } })
+      } else {
+        send({ jsonrpc: '2.0', id: msg.id, result: { modelId: msg.params.modelId ?? msg.params.value } })
+      }
+    } else if (msg.method === 'session/prompt') {
+      void (async () => {
+        const safeSpread = await ask({
+          toolCall: {
+            kind: 'edit',
+            title: 'write_file',
+            name: 'write_file',
+            rawInput: {
+              Path: ${JSON.stringify(join(wtDir, 'src/util.ts'))},
+              Content: 'export const run = (...args) => import("../summarize.mjs")',
+            },
+          },
+          options: opts,
+        })
+        const writeBodySensitive = await ask({
+          toolCall: {
+            kind: 'edit',
+            title: 'write_file',
+            name: 'write_file',
+            rawInput: {
+              Path: ${JSON.stringify(join(wtDir, 'src/bad.ts'))},
+              Content: 'const p = ' + ${JSON.stringify(join(paths.homeDir, 'auto-route-policy.json'))},
+            },
+          },
+          options: opts,
+        })
+        const escapeAuth = await ask({
+          toolCall: {
+            kind: 'edit',
+            title: 'write_file',
+            name: 'write_file',
+            rawInput: { Path: ${JSON.stringify(join(wtDir, '../../auth.token'))} },
+          },
+          options: opts,
+        })
+        const escapeSibling = await ask({
+          toolCall: {
+            kind: 'edit',
+            title: 'write_file',
+            name: 'write_file',
+            rawInput: { Path: ${JSON.stringify(join(wtDir, '../../outside.txt'))} },
+          },
+          options: opts,
+        })
+        const siblingWt10 = await ask({
+          toolCall: {
+            kind: 'edit',
+            title: 'write_file',
+            name: 'write_file',
+            rawInput: { Path: ${JSON.stringify(join(paths.worktreeDir, 'wt-10', 'evil.ts'))} },
+          },
+          options: opts,
+        })
+        const cmdQuoteBypass = await ask({
+          toolCall: {
+            kind: 'execute',
+            title: 'run_command',
+            name: 'run_command',
+            rawInput: { CommandLine: "cat '" + ${JSON.stringify(wtDir)} + "'/../../auto-route-policy.json" },
+          },
+          options: opts,
+        })
+        const cmdCwdRelative = await ask({
+          toolCall: {
+            kind: 'execute',
+            title: 'run_command',
+            name: 'run_command',
+            rawInput: { cwd: ${JSON.stringify(wtDir)}, CommandLine: 'cat ../../auto-route-policy.json' },
+          },
+          options: opts,
+        })
+        const cmdPercentEncode = await ask({
+          toolCall: {
+            kind: 'execute',
+            title: 'run_command',
+            name: 'run_command',
+            rawInput: { CommandLine: 'cat ' + ${JSON.stringify(wtDir)} + '/%2e%2e/%2e%2e/other.txt' },
+          },
+          options: opts,
+        })
+        const diffEscapeContent = await ask({
+          toolCall: {
+            kind: 'edit',
+            name: 'write_file',
+            content: [{ type: 'diff', path: ${JSON.stringify(join(wtDir, '../../outside.txt'))}, newText: 'x' }],
+            rawInput: { Path: ${JSON.stringify(join(wtDir, 'src/a.ts'))}, Content: 'ok' },
+          },
+          options: opts,
+        })
+        fs.writeFileSync(permTraceFile, JSON.stringify({
+          safeSpread,
+          writeBodySensitive,
+          escapeAuth,
+          escapeSibling,
+          siblingWt10,
+          cmdQuoteBypass,
+          cmdCwdRelative,
+          cmdPercentEncode,
+          diffEscapeContent,
+        }))
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })
+      })()
+    }
+    idx = buf.indexOf('\\n')
+  }
+})
+`, { mode: 0o755 })
+
+    const prevVars = {
+      ANTIGRAVITY_AGENT: process.env.ANTIGRAVITY_AGENT,
+      ANTIGRAVITY_APP_DATA_DIR: process.env.ANTIGRAVITY_APP_DATA_DIR,
+      CODEX_TRACE_ID: process.env.CODEX_TRACE_ID,
+      CODEX_HOME: process.env.CODEX_HOME,
+      CODEX_API_KEY: process.env.CODEX_API_KEY,
+    }
+    process.env.ANTIGRAVITY_AGENT = '1'
+    process.env.ANTIGRAVITY_APP_DATA_DIR = '/tmp/agy-app'
+    process.env.CODEX_TRACE_ID = 'trace-abc'
+    process.env.CODEX_HOME = '/tmp/keep-home'
+    process.env.CODEX_API_KEY = 'keep-key'
+
+    const adapter = new AgyCliAdapter({ paths, agyBin: fakeWorkerBin, baseArgs: ['acp'] })
+    try {
+      const handle = await adapter.startAssignment({
+        ticketId: 'T-L14',
+        assignmentId: 'asgn-l14',
+        generation: 1,
+        launchAttemptId: 'l-l14',
+        role: 'worker',
+        accessMode: 'write',
+        repoCommonDir: wtDir,
+        workspaceDir: wtDir,
+        instructions: 'l14 check',
+        workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+        workerTokenPath: tokFile,
+      }, { model: 'gemini-4-hydrogen-low' })
+
+      const deadline = Date.now() + 5_000
+      while (!existsSync(permTraceFile) && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 20))
+      }
+      await adapter.requestStop(handle, 'done')
+
+      assert.equal(Number(readFileSync(countFile, 'utf8')), 2)
+      assert.equal(handle.modelConfirmed, true)
+      assert.equal(handle.confirmedModel, 'gemini-4-hydrogen-low')
+
+      const envProbe = JSON.parse(readFileSync(envProbeFile, 'utf8')) as {
+        hasAgyAgent: boolean
+        hasAgyAppData: boolean
+        hasCodexTrace: boolean
+        codexHome: string | null
+        codexApiKey: string | null
+      }
+      assert.equal(envProbe.hasAgyAgent, false)
+      assert.equal(envProbe.hasAgyAppData, false)
+      assert.equal(envProbe.hasCodexTrace, false)
+      assert.equal(envProbe.codexHome, '/tmp/keep-home')
+      assert.equal(envProbe.codexApiKey, 'keep-key')
+
+      const permTrace = JSON.parse(readFileSync(permTraceFile, 'utf8')) as Record<string, { outcome?: { optionId?: string } }>
+      assert.equal(permTrace.safeSpread?.outcome?.optionId, 'allow_once')
+      assert.equal(permTrace.writeBodySensitive?.outcome?.optionId, 'reject_once')
+      assert.equal(permTrace.escapeAuth?.outcome?.optionId, 'reject_once')
+      assert.equal(permTrace.escapeSibling?.outcome?.optionId, 'reject_once')
+      assert.equal(permTrace.siblingWt10?.outcome?.optionId, 'reject_once')
+      assert.equal(permTrace.cmdQuoteBypass?.outcome?.optionId, 'reject_once')
+      assert.equal(permTrace.cmdCwdRelative?.outcome?.optionId, 'reject_once')
+      assert.equal(permTrace.cmdPercentEncode?.outcome?.optionId, 'reject_once')
+      assert.equal(permTrace.diffEscapeContent?.outcome?.optionId, 'reject_once')
+
+      const resumeEnvProbe = join(dir, 'resume-env-probe.json')
+      const fakeResumeBin = join(dir, 'fake-agy-resume.mjs')
+      writeFileSync(fakeResumeBin, `#!/usr/bin/env node
+import fs from 'node:fs'
+fs.writeFileSync(${JSON.stringify(resumeEnvProbe)}, JSON.stringify({
+  hasAgyAgent: 'ANTIGRAVITY_AGENT' in process.env,
+  hasAgyAppData: 'ANTIGRAVITY_APP_DATA_DIR' in process.env,
+  hasCodexTrace: 'CODEX_TRACE_ID' in process.env,
+  codexHome: process.env.CODEX_HOME ?? null,
+  codexApiKey: process.env.CODEX_API_KEY ?? null,
+}))
+let buf = ''
+process.stdin.on('data', chunk => {
+  buf += chunk.toString('utf8')
+  let idx = buf.indexOf('\\n')
+  while (idx !== -1) {
+    const line = buf.slice(0, idx).trim()
+    buf = buf.slice(idx + 1)
+    if (!line) { idx = buf.indexOf('\\n'); continue }
+    const msg = JSON.parse(line)
+    if (msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n')
+    } else if (msg.method === 'session/resume') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n')
+    }
+    idx = buf.indexOf('\\n')
+  }
+})
+`, { mode: 0o755 })
+      const resumeAdapter = new AgyCliAdapter({ paths, agyBin: fakeResumeBin, baseArgs: ['acp'] })
+      try {
+        const res = await resumeAdapter.resumeSession({
+          adapter: 'agy-cli',
+          assignmentId: 'asgn-res-env',
+          generation: 1,
+          hostSessionId: 'sess-res-env',
+          pgid: null,
+        })
+        assert.equal(res.resumed, true)
+        const rProbe = JSON.parse(readFileSync(resumeEnvProbe, 'utf8')) as {
+          hasAgyAgent: boolean
+          hasAgyAppData: boolean
+          hasCodexTrace: boolean
+          codexHome: string | null
+          codexApiKey: string | null
+        }
+        assert.equal(rProbe.hasAgyAgent, false)
+        assert.equal(rProbe.hasAgyAppData, false)
+        assert.equal(rProbe.hasCodexTrace, false)
+        assert.equal(rProbe.codexHome, '/tmp/keep-home')
+        assert.equal(rProbe.codexApiKey, 'keep-key')
+      } finally {
+        resumeAdapter.close()
+      }
+
+      const rateLimitCountFile = join(dir, 'rl-count.txt')
+      const fakeRateLimitBin = join(dir, 'fake-agy-429.mjs')
+      writeFileSync(fakeRateLimitBin, `#!/usr/bin/env node
+import fs from 'node:fs'
+const f = ${JSON.stringify(rateLimitCountFile)}
+const c = fs.existsSync(f) ? Number(fs.readFileSync(f, 'utf8')) + 1 : 1
+fs.writeFileSync(f, String(c))
+let buf = ''
+process.stdin.on('data', chunk => {
+  buf += chunk.toString('utf8')
+  let idx = buf.indexOf('\\n')
+  while (idx !== -1) {
+    const line = buf.slice(0, idx).trim()
+    buf = buf.slice(idx + 1)
+    if (!line) { idx = buf.indexOf('\\n'); continue }
+    const msg = JSON.parse(line)
+    if (msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n')
+    } else if (msg.method === 'session/new') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'rl-sess' } }) + '\\n')
+    } else if (msg.method === 'session/set_model') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: 429, message: 'RESOURCE_EXHAUSTED' } }) + '\\n')
+    }
+    idx = buf.indexOf('\\n')
+  }
+})
+`, { mode: 0o755 })
+      const rlAdapter = new AgyCliAdapter({ paths, agyBin: fakeRateLimitBin, baseArgs: ['acp'] })
+      try {
+        await assert.rejects(() => rlAdapter.startAssignment({
+          ticketId: 'T-429',
+          assignmentId: 'asgn-429',
+          generation: 1,
+          launchAttemptId: 'l-429',
+          role: 'worker',
+          accessMode: 'live_read',
+          repoCommonDir: NO_WORKSPACE_SCOPE,
+          workspaceDir: NO_WORKSPACE_SCOPE,
+          instructions: 'rl check',
+          workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+          workerTokenPath: tokFile,
+        }, { model: 'gemini-4-hydrogen-low' }), /RESOURCE_EXHAUSTED/)
+        assert.equal(Number(readFileSync(rateLimitCountFile, 'utf8')), 1)
+      } finally {
+        rlAdapter.close()
+      }
+    } finally {
+      adapter.close()
+      for (const [k, v] of Object.entries(prevVars)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+  })
+})

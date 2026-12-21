@@ -55,14 +55,9 @@ const WINDOW_MUTATING_TOOLS = new Set([
 const READ_ONLY_MEMORY_ACTIONS = new Set(['recall', 'history'])
 const ROUTER_MCP_ALLOW_PATTERN = /(?:^|__|\s)sa_(?:submit|follow|status|read|control|resolve_attention|wait|subscribe|spawn_subtask|takeover|memory|diagnose|open_panel)(?:\b|$)/i
 const ROUTER_WRITE_OR_SHELL_PATTERN = /(?:write_file|edit_file|write_to_file|replace_file_content|create_file|delete_file|move_file|run_command|apply_patch|\bbash\b|\bshell\b|\bexec_command\b|terminal)/i
-const STRIPPED_ROUTER_ENV_KEYS = [
-  'ANTIGRAVITY_LS_ADDRESS',
-  'ANTIGRAVITY_CSRF_TOKEN',
-  'ANTIGRAVITY_CONVERSATION_ID',
-  'ANTIGRAVITY_PROJECT_ID',
-  'CODEX_THREAD_ID',
-  'CODEX_SANDBOX',
-] as const
+const RESIDENT_ROUTER_MCP_NAME = 'super-agent-router'
+const SA_POLICY_PATTERN = /(?:^|[^a-z0-9])sa_policy(?:$|[^a-z0-9])/i
+const COLD_BOOT_MODEL_CATALOG_PATTERN = /(?:Unknown model ID|plan model not specified|model catalog unavailable|loadCodeAssist|failed to get model config)/i
 
 export type TurnEnvelope =
   | {
@@ -319,13 +314,21 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-function buildSanitizedRouterEnv(): NodeJS.ProcessEnv {
+export function buildSanitizedRouterEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of STRIPPED_ROUTER_ENV_KEYS) {
-    delete env[key]
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('ANTIGRAVITY_')) {
+      delete env[key]
+    } else if (key.startsWith('CODEX_') && key !== 'CODEX_HOME' && key !== 'CODEX_API_KEY') {
+      delete env[key]
+    }
   }
   env.SA_RESIDENT_ROUTER_SELF = '1'
   return env
+}
+
+function isColdBootModelCatalogError(msg: string): boolean {
+  return COLD_BOOT_MODEL_CATALOG_PATTERN.test(msg)
 }
 
 function extractUsageCandidate(payload: unknown): unknown {
@@ -365,12 +368,43 @@ function isRouterPermissionAllowed(params: Record<string, unknown>, homeDir: str
   const serialized = JSON.stringify(params)
   if (
     serialized.includes(homeDir)
-    || /(?:auth\.token|admin\.token|state\.sqlite|backups\/|admin\/|\bsa_policy\b)/i.test(serialized)
+    || /(?:auth\.token|admin\.token|state\.sqlite|backups\/|admin\/)/i.test(serialized)
+    || SA_POLICY_PATTERN.test(serialized)
   ) {
     return false
   }
   const toolCall = asRecord(params.toolCall)
+  const rawInputs = [asRecord(params.rawInput), asRecord(toolCall.rawInput)]
   const label = `${firstNonEmptyString(toolCall.name, params.toolName)} ${firstNonEmptyString(toolCall.title)}`.trim()
+  if (SA_POLICY_PATTERN.test(label)) {
+    return false
+  }
+  for (const rawInput of rawInputs) {
+    const rawToolName = firstNonEmptyString(rawInput.ToolName, rawInput.toolName)
+    if (rawToolName && SA_POLICY_PATTERN.test(rawToolName)) {
+      return false
+    }
+    const rawServer = firstNonEmptyString(rawInput.ServerName, rawInput.serverName, rawInput.server)
+    if (rawServer && /super[-_]agent/i.test(rawServer) && rawServer.toLowerCase() !== RESIDENT_ROUTER_MCP_NAME) {
+      return false
+    }
+  }
+  const superAgentPattern = /super[-_]agent/gi
+  let match: RegExpExecArray | null
+  while ((match = superAgentPattern.exec(label)) !== null) {
+    const before = label.slice(0, match.index)
+    const rest = label.slice(match.index)
+    if (before && !/(?:^|[\s:/]|__)$/.test(before)) {
+      return false
+    }
+    if (!rest.toLowerCase().startsWith(RESIDENT_ROUTER_MCP_NAME)) {
+      return false
+    }
+    const after = rest.slice(RESIDENT_ROUTER_MCP_NAME.length)
+    if (after && !/^(?:__|[\s:/])/.test(after)) {
+      return false
+    }
+  }
   if (ROUTER_WRITE_OR_SHELL_PATTERN.test(label)) return false
   return ROUTER_MCP_ALLOW_PATTERN.test(label)
 }
@@ -486,7 +520,7 @@ export function buildResidentRouterPrompt(input: {
   const hostQuarantineDir = isCodexTarget ? '.codex/quarantine/' : '.gemini/quarantine/'
   const lines = [
     '你是 Super Agent 全局常驻轻量只读 Router。',
-    '你仅能通过 sa_* MCP 协调工具查询状态、派单、追加、控制工单与答复 Attention；严禁修改文件或执行 Shell。',
+    '你仅能通过 super-agent-router MCP 服务的 sa_* 协调工具查询状态、派单、追加、控制工单与答复 Attention；严禁修改文件或执行 Shell。',
     '服务端已通过单轮请求信封锁死当前窗口身份与工作目录，调用工具时无需也禁止试图切换到其他窗口或目录。',
     `临时目录与安全清理规范：临时产物放 ${hostTmpDir}，隔离目录为 ${hostQuarantineDir}；派单涉及临时文件时要求 Worker 完工前关闭临时进程并安全清理本工单新建产物（严禁递归永久删除；失败或待排障现场保留）。`,
     `删除授权与凭据隔离：既有文件、历史数据与备份默认保护；若用户明确指名删除特定目标则在该范围内直接执行（优先移入废纸篓或 ${hostQuarantineDir}），无需重复发起 sa_worker_attention 反问；严格遵守 admin/ 与 backups/ 隔离，严禁读取或泄露管理凭证。`,
@@ -546,6 +580,8 @@ export class ResidentRouter {
   private readonly livePending = new Map<number, PendingRpcCall>()
   private liveBuffer = ''
   private liveReplyText = ''
+  private liveAgyTurnError: string | null = null
+  private liveAgyModelsObj: Record<string, unknown> = {}
   private liveWs: WebSocket | null = null
   private liveCodexSocketPath: string | null = null
   private liveCodexTurnResolve: ((text: string) => void) | null = null
@@ -1277,7 +1313,23 @@ export class ResidentRouter {
         if (update.sessionUpdate === 'agent_message_chunk') {
           const text = asRecord(update.content).text
           if (typeof text === 'string') this.liveReplyText += text
+        } else if (update.sessionUpdate === 'error') {
+          const errObj = asRecord(update.error ?? update)
+          this.liveAgyTurnError = firstNonEmptyString(
+            errObj.message,
+            typeof update.error === 'string' ? update.error : '',
+            update.message,
+            JSON.stringify(update),
+          )
         }
+      } else if (msg.method === 'session/error' || msg.method === 'error') {
+        const errObj = asRecord(params.error ?? params)
+        this.liveAgyTurnError = firstNonEmptyString(
+          errObj.message,
+          typeof params.error === 'string' ? params.error : '',
+          params.message,
+          JSON.stringify(params),
+        )
       } else if (msg.method === 'thread/tokenUsage/updated') {
         this.recordUsageFromPayload(params, 'codex-app-server')
       } else if (msg.method === 'item/agentMessage/delta') {
@@ -1458,6 +1510,7 @@ export class ResidentRouter {
         this.liveChild = null
         this.livePgid = null
         this.hostSessionId = null
+        this.liveAgyModelsObj = {}
         this.persistState()
       }
       this.rejectAllPending(`${label} 启动失败: ${error.message}`)
@@ -1468,6 +1521,7 @@ export class ResidentRouter {
         this.liveChild = null
         this.livePgid = null
         this.hostSessionId = null
+        this.liveAgyModelsObj = {}
         this.persistState()
       }
       this.rejectAllPending(`${label} 已退出 (code=${String(code)}, signal=${String(signal)})${this.liveStderrTail ? `: ${this.liveStderrTail.trim()}` : ''}`)
@@ -1497,55 +1551,83 @@ export class ResidentRouter {
   }
 
   private async ensureLiveAgySession(mcpUrl: string): Promise<string> {
+    if (this.closed) throw new Error('ResidentRouter 已关闭')
     if (this.liveChild && this.liveChild.exitCode === null && !this.liveChild.killed && this.hostSessionId) {
+      if (Boolean(this.routerModel.model?.trim()) && !this.modelStatus?.modelConfirmed) {
+        this.modelStatus = await this.applyAgyRouterModel(
+          this.hostSessionId,
+          this.modelStatus?.confirmedModel ?? null,
+          this.liveAgyModelsObj,
+        )
+        if (this.closed) throw new Error('ResidentRouter 已关闭')
+        this.persistState()
+      }
       return this.hostSessionId
     }
-    if (this.liveChild || this.liveWs || this.liveCodexSocketPath) {
-      await this.terminateLiveProcess()
-    }
-    this.archiveCurrentSessionUsage()
-    const emptyCwd = this.ensureEmptyCwd()
-    const agyBin = this.options.agyBin?.trim() || 'agy'
-    const child = spawn(agyBin, ['acp', '--stdio', '--gemini-dir', '.gemini', '--app-data-dir', 'antigravity-cli'], {
-      cwd: emptyCwd,
-      detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: buildSanitizedRouterEnv(),
-    })
-    this.liveBuffer = ''
-    this.attachChildLifecycle(child, 'AGY 常驻 Router')
-    child.stdout?.setEncoding('utf8')
-    child.stdout?.on('data', chunk => this.handleLiveStdoutChunk(String(chunk)))
-    try {
-      await this.sendLiveRpc('initialize', {
-        protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-      })
-      const created = asRecord(await this.sendLiveRpc('session/new', {
+    const maxAttempts = 3
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.closed) throw new Error('ResidentRouter 已关闭')
+      if (this.liveChild || this.liveWs || this.liveCodexSocketPath) {
+        await this.terminateLiveProcess()
+      }
+      if (this.closed) throw new Error('ResidentRouter 已关闭')
+      this.archiveCurrentSessionUsage()
+      const emptyCwd = this.ensureEmptyCwd()
+      const agyBin = this.options.agyBin?.trim() || 'agy'
+      const child = spawn(agyBin, ['acp', '--stdio', '--gemini-dir', '.gemini', '--app-data-dir', 'antigravity-cli'], {
         cwd: emptyCwd,
-        mcpServers: [
-          {
-            name: 'super-agent',
-            type: 'http',
-            url: mcpUrl,
-            headers: [
-              { name: RESIDENT_ROUTER_TOKEN_HEADER, value: this.routerToken },
-            ],
-          },
-        ],
-      }))
-      const sessionId = firstNonEmptyString(created.sessionId)
-      if (!sessionId) throw new Error('常驻 Router session/new 未返回 sessionId')
-      this.hostSessionId = sessionId
-      const modelsObj = asRecord(created.models)
-      const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
-      this.modelStatus = await this.applyAgyRouterModel(sessionId, currentModelId, modelsObj)
-      this.persistState()
-      return sessionId
-    } catch (error) {
-      await this.terminateLiveProcess()
-      throw error
+        detached: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: buildSanitizedRouterEnv(),
+      })
+      this.liveBuffer = ''
+      this.attachChildLifecycle(child, 'AGY 常驻 Router')
+      child.stdout?.setEncoding('utf8')
+      child.stdout?.on('data', chunk => this.handleLiveStdoutChunk(String(chunk)))
+      try {
+        await this.sendLiveRpc('initialize', {
+          protocolVersion: 1,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        })
+        const created = asRecord(await this.sendLiveRpc('session/new', {
+          cwd: emptyCwd,
+          mcpServers: [
+            {
+              name: RESIDENT_ROUTER_MCP_NAME,
+              type: 'http',
+              url: mcpUrl,
+              headers: [
+                { name: RESIDENT_ROUTER_TOKEN_HEADER, value: this.routerToken },
+              ],
+            },
+          ],
+        }))
+        const sessionId = firstNonEmptyString(created.sessionId)
+        if (!sessionId) throw new Error('常驻 Router session/new 未返回 sessionId')
+        this.hostSessionId = sessionId
+        const modelsObj = asRecord(created.models)
+        this.liveAgyModelsObj = modelsObj
+        const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
+        this.modelStatus = await this.applyAgyRouterModel(sessionId, currentModelId, modelsObj)
+        this.persistState()
+        if (
+          attempt < maxAttempts
+          && !this.closed
+          && Boolean(this.routerModel.model?.trim())
+          && !this.modelStatus.modelConfirmed
+          && isColdBootModelCatalogError(this.modelStatus.warning ?? '')
+        ) {
+          await this.terminateLiveProcess()
+          await sleep(500)
+          continue
+        }
+        return sessionId
+      } catch (error) {
+        await this.terminateLiveProcess()
+        throw error
+      }
     }
+    throw new Error('AGY 常驻 Router 冷启动失败')
   }
 
   private async ensureLiveCodexSession(mcpUrl: string): Promise<string> {
@@ -1570,7 +1652,7 @@ export class ResidentRouter {
     }
     this.liveCodexSocketPath = sockPath
     const disabledMcpNames = discoverConfiguredMcpServers(process.env.CODEX_HOME)
-      .filter(name => name !== 'super-agent')
+      .filter(name => name !== RESIDENT_ROUTER_MCP_NAME)
     const args = [
       'app-server',
       '--listen',
@@ -1580,9 +1662,9 @@ export class ResidentRouter {
       '-c',
       'features.hooks=false',
       '-c',
-      `mcp_servers.${formatTomlKeySegment('super-agent')}.url=${JSON.stringify(mcpUrl)}`,
+      `mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.url=${JSON.stringify(mcpUrl)}`,
       '-c',
-      `mcp_servers.${formatTomlKeySegment('super-agent')}.http_headers.${formatTomlKeySegment(RESIDENT_ROUTER_TOKEN_HEADER)}=${JSON.stringify(this.routerToken)}`,
+      `mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.http_headers.${formatTomlKeySegment(RESIDENT_ROUTER_TOKEN_HEADER)}=${JSON.stringify(this.routerToken)}`,
     ]
     for (const serverName of disabledMcpNames) {
       args.push('-c', `mcp_servers.${formatTomlKeySegment(serverName)}.enabled=false`)
@@ -1719,25 +1801,46 @@ export class ResidentRouter {
         this.liveCodexTurnReject = null
       }
     }
-    const sessionId = await this.ensureLiveAgySession(input.mcpUrl)
-    this.liveReplyText = ''
-    this.agyTurnInFlight = true
-    this.latestAgyTurnUsage = null
-    try {
-      const promptResult = await this.sendLiveRpc('session/prompt', {
-        sessionId,
-        prompt: [{ type: 'text', text: prompt }],
-      }, 60_000)
-      this.recordUsageFromPayload(promptResult, 'agy-cli')
-    } finally {
-      this.agyTurnInFlight = false
-      if (this.latestAgyTurnUsage) {
-        const usage = this.latestAgyTurnUsage
-        this.latestAgyTurnUsage = null
-        this.recordTokenUsage(usage)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (this.closed) throw new Error('ResidentRouter 已关闭')
+      const sessionId = await this.ensureLiveAgySession(input.mcpUrl)
+      this.liveReplyText = ''
+      this.liveAgyTurnError = null
+      this.agyTurnInFlight = true
+      this.latestAgyTurnUsage = null
+      try {
+        const promptResult = await this.sendLiveRpc('session/prompt', {
+          sessionId,
+          prompt: [{ type: 'text', text: prompt }],
+        }, 60_000)
+        this.recordUsageFromPayload(promptResult, 'agy-cli')
+        if (this.liveAgyTurnError) {
+          throw new Error(this.liveAgyTurnError)
+        }
+        const resRec = asRecord(promptResult)
+        const stopReason = firstNonEmptyString(resRec.stopReason, resRec.stop_reason)
+        if (stopReason && stopReason !== 'end_turn') {
+          throw new Error(`AGY 常驻 Router 回合未正常结束 (stopReason=${stopReason})`)
+        }
+        return { reply: this.liveReplyText.trim() || '已完成处理。' }
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error)
+        if (attempt === 0 && !this.closed && !this.liveReplyText && isColdBootModelCatalogError(errMsg)) {
+          await this.terminateLiveProcess()
+          await sleep(500)
+          continue
+        }
+        throw error
+      } finally {
+        this.agyTurnInFlight = false
+        if (this.latestAgyTurnUsage) {
+          const usage = this.latestAgyTurnUsage
+          this.latestAgyTurnUsage = null
+          this.recordTokenUsage(usage)
+        }
       }
     }
-    return { reply: this.liveReplyText.trim() || '已完成处理。' }
+    throw new Error('AGY 常驻 Router 回合失败')
   }
 
   private async terminateLiveProcess(): Promise<void> {
@@ -1752,6 +1855,7 @@ export class ResidentRouter {
     this.liveChild = null
     this.livePgid = null
     this.hostSessionId = null
+    this.liveAgyModelsObj = {}
     if (child && !child.killed) {
       try { child.stdin?.end() } catch {}
     }
