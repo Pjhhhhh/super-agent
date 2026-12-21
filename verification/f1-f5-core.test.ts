@@ -1,0 +1,932 @@
+import assert from 'node:assert/strict'
+import { execFile, spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import test from 'node:test'
+import { promisify } from 'node:util'
+import {
+  AgyCliAdapter,
+  isScopedLocalWorktreeCommandAllowed,
+} from '../src/adapters/agy-cli.ts'
+import {
+  DEFAULT_HOST_ROUTING_SETTINGS,
+  parseTokenUsage,
+  type HostRoutingSettings,
+} from '../src/contracts.ts'
+import { CoordinatorServer } from '../src/http-mcp.ts'
+import { codexInboxDisplay, formatInboxReceiptLines } from '../src/inbox.ts'
+import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { ensureIsolatedAgyGeminiDir, ensurePaths, resolvePaths } from '../src/paths.ts'
+import { buildResidentRouterPrompt, type PersistedRouterTriggerDoc } from '../src/resident-router.ts'
+
+const execFileAsync = promisify(execFile)
+
+async function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-f1-f5-')))
+  try {
+    return await run(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function makeRouterSettings(model: string, host: 'agy-cli' | 'codex-cli' = 'agy-cli'): HostRoutingSettings {
+  return {
+    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    routerHost: host,
+    pools: {
+      ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
+      [host]: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS.pools[host],
+        roles: {
+          ...DEFAULT_HOST_ROUTING_SETTINGS.pools[host].roles,
+          router: { model },
+        },
+      },
+    },
+  }
+}
+
+function runHook(
+  args: readonly string[],
+  payload: Record<string, unknown>,
+  envOverrides?: Record<string, string | undefined>,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolveOut, reject) => {
+    const childEnv: NodeJS.ProcessEnv = { ...process.env }
+    delete childEnv.ANTIGRAVITY_LS_ADDRESS
+    delete childEnv.ANTIGRAVITY_CSRF_TOKEN
+    delete childEnv.SA_RESIDENT_ROUTER_SELF
+    if (envOverrides) {
+      for (const [k, v] of Object.entries(envOverrides)) {
+        if (v === undefined) delete childEnv[k]
+        else childEnv[k] = v
+      }
+    }
+    const child = spawn(process.execPath, [resolve('bin/auto-route-hook.mjs'), ...args], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: childEnv,
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', chunk => { stdout += String(chunk) })
+    child.stderr.on('data', chunk => { stderr += String(chunk) })
+    child.once('error', reject)
+    child.once('close', code => {
+      if (code !== 0) {
+        reject(new Error(`hook exit ${String(code)}: ${stderr}`))
+        return
+      }
+      resolveOut(JSON.parse(stdout.trim() || '{}') as Record<string, unknown>)
+    })
+    child.stdin.end(JSON.stringify(payload))
+  })
+}
+
+test('F1-1: buildResidentRouterPrompt 包含前置确认立即建单与多意图顺序调用约束', () => {
+  const prompt = buildResidentRouterPrompt({
+    envelope: {
+      kind: 'window',
+      surface: 'agy-app',
+      clientSessionId: 'win-1',
+      workspace: '/tmp/demo',
+      workspaces: ['/tmp/demo'],
+    },
+    items: [{ triggerId: 'trg-1', text: '分析日志，开始前先确认输出格式' }],
+    snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
+    routerHost: 'agy-cli',
+  })
+  assert.match(prompt, /sa_submit/)
+  assert.match(prompt, /sa_worker_attention/)
+  assert.match(prompt, /开始前先确认输出格式/)
+  assert.match(prompt, /严禁 Router 留在对话层反问而不建单/)
+  assert.match(prompt, /sa_resolve_attention \+ sa_follow/)
+  assert.match(prompt, /sa_control \+ sa_status/)
+})
+
+test('F1-2: ResidentRouter 三态模型绑定（{} 不重发 set_model；显式不匹配抛错停会话）', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const logPath = join(dir, 'calls.json')
+    const fakeAgy = join(dir, 'fake-agy-model.mjs')
+    writeFileSync(fakeAgy, `#!/usr/bin/env node
+import fs from 'node:fs'
+import readline from 'node:readline'
+const logPath = ${JSON.stringify(logPath)}
+const mode = process.env.FAKE_MODEL_MODE || 'empty'
+const log = fs.existsSync(logPath) ? JSON.parse(fs.readFileSync(logPath, 'utf8')) : { setModel: 0, argv: process.argv.slice(2) }
+const save = () => fs.writeFileSync(logPath, JSON.stringify(log))
+save()
+const write = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const rl = readline.createInterface({ input: process.stdin })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') {
+    write({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } })
+  } else if (m.method === 'session/new') {
+    write({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'sess-tri', models: { currentModelId: 'gemini-4-hydrogen-low', availableModels: [{ modelId: 'gemini-4-hydrogen-low', name: 'Hydrogen Low' }] } } })
+  } else if (m.method === 'session/set_model' || m.method === 'session/set_config_option') {
+    log.setModel += 1
+    save()
+    if (mode === 'mismatch') {
+      write({ jsonrpc: '2.0', id: m.id, result: { modelId: 'wrong-heavy-model' } })
+    } else {
+      write({ jsonrpc: '2.0', id: m.id, result: {} })
+    }
+  } else if (m.method === 'session/prompt') {
+    write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'ok' } } } })
+    write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`, { mode: 0o755 })
+
+    const prevMode = process.env.FAKE_MODEL_MODE
+    try {
+      process.env.FAKE_MODEL_MODE = 'empty'
+      const homeEmpty = join(dir, 'home-empty')
+      const coordEmpty = new CoordinatorServer({
+        paths: resolvePaths({ homeDir: homeEmpty }),
+        port: 0,
+        adapters: { memory: new InMemoryExecutorAdapter() },
+        settings: makeRouterSettings('gemini-4-hydrogen-low'),
+        residentRouterAgyBin: fakeAgy,
+      })
+      await coordEmpty.start()
+      try {
+        await coordEmpty.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w1', workspace: repo, text: 't1' })
+        const status1 = coordEmpty.residentRouter.getModelStatus()
+        assert.equal(status1?.modelApplied, true)
+        assert.equal(status1?.modelConfirmed, false)
+        assert.equal(status1?.modelMismatch, false)
+        const expectedGemini = join(realpathSync(homeEmpty), 'agy-gemini')
+        const logged1 = JSON.parse(readFileSync(logPath, 'utf8')) as { setModel: number; argv: string[] }
+        assert.equal(logged1.setModel, 1)
+        const gdIdx = logged1.argv.indexOf('--gemini-dir')
+        assert.ok(gdIdx >= 0)
+        assert.equal(realpathSync(logged1.argv[gdIdx + 1]!), expectedGemini)
+        assert.deepEqual(JSON.parse(readFileSync(join(expectedGemini, 'config', 'mcp_config.json'), 'utf8')), { mcpServers: {} })
+        await coordEmpty.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w1', workspace: repo, text: 't2' })
+        const logged2 = JSON.parse(readFileSync(logPath, 'utf8')) as { setModel: number }
+        assert.equal(logged2.setModel, 1)
+      } finally {
+        await coordEmpty.stop()
+      }
+
+      rmSync(logPath, { force: true })
+      process.env.FAKE_MODEL_MODE = 'mismatch'
+      const coordMismatch = new CoordinatorServer({
+        paths: resolvePaths({ homeDir: join(dir, 'home-mismatch') }),
+        port: 0,
+        adapters: { memory: new InMemoryExecutorAdapter() },
+        settings: makeRouterSettings('gemini-4-hydrogen-low'),
+        residentRouterAgyBin: fakeAgy,
+      })
+      await coordMismatch.start()
+      try {
+        const res = await coordMismatch.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w2', workspace: repo, text: 't1' })
+        assert.match(res.reply, /Router 处理失败/)
+        assert.match(res.reply, /wrong-heavy-model/)
+        assert.equal(coordMismatch.residentRouter.getModelStatus()?.modelMismatch, true)
+        assert.equal(coordMismatch.residentRouter.getHostSessionId(), null)
+      } finally {
+        await coordMismatch.stop()
+      }
+
+      const wsModulePath = createRequire(import.meta.url).resolve('ws')
+      const fakeCodex = join(dir, 'fake-codex-mismatch.mjs')
+      writeFileSync(fakeCodex, `#!/usr/bin/env node
+import http from 'node:http'
+import { createRequire } from 'node:module'
+const require = createRequire(import.meta.url)
+const { WebSocketServer } = require(${JSON.stringify(wsModulePath)})
+const sock = process.argv[process.argv.indexOf('--listen') + 1].replace(/^unix:\\/\\//, '')
+const server = http.createServer()
+const wss = new WebSocketServer({ server })
+wss.on('connection', ws => {
+  ws.on('message', raw => {
+    const m = JSON.parse(String(raw))
+    if (m.id === undefined) return
+    if (m.method === 'initialize') ws.send(JSON.stringify({ id: m.id, result: {} }))
+    else if (m.method === 'thread/start') ws.send(JSON.stringify({ id: m.id, result: { thread: { id: 'thr-bad', model: 'wrong-codex-model' }, model: 'wrong-codex-model' } }))
+  })
+})
+server.listen(sock)
+`, { mode: 0o755 })
+      const coordCodex = new CoordinatorServer({
+        paths: resolvePaths({ homeDir: join(dir, 'home-codex-mismatch') }),
+        port: 0,
+        adapters: { memory: new InMemoryExecutorAdapter() },
+        settings: makeRouterSettings('gpt-5.6-luna', 'codex-cli'),
+        residentRouterCodexBin: fakeCodex,
+      })
+      await coordCodex.start()
+      try {
+        const res = await coordCodex.residentRouter.handleTurn({ surface: 'codex-cli', clientSessionId: 'w3', workspace: repo, text: 't1' })
+        assert.match(res.reply, /wrong-codex-model/)
+        assert.equal(coordCodex.residentRouter.getModelStatus()?.modelMismatch, true)
+        assert.equal(coordCodex.residentRouter.getHostSessionId(), null)
+      } finally {
+        await coordCodex.stop()
+      }
+    } finally {
+      if (prevMode === undefined) delete process.env.FAKE_MODEL_MODE
+      else process.env.FAKE_MODEL_MODE = prevMode
+    }
+  })
+})
+
+test('F1-3: 硬超时销毁旧进程组且迟到 turnExecutionId 工具调用被拒绝', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const pidFile = join(dir, 'hung.pid')
+    const fakeHung = join(dir, 'fake-agy-hung.mjs')
+    writeFileSync(fakeHung, `#!/usr/bin/env node
+import fs from 'node:fs'
+import readline from 'node:readline'
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+const write = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const rl = readline.createInterface({ input: process.stdin })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') write({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } })
+  else if (m.method === 'session/new') write({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'sess-hung', models: { currentModelId: 'gemini-4-hydrogen-low' } } })
+  else if (m.method === 'session/set_model') write({ jsonrpc: '2.0', id: m.id, result: {} })
+  else if (m.method === 'session/prompt') {
+  }
+})
+`, { mode: 0o755 })
+
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home-hung') }),
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      settings: makeRouterSettings('gemini-4-hydrogen-low'),
+      residentRouterAgyBin: fakeHung,
+      residentRouterSoftTimeoutMs: 5_000,
+      residentRouterHardTimeoutMs: 250,
+    })
+    await coord.start()
+    try {
+      const res = await coord.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w-hung', workspace: repo, text: 'hang' })
+      assert.match(res.reply, /RPC 超时/)
+      const hungPid = Number(readFileSync(pidFile, 'utf8').trim())
+      assert.ok(Number.isSafeInteger(hungPid) && hungPid > 0)
+      let alive = true
+      try {
+        process.kill(hungPid, 0)
+      } catch {
+        alive = false
+      }
+      assert.equal(alive, false)
+      assert.throws(() => coord.residentRouter.assertActiveTurnExecution('stale-exec-id'), /过期|拒绝/)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('F1-4: parseTokenUsage 解析 cache_read_tokens/thinking_tokens 且 AGY 非重叠口径不重计 totalTokens', () => {
+  const agy = parseTokenUsage({
+    input_tokens: 84092,
+    cache_read_tokens: 339146,
+    output_tokens: 1524,
+    thinking_tokens: 200,
+    total_tokens: 424962,
+  }, 'agy-cli')!
+  assert.equal(agy.inputTokens, 423238)
+  assert.equal(agy.cachedInputTokens, 339146)
+  assert.equal(agy.outputTokens, 1524)
+  assert.equal(agy.reasoningOutputTokens, 200)
+  assert.equal(agy.totalTokens, 424962)
+
+  const agyNoThink = parseTokenUsage({
+    inputTokens: 84092,
+    cacheReadTokens: 339146,
+    outputTokens: 1524,
+    totalTokens: 424762,
+  }, 'agy-app')!
+  assert.equal(agyNoThink.inputTokens, 423238)
+  assert.equal(agyNoThink.totalTokens, 424762)
+})
+
+test('F1-5: ensureIsolatedAgyGeminiDir 创建空 mcp_config.json 并被 AgyCliAdapter 使用', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home-iso')
+    const paths = resolvePaths({ homeDir })
+    ensurePaths(paths)
+    const geminiDir = ensureIsolatedAgyGeminiDir(homeDir)
+    assert.deepEqual(JSON.parse(readFileSync(join(geminiDir, 'config', 'mcp_config.json'), 'utf8')), { mcpServers: {} })
+
+    const argvPath = join(dir, 'worker-argv.json')
+    const fakeWorker = join(dir, 'fake-worker-acp.mjs')
+    writeFileSync(fakeWorker, `#!/usr/bin/env node
+import fs from 'node:fs'
+import readline from 'node:readline'
+fs.writeFileSync(${JSON.stringify(argvPath)}, JSON.stringify(process.argv.slice(2)))
+const rl = readline.createInterface({ input: process.stdin })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } }) + '\\n')
+  else if (m.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'worker-iso-1' } }) + '\\n')
+  else if (m.method === 'session/prompt') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }) + '\\n')
+})
+`, { mode: 0o755 })
+    const tokPath = join(paths.workerTokenDir, 'tok-iso.token')
+    writeFileSync(tokPath, 'tok-iso', { mode: 0o600 })
+    const adapter = new AgyCliAdapter({ paths, agyBin: fakeWorker })
+    try {
+      const handle = await adapter.startAssignment({
+        ticketId: 'T-01',
+        assignmentId: 'asgn-iso',
+        generation: 1,
+        launchAttemptId: 'l-iso',
+        role: 'worker',
+        accessMode: 'live_read',
+        repoCommonDir: 'sa:no-workspace',
+        workspaceDir: 'sa:no-workspace',
+        instructions: 'check isolated gemini dir',
+        workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+        workerTokenPath: tokPath,
+      }, { model: null })
+      const argv = JSON.parse(readFileSync(argvPath, 'utf8')) as string[]
+      const idx = argv.indexOf('--gemini-dir')
+      assert.ok(idx >= 0)
+      assert.equal(realpathSync(argv[idx + 1]!), realpathSync(geminiDir))
+      await adapter.requestStop(handle, 'done')
+      await adapter.confirmQuiescence(handle)
+    } finally {
+      adapter.close()
+    }
+  })
+})
+
+test('F2-1: triggerId 幂等重放不重复建单，不同 triggerId 同文输入独立处理', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    let handlerCalls = 0
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home-dedup') }),
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      residentRouterHandler: async input => {
+        handlerCalls += 1
+        await input.callTool('sa_submit', {
+          opId: `op-${input.items[0]!.triggerId}`,
+          title: `任务 ${handlerCalls}`,
+          message: input.items[0]!.text,
+          tasks: [{ title: `任务 ${handlerCalls}`, mode: 'live_read', role: 'worker', instructions: 'read' }],
+        })
+        return { reply: `created-${handlerCalls}` }
+      },
+    })
+    await coord.start()
+    try {
+      const r1 = await coord.residentRouter.handleTurn({ surface: 'agy-app', clientSessionId: 'win-d', workspace: repo, text: '相同指令', triggerId: 'trg-same-1' })
+      const r1Replay = await coord.residentRouter.handleTurn({ surface: 'agy-app', clientSessionId: 'win-d', workspace: repo, text: '相同指令', triggerId: 'trg-same-1' })
+      assert.equal(r1.reply, 'created-1')
+      assert.equal(r1Replay.reply, 'created-1')
+      assert.equal(handlerCalls, 1)
+      assert.equal(coord.domain.listSummaries().length, 1)
+
+      const r2 = await coord.residentRouter.handleTurn({ surface: 'agy-app', clientSessionId: 'win-d', workspace: repo, text: '相同指令', triggerId: 'trg-same-2' })
+      assert.equal(r2.reply, 'created-2')
+      assert.equal(handlerCalls, 2)
+      assert.equal(coord.domain.listSummaries().length, 2)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('F2-2: reconcileStartup 恢复 accepted_async（空 appliedOps）并防止 in_progress（已有 appliedOps）重复派单', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const homeDir = join(dir, 'home-rec')
+    const paths = resolvePaths({ homeDir })
+    const dispatched: string[] = []
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      residentRouterHandler: async input => {
+        dispatched.push(input.items[0]!.triggerId)
+        return { reply: `recovered:${input.items[0]!.triggerId}` }
+      },
+    })
+    await coord.start()
+    try {
+      const envelope = { kind: 'window' as const, surface: 'agy-app' as const, clientSessionId: 'win-rec', workspace: repo, workspaces: [repo] }
+      coord.domain.store.saveDoc('router_trigger', 'trg-async-empty', {
+        triggerId: 'trg-async-empty',
+        envelopeKey: `window:agy-app\0win-rec\0${repo}`,
+        envelope,
+        text: '请继续处理',
+        status: 'accepted_async',
+        appliedOps: [],
+        updatedAt: new Date().toISOString(),
+      } satisfies PersistedRouterTriggerDoc)
+      coord.domain.store.saveDoc('router_trigger', 'trg-inprog-applied', {
+        triggerId: 'trg-inprog-applied',
+        envelopeKey: `window:agy-app\0win-rec\0${repo}`,
+        envelope,
+        text: '已建单的请求',
+        status: 'in_progress',
+        appliedOps: [{ toolName: 'sa_submit', opId: 'op-1', ticketId: 'T-09', recordedAt: new Date().toISOString() }],
+        updatedAt: new Date().toISOString(),
+      } satisfies PersistedRouterTriggerDoc)
+      coord.domain.store.saveDoc('router_trigger', 'trg-inprog-empty', {
+        triggerId: 'trg-inprog-empty',
+        envelopeKey: `window:agy-app\0win-rec\0${repo}`,
+        envelope,
+        text: '不明中断请求',
+        status: 'in_progress',
+        appliedOps: [],
+        updatedAt: new Date().toISOString(),
+      } satisfies PersistedRouterTriggerDoc)
+
+      const summary = coord.residentRouter.reconcileStartup()
+      assert.equal(summary.requeued, 1)
+      assert.equal(summary.reconciled, 1)
+      assert.equal(summary.needsReconcile, 1)
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline && dispatched.length < 1) {
+        await new Promise(r => setTimeout(r, 20))
+      }
+      assert.deepEqual(dispatched, ['trg-async-empty'])
+      const appliedDoc = coord.domain.store.getDoc<PersistedRouterTriggerDoc>('router_trigger', 'trg-inprog-applied')
+      const emptyDoc = coord.domain.store.getDoc<PersistedRouterTriggerDoc>('router_trigger', 'trg-inprog-empty')
+      assert.equal(appliedDoc?.status, 'reconciled_after_restart')
+      assert.equal(emptyDoc?.status, 'needs_reconcile')
+      const outbox = coord.domain.store.listOutbox('pending').map(o => o.text)
+      assert.ok(outbox.some(t => t.includes('T-09') && t.includes('未重复派单')))
+      assert.ok(outbox.some(t => t.includes('已暂停自动重派')))
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('F2-3: foregroundRevision === 0 时未持有工单的窗口调用 POST /events local:T-xx 与 /t /sa-follow 被拒绝', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home-rev0') }),
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'rev0-sub',
+        workspace: repo,
+        message: 'owner task',
+        channel: { surface: 'codex-cli', clientSessionId: 'owner-win' },
+        tasks: [{ title: 'owner', mode: 'live_read', role: 'worker', instructions: 'read' }],
+      })
+      await coord.runDispatchTick()
+      assert.equal(coord.domain.store.foregroundRevision(ticket!.id), 0)
+
+      const evRes = await fetch(`http://127.0.0.1:${coord.port}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({
+          source: 'local',
+          thread: `local:${ticket!.id}`,
+          surface: 'codex-cli',
+          clientSessionId: 'other-win',
+          workspace: repo,
+          text: 'hijack',
+          human: true,
+        }),
+      })
+      assert.equal(evRes.status, 400)
+      const evData = await evRes.json() as { error?: string }
+      assert.match(evData.error ?? '', /不持有/)
+
+      const followT = await coord.residentRouter.handleTurn({
+        surface: 'codex-cli',
+        clientSessionId: 'other-win',
+        workspace: repo,
+        text: `/t ${ticket!.id} hijack`,
+      })
+      assert.equal(followT.route, 'fast_path')
+      assert.match(followT.reply, /不持有/)
+
+      const followSa = await coord.residentRouter.handleTurn({
+        surface: 'codex-cli',
+        clientSessionId: 'other-win',
+        workspace: repo,
+        text: `/sa-follow ${ticket!.id} hijack`,
+      })
+      assert.equal(followSa.route, 'fast_path')
+      assert.match(followSa.reply, /不持有/)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('F3: isScopedLocalWorktreeCommandAllowed 放行安全测试与本地提交，拦截高危与越界命令', async () => {
+  await withTempDir(async dir => {
+    const ws = join(dir, 'wt')
+    mkdirSync(join(ws, 'src'), { recursive: true })
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node --test verification/a.test.ts', ws, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('npm test', ws, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('npm run typecheck && npm run test', ws, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git status && git diff && git add src/index.ts && git commit -m "feat: ok"', ws, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git add . && git commit -m "ok"', ws, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node --test --test-name-pattern=basic verification/a.test.ts', ws, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git show HEAD:src/index.ts', ws, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git rev-parse --short HEAD', ws, 'write', 'local_only'), true)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git log -n 5 --oneline', ws, 'write', 'local_only'), true)
+
+    const outsideFile = join(dir, 'outside.txt')
+    writeFileSync(outsideFile, 'secret')
+    const escapeLink = join(ws, 'escape-link')
+    symlinkSync(outsideFile, escapeLink)
+
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git status', ws, 'live_read', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git push origin main', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('npm test && rm -rf src', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('npm test | cat', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git diff > out.txt', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node --test ../outside.test.ts', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git add /etc/passwd', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git commit -m "$(whoami)"', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node --test --import=data:text/javascript,process.exit(1) verification/a.test.ts', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('node --test --test-reporter=data:text/javascript,console.log(1) verification/a.test.ts', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('npm test -- --require=./evil.js', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git diff -O/dev/null', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git diff --relative=src', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git status -ccore.pager=id', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git show HEAD:escape-link', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git status\nrm -rf src', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git commit --amend -m "bad"', ws, 'write', 'local_only'), false)
+    assert.equal(isScopedLocalWorktreeCommandAllowed('git commit --no-verify -m "bad"', ws, 'write', 'local_only'), false)
+  })
+})
+
+test('F4: AGY App push-claim 归属校验/一次性消费/Hook 零模型渲染与 inbox 无截断展示', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const homeDir = join(dir, 'home-push')
+    const paths = resolvePaths({ homeDir })
+    let pushedText = ''
+    const mockLs = createServer((req, res) => {
+      let body = ''
+      req.setEncoding('utf8')
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json')
+        if (req.url?.includes('GetConversation')) {
+          res.end(JSON.stringify({ state: { runState: 'RUN_STATE_IDLE' } }))
+          return
+        }
+        if (req.url?.includes('SendUserCascadeMessage')) {
+          const parsed = JSON.parse(body || '{}') as { items?: Array<{ text?: string }> }
+          pushedText = parsed.items?.[0]?.text ?? ''
+          res.end('{}')
+          return
+        }
+        res.statusCode = 404
+        res.end('{}')
+      })
+    })
+    await new Promise<void>(resolveListen => mockLs.listen(0, '127.0.0.1', resolveListen))
+    const lsPort = (mockLs.address() as { port: number }).port
+    const lsAddr = `http://127.0.0.1:${lsPort}`
+
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+    })
+    await coord.start()
+    try {
+      await fetch(`http://127.0.0.1:${coord.port}/router/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({
+          surface: 'agy-app',
+          clientSessionId: 'conv-push-1',
+          workspace: repo,
+          status: 'idle',
+          lsEndpoint: { address: lsAddr, csrfToken: 'csrf-123' },
+        }),
+      })
+      const longText = `完整结果-${'A'.repeat(420)}-END`
+      coord.domain.store.enqueueOutbox({
+        id: 'ob-push-long',
+        channel: {
+          source: 'local:agy-app',
+          thread: 'conv-push-1',
+          address: { surface: 'agy-app', clientSessionId: 'conv-push-1', workspace: repo },
+        },
+        kind: 'reply',
+        text: longText,
+      }, true)
+      coord.drainOutbox()
+
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline && !pushedText) {
+        await new Promise(r => setTimeout(r, 20))
+      }
+      const match = /^\[后台回执\]\s+([a-f0-9]{12})$/.exec(pushedText)
+      assert.ok(match, `unexpected push text: ${pushedText}`)
+      const nonce = match[1]!
+
+      const wrongSessionRes = await fetch(`http://127.0.0.1:${coord.port}/router/push-claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({
+          nonce,
+          surface: 'agy-app',
+          clientSessionId: 'conv-other',
+          workspace: repo,
+        }),
+      })
+      assert.equal(wrongSessionRes.status, 403)
+
+      const hookOut = await runHook(
+        ['--host', 'agy', '--surface', 'agy-app', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'conv-push-1',
+          invocationNum: 0,
+          lastUserInput: pushedText,
+          workspacePaths: [repo],
+        },
+      )
+      assert.equal(hookOut.terminationBehavior, 'terminate')
+      const steps = hookOut.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }>
+      const md = steps?.[0]?.systemMessage?.metadata?.user_markdown ?? ''
+      assert.ok(md.includes(longText))
+
+      const replayRes = await fetch(`http://127.0.0.1:${coord.port}/router/push-claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+        body: JSON.stringify({
+          nonce,
+          surface: 'agy-app',
+          clientSessionId: 'conv-push-1',
+          workspace: repo,
+        }),
+      })
+      assert.equal(replayRes.status, 404)
+      assert.equal(coord.domain.store.listOutbox('pending').length, 0)
+
+      let turnStartCalled = false
+      let displayed = ''
+      const displayFn = codexInboxDisplay({
+        async request(method) {
+          if (method === 'turn/start') {
+            turnStartCalled = true
+            throw new Error('should not call turn/start')
+          }
+          return {
+            thread: { id: 'thr-no-turn', cwd: repo, status: { type: 'idle' }, turns: [] },
+          } as never
+        },
+        async waitForCompletion() {},
+      }, 'thr-no-turn', repo, {
+        onDisplay: text => { displayed = text },
+      })
+      const proof = await displayFn([{ id: 'ob-long', ticketId: 'T-77', title: '长结果测试', kind: 'reply', text: longText }])
+      assert.equal(turnStartCalled, false)
+      assert.equal(proof.kind, 'stdout_sink')
+      assert.ok(displayed.includes(longText))
+      assert.ok(formatInboxReceiptLines([{ id: 'ob-long', ticketId: 'T-77', title: '长结果测试', kind: 'reply', text: longText }]).includes(longText))
+
+      coord.domain.store.enqueueOutbox({
+        id: 'ob-cli-full',
+        channel: {
+          source: 'local:agy-cli',
+          thread: 'win-agy-cli-full',
+          address: { surface: 'agy-cli', clientSessionId: 'win-agy-cli-full', workspace: repo },
+        },
+        kind: 'reply',
+        text: longText,
+      }, true)
+      const { stdout } = await execFileAsync(resolve('bin/super-agent.mjs'), [
+        'inbox',
+        '--surface', 'agy-cli',
+        '--session', 'win-agy-cli-full',
+        '--workspace', repo,
+        '--once',
+        '--home', homeDir,
+      ], { timeout: 5000 })
+      assert.ok(stdout.includes(longText))
+    } finally {
+      await coord.stop()
+      await new Promise<void>(resolveClose => mockLs.close(() => resolveClose()))
+    }
+  })
+})
+
+test('V1: 旧会话 sessionToken 在硬超时与新会话建立后调用 /mcp 被 401 拒绝', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const tokensFile = join(dir, 'tokens.json')
+    const fakeAgy = join(dir, 'fake-agy-token-rotate.mjs')
+    writeFileSync(fakeAgy, `#!/usr/bin/env node
+import fs from 'node:fs'
+import readline from 'node:readline'
+const tokensFile = ${JSON.stringify(tokensFile)}
+const tokens = fs.existsSync(tokensFile) ? JSON.parse(fs.readFileSync(tokensFile, 'utf8')) : []
+const attempt = tokens.length + 1
+const write = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const rl = readline.createInterface({ input: process.stdin })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') write({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } })
+  else if (m.method === 'session/new') {
+    const hdr = m.params.mcpServers[0].headers.find(h => h.name === 'x-super-agent-resident-router-token')?.value || ''
+    tokens.push(hdr)
+    fs.writeFileSync(tokensFile, JSON.stringify(tokens))
+    write({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'sess-tok-' + attempt, models: { currentModelId: 'gemini-4-hydrogen-low' } } })
+  } else if (m.method === 'session/set_model') {
+    write({ jsonrpc: '2.0', id: m.id, result: {} })
+  } else if (m.method === 'session/prompt') {
+    if (attempt === 1) return
+    write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'ok-2' } } } })
+    write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`, { mode: 0o755 })
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home-tok') }),
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      settings: makeRouterSettings('gemini-4-hydrogen-low'),
+      residentRouterAgyBin: fakeAgy,
+      residentRouterSoftTimeoutMs: 5_000,
+      residentRouterHardTimeoutMs: 250,
+    })
+    await coord.start()
+    try {
+      const r1 = await coord.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w-tok', workspace: repo, text: 'hang-1' })
+      assert.match(r1.reply, /RPC 超时/)
+      const r2 = await coord.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w-tok', workspace: repo, text: 'ok-2' })
+      assert.equal(r2.reply, 'ok-2')
+      const tokens = JSON.parse(readFileSync(tokensFile, 'utf8')) as string[]
+      assert.equal(tokens.length, 2)
+      assert.notEqual(tokens[0], tokens[1])
+      const staleRes = await fetch(`http://127.0.0.1:${coord.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-super-agent-resident-router-token': tokens[0]! },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'sa_status', arguments: {} } }),
+      })
+      assert.equal(staleRes.status, 401)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('V2: 多工单 sa_submit 与写模式 sa_memory 计入 appliedOps，且终态/对账/部分失败重放 triggerId 不重派', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    let calls = 0
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(dir, 'home-ops') }),
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      residentRouterHandler: async input => {
+        calls += 1
+        const submitRes = await input.callTool('sa_submit', {
+          opId: `op-multi-${calls}`,
+          message: '两项任务',
+          tasks: [
+            { title: '任务A', mode: 'live_read', role: 'worker', instructions: 'read A' },
+            { title: '任务B', mode: 'live_read', role: 'worker', instructions: 'read B' },
+          ],
+        }) as { structuredContent?: { tickets?: Array<{ id?: string }> } }
+        const firstTicketId = submitRes.structuredContent?.tickets?.[0]?.id
+        assert.ok(firstTicketId)
+        await input.callTool('sa_memory', {
+          action: 'record',
+          scope: 'project',
+          topic: 'decision-1',
+          opId: `op-mem-${calls}`,
+          sourceRef: firstTicketId,
+          text: '保留兼容口径',
+        })
+        return { reply: `done-${calls}` }
+      },
+    })
+    await coord.start()
+    try {
+      await coord.residentRouter.handleTurn({ surface: 'agy-app', clientSessionId: 'w-ops', workspace: repo, text: '执行', triggerId: 'trg-ops-1' })
+      const doc = coord.domain.store.getDoc<PersistedRouterTriggerDoc>('router_trigger', 'trg-ops-1')
+      assert.equal(doc?.status, 'completed_router')
+      const submitOp = doc?.appliedOps?.find(op => op.toolName === 'sa_submit')
+      const memOp = doc?.appliedOps?.find(op => op.toolName === 'sa_memory')
+      assert.ok(submitOp?.ticketIds && submitOp.ticketIds.length === 2)
+      assert.ok(memOp)
+
+      const envelope = { kind: 'window' as const, surface: 'agy-app' as const, clientSessionId: 'w-ops', workspace: repo, workspaces: [repo] }
+      for (const [id, status, appliedOps] of [
+        ['trg-dedup-rec', 'reconciled_after_restart', [{ toolName: 'sa_submit', ticketId: 'T-1', recordedAt: new Date().toISOString() }]],
+        ['trg-dedup-nr', 'needs_reconcile', []],
+        ['trg-dedup-fail', 'failed_router', [{ toolName: 'sa_submit', ticketId: 'T-2', recordedAt: new Date().toISOString() }]],
+      ] as const) {
+        coord.domain.store.saveDoc('router_trigger', id, {
+          triggerId: id,
+          envelopeKey: `window:agy-app\0w-ops\0${repo}`,
+          envelope,
+          text: '重放',
+          status,
+          appliedOps,
+          updatedAt: new Date().toISOString(),
+        } satisfies PersistedRouterTriggerDoc)
+        await coord.residentRouter.handleTurn({ surface: 'agy-app', clientSessionId: 'w-ops', workspace: repo, text: '重放', triggerId: id })
+      }
+      assert.equal(calls, 1)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('V3: pendingPushClaims TTL 不超过 OutboxRelay ackTimeoutMs(30s) 且薄包装器未返回 sessionId 不锁随机 UUID', async () => {
+  const httpSource = readFileSync(resolve('src/http-mcp.ts'), 'utf8')
+  const ttlMatch = /pendingPushClaims\.set\(nonce,[\s\S]*?expiresAt:\s*Date\.now\(\)\s*\+\s*([\d_]+)/.exec(httpSource)
+  assert.ok(ttlMatch)
+  const ttlMs = Number(ttlMatch[1]!.replace(/_/g, ''))
+  assert.ok(ttlMs > 0 && ttlMs <= 30_000)
+
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    const homeDir = join(dir, 'home-wrap')
+    mkdirSync(repo, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    const argvLog = join(dir, 'agy-argv.jsonl')
+    const fakeAgy = join(dir, 'fake-agy-wrap.mjs')
+    writeFileSync(fakeAgy, `#!/usr/bin/env node
+import fs from 'node:fs'
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + '\\n')
+process.stdout.write(JSON.stringify({ response: 'hello-no-id' }) + '\\n')
+`, { mode: 0o755 })
+
+    const runWrapperCase = async (closeMode: 'exit_command' | 'stdin_eof', argvFile: string) => {
+      const child = spawn(process.execPath, [resolve('bin/super-agent.mjs'), 'agy', '--workspace', repo, '--home', homeDir], {
+        env: { ...process.env, SA_AGY_BIN: fakeAgy },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      let stderr = ''
+      child.stdout.resume()
+      child.stderr.setEncoding('utf8')
+      child.stderr.on('data', chunk => { stderr += String(chunk) })
+      const closed = new Promise<number | null>((resolveClose, rejectClose) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL')
+          rejectClose(new Error(`super-agent agy (${closeMode}) 退出超时: ${stderr}`))
+        }, 10_000)
+        child.once('error', err => {
+          clearTimeout(timer)
+          rejectClose(err)
+        })
+        child.once('close', code => {
+          clearTimeout(timer)
+          resolveClose(code)
+        })
+      })
+      child.stdin.write('first\n')
+      await new Promise(r => setTimeout(r, 250))
+      child.stdin.write('second\n')
+      await new Promise(r => setTimeout(r, 250))
+      if (closeMode === 'exit_command') {
+        child.stdin.write('/exit\n')
+      } else {
+        child.stdin.end()
+      }
+      const code = await closed
+      assert.equal(code, 0, stderr)
+      const calls = readFileSync(argvFile, 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[])
+      assert.equal(calls.length, 2)
+      assert.equal(calls[0]!.includes('--conversation'), false)
+      assert.equal(calls[1]!.includes('--conversation'), false)
+      assert.equal(existsSync(join(homeDir, 'cli-sessions.json')), false)
+    }
+
+    await runWrapperCase('exit_command', argvLog)
+    rmSync(argvLog, { force: true })
+    await runWrapperCase('stdin_eof', argvLog)
+  })
+})

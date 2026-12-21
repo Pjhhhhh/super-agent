@@ -182,7 +182,7 @@ test('独立 CLI 经前台专用 socket 只向匹配的空闲 Codex 线程投递
   await new Promise<void>((resolve, reject) => server.once('error', reject).listen(socket, resolve))
   const ticket = await submit()
   await complete(ticket.id)
-  const display = (path = socket) => cli('inbox', 'A', '--once', '--codex-socket', path)
+  const display = (path = socket) => cli('inbox', 'A', '--once', '--codex-socket', path, '--allow-model-turn')
   await assert.rejects(display(`${tmpdir()}/./${socketName}`), /绝对实际路径/)
   await assert.rejects(display(), /尚未空闲/)
   assert.equal(starts, 0)

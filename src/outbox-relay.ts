@@ -128,6 +128,10 @@ export class OutboxRelay {
     this.attempts.delete(ackId)
   }
 
+  releaseAttempts(ackIds: readonly string[], error?: string): void {
+    for (const ackId of ackIds) this.release(ackId, error)
+  }
+
   releaseTransferred(ids: readonly string[]): void {
     if (!ids.length) return
     const transferred = new Set(ids)
@@ -377,6 +381,7 @@ export class OutboxRelay {
       readonly allowedTicketIds?: ReadonlySet<string>
       readonly requireOwnedTicket?: boolean
       readonly titleByTicketId?: ReadonlyMap<string, string>
+      readonly untruncated?: boolean
     },
   ): HeartbeatOutboxItem[] {
     if (!workspace) return []
@@ -416,7 +421,7 @@ export class OutboxRelay {
           ticketId,
           ...(title ? { title } : {}),
           workspace: normalizedWorkspace,
-          text: truncateText(item.text, 260),
+          text: options?.untruncated ? item.text : truncateText(item.text, 260),
         }
       })
     }
@@ -435,7 +440,13 @@ export class OutboxRelay {
       itemRefs,
       kind: 'reply',
       ticketId: null,
-      text: truncateText(formatCoalescedOutboxText(items, idByCoreId), 360) + ' (可用 sa_read outbox:<id> 逐项找回原文)',
+      text: options?.untruncated
+        ? items.map(m => {
+            const ticketId = m.ticketId ? (idByCoreId.get(m.ticketId) ?? m.ticketId) : null
+            const title = ticketId ? (options?.titleByTicketId?.get(ticketId) ?? this.options.store.getTicketIndex(ticketId)?.title ?? null) : null
+            return `- ${ticketId ? `[${ticketId}] ` : ''}${title ? `${title}: ` : ''}${m.text}`
+          }).join('\n')
+        : truncateText(formatCoalescedOutboxText(items, idByCoreId), 360) + ' (可用 sa_read outbox:<id> 逐项找回原文)',
     }]
   }
 

@@ -4,7 +4,13 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import WebSocket from 'ws'
 import { codexInboxDisplay, type CodexForeground } from './inbox.ts'
 
-export function socketDisplay(socketPath: string, threadId: string, workspace: string, signal: AbortSignal) {
+export function socketDisplay(
+  socketPath: string,
+  threadId: string,
+  workspace: string,
+  signal: AbortSignal,
+  options?: { readonly allowModelTurn?: boolean },
+) {
   if (!isAbsolute(socketPath) || realpathSync(socketPath) !== socketPath || socketPath.includes(':')) {
     throw new Error('请使用前台专用 Unix socket 的绝对实际路径')
   }
@@ -64,8 +70,8 @@ export function socketDisplay(socketPath: string, threadId: string, workspace: s
           }
           throw new Error('回报等待已结束')
         },
-      }, threadId, workspace)
-      await display(items)
+      }, threadId, workspace, options)
+      return await display(items)
     } finally {
       lifetime.removeEventListener('abort', close)
       ws.close()

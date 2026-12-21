@@ -217,7 +217,7 @@ test('本机 Codex 原生协议：空闲起轮、忙时追加与中断、同线�
         event.method === 'turn/completed' && event.params?.threadId === thread && event.params.turn?.id === turnId)
       assert.equal(reported.params?.turn?.status, 'completed')
     },
-  }, threadId, cwd)
+  }, threadId, cwd, { allowModelTurn: true })
   const receipt = domain.store.listOutbox('pending').find(o => o.text === 'completed after restart')!
   assert.ok(receipt)
   const watch = () => listenInbox({ surface: 'codex-cli', clientSessionId: threadId, workspace: cwd,

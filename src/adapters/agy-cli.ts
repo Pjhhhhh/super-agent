@@ -24,7 +24,7 @@ import {
   type WorkerInput,
 } from '../contracts.ts'
 import { evaluateHostInputHistory } from '../input-evidence.ts'
-import type { SuperAgentPaths } from '../paths.ts'
+import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from '../paths.ts'
 import { readAgyTranscriptUsage } from './agy-transcript.ts'
 
 export const DEFAULT_AGY_CLI_ARGS = [
@@ -106,6 +106,7 @@ interface ManagedAgyCliSession {
   quotaReported: boolean
   requestedModel: string | null
   confirmedModel: string | null
+  modelApplied: boolean
   modelConfirmed: boolean
   reasoningApplied: boolean
   lastStopReason: string | null
@@ -404,6 +405,309 @@ function resolveAgyAvailableModelId(requested: string, modelsObj: Record<string,
   return requested
 }
 
+function splitAndTokens(commandLine: string): string[][] | null {
+  if (/[\n\r\0`$|;<>]/.test(commandLine)) return null
+  const segments: string[][] = []
+  let current: string[] = []
+  let token = ''
+  let inToken = false
+  let quote: "'" | '"' | null = null
+  for (let i = 0; i < commandLine.length; i++) {
+    const ch = commandLine[i]!
+    if (quote) {
+      if (ch === quote) {
+        quote = null
+      } else if (quote === '"' && ch === '\\' && i + 1 < commandLine.length) {
+        token += commandLine[++i]!
+      } else {
+        token += ch
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      inToken = true
+      continue
+    }
+    if (ch === '\\') return null
+    if (ch === '&') {
+      if (commandLine[i + 1] !== '&') return null
+      if (inToken) {
+        current.push(token)
+        token = ''
+        inToken = false
+      }
+      if (current.length === 0) return null
+      segments.push(current)
+      current = []
+      i++
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        current.push(token)
+        token = ''
+        inToken = false
+      }
+      continue
+    }
+    if (ch === '(' || ch === ')' || ch === '{' || ch === '}') return null
+    token += ch
+    inToken = true
+  }
+  if (quote) return null
+  if (inToken) current.push(token)
+  if (current.length === 0) return null
+  segments.push(current)
+  return segments
+}
+
+const ALLOWED_NODE_TEST_EXT = /\.(?:js|mjs|cjs|ts|mts)$/i
+const ALLOWED_GIT_DELIVERY_MODES = new Set<GitDeliveryMode>(['local_only', 'push_pr', 'auto_merge_authorized'])
+const SAFE_GIT_REV_PATTERN = /^[A-Za-z0-9._^~/-]+$/
+const SAFE_TEST_NAME_PATTERN = /^[A-Za-z0-9_.,:+\-*()[\]\s\u4e00-\u9fa5]+$/
+
+function isTokenSafeInsideWorkspace(rawArg: string, workspaceDir: string): boolean {
+  if (!rawArg || rawArg.includes('..') || rawArg.startsWith('~') || rawArg.includes('\0')) return false
+  if (rawArg === '.' || rawArg === './') return true
+  const resolvedWs = resolvePath(workspaceDir)
+  let realWs = resolvedWs
+  try { realWs = realpathSync(resolvedWs) } catch {}
+  const target = isAbsolute(rawArg) ? resolvePath(rawArg) : resolvePath(resolvedWs, rawArg)
+  let realTarget = target
+  const missing: string[] = []
+  let cursor = target
+  while (true) {
+    try {
+      const resolvedCursor = realpathSync(cursor)
+      realTarget = missing.length > 0 ? join(resolvedCursor, ...missing.reverse()) : resolvedCursor
+      break
+    } catch {
+      const parent = dirname(cursor)
+      if (parent === cursor) break
+      missing.push(basename(cursor))
+      cursor = parent
+    }
+  }
+  return realTarget === realWs || realTarget.startsWith(realWs + sep)
+}
+
+function isRelativeSafeWorkspacePath(rawArg: string, workspaceDir: string): boolean {
+  if (!rawArg || rawArg.startsWith('/') || rawArg.startsWith('~') || rawArg.includes('..') || rawArg.includes('\0')) {
+    return false
+  }
+  return isTokenSafeInsideWorkspace(rawArg, workspaceDir)
+}
+
+function isSafeGitRev(rawRev: string): boolean {
+  if (!rawRev || rawRev.startsWith('-') || rawRev.startsWith('/') || rawRev.includes('..')) return false
+  return SAFE_GIT_REV_PATTERN.test(rawRev)
+}
+
+function isAllowedTestNamePattern(pattern: string): boolean {
+  if (!pattern || /(?:data:|file:)/i.test(pattern)) return false
+  return SAFE_TEST_NAME_PATTERN.test(pattern)
+}
+
+function isAllowedNodeTestArg(rawArg: string, workspaceDir: string): boolean {
+  if (!isTokenSafeInsideWorkspace(rawArg, workspaceDir)) return false
+  if (ALLOWED_NODE_TEST_EXT.test(rawArg)) return true
+  const resolvedTarget = isAbsolute(rawArg) ? resolvePath(rawArg) : resolvePath(workspaceDir, rawArg)
+  try {
+    return statSync(resolvedTarget).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boolean {
+  const sub = args[0] ?? ''
+  const rest = args.slice(1)
+  if (sub === 'status') {
+    let sawDoubleDash = false
+    for (const arg of rest) {
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
+        continue
+      }
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (
+          arg === '-s'
+          || arg === '--short'
+          || arg === '-b'
+          || arg === '--branch'
+          || arg === '--porcelain'
+          || arg === '--untracked-files=all'
+          || arg === '--untracked-files=normal'
+          || arg === '--untracked-files=no'
+        ) {
+          continue
+        }
+        return false
+      }
+      if (!isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+    }
+    return true
+  }
+  if (sub === 'diff') {
+    let sawDoubleDash = false
+    for (const arg of rest) {
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
+        continue
+      }
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (
+          arg === '--stat'
+          || arg === '--name-only'
+          || arg === '--name-status'
+          || arg === '--cached'
+          || arg === '--staged'
+          || arg === '--numstat'
+          || arg === '--check'
+        ) {
+          continue
+        }
+        return false
+      }
+      if (!sawDoubleDash && !arg.includes('/') && !arg.includes(':') && isSafeGitRev(arg)) {
+        continue
+      }
+      if (!isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+    }
+    return true
+  }
+  if (sub === 'log') {
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i]!
+      if (
+        arg === '--oneline'
+        || arg === '--stat'
+        || arg === '--name-only'
+        || arg === '--name-status'
+        || arg === '--decorate'
+        || arg === '--no-merges'
+        || /^-[1-9]\d*$/.test(arg)
+      ) {
+        continue
+      }
+      if (arg === '-n') {
+        const next = rest[i + 1] ?? ''
+        if (!/^[1-9]\d*$/.test(next)) return false
+        i++
+        continue
+      }
+      return false
+    }
+    return true
+  }
+  if (sub === 'show') {
+    let targetCount = 0
+    for (const arg of rest) {
+      if (arg === '--stat' || arg === '--name-only' || arg === '--name-status') continue
+      if (arg.startsWith('-')) return false
+      targetCount += 1
+      if (targetCount > 1) return false
+      const colonIdx = arg.indexOf(':')
+      if (colonIdx >= 0) {
+        const revPart = arg.slice(0, colonIdx)
+        const pathPart = arg.slice(colonIdx + 1)
+        if (!isSafeGitRev(revPart) || !isRelativeSafeWorkspacePath(pathPart, workspaceDir)) return false
+      } else if (!isSafeGitRev(arg)) {
+        return false
+      }
+    }
+    return true
+  }
+  if (sub === 'rev-parse') {
+    if (rest.length === 0) return false
+    for (const arg of rest) {
+      if (
+        arg === '--short'
+        || arg === '--verify'
+        || arg === '--abbrev-ref'
+        || arg === '--show-toplevel'
+        || arg === 'HEAD'
+      ) {
+        continue
+      }
+      return false
+    }
+    return true
+  }
+  if (sub === 'add') {
+    if (rest.length === 0) return false
+    let sawDoubleDash = false
+    for (const arg of rest) {
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
+        continue
+      }
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (arg === '-u' || arg === '-A') continue
+        return false
+      }
+      if (!isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+    }
+    return true
+  }
+  if (sub === 'commit') {
+    return rest.length === 2 && rest[0] === '-m' && rest[1]!.length > 0
+  }
+  return false
+}
+
+export function isScopedLocalWorktreeCommandAllowed(
+  commandLine: string,
+  workspaceDir: string,
+  accessMode: AccessMode,
+  gitDeliveryMode?: GitDeliveryMode,
+): boolean {
+  if (accessMode !== 'write' || !workspaceDir || isNoWorkspace(workspaceDir)) return false
+  if (gitDeliveryMode !== undefined && !ALLOWED_GIT_DELIVERY_MODES.has(gitDeliveryMode)) return false
+  if (/[\n\r\0]/.test(commandLine)) return false
+  const trimmed = commandLine.trim()
+  if (!trimmed) return false
+  const segments = splitAndTokens(trimmed)
+  if (!segments || segments.length === 0) return false
+  for (const tokens of segments) {
+    const cmd = tokens[0] ?? ''
+    const rest = tokens.slice(1)
+    if (cmd === 'npm') {
+      const isExactTest = rest.length === 1 && rest[0] === 'test'
+      const isExactRun = rest.length === 2 && rest[0] === 'run' && (rest[1] === 'test' || rest[1] === 'typecheck')
+      if (!isExactTest && !isExactRun) return false
+      continue
+    }
+    if (cmd === 'node') {
+      if (rest.length < 1 || rest[0] !== '--test') return false
+      for (let i = 1; i < rest.length; i++) {
+        const arg = rest[i]!
+        if (arg === '--test-only') continue
+        if (arg.startsWith('--test-name-pattern=')) {
+          if (!isAllowedTestNamePattern(arg.slice('--test-name-pattern='.length))) return false
+          continue
+        }
+        if (arg === '--test-name-pattern') {
+          const pattern = rest[i + 1] ?? ''
+          if (!isAllowedTestNamePattern(pattern)) return false
+          i++
+          continue
+        }
+        if (arg.startsWith('-')) return false
+        if (!isAllowedNodeTestArg(arg, workspaceDir)) return false
+      }
+      continue
+    }
+    if (cmd === 'git') {
+      if (!isAllowedGitSegment(rest, workspaceDir)) return false
+      continue
+    }
+    return false
+  }
+  return true
+}
+
 export function isReadOnlyPermissionAllowed(params: Record<string, unknown>): boolean {
   const toolCall = asRecord(params.toolCall)
   const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
@@ -435,6 +739,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private readonly sessions = new Map<string, ManagedAgyCliSession>()
   private readonly agyBin: string
   private readonly baseArgs: readonly string[]
+  private readonly usesDefaultBaseArgs: boolean
+  private readonly explicitTranscriptBrainDir: boolean
   private readonly handshakeTimeoutMs: number
   private readonly cancelGraceMs: number
   private readonly stopGraceMs: number
@@ -451,6 +757,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   constructor(private readonly options: AgyCliAdapterOptions) {
     this.agyBin = options.agyBin ?? 'agy'
+    this.usesDefaultBaseArgs = !options.baseArgs
     this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_AGY_CLI_ARGS]
     validateRelativeDirFlags(this.baseArgs)
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
@@ -458,6 +765,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.stopGraceMs = options.stopGraceMs ?? 4_000
     this.idleKeepAliveMs = options.idleKeepAliveMs ?? 90_000
     this.effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
+    this.explicitTranscriptBrainDir = Boolean(options.transcriptBrainDir?.trim())
     this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(this.effectiveHome, '.gemini', 'antigravity-cli', 'brain')
     this.verifyingCheck = options.isTicketVerifying
     this.attentionBridge = options.attentionBridge
@@ -741,9 +1049,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           .map(v => v.trim())
         const rawPath = writePathCandidates[0] ?? ''
         const isExecCommand = /(exec|shell|bash|command|terminal)/i.test(`${kind} ${combinedLabel}`)
+        const cmdLine = firstNonEmptyString(rawInput.CommandLine, rawInput.command, rawInput.cmd)
         const isPatchTool = /(?:^|[^a-z0-9_])apply_patch(?:[^a-z0-9_]|$)/i.test(combinedLabel)
         const isKnownWriteTool = /(?:^|[^a-z0-9_])(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file)(?:[^a-z0-9_]|$)/i.test(combinedLabel)
         if (
+          isExecCommand
+          && cmdLine
+          && isScopedLocalWorktreeCommandAllowed(
+            cmdLine,
+            session.ctx.workspaceDir,
+            session.ctx.accessMode,
+            session.ctx.gitDeliveryMode ?? 'local_only',
+          )
+        ) {
+          allow = true
+        } else if (
           !isExecCommand
           && !isPatchTool
           && (kind === 'edit' || kind === 'write' || isKnownWriteTool)
@@ -803,18 +1123,34 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
+  private resolveSpawnArgs(): string[] {
+    if (!this.usesDefaultBaseArgs) return [...this.baseArgs]
+    const isolatedGeminiDir = ensureIsolatedAgyGeminiDir(this.options.paths.homeDir)
+    return ['acp', '--stdio', '--gemini-dir', isolatedGeminiDir, '--app-data-dir', 'antigravity-cli']
+  }
+
+  private resolveBrainDirCandidates(): string[] {
+    if (this.explicitTranscriptBrainDir) return [this.transcriptBrainDir]
+    const isolatedBrain = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
+    return isolatedBrain === this.transcriptBrainDir
+      ? [this.transcriptBrainDir]
+      : [isolatedBrain, this.transcriptBrainDir]
+  }
+
   private syncTranscriptUsage(assignmentId: string, generation: number, hostSessionId: string): boolean {
     const session = this.sessions.get(assignmentId)
     if (session?.protocolUsageReported) return true
     if (!hostSessionId) return false
-    const usage = readAgyTranscriptUsage({
-      brainDir: this.transcriptBrainDir,
-      conversationId: hostSessionId,
-      source: 'agy-cli',
-    })
-    if (usage) {
-      this.onTokenUsage?.(assignmentId, generation, usage)
-      return true
+    for (const brainDir of this.resolveBrainDirCandidates()) {
+      const usage = readAgyTranscriptUsage({
+        brainDir,
+        conversationId: hostSessionId,
+        source: 'agy-cli',
+      })
+      if (usage) {
+        this.onTokenUsage?.(assignmentId, generation, usage)
+        return true
+      }
     }
     return false
   }
@@ -943,6 +1279,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   ): Promise<{
     readonly requestedModel: string | null
     readonly confirmedModel: string | null
+    readonly modelApplied: boolean
     readonly modelConfirmed: boolean
     readonly modelMismatch: boolean
     readonly requestedReasoningEffort: ReasoningEffort | null
@@ -959,6 +1296,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       ? resolveAgyAvailableModelId(requestedModelId, newSessionMeta?.modelsObj ?? {})
       : null
     let confirmedModel: string | null = null
+    let modelApplied = !modelId
     let modelConfirmed = false
     let modelMismatch = false
     const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
@@ -973,15 +1311,18 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       const returned = firstNonEmptyString(res.modelId, res.model)
       if (!returned) {
         confirmedModel = null
+        modelApplied = true
         modelConfirmed = false
         modelMismatch = false
         return
       }
       confirmedModel = returned
       if (returned === modelId) {
+        modelApplied = true
         modelConfirmed = true
         modelMismatch = false
       } else {
+        modelApplied = false
         modelConfirmed = false
         modelMismatch = true
         warnings.push(`${methodName} 返回模型 ${returned} 与请求 ${modelId} 不一致`)
@@ -1050,11 +1391,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
     session.requestedModel = requestedModelId
     session.confirmedModel = confirmedModel
+    session.modelApplied = modelApplied
     session.modelConfirmed = modelConfirmed
     session.reasoningApplied = reasoningApplied
     return {
       requestedModel: requestedModelId,
       confirmedModel,
+      modelApplied,
       modelConfirmed,
       modelMismatch,
       requestedReasoningEffort,
@@ -1209,7 +1552,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.closed) throw new Error('AgyCliAdapter 已关闭')
-      const child = spawn(this.agyBin, [...this.baseArgs], {
+      const child = spawn(this.agyBin, this.resolveSpawnArgs(), {
         cwd: effectiveCwd,
         detached: true,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1236,6 +1579,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         quotaReported: false,
         requestedModel: typeof roleModel.model === 'string' && roleModel.model.trim() ? roleModel.model.trim() : null,
         confirmedModel: null,
+        modelApplied: false,
         modelConfirmed: false,
         reasoningApplied: !roleModel.reasoningEffort,
         lastStopReason: null,
@@ -1477,8 +1821,11 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
       return null
     }
-    const transcriptPath = join(this.transcriptBrainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
-    return existsSync(transcriptPath) ? transcriptPath : null
+    for (const brainDir of this.resolveBrainDirCandidates()) {
+      const transcriptPath = join(brainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
+      if (existsSync(transcriptPath)) return transcriptPath
+    }
+    return null
   }
 
   checkInputInHistory(
@@ -1672,7 +2019,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const env: NodeJS.ProcessEnv = { ...process.env }
     stripInheritedHostEnv(env)
     env.HOME = this.effectiveHome
-    const child = spawn(this.agyBin, [...this.baseArgs], {
+    const child = spawn(this.agyBin, this.resolveSpawnArgs(), {
       cwd: process.cwd(),
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1710,6 +2057,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       quotaReported: false,
       requestedModel: handle.requestedModel ?? null,
       confirmedModel: handle.confirmedModel ?? null,
+      modelApplied: handle.modelConfirmed ?? false,
       modelConfirmed: handle.modelConfirmed ?? false,
       reasoningApplied: true,
       lastStopReason: null,

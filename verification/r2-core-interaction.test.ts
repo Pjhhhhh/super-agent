@@ -546,7 +546,7 @@ test('R2-1 (T28): 完整表达链路按工作目标沟通、安全标题归一�
           return { turn: { id: 'turn-done' } } as any
         },
         async waitForCompletion() {},
-      }, 'thr-r2', realWs)
+      }, 'thr-r2', realWs, { allowModelTurn: true })
       const proof = await deliverCodex([{
         id: 'ob-1',
         ticketId: t1!.id,

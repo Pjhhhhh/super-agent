@@ -257,6 +257,7 @@ export interface LaunchContext {
   readonly launchAttemptId: string
   readonly role: AgentRole
   readonly accessMode: AccessMode
+  readonly gitDeliveryMode?: GitDeliveryMode
   readonly repoCommonDir: string
   readonly workspaceDir: string
   readonly instructions: string
@@ -928,10 +929,34 @@ export function parseTokenUsage(
 
   const totalRaw = readTokenCounter(obj, 'totalTokens', 'total_tokens', 'total')
   const inputRaw = readTokenCounter(obj, 'inputTokens', 'input_tokens', 'promptTokens', 'prompt_tokens')
-  const cachedRaw = readTokenCounter(obj, 'cachedInputTokens', 'cached_input_tokens', 'cacheReadInputTokens', 'cache_read_input_tokens')
-  const cacheWriteRaw = readTokenCounter(obj, 'cacheWriteInputTokens', 'cache_write_input_tokens', 'cacheCreationInputTokens', 'cache_creation_input_tokens')
+  const cachedRaw = readTokenCounter(
+    obj,
+    'cachedInputTokens',
+    'cached_input_tokens',
+    'cacheReadInputTokens',
+    'cache_read_input_tokens',
+    'cacheReadTokens',
+    'cache_read_tokens',
+  )
+  const cacheWriteRaw = readTokenCounter(
+    obj,
+    'cacheWriteInputTokens',
+    'cache_write_input_tokens',
+    'cacheCreationInputTokens',
+    'cache_creation_input_tokens',
+    'cacheWriteTokens',
+    'cache_write_tokens',
+  )
   const outputRaw = readTokenCounter(obj, 'outputTokens', 'output_tokens', 'completionTokens', 'completion_tokens')
-  const reasoningRaw = readTokenCounter(obj, 'reasoningOutputTokens', 'reasoning_output_tokens', 'reasoningTokens', 'reasoning_tokens')
+  const reasoningRaw = readTokenCounter(
+    obj,
+    'reasoningOutputTokens',
+    'reasoning_output_tokens',
+    'reasoningTokens',
+    'reasoning_tokens',
+    'thinkingTokens',
+    'thinking_tokens',
+  )
 
   if (
     totalRaw === undefined
@@ -944,11 +969,19 @@ export function parseTokenUsage(
     return null
   }
 
-  const inputTokens = inputRaw ?? 0
+  const rawInput = inputRaw ?? 0
   const cachedInputTokens = cachedRaw ?? 0
   const cacheWriteInputTokens = cacheWriteRaw ?? 0
   const outputTokens = outputRaw ?? 0
   const reasoningOutputTokens = reasoningRaw ?? 0
+  const isNonOverlappingAgy = totalRaw !== undefined
+    && source !== 'codex-app-server'
+    && source !== 'codex-rollout'
+    && cachedInputTokens + cacheWriteInputTokens > 0
+    && rawInput + cachedInputTokens + cacheWriteInputTokens + outputTokens + reasoningOutputTokens === totalRaw
+  const inputTokens = isNonOverlappingAgy
+    ? rawInput + cachedInputTokens + cacheWriteInputTokens
+    : rawInput
   const totalTokens = totalRaw ?? (inputTokens + outputTokens)
   const contextWindow = readTokenCounter(root, 'modelContextWindow', 'model_context_window', 'contextWindow', 'context_window')
     ?? readTokenCounter(obj, 'modelContextWindow', 'model_context_window')

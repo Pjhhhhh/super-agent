@@ -1231,7 +1231,6 @@ rl.on('line', line => {
   } else if (m.method === 'session/new') {
     const models = scenario === 'reuse_reapply'
       ? {
-          currentModelId: 'heavy-pro',
           availableModels: [
             { modelId: 'heavy-pro', name: 'Heavy Pro' },
             { modelId: 'gemini-4-hydrogen-low', name: 'Hydrogen Low' },

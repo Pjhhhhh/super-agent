@@ -400,6 +400,85 @@ function readLiveDaemon(homeDir) {
   }
 }
 
+function readEnvAgyAppLsEndpoint(surface) {
+  if (surface !== 'agy-app') return null
+  const address = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
+  if (!address || !csrfToken) return null
+  try {
+    const u = new URL(/^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(address) ? address : `http://${address}`)
+    const h = u.hostname.toLowerCase()
+    if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h)) return null
+    return {
+      address: `${u.origin}${u.pathname.replace(/\/+$/, '')}`,
+      csrfToken,
+    }
+  } catch {
+    return null
+  }
+}
+
+function computeStableTriggerId(surface, sessionId, input, promptText, transcriptPath) {
+  const hostTurnId = [
+    input.turn_id,
+    input.turnId,
+    input.request_id,
+    input.requestId,
+    input.message_id,
+    input.messageId,
+  ].find(v => typeof v === 'string' && v.trim())
+  if (hostTurnId) {
+    const digest = createHash('sha256')
+      .update(`${surface}\0${sessionId}\0turn\0${String(hostTurnId).trim()}\0${promptText}`)
+      .digest('hex')
+      .slice(0, 24)
+    return `trg-${digest}`
+  }
+  if (transcriptPath && existsSync(transcriptPath)) {
+    try {
+      const stat = statSync(transcriptPath)
+      const tailLen = Math.min(stat.size, 64 * 1024)
+      let userCount = 0
+      let lastUserMarker = ''
+      if (tailLen > 0) {
+        const fd = openSync(transcriptPath, 'r')
+        try {
+          const buf = Buffer.allocUnsafe(tailLen)
+          const start = stat.size - tailLen
+          const readLen = readSync(fd, buf, 0, tailLen, start)
+          const lines = buf.subarray(0, readLen).toString('utf8').split('\n')
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].trim()
+            if (!line) continue
+            try {
+              const row = JSON.parse(line)
+              const t = String(row?.type ?? '').toUpperCase()
+              if (t === 'USER_INPUT' || row?.role === 'user') {
+                userCount += 1
+                const contentRaw = typeof row?.content === 'string'
+                  ? row.content
+                  : (Array.isArray(row?.content) ? row.content.map(c => c?.text ?? '').join('') : String(row?.text ?? ''))
+                const contentDigest = createHash('sha256').update(contentRaw).digest('hex').slice(0, 16)
+                lastUserMarker = `${row?.step_index ?? userCount}:${userCount}:${contentDigest}`
+              }
+            } catch {}
+          }
+        } finally {
+          closeSync(fd)
+        }
+      }
+      if (userCount > 0) {
+        const digest = createHash('sha256')
+          .update(`${surface}\0${sessionId}\0tr\0${lastUserMarker}\0${promptText}`)
+          .digest('hex')
+          .slice(0, 24)
+        return `trg-${digest}`
+      }
+    } catch {}
+  }
+  return `trg-${randomUUID()}`
+}
+
 function maybeSyncAgyAppEndpoint(homeDir, surface, workspace) {
   if (surface !== 'agy-app') return
   const addr = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
@@ -1537,6 +1616,63 @@ async function runHook() {
 
   const policy = loadPolicy(homeDir)
   const effectiveMode = resolveEffectiveMode(policy, surface)
+  const pushClaimMatch = host === 'agy' && event === 'PreInvocation' && isPromptTurn
+    ? /^\[后台回执\]\s+([a-f0-9-]{8,64})$/i.exec(promptText)
+    : null
+  if (pushClaimMatch) {
+    const pushDaemon = readLiveDaemon(homeDir)
+    if (!pushDaemon || !sessionId) {
+      return formatTurnTerminationOutput(host, surface, '[后台回执] 回执凭证无法校验当前会话，已拦截。')
+    }
+    let claim = null
+    try {
+      const res = await fetch(`http://127.0.0.1:${pushDaemon.port}/router/push-claim`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(5_000),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${pushDaemon.authToken}`,
+        },
+        body: JSON.stringify({
+          nonce: pushClaimMatch[1],
+          surface,
+          clientSessionId: sessionId,
+          workspace,
+        }),
+      })
+      if (res.ok) claim = await res.json()
+    } catch {}
+    if (!claim || typeof claim.markdown !== 'string') {
+      return formatTurnTerminationOutput(host, surface, '[后台回执] 回执凭证已失效或不属于当前会话，已拦截。')
+    }
+    const ackBuckets = new Map()
+    if (Array.isArray(claim.acks)) {
+      for (const entry of claim.acks) {
+        if (!entry?.ackId) continue
+        const targetWs = typeof entry.workspace === 'string' && entry.workspace.trim() ? entry.workspace.trim() : workspace
+        let bucket = ackBuckets.get(targetWs)
+        if (!bucket) {
+          bucket = new Set()
+          ackBuckets.set(targetWs, bucket)
+        }
+        bucket.add(entry.ackId)
+      }
+    } else if (Array.isArray(claim.ackIds) && claim.ackIds.length > 0) {
+      ackBuckets.set(workspace, new Set(claim.ackIds.filter(v => typeof v === 'string' && v)))
+    }
+    if (ackBuckets.size > 0) {
+      confirmOutbox = () => Promise.allSettled(
+        [...ackBuckets.entries()].map(([targetWs, ackSet]) => postCoordinator(pushDaemon, '/router/heartbeat', {
+          surface,
+          clientSessionId: sessionId,
+          workspace: targetWs,
+          ackOutbox: [...ackSet],
+          deliveryProof: { kind: 'stdout_sink', at: new Date().toISOString() },
+        }, 1_000)),
+      )
+    }
+    return formatTurnTerminationOutput(host, surface, claim.markdown)
+  }
   const takeover = effectiveMode !== 'auto-route' && isPromptTurn && /^\/sa\s+takeover\s+(T-\d+)\s+(\d+)$/i.exec(promptText)
   if (sessionId && takeover) {
     const daemon = readLiveDaemon(homeDir)
@@ -1607,7 +1743,7 @@ async function runHook() {
 
     const deny = reason => formatHostOutput(host, event, {
       deny: true,
-      reason: `${reason}当前自动路由（Auto-Route Gate）已启用，前台 ${surface} 主会话保持只读 Router 角色。请调用 sa_submit（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}", tasks=[...]）派发给 Worker 执行；派单后默认异步立即返回（仅在用户明确要求同步等待时再调 sa_wait）。`,
+      reason: `${reason}当前自动路由（Auto-Route Gate）已启用，业务请求由全局常驻轻量 Router 统一协调。请通过常驻 Router 或调用 sa_submit（surface="${surface}", clientSessionId="${sessionId}", workspace="${workspace}", tasks=[...]）派发给后台 Worker 执行；如需前台直接执行当前回合，请以 /direct 开头。`,
     })
 
     if (toolName === 'schedule') {
@@ -1639,6 +1775,8 @@ async function runHook() {
     ? input.transcriptPath
     : (typeof input.transcript_path === 'string' ? input.transcript_path : undefined)
 
+  const lsEndpoint = readEnvAgyAppLsEndpoint(surface)
+
   if (event === 'SessionStart') {
     if (sessionId) {
       await postCoordinator(daemon, '/router/heartbeat', {
@@ -1649,6 +1787,7 @@ async function runHook() {
         status: 'idle',
         transcriptPath,
         isSessionStart: true,
+        ...(lsEndpoint ? { lsEndpoint } : {}),
       }, 700)
     }
     return formatHostOutput(host, event, {})
@@ -1666,6 +1805,7 @@ async function runHook() {
         status: 'idle',
         ...(wasDirectTurn ? { isDirectTurn: true } : {}),
         transcriptPath,
+        ...(lsEndpoint ? { lsEndpoint } : {}),
       }, 700).catch(() => null)
     }
     return formatHostOutput(host, event, {})
@@ -1682,6 +1822,7 @@ async function runHook() {
     if (!sessionId) {
       return formatHostOutput(host, event, {})
     }
+    const triggerId = computeStableTriggerId(surface, sessionId, input, promptText, transcriptPath)
     let turn = null
     let turnError = null
     let turnHttpStatus = 0
@@ -1699,8 +1840,10 @@ async function runHook() {
           workspace,
           ...(workspaces.length > 1 ? { workspaces } : {}),
           text: promptText,
+          triggerId,
           requireOutboxAck: true,
           transcriptPath,
+          ...(lsEndpoint ? { lsEndpoint } : {}),
         }),
       })
       turnHttpStatus = res.status

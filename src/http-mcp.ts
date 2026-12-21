@@ -78,9 +78,11 @@ import {
   computeDaemonBuildInfo,
   ensurePaths,
   isLoopbackLsAddress,
+  loadAgyAppEndpointInfo,
   loadAutoRoutePolicyFile,
   loadOrCreateAdminToken,
   loadOrCreateAuthToken,
+  normalizeLoopbackLsBaseUrl,
   resolvePaths,
   saveAgyAppEndpointInfo,
   saveAutoRoutePolicyFile,
@@ -176,6 +178,7 @@ export interface CoordinatorServerOptions {
   readonly forge?: Pick<ForgeChannel, 'deliver' | 'reconcileExistingDelivery'>
   readonly residentRouterHandler?: ResidentRouterHandler
   readonly residentRouterSoftTimeoutMs?: number
+  readonly residentRouterHardTimeoutMs?: number
   readonly residentRouterAgyBin?: string
   readonly residentRouterCodexBin?: string
 }
@@ -862,6 +865,17 @@ export class CoordinatorServer {
   private readonly pendingVerifications = new Map<string, Promise<TicketView | undefined>>()
   private readonly controlDispatches = new Set<Promise<DispatchSummary>>()
   private readonly notifiedDesktopKeys = new Set<string>()
+  private readonly agyAppWindowEndpoints = new Map<string, { readonly address: string; readonly csrfToken: string }>()
+  private readonly pendingPushClaims = new Map<string, {
+    readonly surface: PoolKey
+    readonly clientSessionId: string
+    readonly workspace: string
+    readonly acks: readonly { readonly workspace: string; readonly ackId: string }[]
+    readonly ackIds: readonly string[]
+    readonly markdown: string
+    readonly expiresAt: number
+  }>()
+  private readonly pushInFlightKeys = new Set<string>()
   private stopped = false
   private server: Server | null = null
   private boundPort = 0
@@ -1185,6 +1199,7 @@ export class CoordinatorServer {
       routerHost,
       routerModel,
       ...(options.residentRouterSoftTimeoutMs !== undefined ? { softTimeoutMs: options.residentRouterSoftTimeoutMs } : {}),
+      ...(options.residentRouterHardTimeoutMs !== undefined ? { hardTimeoutMs: options.residentRouterHardTimeoutMs } : {}),
       ...(options.residentRouterHandler ? { handler: options.residentRouterHandler } : {}),
       ...(options.residentRouterAgyBin ? { agyBin: options.residentRouterAgyBin } : {}),
       ...(options.residentRouterCodexBin ? { codexBin: options.residentRouterCodexBin } : {}),
@@ -1754,6 +1769,7 @@ export class CoordinatorServer {
       this.stopped = false
       this.syncLegacyAgyAppDrainAdapter()
       await this.domain.reconcileStartup(this.adapters)
+      this.residentRouter.reconcileStartup()
       this.syncLegacyAgyAppDrainAdapter()
       if (this.domain.store.listTicketIndices({status:'queued'}).length || this.domain.hasPendingReconcileWork()) this.scheduleDispatch()
       for (const item of this.domain.store.listPendingAttentions()) {
@@ -1830,6 +1846,8 @@ export class CoordinatorServer {
       try { await this.sourcePollerInFlight } catch {}
     }
     this.outboxRelay.stop()
+    this.pendingPushClaims.clear()
+    this.pushInFlightKeys.clear()
     for (const adapter of Object.values(this.adapters)) {
       if (adapter instanceof AgyCliAdapter) adapter.close()
     }
@@ -2225,6 +2243,10 @@ export class CoordinatorServer {
     }
     if (urlPath === '/router/heartbeat') {
       await this.handleRouterHeartbeat(req, res)
+      return
+    }
+    if (urlPath === '/router/push-claim') {
+      await this.handleRouterPushClaim(req, res)
       return
     }
     if (urlPath === '/policy') {
@@ -2739,6 +2761,10 @@ export class CoordinatorServer {
       return
     }
     if (method === 'tools/call') {
+      if (isResidentTokenPresent && !this.residentRouter.verifyActiveTurnToken(residentTokenHeader)) {
+        sendJson(res, 401, { error: 'Resident Router 回合凭证已失效或不在活跃回合中' })
+        return
+      }
       try {
         const result = isResidentTokenValid || session.residentRouter
           ? await this.executeResidentRouterTool(rpcReq.params ?? {}, req)
@@ -3597,15 +3623,23 @@ export class CoordinatorServer {
   }
 
   private async executeResidentRouterTool(params: Record<string, unknown>, req?: IncomingMessage) {
-    const envelope = this.residentRouter.getActiveTurnEnvelope()
-    if (!envelope) {
+    const tokenHeader = typeof req?.headers[RESIDENT_ROUTER_TOKEN_HEADER] === 'string'
+      ? req.headers[RESIDENT_ROUTER_TOKEN_HEADER].trim()
+      : ''
+    if (tokenHeader && !this.residentRouter.verifyActiveTurnToken(tokenHeader)) {
+      throw new Error('Resident Router 回合凭证已失效或不在活跃回合中')
+    }
+    const boundTurn = this.residentRouter.getActiveTurnBinding()
+    if (!boundTurn) {
       throw new Error('当前没有活跃的 Resident Router 单轮信封')
     }
     const name = typeof params.name === 'string' ? params.name : ''
     const rawArgs = asObj(params.arguments)
-    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, rawArgs, this.residentRouter.getActiveTurnText())
-    const session = this.buildResidentRouterSession(envelope)
-    return await this.executeRouterTool(session, { ...params, name, arguments: enforcedArgs }, req)
+    const enforcedArgs = applyTurnEnvelopeToToolArgs(boundTurn.envelope, name, rawArgs, boundTurn.text)
+    const session = this.buildResidentRouterSession(boundTurn.envelope)
+    const res = await this.executeRouterTool(session, { ...params, name, arguments: enforcedArgs }, req)
+    this.residentRouter.recordAppliedToolOp(name, enforcedArgs, res, boundTurn)
+    return res
   }
 
   private async invokeToolForResidentRouter(name: string, args: Record<string, unknown>, envelope: TurnEnvelope) {
@@ -3806,6 +3840,7 @@ export class CoordinatorServer {
     const softTimeoutMs = typeof obj.softTimeoutMs === 'number' && Number.isFinite(obj.softTimeoutMs) && obj.softTimeoutMs >= 20
       ? Math.min(25_000, Math.trunc(obj.softTimeoutMs))
       : undefined
+    this.recordAgyAppEndpoint(surface, clientSessionId, obj.lsEndpoint)
     const result = await this.residentRouter.handleTurn({
       surface,
       clientSessionId,
@@ -3917,6 +3952,7 @@ export class CoordinatorServer {
       : null
     const isSessionStart = obj.isSessionStart === true
     const nowIso = new Date().toISOString()
+    this.recordAgyAppEndpoint(surface, clientSessionId, obj.lsEndpoint)
 
     const existing = this.domain.store.getRouterSession(surface, clientSessionId)
     const policy = this.domain.getAutoRoutePolicy()
@@ -4070,6 +4106,11 @@ export class CoordinatorServer {
           this.outboxRelay.flushPendingForSession(session)
         }
       }
+      if (surface === 'agy-app') {
+        for (const ws of authorizedSessionWorkspaces) {
+          void this.pushAgyAppOutboxIfIdle({ surface, clientSessionId }, ws).catch(() => {})
+        }
+      }
     }
     const deliveredOutbox: HeartbeatOutboxItem[] = status === 'active'
       ? (() => {
@@ -4151,7 +4192,7 @@ export class CoordinatorServer {
       if (direct) {
         const ticketId = String(obj.thread).trim().slice(6).toUpperCase()
         const ticket = this.domain.store.getTicketIndex(ticketId)
-        if (ticket && this.domain.store.foregroundRevision(ticket.id) > 0) {
+        if (ticket) {
           const channel = { surface: parsePoolKey(obj.surface, 'surface'), clientSessionId: String(obj.clientSessionId ?? '') }
           this.checkForeground(ticket.id, channel, obj.foregroundRevision)
         }
@@ -5245,7 +5286,203 @@ export class CoordinatorServer {
     }
   }
 
+  private recordAgyAppEndpoint(surface: PoolKey, clientSessionId: string, raw: unknown): void {
+    if (surface !== 'agy-app' || !clientSessionId || typeof raw !== 'object' || raw === null || Array.isArray(raw)) return
+    const obj = raw as Record<string, unknown>
+    const rawAddr = typeof obj.address === 'string' ? obj.address.trim() : ''
+    const csrfToken = typeof obj.csrfToken === 'string' ? obj.csrfToken.trim() : ''
+    if (!rawAddr || !csrfToken || !isLoopbackLsAddress(rawAddr)) return
+    try {
+      const address = normalizeLoopbackLsBaseUrl(rawAddr)
+      this.agyAppWindowEndpoints.set(`${surface}\0${clientSessionId}`, { address, csrfToken })
+    } catch {}
+  }
+
+  private purgeExpiredPushClaims(now = Date.now()): void {
+    for (const [nonce, claim] of this.pendingPushClaims) {
+      if (claim.expiresAt <= now) {
+        this.pendingPushClaims.delete(nonce)
+      }
+    }
+  }
+
+  private async handleRouterPushClaim(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'Push claim 端点仅接受 POST' })
+      return
+    }
+    if (!this.verifyRouterAuth(req, res)) return
+    if (this.stopped) {
+      sendJson(res, 503, { error: 'Coordinator 正在停机' })
+      return
+    }
+    let obj: Record<string, unknown>
+    try {
+      obj = asObj(await readJsonBody(req))
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const nonce = typeof obj.nonce === 'string' ? obj.nonce.trim().toLowerCase() : ''
+    if (!/^[a-f0-9-]{8,64}$/.test(nonce)) {
+      sendJson(res, 400, { error: '回执凭证格式无效' })
+      return
+    }
+    let surface: PoolKey
+    try {
+      surface = parsePoolKey(obj.surface, 'surface')
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      return
+    }
+    const clientSessionId = typeof obj.clientSessionId === 'string' ? obj.clientSessionId.trim() : ''
+    if (!clientSessionId) {
+      sendJson(res, 400, { error: 'clientSessionId 不能为空' })
+      return
+    }
+    const rawWorkspace = typeof obj.workspace === 'string' && obj.workspace.trim() ? obj.workspace.trim() : ''
+    const normalizedWs = rawWorkspace ? outboxWorkspace(this.normalizeRouterWorkspace(rawWorkspace)) : ''
+    this.purgeExpiredPushClaims()
+    const claim = this.pendingPushClaims.get(nonce)
+    if (!claim) {
+      sendJson(res, 404, { error: '回执凭证不存在或已过期' })
+      return
+    }
+    const wsMatch = !normalizedWs
+      || outboxWorkspace(claim.workspace) === normalizedWs
+      || claim.acks.some(a => outboxWorkspace(a.workspace) === normalizedWs)
+    if (claim.surface !== surface || claim.clientSessionId !== clientSessionId || !wsMatch) {
+      sendJson(res, 403, { error: '回执凭证不属于当前会话' })
+      return
+    }
+    this.pendingPushClaims.delete(nonce)
+    sendJson(res, 200, {
+      markdown: claim.markdown,
+      ackIds: claim.ackIds,
+      acks: claim.acks,
+    })
+  }
+
+  private scheduleAgyAppIdlePushes(): void {
+    const seen = new Set<string>()
+    for (const item of this.domain.store.listOutbox('pending')) {
+      if (item.channel.source !== 'local:agy-app') continue
+      const clientSessionId = item.channel.thread?.trim()
+      const workspace = item.channel.address.workspace?.trim()
+      if (!clientSessionId || !workspace) continue
+      const key = `${clientSessionId}\0${outboxWorkspace(workspace)}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      void this.pushAgyAppOutboxIfIdle({ surface: 'agy-app', clientSessionId }, workspace).catch(() => {})
+    }
+  }
+
+  private async pushAgyAppOutboxIfIdle(channel: ChannelContext, workspace: string): Promise<void> {
+    if (channel.surface !== 'agy-app' || this.stopped) return
+    const normalizedWs = outboxWorkspace(workspace)
+    const key = `${channel.clientSessionId}\0${normalizedWs}`
+    if (this.pushInFlightKeys.has(key)) return
+    this.purgeExpiredPushClaims()
+    for (const claim of this.pendingPushClaims.values()) {
+      if (
+        claim.surface === 'agy-app'
+        && claim.clientSessionId === channel.clientSessionId
+        && outboxWorkspace(claim.workspace) === normalizedWs
+      ) {
+        return
+      }
+    }
+    const endpoint = this.agyAppWindowEndpoints.get(`${channel.surface}\0${channel.clientSessionId}`)
+      ?? loadAgyAppEndpointInfo(this.paths.agyAppEndpointPath)
+    if (!endpoint || !endpoint.address || !endpoint.csrfToken) return
+    if (!this.domain.store.pendingOutbox({ source: 'local:agy-app', thread: channel.clientSessionId, workspace: normalizedWs }).length) {
+      return
+    }
+    this.pushInFlightKeys.add(key)
+    let reservedAckIds: string[] = []
+    let createdNonce: string | null = null
+    try {
+      const baseUrl = normalizeLoopbackLsBaseUrl(endpoint.address)
+      const stateRes = await fetch(`${baseUrl}/product.v1.ConversationService/GetConversation`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(4_000),
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': endpoint.csrfToken,
+        },
+        body: JSON.stringify({ conversationId: channel.clientSessionId }),
+      })
+      if (!stateRes.ok) return
+      const stateBody = asObj(await stateRes.json().catch(() => ({})))
+      const directState = asObj(stateBody.state)
+      const nestedConv = asObj(stateBody.conversation)
+      const nestedState = asObj(nestedConv.state)
+      const runState = typeof directState.runState === 'string' && directState.runState.trim()
+        ? directState.runState.trim()
+        : (typeof nestedState.runState === 'string' ? nestedState.runState.trim() : '')
+      if (runState !== 'RUN_STATE_IDLE') return
+      const allIndexRows = this.domain.store.listTicketIndices()
+      const idByCoreId = new Map(allIndexRows.map(t => [t.coreId, t.id]))
+      const titleByTicketId = new Map(allIndexRows.map(t => [t.id, t.title]))
+      const items = this.outboxRelay.consumeForHeartbeat(
+        'agy-app',
+        channel.clientSessionId,
+        idByCoreId,
+        workspace,
+        'explicit',
+        { titleByTicketId, untruncated: true },
+      )
+      if (!items.length) return
+      reservedAckIds = [...new Set(items.map(item => item.ackId))]
+      const acks = reservedAckIds.map(ackId => ({ workspace: normalizedWs, ackId }))
+      const lines = items.map(item => {
+        const ids = Array.isArray(item.ticketIds) && item.ticketIds.length > 0
+          ? item.ticketIds
+          : (item.ticketId ? [item.ticketId] : [])
+        const idPrefix = ids.length > 0 ? `**[${ids.join(', ')}]** ` : ''
+        const title = item.title ? `${item.title}: ` : ''
+        return `- ${idPrefix}${title}${item.text.trim()}`
+      })
+      const markdown = `**[后台回执]**\n${lines.join('\n')}`
+      const nonce = randomBytes(6).toString('hex')
+      createdNonce = nonce
+      this.pendingPushClaims.set(nonce, {
+        surface: 'agy-app',
+        clientSessionId: channel.clientSessionId,
+        workspace: normalizedWs,
+        acks,
+        ackIds: reservedAckIds,
+        markdown,
+        expiresAt: Date.now() + 25_000,
+      })
+      const pushRes = await fetch(`${baseUrl}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(5_000),
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': endpoint.csrfToken,
+        },
+        body: JSON.stringify({
+          cascadeId: channel.clientSessionId,
+          items: [{ text: `[后台回执] ${nonce}` }],
+        }),
+      })
+      if (!pushRes.ok) {
+        this.pendingPushClaims.delete(nonce)
+        this.outboxRelay.releaseAttempts(reservedAckIds, 'agy_push_failed')
+      }
+    } catch {
+      if (createdNonce) this.pendingPushClaims.delete(createdNonce)
+      if (reservedAckIds.length > 0) this.outboxRelay.releaseAttempts(reservedAckIds, 'agy_push_error')
+    } finally {
+      this.pushInFlightKeys.delete(key)
+    }
+  }
+
   drainOutbox(): void {
     this.outboxRelay.drainOutbox()
+    if (!this.stopped) this.scheduleAgyAppIdlePushes()
   }
 }
