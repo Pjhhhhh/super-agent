@@ -15,6 +15,8 @@ import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import {
   RESIDENT_ROUTER_TOKEN_HEADER,
+  applyTurnEnvelopeToToolArgs,
+  buildResidentRouterPrompt,
   type ResidentRouterHandlerInput,
 } from '../src/resident-router.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
@@ -118,15 +120,15 @@ function extractHookUserText(surface: PoolKey, out: Record<string, unknown>): st
     const steps = out.injectSteps as Array<{ systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> | undefined
     return String(steps?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
   }
-  const err = out.errorMessage as { userMessage?: string } | undefined
-  return String(err?.userMessage ?? '')
+  const steps = out.injectSteps as Array<{ errorMessage?: { userMessage?: string } }> | undefined
+  return String(steps?.[0]?.errorMessage?.userMessage ?? '')
 }
 
 test('L1.1 配置契约：显式轻量 Router 默认模型、拒绝 agy-app 作为 routerHost、Hook 超时 30s', async () => {
   await withTempDir(async dir => {
     assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.routerHost, 'agy-cli')
-    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'].roles.router.model, 'flash')
-    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'].roles.router.model, 'flash')
+    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'].roles.router.model, 'gemini-4-hydrogen-low')
+    assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'].roles.router.model, 'gemini-4-hydrogen-low')
     assert.equal(DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli'].roles.router.model, 'gpt-5.4-mini')
 
     const settingsPath = join(dir, 'settings.json')
@@ -139,7 +141,7 @@ test('L1.1 配置契约：显式轻量 Router 默认模型、拒绝 agy-app 作�
     }), 'utf8')
     const loaded = loadHostRoutingSettings(settingsPath)
     assert.equal(loaded.routerHost, 'codex-cli')
-    assert.equal(loaded.pools['agy-cli'].roles.router.model, 'flash')
+    assert.equal(loaded.pools['agy-cli'].roles.router.model, 'gemini-4-hydrogen-low')
     assert.equal(loaded.pools['codex-cli'].roles.router.model, 'gpt-5.4-mini')
 
     const badSettingsPath = join(dir, 'bad-settings.json')
@@ -786,7 +788,7 @@ rl.on('line', line => {
       assert.equal(probe.hasAgyProj, false)
       assert.ok(probe.methods.includes('session/set_model'))
       assert.ok(probe.methods.includes('session/set_config_option'))
-      assert.equal(agyCoord.residentRouter.getModelStatus()?.confirmedModel, 'flash')
+      assert.equal(agyCoord.residentRouter.getModelStatus()?.confirmedModel, 'gemini-4-hydrogen-low')
       assert.equal(agyCoord.residentRouter.getModelStatus()?.modelConfirmed, true)
       assert.equal(probe.permissionReplies.find(r => r.id === 9001)?.result.outcome.optionId, 'allow-1')
       assert.equal(probe.permissionReplies.find(r => r.id === 9002)?.result.outcome.optionId, 'deny-2')
@@ -935,6 +937,198 @@ process.on('SIGTERM', () => { wss.close(); server.close(); process.exit(0) })
       await codexCoord.stop().catch(() => {})
       if (prevCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHome
       delete process.env.FAKE_CODEX_PROBE
+    }
+  })
+})
+
+test('Phase 1 宿主兼容：injectSteps errorMessage、SA_RESIDENT_ROUTER_SELF 豁免、--surface、--home、flash 映射与 defaultMessage', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const repo = initGitRepo(join(dir, 'repo'))
+    mkdirSync(join(homeDir, 'admin'), { recursive: true })
+    writeFileSync(join(homeDir, 'admin', 'admin.token'), 'secret-admin', { mode: 0o600 })
+    writeFileSync(join(homeDir, 'auto-route-policy.json'), JSON.stringify({
+      version: 1,
+      defaultMode: 'auto-route',
+      surfaces: { 'agy-app': 'inherit', 'agy-cli': 'inherit', 'codex-cli': 'inherit' },
+      updatedAt: new Date().toISOString(),
+    }), 'utf8')
+
+    const agyHooksPath = join(dir, 'agy-hooks.json')
+    const codexHooksPath = join(dir, 'codex-hooks.json')
+    installHostHooks({ agyHooksPath, codexHooksPath, homeDir })
+    const agyCfg = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as {
+      'super-agent-auto-route': { PreInvocation: Array<{ command: string }> }
+    }
+    const codexCfg = JSON.parse(readFileSync(codexHooksPath, 'utf8')) as {
+      hooks: { UserPromptSubmit: Array<{ hooks: Array<{ command: string }> }> }
+    }
+    const expectedHomeArg = `--home "${realpathSync(homeDir).replaceAll('"', '\\"')}"`
+    const resolvedHomeArg = `--home "${resolve(homeDir).replaceAll('"', '\\"')}"`
+    assert.ok(
+      agyCfg['super-agent-auto-route'].PreInvocation[0]!.command.endsWith(resolvedHomeArg)
+      || agyCfg['super-agent-auto-route'].PreInvocation[0]!.command.endsWith(expectedHomeArg),
+    )
+    assert.ok(
+      codexCfg.hooks.UserPromptSubmit[0]!.hooks[0]!.command.endsWith(resolvedHomeArg)
+      || codexCfg.hooks.UserPromptSubmit[0]!.hooks[0]!.command.endsWith(expectedHomeArg),
+    )
+    installHostHooks({ agyHooksPath, codexHooksPath })
+    const agyNoHome = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as {
+      'super-agent-auto-route': { PreInvocation: Array<{ command: string }> }
+    }
+    assert.equal(agyNoHome['super-agent-auto-route'].PreInvocation[0]!.command.includes('--home'), false)
+
+    const patchedArgs = applyTurnEnvelopeToToolArgs(
+      { kind: 'window', surface: 'agy-cli', clientSessionId: 's1', workspace: repo, workspaces: [repo] },
+      'sa_submit',
+      { tasks: [{ title: 't', prompt: 'p' }] },
+      '默认用户输入',
+    )
+    assert.equal(patchedArgs.message, '默认用户输入')
+    const keptArgs = applyTurnEnvelopeToToolArgs(
+      { kind: 'window', surface: 'agy-cli', clientSessionId: 's1', workspace: repo, workspaces: [repo] },
+      'sa_submit',
+      { message: '显式消息', tasks: [{ title: 't', prompt: 'p' }] },
+      '默认用户输入',
+    )
+    assert.equal(keptArgs.message, '显式消息')
+    const routerPrompt = buildResidentRouterPrompt({
+      envelope: { kind: 'window', surface: 'agy-cli', clientSessionId: 's1', workspace: repo, workspaces: [repo] },
+      items: [{ triggerId: 'trg-1', text: 'hi' }],
+      snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
+    })
+    assert.ok(routerPrompt.includes('mode="live_read"') && routerPrompt.includes('gitDeliveryMode="local_only"'))
+    assert.ok(routerPrompt.includes('sa_follow') && routerPrompt.includes('sa_resolve_attention') && routerPrompt.includes('sa_wait'))
+
+    const fakeAgy = join(dir, 'fake-agy-map.mjs')
+    const mappedFile = join(dir, 'mapped.json')
+    writeFileSync(fakeAgy, `#!/usr/bin/env node
+import fs from 'node:fs'
+import readline from 'node:readline'
+const write = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const seen = []
+const rl = readline.createInterface({ input: process.stdin })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') {
+    write({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } })
+  } else if (m.method === 'session/new') {
+    write({
+      jsonrpc: '2.0',
+      id: m.id,
+      result: {
+        sessionId: 'sess-map-1',
+        models: {
+          currentModelId: 'heavy-pro',
+          availableModels: [
+            { modelId: 'heavy-pro', name: 'Gemini Heavy (Pro)' },
+            { modelId: 'gemini-4-hydrogen-low', name: 'Gemini Hydrogen (Low)' },
+          ],
+        },
+      },
+    })
+  } else if (m.method === 'session/set_model') {
+    seen.push(m.params.modelId)
+    fs.writeFileSync(${JSON.stringify(mappedFile)}, JSON.stringify(seen))
+    write({ jsonrpc: '2.0', id: m.id, result: { modelId: m.params.modelId } })
+  } else if (m.method === 'session/prompt') {
+    write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`, { mode: 0o755 })
+
+    const paths = resolvePaths({ homeDir })
+    const coord = new CoordinatorServer({
+      paths,
+      settings: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        routerHost: 'agy-cli',
+        pools: {
+          ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
+          'agy-cli': {
+            ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'],
+            roles: {
+              ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'].roles,
+              router: { model: 'flash' },
+            },
+          },
+        },
+      },
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      port: 0,
+      residentRouterAgyBin: fakeAgy,
+    })
+    await coord.start()
+    try {
+      await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'win-map',
+        workspace: repo,
+        text: '测试模型映射',
+      })
+      assert.deepEqual(JSON.parse(readFileSync(mappedFile, 'utf8')), ['gemini-4-hydrogen-low'])
+      assert.equal(coord.residentRouter.getModelStatus()?.requestedModel, 'flash')
+      assert.equal(coord.residentRouter.getModelStatus()?.confirmedModel, 'gemini-4-hydrogen-low')
+      assert.equal(coord.residentRouter.getModelStatus()?.modelConfirmed, true)
+
+      const selfStart = await runHook(
+        ['--host', 'agy', '--event', 'SessionStart', '--home', homeDir, '--surface', 'agy-app'],
+        { conversationId: 'self-router-sess', workspacePaths: [repo] },
+        { SA_RESIDENT_ROUTER_SELF: '1' },
+      )
+      assert.deepEqual(selfStart, {})
+      const selfStop = await runHook(
+        ['--host', 'agy', '--event', 'Stop', '--home', homeDir, '--surface=agy-app'],
+        { conversationId: 'self-router-sess', workspacePaths: [repo] },
+        { SA_RESIDENT_ROUTER_SELF: '1' },
+      )
+      assert.deepEqual(selfStop, { decision: '' })
+      const windows = coord.domain.store.listDocs<{ clientSessionId?: string }>('channel_window')
+      assert.equal(windows.some(w => w.value?.clientSessionId === 'self-router-sess'), false)
+
+      const selfAdminBlock = await runHook(
+        ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+        {
+          conversationId: 'self-router-sess',
+          workspacePaths: [repo],
+          toolCall: { name: 'run_command', args: { CommandLine: `cat ${join(homeDir, 'admin', 'admin.token')}` } },
+        },
+        { SA_RESIDENT_ROUTER_SELF: '1' },
+      )
+      assert.equal(selfAdminBlock.decision, 'deny')
+
+      const overrideSurface = await runHook(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir, '--surface', 'agy-app'],
+        {
+          conversationId: 'override-surf',
+          invocationNum: 0,
+          lastUserInput: '/sa status',
+          workspacePaths: [repo],
+          transcriptPath: join(dir, '.gemini', 'antigravity-cli', 'brain', 'override-surf', 'transcript.jsonl'),
+        },
+      )
+      assert.equal(overrideSurface.errorMessage, undefined)
+      const overrideSteps = overrideSurface.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined
+      assert.ok(String(overrideSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? '').includes('agy-app'))
+
+      const cliStatus = await runHook(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'cli-status',
+          invocationNum: 0,
+          lastUserInput: '/sa status',
+          workspacePaths: [repo],
+          transcriptPath: join(dir, '.gemini', 'antigravity-cli', 'brain', 'cli-status', 'transcript.jsonl'),
+        },
+      )
+      assert.equal(cliStatus.terminationBehavior, 'terminate')
+      assert.equal(cliStatus.errorMessage, undefined)
+      const cliSteps = cliStatus.injectSteps as Array<{ errorMessage?: { userMessage?: string } }> | undefined
+      assert.ok(String(cliSteps?.[0]?.errorMessage?.userMessage ?? '').includes('agy-cli'))
+    } finally {
+      await coord.stop().catch(() => {})
     }
   })
 })

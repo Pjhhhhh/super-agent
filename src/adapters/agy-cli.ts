@@ -315,6 +315,32 @@ function firstNonEmptyString(...candidates: readonly unknown[]): string {
   return ''
 }
 
+function resolveAgyAvailableModelId(requested: string, modelsObj: Record<string, unknown>): string {
+  const rawList = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : []
+  const items = rawList
+    .map(entry => {
+      const obj = asRecord(entry)
+      const modelId = firstNonEmptyString(obj.modelId, obj.id)
+      const name = firstNonEmptyString(obj.name)
+      return modelId ? { modelId, name } : null
+    })
+    .filter((x): x is { modelId: string; name: string } => x !== null)
+  if (items.length === 0) return requested
+  const exact = items.find(item => item.modelId === requested)
+  if (exact) return exact.modelId
+  const reqLower = requested.toLowerCase()
+  const isLightAlias = reqLower === 'flash' || reqLower === 'flash_lite' || reqLower === 'hydrogen'
+  const byName = !isLightAlias ? items.find(item => item.name.toLowerCase() === reqLower) : undefined
+  if (byName) return byName.modelId
+  if (isLightAlias) {
+    return items.find(item => item.modelId === 'gemini-4-hydrogen-low')?.modelId
+      ?? items.find(item => /hydrogen/i.test(item.modelId) || /hydrogen/i.test(item.name))?.modelId
+      ?? items.find(item => /flash/i.test(item.modelId) || /flash/i.test(item.name))?.modelId
+      ?? requested
+  }
+  return requested
+}
+
 export function isReadOnlyPermissionAllowed(params: Record<string, unknown>): boolean {
   const toolCall = asRecord(params.toolCall)
   const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
@@ -496,9 +522,17 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const expanded = this.expandRuntimeHome(rawPath.trim())
     const baseDir = !isNoWorkspace(workspaceDir) ? workspaceDir : this.effectiveHome
     const resolvedTarget = resolvePath(baseDir, expanded)
-    try { return realpathSync(resolvedTarget) } catch {
-      try { return join(realpathSync(dirname(resolvedTarget)), basename(resolvedTarget)) } catch {
-        return resolvedTarget
+    const missingParts: string[] = []
+    let cursor = resolvedTarget
+    while (true) {
+      try {
+        const realCursor = realpathSync(cursor)
+        return missingParts.length > 0 ? join(realCursor, ...missingParts.reverse()) : realCursor
+      } catch {
+        const parent = dirname(cursor)
+        if (parent === cursor) return resolvedTarget
+        missingParts.push(basename(cursor))
+        cursor = parent
       }
     }
   }
@@ -535,8 +569,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       const toolCall = asRecord(params.toolCall)
       const rawInput = asRecord(toolCall.rawInput ?? params.rawInput)
       const candidates = [
-        rawInput.path, rawInput.file, rawInput.filePath, rawInput.targetPath, rawInput.TargetFile,
-        rawInput.AbsolutePath, rawInput.DirectoryPath, rawInput.SearchPath, rawInput.Directory, rawInput.File,
+        rawInput.Path, rawInput.file_path, rawInput.filePath, rawInput.TargetFile,
+        rawInput.AbsolutePath, rawInput.path, rawInput.file, rawInput.targetPath,
+        rawInput.DirectoryPath, rawInput.SearchPath, rawInput.Directory, rawInput.File,
         rawInput.cwd, rawInput.Cwd, toolCall.path, params.path,
       ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
       for (const candidate of candidates) {
@@ -566,15 +601,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   private isPathInsideWorkspace(rawPath: string, workspaceDir: string): boolean {
     if (!rawPath || isNoWorkspace(workspaceDir)) return false
-    const expanded = this.expandRuntimeHome(rawPath)
-    const resolvedTarget = resolvePath(workspaceDir, expanded)
     const resolvedWs = resolvePath(workspaceDir)
-    let realTarget = resolvedTarget
     let realWs = resolvedWs
     try { realWs = realpathSync(resolvedWs) } catch {}
-    try { realTarget = realpathSync(resolvedTarget) } catch {
-      try { realTarget = join(realpathSync(dirname(resolvedTarget)), basename(resolvedTarget)) } catch {}
-    }
+    const realTarget = this.resolveRealTargetPath(rawPath, workspaceDir)
     return realTarget === realWs || realTarget.startsWith(realWs + sep)
   }
 
@@ -604,9 +634,30 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         const name = firstNonEmptyString(toolCall.name, params.toolName)
         const combinedLabel = `${name} ${title}`.trim()
         const rawInput = asRecord(toolCall.rawInput ?? params.rawInput)
-        const rawPath = firstNonEmptyString(rawInput.path, rawInput.file, rawInput.targetPath, toolCall.path)
+        const writePathCandidates = [
+          rawInput.Path,
+          rawInput.file_path,
+          rawInput.filePath,
+          rawInput.TargetFile,
+          rawInput.AbsolutePath,
+          rawInput.path,
+          rawInput.file,
+          rawInput.targetPath,
+          toolCall.path,
+        ]
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .map(v => v.trim())
+        const rawPath = writePathCandidates[0] ?? ''
         const isExecCommand = /(exec|shell|bash|command|terminal)/i.test(`${kind} ${combinedLabel}`)
-        if (!isExecCommand && (kind === 'edit' || kind === 'write') && rawPath && this.isPathInsideWorkspace(rawPath, session.ctx.workspaceDir)) {
+        const isPatchTool = /(?:^|[^a-z0-9_])apply_patch(?:[^a-z0-9_]|$)/i.test(combinedLabel)
+        const isKnownWriteTool = /(?:^|[^a-z0-9_])(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file)(?:[^a-z0-9_]|$)/i.test(combinedLabel)
+        if (
+          !isExecCommand
+          && !isPatchTool
+          && (kind === 'edit' || kind === 'write' || isKnownWriteTool)
+          && writePathCandidates.length > 0
+          && writePathCandidates.every(p => this.isPathInsideWorkspace(p, session.ctx.workspaceDir))
+        ) {
           allow = true
         } else if (this.attentionBridge) {
           try {
@@ -796,7 +847,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     session: ManagedAgyCliSession,
     sessionId: string,
     roleModel: RoleModel,
-    newSessionMeta?: { readonly currentModelId?: string | null },
+    newSessionMeta?: { readonly currentModelId?: string | null; readonly modelsObj?: Record<string, unknown> },
   ): Promise<{
     readonly requestedModel: string | null
     readonly confirmedModel: string | null
@@ -809,8 +860,11 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     readonly reasoningApplied: boolean
     readonly warning?: string
   }> {
-    const modelId = typeof roleModel.model === 'string' && roleModel.model.trim()
+    const requestedModelId = typeof roleModel.model === 'string' && roleModel.model.trim()
       ? roleModel.model.trim()
+      : null
+    const modelId = requestedModelId
+      ? resolveAgyAvailableModelId(requestedModelId, newSessionMeta?.modelsObj ?? {})
       : null
     let confirmedModel: string | null = null
     let modelConfirmed = false
@@ -902,12 +956,12 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         warnings.push(`推理档位 ${mapped} 设置失败: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    session.requestedModel = modelId
+    session.requestedModel = requestedModelId
     session.confirmedModel = confirmedModel
     session.modelConfirmed = modelConfirmed
     session.reasoningApplied = reasoningApplied
     return {
-      requestedModel: modelId,
+      requestedModel: requestedModelId,
       confirmedModel,
       modelConfirmed,
       modelMismatch,
@@ -1163,7 +1217,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       session.sessionId = sessionId
       const modelsObj = asRecord(created.models)
       const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
-      const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel, { currentModelId })
+      const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel, { currentModelId, modelsObj })
       this.sessions.set(ctx.assignmentId, session)
       this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
 

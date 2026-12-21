@@ -3603,13 +3603,13 @@ export class CoordinatorServer {
     }
     const name = typeof params.name === 'string' ? params.name : ''
     const rawArgs = asObj(params.arguments)
-    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, rawArgs)
+    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, rawArgs, this.residentRouter.getActiveTurnText())
     const session = this.buildResidentRouterSession(envelope)
     return await this.executeRouterTool(session, { ...params, name, arguments: enforcedArgs }, req)
   }
 
   private async invokeToolForResidentRouter(name: string, args: Record<string, unknown>, envelope: TurnEnvelope) {
-    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, args)
+    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, args, this.residentRouter.getActiveTurnText())
     const session = this.buildResidentRouterSession(envelope)
     return await this.executeRouterTool(session, { name, arguments: enforcedArgs })
   }

@@ -407,9 +407,10 @@ test('P5. 显式开启 auto-route、目录自动继承、schedule 拦截、PostT
         },
       )
       assert.equal(preAgy.code, 0)
-      const preAgyJson = JSON.parse(preAgy.stdout) as { terminationBehavior?: string; errorMessage?: { userMessage?: string }; injectSteps?: Array<{ systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> }
+      const preAgyJson = JSON.parse(preAgy.stdout) as { terminationBehavior?: string; errorMessage?: unknown; injectSteps?: Array<{ errorMessage?: { userMessage?: string }; systemMessage?: { systemMessage?: string; metadata?: { user_markdown?: string } } }> }
       assert.equal(preAgyJson.terminationBehavior, 'terminate')
-      assert.ok(typeof (preAgyJson.errorMessage?.userMessage ?? preAgyJson.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown) === 'string')
+      assert.equal(preAgyJson.errorMessage, undefined)
+      assert.ok(typeof (preAgyJson.injectSteps?.[0]?.errorMessage?.userMessage ?? preAgyJson.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown) === 'string')
 
       const postCodex = await runHookInput(
         ['--host', 'codex', '--event', 'PostToolUse', '--home', homeDir],

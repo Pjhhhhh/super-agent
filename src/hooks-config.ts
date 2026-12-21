@@ -73,8 +73,15 @@ function quoteCommandArg(value: string): string {
   return `"${value.replaceAll('"', '\\"')}"`
 }
 
-function buildHookCommand(nodeBin: string, hookScriptPath: string, host: HookHostKind, event: string): string {
-  return `${quoteCommandArg(nodeBin)} ${quoteCommandArg(hookScriptPath)} --host ${host} --event ${event}`
+function buildHookCommand(
+  nodeBin: string,
+  hookScriptPath: string,
+  host: HookHostKind,
+  event: string,
+  homeDir?: string,
+): string {
+  const base = `${quoteCommandArg(nodeBin)} ${quoteCommandArg(hookScriptPath)} --host ${host} --event ${event}`
+  return homeDir ? `${base} --home ${quoteCommandArg(resolve(homeDir))}` : base
 }
 
 function isManagedCodexEntry(entry: unknown): boolean {
@@ -112,14 +119,14 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
       SessionStart: [
         {
           type: 'command',
-          command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'SessionStart'),
+          command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'SessionStart', explicitHome),
           timeout: 5,
         },
       ],
       PreInvocation: [
         {
           type: 'command',
-          command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'PreInvocation'),
+          command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'PreInvocation', explicitHome),
           timeout: 30,
         },
       ],
@@ -129,7 +136,7 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
           hooks: [
             {
               type: 'command',
-              command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'PreToolUse'),
+              command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'PreToolUse', explicitHome),
               timeout: 5,
             },
           ],
@@ -141,7 +148,7 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
           hooks: [
             {
               type: 'command',
-              command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'PostToolUse'),
+              command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'PostToolUse', explicitHome),
               timeout: 5,
             },
           ],
@@ -150,7 +157,7 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
       Stop: [
         {
           type: 'command',
-          command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'Stop'),
+          command: buildHookCommand(nodeBin, hookScriptPath, 'agy', 'Stop', explicitHome),
           timeout: 5,
         },
       ],
@@ -183,7 +190,7 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
         hooks: [
           {
             type: 'command',
-            command: buildHookCommand(nodeBin, hookScriptPath, 'codex', spec.event),
+            command: buildHookCommand(nodeBin, hookScriptPath, 'codex', spec.event, explicitHome),
             timeout: spec.event === 'UserPromptSubmit' ? 30 : 5,
           },
         ],

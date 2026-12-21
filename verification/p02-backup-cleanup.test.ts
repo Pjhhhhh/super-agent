@@ -554,7 +554,7 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
             lastUserInput: '/sa off',
           },
         })
-        const failMsg = String((hookOnlineFail.errorMessage as { userMessage?: string } | undefined)?.userMessage ?? (hookOnlineFail.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
+        const failMsg = String((hookOnlineFail.injectSteps as Array<{ errorMessage?: { userMessage?: string }; systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.errorMessage?.userMessage ?? (hookOnlineFail.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
         assert.match(failMsg, /策略切换失败/, '在线 /sa 切换遇备份 500 必须如实报失败')
         assert.match(failMsg, /重查确认当前生效策略/, '在线 /sa 遇 500 且可重查时应按重查实情汇报')
         assert.equal(failMsg.includes('已切换完成'), false)
@@ -678,7 +678,7 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
         homeDir,
         payload: { conversationId: 'slash-missing-tok', invocationNum: 0, workspacePaths: [workspace], lastUserInput: '/sa off' },
       })
-      const missingTokMsg = String((hookMissingToken.errorMessage as { userMessage?: string } | undefined)?.userMessage ?? (hookMissingToken.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
+      const missingTokMsg = String((hookMissingToken.injectSteps as Array<{ errorMessage?: { userMessage?: string }; systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.errorMessage?.userMessage ?? (hookMissingToken.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
       assert.match(missingTokMsg, /状态未知/)
       assert.equal(readFileSync(paths.autoRoutePolicyPath, 'utf8'), beforeUnknownPolicy)
     } finally {
@@ -1598,7 +1598,7 @@ test('P0.2-5 Router 与 Worker 按宿主对齐临时/隔离目录及用户显式
         },
       })
       assert.equal(agyHookOut.terminationBehavior, 'terminate')
-      assert.ok(String((agyHookOut.errorMessage as { userMessage?: string } | undefined)?.userMessage ?? (agyHookOut.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '').includes('已收到'))
+      assert.ok(String((agyHookOut.injectSteps as Array<{ errorMessage?: { userMessage?: string }; systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.errorMessage?.userMessage ?? (agyHookOut.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '').includes('已收到'))
 
       const agyRouterPrompt = buildResidentRouterPrompt({
         envelope: { kind: 'window', surface: 'agy-app', clientSessionId: 'agy-router-dir', workspace, workspaces: [workspace] },
@@ -1783,7 +1783,7 @@ test('P0.2-6 越界 PID 三态、纯只读 policy status、跨重启错误唯一
           homeDir: pidHome,
           payload: { conversationId: `invalid-pid-agy-${String(invalidPid)}`, invocationNum: 0, workspacePaths: [pidWorkspace], lastUserInput: slashCmd },
         })
-        const agyCtx = String((agyHookRes.errorMessage as { userMessage?: string } | undefined)?.userMessage ?? (agyHookRes.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
+        const agyCtx = String((agyHookRes.injectSteps as Array<{ errorMessage?: { userMessage?: string }; systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.errorMessage?.userMessage ?? (agyHookRes.injectSteps as Array<{ systemMessage?: { metadata?: { user_markdown?: string } } }> | undefined)?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
         assert.match(agyCtx, /状态未知/)
         assert.match(agyCtx, /已中止离线策略改写/)
       }
