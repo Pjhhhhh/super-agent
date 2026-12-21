@@ -155,6 +155,69 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function isColdBootModelCatalogError(msg: string): boolean {
+  return /(?:Unknown model ID|plan model not specified|model catalog unavailable|loadCodeAssist|failed to get model config)/i.test(msg)
+}
+
+function stripInheritedHostEnv(env: NodeJS.ProcessEnv): void {
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('ANTIGRAVITY_')) {
+      delete env[key]
+    } else if (key.startsWith('CODEX_') && key !== 'CODEX_HOME' && key !== 'CODEX_API_KEY') {
+      delete env[key]
+    }
+  }
+}
+
+const NON_EXEC_WRITE_TOOL_PATTERN = /^(?:write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file)$/i
+
+function cloneWithoutWriteBodyFields(params: Record<string, unknown>): Record<string, unknown> {
+  const stripBody = (obj: Record<string, unknown>): Record<string, unknown> => {
+    const out: Record<string, unknown> = { ...obj }
+    for (const key of ['Content', 'CodeContent', 'content', 'ReplacementContent', 'TargetContent', 'old_string', 'new_string']) {
+      if (typeof out[key] === 'string') {
+        delete out[key]
+      } else if (key === 'content' && Array.isArray(out[key])) {
+        out[key] = out[key].map(item => {
+          if (typeof item !== 'object' || item === null || Array.isArray(item)) return item
+          const copy: Record<string, unknown> = { ...asRecord(item) }
+          for (const k of ['oldText', 'newText', 'text', 'content']) {
+            if (typeof copy[k] === 'string') delete copy[k]
+          }
+          return copy
+        })
+      }
+    }
+    if (Array.isArray(out.ReplacementChunks)) {
+      out.ReplacementChunks = out.ReplacementChunks.map(chunk => {
+        const copy: Record<string, unknown> = { ...asRecord(chunk) }
+        for (const k of ['ReplacementContent', 'TargetContent', 'content', 'Content']) {
+          if (typeof copy[k] === 'string') delete copy[k]
+        }
+        return copy
+      })
+    }
+    return out
+  }
+  const cloned: Record<string, unknown> = stripBody(params)
+  if (typeof params.toolCall === 'object' && params.toolCall !== null && !Array.isArray(params.toolCall)) {
+    const tc = asRecord(params.toolCall)
+    const tcClone = stripBody(tc)
+    if (typeof tc.rawInput === 'object' && tc.rawInput !== null && !Array.isArray(tc.rawInput)) {
+      tcClone.rawInput = stripBody(asRecord(tc.rawInput))
+    }
+    cloned.toolCall = tcClone
+  }
+  if (typeof params.rawInput === 'object' && params.rawInput !== null && !Array.isArray(params.rawInput)) {
+    cloned.rawInput = stripBody(asRecord(params.rawInput))
+  }
+  return cloned
+}
+
 function isRateLimitSignal(code: unknown, message: string): boolean {
   if (code === 429) return true
   const upper = message.toUpperCase()
@@ -384,6 +447,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private onAsyncError?: (info: AgyCliAsyncError) => void
   private onAsyncEvent?: (event: WorkerAsyncEvent) => void
   private readonly promptTimeoutMs: number
+  private closed = false
 
   constructor(private readonly options: AgyCliAdapterOptions) {
     this.agyBin = options.agyBin ?? 'agy'
@@ -584,10 +648,38 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         }
       }
     }
-    let withoutWorkspace = sanitized
-    if (workspaceDir && !isNoWorkspace(workspaceDir) && !sanitized.includes('..')) {
+    let sanitizedForWsStrip = sanitized
+    if (params && workspaceDir && !isNoWorkspace(workspaceDir)) {
+      const toolCall = asRecord(params.toolCall)
+      const rawInput = asRecord(toolCall.rawInput ?? params.rawInput)
+      const toolName = firstNonEmptyString(toolCall.name, params.toolName)
+      const toolTitle = firstNonEmptyString(toolCall.title)
+      const isExecTool = /(exec|shell|bash|command|terminal)/i.test(`${firstNonEmptyString(toolCall.kind)} ${toolName} ${toolTitle}`)
+      const isWriteTool = NON_EXEC_WRITE_TOOL_PATTERN.test(toolName) || NON_EXEC_WRITE_TOOL_PATTERN.test(toolTitle)
+      const hasCommandLine = typeof rawInput.CommandLine === 'string' || typeof rawInput.command === 'string' || typeof rawInput.cmd === 'string'
+      const writeCandidates = [
+        rawInput.Path, rawInput.file_path, rawInput.filePath, rawInput.TargetFile,
+        rawInput.AbsolutePath, rawInput.path, rawInput.file, rawInput.targetPath,
+        toolCall.path,
+      ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(v => v.trim())
+      if (
+        !isExecTool
+        && !hasCommandLine
+        && isWriteTool
+        && writeCandidates.length > 0
+        && writeCandidates.every(p => this.isPathInsideWorkspace(p, workspaceDir))
+      ) {
+        sanitizedForWsStrip = this.expandRuntimeHome(JSON.stringify(cloneWithoutWriteBodyFields(params)))
+        for (const ownVariant of expandPathVariants(ownWorkerTokenPath)) {
+          sanitizedForWsStrip = sanitizedForWsStrip.split(ownVariant).join('')
+        }
+      }
+    }
+    let withoutWorkspace = sanitizedForWsStrip
+    if (workspaceDir && !isNoWorkspace(workspaceDir) && !/(?:\.\.|%2e%2e)/i.test(sanitizedForWsStrip)) {
       for (const wsVariant of expandPathVariants(workspaceDir)) {
-        withoutWorkspace = withoutWorkspace.split(wsVariant).join('')
+        const pattern = new RegExp(`${escapeRegExp(wsVariant)}(?=$|["'\\s\`,;)}\\]\\\\/])`, 'g')
+        withoutWorkspace = withoutWorkspace.replace(pattern, '')
       }
     }
     for (const hv of homeRealVariants) {
@@ -998,6 +1090,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   }
 
   close(): void {
+    this.closed = true
     this.onAsyncError = undefined
     this.onAsyncEvent = undefined
     for (const session of this.sessions.values()) {
@@ -1106,146 +1199,163 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
 
     const env: NodeJS.ProcessEnv = { ...process.env }
-    delete env.ANTIGRAVITY_LS_ADDRESS
-    delete env.ANTIGRAVITY_CSRF_TOKEN
-    delete env.ANTIGRAVITY_CONVERSATION_ID
-    delete env.ANTIGRAVITY_PROJECT_ID
+    stripInheritedHostEnv(env)
     env.HOME = this.options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
     env.SA_TICKET_ID = ctx.ticketId
     env.SA_ASSIGNMENT_ID = ctx.assignmentId
     env.SA_GENERATION = String(ctx.generation)
     env.SA_WORKER_HOST = '1'
 
-    const child = spawn(this.agyBin, [...this.baseArgs], {
-      cwd: effectiveCwd,
-      detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env,
-    })
+    const maxAttempts = 3
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.closed) throw new Error('AgyCliAdapter 已关闭')
+      const child = spawn(this.agyBin, [...this.baseArgs], {
+        cwd: effectiveCwd,
+        detached: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env,
+      })
 
-    let resolveExit!: () => void
-    const exitPromise = new Promise<void>(resolve => { resolveExit = resolve })
-    const session: ManagedAgyCliSession = {
-      child,
-      pgid: child.pid ?? null,
-      ctx,
-      sessionId: '',
-      turnSeq: 0,
-      promptInFlight: false,
-      exited: false,
-      exitPromise,
-      pendingRequests: new Map(),
-      nextRpcId: 0,
-      stderrTail: '',
-      chunkTail: '',
-      protocolUsageReported: false,
-      quotaWarning: null,
-      quotaReported: false,
-      requestedModel: typeof roleModel.model === 'string' && roleModel.model.trim() ? roleModel.model.trim() : null,
-      confirmedModel: null,
-      modelConfirmed: false,
-      reasoningApplied: !roleModel.reasoningEffort,
-      lastStopReason: null,
-      lastExitCode: null,
-      lastSignal: null,
-    }
+      let resolveExit!: () => void
+      const exitPromise = new Promise<void>(resolve => { resolveExit = resolve })
+      const session: ManagedAgyCliSession = {
+        child,
+        pgid: child.pid ?? null,
+        ctx,
+        sessionId: '',
+        turnSeq: 0,
+        promptInFlight: false,
+        exited: false,
+        exitPromise,
+        pendingRequests: new Map(),
+        nextRpcId: 0,
+        stderrTail: '',
+        chunkTail: '',
+        protocolUsageReported: false,
+        quotaWarning: null,
+        quotaReported: false,
+        requestedModel: typeof roleModel.model === 'string' && roleModel.model.trim() ? roleModel.model.trim() : null,
+        confirmedModel: null,
+        modelConfirmed: false,
+        reasoningApplied: !roleModel.reasoningEffort,
+        lastStopReason: null,
+        lastExitCode: null,
+        lastSignal: null,
+      }
 
-    const rejectPendingOnExit = (reason: string) => {
-      for (const [reqId, pending] of session.pendingRequests.entries()) {
-        session.pendingRequests.delete(reqId)
-        if (pending.timer) clearTimeout(pending.timer)
-        const err = isRateLimitSignal(undefined, `${reason} ${session.stderrTail}`)
-          ? withStatus429(reason)
-          : new Error(reason)
-        pending.reject(err)
+      const rejectPendingOnExit = (reason: string) => {
+        for (const [reqId, pending] of session.pendingRequests.entries()) {
+          session.pendingRequests.delete(reqId)
+          if (pending.timer) clearTimeout(pending.timer)
+          const err = isRateLimitSignal(undefined, `${reason} ${session.stderrTail}`)
+            ? withStatus429(reason)
+            : new Error(reason)
+          pending.reject(err)
+        }
+      }
+
+      child.once('error', error => {
+        session.exited = true
+        session.promptInFlight = false
+        rejectPendingOnExit(`agy acp 进程启动失败: ${error.message}`)
+        resolveExit()
+      })
+      child.once('exit', (code, signal) => {
+        this.clearIdleTimer(session)
+        session.exited = true
+        session.promptInFlight = false
+        session.lastExitCode = code
+        session.lastSignal = signal
+        if (session.sessionId) {
+          this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
+        }
+        rejectPendingOnExit(`agy acp 子进程提前退出 (code=${String(code)}, signal=${String(signal)})${session.stderrTail ? ': ' + session.stderrTail : ''}`)
+        resolveExit()
+      })
+
+      this.attachProtocolReader(session)
+
+      try {
+        await this.sendRequest(
+          session,
+          'initialize',
+          { protocolVersion: 1, clientCapabilities: {} },
+          this.handshakeTimeoutMs,
+        )
+        const workerToken = readFileSync(ctx.workerTokenPath, 'utf8').trim()
+        if (!workerToken) {
+          throw new Error(`Worker 令牌文件为空: ${ctx.workerTokenPath}`)
+        }
+        const createdRaw = await this.sendRequest(
+          session,
+          'session/new',
+          {
+            cwd: effectiveCwd,
+            mcpServers: [{
+              type: 'http',
+              name: 'super-agent-worker',
+              url: ctx.workerMcpUrl,
+              headers: [{ name: 'Authorization', value: `Bearer ${workerToken}` }],
+            }],
+          },
+          this.handshakeTimeoutMs,
+        )
+        const created = asRecord(createdRaw)
+        const sessionId = typeof created.sessionId === 'string' && created.sessionId.trim()
+          ? created.sessionId.trim()
+          : ''
+        if (!sessionId) {
+          throw new Error('agy acp session/new 未返回有效的 sessionId')
+        }
+        session.sessionId = sessionId
+        const modelsObj = asRecord(created.models)
+        const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
+        const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel, { currentModelId, modelsObj })
+        if (this.closed) throw new Error('AgyCliAdapter 已关闭')
+        const shouldRetryColdBoot = attempt < maxAttempts && !this.closed && (
+          (Boolean(roleModel.model?.trim()) && !modelApply.modelConfirmed && isColdBootModelCatalogError(modelApply.warning ?? ''))
+          || (created.models !== undefined && !modelApply.modelConfirmed && (!Array.isArray(modelsObj.availableModels) || modelsObj.availableModels.length === 0) && !currentModelId && isColdBootModelCatalogError(session.stderrTail))
+        )
+        if (shouldRetryColdBoot) {
+          session.sessionId = ''
+          try { child.stdin?.end() } catch {}
+          if (session.pgid && session.pgid > 0) {
+            try { process.kill(-session.pgid, 'SIGKILL') } catch {}
+          }
+          await sleep(500)
+          if (this.closed) throw new Error('AgyCliAdapter 已关闭')
+          continue
+        }
+        this.sessions.set(ctx.assignmentId, session)
+        this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
+
+        return {
+          adapter: this.adapter,
+          assignmentId: ctx.assignmentId,
+          generation: ctx.generation,
+          hostSessionId: sessionId,
+          hostTurnId: `turn-${ctx.generation}-1`,
+          pgid: session.pgid,
+          requestedModel: modelApply.requestedModel,
+          confirmedModel: modelApply.confirmedModel,
+          modelConfirmed: modelApply.modelConfirmed,
+          modelMismatch: modelApply.modelMismatch,
+          requestedReasoningEffort: modelApply.requestedReasoningEffort,
+          confirmedReasoningEffort: modelApply.confirmedReasoningEffort,
+          reasoningConfirmed: modelApply.reasoningConfirmed,
+          reasoningMismatch: modelApply.reasoningMismatch,
+          ...(modelApply.warning ? { modelWarning: modelApply.warning } : {}),
+        }
+      } catch (error) {
+        this.sessions.delete(ctx.assignmentId)
+        try { child.stdin?.end() } catch {}
+        if (session.pgid && session.pgid > 0) {
+          try { process.kill(-session.pgid, 'SIGKILL') } catch {}
+        }
+        throw error
       }
     }
-
-    child.once('error', error => {
-      session.exited = true
-      session.promptInFlight = false
-      rejectPendingOnExit(`agy acp 进程启动失败: ${error.message}`)
-      resolveExit()
-    })
-    child.once('exit', (code, signal) => {
-      this.clearIdleTimer(session)
-      session.exited = true
-      session.promptInFlight = false
-      session.lastExitCode = code
-      session.lastSignal = signal
-      if (session.sessionId) {
-        this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
-      }
-      rejectPendingOnExit(`agy acp 子进程提前退出 (code=${String(code)}, signal=${String(signal)})${session.stderrTail ? ': ' + session.stderrTail : ''}`)
-      resolveExit()
-    })
-
-    this.attachProtocolReader(session)
-
-    try {
-      await this.sendRequest(
-        session,
-        'initialize',
-        { protocolVersion: 1, clientCapabilities: {} },
-        this.handshakeTimeoutMs,
-      )
-      const workerToken = readFileSync(ctx.workerTokenPath, 'utf8').trim()
-      if (!workerToken) {
-        throw new Error(`Worker 令牌文件为空: ${ctx.workerTokenPath}`)
-      }
-      const createdRaw = await this.sendRequest(
-        session,
-        'session/new',
-        {
-          cwd: effectiveCwd,
-          mcpServers: [{
-            type: 'http',
-            name: 'super-agent-worker',
-            url: ctx.workerMcpUrl,
-            headers: [{ name: 'Authorization', value: `Bearer ${workerToken}` }],
-          }],
-        },
-        this.handshakeTimeoutMs,
-      )
-      const created = asRecord(createdRaw)
-      const sessionId = typeof created.sessionId === 'string' && created.sessionId.trim()
-        ? created.sessionId.trim()
-        : ''
-      if (!sessionId) {
-        throw new Error('agy acp session/new 未返回有效的 sessionId')
-      }
-      session.sessionId = sessionId
-      const modelsObj = asRecord(created.models)
-      const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
-      const modelApply = await this.tryApplyRoleModel(session, sessionId, roleModel, { currentModelId, modelsObj })
-      this.sessions.set(ctx.assignmentId, session)
-      this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
-
-      return {
-        adapter: this.adapter,
-        assignmentId: ctx.assignmentId,
-        generation: ctx.generation,
-        hostSessionId: sessionId,
-        hostTurnId: `turn-${ctx.generation}-1`,
-        pgid: session.pgid,
-        requestedModel: modelApply.requestedModel,
-        confirmedModel: modelApply.confirmedModel,
-        modelConfirmed: modelApply.modelConfirmed,
-        modelMismatch: modelApply.modelMismatch,
-        requestedReasoningEffort: modelApply.requestedReasoningEffort,
-        confirmedReasoningEffort: modelApply.confirmedReasoningEffort,
-        reasoningConfirmed: modelApply.reasoningConfirmed,
-        reasoningMismatch: modelApply.reasoningMismatch,
-        ...(modelApply.warning ? { modelWarning: modelApply.warning } : {}),
-      }
-    } catch (error) {
-      this.sessions.delete(ctx.assignmentId)
-      try { child.stdin?.end() } catch {}
-      if (session.pgid && session.pgid > 0) {
-        try { process.kill(-session.pgid, 'SIGKILL') } catch {}
-      }
-      throw error
-    }
+    throw new Error('agy acp 冷启动握手失败')
   }
 
   async deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
@@ -1560,10 +1670,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       return { resumed: false, reason: '缺少 hostSessionId，无法恢复 AGY CLI 会话' }
     }
     const env: NodeJS.ProcessEnv = { ...process.env }
-    delete env.ANTIGRAVITY_LS_ADDRESS
-    delete env.ANTIGRAVITY_CSRF_TOKEN
-    delete env.ANTIGRAVITY_CONVERSATION_ID
-    delete env.ANTIGRAVITY_PROJECT_ID
+    stripInheritedHostEnv(env)
     env.HOME = this.effectiveHome
     const child = spawn(this.agyBin, [...this.baseArgs], {
       cwd: process.cwd(),

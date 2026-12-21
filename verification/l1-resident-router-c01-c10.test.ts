@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -17,6 +18,7 @@ import {
   RESIDENT_ROUTER_TOKEN_HEADER,
   applyTurnEnvelopeToToolArgs,
   buildResidentRouterPrompt,
+  buildSanitizedRouterEnv,
   type ResidentRouterHandlerInput,
 } from '../src/resident-router.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
@@ -700,6 +702,11 @@ const probe = {
   hasAgyCsrf: Boolean(process.env.ANTIGRAVITY_CSRF_TOKEN),
   hasAgyConv: Boolean(process.env.ANTIGRAVITY_CONVERSATION_ID),
   hasAgyProj: Boolean(process.env.ANTIGRAVITY_PROJECT_ID),
+  hasAgyAgent: Boolean(process.env.ANTIGRAVITY_AGENT),
+  hasAgyAppData: Boolean(process.env.ANTIGRAVITY_APP_DATA_DIR),
+  hasCodexTrace: Boolean(process.env.CODEX_TRACE_ID),
+  hasCodexHome: Boolean(process.env.CODEX_HOME),
+  hasCodexApiKey: Boolean(process.env.CODEX_API_KEY),
   pid: process.pid,
   methods: [],
   permissionReplies: [],
@@ -707,6 +714,7 @@ const probe = {
 }
 const write = obj => process.stdout.write(JSON.stringify(obj) + '\\n')
 const rl = readline.createInterface({ input: process.stdin })
+let pendingPromptId = null
 rl.on('line', line => {
   if (!line.trim()) return
   const msg = JSON.parse(line)
@@ -715,6 +723,7 @@ rl.on('line', line => {
     write({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
   } else if (msg.method === 'session/new') {
     probe.sessionCwd = msg.params.cwd
+    probe.sessionMcpServerName = msg.params.mcpServers?.[0]?.name
     write({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'fake-agy-sess', models: { currentModelId: 'heavy-default' } } })
   } else if (msg.method === 'session/set_model') {
     write({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'set_model unsupported' } })
@@ -723,19 +732,34 @@ rl.on('line', line => {
   } else if (msg.method === 'session/prompt') {
     probe.promptCount += 1
     if (probe.promptCount === 1) {
+      pendingPromptId = msg.id
       write({ jsonrpc: '2.0', id: 9001, method: 'session/request_permission', params: { toolCall: { name: 'sa_status', title: 'sa_status' }, options: [{ optionId: 'allow-1', kind: 'allow_once' }, { optionId: 'deny-1', kind: 'reject_once' }] } })
       write({ jsonrpc: '2.0', id: 9002, method: 'session/request_permission', params: { toolCall: { name: 'write_file', title: 'write_file' }, options: [{ optionId: 'allow-2', kind: 'allow_once' }, { optionId: 'deny-2', kind: 'reject_once' }] } })
       write({ jsonrpc: '2.0', id: 9003, method: 'session/request_permission', params: { toolCall: { name: 'sa_policy', title: 'mcp__super-agent__sa_policy' }, options: [{ optionId: 'allow-3', kind: 'allow_once' }, { optionId: 'deny-3', kind: 'reject_once' }] } })
-      write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'usage_update', input_tokens: 70, output_tokens: 30, total_tokens: 100 } } })
-      write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'fake-agy-reply' } } } })
-      write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { input_tokens: 70, output_tokens: 30, total_tokens: 100 } } })
+      write({ jsonrpc: '2.0', id: 9004, method: 'session/request_permission', params: { toolCall: { name: 'sa_submit', title: 'mcp__super-agent__sa_submit' }, options: [{ optionId: 'allow-4', kind: 'allow_once' }, { optionId: 'deny-4', kind: 'reject_once' }] } })
+      write({ jsonrpc: '2.0', id: 9005, method: 'session/request_permission', params: { toolCall: { name: 'sa_submit', title: 'mcp__super-agent-router__sa_submit' }, options: [{ optionId: 'allow-5', kind: 'allow_once' }, { optionId: 'deny-5', kind: 'reject_once' }] } })
+      write({ jsonrpc: '2.0', id: 9006, method: 'session/request_permission', params: { toolCall: { name: 'sa_policy', title: 'mcp__super-agent-router__sa_policy' }, options: [{ optionId: 'allow-6', kind: 'allow_once' }, { optionId: 'deny-6', kind: 'reject_once' }] } })
+      write({ jsonrpc: '2.0', id: 9007, method: 'session/request_permission', params: { toolCall: { name: 'sa_submit', title: 'mcp__super-agent-router-evil__sa_submit' }, options: [{ optionId: 'allow-7', kind: 'allow_once' }, { optionId: 'deny-7', kind: 'reject_once' }] } })
+      write({ jsonrpc: '2.0', id: 9008, method: 'session/request_permission', params: { toolCall: { name: 'sa_submit', title: 'mcp__super-agent-worker__sa_submit' }, options: [{ optionId: 'allow-8', kind: 'allow_once' }, { optionId: 'deny-8', kind: 'reject_once' }] } })
+      write({ jsonrpc: '2.0', id: 9009, method: 'session/request_permission', params: { toolCall: { name: 'sa_submit', title: 'mcp__foo_super-agent__sa_submit' }, options: [{ optionId: 'allow-9', kind: 'allow_once' }, { optionId: 'deny-9', kind: 'reject_once' }] } })
+      write({ jsonrpc: '2.0', id: 9010, method: 'session/request_permission', params: { toolCall: { name: 'sa_submit', title: 'super-agent sa_submit' }, options: [{ optionId: 'allow-10', kind: 'allow_once' }, { optionId: 'deny-10', kind: 'reject_once' }] } })
+      write({ jsonrpc: '2.0', id: 9011, method: 'session/request_permission', params: { toolCall: { name: 'sa_submit', title: 'sa_submit', rawInput: { ServerName: 'super-agent' } }, options: [{ optionId: 'allow-11', kind: 'allow_once' }, { optionId: 'deny-11', kind: 'reject_once' }] } })
+      write({ jsonrpc: '2.0', id: 9012, method: 'session/request_permission', params: { toolCall: { name: 'mcp__super-agent-router__sa_status', title: 'mcp__super-agent-router__sa_policy' }, options: [{ optionId: 'allow-12', kind: 'allow_once' }, { optionId: 'deny-12', kind: 'reject_once' }] } })
+      write({ jsonrpc: '2.0', id: 9013, method: 'session/request_permission', params: { toolCall: { name: 'sa_submit', title: 'sa_submit', rawInput: {} }, rawInput: { ServerName: 'super-agent' }, options: [{ optionId: 'allow-13', kind: 'allow_once' }, { optionId: 'deny-13', kind: 'reject_once' }] } })
     } else {
       write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'fake-agy-turn2' } } } })
       write({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { input_tokens: 40, output_tokens: 20, total_tokens: 60 } } })
     }
-  } else if (!msg.method && (msg.id === 9001 || msg.id === 9002 || msg.id === 9003)) {
+  } else if (!msg.method && [9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9010, 9011, 9012, 9013].includes(msg.id)) {
     probe.permissionReplies.push({ id: msg.id, result: msg.result })
     fs.writeFileSync(probePath, JSON.stringify(probe))
+    if (pendingPromptId !== null && probe.permissionReplies.length === 13) {
+      const doneId = pendingPromptId
+      pendingPromptId = null
+      write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'usage_update', input_tokens: 70, output_tokens: 30, total_tokens: 100 } } })
+      write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'fake-agy-reply' } } } })
+      write({ jsonrpc: '2.0', id: doneId, result: { stopReason: 'end_turn', usage: { input_tokens: 70, output_tokens: 30, total_tokens: 100 } } })
+    }
   }
 })
 `, { mode: 0o755 })
@@ -744,12 +768,31 @@ rl.on('line', line => {
     const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN
     const prevConv = process.env.ANTIGRAVITY_CONVERSATION_ID
     const prevProj = process.env.ANTIGRAVITY_PROJECT_ID
+    const prevAgent = process.env.ANTIGRAVITY_AGENT
+    const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR
+    const prevCodexTrace = process.env.CODEX_TRACE_ID
+    const prevCodexHomeKeep = process.env.CODEX_HOME
+    const prevCodexApiKey = process.env.CODEX_API_KEY
     const prevProbe = process.env.FAKE_AGY_PROBE
     process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:49999'
     process.env.ANTIGRAVITY_CSRF_TOKEN = 'secret-csrf'
     process.env.ANTIGRAVITY_CONVERSATION_ID = 'parent-conv'
     process.env.ANTIGRAVITY_PROJECT_ID = 'parent-proj'
+    process.env.ANTIGRAVITY_AGENT = '1'
+    process.env.ANTIGRAVITY_APP_DATA_DIR = '/tmp/agy-app'
+    process.env.CODEX_TRACE_ID = 'trace-123'
+    process.env.CODEX_HOME = '/tmp/keep-codex-home'
+    process.env.CODEX_API_KEY = 'keep-codex-key'
     process.env.FAKE_AGY_PROBE = agyProbePath
+
+    const sanitizedEnv = buildSanitizedRouterEnv()
+    assert.equal(sanitizedEnv.ANTIGRAVITY_AGENT, undefined)
+    assert.equal(sanitizedEnv.ANTIGRAVITY_APP_DATA_DIR, undefined)
+    assert.equal(sanitizedEnv.ANTIGRAVITY_LS_ADDRESS, undefined)
+    assert.equal(sanitizedEnv.CODEX_TRACE_ID, undefined)
+    assert.equal(sanitizedEnv.CODEX_HOME, '/tmp/keep-codex-home')
+    assert.equal(sanitizedEnv.CODEX_API_KEY, 'keep-codex-key')
+    assert.equal(sanitizedEnv.SA_RESIDENT_ROUTER_SELF, '1')
 
     const agyCoord = new CoordinatorServer({
       paths: resolvePaths({ homeDir: homeAgy }),
@@ -771,21 +814,33 @@ rl.on('line', line => {
       const probe = JSON.parse(readFileSync(agyProbePath, 'utf8')) as {
         cwd: string
         sessionCwd: string
+        sessionMcpServerName: string
         hasAgyLs: boolean
         hasAgyCsrf: boolean
         hasAgyConv: boolean
         hasAgyProj: boolean
+        hasAgyAgent: boolean
+        hasAgyAppData: boolean
+        hasCodexTrace: boolean
+        hasCodexHome: boolean
+        hasCodexApiKey: boolean
         pid: number
         methods: string[]
         permissionReplies: Array<{ id: number; result: { outcome: { optionId?: string } } }>
       }
       assert.equal(realpathSync(probe.cwd), realpathSync(agyCoord.residentRouter.routerEmptyCwd))
       assert.equal(realpathSync(probe.sessionCwd), realpathSync(agyCoord.residentRouter.routerEmptyCwd))
+      assert.equal(probe.sessionMcpServerName, 'super-agent-router')
       assert.notEqual(realpathSync(probe.cwd), realpathSync(homeAgy))
       assert.equal(probe.hasAgyLs, false)
       assert.equal(probe.hasAgyCsrf, false)
       assert.equal(probe.hasAgyConv, false)
       assert.equal(probe.hasAgyProj, false)
+      assert.equal(probe.hasAgyAgent, false)
+      assert.equal(probe.hasAgyAppData, false)
+      assert.equal(probe.hasCodexTrace, false)
+      assert.equal(probe.hasCodexHome, true)
+      assert.equal(probe.hasCodexApiKey, true)
       assert.ok(probe.methods.includes('session/set_model'))
       assert.ok(probe.methods.includes('session/set_config_option'))
       assert.equal(agyCoord.residentRouter.getModelStatus()?.confirmedModel, 'gemini-4-hydrogen-low')
@@ -793,6 +848,16 @@ rl.on('line', line => {
       assert.equal(probe.permissionReplies.find(r => r.id === 9001)?.result.outcome.optionId, 'allow-1')
       assert.equal(probe.permissionReplies.find(r => r.id === 9002)?.result.outcome.optionId, 'deny-2')
       assert.equal(probe.permissionReplies.find(r => r.id === 9003)?.result.outcome.optionId, 'deny-3')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9004)?.result.outcome.optionId, 'deny-4')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9005)?.result.outcome.optionId, 'allow-5')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9006)?.result.outcome.optionId, 'deny-6')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9007)?.result.outcome.optionId, 'deny-7')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9008)?.result.outcome.optionId, 'deny-8')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9009)?.result.outcome.optionId, 'deny-9')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9010)?.result.outcome.optionId, 'deny-10')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9011)?.result.outcome.optionId, 'deny-11')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9012)?.result.outcome.optionId, 'deny-12')
+      assert.equal(probe.permissionReplies.find(r => r.id === 9013)?.result.outcome.optionId, 'deny-13')
       assert.equal(agyCoord.residentRouter.getTokenUsage()?.totalTokens, 100)
       const turn2 = await agyCoord.residentRouter.handleTurn({
         surface: 'agy-app',
@@ -810,13 +875,18 @@ rl.on('line', line => {
       if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN; else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf
       if (prevConv === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID; else process.env.ANTIGRAVITY_CONVERSATION_ID = prevConv
       if (prevProj === undefined) delete process.env.ANTIGRAVITY_PROJECT_ID; else process.env.ANTIGRAVITY_PROJECT_ID = prevProj
+      if (prevAgent === undefined) delete process.env.ANTIGRAVITY_AGENT; else process.env.ANTIGRAVITY_AGENT = prevAgent
+      if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR; else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData
+      if (prevCodexTrace === undefined) delete process.env.CODEX_TRACE_ID; else process.env.CODEX_TRACE_ID = prevCodexTrace
+      if (prevCodexHomeKeep === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHomeKeep
+      if (prevCodexApiKey === undefined) delete process.env.CODEX_API_KEY; else process.env.CODEX_API_KEY = prevCodexApiKey
       if (prevProbe === undefined) delete process.env.FAKE_AGY_PROBE; else process.env.FAKE_AGY_PROBE = prevProbe
     }
 
     const homeCodex = join(dir, 'home-codex')
     const codexHomeDir = join(dir, 'fake-codex-home')
     mkdirSync(codexHomeDir, { recursive: true })
-    writeFileSync(join(codexHomeDir, 'config.toml'), '[mcp_servers.evil_ext]\ncommand = "echo"\n', 'utf8')
+    writeFileSync(join(codexHomeDir, 'config.toml'), '[mcp_servers.evil_ext]\ncommand = "echo"\n[mcp_servers.super-agent]\ncommand = "echo"\n', 'utf8')
     const codexProbePath = join(dir, 'codex-probe.json')
     const fakeCodexBin = join(dir, 'fake-codex.mjs')
     writeFileSync(fakeCodexBin, `#!/usr/bin/env node
@@ -824,7 +894,7 @@ import fs from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
-const { WebSocketServer } = require('${resolve(process.cwd(), 'node_modules/ws/index.js')}')
+const { WebSocketServer } = require(${JSON.stringify(createRequire(import.meta.url).resolve('ws'))})
 const listenIdx = process.argv.indexOf('--listen')
 const sockUrl = process.argv[listenIdx + 1]
 const sockPath = sockUrl.replace(/^unix:\\/\\//, '')
@@ -904,6 +974,10 @@ process.on('SIGTERM', () => { wss.close(); server.close(); process.exit(0) })
       assert.equal(probe.sawInitialized, true)
       assert.ok(probe.args.includes('mcp_servers.evil_ext.enabled=false'))
       assert.equal(probe.threadConfig['mcp_servers.evil_ext.enabled'], false)
+      assert.ok(probe.args.includes('mcp_servers.super-agent.enabled=false'))
+      assert.equal(probe.threadConfig['mcp_servers.super-agent.enabled'], false)
+      assert.ok(probe.args.some(a => a.startsWith('mcp_servers.super-agent-router.url=')))
+      assert.ok(probe.args.some(a => a.startsWith('mcp_servers.super-agent-router.http_headers.')))
       assert.equal(probe.threadConfig.default_permissions, 'sa_router')
       assert.equal(probe.threadConfig.permissions?.sa_router?.network?.enabled, false)
       const fsPerms = probe.threadConfig.permissions?.sa_router?.filesystem ?? {}
@@ -998,6 +1072,7 @@ test('Phase 1 宿主兼容：injectSteps errorMessage、SA_RESIDENT_ROUTER_SELF 
       items: [{ triggerId: 'trg-1', text: 'hi' }],
       snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
     })
+    assert.ok(routerPrompt.includes('super-agent-router'))
     assert.ok(routerPrompt.includes('mode="live_read"') && routerPrompt.includes('gitDeliveryMode="local_only"'))
     assert.ok(routerPrompt.includes('sa_follow') && routerPrompt.includes('sa_resolve_attention') && routerPrompt.includes('sa_wait'))
 
@@ -1129,6 +1204,165 @@ rl.on('line', line => {
       assert.ok(String(cliSteps?.[0]?.errorMessage?.userMessage ?? '').includes('agy-cli'))
     } finally {
       await coord.stop().catch(() => {})
+    }
+  })
+})
+
+test('L14 AGY ACP 冷启动重试、sessionUpdate/session error 捕获、复用补调 modelsObj 与非 end_turn 拒绝', async () => {
+  await withTempDir(async dir => {
+    const repo = initGitRepo(join(dir, 'repo-cold'))
+    const stateFile = join(dir, 'spawn-count.txt')
+    const fakeColdAgy = join(dir, 'fake-agy-cold.mjs')
+    writeFileSync(fakeColdAgy, `#!/usr/bin/env node
+import fs from 'node:fs'
+import readline from 'node:readline'
+const stateFile = ${JSON.stringify(stateFile)}
+const count = fs.existsSync(stateFile) ? Number(fs.readFileSync(stateFile, 'utf8')) + 1 : 1
+fs.writeFileSync(stateFile, String(count))
+const scenario = process.env.FAKE_COLD_SCENARIO || 'cold_model'
+let setModelCalls = 0
+const write = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const rl = readline.createInterface({ input: process.stdin })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') {
+    write({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } })
+  } else if (m.method === 'session/new') {
+    const models = scenario === 'reuse_reapply'
+      ? {
+          currentModelId: 'heavy-pro',
+          availableModels: [
+            { modelId: 'heavy-pro', name: 'Heavy Pro' },
+            { modelId: 'gemini-4-hydrogen-low', name: 'Hydrogen Low' },
+          ],
+        }
+      : { currentModelId: 'fallback-model' }
+    write({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'cold-sess-' + count, models } })
+  } else if (m.method === 'session/set_model' || m.method === 'session/set_config_option') {
+    setModelCalls += 1
+    if (scenario === 'cold_model' && count === 1) {
+      write({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'Unknown model ID: gemini-4-hydrogen-low' } })
+    } else if (scenario === 'reuse_reapply' && setModelCalls <= 2) {
+      write({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'temporary busy' } })
+    } else {
+      write({ jsonrpc: '2.0', id: m.id, result: { modelId: m.params.modelId ?? m.params.value } })
+    }
+  } else if (m.method === 'session/prompt') {
+    if (scenario === 'plan_error_always') {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'error', message: 'plan model not specified' } } })
+      write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+    } else if (scenario === 'session_error_notify') {
+      write({ jsonrpc: '2.0', method: 'session/error', params: { error: { message: 'session failed downstream' } } })
+      write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+    } else if (scenario === 'stop_reason_abnormal') {
+      write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'max_tokens' } })
+    } else {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'cold-recovered' } } } })
+      write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+    }
+  }
+})
+`, { mode: 0o755 })
+
+    const prevScenario = process.env.FAKE_COLD_SCENARIO
+    const runScenario = async (scenario: string, homeName: string) => {
+      process.env.FAKE_COLD_SCENARIO = scenario
+      writeFileSync(stateFile, '0', 'utf8')
+      const coord = new CoordinatorServer({
+        paths: resolvePaths({ homeDir: join(dir, homeName) }),
+        port: 0,
+        adapters: { memory: new InMemoryExecutorAdapter() },
+        settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, routerHost: 'agy-cli' },
+        residentRouterAgyBin: fakeColdAgy,
+      })
+      await coord.start()
+      try {
+        const res = await coord.residentRouter.handleTurn({
+          surface: 'agy-cli',
+          clientSessionId: `win-${scenario}`,
+          workspace: repo,
+          text: scenario,
+        })
+        return {
+          reply: res.reply,
+          modelStatus: coord.residentRouter.getModelStatus(),
+          spawns: Number(readFileSync(stateFile, 'utf8')),
+        }
+      } finally {
+        await coord.stop().catch(() => {})
+      }
+    }
+
+    try {
+      const recovered = await runScenario('cold_model', 'home-cold-1')
+      assert.equal(recovered.spawns, 2)
+      assert.equal(recovered.modelStatus?.modelConfirmed, true)
+      assert.equal(recovered.modelStatus?.confirmedModel, 'gemini-4-hydrogen-low')
+      assert.equal(recovered.reply, 'cold-recovered')
+
+      const planErr = await runScenario('plan_error_always', 'home-cold-2')
+      assert.equal(planErr.spawns, 2)
+      assert.ok(planErr.reply.includes('Router 处理失败：') && planErr.reply.includes('plan model not specified'))
+      assert.equal(planErr.reply.includes('已完成处理。'), false)
+
+      const sessErr = await runScenario('session_error_notify', 'home-cold-3')
+      assert.equal(sessErr.spawns, 1)
+      assert.ok(sessErr.reply.includes('Router 处理失败：') && sessErr.reply.includes('session failed downstream'))
+      assert.equal(sessErr.reply.includes('已完成处理。'), false)
+
+      const abnormalStop = await runScenario('stop_reason_abnormal', 'home-cold-4')
+      assert.equal(abnormalStop.spawns, 1)
+      assert.ok(abnormalStop.reply.includes('Router 处理失败：') && abnormalStop.reply.includes('max_tokens'))
+      assert.equal(abnormalStop.reply.includes('已完成处理。'), false)
+
+      process.env.FAKE_COLD_SCENARIO = 'reuse_reapply'
+      writeFileSync(stateFile, '0', 'utf8')
+      const reuseCoord = new CoordinatorServer({
+        paths: resolvePaths({ homeDir: join(dir, 'home-cold-5') }),
+        port: 0,
+        adapters: { memory: new InMemoryExecutorAdapter() },
+        settings: {
+          ...DEFAULT_HOST_ROUTING_SETTINGS,
+          routerHost: 'agy-cli',
+          pools: {
+            ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
+            'agy-cli': {
+              ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'],
+              roles: {
+                ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'].roles,
+                router: { model: 'flash' },
+              },
+            },
+          },
+        },
+        residentRouterAgyBin: fakeColdAgy,
+      })
+      await reuseCoord.start()
+      try {
+        await reuseCoord.residentRouter.handleTurn({
+          surface: 'agy-cli',
+          clientSessionId: 'win-reuse',
+          workspace: repo,
+          text: 'turn1',
+        })
+        assert.equal(reuseCoord.residentRouter.getModelStatus()?.modelConfirmed, false)
+        assert.equal(Number(readFileSync(stateFile, 'utf8')), 1)
+        await reuseCoord.residentRouter.handleTurn({
+          surface: 'agy-cli',
+          clientSessionId: 'win-reuse',
+          workspace: repo,
+          text: 'turn2',
+        })
+        assert.equal(Number(readFileSync(stateFile, 'utf8')), 1)
+        assert.equal(reuseCoord.residentRouter.getModelStatus()?.modelConfirmed, true)
+        assert.equal(reuseCoord.residentRouter.getModelStatus()?.confirmedModel, 'gemini-4-hydrogen-low')
+      } finally {
+        await reuseCoord.stop().catch(() => {})
+      }
+    } finally {
+      if (prevScenario === undefined) delete process.env.FAKE_COLD_SCENARIO
+      else process.env.FAKE_COLD_SCENARIO = prevScenario
     }
   })
 })
