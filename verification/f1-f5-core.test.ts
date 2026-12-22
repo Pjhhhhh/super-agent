@@ -888,8 +888,8 @@ test('V2: 多工单 sa_submit 与写模式 sa_memory 计入 appliedOps，且终�
 })
 
 test('V3: pendingPushClaims TTL 不超过 OutboxRelay ackTimeoutMs(30s) 且薄包装器未返回 sessionId 不锁随机 UUID', async () => {
-  const httpSource = readFileSync(resolve('src/http-mcp.ts'), 'utf8')
-  const ttlMatch = /pendingPushClaims\.set\(nonce,[\s\S]*?expiresAt:\s*Date\.now\(\)\s*\+\s*([\d_]+)/.exec(httpSource)
+  const relaySource = readFileSync(resolve('src/outbox-relay.ts'), 'utf8')
+  const ttlMatch = /DEFAULT_PUSH_CLAIM_TTL_MS\s*=\s*([\d_]+)/.exec(relaySource)
   assert.ok(ttlMatch)
   const ttlMs = Number(ttlMatch[1]!.replace(/_/g, ''))
   assert.ok(ttlMs > 0 && ttlMs <= 30_000)

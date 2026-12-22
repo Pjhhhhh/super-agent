@@ -70,7 +70,7 @@ import {
   type BackupMetadata,
 } from './backup.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
-import { OutboxRelay, type DesktopNotificationEvent, type HeartbeatOutboxItem } from './outbox-relay.ts'
+import { OutboxRelay, type AgyAppPushTransport, type DesktopNotificationEvent, type HeartbeatOutboxItem } from './outbox-relay.ts'
 import { sanitizeCompactSummary } from './privacy-guard.ts'
 import { renderPanelHtml } from './panel.ts'
 import { SourcePoller, type SourcePollFetcher, type SourcePollerReport } from './source-poller.ts'
@@ -78,11 +78,9 @@ import {
   computeDaemonBuildInfo,
   ensurePaths,
   isLoopbackLsAddress,
-  loadAgyAppEndpointInfo,
   loadAutoRoutePolicyFile,
   loadOrCreateAdminToken,
   loadOrCreateAuthToken,
-  normalizeLoopbackLsBaseUrl,
   resolvePaths,
   saveAgyAppEndpointInfo,
   saveAutoRoutePolicyFile,
@@ -181,6 +179,7 @@ export interface CoordinatorServerOptions {
   readonly residentRouterHardTimeoutMs?: number
   readonly residentRouterAgyBin?: string
   readonly residentRouterCodexBin?: string
+  readonly agyAppPushTransport?: AgyAppPushTransport
 }
 
 const RECENT_OUTBOX_LIMIT = 20
@@ -892,18 +891,6 @@ export class CoordinatorServer {
   private readonly pendingVerifications = new Map<string, Promise<TicketView | undefined>>()
   private readonly controlDispatches = new Set<Promise<DispatchSummary>>()
   private readonly notifiedDesktopKeys = new Set<string>()
-  private readonly agyAppWindowEndpoints = new Map<string, { readonly address: string; readonly csrfToken: string }>()
-  private readonly pendingPushClaims = new Map<string, {
-    readonly surface: PoolKey
-    readonly clientSessionId: string
-    readonly workspace: string
-    readonly acks: readonly { readonly workspace: string; readonly ackId: string }[]
-    readonly ackIds: readonly string[]
-    readonly markdown: string
-    readonly expiresAt: number
-  }>()
-  private readonly pushInFlightKeys = new Set<string>()
-  private agyAppIdleRetryTimer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
   private server: Server | null = null
   private boundPort = 0
@@ -1211,6 +1198,8 @@ export class CoordinatorServer {
       coalesceMs: this.coalesceMs,
       listSessions: () => this.sessions.values(),
       notificationsEnabled,
+      agyAppEndpointPath: this.paths.agyAppEndpointPath,
+      ...(options.agyAppPushTransport ? { agyAppPushTransport: options.agyAppPushTransport } : {}),
       ...(options.desktopNotifier ? { desktopNotifier: options.desktopNotifier } : {}),
     })
     this.sourcePoller = new SourcePoller({
@@ -2024,12 +2013,6 @@ export class CoordinatorServer {
     }
     await this.residentRouter.close()
     this.outboxRelay.stop()
-    if (this.agyAppIdleRetryTimer) {
-      clearTimeout(this.agyAppIdleRetryTimer)
-      this.agyAppIdleRetryTimer = null
-    }
-    this.pendingPushClaims.clear()
-    this.pushInFlightKeys.clear()
     for (const adapter of Object.values(this.adapters)) {
       if (adapter instanceof AgyCliAdapter) adapter.close()
     }
@@ -4290,7 +4273,7 @@ export class CoordinatorServer {
       }
       if (surface === 'agy-app') {
         for (const ws of authorizedSessionWorkspaces) {
-          void this.pushAgyAppOutboxIfIdle({ surface, clientSessionId }, ws).catch(() => {})
+          void this.outboxRelay.pushAgyAppOutboxIfIdle({ surface, clientSessionId }, ws).catch(() => {})
         }
       }
     }
@@ -5472,23 +5455,7 @@ export class CoordinatorServer {
   }
 
   private recordAgyAppEndpoint(surface: PoolKey, clientSessionId: string, raw: unknown): void {
-    if (surface !== 'agy-app' || !clientSessionId || typeof raw !== 'object' || raw === null || Array.isArray(raw)) return
-    const obj = raw as Record<string, unknown>
-    const rawAddr = typeof obj.address === 'string' ? obj.address.trim() : ''
-    const csrfToken = typeof obj.csrfToken === 'string' ? obj.csrfToken.trim() : ''
-    if (!rawAddr || !csrfToken || !isLoopbackLsAddress(rawAddr)) return
-    try {
-      const address = normalizeLoopbackLsBaseUrl(rawAddr)
-      this.agyAppWindowEndpoints.set(`${surface}\0${clientSessionId}`, { address, csrfToken })
-    } catch {}
-  }
-
-  private purgeExpiredPushClaims(now = Date.now()): void {
-    for (const [nonce, claim] of this.pendingPushClaims) {
-      if (claim.expiresAt <= now) {
-        this.pendingPushClaims.delete(nonce)
-      }
-    }
+    this.outboxRelay.recordAgyAppEndpoint(surface, clientSessionId, raw)
   }
 
   private async handleRouterPushClaim(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -5527,43 +5494,21 @@ export class CoordinatorServer {
     }
     const rawWorkspace = typeof obj.workspace === 'string' && obj.workspace.trim() ? obj.workspace.trim() : ''
     const normalizedWs = rawWorkspace ? outboxWorkspace(this.normalizeRouterWorkspace(rawWorkspace)) : ''
-    this.purgeExpiredPushClaims()
-    const matchesClaim = (candidate: { surface: PoolKey; clientSessionId: string; workspace: string; acks: readonly { workspace: string }[] }) => {
-      const wsOk = !normalizedWs
-        || outboxWorkspace(candidate.workspace) === normalizedWs
-        || candidate.acks.some(a => outboxWorkspace(a.workspace) === normalizedWs)
-      return candidate.surface === surface && candidate.clientSessionId === clientSessionId && wsOk
-    }
-    let claimKey = rawNonce
-    let claim = rawNonce ? this.pendingPushClaims.get(rawNonce) : undefined
-    if (rawNonce) {
-      if (!claim) {
-        sendJson(res, 404, { error: '回执凭证不存在或已过期' })
-        return
-      }
-      if (!matchesClaim(claim)) {
-        sendJson(res, 403, { error: '回执凭证不属于当前会话' })
-        return
-      }
-    } else {
-      for (const [k, candidate] of this.pendingPushClaims.entries()) {
-        if (matchesClaim(candidate)) {
-          claimKey = k
-          claim = candidate
-          break
-        }
-      }
-      if (!claim) {
-        sendJson(res, 404, { error: '回执凭证不存在或已过期' })
-        return
-      }
-    }
-    this.pendingPushClaims.delete(claimKey)
-    sendJson(res, 200, {
-      markdown: claim.markdown,
-      ackIds: claim.ackIds,
-      acks: claim.acks,
+    const result = this.outboxRelay.consumePushClaim({
+      nonce: rawNonce,
+      surface,
+      clientSessionId,
+      normalizedWorkspace: normalizedWs,
     })
+    if (result.status === 'not_found') {
+      sendJson(res, 404, { error: result.error })
+      return
+    }
+    if (result.status === 'forbidden') {
+      sendJson(res, 403, { error: result.error })
+      return
+    }
+    sendJson(res, 200, result.claim)
   }
 
   private markWindowRouterSessionIdle(surface: PoolKey, clientSessionId: string): void {
@@ -5577,148 +5522,7 @@ export class CoordinatorServer {
     if (!this.stopped) this.drainOutbox()
   }
 
-  private scheduleAgyAppIdleRetry(): void {
-    if (this.stopped || this.agyAppIdleRetryTimer) return
-    this.agyAppIdleRetryTimer = setTimeout(() => {
-      this.agyAppIdleRetryTimer = null
-      if (!this.stopped) this.scheduleAgyAppIdlePushes()
-    }, 1_200)
-    this.agyAppIdleRetryTimer.unref?.()
-  }
-
-  private scheduleAgyAppIdlePushes(): void {
-    const seen = new Set<string>()
-    for (const item of this.domain.store.listOutbox('pending')) {
-      if (item.channel.source !== 'local:agy-app') continue
-      const clientSessionId = item.channel.thread?.trim()
-      const workspace = item.channel.address.workspace?.trim()
-      if (!clientSessionId || !workspace) continue
-      const key = `${clientSessionId}\0${outboxWorkspace(workspace)}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      void this.pushAgyAppOutboxIfIdle({ surface: 'agy-app', clientSessionId }, workspace).catch(() => {})
-    }
-  }
-
-  private async pushAgyAppOutboxIfIdle(channel: ChannelContext, workspace: string): Promise<void> {
-    if (channel.surface !== 'agy-app' || this.stopped) return
-    const normalizedWs = outboxWorkspace(workspace)
-    const key = `${channel.clientSessionId}\0${normalizedWs}`
-    if (this.pushInFlightKeys.has(key)) return
-    this.purgeExpiredPushClaims()
-    for (const claim of this.pendingPushClaims.values()) {
-      if (
-        claim.surface === 'agy-app'
-        && claim.clientSessionId === channel.clientSessionId
-        && outboxWorkspace(claim.workspace) === normalizedWs
-      ) {
-        return
-      }
-    }
-    const endpoint = this.agyAppWindowEndpoints.get(`${channel.surface}\0${channel.clientSessionId}`)
-      ?? loadAgyAppEndpointInfo(this.paths.agyAppEndpointPath)
-    if (!endpoint || !endpoint.address || !endpoint.csrfToken) return
-    if (!this.domain.store.pendingOutbox({ source: 'local:agy-app', thread: channel.clientSessionId, workspace: normalizedWs }).length) {
-      return
-    }
-    const winSession = this.domain.store.getRouterSession('agy-app', channel.clientSessionId)
-    if (winSession?.status === 'active') {
-      this.scheduleAgyAppIdleRetry()
-      return
-    }
-    this.pushInFlightKeys.add(key)
-    let reservedAckIds: string[] = []
-    let createdNonce: string | null = null
-    try {
-      const baseUrl = normalizeLoopbackLsBaseUrl(endpoint.address)
-      const stateRes = await fetch(`${baseUrl}/product.v1.ConversationService/GetConversation`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(4_000),
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-antigravity-csrf-token': endpoint.csrfToken,
-        },
-        body: JSON.stringify({ conversationId: channel.clientSessionId }),
-      })
-      if (!stateRes.ok) {
-        this.scheduleAgyAppIdleRetry()
-        return
-      }
-      const stateBody = asObj(await stateRes.json().catch(() => ({})))
-      const directState = asObj(stateBody.state)
-      const nestedConv = asObj(stateBody.conversation)
-      const nestedState = asObj(nestedConv.state)
-      const runState = typeof directState.runState === 'string' && directState.runState.trim()
-        ? directState.runState.trim()
-        : (typeof nestedState.runState === 'string' ? nestedState.runState.trim() : '')
-      const hasQueuedSteps = (Array.isArray(directState.queuedSteps) && directState.queuedSteps.length > 0)
-        || (Array.isArray(nestedState.queuedSteps) && nestedState.queuedSteps.length > 0)
-      if (runState !== 'RUN_STATE_IDLE' || hasQueuedSteps) {
-        this.scheduleAgyAppIdleRetry()
-        return
-      }
-      const allIndexRows = this.domain.store.listTicketIndices()
-      const idByCoreId = new Map(allIndexRows.map(t => [t.coreId, t.id]))
-      const titleByTicketId = new Map(allIndexRows.map(t => [t.id, t.title]))
-      const items = this.outboxRelay.consumeForHeartbeat(
-        'agy-app',
-        channel.clientSessionId,
-        idByCoreId,
-        workspace,
-        'explicit',
-        { titleByTicketId, untruncated: true },
-      )
-      if (!items.length) return
-      reservedAckIds = [...new Set(items.map(item => item.ackId))]
-      const acks = reservedAckIds.map(ackId => ({ workspace: normalizedWs, ackId }))
-      const lines = items.map(item => {
-        const ids = Array.isArray(item.ticketIds) && item.ticketIds.length > 0
-          ? item.ticketIds
-          : (item.ticketId ? [item.ticketId] : [])
-        const idPrefix = ids.length > 0 ? `**[${ids.join(', ')}]** ` : ''
-        const title = item.title ? `${item.title}: ` : ''
-        return `- ${idPrefix}${title}${item.text.trim()}`
-      })
-      const markdown = `**[后台回执]**\n${lines.join('\n')}`
-      const nonce = randomBytes(6).toString('hex')
-      createdNonce = nonce
-      this.pendingPushClaims.set(nonce, {
-        surface: 'agy-app',
-        clientSessionId: channel.clientSessionId,
-        workspace: normalizedWs,
-        acks,
-        ackIds: reservedAckIds,
-        markdown,
-        expiresAt: Date.now() + 25_000,
-      })
-      const pushRes = await fetch(`${baseUrl}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(5_000),
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-antigravity-csrf-token': endpoint.csrfToken,
-        },
-        body: JSON.stringify({
-          cascadeId: channel.clientSessionId,
-          items: [{ text: '[后台回执] 同步结果' }],
-        }),
-      })
-      if (!pushRes.ok) {
-        this.pendingPushClaims.delete(nonce)
-        this.outboxRelay.releaseAttempts(reservedAckIds, 'agy_push_failed')
-      }
-    } catch {
-      if (createdNonce) this.pendingPushClaims.delete(createdNonce)
-      if (reservedAckIds.length > 0) this.outboxRelay.releaseAttempts(reservedAckIds, 'agy_push_error')
-    } finally {
-      this.pushInFlightKeys.delete(key)
-    }
-  }
-
   drainOutbox(): void {
-    this.outboxRelay.drainOutbox()
-    if (!this.stopped) this.scheduleAgyAppIdlePushes()
+    if (!this.stopped) this.outboxRelay.drainOutbox()
   }
 }
