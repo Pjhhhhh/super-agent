@@ -2254,6 +2254,7 @@ export class Domain {
         ...(specifiedReasoningEffort !== null ? { specifiedReasoningEffort } : {}),
         ...(modelLocked ? { modelLocked: true } : {}),
         ...(account !== null ? { account } : {}),
+        ...(entry.task.allowSubagents === true ? { allowSubagents: true } : {}),
         ...(entry.task.reviewRequired === true ? { reviewRequired: true } : {}),
         isolateWorktreeMode: entry.isolateWorktreeMode,
         ...(entry.task.reviewTargetTicketId?.trim()
@@ -2886,6 +2887,7 @@ export class Domain {
         instructions: launchInstructions,
         workerMcpUrl: this.workerMcpUrl,
         workerTokenPath: this.workerTokenPathFor(row.id, assignment.id, generation),
+        ...(meta.allowSubagents === true ? { allowSubagents: true } : {}),
       }
       this.store.saveDoc('launch_version', launchAttemptId, row.requirementsVersion)
       const { model, provider, reasoningEffort } = roleModel

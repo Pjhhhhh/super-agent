@@ -247,6 +247,7 @@ const ROUTER_TOOLS = [
               reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
               modelLocked: { type: 'boolean', description: '是否锁定指定模型禁止降级' },
               account: { type: 'string', description: '可选：指定账号标识用于配额冷却隔离' },
+              allowSubagents: { type: 'boolean', description: '可选：仅当用户明确要求子代理或指定子 Agent 协作时设为 true，默认禁止' },
               isolateWorktree: { type: 'boolean', description: 'Git 写工单 worktree 隔离策略：省略时遇同仓并发占用自动隔离，true 强制隔离，false 禁止自动隔离并在冲突时排队' },
               gitDeliveryMode: {
                 type: 'string',
@@ -815,6 +816,9 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
       reviewTargetTicketId = reviewTargetTicketIdRaw.trim().toUpperCase()
     }
     assertNoRemovedReviewModeFields(obj)
+    if (obj.allowSubagents !== undefined && typeof obj.allowSubagents !== 'boolean') {
+      throw new Error('allowSubagents 必须为布尔值')
+    }
     if (obj.reviewRequired !== undefined && typeof obj.reviewRequired !== 'boolean') {
       throw new Error('reviewRequired 必须为布尔值')
     }
@@ -838,6 +842,7 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(typeof obj.modelLocked === 'boolean' ? { modelLocked: obj.modelLocked } : {}),
       ...(account !== undefined ? { account } : {}),
+      ...(obj.allowSubagents === true ? { allowSubagents: true } : {}),
       ...(obj.reviewRequired !== undefined ? { reviewRequired: obj.reviewRequired } : {}),
       ...(reviewTargetTicketId !== undefined ? { reviewTargetTicketId } : {}),
     }

@@ -23,6 +23,7 @@ export interface TicketSchedulingMeta {
   readonly account?: string | null
   readonly humanPriority?: number
   readonly originSurface?: SurfaceKey | null
+  readonly allowSubagents?: boolean
   readonly reviewRequired?: boolean
   readonly reviewTargetTicketId?: string | null
   readonly isolateWorktreeMode?: 'auto' | 'always' | 'never' | null

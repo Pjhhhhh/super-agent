@@ -38,6 +38,7 @@ import {
 } from '../model-evidence.ts'
 import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from '../paths.ts'
 import { readAgyTranscriptModelEvidence, readAgyTranscriptUsage } from './agy-transcript.ts'
+import { findAssignmentProcessIdsAsync } from './codex-app-server.ts'
 
 export const DEFAULT_AGY_CLI_ARGS = [
   'acp',
@@ -428,7 +429,9 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
     '',
     '[执行纪律]',
     '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
-    '- 禁止调用 invoke_subagent、define_subagent、run_workflow 或 swarm 委派子代理（会导致当前执行轮在子代理返回前提前结束）；所有目录检查、文件读写、测试与 sa_worker_report 必须在当前会话内直接完成。',
+    ctx.allowSubagents === true
+      ? '- 本工单已按用户要求显式授权子代理（allowSubagents=true）：可按需调用 invoke_subagent / define_subagent / manage_subagents 协作，但必须等待所有子代理结束并清理后再调用 sa_worker_report；严禁越权触碰敏感路径。'
+      : '- 禁止调用 invoke_subagent、define_subagent、run_workflow 或 swarm 委派子代理（会导致当前执行轮在子代理返回前提前结束）；所有目录检查、文件读写、测试与 sa_worker_report 必须在当前会话内直接完成。',
     ...modeRules,
     '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
     `- 请通过已挂载的 super-agent-worker MCP 工具（sa_worker_progress、sa_worker_attention、sa_worker_report）向 ${ctx.workerMcpUrl} 上报进展与完工结论。`,
@@ -1598,6 +1601,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const isExecCommand = /(exec|shell|bash|command|terminal)/i.test(`${kind} ${combinedLabel}`)
     const cmdLine = firstNonEmptyString(mergedInput.CommandLine, mergedInput.command, mergedInput.cmd)
     const isSubagentTool = SUBAGENT_DELEGATION_TOOL_PATTERN.test(combinedLabel)
+    const subagentAllowed = isSubagentTool
+      && session.ctx.allowSubagents === true
+      && !touchesSensitive
+      && /(?:^|[^a-z0-9_])(invoke_subagent|define_subagent|manage_subagents)(?:[^a-z0-9_]|$)/i.test(combinedLabel)
     const writePathCandidates = extractAllWriteTargetPaths(params, toolCall, mergedInput)
     const rawPath = writePathCandidates[0] ?? ''
     const touchesDotGitWrite = !isExecCommand && writePathCandidates.some(
@@ -1607,8 +1614,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       /(?:[|;><`\r\n]|[$]\()/.test(cmdLine) || /(?:^|[^&])&(?:[^&]|$)/.test(cmdLine)
     )
 
-    if (!touchesSensitive && !isSubagentTool) {
-      if (isReadOnlyPermissionAllowed(params)) {
+    if (!touchesSensitive && (!isSubagentTool || subagentAllowed)) {
+      if (subagentAllowed) {
+        allow = true
+      } else if (isReadOnlyPermissionAllowed(params)) {
         allow = true
       } else if (
         isExecCommand
@@ -2694,6 +2703,31 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         }
       }
     }
+    try {
+      const tagged = await findAssignmentProcessIdsAsync(handle.assignmentId)
+      if (tagged.length > 0) {
+        for (const pid of tagged) {
+          try { process.kill(pid, 'SIGTERM') } catch {}
+        }
+        const tagDeadline = Date.now() + this.stopGraceMs
+        let remaining = tagged
+        while (Date.now() < tagDeadline) {
+          remaining = await findAssignmentProcessIdsAsync(handle.assignmentId)
+          if (remaining.length === 0) break
+          await sleep(30)
+        }
+        if (remaining.length > 0) {
+          for (const pid of remaining) {
+            try { process.kill(pid, 'SIGKILL') } catch {}
+          }
+          const killTagDeadline = Date.now() + 300
+          while (Date.now() < killTagDeadline) {
+            if ((await findAssignmentProcessIdsAsync(handle.assignmentId)).length === 0) break
+            await sleep(20)
+          }
+        }
+      }
+    } catch {}
     this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
   }
 
@@ -2716,6 +2750,12 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (isPgidAlive(pgid)) {
       return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(pgid) }
     }
+    try {
+      const taggedRemaining = await findAssignmentProcessIdsAsync(handle.assignmentId)
+      if (taggedRemaining.length > 0) {
+        return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的未退出子进程', remainingPids: taggedRemaining }
+      }
+    } catch {}
     if (!this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId) && waitForUsage) {
       await sleep(150)
       this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)

@@ -268,6 +268,7 @@ export interface TaskInput {
   readonly reasoningEffort?: ReasoningEffort
   readonly modelLocked?: boolean
   readonly account?: string
+  readonly allowSubagents?: boolean
   readonly reviewRequired?: boolean
   readonly reviewTargetTicketId?: string
 }
@@ -286,6 +287,7 @@ export interface LaunchContext {
   readonly instructions: string
   readonly workerMcpUrl: string
   readonly workerTokenPath: string
+  readonly allowSubagents?: boolean
 }
 
 export interface WorkerHandle extends ModelEvidenceFields {
@@ -1021,7 +1023,10 @@ export function parseTokenUsage(
     && cachedInputTokens + cacheWriteInputTokens > 0
     && (
       (totalRaw === undefined && (source === 'agy-cli' || source === 'agy-app'))
-      || (totalRaw !== undefined && rawInput + cachedInputTokens + cacheWriteInputTokens + outputTokens + reasoningOutputTokens === totalRaw)
+      || (totalRaw !== undefined && (
+        rawInput + cachedInputTokens + cacheWriteInputTokens + outputTokens === totalRaw
+        || rawInput + cachedInputTokens + cacheWriteInputTokens + outputTokens + reasoningOutputTokens === totalRaw
+      ))
     )
   const inputTokens = isNonOverlappingAgy
     ? rawInput + cachedInputTokens + cacheWriteInputTokens

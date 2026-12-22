@@ -51,9 +51,11 @@ function buildLocalChannelRef(channel: ChannelContext, workspaceDir: string) {
 }
 
 export const RESIDENT_ROUTER_TOKEN_HEADER = 'x-super-agent-resident-router-token'
-const DEFAULT_SOFT_TIMEOUT_MS = 10_000
+const DEFAULT_SOFT_TIMEOUT_MS = 12_000
 const DEFAULT_HARD_TIMEOUT_MS = 60_000
 const DEFAULT_STOP_GRACE_MS = 1_500
+const DEFAULT_MAX_SESSION_TURNS = 35
+const DEFAULT_MAX_SESSION_CACHED_TOKENS = 1_000_000
 const APPROVAL_ALLOW_TERMS = new Set(['allow', 'approve', 'approved', 'yes', '批准', '允许', '同意'])
 const APPROVAL_DENY_TERMS = new Set(['deny', 'reject', 'rejected', 'no', '拒绝', '不同意', '否决', '不允许'])
 const WINDOW_MUTATING_TOOLS = new Set([
@@ -260,6 +262,8 @@ export interface ResidentRouterOptions {
   readonly softTimeoutMs?: number
   readonly hardTimeoutMs?: number
   readonly stopGraceMs?: number
+  readonly maxSessionTurns?: number
+  readonly maxSessionCachedTokens?: number
   readonly handler?: ResidentRouterHandler
   readonly invokeTool?: (name: string, args: Record<string, unknown>, envelope: TurnEnvelope) => Promise<unknown>
   readonly getMcpUrl?: () => string
@@ -336,6 +340,9 @@ interface PersistedResidentRouterState {
     readonly hostSessionId?: string | null
     readonly modelStatus?: ResidentRouterModelStatus | null
     readonly currentSessionTokenUsage?: TokenUsageSummary | null
+    readonly sessionTurnCount?: number
+    readonly sessionCachedTokens?: number
+    readonly rotationCount?: number
   }>>
   readonly updatedAt: string
 }
@@ -348,6 +355,9 @@ interface LiveRouterHostSlot {
   currentSessionTokenUsage: TokenUsageSummary | null
   agyTurnInFlight: boolean
   latestAgyTurnUsage: TokenUsageSummary | null
+  sessionTurnCount: number
+  sessionCachedTokens: number
+  rotationCount: number
   hostSessionId: string | null
   modelStatus: ResidentRouterModelStatus | null
   liveChild: ChildProcess | null
@@ -453,6 +463,12 @@ function extractOpMetadata(
 function parseSoftTimeoutEnv(): number | undefined {
   const raw = Number(process.env.SA_ROUTER_TURN_SOFT_TIMEOUT_MS)
   if (!Number.isFinite(raw) || raw < 20 || raw > 25_000) return undefined
+  return Math.trunc(raw)
+}
+
+function parsePositiveIntEnv(name: string): number | undefined {
+  const raw = Number(process.env[name])
+  if (!Number.isFinite(raw) || raw < 1) return undefined
   return Math.trunc(raw)
 }
 
@@ -785,6 +801,8 @@ export function buildResidentRouterPrompt(input: {
     '执行体系隔离约束：codex-cli 前台仅允许使用 codex-cli 后台池，agy-app 与 agy-cli 前台仅允许使用 agy-cli 后台池；调用 sa_submit 或 sa_spawn_subtask 时省略 targetPool，严禁跨体系指定 targetPool。',
     '可恢复控制约定：状态为 paused、failed 或已静默 needs_reconcile 的工单，用户要求恢复/重试或取消时均可调用 sa_control(action="resume" | "cancel") 处理。',
     '工具调用约定：只读任务传 mode="live_read"；写码或本地提交任务传 mode="write"、gitDeliveryMode="local_only"，省略 isolateWorktree 由系统按冲突自动隔离。',
+    '子代理授权约定：仅当用户明确要求使用子代理或指定子 Agent 协作时传 allowSubagents: true，其余情况一律省略。',
+    ...(isCodexTarget ? ['Codex 直达工具约定：可直接调用 mcp__super_agent_router__sa_submit、mcp__super_agent_router__sa_status、mcp__super_agent_router__sa_follow、mcp__super_agent_router__sa_control、mcp__super_agent_router__sa_resolve_attention，无需先执行 ALL_TOOLS.filter 搜索工具。'] : []),
     '追问活跃工单调 sa_follow；答复挂起 Attention 调 sa_resolve_attention；暂停/恢复/取消调 sa_control；除非用户明确要求同步等待，否则绝不调 sa_wait。',
   ]
   if (input.envelope.kind === 'window') {
@@ -821,6 +839,8 @@ export class ResidentRouter {
   private readonly softTimeoutMs: number
   private readonly hardTimeoutMs: number
   private readonly stopGraceMs: number
+  private readonly maxSessionTurns: number
+  private readonly maxSessionCachedTokens: number
   private readonly options: ResidentRouterOptions
   private readonly queue: QueuedTurnItem[] = []
   private readonly inFlightTurns = new Map<string, Promise<ResidentRouterTurnResponse>>()
@@ -853,6 +873,8 @@ export class ResidentRouter {
     this.softTimeoutMs = options.softTimeoutMs ?? parseSoftTimeoutEnv() ?? DEFAULT_SOFT_TIMEOUT_MS
     this.hardTimeoutMs = options.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS
     this.stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
+    this.maxSessionTurns = options.maxSessionTurns ?? parsePositiveIntEnv('SA_ROUTER_MAX_SESSION_TURNS') ?? DEFAULT_MAX_SESSION_TURNS
+    this.maxSessionCachedTokens = options.maxSessionCachedTokens ?? parsePositiveIntEnv('SA_ROUTER_MAX_SESSION_CACHED_TOKENS') ?? DEFAULT_MAX_SESSION_CACHED_TOKENS
     this.routerEmptyCwd = join(options.paths.homeDir, 'router-empty-cwd')
     this.routerToken = randomBytes(24).toString('hex')
     this.routerTokenHash = sha256Hex(this.routerToken)
@@ -866,6 +888,9 @@ export class ResidentRouter {
         this.hostSlots['agy-cli'].hostSessionId = agySaved.hostSessionId ?? null
         this.hostSlots['agy-cli'].modelStatus = agySaved.modelStatus ?? null
         this.hostSlots['agy-cli'].currentSessionTokenUsage = agySaved.currentSessionTokenUsage ?? null
+        this.hostSlots['agy-cli'].sessionTurnCount = agySaved.sessionTurnCount ?? 0
+        this.hostSlots['agy-cli'].sessionCachedTokens = agySaved.sessionCachedTokens ?? 0
+        this.hostSlots['agy-cli'].rotationCount = agySaved.rotationCount ?? 0
       } else if (this.routerHost === 'agy-cli') {
         this.hostSlots['agy-cli'].hostSessionId = persisted.hostSessionId ?? null
         this.hostSlots['agy-cli'].modelStatus = persisted.modelStatus ?? null
@@ -875,6 +900,9 @@ export class ResidentRouter {
         this.hostSlots['codex-cli'].hostSessionId = codexSaved.hostSessionId ?? null
         this.hostSlots['codex-cli'].modelStatus = codexSaved.modelStatus ?? null
         this.hostSlots['codex-cli'].currentSessionTokenUsage = codexSaved.currentSessionTokenUsage ?? null
+        this.hostSlots['codex-cli'].sessionTurnCount = codexSaved.sessionTurnCount ?? 0
+        this.hostSlots['codex-cli'].sessionCachedTokens = codexSaved.sessionCachedTokens ?? 0
+        this.hostSlots['codex-cli'].rotationCount = codexSaved.rotationCount ?? 0
       } else if (this.routerHost === 'codex-cli') {
         this.hostSlots['codex-cli'].hostSessionId = persisted.hostSessionId ?? null
         this.hostSlots['codex-cli'].modelStatus = persisted.modelStatus ?? null
@@ -892,6 +920,9 @@ export class ResidentRouter {
       currentSessionTokenUsage: null,
       agyTurnInFlight: false,
       latestAgyTurnUsage: null,
+      sessionTurnCount: 0,
+      sessionCachedTokens: 0,
+      rotationCount: 0,
       hostSessionId: null,
       modelStatus: null,
       liveChild: null,
@@ -1036,6 +1067,14 @@ export class ResidentRouter {
     return this.hostSlots[host ?? this.lastActiveHost].modelStatus
   }
 
+  getRotationCount(host?: ExecutionPoolKey): number {
+    return this.hostSlots[host ?? this.lastActiveHost].rotationCount
+  }
+
+  getSoftTimeoutMs(): number {
+    return this.softTimeoutMs
+  }
+
   hasHandledTurn(): boolean {
     return this.handledTurnCount > 0 || this.getTokenUsage() !== null
   }
@@ -1105,11 +1144,17 @@ export class ResidentRouter {
             hostSessionId: this.hostSlots['agy-cli'].hostSessionId,
             modelStatus: this.hostSlots['agy-cli'].modelStatus,
             currentSessionTokenUsage: this.hostSlots['agy-cli'].currentSessionTokenUsage,
+            sessionTurnCount: this.hostSlots['agy-cli'].sessionTurnCount,
+            sessionCachedTokens: this.hostSlots['agy-cli'].sessionCachedTokens,
+            rotationCount: this.hostSlots['agy-cli'].rotationCount,
           },
           'codex-cli': {
             hostSessionId: this.hostSlots['codex-cli'].hostSessionId,
             modelStatus: this.hostSlots['codex-cli'].modelStatus,
             currentSessionTokenUsage: this.hostSlots['codex-cli'].currentSessionTokenUsage,
+            sessionTurnCount: this.hostSlots['codex-cli'].sessionTurnCount,
+            sessionCachedTokens: this.hostSlots['codex-cli'].sessionCachedTokens,
+            rotationCount: this.hostSlots['codex-cli'].rotationCount,
           },
         },
         updatedAt: new Date().toISOString(),
@@ -2361,30 +2406,43 @@ export class ResidentRouter {
     return filesystem
   }
 
+  private shouldRotateSession(slot: LiveRouterHostSlot): boolean {
+    return slot.sessionTurnCount >= this.maxSessionTurns
+      || slot.sessionCachedTokens >= this.maxSessionCachedTokens
+  }
+
   private async ensureLiveAgySession(slot: LiveRouterHostSlot, mcpUrl: string): Promise<string> {
     if (this.closed) throw new Error('ResidentRouter 已关闭')
     if (slot.liveChild && slot.liveChild.exitCode === null && !slot.liveChild.killed && slot.hostSessionId) {
-      if (Boolean(slot.model.model?.trim()) && !slot.modelStatus?.modelConfirmed) {
-        const applied = await this.applyAgyRouterModel(
-          slot,
-          slot.hostSessionId,
-          slot.modelStatus?.confirmedModel ?? null,
-          slot.liveAgyModelsObj,
-        )
-        const { explicitModelMismatch, ...status } = applied
-        slot.modelStatus = status
-        if (this.closed) throw new Error('ResidentRouter 已关闭')
+      if (this.shouldRotateSession(slot)) {
+        await this.terminateLiveProcess(slot)
+        slot.sessionTurnCount = 0
+        slot.sessionCachedTokens = 0
+        slot.rotationCount += 1
         this.persistState()
-        if (explicitModelMismatch) {
-          await this.terminateLiveProcess(slot)
-          throw new Error(status.warning || `AGY Router 模型不匹配: ${status.confirmedModel}`)
+      } else {
+        if (Boolean(slot.model.model?.trim()) && !slot.modelStatus?.modelConfirmed) {
+          const applied = await this.applyAgyRouterModel(
+            slot,
+            slot.hostSessionId,
+            slot.modelStatus?.confirmedModel ?? null,
+            slot.liveAgyModelsObj,
+          )
+          const { explicitModelMismatch, ...status } = applied
+          slot.modelStatus = status
+          if (this.closed) throw new Error('ResidentRouter 已关闭')
+          this.persistState()
+          if (explicitModelMismatch) {
+            await this.terminateLiveProcess(slot)
+            throw new Error(status.warning || `AGY Router 模型不匹配: ${status.confirmedModel}`)
+          }
+          if (!status.modelConfirmed) {
+            await this.terminateLiveProcess(slot)
+            throw new Error(status.warning || `model_unconfirmed: 无法证明实际模型（请求 ${status.requestedModel}）`)
+          }
         }
-        if (!status.modelConfirmed) {
-          await this.terminateLiveProcess(slot)
-          throw new Error(status.warning || `model_unconfirmed: 无法证明实际模型（请求 ${status.requestedModel}）`)
-        }
+        return slot.hostSessionId
       }
-      return slot.hostSessionId
     }
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -2471,7 +2529,15 @@ export class ResidentRouter {
       && slot.liveWs?.readyState === WebSocket.OPEN
       && slot.hostSessionId
     ) {
-      return slot.hostSessionId
+      if (this.shouldRotateSession(slot)) {
+        await this.terminateLiveProcess(slot)
+        slot.sessionTurnCount = 0
+        slot.sessionCachedTokens = 0
+        slot.rotationCount += 1
+        this.persistState()
+      } else {
+        return slot.hostSessionId
+      }
     }
     if (slot.liveChild || slot.liveWs || slot.liveCodexSocketPath) {
       await this.terminateLiveProcess(slot)
@@ -2713,6 +2779,9 @@ export class ResidentRouter {
             throw new Error(slot.modelStatus.warning || 'model_unconfirmed')
           }
         }
+        slot.sessionTurnCount += 1
+        slot.sessionCachedTokens = slot.currentSessionTokenUsage?.cachedInputTokens ?? slot.sessionCachedTokens
+        this.persistState()
         return { reply: text || '已完成处理。' }
       } catch (error) {
         await this.terminateLiveProcess(slot)
@@ -2824,6 +2893,11 @@ export class ResidentRouter {
             this.persistState()
           }
         }
+        slot.sessionTurnCount += 1
+        const readLatestAgyUsage = (): TokenUsageSummary | null => slot.latestAgyTurnUsage
+        const cachedDelta = readLatestAgyUsage()?.cachedInputTokens ?? 0
+        slot.sessionCachedTokens = Math.max(slot.sessionCachedTokens, slot.currentSessionTokenUsage?.cachedInputTokens ?? 0) + cachedDelta
+        this.persistState()
         return { reply: slot.liveReplyText.trim() || '已完成处理。' }
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error)
@@ -2863,6 +2937,8 @@ export class ResidentRouter {
     slot.liveBuffer = ''
     slot.liveReplyText = ''
     slot.liveAgyTurnError = null
+    slot.sessionTurnCount = 0
+    slot.sessionCachedTokens = 0
     this.rejectAllPending(slot, '常驻 Router 会话已终止')
     if (child && !child.killed) {
       try { child.stdin?.end() } catch {}
