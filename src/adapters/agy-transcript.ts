@@ -1,5 +1,5 @@
 /** @author Pjh */
-import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { TokenUsageSource, TokenUsageSummary } from '../contracts.ts'
 
@@ -202,4 +202,67 @@ export function readAgyTranscriptUsage(options: {
   entry.size = stat.size
   entry.mtimeMs = stat.mtimeMs
   return entry.summary
+}
+
+export interface AgyTranscriptModelEvidence {
+  readonly transcriptPath: string
+  readonly plannerStepCount: number
+  readonly models: readonly string[]
+  readonly latestModel: string | null
+  readonly latestAt: string | null
+}
+
+export function readAgyTranscriptModelEvidence(options: {
+  readonly transcriptPath?: string
+  readonly brainDir?: string
+  readonly conversationId?: string
+}): AgyTranscriptModelEvidence | null {
+  let transcriptPath = options.transcriptPath?.trim() || ''
+  if (!transcriptPath) {
+    const conversationId = options.conversationId?.trim() || ''
+    const brainDir = options.brainDir?.trim() || ''
+    if (!brainDir || !isSafeConversationId(conversationId)) return null
+    transcriptPath = join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')
+  }
+  if (!existsSync(transcriptPath)) return null
+  let raw = ''
+  try {
+    raw = readFileSync(transcriptPath, 'utf8')
+  } catch {
+    return null
+  }
+  let plannerStepCount = 0
+  const modelSet = new Set<string>()
+  let latestModel: string | null = null
+  let latestAt: string | null = null
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let row: Record<string, unknown>
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
+      row = parsed as Record<string, unknown>
+    } catch {
+      continue
+    }
+    const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
+    if (rowType !== 'PLANNER_RESPONSE') continue
+    plannerStepCount += 1
+    const model = typeof row.model === 'string' && row.model.trim() ? row.model.trim() : null
+    if (model) {
+      modelSet.add(model)
+      latestModel = model
+    }
+    if (typeof row.created_at === 'string' && row.created_at.trim()) {
+      latestAt = row.created_at.trim()
+    }
+  }
+  return {
+    transcriptPath,
+    plannerStepCount,
+    models: [...modelSet],
+    latestModel,
+    latestAt,
+  }
 }

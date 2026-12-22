@@ -54,31 +54,68 @@ function parseLocalSources(value: unknown): LocalSourceConfig[] {
   })
 }
 
-function parseReasoningEffort(value: unknown): ReasoningEffort | undefined {
+const ALLOWED_TOP_LEVEL_KEYS = new Set([
+  'schemaVersion',
+  'listenPort',
+  'defaultSurface',
+  'routerHost',
+  'routing',
+  'guardrails',
+  'archiveRetentionDays',
+  'gitea',
+  'verification',
+  'diagnoseStalls',
+  'sources',
+  'pools',
+])
+
+const ALLOWED_POOL_KEYS = new Set(['maxWorkers', 'adapter', 'account', 'roles'])
+const ALLOWED_ROLE_MODEL_KEYS = new Set(['model', 'provider', 'reasoningEffort', 'fallbacks'])
+const ALLOWED_ROLES = new Set(['router', 'worker', 'reviewer', 'watchdog'])
+
+function assertAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, scope: string, hint: string): void {
+  const unknown = Object.keys(obj).filter(k => !allowed.has(k))
+  if (unknown.length > 0) {
+    throw new Error(`配置文件 ${scope} 包含未知字段: ${unknown.join(', ')}。${hint}`)
+  }
+}
+
+function parseReasoningEffort(value: unknown, scope?: string): ReasoningEffort | undefined {
+  if (value === undefined || value === null) return undefined
   if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') {
     return value
   }
-  return undefined
+  throw new Error(`${scope ?? 'reasoningEffort'} 无效: ${String(value)}（仅支持 low | medium | high | xhigh | max）`)
 }
 
-function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false): RoleModel {
+function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false, scope = 'role'): RoleModel {
+  if (raw === undefined || raw === null) return fallback
   const obj = asRecord(raw)
-  if (!obj) return fallback
+  if (!obj) throw new Error(`配置文件 ${scope} 必须为对象`)
+  assertAllowedKeys(obj, ALLOWED_ROLE_MODEL_KEYS, scope, '允许字段: model, provider, reasoningEffort, fallbacks')
+  if (obj.model !== undefined && obj.model !== null && typeof obj.model !== 'string') {
+    throw new Error(`配置文件 ${scope}.model 必须为字符串或 null`)
+  }
   const parsedModel = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : null
   const model = parsedModel ?? (requireModel ? fallback.model : null)
+  if (obj.provider !== undefined && obj.provider !== null && typeof obj.provider !== 'string') {
+    throw new Error(`配置文件 ${scope}.provider 必须为字符串`)
+  }
   const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
-  const reasoningEffort = parseReasoningEffort(obj.reasoningEffort) ?? (requireModel && !parsedModel ? fallback.reasoningEffort : undefined)
+  const reasoningEffort = parseReasoningEffort(obj.reasoningEffort, `${scope}.reasoningEffort`) ?? (requireModel && !parsedModel ? fallback.reasoningEffort : undefined)
+  if (obj.fallbacks !== undefined && !Array.isArray(obj.fallbacks)) {
+    throw new Error(`配置文件 ${scope}.fallbacks 必须为数组`)
+  }
   const fallbacks = Array.isArray(obj.fallbacks)
-    ? obj.fallbacks
-        .map(item => {
-          const entry = asRecord(item)
-          if (!entry) return null
-          const fm = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : null
-          const fp = typeof entry.provider === 'string' && entry.provider.trim() ? entry.provider.trim() : undefined
-          const fe = parseReasoningEffort(entry.reasoningEffort)
-          return { model: fm, ...(fp !== undefined ? { provider: fp } : {}), ...(fe !== undefined ? { reasoningEffort: fe } : {}) } satisfies RoleModel
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null)
+    ? obj.fallbacks.map((item, idx) => {
+        const entry = asRecord(item)
+        if (!entry) throw new Error(`配置文件 ${scope}.fallbacks[${idx}] 必须为对象`)
+        assertAllowedKeys(entry, ALLOWED_ROLE_MODEL_KEYS, `${scope}.fallbacks[${idx}]`, '允许字段: model, provider, reasoningEffort, fallbacks')
+        const fm = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : null
+        const fp = typeof entry.provider === 'string' && entry.provider.trim() ? entry.provider.trim() : undefined
+        const fe = parseReasoningEffort(entry.reasoningEffort, `${scope}.fallbacks[${idx}].reasoningEffort`)
+        return { model: fm, ...(fp !== undefined ? { provider: fp } : {}), ...(fe !== undefined ? { reasoningEffort: fe } : {}) } satisfies RoleModel
+      })
     : undefined
   return {
     model,
@@ -88,25 +125,33 @@ function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false)
   }
 }
 
-function mergePool(raw: unknown, fallback: SurfacePoolConfig): SurfacePoolConfig {
+function mergePool(raw: unknown, fallback: SurfacePoolConfig, poolScope = 'pools'): SurfacePoolConfig {
+  if (raw === undefined || raw === null) return fallback
   const obj = asRecord(raw)
-  if (!obj) return fallback
+  if (!obj) throw new Error(`配置文件 ${poolScope} 必须为对象`)
+  assertAllowedKeys(obj, ALLOWED_POOL_KEYS, poolScope, '请将模型配置在 roles.<role>.model / reasoningEffort 下')
   const maxWorkers = typeof obj.maxWorkers === 'number' && Number.isSafeInteger(obj.maxWorkers) && obj.maxWorkers > 0
     ? obj.maxWorkers
     : fallback.maxWorkers
   const account = typeof obj.account === 'string' && obj.account.trim() ? obj.account.trim() : fallback.account
+  if (obj.roles !== undefined && !asRecord(obj.roles)) {
+    throw new Error(`配置文件 ${poolScope}.roles 必须为对象`)
+  }
   const rawRoles = asRecord(obj.roles)
+  if (rawRoles) {
+    assertAllowedKeys(rawRoles, ALLOWED_ROLES, `${poolScope}.roles`, '允许角色: router, worker, reviewer, watchdog')
+  }
   return {
     maxWorkers,
     adapter: fallback.adapter,
     ...(account !== undefined ? { account } : {}),
     roles: {
-      router: mergeRoleModel(rawRoles?.router, fallback.roles.router, true),
-      worker: mergeRoleModel(rawRoles?.worker, fallback.roles.worker),
+      router: mergeRoleModel(rawRoles?.router, fallback.roles.router, true, `${poolScope}.roles.router`),
+      worker: mergeRoleModel(rawRoles?.worker, fallback.roles.worker, false, `${poolScope}.roles.worker`),
       ...(rawRoles?.reviewer !== undefined || fallback.roles.reviewer !== undefined
-        ? { reviewer: mergeRoleModel(rawRoles?.reviewer, fallback.roles.reviewer ?? fallback.roles.worker) }
+        ? { reviewer: mergeRoleModel(rawRoles?.reviewer, fallback.roles.reviewer ?? fallback.roles.worker, false, `${poolScope}.roles.reviewer`) }
         : {}),
-      watchdog: mergeRoleModel(rawRoles?.watchdog, fallback.roles.watchdog),
+      watchdog: mergeRoleModel(rawRoles?.watchdog, fallback.roles.watchdog, false, `${poolScope}.roles.watchdog`),
     },
   }
 }
@@ -115,6 +160,12 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
   if (!existsSync(settingsPath)) return DEFAULT_HOST_ROUTING_SETTINGS
   const parsed = asRecord(JSON.parse(readFileSync(settingsPath, 'utf8')))
   if (!parsed) throw new Error(`配置文件格式无效: ${settingsPath}`)
+  assertAllowedKeys(
+    parsed,
+    ALLOWED_TOP_LEVEL_KEYS,
+    settingsPath,
+    '模型配置必须写在 pools.<poolKey>.roles.<role>.model / reasoningEffort 下，禁止放在顶层',
+  )
 
   const listenPort = typeof parsed.listenPort === 'number' && Number.isSafeInteger(parsed.listenPort)
     && parsed.listenPort > 0 && parsed.listenPort <= 65535
@@ -193,12 +244,19 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
   }
 
   const rawPools = asRecord(parsed.pools)
+  if (parsed.pools !== undefined && !rawPools) {
+    throw new Error(`配置文件 ${settingsPath} 的 pools 必须为对象`)
+  }
+  if (rawPools) {
+    assertAllowedKeys(rawPools, new Set(POOL_KEYS), `${settingsPath}.pools`, `允许池键: ${POOL_KEYS.join(', ')}`)
+  }
+  const agyPoolScope = rawPools?.[POOL_KEYS[1]] !== undefined ? 'pools.agy-cli' : 'pools.agy-app'
   const rawAgyCliPool = rawPools?.[POOL_KEYS[1]] ?? rawPools?.[POOL_KEYS[0]]
-  const agyCliPool = mergePool(rawAgyCliPool, DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'])
+  const agyCliPool = mergePool(rawAgyCliPool, DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], agyPoolScope)
   const pools: Record<PoolKey, SurfacePoolConfig> = {
     'agy-app': agyCliPool,
     'agy-cli': agyCliPool,
-    'codex-cli': mergePool(rawPools?.[POOL_KEYS[2]], DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli']),
+    'codex-cli': mergePool(rawPools?.[POOL_KEYS[2]], DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli'], 'pools.codex-cli'),
   }
 
   return {

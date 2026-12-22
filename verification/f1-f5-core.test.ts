@@ -141,6 +141,8 @@ rl.on('line', line => {
     save()
     if (mode === 'mismatch') {
       write({ jsonrpc: '2.0', id: m.id, result: { modelId: 'wrong-heavy-model' } })
+    } else if (mode === 'confirmed' && m.method === 'session/set_config_option') {
+      write({ jsonrpc: '2.0', id: m.id, result: { configOptions: [{ id: 'model', category: 'model', currentValue: 'gemini-4-hydrogen-low', options: [{ value: 'gemini-4-hydrogen-low', name: 'Hydrogen Low' }] }] } })
     } else {
       write({ jsonrpc: '2.0', id: m.id, result: {} })
     }
@@ -164,23 +166,44 @@ rl.on('line', line => {
       })
       await coordEmpty.start()
       try {
-        await coordEmpty.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w1', workspace: repo, text: 't1' })
+        const resEmpty = await coordEmpty.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w1', workspace: repo, text: 't1' })
+        assert.match(resEmpty.reply, /model_unconfirmed/)
         const status1 = coordEmpty.residentRouter.getModelStatus()
-        assert.equal(status1?.modelApplied, true)
         assert.equal(status1?.modelConfirmed, false)
+        assert.equal(status1?.modelUnconfirmed, true)
         assert.equal(status1?.modelMismatch, false)
         const expectedGemini = join(realpathSync(homeEmpty), 'agy-gemini')
         const logged1 = JSON.parse(readFileSync(logPath, 'utf8')) as { setModel: number; argv: string[] }
-        assert.equal(logged1.setModel, 1)
+        assert.equal(logged1.setModel, 2)
         const gdIdx = logged1.argv.indexOf('--gemini-dir')
         assert.ok(gdIdx >= 0)
         assert.equal(realpathSync(logged1.argv[gdIdx + 1]!), expectedGemini)
         assert.deepEqual(JSON.parse(readFileSync(join(expectedGemini, 'config', 'mcp_config.json'), 'utf8')), { mcpServers: {} })
-        await coordEmpty.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w1', workspace: repo, text: 't2' })
-        const logged2 = JSON.parse(readFileSync(logPath, 'utf8')) as { setModel: number }
-        assert.equal(logged2.setModel, 1)
       } finally {
         await coordEmpty.stop()
+      }
+
+      rmSync(logPath, { force: true })
+      process.env.FAKE_MODEL_MODE = 'confirmed'
+      const coordConfirmed = new CoordinatorServer({
+        paths: resolvePaths({ homeDir: join(dir, 'home-confirmed') }),
+        port: 0,
+        adapters: { memory: new InMemoryExecutorAdapter() },
+        settings: makeRouterSettings('gemini-4-hydrogen-low'),
+        residentRouterAgyBin: fakeAgy,
+      })
+      await coordConfirmed.start()
+      try {
+        await coordConfirmed.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w1c', workspace: repo, text: 't1' })
+        const stConfirmed = coordConfirmed.residentRouter.getModelStatus()
+        assert.equal(stConfirmed?.modelConfirmed, true)
+        assert.equal(stConfirmed?.modelEvidenceSource, 'acp_config_options')
+        const c1 = JSON.parse(readFileSync(logPath, 'utf8')) as { setModel: number }
+        await coordConfirmed.residentRouter.handleTurn({ surface: 'agy-cli', clientSessionId: 'w1c', workspace: repo, text: 't2' })
+        const c2 = JSON.parse(readFileSync(logPath, 'utf8')) as { setModel: number }
+        assert.equal(c2.setModel, c1.setModel)
+      } finally {
+        await coordConfirmed.stop()
       }
 
       rmSync(logPath, { force: true })
@@ -263,7 +286,7 @@ rl.on('line', line => {
   const m = JSON.parse(line)
   if (m.method === 'initialize') write({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } })
   else if (m.method === 'session/new') write({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'sess-hung', models: { currentModelId: 'gemini-4-hydrogen-low' } } })
-  else if (m.method === 'session/set_model') write({ jsonrpc: '2.0', id: m.id, result: {} })
+  else if (m.method === 'session/set_model') write({ jsonrpc: '2.0', id: m.id, result: { modelId: 'gemini-4-hydrogen-low' } })
   else if (m.method === 'session/prompt') {
   }
 })
@@ -764,7 +787,7 @@ rl.on('line', line => {
     fs.writeFileSync(tokensFile, JSON.stringify(tokens))
     write({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'sess-tok-' + attempt, models: { currentModelId: 'gemini-4-hydrogen-low' } } })
   } else if (m.method === 'session/set_model') {
-    write({ jsonrpc: '2.0', id: m.id, result: {} })
+    write({ jsonrpc: '2.0', id: m.id, result: { modelId: 'gemini-4-hydrogen-low' } })
   } else if (m.method === 'session/prompt') {
     if (attempt === 1) return
     write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'ok-2' } } } })

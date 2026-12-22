@@ -552,7 +552,7 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
       if (req.method === 'item/tool/requestUserInput') {
         return { allow: true, answers: { q1: ['confirm-option-a'] } }
       }
-      return { allow: req.prompt.includes('npm test') }
+      return { allow: req.prompt.includes('curl') }
     },
   })
 
@@ -667,6 +667,19 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
     })
     assert.deepEqual(late, {decision:'decline'})
     assert.equal(bridgedRequests.length, 0)
+    const autoAllowResp = await mockServer.sendServerRequest('item/commandExecution/requestApproval', {
+      kind: 'command',
+      threadId: handle.hostSessionId,
+      turnId: fallbackAck.hostTurnId,
+      itemId: 'item-cmd-auto',
+      startedAtMs: Date.now(),
+      environmentId: null,
+      command: 'npm test',
+      cwd: fix.workspaceDir,
+    })
+    assert.deepEqual(autoAllowResp, { decision: 'accept' })
+    assert.equal(bridgedRequests.length, 0)
+
     const allowResp = await mockServer.sendServerRequest('item/commandExecution/requestApproval', {
       kind: 'command',
       threadId: handle.hostSessionId,
@@ -674,7 +687,7 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
       itemId: 'item-cmd-1',
       startedAtMs: Date.now(),
       environmentId: null,
-      command: 'npm test',
+      command: 'curl https://example.com',
       cwd: fix.workspaceDir,
     })
     assert.deepEqual(allowResp, { decision: 'accept' })

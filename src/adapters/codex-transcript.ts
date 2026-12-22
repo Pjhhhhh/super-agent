@@ -1,8 +1,8 @@
 /** @author Pjh */
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import type { TokenUsageSummary } from '../contracts.ts'
+import type { ReasoningEffort, TokenUsageSummary } from '../contracts.ts'
 
 const TAIL_WINDOWS = [64 * 1024, 256 * 1024, 1024 * 1024] as const
 const MAX_CACHE_ENTRIES = 512
@@ -201,4 +201,80 @@ export function readCodexRolloutUsage(options: {
   }
   usageCache.set(cacheKey, { size: stat.size, mtimeMs: stat.mtimeMs, summary })
   return summary
+}
+
+export interface CodexRolloutModelEvidence {
+  readonly rolloutPath: string
+  readonly turnContextCount: number
+  readonly models: readonly string[]
+  readonly efforts: readonly ReasoningEffort[]
+  readonly latestModel: string | null
+  readonly latestEffort: ReasoningEffort | null
+  readonly latestAt: string | null
+}
+
+function parseEffortToken(value: unknown): ReasoningEffort | null {
+  if (typeof value !== 'string') return null
+  const lower = value.trim().toLowerCase()
+  if (lower === 'low' || lower === 'medium' || lower === 'high' || lower === 'xhigh' || lower === 'max') {
+    return lower
+  }
+  return null
+}
+
+export function readCodexRolloutModelEvidence(options: {
+  readonly transcriptPath?: string
+  readonly threadId?: string
+  readonly codexHomeDir?: string
+}): CodexRolloutModelEvidence | null {
+  const rolloutPath = resolveCodexRolloutPath(options)
+  if (!rolloutPath) return null
+  let raw = ''
+  try {
+    raw = readFileSync(rolloutPath, 'utf8')
+  } catch {
+    return null
+  }
+  let turnContextCount = 0
+  const modelSet = new Set<string>()
+  const effortSet = new Set<ReasoningEffort>()
+  let latestModel: string | null = null
+  let latestEffort: ReasoningEffort | null = null
+  let latestAt: string | null = null
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || !trimmed.includes('turn_context')) continue
+    let obj: Record<string, unknown> | null = null
+    try {
+      obj = asRecord(JSON.parse(trimmed))
+    } catch {
+      continue
+    }
+    if (!obj || obj.type !== 'turn_context') continue
+    const payload = asRecord(obj.payload)
+    if (!payload) continue
+    turnContextCount += 1
+    const model = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : null
+    if (model) {
+      modelSet.add(model)
+      latestModel = model
+    }
+    const effort = parseEffortToken(payload.effort ?? payload.reasoning_effort ?? payload.reasoningEffort)
+    if (effort) {
+      effortSet.add(effort)
+      latestEffort = effort
+    }
+    if (typeof obj.timestamp === 'string' && obj.timestamp.trim()) {
+      latestAt = obj.timestamp.trim()
+    }
+  }
+  return {
+    rolloutPath,
+    turnContextCount,
+    models: [...modelSet],
+    efforts: [...effortSet],
+    latestModel,
+    latestEffort,
+    latestAt,
+  }
 }

@@ -4,6 +4,7 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from 'node:path'
 import {
+  aggregateTokenUsage,
   formatWorkerInputEnvelope,
   isNoWorkspace,
   parseTokenUsage,
@@ -15,6 +16,7 @@ import {
   type HostWorkerAdapter,
   type LaunchContext,
   type MissedResultCandidate,
+  type ModelEvidenceSource,
   type QuiescenceState,
   type ReasoningEffort,
   type RoleModel,
@@ -24,8 +26,18 @@ import {
   type WorkerInput,
 } from '../contracts.ts'
 import { evaluateHostInputHistory } from '../input-evidence.ts'
+import {
+  agyModelsMatch,
+  composeAgyObservedModel,
+  extractModelConfigFromOptions,
+  extractModelConfigFromUpdate,
+  parseEffortValue,
+  readAgyServerLogModelEvidence,
+  resolveAgyModelEntry,
+  type AgyObservedModelConfig,
+} from '../model-evidence.ts'
 import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from '../paths.ts'
-import { readAgyTranscriptUsage } from './agy-transcript.ts'
+import { readAgyTranscriptModelEvidence, readAgyTranscriptUsage } from './agy-transcript.ts'
 
 export const DEFAULT_AGY_CLI_ARGS = [
   'acp',
@@ -105,10 +117,23 @@ interface ManagedAgyCliSession {
   quotaWarning: string | null
   quotaReported: boolean
   requestedModel: string | null
+  resolvedModelId: string | null
   confirmedModel: string | null
+  hostModelName: string | null
   modelApplied: boolean
   modelConfirmed: boolean
+  modelMismatch: boolean
+  modelUnconfirmed: boolean
+  modelEvidenceSource: ModelEvidenceSource | null
+  modelEvidenceAt: string | null
+  acpVersion: string | null
+  modelEvidenceLogPath: string | null
+  observedModelConfig: AgyObservedModelConfig | null
+  archivedTurnUsage: TokenUsageSummary | null
+  activeTurnUsage: TokenUsageSummary | null
   reasoningApplied: boolean
+  expectedModelName: string | null
+  modelsObj: Record<string, unknown>
   lastStopReason: string | null
   lastExitCode: number | null
   lastSignal: NodeJS.Signals | null
@@ -477,32 +502,6 @@ function firstNonEmptyString(...candidates: readonly unknown[]): string {
     }
   }
   return ''
-}
-
-function resolveAgyAvailableModelId(requested: string, modelsObj: Record<string, unknown>): string {
-  const rawList = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : []
-  const items = rawList
-    .map(entry => {
-      const obj = asRecord(entry)
-      const modelId = firstNonEmptyString(obj.modelId, obj.id)
-      const name = firstNonEmptyString(obj.name)
-      return modelId ? { modelId, name } : null
-    })
-    .filter((x): x is { modelId: string; name: string } => x !== null)
-  if (items.length === 0) return requested
-  const exact = items.find(item => item.modelId === requested)
-  if (exact) return exact.modelId
-  const reqLower = requested.toLowerCase()
-  const isLightAlias = reqLower === 'flash' || reqLower === 'flash_lite' || reqLower === 'hydrogen'
-  const byName = !isLightAlias ? items.find(item => item.name.toLowerCase() === reqLower) : undefined
-  if (byName) return byName.modelId
-  if (isLightAlias) {
-    return items.find(item => item.modelId === 'gemini-4-hydrogen-low')?.modelId
-      ?? items.find(item => /hydrogen/i.test(item.modelId) || /hydrogen/i.test(item.name))?.modelId
-      ?? items.find(item => /flash/i.test(item.modelId) || /flash/i.test(item.name))?.modelId
-      ?? requested
-  }
-  return requested
 }
 
 function splitAndTokens(commandLine: string): string[][] | null {
@@ -1181,6 +1180,32 @@ export function isScopedLocalWorktreeCommandAllowed(
       }
       continue
     }
+    if (cmd === 'rmdir') {
+      let pathCount = 0
+      for (const arg of rest) {
+        if (arg === '-p' || arg === '-pv') continue
+        if (arg.startsWith('-')) return false
+        if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+        pathCount += 1
+      }
+      if (pathCount < 1) return false
+      continue
+    }
+    if (cmd === 'mv') {
+      const paths: string[] = []
+      let sawDoubleDash = false
+      for (const arg of rest) {
+        if (!sawDoubleDash && arg === '--') {
+          sawDoubleDash = true
+          continue
+        }
+        if (!sawDoubleDash && arg.startsWith('-')) return false
+        if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+        paths.push(arg)
+      }
+      if (paths.length !== 2) return false
+      continue
+    }
     if (cmd === 'git') {
       if (!isAllowedGitSegment(rest, workspaceDir)) return false
       continue
@@ -1679,10 +1704,25 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const agyTurnUsage = asRecord(asRecord(update._meta).antigravity).turnUsage
     const candidate = obj.tokenUsage ?? obj.usage ?? meta.usage ?? agyTurnUsage ?? update.usage ?? obj
     const parsed = parseTokenUsage(candidate, 'agy-cli')
-    if (parsed) {
-      session.protocolUsageReported = true
+    if (!parsed || parsed.totalTokens <= 0) return
+    session.protocolUsageReported = true
+    const candidateRec = asRecord(candidate)
+    const isCumulative = typeof candidateRec.total === 'object' && candidateRec.total !== null && !Array.isArray(candidateRec.total)
+    if (isCumulative) {
       this.onTokenUsage?.(session.ctx.assignmentId, session.ctx.generation, parsed)
+      return
     }
+    session.activeTurnUsage = parsed
+    const combined = aggregateTokenUsage([session.archivedTurnUsage, session.activeTurnUsage])
+    if (combined) {
+      this.onTokenUsage?.(session.ctx.assignmentId, session.ctx.generation, combined)
+    }
+  }
+
+  private archiveActiveTurnUsage(session: ManagedAgyCliSession): void {
+    if (!session.activeTurnUsage) return
+    session.archivedTurnUsage = aggregateTokenUsage([session.archivedTurnUsage, session.activeTurnUsage])
+    session.activeTurnUsage = null
   }
 
   private resolveSpawnArgs(): string[] {
@@ -1700,8 +1740,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   }
 
   private syncTranscriptUsage(assignmentId: string, generation: number, hostSessionId: string): boolean {
-    const session = this.sessions.get(assignmentId)
-    if (session?.protocolUsageReported) return true
     if (!hostSessionId) return false
     for (const brainDir of this.resolveBrainDirCandidates()) {
       const usage = readAgyTranscriptUsage({
@@ -1715,6 +1753,97 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       }
     }
     return false
+  }
+
+  private readRuntimeModelEvidence(hostSessionId: string) {
+    if (!hostSessionId) return null
+    for (const brainDir of this.resolveBrainDirCandidates()) {
+      const ev = readAgyTranscriptModelEvidence({
+        brainDir,
+        conversationId: hostSessionId,
+      })
+      if (ev) return ev
+    }
+    return null
+  }
+
+  verifyRuntimeModelEvidence(handle: WorkerHandle): {
+    readonly ok: boolean
+    readonly mismatch: boolean
+    readonly unconfirmed: boolean
+    readonly confirmedModel: string | null
+    readonly evidenceSource: ModelEvidenceSource | null
+    readonly evidenceAt: string | null
+    readonly reason?: string
+  } {
+    const requestedModel = handle.requestedModel?.trim() || null
+    if (!requestedModel) {
+      return {
+        ok: true,
+        mismatch: false,
+        unconfirmed: false,
+        confirmedModel: handle.confirmedModel ?? null,
+        evidenceSource: handle.modelEvidenceSource ?? null,
+        evidenceAt: handle.modelEvidenceAt ?? null,
+      }
+    }
+    const session = this.sessions.get(handle.assignmentId)
+    const resolvedId = session?.resolvedModelId ?? handle.resolvedModelId ?? requestedModel
+    const expectedName = session?.expectedModelName ?? handle.hostModelName ?? null
+    const modelsObj = session?.modelsObj ?? {}
+    const trEv = this.readRuntimeModelEvidence(handle.hostSessionId)
+    if (trEv && trEv.plannerStepCount > 0) {
+      if (trEv.models.length === 0) {
+        return {
+          ok: false,
+          mismatch: false,
+          unconfirmed: true,
+          confirmedModel: null,
+          evidenceSource: null,
+          evidenceAt: trEv.latestAt ?? new Date().toISOString(),
+          reason: `model_unconfirmed: 无法证明实际模型（transcript 存在 ${trEv.plannerStepCount} 步推理但缺少 model 字段）`,
+        }
+      }
+      const badModel = trEv.models.find(m => !agyModelsMatch(m, resolvedId, expectedName, modelsObj) && !agyModelsMatch(m, requestedModel, expectedName, modelsObj))
+      if (badModel) {
+        return {
+          ok: false,
+          mismatch: true,
+          unconfirmed: false,
+          confirmedModel: badModel,
+          evidenceSource: 'agy_transcript',
+          evidenceAt: trEv.latestAt ?? new Date().toISOString(),
+          reason: `实际推理模型 ${badModel} 与要求模型 ${requestedModel} 不一致`,
+        }
+      }
+      return {
+        ok: true,
+        mismatch: false,
+        unconfirmed: false,
+        confirmedModel: trEv.latestModel ?? trEv.models[0] ?? handle.confirmedModel ?? null,
+        evidenceSource: 'agy_transcript',
+        evidenceAt: trEv.latestAt ?? new Date().toISOString(),
+      }
+    }
+    if (handle.modelConfirmed === true) {
+      return {
+        ok: true,
+        mismatch: false,
+        unconfirmed: false,
+        confirmedModel: handle.confirmedModel ?? null,
+        evidenceSource: handle.modelEvidenceSource ?? null,
+        evidenceAt: handle.modelEvidenceAt ?? null,
+      }
+    }
+    return {
+      ok: false,
+      mismatch: handle.modelMismatch === true,
+      unconfirmed: handle.modelMismatch !== true,
+      confirmedModel: handle.confirmedModel ?? null,
+      evidenceSource: handle.modelEvidenceSource ?? null,
+      evidenceAt: handle.modelEvidenceAt ?? null,
+      reason: `model_unconfirmed: 无法证明实际模型（要求 ${requestedModel}）`,
+    }
   }
 
   private handleInboundLine(session: ManagedAgyCliSession, line: string): void {
@@ -1733,6 +1862,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         this.reportUsagePayload(session, msg.params)
         const params = asRecord(msg.params)
         const update = asRecord(params.update)
+        const observedCfg = extractModelConfigFromUpdate(update)
+        if (observedCfg) {
+          session.observedModelConfig = observedCfg
+        }
         if (update.sessionUpdate === 'agent_message_chunk') {
           const content = asRecord(update.content)
           const text = typeof content.text === 'string' ? content.text : ''
@@ -1826,11 +1959,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
-  private parseEffort(value: string | undefined): ReasoningEffort | null {
-    if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') {
-      return value
-    }
-    return null
+  private resolveAgyLogDirCandidates(): string[] {
+    const isolatedLog = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'log')
+    const defaultLog = join(this.effectiveHome, '.gemini', 'antigravity-cli', 'log')
+    return isolatedLog === defaultLog ? [isolatedLog] : [isolatedLog, defaultLog]
   }
 
   private async tryApplyRoleModel(
@@ -1840,61 +1972,102 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     newSessionMeta?: { readonly currentModelId?: string | null; readonly modelsObj?: Record<string, unknown> },
   ): Promise<{
     readonly requestedModel: string | null
+    readonly resolvedModelId: string | null
     readonly confirmedModel: string | null
+    readonly hostModelName: string | null
     readonly modelApplied: boolean
     readonly modelConfirmed: boolean
     readonly modelMismatch: boolean
+    readonly modelUnconfirmed: boolean
+    readonly modelEvidenceSource: ModelEvidenceSource | null
+    readonly modelEvidenceAt: string | null
+    readonly acpVersion: string | null
+    readonly modelEvidenceLogPath: string | null
     readonly requestedReasoningEffort: ReasoningEffort | null
     readonly confirmedReasoningEffort: ReasoningEffort | null
     readonly reasoningConfirmed: boolean
     readonly reasoningMismatch: boolean
     readonly reasoningApplied: boolean
+    readonly reasoningEvidenceSource: ModelEvidenceSource | null
     readonly warning?: string
   }> {
     const requestedModelId = typeof roleModel.model === 'string' && roleModel.model.trim()
       ? roleModel.model.trim()
       : null
-    const modelId = requestedModelId
-      ? resolveAgyAvailableModelId(requestedModelId, newSessionMeta?.modelsObj ?? {})
-      : null
+    const modelsObj = newSessionMeta?.modelsObj ?? {}
+    session.modelsObj = modelsObj
+    const resolvedEntry = requestedModelId
+      ? resolveAgyModelEntry(requestedModelId, modelsObj)
+      : { modelId: null, name: null }
+    const modelId = resolvedEntry.modelId
+    const expectedName = resolvedEntry.name
+    session.expectedModelName = expectedName
+    let resolvedModelId: string | null = modelId
     let confirmedModel: string | null = null
+    let hostModelName: string | null = expectedName
     let modelApplied = !modelId
     let modelConfirmed = false
     let modelMismatch = false
+    let modelUnconfirmed = false
+    let modelEvidenceSource: ModelEvidenceSource | null = null
+    let modelEvidenceAt: string | null = null
+    let acpVersion: string | null = null
+    let modelEvidenceLogPath: string | null = null
     const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
     let confirmedReasoningEffort: ReasoningEffort | null = null
     let reasoningConfirmed = !requestedReasoningEffort
     let reasoningMismatch = false
     let reasoningApplied = !roleModel.reasoningEffort
+    let reasoningEvidenceSource: ModelEvidenceSource | null = null
     const warnings: string[] = []
 
-    const applyModelResponse = (raw: unknown, methodName: string): void => {
-      const res = asRecord(raw)
-      const returned = firstNonEmptyString(res.modelId, res.model)
-      if (!returned) {
-        confirmedModel = null
-        modelApplied = true
-        modelConfirmed = false
-        modelMismatch = false
-        return
-      }
-      confirmedModel = returned
-      if (returned === modelId) {
+    const evaluateCandidateModel = (
+      candidate: string,
+      source: ModelEvidenceSource,
+      at = new Date().toISOString(),
+      candidateName?: string | null,
+    ): void => {
+      confirmedModel = candidateName?.trim() || candidate
+      modelEvidenceSource = source
+      modelEvidenceAt = at
+      if (modelId && (agyModelsMatch(candidate, modelId, expectedName, modelsObj) || agyModelsMatch(candidate, requestedModelId!, expectedName, modelsObj))) {
         modelApplied = true
         modelConfirmed = true
         modelMismatch = false
+        modelUnconfirmed = false
       } else {
         modelApplied = false
         modelConfirmed = false
         modelMismatch = true
-        warnings.push(`${methodName} 返回模型 ${returned} 与请求 ${modelId} 不一致`)
+        modelUnconfirmed = false
+        warnings.push(`${source} 返回模型 ${confirmedModel} 与请求 ${requestedModelId} 不一致`)
       }
     }
 
+    const applyModelResponse = (raw: unknown, methodSource: 'acp_set_model_result' | 'acp_config_options'): void => {
+      const res = asRecord(raw)
+      const direct = firstNonEmptyString(res.modelId, res.model)
+      if (direct) {
+        evaluateCandidateModel(direct, methodSource)
+        return
+      }
+      const cfg = extractModelConfigFromOptions(res.configOptions, methodSource)
+      if (cfg?.modelId && modelId) {
+        const composed = composeAgyObservedModel(cfg, modelId, expectedName)
+        evaluateCandidateModel(composed.candidateId, cfg.source, cfg.at, composed.candidateName)
+        return
+      }
+      modelApplied = true
+      modelConfirmed = false
+      modelMismatch = false
+    }
+
     if (modelId) {
+      session.observedModelConfig = null
+      const readObserved = (): AgyObservedModelConfig | null => session.observedModelConfig
       try {
         const raw = await this.sendRequest(session, 'session/set_model', { sessionId, modelId }, this.handshakeTimeoutMs)
-        applyModelResponse(raw, 'session/set_model')
+        applyModelResponse(raw, 'acp_set_model_result')
       } catch (error) {
         if ((error as { status?: number }).status === 429) throw error
         try {
@@ -1904,18 +2077,61 @@ export class AgyCliAdapter implements HostWorkerAdapter {
             { sessionId, configId: 'model', value: modelId },
             this.handshakeTimeoutMs,
           )
-          applyModelResponse(raw, 'session/set_config_option(model)')
+          applyModelResponse(raw, 'acp_config_options')
         } catch (fallbackError) {
           if ((fallbackError as { status?: number }).status === 429) throw fallbackError
-          if (newSessionMeta?.currentModelId && newSessionMeta.currentModelId !== modelId) {
+          if (newSessionMeta?.currentModelId && !agyModelsMatch(newSessionMeta.currentModelId, modelId, expectedName, modelsObj)) {
             confirmedModel = newSessionMeta.currentModelId
             modelMismatch = true
           }
           warnings.push(`模型设置被拒绝: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`)
         }
       }
+
+      const obs1 = readObserved()
+      if (!modelConfirmed && !modelMismatch && obs1?.modelId) {
+        const composed = composeAgyObservedModel(obs1, modelId, expectedName)
+        evaluateCandidateModel(composed.candidateId, obs1.source, obs1.at, composed.candidateName)
+      }
+
+      if (!modelConfirmed && !modelMismatch && modelApplied) {
+        try {
+          const cfgRaw = await this.sendRequest(
+            session,
+            'session/set_config_option',
+            { sessionId, configId: 'model', value: modelId },
+            this.handshakeTimeoutMs,
+          )
+          applyModelResponse(cfgRaw, 'acp_config_options')
+        } catch {}
+      }
+
+      const obs2 = readObserved()
+      if (!modelConfirmed && !modelMismatch && obs2?.modelId) {
+        const composed = composeAgyObservedModel(obs2, modelId, expectedName)
+        evaluateCandidateModel(composed.candidateId, obs2.source, obs2.at, composed.candidateName)
+      }
+
+      if (!modelConfirmed && !modelMismatch && modelApplied) {
+        for (const logDir of this.resolveAgyLogDirCandidates()) {
+          const logEv = readAgyServerLogModelEvidence({ logDir, sessionId, pid: session.child.pid ?? null })
+          if (!logEv) continue
+          acpVersion = logEv.acpVersion
+          modelEvidenceLogPath = logEv.logPath
+          hostModelName = logEv.hostModelName
+          if (logEv.resolvedModelId) resolvedModelId = logEv.resolvedModelId
+          evaluateCandidateModel(logEv.hostModelName, 'agy_acp_server_log', logEv.at, logEv.hostModelName)
+          break
+        }
+      }
+
+      if (!modelConfirmed && !modelMismatch) {
+        modelUnconfirmed = true
+        warnings.push(`model_unconfirmed: 无法证明实际模型（请求 ${requestedModelId}）`)
+      }
     }
-    if (roleModel.reasoningEffort) {
+
+    if (roleModel.reasoningEffort && !modelMismatch) {
       const mapped = roleModel.reasoningEffort === 'max' ? 'xhigh' : roleModel.reasoningEffort
       try {
         const raw = await this.sendRequest(
@@ -1925,10 +2141,15 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           this.handshakeTimeoutMs,
         )
         const res = asRecord(raw)
-        const returnedEffort = firstNonEmptyString(res.value, res.thoughtLevel, res.effort)
-        if (returnedEffort) {
-          confirmedReasoningEffort = this.parseEffort(returnedEffort)
-          if (returnedEffort === mapped || returnedEffort === roleModel.reasoningEffort) {
+        const directEffort = firstNonEmptyString(res.value, res.thoughtLevel, res.effort)
+        const cfgEffort = extractModelConfigFromOptions(res.configOptions, 'acp_config_options')?.thoughtLevel
+          ?? session.observedModelConfig?.thoughtLevel
+          ?? null
+        const resolvedEffort = parseEffortValue(directEffort) ?? cfgEffort
+        if (resolvedEffort) {
+          confirmedReasoningEffort = resolvedEffort
+          reasoningEvidenceSource = directEffort ? 'acp_config_options' : (session.observedModelConfig?.source ?? 'acp_config_options')
+          if (resolvedEffort === mapped || resolvedEffort === roleModel.reasoningEffort) {
             reasoningConfirmed = true
             reasoningMismatch = false
             reasoningApplied = true
@@ -1936,7 +2157,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
             reasoningConfirmed = false
             reasoningMismatch = true
             reasoningApplied = false
-            warnings.push(`推理档位返回 ${returnedEffort} 与请求 ${mapped} 不一致`)
+            warnings.push(`推理档位返回 ${resolvedEffort} 与请求 ${mapped} 不一致`)
           }
         } else {
           confirmedReasoningEffort = null
@@ -1951,22 +2172,39 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         warnings.push(`推理档位 ${mapped} 设置失败: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+
     session.requestedModel = requestedModelId
+    session.resolvedModelId = resolvedModelId
     session.confirmedModel = confirmedModel
+    session.hostModelName = hostModelName
     session.modelApplied = modelApplied
     session.modelConfirmed = modelConfirmed
+    session.modelMismatch = modelMismatch
+    session.modelUnconfirmed = modelUnconfirmed
+    session.modelEvidenceSource = modelEvidenceSource
+    session.modelEvidenceAt = modelEvidenceAt
+    session.acpVersion = acpVersion
+    session.modelEvidenceLogPath = modelEvidenceLogPath
     session.reasoningApplied = reasoningApplied
     return {
       requestedModel: requestedModelId,
+      resolvedModelId,
       confirmedModel,
+      hostModelName,
       modelApplied,
       modelConfirmed,
       modelMismatch,
+      modelUnconfirmed,
+      modelEvidenceSource,
+      modelEvidenceAt,
+      acpVersion,
+      modelEvidenceLogPath,
       requestedReasoningEffort,
       confirmedReasoningEffort,
       reasoningConfirmed,
       reasoningMismatch,
       reasoningApplied,
+      reasoningEvidenceSource,
       ...(warnings.length ? { warning: warnings.join('; ') } : {}),
     }
   }
@@ -2066,6 +2304,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     session.quotaWarning = null
     session.quotaReported = false
     session.lastPermissionDenial = null
+    session.activeTurnUsage = null
     const turnToken = ++session.turnSeq
     const timeoutMs = this.promptTimeoutMs > 0 ? this.promptTimeoutMs : undefined
     void this.sendRequest(session, 'session/prompt', {
@@ -2074,6 +2313,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }, timeoutMs).then(result => {
       if (session.turnSeq === turnToken) {
         this.reportUsagePayload(session, result)
+        this.archiveActiveTurnUsage(session)
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
         const resRec = asRecord(result)
@@ -2090,6 +2330,42 @@ export class AgyCliAdapter implements HostWorkerAdapter {
             })
           }
           return
+        }
+        if (session.requestedModel) {
+          const runtimeCheck = this.verifyRuntimeModelEvidence({
+            adapter: this.adapter,
+            assignmentId: session.ctx.assignmentId,
+            generation: session.ctx.generation,
+            hostSessionId: session.sessionId,
+            requestedModel: session.requestedModel,
+            resolvedModelId: session.resolvedModelId,
+            confirmedModel: session.confirmedModel,
+            hostModelName: session.hostModelName,
+            modelConfirmed: session.modelConfirmed,
+            modelMismatch: session.modelMismatch,
+            modelEvidenceSource: session.modelEvidenceSource,
+            modelEvidenceAt: session.modelEvidenceAt,
+          })
+          if (!runtimeCheck.ok) {
+            session.modelMismatch = runtimeCheck.mismatch
+            session.modelUnconfirmed = runtimeCheck.unconfirmed
+            session.confirmedModel = runtimeCheck.confirmedModel
+            session.modelEvidenceSource = runtimeCheck.evidenceSource
+            session.modelEvidenceAt = runtimeCheck.evidenceAt
+            this.publishAsync(session, 'error', runtimeCheck.reason ?? '实际推理模型校验未通过', {
+              model: runtimeCheck.confirmedModel ?? session.requestedModel,
+              stopReason,
+            })
+            return
+          }
+          if (runtimeCheck.evidenceSource === 'agy_transcript') {
+            session.modelConfirmed = true
+            session.modelMismatch = false
+            session.modelUnconfirmed = false
+            session.confirmedModel = runtimeCheck.confirmedModel
+            session.modelEvidenceSource = 'agy_transcript'
+            session.modelEvidenceAt = runtimeCheck.evidenceAt
+          }
         }
         if (stopReason !== 'end_turn') {
           const msg = stopReason === 'cancelled'
@@ -2109,6 +2385,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       }
     }).catch((error: unknown) => {
       if (session.turnSeq !== turnToken) return
+      this.archiveActiveTurnUsage(session)
       this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
       session.promptInFlight = false
       const msg = error instanceof Error ? error.message : String(error)
@@ -2188,10 +2465,23 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         quotaWarning: null,
         quotaReported: false,
         requestedModel: typeof roleModel.model === 'string' && roleModel.model.trim() ? roleModel.model.trim() : null,
+        resolvedModelId: null,
         confirmedModel: null,
+        hostModelName: null,
         modelApplied: false,
         modelConfirmed: false,
+        modelMismatch: false,
+        modelUnconfirmed: false,
+        modelEvidenceSource: null,
+        modelEvidenceAt: null,
+        acpVersion: null,
+        modelEvidenceLogPath: null,
+        observedModelConfig: null,
+        archivedTurnUsage: null,
+        activeTurnUsage: null,
         reasoningApplied: !roleModel.reasoningEffort,
+        expectedModelName: null,
+        modelsObj: {},
         lastStopReason: null,
         lastExitCode: null,
         lastSignal: null,
@@ -2295,6 +2585,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           if (this.closed) throw new Error('AgyCliAdapter 已关闭')
           continue
         }
+        if (modelApply.modelMismatch || (modelApply.requestedModel && !modelApply.modelConfirmed)) {
+          throw new Error(
+            modelApply.warning
+              || (modelApply.modelMismatch
+                ? `AGY CLI 模型不匹配: 请求 ${modelApply.requestedModel}，实际 ${modelApply.confirmedModel}`
+                : `model_unconfirmed: 无法证明实际模型（请求 ${modelApply.requestedModel}）`),
+          )
+        }
         this.sessions.set(ctx.assignmentId, session)
         this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
 
@@ -2306,13 +2604,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           hostTurnId: `turn-${ctx.generation}-1`,
           pgid: session.pgid,
           requestedModel: modelApply.requestedModel,
+          resolvedModelId: modelApply.resolvedModelId,
           confirmedModel: modelApply.confirmedModel,
+          hostModelName: modelApply.hostModelName,
           modelConfirmed: modelApply.modelConfirmed,
           modelMismatch: modelApply.modelMismatch,
+          modelUnconfirmed: modelApply.modelUnconfirmed,
+          modelEvidenceSource: modelApply.modelEvidenceSource,
+          modelEvidenceAt: modelApply.modelEvidenceAt,
+          acpVersion: modelApply.acpVersion,
+          modelEvidenceLogPath: modelApply.modelEvidenceLogPath,
           requestedReasoningEffort: modelApply.requestedReasoningEffort,
           confirmedReasoningEffort: modelApply.confirmedReasoningEffort,
           reasoningConfirmed: modelApply.reasoningConfirmed,
           reasoningMismatch: modelApply.reasoningMismatch,
+          reasoningEvidenceSource: modelApply.reasoningEvidenceSource,
           ...(modelApply.warning ? { modelWarning: modelApply.warning } : {}),
         }
       } catch (error) {
@@ -2708,10 +3014,23 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       quotaWarning: null,
       quotaReported: false,
       requestedModel: handle.requestedModel ?? null,
+      resolvedModelId: handle.resolvedModelId ?? null,
       confirmedModel: handle.confirmedModel ?? null,
+      hostModelName: handle.hostModelName ?? null,
       modelApplied: handle.modelConfirmed ?? false,
       modelConfirmed: handle.modelConfirmed ?? false,
+      modelMismatch: handle.modelMismatch ?? false,
+      modelUnconfirmed: handle.modelUnconfirmed ?? false,
+      modelEvidenceSource: handle.modelEvidenceSource ?? null,
+      modelEvidenceAt: handle.modelEvidenceAt ?? null,
+      acpVersion: handle.acpVersion ?? null,
+      modelEvidenceLogPath: handle.modelEvidenceLogPath ?? null,
+      observedModelConfig: null,
+      archivedTurnUsage: null,
+      activeTurnUsage: null,
       reasoningApplied: true,
+      expectedModelName: handle.hostModelName ?? null,
+      modelsObj: {},
       lastStopReason: null,
       lastExitCode: null,
       lastSignal: null,

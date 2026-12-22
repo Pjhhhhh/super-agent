@@ -1245,7 +1245,7 @@ rl.on('line', line => {
     setModelCalls += 1
     if (scenario === 'cold_model' && count === 1) {
       write({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'Unknown model ID: gemini-4-hydrogen-low' } })
-    } else if (scenario === 'reuse_reapply' && setModelCalls <= 2) {
+    } else if (scenario === 'reuse_reapply' && count === 1) {
       write({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'temporary busy' } })
     } else {
       write({ jsonrpc: '2.0', id: m.id, result: { modelId: m.params.modelId ?? m.params.value } })
@@ -1342,21 +1342,23 @@ rl.on('line', line => {
       })
       await reuseCoord.start()
       try {
-        await reuseCoord.residentRouter.handleTurn({
+        const r1 = await reuseCoord.residentRouter.handleTurn({
           surface: 'agy-cli',
           clientSessionId: 'win-reuse',
           workspace: repo,
           text: 'turn1',
         })
+        assert.ok(r1.reply.includes('Router 处理失败：') && r1.reply.includes('model_unconfirmed'))
         assert.equal(reuseCoord.residentRouter.getModelStatus()?.modelConfirmed, false)
         assert.equal(Number(readFileSync(stateFile, 'utf8')), 1)
-        await reuseCoord.residentRouter.handleTurn({
+        const r2 = await reuseCoord.residentRouter.handleTurn({
           surface: 'agy-cli',
           clientSessionId: 'win-reuse',
           workspace: repo,
           text: 'turn2',
         })
-        assert.equal(Number(readFileSync(stateFile, 'utf8')), 1)
+        assert.equal(r2.reply, 'cold-recovered')
+        assert.equal(Number(readFileSync(stateFile, 'utf8')), 2)
         assert.equal(reuseCoord.residentRouter.getModelStatus()?.modelConfirmed, true)
         assert.equal(reuseCoord.residentRouter.getModelStatus()?.confirmedModel, 'gemini-4-hydrogen-low')
       } finally {

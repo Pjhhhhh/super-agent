@@ -5,6 +5,18 @@ import { join, posix } from 'node:path'
 import WebSocket from 'ws'
 import { discoverConfiguredMcpServers } from './adapters/codex-app-server.ts'
 import { canonicalizeSandboxPath } from './adapters/seatbelt.ts'
+import { readAgyTranscriptModelEvidence } from './adapters/agy-transcript.ts'
+import { readCodexRolloutModelEvidence } from './adapters/codex-transcript.ts'
+import {
+  agyModelsMatch,
+  composeAgyObservedModel,
+  extractModelConfigFromOptions,
+  extractModelConfigFromUpdate,
+  parseEffortValue,
+  readAgyServerLogModelEvidence,
+  resolveAgyModelEntry,
+  type AgyObservedModelConfig,
+} from './model-evidence.ts'
 import {
   aggregateTokenUsage,
   DEFAULT_AGY_ROUTER_MODEL,
@@ -16,6 +28,7 @@ import {
   type ChannelContext,
   type ControlAction,
   type ExecutionPoolKey,
+  type ModelEvidenceSource,
   type PoolKey,
   type RoleModel,
   type TokenUsageSummary,
@@ -95,14 +108,24 @@ export type TurnEnvelope =
 
 export interface ResidentRouterModelStatus {
   readonly requestedModel: string | null
+  readonly resolvedModelId?: string | null
   readonly confirmedModel: string | null
+  readonly hostModelName?: string | null
   readonly modelApplied?: boolean
   readonly modelConfirmed: boolean
   readonly modelMismatch: boolean
+  readonly modelUnconfirmed?: boolean
+  readonly modelEvidenceSource?: ModelEvidenceSource | null
+  readonly modelEvidenceAt?: string | null
+  readonly acpVersion?: string | null
+  readonly modelEvidenceLogPath?: string | null
+  readonly runtimeModelConfirmed?: boolean
+  readonly runtimeConfirmedModel?: string | null
   readonly requestedReasoningEffort: string | null
   readonly confirmedReasoningEffort: string | null
   readonly reasoningConfirmed: boolean
   readonly reasoningMismatch: boolean
+  readonly reasoningEvidenceSource?: ModelEvidenceSource | null
   readonly warning: string | null
 }
 
@@ -336,6 +359,8 @@ interface LiveRouterHostSlot {
   liveReplyText: string
   liveAgyTurnError: string | null
   liveAgyModelsObj: Record<string, unknown>
+  expectedModelName: string | null
+  observedModelConfig: AgyObservedModelConfig | null
   liveWs: WebSocket | null
   liveCodexSocketPath: string | null
   liveCodexTurnResolve: ((text: string) => void) | null
@@ -366,32 +391,6 @@ function firstNonEmptyString(...candidates: readonly unknown[]): string {
     if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
   }
   return ''
-}
-
-function resolveAgyAvailableModelId(requested: string, modelsObj: Record<string, unknown>): string {
-  const rawList = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : []
-  const items = rawList
-    .map(entry => {
-      const obj = asRecord(entry)
-      const modelId = firstNonEmptyString(obj.modelId, obj.id)
-      const name = firstNonEmptyString(obj.name)
-      return modelId ? { modelId, name } : null
-    })
-    .filter((x): x is { modelId: string; name: string } => x !== null)
-  if (items.length === 0) return requested
-  const exact = items.find(item => item.modelId === requested)
-  if (exact) return exact.modelId
-  const reqLower = requested.toLowerCase()
-  const isLightAlias = reqLower === 'flash' || reqLower === 'flash_lite' || reqLower === 'hydrogen'
-  const byName = !isLightAlias ? items.find(item => item.name.toLowerCase() === reqLower) : undefined
-  if (byName) return byName.modelId
-  if (isLightAlias) {
-    return items.find(item => item.modelId === 'gemini-4-hydrogen-low')?.modelId
-      ?? items.find(item => /hydrogen/i.test(item.modelId) || /hydrogen/i.test(item.name))?.modelId
-      ?? items.find(item => /flash/i.test(item.modelId) || /flash/i.test(item.name))?.modelId
-      ?? requested
-  }
-  return requested
 }
 
 function sha256Hex(value: string): string {
@@ -726,18 +725,24 @@ function isQuestionLikeOrAmbiguousForAttention(text: string): boolean {
   return /(?:是什么|什么是|为什么|为何|怎么|如何|进度|状态|汇报|总结|查询|暂停|取消|停止|恢复|吗$)/.test(trimmed)
 }
 
+function stripOuterPunctuation(value: string): string {
+  return value.trim().replace(/^[。.!！?？,，;；"'「」『』()（）\s]+|[。.!！?？,，;；"'「」『』()（）\s]+$/g, '')
+}
+
 function parseExplicitOptionMatch(
   text: string,
   kind: string,
   options: readonly string[] | null,
 ): { readonly allow?: boolean; readonly reply: string } | null {
   const trimmed = text.trim()
-  const lower = trimmed.toLowerCase()
+  const cleaned = stripOuterPunctuation(trimmed)
+  const lower = cleaned.toLowerCase()
+  if (!lower) return null
   if (Array.isArray(options) && options.length > 0) {
-    const matched = options.find(opt => opt.trim().toLowerCase() === lower)
+    const matched = options.find(opt => stripOuterPunctuation(opt).toLowerCase() === lower)
     if (matched) {
       if (kind === 'approval') {
-        const optLower = matched.trim().toLowerCase()
+        const optLower = stripOuterPunctuation(matched).toLowerCase()
         if (APPROVAL_ALLOW_TERMS.has(optLower)) return { allow: true, reply: trimmed }
         if (APPROVAL_DENY_TERMS.has(optLower)) return { allow: false, reply: trimmed }
       }
@@ -776,7 +781,7 @@ export function buildResidentRouterPrompt(input: {
     `删除授权与凭据隔离：既有文件、历史数据与备份默认保护；若用户明确指名删除特定目标则在该范围内直接执行（优先移入废纸篓或 ${hostQuarantineDir}），无需重复发起 sa_worker_attention 反问；严格遵守 admin/ 与 backups/ 隔离，严禁读取或泄露管理凭证。`,
     '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。',
     '前置确认与立即建单约束：凡用户交办具体分析、核对、开发、修改等任务，即使附带“开始前先确认输出格式/方案”等前置确认要求，也必须立即调用 sa_submit 创建后台工单，并将前置确认要求写入工单 instructions（由后台 Worker 启动后发起 sa_worker_attention 提问），严禁 Router 留在对话层反问而不建单。',
-    '多意图协调约束：若用户输入同时包含多意图（如答复挂起问题并补充新要求，或暂停/取消某任务并保持另一任务继续/查询进度），同一回合内按顺序调用对应工具（如 sa_resolve_attention + sa_follow，或对目标工单调 sa_control + sa_status），按工作目标语义识别目标（无需编号）。',
+    '多意图协调约束：若用户输入同时包含多意图（如答复挂起问题并补充新要求，或暂停/取消某任务并保持另一任务继续/查询进度），同一回合内按顺序调用对应工具（如答复问题并包含新约束时必须同时调用 sa_resolve_attention + sa_follow，或对目标工单调 sa_control + sa_status），按工作目标语义识别目标（无需编号）。',
     '执行体系隔离约束：codex-cli 前台仅允许使用 codex-cli 后台池，agy-app 与 agy-cli 前台仅允许使用 agy-cli 后台池；调用 sa_submit 或 sa_spawn_subtask 时省略 targetPool，严禁跨体系指定 targetPool。',
     '可恢复控制约定：状态为 paused、failed 或已静默 needs_reconcile 的工单，用户要求恢复/重试或取消时均可调用 sa_control(action="resume" | "cancel") 处理。',
     '工具调用约定：只读任务传 mode="live_read"；写码或本地提交任务传 mode="write"、gitDeliveryMode="local_only"，省略 isolateWorktree 由系统按冲突自动隔离。',
@@ -898,6 +903,8 @@ export class ResidentRouter {
       liveReplyText: '',
       liveAgyTurnError: null,
       liveAgyModelsObj: {},
+      expectedModelName: null,
+      observedModelConfig: null,
       liveWs: null,
       liveCodexSocketPath: null,
       liveCodexTurnResolve: null,
@@ -1155,6 +1162,9 @@ export class ResidentRouter {
     snapshot: ResidentRouterContextSnapshot,
   ): Promise<FastPathMatch | null> {
     const trimmed = text.trim()
+    if (process.env.SA_DISABLE_FAST_PATH === '1') {
+      return null
+    }
     const channel: ChannelContext = { surface: envelope.surface, clientSessionId: envelope.clientSessionId }
     const domain = this.options.domain
 
@@ -1341,6 +1351,49 @@ export class ResidentRouter {
           kind: 'attention_reply',
           attentionId: att.id,
           reply: `答复 ${att.id} 失败：${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+    }
+
+    const singleControlMatch = /^(暂停|取消|停止|恢复)(?:当前|刚才的?|这个)?(?:任务|工单)?$/i.exec(stripOuterPunctuation(trimmed))
+    if (singleControlMatch) {
+      const verb = singleControlMatch[1]!
+      const action: ControlAction = verb === '暂停' ? 'pause' : (verb === '恢复' ? 'resume' : 'cancel')
+      const eligible = snapshot.activeTickets.filter(t => {
+        if (action === 'pause') return t.status === 'running' || t.status === 'launching' || t.status === 'queued'
+        if (action === 'resume') return t.status === 'paused' || t.status === 'failed' || t.status === 'needs_reconcile'
+        return !['completed', 'cancelled', 'failed'].includes(t.status)
+      })
+      if (eligible.length === 1) {
+        const target = eligible[0]!
+        if (domain.canReadReference(target.id, envelope.workspace, channel)) {
+          try {
+            const expectedRev = target.foregroundRevision > 0 ? undefined : 0
+            this.checkHolderAndRevision(target.id, channel, expectedRev)
+            const opId = randomUUID()
+            let latestStatus: string
+            if (this.options.onControlTicket) {
+              const controlled = await this.options.onControlTicket({
+                opId,
+                id: target.id,
+                action,
+                surface: envelope.surface,
+                clientSessionId: envelope.clientSessionId,
+                workspace: envelope.workspace,
+                ...(expectedRev !== undefined ? { expectedRevision: expectedRev } : {}),
+              })
+              latestStatus = domain.get(target.id)?.status ?? controlled.status
+            } else {
+              const result = domain.control({ opId, id: target.id, action })
+              await this.options.onAfterFastPath?.({ kind: 'control', ticketId: target.id })
+              latestStatus = domain.get(target.id)?.status ?? result.status
+            }
+            return {
+              kind: 'control',
+              ticketId: target.id,
+              reply: `${target.id} 操作编号 ${opId}，当前状态 ${latestStatus}。`,
+            }
+          } catch {}
         }
       }
     }
@@ -1803,9 +1856,33 @@ export class ResidentRouter {
           })
         }
       }
-    } catch (error) {
+      } catch (error) {
       const message = `Router 处理失败：${error instanceof Error ? error.message : String(error)}`
       this.persistState()
+      if (this.closed) {
+        for (const item of batch) {
+          const latest = this.options.domain.store.getDoc<PersistedRouterTriggerDoc>('router_trigger', item.triggerId)
+          const persistedOps = Array.isArray(latest?.appliedOps) ? latest.appliedOps : []
+          const appliedOps = persistedOps.length >= this.activeBatchAppliedOps.length ? persistedOps : [...this.activeBatchAppliedOps]
+          if (appliedOps.length > 0) {
+            const opsSummary = appliedOps.map(op => op.ticketId ? `${op.toolName}(${op.ticketId})` : op.toolName).join(', ')
+            const receipt = `服务关闭时操作已生效（${opsSummary}），重启后不重复执行。`
+            this.persistTrigger(item.triggerId, envelope, item.text, 'reconciled_after_restart', {
+              turnExecutionId,
+              appliedOps,
+              reply: receipt,
+            })
+            if (!item.timedOut) item.resolve({ reply: receipt })
+          } else {
+            this.persistTrigger(item.triggerId, envelope, item.text, 'queued', {
+              turnExecutionId,
+              appliedOps: [],
+            })
+            if (!item.timedOut) item.resolve({ reply: '服务正在重启，请求已保留待重启后继续处理。' })
+          }
+        }
+        return
+      }
       let emittedAsyncOutbox = false
       for (const item of batch) {
         const latest = this.options.domain.store.getDoc<PersistedRouterTriggerDoc>('router_trigger', item.triggerId)
@@ -1925,6 +2002,10 @@ export class ResidentRouter {
       if (msg.method === 'session/update') {
         this.recordUsageFromPayload(slot, params, 'agy-cli')
         const update = asRecord(params.update)
+        const observedCfg = extractModelConfigFromUpdate(update)
+        if (observedCfg) {
+          slot.observedModelConfig = observedCfg
+        }
         if (update.sessionUpdate === 'agent_message_chunk') {
           const text = asRecord(update.content).text
           if (typeof text === 'string') slot.liveReplyText += text
@@ -2023,6 +2104,11 @@ export class ResidentRouter {
     }
   }
 
+  private resolveAgyLogDirCandidates(): string[] {
+    const isolatedLog = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'log')
+    return [isolatedLog]
+  }
+
   private async applyAgyRouterModel(
     slot: LiveRouterHostSlot,
     sessionId: string,
@@ -2030,45 +2116,81 @@ export class ResidentRouter {
     modelsObj: Record<string, unknown> = {},
   ): Promise<ResidentRouterModelStatus & { readonly explicitModelMismatch: boolean }> {
     const requestedModelId = slot.model.model?.trim() || null
-    const modelId = requestedModelId ? resolveAgyAvailableModelId(requestedModelId, modelsObj) : null
+    const resolvedEntry = requestedModelId
+      ? resolveAgyModelEntry(requestedModelId, modelsObj)
+      : { modelId: null, name: null }
+    const modelId = resolvedEntry.modelId
+    const expectedName = resolvedEntry.name
+    slot.expectedModelName = expectedName
     const requestedEffort = slot.model.reasoningEffort ?? null
+    let resolvedModelId: string | null = modelId
     let confirmedModel: string | null = null
+    let hostModelName: string | null = expectedName
     let modelApplied = !modelId
     let modelConfirmed = false
     let modelMismatch = false
+    let modelUnconfirmed = false
     let explicitModelMismatch = false
+    let modelEvidenceSource: ModelEvidenceSource | null = null
+    let modelEvidenceAt: string | null = null
+    let acpVersion: string | null = null
+    let modelEvidenceLogPath: string | null = null
     let confirmedEffort: string | null = null
     let reasoningConfirmed = !requestedEffort
     let reasoningMismatch = false
+    let reasoningEvidenceSource: ModelEvidenceSource | null = null
     const warnings: string[] = []
-    const recordModelReply = (raw: unknown, via: string) => {
-      const rec = asRecord(raw)
-      const returned = firstNonEmptyString(rec.modelId, rec.model)
-      if (!returned) {
-        modelApplied = true
-        modelConfirmed = false
-        modelMismatch = false
-        explicitModelMismatch = false
-        return
-      }
-      confirmedModel = returned
-      if (returned === modelId) {
+
+    const evaluateCandidate = (
+      candidate: string,
+      source: ModelEvidenceSource,
+      at = new Date().toISOString(),
+      candidateName?: string | null,
+    ): void => {
+      confirmedModel = candidateName?.trim() || candidate
+      modelEvidenceSource = source
+      modelEvidenceAt = at
+      if (modelId && (agyModelsMatch(candidate, modelId, expectedName, modelsObj) || agyModelsMatch(candidate, requestedModelId!, expectedName, modelsObj))) {
         modelApplied = true
         modelConfirmed = true
         modelMismatch = false
+        modelUnconfirmed = false
         explicitModelMismatch = false
       } else {
         modelApplied = false
         modelConfirmed = false
         modelMismatch = true
+        modelUnconfirmed = false
         explicitModelMismatch = true
-        warnings.push(`${via} 返回模型 ${returned} 与请求 ${modelId} 不一致`)
+        warnings.push(`${source} 返回模型 ${confirmedModel} 与请求 ${requestedModelId} 不一致`)
       }
     }
+
+    const recordModelReply = (raw: unknown, viaSource: 'acp_set_model_result' | 'acp_config_options') => {
+      const rec = asRecord(raw)
+      const returned = firstNonEmptyString(rec.modelId, rec.model)
+      if (returned) {
+        evaluateCandidate(returned, viaSource)
+        return
+      }
+      const cfg = extractModelConfigFromOptions(rec.configOptions, viaSource)
+      if (cfg?.modelId && modelId) {
+        const composed = composeAgyObservedModel(cfg, modelId, expectedName)
+        evaluateCandidate(composed.candidateId, cfg.source, cfg.at, composed.candidateName)
+        return
+      }
+      modelApplied = true
+      modelConfirmed = false
+      modelMismatch = false
+      explicitModelMismatch = false
+    }
+
     if (modelId) {
+      slot.observedModelConfig = null
+      const readObserved = (): AgyObservedModelConfig | null => slot.observedModelConfig
       try {
         const res = await this.sendLiveRpc(slot, 'session/set_model', { sessionId, modelId })
-        recordModelReply(res, 'session/set_model')
+        recordModelReply(res, 'acp_set_model_result')
       } catch (err) {
         try {
           const fallbackRes = await this.sendLiveRpc(slot, 'session/set_config_option', {
@@ -2076,10 +2198,10 @@ export class ResidentRouter {
             configId: 'model',
             value: modelId,
           })
-          recordModelReply(fallbackRes, 'session/set_config_option(model)')
+          recordModelReply(fallbackRes, 'acp_config_options')
         } catch (fallbackErr) {
           modelApplied = false
-          if (currentModelId && currentModelId !== modelId) {
+          if (currentModelId && !agyModelsMatch(currentModelId, modelId, expectedName, modelsObj)) {
             confirmedModel = currentModelId
             modelMismatch = true
             explicitModelMismatch = true
@@ -2087,7 +2209,49 @@ export class ResidentRouter {
           warnings.push(`模型设置失败(${err instanceof Error ? err.message : String(err)} / ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)})`)
         }
       }
+
+      const obs1 = readObserved()
+      if (!modelConfirmed && !explicitModelMismatch && obs1?.modelId) {
+        const composed = composeAgyObservedModel(obs1, modelId, expectedName)
+        evaluateCandidate(composed.candidateId, obs1.source, obs1.at, composed.candidateName)
+      }
+
+      if (!modelConfirmed && !explicitModelMismatch && modelApplied) {
+        try {
+          const cfgRes = await this.sendLiveRpc(slot, 'session/set_config_option', {
+            sessionId,
+            configId: 'model',
+            value: modelId,
+          })
+          recordModelReply(cfgRes, 'acp_config_options')
+        } catch {}
+      }
+
+      const obs2 = readObserved()
+      if (!modelConfirmed && !explicitModelMismatch && obs2?.modelId) {
+        const composed = composeAgyObservedModel(obs2, modelId, expectedName)
+        evaluateCandidate(composed.candidateId, obs2.source, obs2.at, composed.candidateName)
+      }
+
+      if (!modelConfirmed && !explicitModelMismatch && modelApplied) {
+        for (const logDir of this.resolveAgyLogDirCandidates()) {
+          const logEv = readAgyServerLogModelEvidence({ logDir, sessionId, pid: slot.liveChild?.pid ?? null })
+          if (!logEv) continue
+          acpVersion = logEv.acpVersion
+          modelEvidenceLogPath = logEv.logPath
+          hostModelName = logEv.hostModelName
+          if (logEv.resolvedModelId) resolvedModelId = logEv.resolvedModelId
+          evaluateCandidate(logEv.hostModelName, 'agy_acp_server_log', logEv.at, logEv.hostModelName)
+          break
+        }
+      }
+
+      if (!modelConfirmed && !explicitModelMismatch) {
+        modelUnconfirmed = true
+        warnings.push(`model_unconfirmed: 无法证明实际模型（请求 ${requestedModelId}）`)
+      }
     }
+
     if (requestedEffort && !explicitModelMismatch) {
       const mapped = requestedEffort === 'max' ? 'xhigh' : requestedEffort
       try {
@@ -2096,15 +2260,21 @@ export class ResidentRouter {
           configId: 'thought_level',
           value: mapped,
         })
-        const returnedEffort = firstNonEmptyString(asRecord(res).value, asRecord(res).thoughtLevel, asRecord(res).effort)
-        if (returnedEffort) {
-          confirmedEffort = returnedEffort
-          if (returnedEffort === mapped || returnedEffort === requestedEffort) {
+        const resRec = asRecord(res)
+        const directEffort = firstNonEmptyString(resRec.value, resRec.thoughtLevel, resRec.effort)
+        const cfgEffort = extractModelConfigFromOptions(resRec.configOptions, 'acp_config_options')?.thoughtLevel
+          ?? slot.observedModelConfig?.thoughtLevel
+          ?? null
+        const resolvedEffort = parseEffortValue(directEffort) ?? cfgEffort
+        if (resolvedEffort) {
+          confirmedEffort = resolvedEffort
+          reasoningEvidenceSource = directEffort ? 'acp_config_options' : (slot.observedModelConfig?.source ?? 'acp_config_options')
+          if (resolvedEffort === mapped || resolvedEffort === requestedEffort) {
             reasoningConfirmed = true
           } else {
             reasoningConfirmed = false
             reasoningMismatch = true
-            warnings.push(`推理档位返回 ${returnedEffort} 与请求 ${mapped} 不一致`)
+            warnings.push(`推理档位返回 ${resolvedEffort} 与请求 ${mapped} 不一致`)
           }
         }
       } catch (err) {
@@ -2112,17 +2282,26 @@ export class ResidentRouter {
         warnings.push(`推理档位设置失败: ${err instanceof Error ? err.message : String(err)}`)
       }
     }
+
     return {
       requestedModel: requestedModelId,
+      resolvedModelId,
       confirmedModel,
+      hostModelName,
       modelApplied,
       modelConfirmed,
       modelMismatch,
+      modelUnconfirmed,
       explicitModelMismatch,
+      modelEvidenceSource,
+      modelEvidenceAt,
+      acpVersion,
+      modelEvidenceLogPath,
       requestedReasoningEffort: requestedEffort,
       confirmedReasoningEffort: confirmedEffort,
       reasoningConfirmed,
       reasoningMismatch,
+      reasoningEvidenceSource,
       warning: warnings.length ? warnings.join('; ') : null,
     }
   }
@@ -2185,7 +2364,7 @@ export class ResidentRouter {
   private async ensureLiveAgySession(slot: LiveRouterHostSlot, mcpUrl: string): Promise<string> {
     if (this.closed) throw new Error('ResidentRouter 已关闭')
     if (slot.liveChild && slot.liveChild.exitCode === null && !slot.liveChild.killed && slot.hostSessionId) {
-      if (Boolean(slot.model.model?.trim()) && !slot.modelStatus?.modelApplied && !slot.modelStatus?.modelConfirmed) {
+      if (Boolean(slot.model.model?.trim()) && !slot.modelStatus?.modelConfirmed) {
         const applied = await this.applyAgyRouterModel(
           slot,
           slot.hostSessionId,
@@ -2199,6 +2378,10 @@ export class ResidentRouter {
         if (explicitModelMismatch) {
           await this.terminateLiveProcess(slot)
           throw new Error(status.warning || `AGY Router 模型不匹配: ${status.confirmedModel}`)
+        }
+        if (!status.modelConfirmed) {
+          await this.terminateLiveProcess(slot)
+          throw new Error(status.warning || `model_unconfirmed: 无法证明实际模型（请求 ${status.requestedModel}）`)
         }
       }
       return slot.hostSessionId
@@ -2267,6 +2450,9 @@ export class ResidentRouter {
         }
         if (explicitModelMismatch) {
           throw new Error(status.warning || `AGY Router 模型不匹配: ${status.confirmedModel}`)
+        }
+        if (Boolean(slot.model.model?.trim()) && !status.modelConfirmed) {
+          throw new Error(status.warning || `model_unconfirmed: 无法证明实际模型（请求 ${status.requestedModel}）`)
         }
         return sessionId
       } catch (error) {
@@ -2394,23 +2580,36 @@ export class ResidentRouter {
       slot.hostSessionId = threadId
       const confirmedModel = firstNonEmptyString(started.model, asRecord(started.thread).model) || null
       const modelMismatch = Boolean(slot.model.model && confirmedModel && confirmedModel !== slot.model.model)
+      const confirmedEffort = parseEffortValue(firstNonEmptyString(started.effort, started.reasoningEffort, asRecord(started.thread).effort, asRecord(started.thread).reasoningEffort))
+      const reasoningMismatch = Boolean(slot.model.reasoningEffort && confirmedEffort && confirmedEffort !== slot.model.reasoningEffort)
       slot.modelStatus = {
         requestedModel: slot.model.model ?? null,
+        resolvedModelId: slot.model.model ?? null,
         confirmedModel,
         modelApplied: !modelMismatch,
         modelConfirmed: Boolean(slot.model.model && confirmedModel === slot.model.model),
         modelMismatch,
+        modelUnconfirmed: Boolean(slot.model.model && !confirmedModel),
+        modelEvidenceSource: confirmedModel ? 'codex_thread_start' : null,
+        modelEvidenceAt: confirmedModel ? new Date().toISOString() : null,
         requestedReasoningEffort: slot.model.reasoningEffort ?? null,
-        confirmedReasoningEffort: null,
-        reasoningConfirmed: !slot.model.reasoningEffort,
-        reasoningMismatch: false,
+        confirmedReasoningEffort: confirmedEffort,
+        reasoningConfirmed: !slot.model.reasoningEffort || confirmedEffort === slot.model.reasoningEffort,
+        reasoningMismatch,
+        reasoningEvidenceSource: confirmedEffort ? 'codex_thread_start' : null,
         warning: modelMismatch
           ? `Codex thread/start 返回模型 ${confirmedModel} 与请求 ${slot.model.model} 不一致`
-          : null,
+          : (reasoningMismatch ? `Codex thread/start 返回档位 ${confirmedEffort} 与请求 ${slot.model.reasoningEffort} 不一致` : null),
       }
       this.persistState()
       if (modelMismatch) {
         throw new Error(slot.modelStatus.warning || `Codex Router 模型不匹配: ${confirmedModel}`)
+      }
+      if (reasoningMismatch) {
+        throw new Error(slot.modelStatus.warning || `Codex Router 推理档位不匹配: ${confirmedEffort}`)
+      }
+      if (slot.model.model && confirmedModel === null) {
+        throw new Error(`model_unconfirmed: Codex thread/start 未返回模型标识（请求 ${slot.model.model}）`)
       }
       return threadId
     } catch (error) {
@@ -2448,12 +2647,72 @@ export class ResidentRouter {
       })
       completion.catch(() => {})
       try {
-        await this.sendLiveRpc(slot, 'turn/start', {
+        const rawTurnStart = await this.sendLiveRpc(slot, 'turn/start', {
           threadId,
           input: [{ type: 'text', text: prompt, text_elements: [] }],
           ...(slot.model.reasoningEffort ? { effort: slot.model.reasoningEffort } : {}),
         }, this.hardTimeoutMs)
+        const turnResp = asRecord(rawTurnStart)
+        const turnObj = asRecord(turnResp.turn)
+        const reqModelBefore = slot.model.model?.trim() || null
+        const reqEffortBefore = slot.model.reasoningEffort ?? null
+        const turnModel = firstNonEmptyString(turnObj.model, turnResp.model) || null
+        const turnEffort = parseEffortValue(firstNonEmptyString(turnObj.effort, turnResp.effort, turnObj.reasoningEffort, turnResp.reasoningEffort))
+        if (turnModel && reqModelBefore && turnModel !== reqModelBefore) {
+          throw new Error(`Codex turn/start 返回模型 ${turnModel} 与要求 ${reqModelBefore} 不一致`)
+        }
+        if (turnEffort && reqEffortBefore && turnEffort !== reqEffortBefore) {
+          throw new Error(`Codex turn/start 返回推理档位 ${turnEffort} 与要求 ${reqEffortBefore} 不一致`)
+        }
         const text = await completion
+        const rolloutEv = readCodexRolloutModelEvidence({
+          threadId,
+          codexHomeDir: process.env.CODEX_HOME,
+        })
+        if (rolloutEv && rolloutEv.turnContextCount > 0) {
+          const reqModel = slot.model.model?.trim() || null
+          const reqEffort = slot.model.reasoningEffort ?? null
+          const actualModel = rolloutEv.latestModel ?? rolloutEv.models[0] ?? turnModel ?? slot.modelStatus?.confirmedModel ?? null
+          const actualEffort = rolloutEv.latestEffort ?? rolloutEv.efforts[0] ?? turnEffort ?? slot.modelStatus?.confirmedReasoningEffort ?? null
+          const modelMismatch = Boolean(reqModel && rolloutEv.models.some(m => m !== reqModel))
+          const effortMismatch = Boolean(reqEffort && rolloutEv.efforts.some(e => e !== reqEffort))
+          const modelConfirmed = Boolean(reqModel && !modelMismatch && rolloutEv.models.length > 0 && rolloutEv.models.every(m => m === reqModel))
+          const reasoningConfirmed = !reqEffort || (!effortMismatch && rolloutEv.efforts.length > 0 && rolloutEv.efforts.every(e => e === reqEffort))
+          slot.modelStatus = {
+            requestedModel: reqModel,
+            resolvedModelId: reqModel,
+            confirmedModel: actualModel,
+            modelApplied: !modelMismatch,
+            modelConfirmed,
+            modelMismatch,
+            modelUnconfirmed: Boolean(reqModel && !modelConfirmed && !modelMismatch),
+            modelEvidenceSource: 'codex_rollout',
+            modelEvidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
+            runtimeModelConfirmed: modelConfirmed,
+            runtimeConfirmedModel: actualModel,
+            requestedReasoningEffort: reqEffort,
+            confirmedReasoningEffort: actualEffort,
+            reasoningConfirmed,
+            reasoningMismatch: effortMismatch,
+            reasoningEvidenceSource: actualEffort ? 'codex_rollout' : null,
+            warning: modelMismatch
+              ? `Codex 实际推理模型 ${actualModel} 与要求 ${reqModel} 不一致`
+              : (effortMismatch
+                ? `Codex 实际推理档位 ${actualEffort} 与要求 ${reqEffort} 不一致`
+                : (reqModel && !modelConfirmed
+                  ? `model_unconfirmed: Codex rollout 缺少模型标识（要求 ${reqModel}）`
+                  : (reqEffort && !reasoningConfirmed
+                    ? `reasoning_unconfirmed: Codex rollout 缺少推理档位标识（要求 ${reqEffort}）`
+                    : null))),
+          }
+          this.persistState()
+          if (modelMismatch || effortMismatch) {
+            throw new Error(slot.modelStatus.warning || 'Codex 实际推理模型或档位不匹配')
+          }
+          if ((reqModel && !modelConfirmed) || (reqEffort && !reasoningConfirmed)) {
+            throw new Error(slot.modelStatus.warning || 'model_unconfirmed')
+          }
+        }
         return { reply: text || '已完成处理。' }
       } catch (error) {
         await this.terminateLiveProcess(slot)
@@ -2484,6 +2743,86 @@ export class ResidentRouter {
         const stopReason = firstNonEmptyString(resRec.stopReason, resRec.stop_reason)
         if (stopReason && stopReason !== 'end_turn') {
           throw new Error(`AGY 常驻 Router 回合未正常结束 (stopReason=${stopReason})`)
+        }
+        const reqModel = slot.model.model?.trim() || null
+        if (reqModel) {
+          const brainDir = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
+          const trEv = readAgyTranscriptModelEvidence({ brainDir, conversationId: sessionId })
+          if (trEv && trEv.plannerStepCount > 0) {
+            const resolvedId = slot.modelStatus?.resolvedModelId ?? reqModel
+            const expectedName = slot.expectedModelName ?? slot.modelStatus?.hostModelName ?? null
+            if (trEv.models.length === 0) {
+              slot.modelStatus = {
+                ...(slot.modelStatus ?? {
+                  requestedModel: reqModel,
+                  confirmedModel: null,
+                  modelConfirmed: false,
+                  modelMismatch: false,
+                  requestedReasoningEffort: slot.model.reasoningEffort ?? null,
+                  confirmedReasoningEffort: null,
+                  reasoningConfirmed: !slot.model.reasoningEffort,
+                  reasoningMismatch: false,
+                  warning: null,
+                }),
+                modelConfirmed: false,
+                modelUnconfirmed: true,
+                runtimeModelConfirmed: false,
+                warning: `model_unconfirmed: Router transcript 存在推理步骤但缺少 model 字段`,
+              }
+              this.persistState()
+              throw new Error(slot.modelStatus.warning ?? 'model_unconfirmed')
+            }
+            const badModel = trEv.models.find(m => !agyModelsMatch(m, resolvedId, expectedName, slot.liveAgyModelsObj) && !agyModelsMatch(m, reqModel, expectedName, slot.liveAgyModelsObj))
+            if (badModel) {
+              slot.modelStatus = {
+                ...(slot.modelStatus ?? {
+                  requestedModel: reqModel,
+                  confirmedModel: badModel,
+                  modelConfirmed: false,
+                  modelMismatch: true,
+                  requestedReasoningEffort: slot.model.reasoningEffort ?? null,
+                  confirmedReasoningEffort: null,
+                  reasoningConfirmed: !slot.model.reasoningEffort,
+                  reasoningMismatch: false,
+                  warning: null,
+                }),
+                confirmedModel: badModel,
+                modelConfirmed: false,
+                modelMismatch: true,
+                modelUnconfirmed: false,
+                runtimeModelConfirmed: false,
+                runtimeConfirmedModel: badModel,
+                modelEvidenceSource: 'agy_transcript',
+                modelEvidenceAt: trEv.latestAt ?? new Date().toISOString(),
+                warning: `AGY Router 实际推理模型 ${badModel} 与要求 ${reqModel} 不一致`,
+              }
+              this.persistState()
+              throw new Error(slot.modelStatus.warning ?? 'AGY Router 实际推理模型不匹配')
+            }
+            slot.modelStatus = {
+              ...(slot.modelStatus ?? {
+                requestedModel: reqModel,
+                confirmedModel: trEv.latestModel ?? trEv.models[0] ?? null,
+                modelConfirmed: true,
+                modelMismatch: false,
+                requestedReasoningEffort: slot.model.reasoningEffort ?? null,
+                confirmedReasoningEffort: null,
+                reasoningConfirmed: !slot.model.reasoningEffort,
+                reasoningMismatch: false,
+                warning: null,
+              }),
+              confirmedModel: trEv.latestModel ?? trEv.models[0] ?? slot.modelStatus?.confirmedModel ?? null,
+              modelConfirmed: true,
+              modelMismatch: false,
+              modelUnconfirmed: false,
+              runtimeModelConfirmed: true,
+              runtimeConfirmedModel: trEv.latestModel ?? trEv.models[0] ?? null,
+              modelEvidenceSource: 'agy_transcript',
+              modelEvidenceAt: trEv.latestAt ?? new Date().toISOString(),
+              warning: null,
+            }
+            this.persistState()
+          }
         }
         return { reply: slot.liveReplyText.trim() || '已完成处理。' }
       } catch (error) {
@@ -2550,6 +2889,10 @@ export class ResidentRouter {
 
   async close(): Promise<void> {
     this.closed = true
+    const drainDeadline = Date.now() + 3_000
+    while (this.running && Date.now() < drainDeadline) {
+      await sleep(30)
+    }
     this.rejectAllPending(this.hostSlots['agy-cli'], 'ResidentRouter 正在关闭')
     this.rejectAllPending(this.hostSlots['codex-cli'], 'ResidentRouter 正在关闭')
     await Promise.all([
@@ -2562,7 +2905,7 @@ export class ResidentRouter {
     while (this.queue.length > 0) {
       const item = this.queue.shift()!
       if (!item.timedOut) {
-        item.resolve({ reply: 'Coordinator 正在停机，请求未处理。' })
+        item.resolve({ reply: '服务正在重启，请求已保留待重启后继续处理。' })
       }
     }
   }

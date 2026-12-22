@@ -724,13 +724,23 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     ...(ticket.modelLocked !== undefined ? { modelLocked: ticket.modelLocked } : {}),
     ...(ticket.requestedModel !== undefined ? { requestedModel: ticket.requestedModel } : {}),
     ...(ticket.selectedModel !== undefined ? { selectedModel: ticket.selectedModel } : {}),
+    ...(ticket.resolvedModelId !== undefined ? { resolvedModelId: ticket.resolvedModelId } : {}),
+    ...(ticket.hostModelName !== undefined ? { hostModelName: ticket.hostModelName } : {}),
     ...(ticket.confirmedModel !== undefined ? { confirmedModel: ticket.confirmedModel } : {}),
     ...(ticket.modelConfirmed !== undefined ? { modelConfirmed: ticket.modelConfirmed } : {}),
     ...(ticket.modelMismatch !== undefined ? { modelMismatch: ticket.modelMismatch } : {}),
+    ...(ticket.modelUnconfirmed !== undefined ? { modelUnconfirmed: ticket.modelUnconfirmed } : {}),
+    ...(ticket.modelEvidenceSource !== undefined ? { modelEvidenceSource: ticket.modelEvidenceSource } : {}),
+    ...(ticket.modelEvidenceAt !== undefined ? { modelEvidenceAt: ticket.modelEvidenceAt } : {}),
+    ...(ticket.acpVersion !== undefined ? { acpVersion: ticket.acpVersion } : {}),
+    ...(ticket.modelEvidenceLogPath !== undefined ? { modelEvidenceLogPath: ticket.modelEvidenceLogPath } : {}),
+    ...(ticket.runtimeModelConfirmed !== undefined ? { runtimeModelConfirmed: ticket.runtimeModelConfirmed } : {}),
+    ...(ticket.runtimeConfirmedModel !== undefined ? { runtimeConfirmedModel: ticket.runtimeConfirmedModel } : {}),
     ...(ticket.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: ticket.requestedReasoningEffort } : {}),
     ...(ticket.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: ticket.confirmedReasoningEffort } : {}),
     ...(ticket.reasoningConfirmed !== undefined ? { reasoningConfirmed: ticket.reasoningConfirmed } : {}),
     ...(ticket.reasoningMismatch !== undefined ? { reasoningMismatch: ticket.reasoningMismatch } : {}),
+    ...(ticket.reasoningEvidenceSource !== undefined ? { reasoningEvidenceSource: ticket.reasoningEvidenceSource } : {}),
     ...(ticket.modelWarning !== undefined ? { modelWarning: ticket.modelWarning } : {}),
     ...(ticket.retryAt !== undefined ? { retryAt: ticket.retryAt } : {}),
     ...(ticket.retryAtKnown !== undefined ? { retryAtKnown: ticket.retryAtKnown } : {}),
@@ -2002,6 +2012,7 @@ export class CoordinatorServer {
     if (this.sourcePollerInFlight) {
       try { await this.sourcePollerInFlight } catch {}
     }
+    await this.residentRouter.close()
     this.outboxRelay.stop()
     if (this.agyAppIdleRetryTimer) {
       clearTimeout(this.agyAppIdleRetryTimer)
@@ -2036,7 +2047,6 @@ export class CoordinatorServer {
     if (this.watchdogInFlight) {
       try { await this.watchdogInFlight } catch {}
     }
-    await this.residentRouter.close()
     await this.ownedCodexAdapter?.close()
     this.domain.close()
   }

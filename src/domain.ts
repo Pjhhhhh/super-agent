@@ -104,6 +104,7 @@ import {
 } from './subtasks.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
+import { formatModelEvidenceLine } from './model-evidence.ts'
 import { selectRoleModel } from './model-router.ts'
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
 import {
@@ -1539,13 +1540,23 @@ export class Domain {
       ...(meta.account ? { account: meta.account } : {}),
       ...(resolvedRequestedModel !== undefined ? { requestedModel: resolvedRequestedModel } : {}),
       ...(assignmentView?.selectedModel !== undefined ? { selectedModel: assignmentView.selectedModel } : {}),
+      ...(assignmentView?.resolvedModelId !== undefined ? { resolvedModelId: assignmentView.resolvedModelId } : {}),
+      ...(assignmentView?.hostModelName !== undefined ? { hostModelName: assignmentView.hostModelName } : {}),
       ...(assignmentView?.confirmedModel !== undefined ? { confirmedModel: assignmentView.confirmedModel } : {}),
       ...(assignmentView?.modelConfirmed !== undefined ? { modelConfirmed: assignmentView.modelConfirmed } : {}),
       ...(assignmentView?.modelMismatch !== undefined ? { modelMismatch: assignmentView.modelMismatch } : {}),
+      ...(assignmentView?.modelUnconfirmed !== undefined ? { modelUnconfirmed: assignmentView.modelUnconfirmed } : {}),
+      ...(assignmentView?.modelEvidenceSource !== undefined ? { modelEvidenceSource: assignmentView.modelEvidenceSource } : {}),
+      ...(assignmentView?.modelEvidenceAt !== undefined ? { modelEvidenceAt: assignmentView.modelEvidenceAt } : {}),
+      ...(assignmentView?.acpVersion !== undefined ? { acpVersion: assignmentView.acpVersion } : {}),
+      ...(assignmentView?.modelEvidenceLogPath !== undefined ? { modelEvidenceLogPath: assignmentView.modelEvidenceLogPath } : {}),
+      ...(assignmentView?.runtimeModelConfirmed !== undefined ? { runtimeModelConfirmed: assignmentView.runtimeModelConfirmed } : {}),
+      ...(assignmentView?.runtimeConfirmedModel !== undefined ? { runtimeConfirmedModel: assignmentView.runtimeConfirmedModel } : {}),
       ...(assignmentView?.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: assignmentView.requestedReasoningEffort } : {}),
       ...(assignmentView?.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: assignmentView.confirmedReasoningEffort } : {}),
       ...(assignmentView?.reasoningConfirmed !== undefined ? { reasoningConfirmed: assignmentView.reasoningConfirmed } : {}),
       ...(assignmentView?.reasoningMismatch !== undefined ? { reasoningMismatch: assignmentView.reasoningMismatch } : {}),
+      ...(assignmentView?.reasoningEvidenceSource !== undefined ? { reasoningEvidenceSource: assignmentView.reasoningEvidenceSource } : {}),
       ...(assignmentView?.modelWarning !== undefined ? { modelWarning: assignmentView.modelWarning } : {}),
       ...(assignmentView?.degraded !== undefined ? { degraded: assignmentView.degraded } : {}),
       ...(assignmentView?.degradeReason !== undefined ? { degradeReason: assignmentView.degradeReason } : {}),
@@ -1621,13 +1632,23 @@ export class Domain {
       modelLocked?: boolean
       requestedModel?: string | null
       selectedModel?: string | null
+      resolvedModelId?: string | null
+      hostModelName?: string | null
       confirmedModel?: string | null
       modelConfirmed?: boolean
       modelMismatch?: boolean
+      modelUnconfirmed?: boolean
+      modelEvidenceSource?: TicketSummaryView['modelEvidenceSource']
+      modelEvidenceAt?: string | null
+      acpVersion?: string | null
+      modelEvidenceLogPath?: string | null
+      runtimeModelConfirmed?: boolean
+      runtimeConfirmedModel?: string | null
       requestedReasoningEffort?: ReasoningEffort | null
       confirmedReasoningEffort?: ReasoningEffort | null
       reasoningConfirmed?: boolean
       reasoningMismatch?: boolean
+      reasoningEvidenceSource?: TicketSummaryView['reasoningEvidenceSource']
       modelWarning?: string | null
       degraded?: boolean
       degradeReason?: string | null
@@ -1656,13 +1677,23 @@ export class Domain {
         ...(modelMeta.modelLocked !== undefined ? { modelLocked: modelMeta.modelLocked } : {}),
         ...(modelMeta.requestedModel !== undefined ? { requestedModel: modelMeta.requestedModel } : {}),
         ...(modelMeta.selectedModel !== undefined ? { selectedModel: modelMeta.selectedModel } : {}),
+        ...(modelMeta.resolvedModelId !== undefined ? { resolvedModelId: modelMeta.resolvedModelId } : {}),
+        ...(modelMeta.hostModelName !== undefined ? { hostModelName: modelMeta.hostModelName } : {}),
         ...(modelMeta.confirmedModel !== undefined ? { confirmedModel: modelMeta.confirmedModel } : {}),
         ...(modelMeta.modelConfirmed !== undefined ? { modelConfirmed: modelMeta.modelConfirmed } : {}),
         ...(modelMeta.modelMismatch !== undefined ? { modelMismatch: modelMeta.modelMismatch } : {}),
+        ...(modelMeta.modelUnconfirmed !== undefined ? { modelUnconfirmed: modelMeta.modelUnconfirmed } : {}),
+        ...(modelMeta.modelEvidenceSource !== undefined ? { modelEvidenceSource: modelMeta.modelEvidenceSource } : {}),
+        ...(modelMeta.modelEvidenceAt !== undefined ? { modelEvidenceAt: modelMeta.modelEvidenceAt } : {}),
+        ...(modelMeta.acpVersion !== undefined ? { acpVersion: modelMeta.acpVersion } : {}),
+        ...(modelMeta.modelEvidenceLogPath !== undefined ? { modelEvidenceLogPath: modelMeta.modelEvidenceLogPath } : {}),
+        ...(modelMeta.runtimeModelConfirmed !== undefined ? { runtimeModelConfirmed: modelMeta.runtimeModelConfirmed } : {}),
+        ...(modelMeta.runtimeConfirmedModel !== undefined ? { runtimeConfirmedModel: modelMeta.runtimeConfirmedModel } : {}),
         ...(modelMeta.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: modelMeta.requestedReasoningEffort } : {}),
         ...(modelMeta.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: modelMeta.confirmedReasoningEffort } : {}),
         ...(modelMeta.reasoningConfirmed !== undefined ? { reasoningConfirmed: modelMeta.reasoningConfirmed } : {}),
         ...(modelMeta.reasoningMismatch !== undefined ? { reasoningMismatch: modelMeta.reasoningMismatch } : {}),
+        ...(modelMeta.reasoningEvidenceSource !== undefined ? { reasoningEvidenceSource: modelMeta.reasoningEvidenceSource } : {}),
         ...(modelMeta.modelWarning !== undefined ? { modelWarning: modelMeta.modelWarning } : {}),
         ...(modelMeta.degraded !== undefined ? { degraded: modelMeta.degraded } : {}),
         ...(modelMeta.degradeReason !== undefined ? { degradeReason: modelMeta.degradeReason } : {}),
@@ -2911,6 +2942,7 @@ export class Domain {
     return this.store.atomic(() => {
       const handle = this.store.getWorkerHandle(assignmentId)
       if (!handle || handle.generation !== generation) return null
+      if (handle.tokenUsage && usage.totalTokens < handle.tokenUsage.totalTokens) return null
       if (isSameTokenUsage(handle.tokenUsage, usage)) return null
       if (!this.store.updateWorkerUsage(assignmentId, generation, usage)) return null
       const row = this.store.getTicketIndex(handle.ticketId)
@@ -2968,13 +3000,21 @@ export class Domain {
       this.store.saveWorkerHandle(savedHandle)
       if (
         handle.requestedModel !== undefined
+        || handle.resolvedModelId !== undefined
+        || handle.hostModelName !== undefined
         || handle.confirmedModel !== undefined
         || handle.modelConfirmed !== undefined
         || handle.modelMismatch !== undefined
+        || handle.modelUnconfirmed !== undefined
+        || handle.modelEvidenceSource !== undefined
+        || handle.modelEvidenceAt !== undefined
+        || handle.acpVersion !== undefined
+        || handle.modelEvidenceLogPath !== undefined
         || handle.requestedReasoningEffort !== undefined
         || handle.confirmedReasoningEffort !== undefined
         || handle.reasoningConfirmed !== undefined
         || handle.reasoningMismatch !== undefined
+        || handle.reasoningEvidenceSource !== undefined
         || handle.modelWarning !== undefined
       ) {
         const modelKey = `${assignmentId}:${generation}`
@@ -2982,13 +3022,21 @@ export class Domain {
         this.store.saveDoc('assignment_model', modelKey, {
           ...prevModel,
           ...(handle.requestedModel !== undefined ? { requestedModel: handle.requestedModel } : {}),
+          ...(handle.resolvedModelId !== undefined ? { resolvedModelId: handle.resolvedModelId } : {}),
+          ...(handle.hostModelName !== undefined ? { hostModelName: handle.hostModelName } : {}),
           ...(handle.confirmedModel !== undefined ? { confirmedModel: handle.confirmedModel } : {}),
           ...(handle.modelConfirmed !== undefined ? { modelConfirmed: handle.modelConfirmed } : {}),
           ...(handle.modelMismatch !== undefined ? { modelMismatch: handle.modelMismatch } : {}),
+          ...(handle.modelUnconfirmed !== undefined ? { modelUnconfirmed: handle.modelUnconfirmed } : {}),
+          ...(handle.modelEvidenceSource !== undefined ? { modelEvidenceSource: handle.modelEvidenceSource } : {}),
+          ...(handle.modelEvidenceAt !== undefined ? { modelEvidenceAt: handle.modelEvidenceAt } : {}),
+          ...(handle.acpVersion !== undefined ? { acpVersion: handle.acpVersion } : {}),
+          ...(handle.modelEvidenceLogPath !== undefined ? { modelEvidenceLogPath: handle.modelEvidenceLogPath } : {}),
           ...(handle.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: handle.requestedReasoningEffort } : {}),
           ...(handle.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: handle.confirmedReasoningEffort } : {}),
           ...(handle.reasoningConfirmed !== undefined ? { reasoningConfirmed: handle.reasoningConfirmed } : {}),
           ...(handle.reasoningMismatch !== undefined ? { reasoningMismatch: handle.reasoningMismatch } : {}),
+          ...(handle.reasoningEvidenceSource !== undefined ? { reasoningEvidenceSource: handle.reasoningEvidenceSource } : {}),
           ...(handle.modelWarning !== undefined ? { modelWarning: handle.modelWarning } : {}),
         })
       }
@@ -6094,15 +6142,70 @@ export class Domain {
       return this.needsReconcile(stillVerifying.id, '上游报告已失效，需重新验收', handle.assignmentId, handle.generation)
     }
     if (report.accepted) {
+      const modelKey = `${handle.assignmentId}:${handle.generation}`
       const modelMeta = this.store.getDoc<{
         specifiedModel?: string | null
+        requestedModel?: string | null
+        selectedModel?: string | null
+        resolvedModelId?: string | null
+        hostModelName?: string | null
         confirmedModel?: string | null
+        modelConfirmed?: boolean
         modelMismatch?: boolean
+        modelUnconfirmed?: boolean
+        modelEvidenceSource?: TicketSummaryView['modelEvidenceSource']
+        modelEvidenceAt?: string | null
+        requestedReasoningEffort?: ReasoningEffort | null
+        confirmedReasoningEffort?: ReasoningEffort | null
+        reasoningConfirmed?: boolean
         reasoningMismatch?: boolean
         modelLocked?: boolean
-      }>('assignment_model', `${handle.assignmentId}:${handle.generation}`)
+      }>('assignment_model', modelKey)
       const ticketMeta = getTicketMeta(this.store, stillVerifying.id)
       const isLocked = modelMeta?.modelLocked === true || ticketMeta.modelLocked === true
+      const effectiveReqModel = modelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? modelMeta?.requestedModel ?? modelMeta?.selectedModel ?? null
+      if (effectiveReqModel && typeof adapter?.verifyRuntimeModelEvidence === 'function') {
+        const runtimeCheck = adapter.verifyRuntimeModelEvidence({
+          adapter: handle.adapter,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          hostSessionId: handle.hostSessionId,
+          requestedModel: effectiveReqModel,
+          resolvedModelId: modelMeta?.resolvedModelId ?? null,
+          confirmedModel: modelMeta?.confirmedModel ?? null,
+          hostModelName: modelMeta?.hostModelName ?? null,
+          modelConfirmed: modelMeta?.modelConfirmed,
+          modelMismatch: modelMeta?.modelMismatch,
+          modelEvidenceSource: modelMeta?.modelEvidenceSource ?? null,
+          modelEvidenceAt: modelMeta?.modelEvidenceAt ?? null,
+          requestedReasoningEffort: modelMeta?.requestedReasoningEffort ?? null,
+          confirmedReasoningEffort: modelMeta?.confirmedReasoningEffort ?? null,
+          reasoningConfirmed: modelMeta?.reasoningConfirmed,
+          reasoningMismatch: modelMeta?.reasoningMismatch,
+        })
+        this.store.saveDoc('assignment_model', modelKey, {
+          ...(modelMeta ?? {}),
+          confirmedModel: runtimeCheck.confirmedModel ?? modelMeta?.confirmedModel ?? null,
+          modelConfirmed: runtimeCheck.ok && !runtimeCheck.unconfirmed && !runtimeCheck.mismatch,
+          modelMismatch: runtimeCheck.mismatch,
+          modelUnconfirmed: runtimeCheck.unconfirmed,
+          runtimeModelConfirmed: runtimeCheck.ok && !runtimeCheck.unconfirmed && !runtimeCheck.mismatch,
+          runtimeConfirmedModel: runtimeCheck.confirmedModel ?? null,
+          ...(runtimeCheck.evidenceSource ? { modelEvidenceSource: runtimeCheck.evidenceSource } : {}),
+          ...(runtimeCheck.evidenceAt ? { modelEvidenceAt: runtimeCheck.evidenceAt } : {}),
+          ...(runtimeCheck.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: runtimeCheck.confirmedReasoningEffort } : {}),
+          ...(runtimeCheck.reasoningConfirmed !== undefined ? { reasoningConfirmed: runtimeCheck.reasoningConfirmed } : {}),
+          ...(runtimeCheck.reasoningMismatch !== undefined ? { reasoningMismatch: runtimeCheck.reasoningMismatch } : {}),
+        })
+        if (!runtimeCheck.ok) {
+          return this.fail(
+            stillVerifying.id,
+            runtimeCheck.reason ?? `model_unconfirmed: 无法证明实际模型（要求 ${effectiveReqModel}）`,
+            handle.assignmentId,
+            handle.generation,
+          )
+        }
+      }
       const lockedModel = modelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? null
       const modelMismatch = modelMeta?.modelMismatch === true
         || Boolean(lockedModel && modelMeta?.confirmedModel && modelMeta.confirmedModel !== lockedModel)
@@ -6489,7 +6592,33 @@ export class Domain {
 
     const core = this.engine.report(fresh.coreId, { state: 'ready', summary: finalSummary })
     if (!this.finishAssessment(fresh, report.summary) && core.ended?.outcome !== 'closed') {
-      this.engine.reply({ purpose: 'result', ticketId: core.id, text: finalSummary })
+      const modelMeta = this.store.getDoc<{
+        requestedModel?: string | null
+        confirmedModel?: string | null
+        modelConfirmed?: boolean
+        modelMismatch?: boolean
+        modelUnconfirmed?: boolean
+        requestedReasoningEffort?: ReasoningEffort | null
+        confirmedReasoningEffort?: ReasoningEffort | null
+        reasoningConfirmed?: boolean
+      }>('assignment_model', `${currentHandle.assignmentId}:${currentHandle.generation}`)
+      const totalUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(fresh.id).map(item => item.tokenUsage))
+      const evidenceLine = (modelMeta?.requestedModel || totalUsage)
+        ? formatModelEvidenceLine({
+            requestedModel: modelMeta?.requestedModel ?? null,
+            confirmedModel: modelMeta?.confirmedModel ?? null,
+            modelConfirmed: modelMeta?.modelConfirmed,
+            modelMismatch: modelMeta?.modelMismatch,
+            modelUnconfirmed: modelMeta?.modelUnconfirmed,
+            requestedReasoningEffort: modelMeta?.requestedReasoningEffort ?? null,
+            confirmedReasoningEffort: modelMeta?.confirmedReasoningEffort ?? null,
+            reasoningConfirmed: modelMeta?.reasoningConfirmed,
+            poolKey: fresh.poolKey,
+            tokenUsage: totalUsage,
+          })
+        : ''
+      const replyText = evidenceLine ? `${finalSummary}\n${evidenceLine}` : finalSummary
+      this.engine.reply({ purpose: 'result', ticketId: core.id, text: replyText })
     }
     this.store.saveWorkerHandle({ ...currentHandle, status: 'completed', endedAt: at })
     this.store.releaseLease(fresh.id)

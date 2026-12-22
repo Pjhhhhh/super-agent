@@ -94,6 +94,29 @@ export type AttentionKind = 'question' | 'approval' | 'takeover_review_conflict'
 export type AttentionStatus = 'pending' | 'resolved' | 'expired' | 'withdrawn'
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
+export type ModelEvidenceSource =
+  | 'acp_set_model_result'
+  | 'acp_config_options'
+  | 'acp_session_update'
+  | 'agy_transcript'
+  | 'agy_acp_server_log'
+  | 'codex_thread_start'
+  | 'codex_turn_start'
+  | 'codex_rollout'
+
+export interface ModelEvidenceFields {
+  readonly resolvedModelId?: string | null
+  readonly hostModelName?: string | null
+  readonly modelUnconfirmed?: boolean
+  readonly modelEvidenceSource?: ModelEvidenceSource | null
+  readonly modelEvidenceAt?: string | null
+  readonly acpVersion?: string | null
+  readonly modelEvidenceLogPath?: string | null
+  readonly runtimeModelConfirmed?: boolean
+  readonly runtimeConfirmedModel?: string | null
+  readonly reasoningEvidenceSource?: ModelEvidenceSource | null
+}
+
 export interface RoleModel {
   readonly provider?: string
   readonly model: string | null
@@ -265,7 +288,7 @@ export interface LaunchContext {
   readonly workerTokenPath: string
 }
 
-export interface WorkerHandle {
+export interface WorkerHandle extends ModelEvidenceFields {
   readonly adapter: AdapterKind
   readonly assignmentId: string
   readonly generation: number
@@ -503,6 +526,18 @@ export interface HostWorkerAdapter {
     },
   ): Promise<MissedResultCandidate | null> | MissedResultCandidate | null
   resumeSession?(handle: WorkerHandle): Promise<{ readonly resumed: boolean; readonly reason?: string }>
+  verifyRuntimeModelEvidence?(handle: WorkerHandle): {
+    readonly ok: boolean
+    readonly mismatch: boolean
+    readonly unconfirmed: boolean
+    readonly confirmedModel: string | null
+    readonly confirmedReasoningEffort?: ReasoningEffort | null
+    readonly reasoningConfirmed?: boolean
+    readonly reasoningMismatch?: boolean
+    readonly evidenceSource: ModelEvidenceSource | null
+    readonly evidenceAt: string | null
+    readonly reason?: string
+  }
   /** 可选。Coordinator 绑定后，适配器把异步失败交回 Domain，而不是只清内部状态。 */
   setAsyncEventCallback?(cb: (event: WorkerAsyncEvent) => void): void
 }
@@ -689,7 +724,7 @@ export interface OutboxRecord {
   readonly updatedAt: string
 }
 
-export interface TicketSummaryView {
+export interface TicketSummaryView extends ModelEvidenceFields {
   readonly id: string
   readonly coreId: string
   readonly surface: PoolKey
@@ -771,7 +806,7 @@ export interface TicketView extends TicketSummaryView {
   readonly instructions: string
 }
 
-export interface AssignmentView {
+export interface AssignmentView extends ModelEvidenceFields {
   readonly id: string
   readonly ticketId: string
   readonly generation: number
@@ -981,11 +1016,13 @@ export function parseTokenUsage(
   const cacheWriteInputTokens = cacheWriteRaw ?? 0
   const outputTokens = outputRaw ?? 0
   const reasoningOutputTokens = reasoningRaw ?? 0
-  const isNonOverlappingAgy = totalRaw !== undefined
-    && source !== 'codex-app-server'
+  const isNonOverlappingAgy = source !== 'codex-app-server'
     && source !== 'codex-rollout'
     && cachedInputTokens + cacheWriteInputTokens > 0
-    && rawInput + cachedInputTokens + cacheWriteInputTokens + outputTokens + reasoningOutputTokens === totalRaw
+    && (
+      (totalRaw === undefined && (source === 'agy-cli' || source === 'agy-app'))
+      || (totalRaw !== undefined && rawInput + cachedInputTokens + cacheWriteInputTokens + outputTokens + reasoningOutputTokens === totalRaw)
+    )
   const inputTokens = isNonOverlappingAgy
     ? rawInput + cachedInputTokens + cacheWriteInputTokens
     : rawInput
@@ -995,6 +1032,14 @@ export function parseTokenUsage(
   const costUsd = readNonNegativeFloat(root, 'costUsd', 'cost_usd', 'totalCostUsd', 'total_cost_usd')
     ?? readNonNegativeFloat(obj, 'costUsd', 'cost_usd')
 
+  const sourceTag = typeof root.source === 'string' && (
+    root.source === 'codex-app-server'
+    || root.source === 'codex-rollout'
+    || root.source === 'agy-cli'
+    || root.source === 'agy-app'
+    || root.source === 'worker-report'
+    || root.source === 'aggregated'
+  ) ? root.source : source
   return {
     totalTokens,
     inputTokens,
@@ -1004,14 +1049,7 @@ export function parseTokenUsage(
     reasoningOutputTokens,
     ...(contextWindow !== undefined ? { modelContextWindow: contextWindow } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
-    source: typeof root.source === 'string' && (
-      root.source === 'codex-app-server'
-      || root.source === 'codex-rollout'
-      || root.source === 'agy-cli'
-      || root.source === 'agy-app'
-      || root.source === 'worker-report'
-      || root.source === 'aggregated'
-    ) ? root.source : source,
+    source: sourceTag,
     updatedAt: typeof root.updatedAt === 'string' && root.updatedAt ? root.updatedAt : updatedAt,
   }
 }

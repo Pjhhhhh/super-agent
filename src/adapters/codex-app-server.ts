@@ -28,6 +28,8 @@ import {
   type WorkerInput,
 } from '../contracts.ts'
 import { classifyCodexMessages, hasCodexInputInHistory, readCodexAnswer, readCodexTurnCompletionEvidence } from '../codex-result.ts'
+import { isScopedLocalWorktreeCommandAllowed } from './agy-cli.ts'
+import { readCodexRolloutModelEvidence } from './codex-transcript.ts'
 import { resolvePaths } from '../paths.ts'
 import {
   buildSeatbeltProfile,
@@ -557,7 +559,7 @@ function buildWorkerDeveloperInstructions(
   seatbeltProfilePath: string,
 ): string {
   const modeRule = ctx.accessMode === 'write'
-    ? `当前访问模式为 write，仅允许在 ${ctx.workspaceDir} 及必要仓库元数据目录 ${ctx.repoCommonDir} 内写入。`
+    ? `当前访问模式为 write，仅允许在 ${ctx.workspaceDir} 及必要仓库元数据目录 ${ctx.repoCommonDir} 内写入。运行 Python 测试或脚本时请使用 PYTHONDONTWRITEBYTECODE=1（避免产生 __pycache__ 或调用 rm -rf）；无需手动删除缓存目录。`
     : `当前访问模式为 ${ctx.accessMode}，严禁修改工作区文件或执行写入操作。`
   return [
     `[Super Agent Worker 契约]`,
@@ -1313,6 +1315,42 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         }
       }
 
+      if (
+        (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval')
+        && session.ctx.accessMode === 'write'
+      ) {
+        const rawCmd = Array.isArray(params.command)
+          ? params.command.map(String).join(' ')
+          : (typeof params.command === 'string' ? params.command : '')
+        const unwrapped = rawCmd.trim().replace(/^\/bin\/(?:z?sh)\s+-[a-z]*c\s+(['"])([\s\S]*)\1$/, '$2').trim()
+        const cmdToCheck = unwrapped || rawCmd.trim()
+        const reqCwd = typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd.trim() : session.ctx.workspaceDir
+        const safeCwd = (() => {
+          try {
+            const cReq = canonicalizeSandboxPath(reqCwd, 'cwd')
+            const cWs = canonicalizeSandboxPath(session.ctx.workspaceDir, 'workspaceDir')
+            return cReq === cWs || cReq.startsWith(cWs + '/')
+          } catch {
+            return false
+          }
+        })()
+        const hasRm = /(?:^|[\s;&])rm(?:\s|$)/.test(cmdToCheck)
+        const hasPushOrForce = /\bgit\s+(?:push|reset|clean|rebase|checkout|switch)\b|\s--force\b/.test(cmdToCheck)
+        if (
+          safeCwd
+          && cmdToCheck
+          && !hasRm
+          && !hasPushOrForce
+          && isScopedLocalWorktreeCommandAllowed(cmdToCheck, reqCwd, 'write', session.ctx.gitDeliveryMode ?? 'local_only')
+        ) {
+          if (!entry.resolved) {
+            entry.resolved = true
+            this.sendServerResponse(requestId, buildApprovalRpcResult(method, params, { allow: true }, false))
+          }
+          return
+        }
+      }
+
       if (!this.attentionBridge) {
         const result = buildApprovalRpcResult(method, params, { allow: false }, Boolean(session?.stopped))
         if (!entry.resolved) {
@@ -1539,10 +1577,28 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
 
     const rawThreadStart = await this.sendRequest('thread/start', threadStartParams)
-    const threadObj = asRecord(asRecord(rawThreadStart).thread)
+    const threadResp = asRecord(rawThreadStart)
+    const threadObj = asRecord(threadResp.thread)
     const threadId = typeof threadObj.id === 'string' && threadObj.id.trim() ? threadObj.id.trim() : ''
     if (!threadId) {
       throw new Error('Codex thread/start 响应缺少有效的 thread.id')
+    }
+    const pickStr = (...vals: readonly unknown[]) => {
+      for (const v of vals) if (typeof v === 'string' && v.trim()) return v.trim()
+      return null
+    }
+    const parseEffort = (v: string | null): ReasoningEffort | null => (
+      v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max' ? v : null
+    )
+    const requestedModel = roleModel.model?.trim() || null
+    const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
+    const threadModel = pickStr(threadObj.model, threadResp.model)
+    const threadEffort = parseEffort(pickStr(threadObj.effort, threadResp.effort, threadObj.reasoningEffort, threadResp.reasoningEffort))
+    if (requestedModel && threadModel && threadModel !== requestedModel) {
+      throw new Error(`Codex thread/start 返回模型 ${threadModel} 与请求 ${requestedModel} 不一致`)
+    }
+    if (requestedReasoningEffort && threadEffort && threadEffort !== requestedReasoningEffort) {
+      throw new Error(`Codex thread/start 返回档位 ${threadEffort} 与请求 ${requestedReasoningEffort} 不一致`)
     }
 
     const session: ActiveSession = {
@@ -1587,45 +1643,49 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       session.threadStatus = session.turnActive ? 'active' : 'idle'
       this.replayEarlyTurnEvents(session, threadId, turnId)
 
+      const turnResp = asRecord(rawTurnStart)
+      const turnModel = pickStr(turnObj.model, turnResp.model)
+      const confirmedModel = turnModel ?? threadModel
+      const modelConfirmed = Boolean(requestedModel && confirmedModel === requestedModel)
+      const modelMismatch = Boolean(requestedModel && confirmedModel && confirmedModel !== requestedModel)
+      const modelEvidenceSource = turnModel ? 'codex_turn_start' as const : (threadModel ? 'codex_thread_start' as const : null)
+      const turnEffort = parseEffort(pickStr(turnObj.effort, turnResp.effort, turnObj.reasoningEffort, turnResp.reasoningEffort))
+      const confirmedReasoningEffort = turnEffort ?? threadEffort
+      const reasoningConfirmed = Boolean(requestedReasoningEffort && confirmedReasoningEffort === requestedReasoningEffort)
+      const reasoningMismatch = Boolean(requestedReasoningEffort && confirmedReasoningEffort && confirmedReasoningEffort !== requestedReasoningEffort)
+      const reasoningEvidenceSource = turnEffort ? 'codex_turn_start' as const : (threadEffort ? 'codex_thread_start' as const : null)
+      const warnings: string[] = []
+      if (modelMismatch) warnings.push(`Codex 实证模型 ${confirmedModel} 与请求 ${requestedModel} 不一致`)
+      if (reasoningMismatch) warnings.push(`Codex 实证档位 ${confirmedReasoningEffort} 与请求 ${requestedReasoningEffort} 不一致`)
+      if (modelMismatch || reasoningMismatch) {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          try {
+            await this.sendRequest('turn/interrupt', { threadId, turnId })
+          } catch {}
+        }
+        throw new Error(warnings.join('; '))
+      }
+
       return {
         adapter: this.adapter,
         assignmentId: ctx.assignmentId,
         generation: ctx.generation,
         hostSessionId: threadId,
         hostTurnId: turnId,
-        ...(() => {
-          const threadResp = asRecord(rawThreadStart)
-          const turnResp = asRecord(rawTurnStart)
-          const pickStr = (...vals: readonly unknown[]) => {
-            for (const v of vals) if (typeof v === 'string' && v.trim()) return v.trim()
-            return null
-          }
-          const parseEffort = (v: string | null): ReasoningEffort | null => (
-            v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max' ? v : null
-          )
-          const requestedModel = roleModel.model?.trim() || null
-          const confirmedModel = pickStr(turnObj.model, turnResp.model, threadObj.model, threadResp.model)
-          const modelConfirmed = Boolean(requestedModel && confirmedModel === requestedModel)
-          const modelMismatch = Boolean(requestedModel && confirmedModel && confirmedModel !== requestedModel)
-          const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
-          const confirmedReasoningEffort = parseEffort(pickStr(turnObj.effort, turnResp.effort, turnObj.reasoningEffort, turnResp.reasoningEffort))
-          const reasoningConfirmed = Boolean(requestedReasoningEffort && confirmedReasoningEffort === requestedReasoningEffort)
-          const reasoningMismatch = Boolean(requestedReasoningEffort && confirmedReasoningEffort && confirmedReasoningEffort !== requestedReasoningEffort)
-          const warnings: string[] = []
-          if (modelMismatch) warnings.push(`Codex 实证模型 ${confirmedModel} 与请求 ${requestedModel} 不一致`)
-          if (reasoningMismatch) warnings.push(`Codex 实证档位 ${confirmedReasoningEffort} 与请求 ${requestedReasoningEffort} 不一致`)
-          return {
-            requestedModel,
-            confirmedModel,
-            modelConfirmed,
-            modelMismatch,
-            requestedReasoningEffort,
-            confirmedReasoningEffort,
-            reasoningConfirmed,
-            reasoningMismatch,
-            ...(warnings.length ? { modelWarning: warnings.join('; ') } : {}),
-          }
-        })(),
+        requestedModel,
+        resolvedModelId: requestedModel,
+        confirmedModel,
+        modelConfirmed,
+        modelMismatch,
+        modelUnconfirmed: Boolean(requestedModel && !modelConfirmed && !modelMismatch),
+        modelEvidenceSource,
+        modelEvidenceAt: modelEvidenceSource ? new Date().toISOString() : null,
+        requestedReasoningEffort,
+        confirmedReasoningEffort,
+        reasoningConfirmed,
+        reasoningMismatch,
+        reasoningEvidenceSource,
+        ...(warnings.length ? { modelWarning: warnings.join('; ') } : {}),
       }
     } catch (error) {
       session.stopped = true
@@ -2010,6 +2070,114 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       if (existsSync(this.codexSocketPath)) {
         try { unlinkSync(this.codexSocketPath) } catch {}
       }
+    }
+  }
+
+  verifyRuntimeModelEvidence(handle: WorkerHandle) {
+    const requestedModel = handle.requestedModel?.trim() || null
+    const requestedEffort = handle.requestedReasoningEffort ?? null
+    if (!requestedModel && !requestedEffort) {
+      return {
+        ok: true,
+        mismatch: false,
+        unconfirmed: false,
+        confirmedModel: handle.confirmedModel ?? null,
+        confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
+        reasoningConfirmed: handle.reasoningConfirmed,
+        reasoningMismatch: handle.reasoningMismatch,
+        evidenceSource: handle.modelEvidenceSource ?? null,
+        evidenceAt: handle.modelEvidenceAt ?? null,
+      }
+    }
+    const rolloutEv = readCodexRolloutModelEvidence({
+      threadId: handle.hostSessionId,
+      codexHomeDir: this.codexHome,
+    })
+    if (rolloutEv && rolloutEv.turnContextCount > 0) {
+      const actualModel = rolloutEv.latestModel ?? rolloutEv.models[0] ?? handle.confirmedModel ?? null
+      const actualEffort = rolloutEv.latestEffort ?? rolloutEv.efforts[0] ?? handle.confirmedReasoningEffort ?? null
+      const modelMismatch = Boolean(requestedModel && rolloutEv.models.some(m => m !== requestedModel))
+      const modelConfirmed = Boolean(requestedModel && !modelMismatch && rolloutEv.models.length > 0 && rolloutEv.models.every(m => m === requestedModel))
+      const effortMismatch = Boolean(requestedEffort && rolloutEv.efforts.some(e => e !== requestedEffort))
+      const effortConfirmed = !requestedEffort || (!effortMismatch && rolloutEv.efforts.length > 0 && rolloutEv.efforts.every(e => e === requestedEffort))
+      if (modelMismatch) {
+        return {
+          ok: false,
+          mismatch: true,
+          unconfirmed: false,
+          confirmedModel: actualModel,
+          confirmedReasoningEffort: actualEffort,
+          reasoningConfirmed: effortConfirmed,
+          reasoningMismatch: effortMismatch,
+          evidenceSource: 'codex_rollout' as const,
+          evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
+          reason: `Codex 实际推理模型 ${actualModel} 与要求模型 ${requestedModel} 不一致`,
+        }
+      }
+      if (effortMismatch) {
+        return {
+          ok: false,
+          mismatch: false,
+          unconfirmed: false,
+          confirmedModel: actualModel,
+          confirmedReasoningEffort: actualEffort,
+          reasoningConfirmed: false,
+          reasoningMismatch: true,
+          evidenceSource: 'codex_rollout' as const,
+          evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
+          reason: `Codex 实际推理档位 ${actualEffort} 与要求档位 ${requestedEffort} 不一致`,
+        }
+      }
+      if ((requestedModel && !modelConfirmed) || (requestedEffort && !effortConfirmed)) {
+        return {
+          ok: false,
+          mismatch: false,
+          unconfirmed: true,
+          confirmedModel: actualModel,
+          confirmedReasoningEffort: actualEffort,
+          reasoningConfirmed: effortConfirmed,
+          reasoningMismatch: false,
+          evidenceSource: 'codex_rollout' as const,
+          evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
+          reason: `model_unconfirmed: Codex rollout 缺少完整模型或推理档位证明（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}）`,
+        }
+      }
+      return {
+        ok: true,
+        mismatch: false,
+        unconfirmed: false,
+        confirmedModel: actualModel,
+        confirmedReasoningEffort: actualEffort,
+        reasoningConfirmed: effortConfirmed,
+        reasoningMismatch: false,
+        evidenceSource: 'codex_rollout' as const,
+        evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
+      }
+    }
+    if ((!requestedModel || handle.modelConfirmed === true) && (!requestedEffort || handle.reasoningConfirmed === true)) {
+      return {
+        ok: true,
+        mismatch: false,
+        unconfirmed: false,
+        confirmedModel: handle.confirmedModel ?? null,
+        confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
+        reasoningConfirmed: handle.reasoningConfirmed,
+        reasoningMismatch: handle.reasoningMismatch,
+        evidenceSource: handle.modelEvidenceSource ?? null,
+        evidenceAt: handle.modelEvidenceAt ?? null,
+      }
+    }
+    return {
+      ok: false,
+      mismatch: handle.modelMismatch === true,
+      unconfirmed: true,
+      confirmedModel: handle.confirmedModel ?? null,
+      confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
+      reasoningConfirmed: handle.reasoningConfirmed,
+      reasoningMismatch: handle.reasoningMismatch,
+      evidenceSource: handle.modelEvidenceSource ?? null,
+      evidenceAt: handle.modelEvidenceAt ?? null,
+      reason: `model_unconfirmed: 缺少 Codex 实际模型或推理档位证明（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}）`,
     }
   }
 
