@@ -103,6 +103,12 @@ import {
 } from './resident-router.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { buildWorkbenchSystemTurn, takeOverWorkbenchForeground, type ProjectMapping, type WorkbenchIdentity } from './foreground-workbench.ts'
+import {
+  createWatchdogSemanticDiagnoseHook,
+  detectSemanticSuspect,
+  listRecentWatchdogDiagnoses,
+  type SemanticModelInvoker,
+} from './watchdog-semantic.ts'
 import { getActiveWatchdogPolicy, IndependentWatchdog } from './independent-watchdog.ts'
 import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.ts'
 
@@ -180,6 +186,7 @@ export interface CoordinatorServerOptions {
   readonly residentRouterAgyBin?: string
   readonly residentRouterCodexBin?: string
   readonly agyAppPushTransport?: AgyAppPushTransport
+  readonly watchdogSemanticInvoker?: SemanticModelInvoker
 }
 
 const RECENT_OUTBOX_LIMIT = 20
@@ -1172,20 +1179,18 @@ export class CoordinatorServer {
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       ...(options.monotonicMs ? { monotonicMs: options.monotonicMs } : {}),
       ...(settings.diagnoseStalls ? {
-        diagnose: (ctx: import('./watchdog.ts').WatchdogDiagnosisContext) => {
-          const original = this.domain.get(ctx.ticketId)
-          if (!original || original.role === 'watchdog') return {summary:'诊断工单不再触发诊断'}
-          const [review] = this.domain.submit({
-            opId: 'diagnose:' + ctx.assignmentId + ':' + ctx.generation, workspace:ctx.workspaceDir,
-            channel:{surface:original.surface,clientSessionId:original.clientSessionId},message:'异常进展核查',
-            tasks:[{role:'watchdog',mode:'live_read',gitDeliveryMode:'local_only',
-              targetPool:resolveEffectiveExecutionPool(ctx.poolKey),title:'核查 ' + ctx.ticketId,
-              instructions:'只读诊断停滞原因、已有成果及安全恢复建议，不得修改或重跑。\n' +
-                JSON.stringify({goal:original.title,last:original.summary,reason:ctx.reason})}],
-          })
-          void this.scheduleDispatch()
-          return {summary:'已提交只读诊断 ' + review?.id}
-        },
+        semanticProbe: (row, handle, wallMs) => detectSemanticSuspect({
+          store: this.domain.store,
+          paths: this.paths,
+          hardTimeoutMs: getActiveWatchdogPolicy(this.paths).hardTimeoutMs,
+        }, row, handle, wallMs),
+        diagnose: createWatchdogSemanticDiagnoseHook({
+          domain: this.domain,
+          paths: this.paths,
+          ...(options.watchdogSemanticInvoker ? { invoker: options.watchdogSemanticInvoker } : {}),
+          ...(options.clock ? { clock: options.clock } : {}),
+          ...(options.clockMs ? { clockMs: options.clockMs } : {}),
+        }),
       } : {}),
       ...options.watchdogOptions,
     })
@@ -3260,6 +3265,8 @@ export class CoordinatorServer {
     }
     const pools = this.buildPools(allTickets)
     const routerData = this.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace: normalizedWorkspace })
+    const recentWatchdogDiagnoses = listRecentWatchdogDiagnoses(this.domain.store, 10)
+      .filter(item => all || ticketById.has(item.ticketId))
     return {
       filter: all ? { all: true } : { surface: surface ?? null, workspace: workspace ?? null, ...(includeArchived ? { includeArchived: true } : {}) },
       archiveRetentionDays: this.domain.getArchiveRetentionDays(),
@@ -3282,6 +3289,7 @@ export class CoordinatorServer {
         : (!surface || item.channel.source === 'local:'+surface) &&
           (!sessionChannel || item.channel.thread === sessionChannel.clientSessionId) &&
           (!normalizedWorkspace || item.channel.address.workspace === normalizedWorkspace))),
+      ...(recentWatchdogDiagnoses.length > 0 ? { recentWatchdogDiagnoses } : {}),
     }
   }
 

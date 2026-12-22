@@ -51,6 +51,9 @@ export type WatchdogAnomalyKind =
   | 'orphan_process_dead'
   | 'orphan_handle_ended'
   | 'host_unreachable'
+  | 'semantic_repeated_progress'
+  | 'semantic_transcript_spin'
+  | 'semantic_long_no_checkpoint'
 
 export type CircuitBreakerBlockReason =
   | 'global_concurrency_limit'
@@ -203,6 +206,14 @@ export interface WatchdogOptions {
   readonly agyAppOrphanGraceMs?: number
   readonly maxSafeRecoveries?: number
   readonly diagnose?: WatchdogDiagnoseHook
+  readonly semanticProbe?: (
+    row: TicketIndexRow,
+    handle: WorkerHandleRow,
+    wallMs: number,
+  ) => {
+    readonly kind: 'semantic_repeated_progress' | 'semantic_transcript_spin' | 'semantic_long_no_checkpoint'
+    readonly reason: string
+  } | null
 }
 
 const execFileAsync = promisify(execFile)
@@ -322,6 +333,7 @@ export class Watchdog {
   private readonly agyAppOrphanGraceMs: number
   private readonly maxSafeRecoveries: number
   private readonly diagnose?: WatchdogDiagnoseHook
+  private readonly semanticProbe?: WatchdogOptions['semanticProbe']
   private activeDiagnostics = 0
 
   constructor(options: WatchdogOptions) {
@@ -342,6 +354,7 @@ export class Watchdog {
     this.agyAppOrphanGraceMs = options.agyAppOrphanGraceMs ?? DEFAULT_AGY_APP_ORPHAN_GRACE_MS
     this.maxSafeRecoveries = options.maxSafeRecoveries ?? DEFAULT_MAX_SAFE_RECOVERIES
     this.diagnose = options.diagnose
+    this.semanticProbe = options.semanticProbe
   }
 
   private get hardTimeoutMs(): number {
@@ -766,7 +779,27 @@ export class Watchdog {
 
     for (let idx = 0; idx < candidates.length; idx++) {
       const detected = detections[idx]
-      if (!detected) continue
+      if (!detected) {
+        if (!heartbeat.inWakeGrace && this.diagnose && this.semanticProbe) {
+          const { row, handle } = candidates[idx]!
+          if (row.status === 'running' && row.role !== 'watchdog') {
+            const suspect = this.semanticProbe(row, handle, wallMs)
+            if (suspect) {
+              const currentPool = this.domain.store.getTicketIndex(row.id)?.poolKey ?? row.poolKey
+              pendingDiagnoses.push({
+                ticketId: row.id,
+                assignmentId: handle.assignmentId,
+                generation: handle.generation,
+                poolKey: resolveEffectiveExecutionPool(currentPool),
+                workspaceDir: row.workspaceDir,
+                reason: suspect.reason,
+                fingerprint: buildErrorFingerprint(suspect.kind, suspect.reason),
+              })
+            }
+          }
+        }
+        continue
+      }
       const { row, handle } = candidates[idx]!
       const adapter = this.adapters[handle.adapter]
       if ((detected.anomaly === 'orphan_quiescent' || detected.anomaly === 'orphan_handle_ended') && adapter?.collectMissedResult) {
