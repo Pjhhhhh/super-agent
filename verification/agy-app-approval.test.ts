@@ -3,12 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import vm from 'node:vm'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { OutboxRelay, type AgyAppPushTransport } from '../src/outbox-relay.ts'
 import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { WATCHDOG_DIAGNOSIS_DOC_KIND } from '../src/watchdog-semantic.ts'
+import { selectPermissionOutcome } from '../src/workspace-guard.ts'
 
 function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'sa-agy-approval-'))
@@ -334,6 +336,208 @@ test('agy-app-approval: AGY App 审批回投附带应用内快捷指引且不调
       }
     } finally {
       relay.stop()
+      await coord.stop()
+    }
+  })
+})
+
+class MiniEl {
+  tagName: string
+  className = ''
+  textContent = ''
+  value = ''
+  disabled = false
+  attrs: Record<string, string> = {}
+  children: MiniEl[] = []
+  listeners: Record<string, Array<() => unknown>> = {}
+  constructor(tag: string) { this.tagName = tag.toUpperCase() }
+  setAttribute(k: string, v: unknown) { this.attrs[k] = String(v) }
+  getAttribute(k: string) { return this.attrs[k] ?? null }
+  append(...items: Array<MiniEl | null | undefined>) {
+    for (const item of items) if (item) this.children.push(item)
+  }
+  addEventListener(type: string, fn: () => unknown) {
+    (this.listeners[type] ??= []).push(fn)
+  }
+  click() {
+    for (const fn of this.listeners.click ?? []) fn()
+  }
+  findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
+    const out: MiniEl[] = []
+    if (pred(this)) out.push(this)
+    for (const child of this.children) out.push(...child.findAll(pred))
+    return out
+  }
+}
+
+async function mountPanelVm(coord: CoordinatorServer, headers: Record<string, string>) {
+  const url = `http://127.0.0.1:${coord.port}/mcp`
+  const base = { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}`, ...headers }
+  const initRes = await fetch(url, { method: 'POST', headers: base, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) })
+  const sessionId = initRes.headers.get('mcp-session-id')!
+  let seq = 1
+  const root = new MiniEl('main')
+  const listeners: Array<(ev: { data: unknown }) => void> = []
+  const recordedCalls: Array<{ name: string; args: Record<string, unknown> }> = []
+  let inflight = 0
+  const deliver = (data: unknown) => { for (const fn of listeners) fn({ data }) }
+  const respond = async (msg: { id?: number; method?: string; params?: Record<string, unknown> }) => {
+    inflight += 1
+    try {
+      if (msg.method === 'ui/initialize') {
+        deliver({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: msg.params?.protocolVersion, hostCapabilities: { serverTools: {} }, hostContext: {} } })
+      } else if (msg.method === 'tools/call') {
+        recordedCalls.push({ name: String(msg.params?.name), args: JSON.parse(JSON.stringify(msg.params?.arguments ?? {})) })
+        const res = await fetch(url, { method: 'POST', headers: { ...base, 'Mcp-Session-Id': sessionId }, body: JSON.stringify({ jsonrpc: '2.0', id: ++seq, method: 'tools/call', params: msg.params }) })
+        const payload = await res.json() as { result?: unknown; error?: unknown }
+        deliver({ jsonrpc: '2.0', id: msg.id, ...(payload.error ? { error: payload.error } : { result: payload.result }) })
+      }
+    } finally {
+      inflight -= 1
+    }
+  }
+  const sandbox = {
+    document: { activeElement: null, getElementById: () => root, createElement: (tag: string) => new MiniEl(tag), documentElement: { scrollHeight: 500, style: { setProperty: () => {} } } },
+    window: { parent: { postMessage: (msg: { id?: number; method?: string; params?: Record<string, unknown> }) => { void respond(msg) } }, addEventListener: (t: string, fn: (ev: { data: unknown }) => void) => { if (t === 'message') listeners.push(fn) } },
+    setInterval: () => 0,
+  }
+  const script = /<script>([\s\S]*)<\/script>/.exec(renderPanelHtml())![1]!
+  vm.runInNewContext(script, sandbox)
+  const settle = async () => {
+    for (let stable = 0; stable < 4;) {
+      await new Promise(r => setTimeout(r, 10))
+      stable = inflight === 0 ? stable + 1 : 0
+    }
+  }
+  await settle()
+  return { root, recordedCalls, settle }
+}
+
+test('agy-app-approval: 真实面板选项按钮回调按审批/问题区分映射，reject_once 严格输出 allow=false 并阻断冲突', async () => {
+  const permOptions = [
+    { optionId: 'allow_once', kind: 'allow_once' },
+    { optionId: 'reject_once', kind: 'reject_once' },
+  ]
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'sa-home')
+    const repoDir = join(dir, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(repoDir, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: adapter },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      residentRouterHandler: async () => 'ok',
+    })
+    await coord.start()
+    try {
+      const headers = { 'x-super-agent-surface': 'agy-app', 'x-super-agent-session': 'win-opt-1' }
+      const [ticket] = coord.domain.submit({
+        opId: 'opt-reject-test',
+        workspace: repoDir,
+        message: '审批拒绝选项反向回归',
+        channel: { surface: 'agy-app', clientSessionId: 'win-opt-1' },
+        tasks: [{ title: '高危命令审批', instructions: '测试', mode: 'live_read', role: 'worker', targetPool: 'agy-cli' }],
+      })
+      assert.ok(ticket)
+      await coord.domain.dispatchTick({ memory: adapter })
+      const handle = coord.domain.store.getWorkerHandle(coord.domain.get(ticket.id)!.assignmentId)!
+      const attReject = coord.domain.raiseAttention({
+        id: ticket.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: 'approval',
+        prompt: '是否允许执行命令？',
+        options: ['allow_once', 'reject_once', 'custom_unknown'],
+      })
+
+      const conflictRes = await callMcpTool(
+        `http://127.0.0.1:${coord.port}/mcp`,
+        coord.authToken,
+        'sa_resolve_attention',
+        { opId: 'conflict-1', attentionId: attReject.id, allow: true, reply: 'reject_once' },
+        headers,
+      )
+      assert.equal(Boolean(conflictRes.json.error || conflictRes.json.result?.isError), true)
+      assert.equal(coord.domain.store.getAttention(attReject.id)?.status, 'pending')
+
+      const vm1 = await mountPanelVm(coord, headers)
+      const rejectBtn = vm1.root.findAll(el => el.getAttribute('data-role') === 'attention-option' && el.getAttribute('data-option-value') === 'reject_once')[0]
+      assert.ok(rejectBtn)
+      assert.equal(rejectBtn.getAttribute('data-option-intent'), 'deny')
+      rejectBtn.click()
+      await vm1.settle()
+
+      const resolveRejectCall = vm1.recordedCalls.find(c => c.name === 'sa_resolve_attention')
+      assert.ok(resolveRejectCall)
+      assert.equal(resolveRejectCall.args.allow, false)
+      assert.equal(resolveRejectCall.args.reply, 'reject_once')
+      const outcomeReject = selectPermissionOutcome(permOptions, Boolean(resolveRejectCall.args.allow)) as { outcome?: { optionId?: string } }
+      assert.equal(outcomeReject.outcome?.optionId, 'reject_once')
+      assert.equal(coord.domain.store.getAttention(attReject.id)?.status, 'resolved')
+      assert.equal((coord.domain.store.getAttention(attReject.id)?.response as { allow?: boolean })?.allow, false)
+
+      const attAllow = coord.domain.raiseAttention({
+        id: ticket.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: 'approval',
+        prompt: '再次审批',
+        options: ['allow_once', 'reject_once'],
+      })
+      const vm2 = await mountPanelVm(coord, headers)
+      const allowBtn = vm2.root.findAll(el => el.getAttribute('data-role') === 'attention-option' && el.getAttribute('data-option-value') === 'allow_once')[0]
+      assert.ok(allowBtn)
+      allowBtn.click()
+      await vm2.settle()
+      const resolveAllowCall = vm2.recordedCalls.find(c => c.name === 'sa_resolve_attention')
+      assert.ok(resolveAllowCall)
+      assert.equal(resolveAllowCall.args.allow, true)
+      const outcomeAllow = selectPermissionOutcome(permOptions, resolveAllowCall.args.allow === true) as { outcome?: { optionId?: string } }
+      assert.equal(outcomeAllow.outcome?.optionId, 'allow_once')
+      assert.equal(coord.domain.store.getAttention(attAllow.id)?.status, 'resolved')
+
+      const attUnknown = coord.domain.raiseAttention({
+        id: ticket.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: 'approval',
+        prompt: '未知选项默认拒绝',
+        options: ['maybe_later'],
+      })
+      const vm3 = await mountPanelVm(coord, headers)
+      const unknownBtn = vm3.root.findAll(el => el.getAttribute('data-role') === 'attention-option' && el.getAttribute('data-option-value') === 'maybe_later')[0]
+      assert.ok(unknownBtn)
+      assert.equal(unknownBtn.getAttribute('data-option-intent'), 'unknown')
+      unknownBtn.click()
+      await vm3.settle()
+      const resolveUnknownCall = vm3.recordedCalls.find(c => c.name === 'sa_resolve_attention')
+      assert.equal(resolveUnknownCall?.args.allow, false)
+      assert.equal(coord.domain.store.getAttention(attUnknown.id)?.status, 'resolved')
+
+      const attQ = coord.domain.raiseAttention({
+        id: ticket.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: 'question',
+        prompt: '请选择输出格式',
+        options: ['JSON', 'CSV'],
+      })
+      const vm4 = await mountPanelVm(coord, headers)
+      const jsonBtn = vm4.root.findAll(el => el.getAttribute('data-role') === 'attention-option' && el.getAttribute('data-option-value') === 'JSON')[0]
+      assert.ok(jsonBtn)
+      assert.equal(jsonBtn.getAttribute('data-option-intent'), 'reply')
+      jsonBtn.click()
+      await vm4.settle()
+      const resolveQCall = vm4.recordedCalls.find(c => c.name === 'sa_resolve_attention')
+      assert.equal(resolveQCall?.args.reply, 'JSON')
+      assert.equal('allow' in (resolveQCall?.args ?? {}), false)
+      assert.equal(coord.domain.store.getAttention(attQ.id)?.status, 'resolved')
+    } finally {
       await coord.stop()
     }
   })

@@ -5465,6 +5465,14 @@ export class Domain {
       if (current.status !== 'pending') {
         throw new Error(`Attention ${current.id} 状态为 ${current.status}，无法重复处理`)
       }
+      if (
+        current.kind === 'approval'
+        && input.allow === true
+        && typeof input.reply === 'string'
+        && /^(?:reject|deny|reject_once|reject_always|拒绝|不同意|取消|否决|不允许)$/i.test(input.reply.trim())
+      ) {
+        throw new Error('审批参数冲突：拒绝选项不能与 allow=true 同时提交')
+      }
       const at = this.now()
       const isAmbiguous = current.assignmentId.startsWith('ambiguous-event:')
       if (isAmbiguous) {

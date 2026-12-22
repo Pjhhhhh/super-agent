@@ -1497,6 +1497,17 @@ const PANEL_SCRIPT = String.raw`
     return String(item.kind || '待确认');
   }
 
+  function classifyApprovalOption(optText) {
+    const trimmed = String(optText || '').trim();
+    if (/^(?:reject|deny|cancel|abort|no|refuse|disallow|block)(?:$|[\s_:-])|reject_once|reject_always|拒绝|不同意|取消|否决|不允许/i.test(trimmed)) {
+      return 'deny';
+    }
+    if (/^(?:allow|approve|yes|ok|confirm|accept|permit)(?:$|[\s_:-])|allow_once|allow_always|允许|批准|同意|确认/i.test(trimmed)) {
+      return 'allow';
+    }
+    return 'unknown';
+  }
+
   function buildAttentionActions(item, isAmbiguous, busy) {
     const reply = h('input', { type: 'text', placeholder: '输入补充答复或审批备注…', 'data-role': 'attention-reply', disabled: busy });
     if (item.kind === 'takeover_review_conflict') {
@@ -1529,11 +1540,33 @@ const PANEL_SCRIPT = String.raw`
     const wrap = h('div', { className: 'section' });
     if (Array.isArray(item.options) && item.options.length > 0) {
       const pills = h('div', { className: 'option-pills', 'data-role': 'attention-options' });
+      const isApproval = item.kind === 'approval';
       item.options.forEach(function (opt) {
         const optText = String(opt);
-        pills.append(button(optText, 'option', function () {
-          mutate('sa_resolve_attention', { attentionId: item.id, allow: true, reply: optText });
-        }, { className: 'compact primary', 'data-role': 'attention-option', disabled: busy }));
+        if (isApproval) {
+          const intent = classifyApprovalOption(optText);
+          const allowValue = intent === 'allow';
+          const btnClass = intent === 'allow' ? 'compact primary' : intent === 'deny' ? 'compact danger' : 'compact';
+          pills.append(button(optText, 'option', function () {
+            mutate('sa_resolve_attention', { attentionId: item.id, allow: allowValue, reply: optText });
+          }, {
+            className: btnClass,
+            'data-role': 'attention-option',
+            'data-option-value': optText,
+            'data-option-intent': intent,
+            disabled: busy
+          }));
+        } else {
+          pills.append(button(optText, 'option', function () {
+            mutate('sa_resolve_attention', { attentionId: item.id, reply: optText });
+          }, {
+            className: 'compact',
+            'data-role': 'attention-option',
+            'data-option-value': optText,
+            'data-option-intent': 'reply',
+            disabled: busy
+          }));
+        }
       });
       wrap.append(pills);
     }
@@ -1609,11 +1642,14 @@ const PANEL_SCRIPT = String.raw`
     return box;
   }
 
-  function renderWatchdogDiagnosesBanner(diagnoses) {
+  function renderWatchdogDiagnosesBanner(diagnoses, watchdogTokenUsage) {
     const advisories = (Array.isArray(diagnoses) ? diagnoses : []).filter(function (d) { return d && d.advisorySent === true; });
-    if (advisories.length === 0) return null;
+    if (advisories.length === 0 && !watchdogTokenUsage) return null;
+    const titleText = watchdogTokenUsage
+      ? ('Watchdog 偏离提醒（只读建议 · 累计用量 ' + formatCompactTokens(watchdogTokenUsage) + '）')
+      : 'Watchdog 偏离提醒（只读建议，未自动停止或改代码）';
     const box = h('section', { className: 'diag-banner', 'data-role': 'watchdog-advisories' },
-      h('strong', { text: 'Watchdog 偏离提醒（只读建议，未自动停止或改代码）' }));
+      h('strong', { text: titleText }));
     advisories.slice(0, 3).forEach(function (item) {
       const label = item.verdict === 'looping' ? '疑似打转' : item.verdict === 'drifting' ? '疑似偏离目标' : '疑似停滞';
       box.append(h('div', { text: item.ticketId + ' · ' + label + '：' + item.userMessage }));
@@ -1907,7 +1943,7 @@ const PANEL_SCRIPT = String.raw`
       'data-tab-panel': 'overview',
       'data-tab-hidden': state.tab === 'overview' ? 'false' : 'true'
     },
-    renderWatchdogDiagnosesBanner(data.recentWatchdogDiagnoses),
+    renderWatchdogDiagnosesBanner(data.recentWatchdogDiagnoses, data.watchdogTokenUsage),
     renderPolicyCard(data),
     renderKpiAccordion(data, attentions, metrics),
     renderAttentionBanner(attentions),

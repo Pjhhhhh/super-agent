@@ -104,6 +104,7 @@ import {
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { buildWorkbenchSystemTurn, takeOverWorkbenchForeground, type ProjectMapping, type WorkbenchIdentity } from './foreground-workbench.ts'
 import {
+  aggregateWatchdogTokenUsage,
   createWatchdogSemanticDiagnoseHook,
   detectSemanticSuspect,
   listRecentWatchdogDiagnoses,
@@ -3137,6 +3138,7 @@ export class CoordinatorServer {
     readonly filteredRouterSessions: RouterSessionView[]
     readonly routerSelfTokenUsage: TokenUsageSummary | null
     readonly workerPoolTokenUsage: TokenUsageSummary | null
+    readonly watchdogTokenUsage: TokenUsageSummary | null
     readonly totalTokenUsage: TokenUsageSummary | null
   } {
     const rawRows = this.domain.store.listRouterSessions()
@@ -3192,12 +3194,14 @@ export class CoordinatorServer {
       ? residentUsage
       : aggregateTokenUsage(allRouterSessions.map(s => s.selfTokenUsage))
     const workerPoolTokenUsage = aggregateTokenUsage(allTickets.map(t => t.tokenUsage))
-    const totalTokenUsage = aggregateTokenUsage([routerSelfTokenUsage, workerPoolTokenUsage])
+    const watchdogTokenUsage = aggregateWatchdogTokenUsage(this.domain.store)
+    const totalTokenUsage = aggregateTokenUsage([routerSelfTokenUsage, workerPoolTokenUsage, watchdogTokenUsage])
     return {
       allRouterSessions,
       filteredRouterSessions,
       routerSelfTokenUsage,
       workerPoolTokenUsage,
+      watchdogTokenUsage,
       totalTokenUsage,
     }
   }
@@ -3291,6 +3295,7 @@ export class CoordinatorServer {
           (!sessionChannel || item.channel.thread === sessionChannel.clientSessionId) &&
           (!normalizedWorkspace || item.channel.address.workspace === normalizedWorkspace))),
       ...(recentWatchdogDiagnoses.length > 0 ? { recentWatchdogDiagnoses } : {}),
+      ...(routerData.watchdogTokenUsage ? { watchdogTokenUsage: routerData.watchdogTokenUsage } : {}),
     }
   }
 

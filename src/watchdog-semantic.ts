@@ -3,15 +3,19 @@ import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { key } from '../vendor/deepseek/core/index.ts'
-import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
+import { readAgyTranscriptModelEvidence, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
+import { readCodexRolloutModelEvidence, readCodexRolloutUsage, resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 import {
+  aggregateTokenUsage,
+  parseTokenUsage,
   resolveEffectiveExecutionPool,
   type ExecutionPoolKey,
   type RoleModel,
   type TicketStatus,
+  type TokenUsageSummary,
 } from './contracts.ts'
 import type { Domain } from './domain.ts'
-import { extractEffortFromModelName } from './model-evidence.ts'
+import { agyModelsMatch, extractEffortFromModelName } from './model-evidence.ts'
 import type { SuperAgentPaths } from './paths.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 import type { WatchdogDiagnoseHook, WatchdogDiagnosisContext, WatchdogDiagnosisResult } from './watchdog.ts'
@@ -24,6 +28,8 @@ export type SemanticAnomalyKind =
   | 'semantic_repeated_progress'
   | 'semantic_transcript_spin'
   | 'semantic_long_no_checkpoint'
+
+export type SemanticModelEvidenceSource = 'agy_transcript' | 'codex_rollout' | 'codex_event'
 
 export interface SemanticDiagnosisVerdict {
   readonly verdict: SemanticVerdict
@@ -43,6 +49,13 @@ export interface SemanticDiagnosisRecord extends SemanticDiagnosisVerdict {
   readonly suspectReason: string
   readonly diagnosedAt: string
   readonly advisorySent: boolean
+  readonly requestedModel?: string | null
+  readonly confirmedModel?: string | null
+  readonly runtimeModelConfirmed?: boolean
+  readonly modelMismatch?: boolean
+  readonly modelEvidenceSource?: SemanticModelEvidenceSource | null
+  readonly hostSessionId?: string | null
+  readonly tokenUsage?: TokenUsageSummary | null
 }
 
 export interface SemanticEvidencePack {
@@ -72,6 +85,13 @@ export interface SemanticModelInvokeInput {
 export interface SemanticModelInvokeOutput {
   readonly text: string
   readonly modelUsed?: string | null
+  readonly requestedModel?: string | null
+  readonly confirmedModel?: string | null
+  readonly runtimeModelConfirmed?: boolean
+  readonly modelMismatch?: boolean
+  readonly modelEvidenceSource?: SemanticModelEvidenceSource | null
+  readonly hostSessionId?: string | null
+  readonly tokenUsage?: TokenUsageSummary | null
 }
 
 export type SemanticModelInvoker = (input: SemanticModelInvokeInput) => Promise<SemanticModelInvokeOutput>
@@ -648,16 +668,156 @@ function runCommandAsync(
   })
 }
 
+function resolveAgyBrainCandidates(homeDir?: string, brainDirs?: readonly string[]): string[] {
+  if (brainDirs && brainDirs.length > 0) return [...brainDirs]
+  const list: string[] = []
+  if (homeDir) list.push(join(homeDir, 'agy-gemini', 'antigravity-cli', 'brain'))
+  list.push(join(homedir(), '.gemini', 'antigravity-cli', 'brain'))
+  list.push(join(homedir(), '.gemini', 'antigravity', 'brain'))
+  return [...new Set(list)]
+}
+
+function collectAgyInvokeProof(
+  stdout: string,
+  requestedModel: string | null,
+  brainCandidates: readonly string[],
+): Omit<SemanticModelInvokeOutput, 'text'> {
+  let hostSessionId: string | null = null
+  let usageFromOuter: TokenUsageSummary | null = null
+  try {
+    const outer = asRecord(JSON.parse(stdout.trim()))
+    if (outer) {
+      const cid = typeof outer.conversation_id === 'string' && outer.conversation_id.trim()
+        ? outer.conversation_id.trim()
+        : null
+      if (cid && isSafeSessionId(cid)) hostSessionId = cid
+      if (outer.usage) usageFromOuter = parseTokenUsage(outer.usage, 'agy-cli')
+    }
+  } catch {}
+
+  let confirmedModel: string | null = null
+  let runtimeModelConfirmed = false
+  let modelMismatch = false
+  let modelEvidenceSource: SemanticModelEvidenceSource | null = null
+  let usageFromTranscript: TokenUsageSummary | null = null
+
+  if (hostSessionId) {
+    for (const brainDir of brainCandidates) {
+      const ev = readAgyTranscriptModelEvidence({ brainDir, conversationId: hostSessionId })
+      if (ev && ev.plannerStepCount > 0 && ev.latestModel) {
+        confirmedModel = ev.latestModel
+        modelEvidenceSource = 'agy_transcript'
+        if (requestedModel) {
+          const matched = agyModelsMatch(requestedModel, ev.latestModel)
+          runtimeModelConfirmed = matched
+          modelMismatch = !matched
+        } else {
+          runtimeModelConfirmed = true
+        }
+      }
+      const trUsage = readAgyTranscriptUsage({ brainDir, conversationId: hostSessionId, source: 'agy-cli' })
+      if (trUsage && trUsage.totalTokens > 0) {
+        usageFromTranscript = trUsage
+      }
+      if (confirmedModel || usageFromTranscript) break
+    }
+  }
+
+  return {
+    requestedModel,
+    confirmedModel,
+    modelUsed: confirmedModel,
+    runtimeModelConfirmed,
+    modelMismatch,
+    modelEvidenceSource,
+    hostSessionId,
+    tokenUsage: usageFromTranscript ?? usageFromOuter,
+  }
+}
+
+function collectCodexInvokeProof(
+  stdout: string,
+  requestedModel: string | null,
+  codexHomeDir?: string,
+): Omit<SemanticModelInvokeOutput, 'text'> {
+  let hostSessionId: string | null = null
+  let eventModel: string | null = null
+  let usageFromEvent: TokenUsageSummary | null = null
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('{')) continue
+    try {
+      const obj = asRecord(JSON.parse(trimmed))
+      if (!obj) continue
+      if (obj.type === 'thread.started' && typeof obj.thread_id === 'string' && isSafeSessionId(obj.thread_id)) {
+        hostSessionId = obj.thread_id.trim()
+      }
+      if (typeof obj.model === 'string' && obj.model.trim()) {
+        eventModel = obj.model.trim()
+      }
+      if (obj.type === 'turn.completed' && obj.usage) {
+        const parsed = parseTokenUsage(obj.usage, 'codex-app-server')
+        if (parsed && parsed.totalTokens > 0) usageFromEvent = parsed
+      }
+    } catch {}
+  }
+
+  let confirmedModel: string | null = eventModel
+  let modelEvidenceSource: SemanticModelEvidenceSource | null = eventModel ? 'codex_event' : null
+  let usageFromRollout: TokenUsageSummary | null = null
+  if (hostSessionId) {
+    const rolloutPath = resolveCodexRolloutPath({
+      threadId: hostSessionId,
+      codexHomeDir,
+      skipNegativeCache: true,
+    })
+    if (rolloutPath) {
+      const rolloutEv = readCodexRolloutModelEvidence({
+        transcriptPath: rolloutPath,
+        threadId: hostSessionId,
+        codexHomeDir,
+      })
+      if (rolloutEv && rolloutEv.latestModel) {
+        confirmedModel = rolloutEv.latestModel
+        modelEvidenceSource = 'codex_rollout'
+      }
+      const rUsage = readCodexRolloutUsage({
+        transcriptPath: rolloutPath,
+        threadId: hostSessionId,
+        codexHomeDir,
+      })
+      if (rUsage && rUsage.totalTokens > 0) usageFromRollout = rUsage
+    }
+  }
+
+  const runtimeModelConfirmed = Boolean(confirmedModel && (!requestedModel || confirmedModel === requestedModel))
+  const modelMismatch = Boolean(confirmedModel && requestedModel && confirmedModel !== requestedModel)
+  return {
+    requestedModel,
+    confirmedModel,
+    modelUsed: confirmedModel,
+    runtimeModelConfirmed,
+    modelMismatch,
+    modelEvidenceSource,
+    hostSessionId,
+    tokenUsage: usageFromRollout ?? usageFromEvent,
+  }
+}
+
 export function createDefaultSemanticModelInvoker(options?: {
   readonly agyBin?: string
   readonly codexBin?: string
+  readonly brainDirs?: readonly string[]
+  readonly codexHomeDir?: string
 }): SemanticModelInvoker {
   const agyBin = options?.agyBin?.trim() || 'agy'
   const codexBin = options?.codexBin?.trim() || 'codex'
+  const brainCandidates = resolveAgyBrainCandidates(undefined, options?.brainDirs)
   return async input => {
     const env = buildIsolatedDiagnosticEnv()
     const timeoutSec = Math.max(10, Math.min(35, Math.floor(input.timeoutMs / 1000)))
     const model = input.roleModel.model?.trim() || ''
+    const requestedModel = model || null
     const explicitEffort = input.roleModel.reasoningEffort
     const embeddedEffort = extractEffortFromModelName(model)
 
@@ -681,7 +841,10 @@ export function createDefaultSemanticModelInvoker(options?: {
         env,
         timeoutMs: input.timeoutMs,
       })
-      return { text: stdout, modelUsed: model || null }
+      return {
+        text: stdout,
+        ...collectCodexInvokeProof(stdout, requestedModel, options?.codexHomeDir),
+      }
     }
 
     const args = [
@@ -701,8 +864,25 @@ export function createDefaultSemanticModelInvoker(options?: {
       env,
       timeoutMs: input.timeoutMs,
     })
-    return { text: stdout, modelUsed: model || null }
+    return {
+      text: stdout,
+      ...collectAgyInvokeProof(stdout, requestedModel, brainCandidates),
+    }
   }
+}
+
+export function aggregateWatchdogTokenUsage(store: Domain['store']): TokenUsageSummary | null {
+  const seen = new Set<string>()
+  const items: TokenUsageSummary[] = []
+  for (const entry of store.listDocs<SemanticDiagnosisRecord>(WATCHDOG_DIAGNOSIS_DOC_KIND)) {
+    const rec = entry.value
+    if (!rec || seen.has(rec.id)) continue
+    seen.add(rec.id)
+    if (rec.tokenUsage && rec.tokenUsage.totalTokens > 0) {
+      items.push(rec.tokenUsage)
+    }
+  }
+  return aggregateTokenUsage(items)
 }
 
 export function listRecentWatchdogDiagnoses(
@@ -756,7 +936,9 @@ export function createWatchdogSemanticDiagnoseHook(options: {
       emptyCwd,
       timeoutMs,
     })
-    const verdict = parseSemanticVerdict(raw.text, raw.modelUsed ?? ctx.roleModel.model ?? null)
+    const requestedModel = raw.requestedModel ?? ctx.roleModel.model ?? null
+    const confirmedModel = raw.confirmedModel ?? raw.modelUsed ?? null
+    const verdict = parseSemanticVerdict(raw.text, confirmedModel)
     const shouldNotify = verdict.verdict !== 'on_track' && verdict.confidence !== 'low'
     const diagnosedAt = nowIso()
     const recordId = key('watchdog-semantic', ctx.ticketId, ctx.assignmentId, String(ctx.generation), ctx.fingerprint)
@@ -772,7 +954,14 @@ export function createWatchdogSemanticDiagnoseHook(options: {
       evidence: verdict.evidence,
       suggestedAction: verdict.suggestedAction,
       userMessage: verdict.userMessage,
-      modelUsed: verdict.modelUsed ?? null,
+      modelUsed: confirmedModel,
+      requestedModel,
+      confirmedModel,
+      runtimeModelConfirmed: raw.runtimeModelConfirmed === true,
+      modelMismatch: raw.modelMismatch === true,
+      modelEvidenceSource: raw.modelEvidenceSource ?? null,
+      hostSessionId: raw.hostSessionId ?? null,
+      tokenUsage: raw.tokenUsage ?? null,
       diagnosedAt,
       advisorySent: shouldNotify,
     }
