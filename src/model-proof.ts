@@ -10,6 +10,8 @@ import {
   composeAgyObservedModel,
   extractEffortFromModelName,
   extractModelConfigFromOptions,
+  isAgyOrchestratorExecutionModel,
+  isAgyOrchestratorModel,
   parseEffortValue,
   readAgyServerLogModelEvidence,
   resolveAgyModelEntry,
@@ -395,10 +397,23 @@ export function evaluateAgyRuntimeEvidence(input: {
         reason: `model_unconfirmed: 无法证明实际模型（transcript 存在 ${trEv.plannerStepCount} 步推理但缺少 model 字段）`,
       }
     }
+    const isOrchestrator = Boolean(
+      requestedModel
+      && (isAgyOrchestratorModel(requestedModel, expectedName) || isAgyOrchestratorModel(resolvedId, expectedName)),
+    )
+    const matchesExpectedModel = (candidate: string): boolean => Boolean(
+      requestedModel
+      && (agyModelsMatch(candidate, resolvedId, expectedName, modelsObj)
+        || agyModelsMatch(candidate, requestedModel, expectedName, modelsObj)),
+    )
     if (requestedModel) {
+      const hasOrchestratorPlannerStep = isOrchestrator && trEv.models.some(matchesExpectedModel)
+      const priorConfirmedOrchestrator = Boolean(
+        isOrchestrator && input.priorConfirmedModel && matchesExpectedModel(input.priorConfirmedModel),
+      )
+      const allowOrchestratorWorker = isOrchestrator && (hasOrchestratorPlannerStep || priorConfirmedOrchestrator)
       const badModel = trEv.models.find(
-        m => !agyModelsMatch(m, resolvedId, expectedName, modelsObj)
-          && !agyModelsMatch(m, requestedModel, expectedName, modelsObj),
+        m => !matchesExpectedModel(m) && !(allowOrchestratorWorker && isAgyOrchestratorExecutionModel(m)),
       )
       if (badModel) {
         return {
@@ -417,7 +432,10 @@ export function evaluateAgyRuntimeEvidence(input: {
         }
       }
     }
-    const actualModel = trEv.latestModel ?? trEv.models[0] ?? input.priorConfirmedModel ?? null
+    const orchestratorActual = isOrchestrator
+      ? (trEv.models.find(matchesExpectedModel) ?? requestedModel)
+      : null
+    const actualModel = orchestratorActual ?? trEv.latestModel ?? trEv.models[0] ?? input.priorConfirmedModel ?? null
     const extractedEfforts = trEv.models
       .map(m => extractEffortFromModelName(m))
       .filter((e): e is ReasoningEffort => e !== null)

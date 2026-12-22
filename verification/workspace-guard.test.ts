@@ -192,3 +192,66 @@ test('workspace-guard: Access Mode、合法工作树命令、Subagent 授权与 
     assert.equal(isRouterPermissionAllowed({ toolCall: { name: 'run_command', rawInput: { CommandLine: 'ls' } } }, home), false)
   })
 })
+
+test('workspace-guard: 引号感知语法检查、Worker 回调免误伤、git -C 与写模式测试命令白名单', () => {
+  withTempFixture(({ home, repo, ownToken, paths }) => {
+    const check = (params: Record<string, unknown>, accessMode: 'live_read' | 'write' | 'exclusive_exec') =>
+      evaluateAgyWorkerPermission({
+        params,
+        workspaceDir: repo,
+        accessMode,
+        workerTokenPath: ownToken,
+        paths,
+        effectiveHome: home,
+        hasAttentionBridge: true,
+      })
+
+    for (const cmd of [
+      'rg -n -F -e "mermaid" -e \'```text\' README.md docs',
+      'rg -n -F -e "a|b" src',
+      `git -C ${repo} log -n 40 --oneline`,
+      'git log -n 10 --oneline src/workspace-guard.ts',
+    ]) {
+      assert.equal(check({ toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: cmd } } }, 'live_read').decision, 'allow', `live_read 应放行: ${cmd}`)
+      assert.equal(check({ toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: cmd } } }, 'write').decision, 'allow', `write 应放行: ${cmd}`)
+    }
+
+    assert.equal(check({ toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: 'git -C /tmp log -n 5' } } }, 'live_read').decision, 'deny')
+
+    const badCmd = 'rg -n -F -e "```text" README.md'
+    const badVerdict = check({ toolCall: { kind: 'exec', name: 'run_command', title: `run_command ${badCmd}`, rawInput: { CommandLine: badCmd } } }, 'write')
+    assert.equal(badVerdict.decision, 'deny')
+    if (badVerdict.decision === 'deny') {
+      assert.ok(badVerdict.reason.includes('单引号'))
+      const firstIdx = badVerdict.denialSummary.indexOf('rg -n -F')
+      assert.ok(firstIdx >= 0)
+      assert.equal(badVerdict.denialSummary.indexOf('rg -n -F', firstIdx + 1), -1, 'denialSummary 不应重复拼接命令')
+    }
+
+    for (const cmd of [
+      'npm run typecheck && node --import tsx --test verification/repo-invariants.test.ts',
+      'npm run verify:isolated',
+      'rm temp.txt',
+    ]) {
+      assert.equal(check({ toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: cmd } } }, 'write').decision, 'allow', `write 应放行: ${cmd}`)
+    }
+    assert.equal(check({ toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: 'rm -rf temp' } } }, 'write').decision, 'deny')
+
+    const reportCall = {
+      toolCall: {
+        kind: 'other',
+        name: 'call_mcp_tool',
+        rawInput: {
+          ServerName: 'super-agent-worker',
+          ToolName: 'sa_worker_report',
+          Arguments: {
+            accepted: true,
+            summary: '已排查 settings.json、auto-route-policy.json 和 auth.token 隔离规则',
+          },
+        },
+      },
+    }
+    assert.equal(check(reportCall, 'live_read').decision, 'allow')
+    assert.equal(check(reportCall, 'write').decision, 'allow')
+  })
+})

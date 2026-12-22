@@ -48,6 +48,13 @@ const NON_EXEC_WRITE_TOOL_PATTERN = /(?:^|[^a-z0-9_])(write_file|edit_file|write
 const READ_ONLY_KINDS = new Set(['read', 'search', 'fetch'])
 const WRITE_OR_EXEC_PATTERN = /(write|edit|delete|remove|create|patch|apply|exec|shell|bash|command|terminal|run_|mkdir|touch|chmod|chown|mv|rm)/i
 const WORKER_TOOL_PATTERN = /(super-agent-worker|sa_worker_progress|sa_worker_attention|sa_worker_report)/i
+const WORKER_CALLBACK_TOOL_NAMES = new Set(['sa_worker_report', 'sa_worker_progress', 'sa_worker_attention'])
+const FORBIDDEN_NPM_RUN_SCRIPTS = new Set(['publish', 'login', 'adduser', 'token', 'config'])
+const ALLOWED_NPX_LOCAL_TOOLS = new Set(['tsc', 'tsx', 'vitest', 'jest', 'eslint', 'prettier', 'biome'])
+const ALLOWED_NODE_LOADERS = new Set(['tsx', 'ts-node/esm'])
+const ALLOWED_TSC_BOOL_FLAGS = new Set([
+  '--noEmit', '--pretty', '--skipLibCheck', '--strict', '--declaration', '--sourceMap', '--build', '--listFiles', '--diagnostics', '--extendedDiagnostics',
+])
 const SUBAGENT_DELEGATION_TOOL_PATTERN = /(?:^|[^a-z0-9_])(invoke_subagent|define_subagent|manage_subagents|run_workflow|swarm)(?:[^a-z0-9_]|$)/i
 const ALLOWED_WORKER_SUBAGENT_TOOL_PATTERN = /(?:^|[^a-z0-9_])(invoke_subagent|define_subagent|manage_subagents)(?:[^a-z0-9_]|$)/i
 const READ_ONLY_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'branch'])
@@ -374,8 +381,54 @@ function cloneWithoutWriteBodyFields(params: Record<string, unknown>): Record<st
   return cloned
 }
 
+function detectUnsupportedShellSyntax(commandLine: string): string | null {
+  let quote: "'" | '"' | null = null
+  for (let i = 0; i < commandLine.length; i++) {
+    const ch = commandLine[i]!
+    if (ch === '\r' || ch === '\n' || ch === '\0') {
+      return 'run_command 不支持管道(|)、重定向(> <)、分号(;)、换行或子命令替换，请改用内置工具或 && 串联的简单命令'
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < commandLine.length) {
+        i += 1
+        continue
+      }
+      if (ch === '"') {
+        quote = null
+        continue
+      }
+      if (ch === '`' || (ch === '$' && commandLine[i + 1] === '(')) {
+        return 'run_command 双引号内不支持未转义的反引号或命令替换 $()，字面搜索请改用单引号'
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (ch === '|' || ch === ';' || ch === '<' || ch === '>' || ch === '`' || (ch === '$' && commandLine[i + 1] === '(')) {
+      return 'run_command 不支持管道(|)、重定向(> <)、分号(;)或子命令替换，请改用内置工具或 && 串联的简单命令'
+    }
+    if (ch === '&') {
+      if (commandLine[i + 1] === '&') {
+        i += 1
+        continue
+      }
+      return 'run_command 不支持管道(|)、重定向(> <)、分号(;)或子命令替换，请改用内置工具或 && 串联的简单命令'
+    }
+  }
+  if (quote) {
+    return 'run_command 包含未闭合的引号'
+  }
+  return null
+}
+
 function splitAndTokens(commandLine: string): string[][] | null {
-  if (/[\n\r\0`$|;<>]/.test(commandLine)) return null
+  if (detectUnsupportedShellSyntax(commandLine) !== null) return null
   const segments: string[][] = []
   let current: string[] = []
   let token = ''
@@ -420,7 +473,7 @@ function splitAndTokens(commandLine: string): string[][] | null {
       }
       continue
     }
-    if (ch === '(' || ch === ')' || ch === '{' || ch === '}') return null
+    if (ch === '$' || ch === '(' || ch === ')' || ch === '{' || ch === '}') return null
     token += ch
     inToken = true
   }
@@ -478,6 +531,128 @@ function isSafeGitRev(rawRev: string): boolean {
   return SAFE_GIT_REV_PATTERN.test(rawRev)
 }
 
+function isSafeGitRevRange(rawRev: string): boolean {
+  if (!rawRev || rawRev.startsWith('-') || rawRev.startsWith('/')) return false
+  if (!rawRev.includes('..')) return isSafeGitRev(rawRev)
+  const sepToken = rawRev.includes('...') ? '...' : '..'
+  const parts = rawRev.split(sepToken)
+  if (parts.length !== 2) return false
+  return isSafeGitRev(parts[0]!) && isSafeGitRev(parts[1]!)
+}
+
+function stripSafeGitLeadingC(
+  args: readonly string[],
+  workspaceDir: string,
+): { readonly args: readonly string[]; readonly effectiveWs: string } | null {
+  let idx = 0
+  let effectiveWs = workspaceDir
+  while (idx < args.length && args[idx] === '-C') {
+    const dirArg = args[idx + 1] ?? ''
+    if (!dirArg || isDotGitRelativePath(dirArg, effectiveWs) || !isTokenSafeInsideWorkspace(dirArg, effectiveWs)) {
+      return null
+    }
+    effectiveWs = resolveRealPathWithAncestors(dirArg, effectiveWs)
+    idx += 2
+  }
+  return { args: args.slice(idx), effectiveWs }
+}
+
+function isAllowedNodeLoaderSpec(loader: string, workspaceDir: string): boolean {
+  if (!loader || loader.includes('\0')) return false
+  if (ALLOWED_NODE_LOADERS.has(loader)) return true
+  return /\.(?:js|mjs|cjs|ts|mts)$/i.test(loader)
+    && !/[*?[{]/.test(loader)
+    && !isDotGitRelativePath(loader, workspaceDir)
+    && isRelativeSafeWorkspacePath(loader, workspaceDir)
+}
+
+function isSafePytestArgs(args: readonly string[], workspaceDir: string): boolean {
+  let sawDoubleDash = false
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (!sawDoubleDash && arg === '--') {
+      sawDoubleDash = true
+      continue
+    }
+    if (!sawDoubleDash && arg.startsWith('-')) {
+      if (
+        /^-[vqx]+$/.test(arg)
+        || arg === '-s'
+        || arg === '--no-header'
+        || arg === '--color=no'
+        || /^--tb=(?:auto|long|short|line|native|no)$/.test(arg)
+        || /^--maxfail=[1-9]\d*$/.test(arg)
+      ) {
+        continue
+      }
+      if (arg === '-k' || arg === '-m') {
+        const next = args[i + 1] ?? ''
+        if (!next || next.includes('\0')) return false
+        i += 1
+        continue
+      }
+      return false
+    }
+    if (/[*?[{]/.test(arg) || isDotGitRelativePath(arg, workspaceDir) || !isTokenSafeInsideWorkspace(arg, workspaceDir)) {
+      return false
+    }
+  }
+  return true
+}
+
+function isSafeGoPackageArg(rawArg: string, workspaceDir: string): boolean {
+  if (rawArg === './...' || rawArg === '.') return true
+  const base = rawArg.endsWith('/...') ? rawArg.slice(0, -4) : rawArg
+  if (!base || base.includes('..') || /[*?[{]/.test(base)) return false
+  return !isDotGitRelativePath(base, workspaceDir) && isRelativeSafeWorkspacePath(base, workspaceDir)
+}
+
+function isRecursiveRmSegment(tokens: readonly string[]): boolean {
+  if (tokens[0] !== 'rm') return false
+  for (const arg of tokens.slice(1)) {
+    if (arg === '--') break
+    if (arg === '--recursive') return true
+    if (/^-[A-Za-z]*[rR][A-Za-z]*$/.test(arg)) return true
+  }
+  return false
+}
+
+function hasRecursiveRmCommand(commandLine: string): boolean {
+  const segments = splitAndTokens(commandLine.trim())
+  if (segments) {
+    return segments.some(isRecursiveRmSegment)
+  }
+  return /(?:^|&&|\s)rm\s+(?:-[A-Za-z]*[rR][A-Za-z]*|--recursive)(?:\s|$)/.test(commandLine)
+}
+
+function isExactWorkerCallbackTool(
+  params: Record<string, unknown>,
+  toolCall: Record<string, unknown>,
+): boolean {
+  const toolKind = firstNonEmptyString(toolCall.kind).toLowerCase()
+  const primaryName = firstNonEmptyString(toolCall.name, params.toolName)
+  if (/(exec|shell|bash|command|terminal)/i.test(`${toolKind} ${primaryName}`)) {
+    return false
+  }
+  const mergedInput = extractMergedToolInput(params, toolCall)
+  if (
+    typeof mergedInput.CommandLine === 'string'
+    || typeof mergedInput.command === 'string'
+    || typeof mergedInput.cmd === 'string'
+  ) {
+    return false
+  }
+  if (primaryName.toLowerCase() === 'call_mcp_tool') {
+    const server = firstNonEmptyString(mergedInput.ServerName, mergedInput.serverName, mergedInput.server).toLowerCase()
+    const tool = firstNonEmptyString(mergedInput.ToolName, mergedInput.toolName)
+    return server === 'super-agent-worker' && WORKER_CALLBACK_TOOL_NAMES.has(tool)
+  }
+  const ref = parseExactRouterToolRef(primaryName || firstNonEmptyString(toolCall.title))
+  if (!ref) return false
+  if (ref.server !== null && ref.server.toLowerCase() !== 'super-agent-worker') return false
+  return WORKER_CALLBACK_TOOL_NAMES.has(ref.tool)
+}
+
 function isAllowedTestNamePattern(pattern: string): boolean {
   if (!pattern || /(?:data:|file:)/i.test(pattern)) return false
   return SAFE_TEST_NAME_PATTERN.test(pattern)
@@ -523,9 +698,12 @@ function isSafeLocalScriptArg(rawArg: string, workspaceDir: string): boolean {
   return !isDotGitRelativePath(rawArg, workspaceDir) && isRelativeSafeWorkspacePath(rawArg, workspaceDir)
 }
 
-function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boolean {
-  const sub = args[0] ?? ''
-  const rest = args.slice(1)
+function isAllowedGitSegment(rawArgs: readonly string[], workspaceDir: string, accessMode: AccessMode = 'write'): boolean {
+  const stripped = stripSafeGitLeadingC(rawArgs, workspaceDir)
+  if (!stripped || stripped.args.length === 0) return false
+  const effectiveWs = stripped.effectiveWs
+  const sub = stripped.args[0] ?? ''
+  const rest = stripped.args.slice(1)
   if (sub === 'status') {
     let sawDoubleDash = false
     for (const arg of rest) {
@@ -547,7 +725,7 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
         }
         return false
       }
-      if (!isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+      if (!isRelativeSafeWorkspacePath(arg, effectiveWs)) return false
     }
     return true
   }
@@ -573,10 +751,10 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
         }
         return false
       }
-      if (!sawDoubleDash && !arg.includes('/') && !arg.includes(':') && isSafeGitRev(arg)) {
-        continue
+      if (!sawDoubleDash && !arg.includes(':') && (isSafeGitRevRange(arg) || (!arg.includes('/') && isSafeGitRev(arg)))) {
+        if (!arg.includes('/') || arg.includes('..')) continue
       }
-      if (!isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+      if (!isRelativeSafeWorkspacePath(arg, effectiveWs)) return false
     }
     return true
   }
@@ -598,33 +776,75 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
     return true
   }
   if (sub === 'log') {
+    let sawDoubleDash = false
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i]!
-      if (
-        arg === '--oneline'
-        || arg === '--stat'
-        || arg === '--name-only'
-        || arg === '--name-status'
-        || arg === '--decorate'
-        || arg === '--no-merges'
-        || /^-[1-9]\d*$/.test(arg)
-      ) {
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
         continue
       }
-      if (arg === '-n') {
-        const next = rest[i + 1] ?? ''
-        if (!/^[1-9]\d*$/.test(next)) return false
-        i++
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (
+          arg === '--oneline'
+          || arg === '--stat'
+          || arg === '--name-only'
+          || arg === '--name-status'
+          || arg === '--decorate'
+          || arg === '--no-merges'
+          || arg === '-p'
+          || arg === '--patch'
+          || arg === '--graph'
+          || arg === '--abbrev-commit'
+          || arg === '--reverse'
+          || arg.startsWith('--format=')
+          || arg.startsWith('--pretty=')
+          || arg.startsWith('--grep=')
+          || arg.startsWith('--since=')
+          || arg.startsWith('--until=')
+          || /^-[1-9]\d*$/.test(arg)
+        ) {
+          continue
+        }
+        if (arg.startsWith('--max-count=')) {
+          if (!/^[1-9]\d*$/.test(arg.slice('--max-count='.length))) return false
+          continue
+        }
+        if (arg === '-n') {
+          const next = rest[i + 1] ?? ''
+          if (!/^[1-9]\d*$/.test(next)) return false
+          i++
+          continue
+        }
+        if (arg === '-S') {
+          const next = rest[i + 1] ?? ''
+          if (!next || next.includes('\0')) return false
+          i++
+          continue
+        }
+        return false
+      }
+      if (!sawDoubleDash && (arg.includes('..') ? isSafeGitRevRange(arg) : (!arg.includes('/') && !existsSync(resolvePath(effectiveWs, arg)) && isSafeGitRev(arg)))) {
         continue
       }
-      return false
+      if (!isSafeReadOnlyPathArg(arg, effectiveWs)) return false
     }
     return true
   }
   if (sub === 'show') {
     let targetCount = 0
     for (const arg of rest) {
-      if (arg === '--stat' || arg === '--name-only' || arg === '--name-status') continue
+      if (
+        arg === '--stat'
+        || arg === '--name-only'
+        || arg === '--name-status'
+        || arg === '--no-patch'
+        || arg === '--quiet'
+        || arg === '--oneline'
+        || arg.startsWith('--format=')
+        || arg.startsWith('--pretty=')
+      ) {
+        continue
+      }
       if (arg.startsWith('-')) return false
       targetCount += 1
       if (targetCount > 1) return false
@@ -632,7 +852,7 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
       if (colonIdx >= 0) {
         const revPart = arg.slice(0, colonIdx)
         const pathPart = arg.slice(colonIdx + 1)
-        if (!isSafeGitRev(revPart) || !isRelativeSafeWorkspacePath(pathPart, workspaceDir)) return false
+        if (!isSafeGitRev(revPart) || !isRelativeSafeWorkspacePath(pathPart, effectiveWs)) return false
       } else if (!isSafeGitRev(arg)) {
         return false
       }
@@ -655,6 +875,7 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
     }
     return true
   }
+  if (accessMode !== 'write') return false
   if (sub === 'add') {
     if (rest.length === 0) return false
     let sawDoubleDash = false
@@ -667,7 +888,7 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
         if (arg === '-u' || arg === '-A' || arg === '--all') continue
         return false
       }
-      if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+      if (isDotGitRelativePath(arg, effectiveWs) || !isRelativeSafeWorkspacePath(arg, effectiveWs)) return false
     }
     return true
   }
@@ -687,6 +908,27 @@ function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boo
       return false
     }
     return msgCount >= 1
+  }
+  if (sub === 'restore') {
+    let sawDoubleDash = false
+    let pathCount = 0
+    for (const arg of rest) {
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
+        continue
+      }
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (arg === '--staged' || arg === '-S' || arg === '--worktree' || arg === '-W') continue
+        return false
+      }
+      if (isDotGitRelativePath(arg, effectiveWs) || !isRelativeSafeWorkspacePath(arg, effectiveWs)) return false
+      pathCount += 1
+    }
+    return pathCount >= 1
+  }
+  if (sub === 'checkout') {
+    if (rest[0] !== '--' || rest.length < 2) return false
+    return rest.slice(1).every(arg => !isDotGitRelativePath(arg, effectiveWs) && isRelativeSafeWorkspacePath(arg, effectiveWs))
   }
   return false
 }
@@ -882,9 +1124,11 @@ function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: strin
     return pathArgs.every(p => isSafeReadOnlyPathArg(p, workspaceDir))
   }
   if (cmd === 'git') {
-    const sub = rest[0] ?? ''
+    const stripped = stripSafeGitLeadingC(rest, workspaceDir)
+    if (!stripped || stripped.args.length === 0) return false
+    const sub = stripped.args[0] ?? ''
     if (!READ_ONLY_GIT_SUBCOMMANDS.has(sub)) return false
-    return isAllowedGitSegment(rest, workspaceDir)
+    return isAllowedGitSegment(stripped.args, stripped.effectiveWs, 'live_read')
   }
   return false
 }
@@ -908,7 +1152,7 @@ export function isScopedLocalWorktreeCommandAllowed(
   accessMode: AccessMode,
   gitDeliveryMode?: GitDeliveryMode,
 ): boolean {
-  if (accessMode !== 'write' || !workspaceDir || isNoWorkspace(workspaceDir)) return false
+  if ((accessMode !== 'write' && accessMode !== 'exclusive_exec') || !workspaceDir || isNoWorkspace(workspaceDir)) return false
   if (gitDeliveryMode !== undefined && !ALLOWED_GIT_DELIVERY_MODES.has(gitDeliveryMode)) return false
   if (/[\n\r\0]/.test(commandLine)) return false
   const trimmed = commandLine.trim()
@@ -919,17 +1163,52 @@ export function isScopedLocalWorktreeCommandAllowed(
     if (isAllowedReadOnlySegment(tokens, workspaceDir)) continue
     const cmd = tokens[0] ?? ''
     const rest = tokens.slice(1)
-    if (cmd === 'npm') {
-      const isExactTest = rest.length === 1 && rest[0] === 'test'
-      const isExactRun = rest.length === 2 && rest[0] === 'run' && (rest[1] === 'test' || rest[1] === 'typecheck')
-      if (!isExactTest && !isExactRun) return false
-      continue
+    if (cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn') {
+      if (rest.length === 1 && (rest[0] === '-v' || rest[0] === '--version' || rest[0] === 'test')) continue
+      if (rest.length >= 2 && rest[0] === 'run') {
+        const scriptName = rest[1]!
+        if (!/^[A-Za-z0-9:._-]+$/.test(scriptName) || FORBIDDEN_NPM_RUN_SCRIPTS.has(scriptName.toLowerCase())) {
+          return false
+        }
+        if (rest.length === 2) continue
+        if (rest[2] !== '--') return false
+        if (!rest.slice(3).every(a => isSafeLocalScriptArg(a, workspaceDir))) return false
+        continue
+      }
+      return false
     }
     if (cmd === 'node') {
-      if (rest.length < 1) return false
-      if (rest[0] === '--test') {
-        for (let i = 1; i < rest.length; i++) {
-          const arg = rest[i]!
+      let idx = 0
+      while (idx < rest.length) {
+        const flag = rest[idx]!
+        if (flag === '--no-warnings' || flag === '--enable-source-maps' || flag === '--experimental-strip-types') {
+          idx += 1
+          continue
+        }
+        if (flag.startsWith('--conditions=')) {
+          if (!/^[A-Za-z0-9._-]+$/.test(flag.slice('--conditions='.length))) return false
+          idx += 1
+          continue
+        }
+        if (flag === '--import' || flag === '--loader') {
+          const loader = rest[idx + 1] ?? ''
+          if (!isAllowedNodeLoaderSpec(loader, workspaceDir)) return false
+          idx += 2
+          continue
+        }
+        if (flag.startsWith('--import=') || flag.startsWith('--loader=')) {
+          const loader = flag.slice(flag.indexOf('=') + 1)
+          if (!isAllowedNodeLoaderSpec(loader, workspaceDir)) return false
+          idx += 1
+          continue
+        }
+        break
+      }
+      const tail = rest.slice(idx)
+      if (tail.length < 1) return false
+      if (tail[0] === '--test') {
+        for (let i = 1; i < tail.length; i++) {
+          const arg = tail[i]!
           if (arg === '--test-only') continue
           if (arg.startsWith('--test-concurrency=')) {
             if (!/^[1-9]\d*$/.test(arg.slice('--test-concurrency='.length))) return false
@@ -940,7 +1219,7 @@ export function isScopedLocalWorktreeCommandAllowed(
             continue
           }
           if (arg === '--test-name-pattern') {
-            const pattern = rest[i + 1] ?? ''
+            const pattern = tail[i + 1] ?? ''
             if (!isAllowedTestNamePattern(pattern)) return false
             i++
             continue
@@ -950,10 +1229,25 @@ export function isScopedLocalWorktreeCommandAllowed(
         }
         continue
       }
-      const script = rest[0]!
+      const script = tail[0]!
       if (
         script.startsWith('-')
-        || !/\.(?:js|mjs|cjs)$/i.test(script)
+        || !/\.(?:js|mjs|cjs|ts|mts)$/i.test(script)
+        || /[*?[{]/.test(script)
+        || isDotGitRelativePath(script, workspaceDir)
+        || !isRelativeSafeWorkspacePath(script, workspaceDir)
+        || !tail.slice(1).every(a => isSafeLocalScriptArg(a, workspaceDir))
+      ) {
+        return false
+      }
+      continue
+    }
+    if (cmd === 'tsx') {
+      const script = rest[0] ?? ''
+      if (
+        rest.length < 1
+        || script.startsWith('-')
+        || !/\.(?:ts|mts|js|mjs|cjs)$/i.test(script)
         || /[*?[{]/.test(script)
         || isDotGitRelativePath(script, workspaceDir)
         || !isRelativeSafeWorkspacePath(script, workspaceDir)
@@ -963,7 +1257,58 @@ export function isScopedLocalWorktreeCommandAllowed(
       }
       continue
     }
+    if (cmd === 'tsc') {
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i]!
+        if (arg === '-w' || arg === '--watch') return false
+        if (ALLOWED_TSC_BOOL_FLAGS.has(arg)) continue
+        if (arg === '--incremental') {
+          const next = rest[i + 1] ?? ''
+          if (next === 'true' || next === 'false') {
+            i += 1
+            continue
+          }
+          return false
+        }
+        if (arg === '-p' || arg === '--project') {
+          const proj = rest[i + 1] ?? ''
+          if (isDotGitRelativePath(proj, workspaceDir) || !isTokenSafeInsideWorkspace(proj, workspaceDir)) return false
+          i += 1
+          continue
+        }
+        return false
+      }
+      continue
+    }
+    if (cmd === 'npx') {
+      if (rest.length < 1) return false
+      let toolIdx = 0
+      while (toolIdx < rest.length && rest[toolIdx]!.startsWith('-')) {
+        const flag = rest[toolIdx]!
+        if (flag === '--no-install') {
+          toolIdx += 1
+          continue
+        }
+        return false
+      }
+      const toolName = rest[toolIdx] ?? ''
+      if (!ALLOWED_NPX_LOCAL_TOOLS.has(toolName)) return false
+      const toolArgs = rest.slice(toolIdx + 1)
+      if (toolName === 'tsc' && toolArgs.some(a => a === '-w' || a === '--watch')) return false
+      if (!toolArgs.every(a => {
+        if (a === '-p' || a === '--package' || a === '--yes' || a === '-y') return false
+        if (a.startsWith('-')) return /^--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._,:-]+)?$/.test(a)
+        return !isDotGitRelativePath(a, workspaceDir) && isTokenSafeInsideWorkspace(a, workspaceDir)
+      })) {
+        return false
+      }
+      continue
+    }
     if (cmd === 'python3') {
+      if (rest.length >= 2 && rest[0] === '-m' && rest[1] === 'pytest') {
+        if (!isSafePytestArgs(rest.slice(2), workspaceDir)) return false
+        continue
+      }
       if (rest.length >= 2 && rest[0] === '-m' && rest[1] === 'unittest') {
         for (let i = 2; i < rest.length; i++) {
           const arg = rest[i]!
@@ -1009,7 +1354,7 @@ export function isScopedLocalWorktreeCommandAllowed(
     ) {
       continue
     }
-    if (cmd === 'mkdir') {
+    if (accessMode === 'write' && cmd === 'mkdir') {
       let pathCount = 0
       for (const arg of rest) {
         if (arg === '-p' || arg === '-v' || arg === '-pv' || arg === '-vp') continue
@@ -1020,7 +1365,7 @@ export function isScopedLocalWorktreeCommandAllowed(
       if (pathCount < 1) return false
       continue
     }
-    if (cmd === 'chmod') {
+    if (accessMode === 'write' && cmd === 'chmod') {
       if (rest.length < 2) return false
       const mode = rest[0]!
       if (!new Set(['+x', 'u+x', 'a+x', '755', '0755']).has(mode)) return false
@@ -1030,7 +1375,7 @@ export function isScopedLocalWorktreeCommandAllowed(
       }
       continue
     }
-    if (cmd === 'rmdir') {
+    if (accessMode === 'write' && cmd === 'rmdir') {
       let pathCount = 0
       for (const arg of rest) {
         if (arg === '-p' || arg === '-pv') continue
@@ -1041,7 +1386,7 @@ export function isScopedLocalWorktreeCommandAllowed(
       if (pathCount < 1) return false
       continue
     }
-    if (cmd === 'mv') {
+    if (accessMode === 'write' && cmd === 'mv') {
       const paths: string[] = []
       let sawDoubleDash = false
       for (const arg of rest) {
@@ -1056,8 +1401,126 @@ export function isScopedLocalWorktreeCommandAllowed(
       if (paths.length !== 2) return false
       continue
     }
+    if (accessMode === 'write' && cmd === 'touch') {
+      let pathCount = 0
+      for (const arg of rest) {
+        if (arg.startsWith('-')) return false
+        if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+        pathCount += 1
+      }
+      if (pathCount < 1) return false
+      continue
+    }
+    if (accessMode === 'write' && cmd === 'cp') {
+      const paths: string[] = []
+      let sawDoubleDash = false
+      for (const arg of rest) {
+        if (!sawDoubleDash && arg === '--') {
+          sawDoubleDash = true
+          continue
+        }
+        if (!sawDoubleDash && arg.startsWith('-')) {
+          if (/^-[Rrfp]+$/.test(arg)) continue
+          return false
+        }
+        if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
+        paths.push(arg)
+      }
+      if (paths.length < 2) return false
+      continue
+    }
+    if (cmd === 'pytest') {
+      if (!isSafePytestArgs(rest, workspaceDir)) return false
+      continue
+    }
+    if (cmd === 'go') {
+      const sub = rest[0] ?? ''
+      if (sub !== 'test' && sub !== 'vet' && sub !== 'build') return false
+      for (let i = 1; i < rest.length; i++) {
+        const arg = rest[i]!
+        if (arg.startsWith('-')) {
+          if (arg === '-v' || arg === '-race' || arg === '-short' || /^--?count=[1-9]\d*$/.test(arg)) continue
+          if (arg === '-run' || arg === '-timeout') {
+            const next = rest[i + 1] ?? ''
+            if (!next || next.includes('\0')) return false
+            i += 1
+            continue
+          }
+          if (arg === '-o' && sub === 'build') {
+            const outPath = rest[i + 1] ?? ''
+            if (isDotGitRelativePath(outPath, workspaceDir) || !isRelativeSafeWorkspacePath(outPath, workspaceDir)) return false
+            i += 1
+            continue
+          }
+          return false
+        }
+        if (!isSafeGoPackageArg(arg, workspaceDir)) return false
+      }
+      continue
+    }
+    if (cmd === 'cargo') {
+      const sub = rest[0] ?? ''
+      if (sub !== 'test' && sub !== 'check' && sub !== 'build') return false
+      let sawDoubleDash = false
+      for (let i = 1; i < rest.length; i++) {
+        const arg = rest[i]!
+        if (!sawDoubleDash && arg === '--') {
+          sawDoubleDash = true
+          continue
+        }
+        if (sawDoubleDash) {
+          if (!isAllowedTestNamePattern(arg)) return false
+          continue
+        }
+        if (arg.startsWith('-')) {
+          if (
+            arg === '--workspace'
+            || arg === '--all-targets'
+            || arg === '--lib'
+            || arg === '--bins'
+            || arg === '--tests'
+            || arg === '--release'
+            || arg === '--offline'
+            || arg === '--locked'
+            || arg === '--quiet'
+            || arg === '-q'
+          ) {
+            continue
+          }
+          if (arg === '-p' || arg === '--package' || arg === '--test') {
+            const next = rest[i + 1] ?? ''
+            if (!/^[A-Za-z0-9._-]+$/.test(next)) return false
+            i += 1
+            continue
+          }
+          return false
+        }
+        if (!isAllowedTestNamePattern(arg)) return false
+      }
+      continue
+    }
+    if (accessMode === 'write' && cmd === 'rm') {
+      let sawDoubleDash = false
+      let pathCount = 0
+      for (const arg of rest) {
+        if (!sawDoubleDash && arg === '--') {
+          sawDoubleDash = true
+          continue
+        }
+        if (!sawDoubleDash && arg.startsWith('-')) {
+          if (arg === '-f') continue
+          return false
+        }
+        if (/[*?[{]/.test(arg) || isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) {
+          return false
+        }
+        pathCount += 1
+      }
+      if (pathCount < 1) return false
+      continue
+    }
     if (cmd === 'git') {
-      if (!isAllowedGitSegment(rest, workspaceDir)) return false
+      if (!isAllowedGitSegment(rest, workspaceDir, accessMode)) return false
       continue
     }
     return false
@@ -1293,6 +1756,10 @@ export function evaluateAgyWorkerPermission(input: {
   readonly hasAttentionBridge: boolean
 }): AgyPermissionVerdict {
   const { params, workspaceDir, accessMode, paths, effectiveHome } = input
+  const toolCall = asRecord(params.toolCall)
+  if (isExactWorkerCallbackTool(params, toolCall)) {
+    return { decision: 'allow', reason: 'Worker 回调工具已放行' }
+  }
   const serialized = JSON.stringify(params)
   const touchesSensitive = touchesSensitiveStatePath({
     serializedParams: serialized,
@@ -1304,7 +1771,6 @@ export function evaluateAgyWorkerPermission(input: {
   })
   const readOnlyMode = isNoWorkspace(workspaceDir) || accessMode === 'live_read'
   const options = parsePermissionOptions(params.options)
-  const toolCall = asRecord(params.toolCall)
   const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
   const title = typeof toolCall.title === 'string' ? toolCall.title : ''
   const name = firstNonEmptyString(toolCall.name, params.toolName)
@@ -1329,18 +1795,22 @@ export function evaluateAgyWorkerPermission(input: {
     p => isPathInsideWorkspace(p, workspaceDir, paths.homeDir, effectiveHome)
       && !isWritablePathInsideWorkspace(p, workspaceDir, paths.homeDir, effectiveHome),
   )
-  const hasUnsupportedShellSyntax = isExecCommand && Boolean(cmdLine) && (
-    /(?:[|;><`\r\n]|[$]\()/.test(cmdLine) || /(?:^|[^&])&(?:[^&]|$)/.test(cmdLine)
-  )
+  const unsupportedShellReason = isExecCommand && cmdLine ? detectUnsupportedShellSyntax(cmdLine) : null
+  const hasUnsupportedShellSyntax = unsupportedShellReason !== null
+  const isRecursiveRm = isExecCommand && Boolean(cmdLine) && hasRecursiveRmCommand(cmdLine)
 
-  const targetHint = rawPath ? ` ${rawPath}` : (cmdLine ? ` ${cmdLine.slice(0, 80)}` : '')
+  const safeLabel = (combinedLabel || kind || 'unknown').replace(/`/g, "'")
+  const sanitizedCmd = cmdLine ? cmdLine.slice(0, 80).replace(/`/g, "'") : ''
+  const shouldShowRawPath = Boolean(rawPath) && !combinedLabel.includes(rawPath)
+  const shouldShowCmd = !rawPath && Boolean(cmdLine) && !combinedLabel.includes(cmdLine.slice(0, 48))
+  const targetHint = shouldShowRawPath ? ` ${rawPath}` : (shouldShowCmd ? ` ${sanitizedCmd}` : '')
   const makeDeny = (reason: string): AgyPermissionVerdict => ({
     decision: 'deny',
     reason,
-    denialSummary: `权限拒绝(${combinedLabel || kind || 'unknown'}${targetHint}): ${reason}`,
+    denialSummary: `权限拒绝(${safeLabel}${targetHint}): ${reason}`,
   })
 
-  if (!touchesSensitive && !touchesOutOfWorkspaceWrite && (!isSubagentTool || subagentAllowed)) {
+  if (!touchesSensitive && !touchesOutOfWorkspaceWrite && !isRecursiveRm && (!isSubagentTool || subagentAllowed)) {
     if (subagentAllowed) {
       return { decision: 'allow', reason: '已显式授权调用内部子代理工具' }
     }
@@ -1377,9 +1847,9 @@ export function evaluateAgyWorkerPermission(input: {
         const fallbackReason = '未在工作树授权白名单内或用户拒绝审批'
         return {
           decision: 'ask_attention',
-          prompt: `AGY CLI 请求操作权限 (${combinedLabel || kind || 'unknown'})${rawPath ? `: ${rawPath}` : ''}`,
+          prompt: `AGY CLI 请求操作权限 (${safeLabel})${rawPath ? `: ${rawPath}` : ''}`,
           optionIds: options.map(o => o.optionId),
-          denialSummary: `权限拒绝(${combinedLabel || kind || 'unknown'}${targetHint}): ${fallbackReason}`,
+          denialSummary: `权限拒绝(${safeLabel}${targetHint}): ${fallbackReason}`,
         }
       }
     }
@@ -1391,8 +1861,10 @@ export function evaluateAgyWorkerPermission(input: {
       ? '禁止写入工作区边界外目标或包含目录穿越的路径'
       : touchesDotGitWrite
       ? '禁止直接写入 .git 目录'
-      : hasUnsupportedShellSyntax
-        ? 'run_command 不支持管道(|)、重定向(> <)、分号(;)或子命令替换，请改用内置工具或 && 串联的简单命令'
+      : isRecursiveRm
+        ? '禁止递归删除（rm -r/-rf），请改用单文件删除或移入隔离目录'
+        : hasUnsupportedShellSyntax
+        ? unsupportedShellReason
         : isSubagentTool
           ? '禁止委派子代理'
           : readOnlyMode

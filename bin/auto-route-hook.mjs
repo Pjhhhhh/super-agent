@@ -1758,6 +1758,12 @@ function hasRichMediaAttachment(input, promptText) {
   return false
 }
 
+const MACHINE_ATTENTION_PREFIX_RE = /^\[\s*T-\d+\s*\|\s*kind=(?:approval|question)\s*\|\s*gen=\d+\s*\|\s*ws=[^\]]+\]\s*/i
+
+function stripMachineAttentionPrefix(text) {
+  return String(text ?? '').trim().replace(MACHINE_ATTENTION_PREFIX_RE, '')
+}
+
 function formatOutboxReceipts(deliveredOutbox, replyText, markdown) {
   const items = Array.isArray(deliveredOutbox) ? deliveredOutbox : []
   const body = String(replyText ?? '').trim()
@@ -1767,9 +1773,9 @@ function formatOutboxReceipts(deliveredOutbox, replyText, markdown) {
     const ids = Array.isArray(item?.ticketIds) && item.ticketIds.length > 0
       ? item.ticketIds
       : (item?.ticketId ? [item.ticketId] : [])
-    const idPrefix = ids.length > 0 ? `[${ids.join(', ')}] ` : ''
-    const title = item?.title ? `${String(item.title).slice(0, 48)}: ` : ''
-    return `- ${idPrefix}${title}${String(item?.text ?? '').trim()}`
+    const rawTitle = item?.title ? String(item.title).trim().slice(0, 48) : ''
+    const prefix = rawTitle ? `${rawTitle}: ` : (ids.length > 0 ? `[${ids.join(', ')}] ` : '')
+    return `- ${prefix}${stripMachineAttentionPrefix(item?.text)}`
   })
   const receiptBlock = [header, ...lines].join('\n')
   return body ? `${receiptBlock}\n\n${body}` : receiptBlock
@@ -2100,6 +2106,13 @@ async function runHook() {
         )
       }
     }
+  }
+
+  if (
+    isPromptTurn
+    && /^\/(?!sa(?:\s|$)|sa-follow(?:\s|$)|t(?:\s|$)|direct(?:\s|$))[a-z][a-z0-9_-]*(?:\s|$)/i.test(effectivePromptText)
+  ) {
+    return formatHostOutput(host, event, {})
   }
 
   if (effectiveMode !== 'auto-route') {

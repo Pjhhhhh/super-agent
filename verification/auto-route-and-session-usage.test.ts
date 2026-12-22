@@ -738,7 +738,8 @@ test('7. /router/heartbeat 仅在 active 发话时顺风车回投 pending Outbox
       assert.equal(parsed.terminationBehavior, 'terminate')
       const directive = parsed.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? ''
       assert.ok(directive.includes('后台回执'), 'active 回合应内联回投 deliveredOutbox')
-      assert.ok(directive.includes(ticket.id), '应映射人类可读工单号')
+      assert.ok(directive.includes('异步测试'), '有标题工单回执应优先展示任务标题')
+      assert.ok(!directive.includes('[T-'), '有标题工单回执不应以 T-编号开头')
       assert.equal(coordinator.domain.store.listOutbox('pending').length, 0, 'active 回合确认后应原子标为 sent')
 
       const secondHook = await runHookSubprocess(
@@ -882,6 +883,47 @@ test('9. super-agent worker-progress / worker-report CLI 真实入口与 SSRF �
         '--summary', 'CLI 一键交单完工',
       ], { encoding: 'utf8' })
       assert.equal((JSON.parse(repOut.stdout) as { status: string }).status, 'completed')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('auto-route-hook: auto-route 模式下宿主原生斜杠命令直接透传不劫持', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo')
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    let routerCalls = 0
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      coalesceMs: 50,
+      residentRouterHandler: async () => {
+        routerCalls += 1
+        return { reply: 'should-not-happen' }
+      },
+    })
+    await coordinator.start()
+    try {
+      await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
+      for (const cmd of ['/compact', '/clear', '/fork', '/model']) {
+        const res = await runHookSubprocess(
+          ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+          {
+            conversationId: 'conv-slash-1',
+            invocationNum: 0,
+            lastUserInput: cmd,
+            workspacePaths: [workspace],
+            transcriptPath: join(dir, '.gemini', 'antigravity', 'brain', 'conv-slash-1', 'transcript.jsonl'),
+          },
+        )
+        assert.equal(res.code, 0, `${cmd} 应正常退出`)
+        assert.deepEqual(JSON.parse(res.stdout), {}, `${cmd} 应透传返回空对象`)
+      }
+      assert.equal(routerCalls, 0, '宿主原生斜杠命令不得转发给 ResidentRouter')
     } finally {
       await coordinator.stop()
     }

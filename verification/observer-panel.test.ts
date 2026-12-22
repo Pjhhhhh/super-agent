@@ -930,3 +930,10 @@ test('10. 面板拓扑展示五段 Trigger → Outbox 链路且工单卡渲染 T
     }
   })
 })
+
+test('11. 面板渲染包含 needs_reconcile 提醒与标题优先展示', () => {
+  const html = renderPanelHtml()
+  assert.ok(html.includes('renderNeedsReconcileBanner'))
+  assert.ok(html.includes('needs-reconcile-banner'))
+  assert.ok(html.includes('需人工核对原因: '))
+})

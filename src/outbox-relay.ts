@@ -706,14 +706,19 @@ export class OutboxRelay {
           ? item.ticketIds
           : (item.ticketId ? [item.ticketId] : [])
         const idPrefix = ids.length > 0 ? `**[${ids.join(', ')}]** ` : ''
-        const title = item.title ? `${item.title}: ` : ''
-        const bodyText = item.text.trim()
-        const needsInAppHint = (bodyText.includes('kind=approval') || bodyText.includes('kind=question'))
-          && !bodyText.includes('快捷操作：')
+        const rawTitle = item.title?.trim() ?? ''
+        const leadPrefix = rawTitle ? `**${rawTitle}**: ` : idPrefix
+        const rawBodyText = item.text.trim()
+        const needsInAppHint = (rawBodyText.includes('kind=approval') || rawBodyText.includes('kind=question'))
+          && !rawBodyText.includes('快捷操作：')
+        const cleanBodyText = rawBodyText.replace(
+          /^\[\s*T-\d+\s*\|\s*kind=(?:approval|question)\s*\|\s*gen=\d+\s*\|\s*ws=[^\]]+\]\s*/i,
+          '',
+        )
         const hint = needsInAppHint
           ? '\n  快捷操作：直接回复「批准。」或「拒绝。」，或在侧栏 Super Agent 面板一键审批。'
           : ''
-        return `- ${idPrefix}${title}${bodyText}${hint}`
+        return `- ${leadPrefix}${cleanBodyText}${hint}`
       })
       const markdown = `**[后台回执]**\n${lines.join('\n')}`
       const nonce = randomBytes(6).toString('hex')

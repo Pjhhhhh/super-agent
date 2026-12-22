@@ -94,6 +94,18 @@ export function normalizeModelToken(raw: string): string {
     .replace(/^gemini-(neon|carbon|hydrogen|helium)(?=-|$)/, 'gemini-$1')
 }
 
+export function isAgyOrchestratorModel(model?: string | null, expectedName?: string | null): boolean {
+  const tokens = [model, expectedName]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map(normalizeModelToken)
+  return tokens.some(t => t.includes('orchestrator'))
+}
+
+export function isAgyOrchestratorExecutionModel(candidate?: string | null): boolean {
+  if (typeof candidate !== 'string' || !candidate.trim()) return false
+  return /^gemini-[a-z0-9-]*worker-agy$/.test(normalizeModelToken(candidate))
+}
+
 export function agyModelsMatch(
   candidate: string,
   expectedModelId: string,
