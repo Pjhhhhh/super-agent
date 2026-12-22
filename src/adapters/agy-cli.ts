@@ -37,7 +37,7 @@ import {
   type AgyObservedModelConfig,
 } from '../model-evidence.ts'
 import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from '../paths.ts'
-import { readAgyTranscriptModelEvidence, readAgyTranscriptUsage } from './agy-transcript.ts'
+import { readAgySessionTreeUsage, readAgyTranscriptModelEvidence } from './agy-transcript.ts'
 import { findAssignmentProcessIdsAsync } from './codex-app-server.ts'
 
 export const DEFAULT_AGY_CLI_ARGS = [
@@ -1751,7 +1751,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private syncTranscriptUsage(assignmentId: string, generation: number, hostSessionId: string): boolean {
     if (!hostSessionId) return false
     for (const brainDir of this.resolveBrainDirCandidates()) {
-      const usage = readAgyTranscriptUsage({
+      const usage = readAgySessionTreeUsage({
         brainDir,
         conversationId: hostSessionId,
         source: 'agy-cli',
@@ -1840,17 +1840,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         runtimeVerified: true,
       }
     }
-    if (handle.modelConfirmed === true) {
-      return {
-        ok: true,
-        mismatch: false,
-        unconfirmed: false,
-        confirmedModel: handle.confirmedModel ?? null,
-        evidenceSource: handle.modelEvidenceSource ?? null,
-        evidenceAt: handle.modelEvidenceAt ?? null,
-        runtimeVerified: false,
-      }
-    }
     return {
       ok: false,
       mismatch: handle.modelMismatch === true,
@@ -1859,7 +1848,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       evidenceSource: handle.modelEvidenceSource ?? null,
       evidenceAt: handle.modelEvidenceAt ?? null,
       runtimeVerified: false,
-      reason: `model_unconfirmed: 无法证明实际模型（要求 ${requestedModel}）`,
+      reason: `model_unconfirmed: 缺少本次执行的实际推理记录（要求 ${requestedModel}，仅有配置确认 ${handle.modelEvidenceSource ?? 'none'}）`,
     }
   }
 
@@ -2363,7 +2352,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
             modelEvidenceSource: session.modelEvidenceSource,
             modelEvidenceAt: session.modelEvidenceAt,
           })
-          if (!runtimeCheck.ok) {
+          if (runtimeCheck.mismatch || (runtimeCheck.evidenceSource === 'agy_transcript' && !runtimeCheck.ok)) {
             session.modelMismatch = runtimeCheck.mismatch
             session.modelUnconfirmed = runtimeCheck.unconfirmed
             session.confirmedModel = runtimeCheck.confirmedModel

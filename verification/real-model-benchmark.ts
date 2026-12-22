@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
-import { readAgyTranscriptModelEvidence, readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
+import { discoverAgySubagentConversationIds, readAgyTranscriptModelEvidence, readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import { CodexAppServerAdapter } from '../src/adapters/codex-app-server.ts'
 import { readCodexRolloutModelEvidence, readCodexRolloutUsage } from '../src/adapters/codex-transcript.ts'
 import {
@@ -351,11 +351,26 @@ async function waitForAllTerminal(
   return out
 }
 
-function collectWorkerSessionIds(coord: CoordinatorServer): string[] {
+function collectWorkerSessionIds(
+  coord: CoordinatorServer,
+  homeDir?: string,
+  host?: 'agy-cli' | 'codex-cli',
+): string[] {
   const ids = new Set<string>()
+  const brainDir = homeDir && host === 'agy-cli' ? join(homeDir, 'agy-gemini', 'antigravity-cli', 'brain') : ''
   for (const t of coord.domain.list()) {
     for (const h of coord.domain.store.listWorkerHandlesByTicket(t.id)) {
-      if (h.hostSessionId) ids.add(h.hostSessionId)
+      if (h.hostSessionId) {
+        ids.add(h.hostSessionId)
+        if (brainDir) {
+          for (const subId of discoverAgySubagentConversationIds(brainDir, h.hostSessionId)) {
+            ids.add(subId)
+          }
+        }
+      }
+      for (const subId of h.tokenUsage?.subagentSessionIds ?? []) {
+        if (subId) ids.add(subId)
+      }
     }
   }
   return [...ids]
@@ -498,7 +513,7 @@ async function runPilot(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, u
     const finalStatus = await waitForTicketStatus(env.coord, env.adapters, ro!.id, ['completed', 'failed', 'needs_reconcile'], 180_000)
     const workerMs = Date.now() - w0
     const workerView = env.coord.domain.get(ro!.id)
-    const workerSids = collectWorkerSessionIds(env.coord)
+    const workerSids = collectWorkerSessionIds(env.coord, env.homeDir, host)
     const routerUsage = env.coord.residentRouter.getTokenUsage()
     const workerProofs = collectWorkerProofs(env.coord, env.homeDir, host)
     await env.closeAll()
@@ -621,7 +636,7 @@ async function runExp1(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
     await sleep(300)
 
     const routerFinalUsage = env.coord.residentRouter.getTokenUsage()
-    const workerSids = collectWorkerSessionIds(env.coord)
+    const workerSids = collectWorkerSessionIds(env.coord, env.homeDir, host)
     const routerSids = collectAllRouterSessionIds(env.coord, env.homeDir, host, new Set(sessionIdsAtStage), workerSids)
     const workerProofs = collectWorkerProofs(env.coord, env.homeDir, host)
     const roView = env.coord.domain.get(ro!.id)
@@ -943,7 +958,7 @@ async function runExp4(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
       const wallMs = Date.now() - wallStart
       const routerProof = assertRouterProof(env.coord, host, `exp4-${host}-w${level}`)
       const workerProofs = collectWorkerProofs(env.coord, env.homeDir, host)
-      const workerSids = collectWorkerSessionIds(env.coord)
+      const workerSids = collectWorkerSessionIds(env.coord, env.homeDir, host)
       const routerUsage = env.coord.residentRouter.getTokenUsage()
       const totalWorkerTokens = workerProofs.reduce((acc, w) => acc + Number(w.ledgerTokens ?? 0), 0)
       const approvalStalls = ids.reduce((acc, id) => acc + env.coord.domain.store.listAttentions(id).filter(a => a.status === 'pending').length, 0)

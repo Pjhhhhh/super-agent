@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { AgyCliAdapter, buildAgyCliWorkerPrompt } from '../src/adapters/agy-cli.ts'
-import { readAgyTranscriptModelEvidence } from '../src/adapters/agy-transcript.ts'
+import { readAgySessionTreeUsage, readAgyTranscriptModelEvidence } from '../src/adapters/agy-transcript.ts'
 import { CodexAppServerAdapter } from '../src/adapters/codex-app-server.ts'
 import { readCodexRolloutModelEvidence } from '../src/adapters/codex-transcript.ts'
-import { DEFAULT_HOST_ROUTING_SETTINGS, parseTokenUsage, type HostRoutingSettings, type HostWorkerAdapter, type WorkerHandle } from '../src/contracts.ts'
+import { aggregateTokenUsage, DEFAULT_HOST_ROUTING_SETTINGS, parseTokenUsage, type HostRoutingSettings, type HostWorkerAdapter, type WorkerHandle } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
@@ -17,6 +17,7 @@ import { formatModelEvidenceLine } from '../src/model-evidence.ts'
 import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { buildResidentRouterPrompt } from '../src/resident-router.ts'
+import { formatTokenUsage } from '../src/rex-observer.ts'
 
 async function runHookStdin(args: string[], payload: unknown): Promise<string> {
   return await new Promise((resolvePromise, rejectPromise) => {
@@ -339,6 +340,79 @@ test('F7-05: 默认 softTimeoutMs 为 12s 且 Codex Router 提示词包含直达
   })
 })
 
+test('P0-2-subagent-accounting: 归集真实父子转录用量 70,107 并隔离无关会话与分项展示', async () => {
+  await withTempDir(async dir => {
+    const brain = join(dir, 'brain')
+    const parentId = '8fa3ed57-5b34-4d04-89a8-c86baa5f9e12'
+    const childId = '9843e1f7-f18e-4b43-b6de-4426e94dfa52'
+    const otherTicketId = '11111111-1111-4111-8111-111111111111'
+    const routerId = '22222222-2222-4222-8222-222222222222'
+    const writeLines = (sid: string, rows: unknown[]) => {
+      const logDir = join(brain, sid, '.system_generated', 'logs')
+      mkdirSync(logDir, { recursive: true })
+      writeFileSync(join(logDir, 'transcript.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+    }
+    writeLines(parentId, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-22T02:49:54Z', content: 'start' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: '2026-12-22T02:49:54Z', input_tokens: 13220, cache_read_tokens: 0, output_tokens: 422 },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', created_at: '2026-12-22T02:49:59Z', content: `Created the following subagent:\n{\n  "conversationId": "${childId}"\n}` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: '2026-12-22T02:50:00Z', input_tokens: 2948, cache_read_tokens: 11163, output_tokens: 191 },
+      { step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: '2026-12-22T02:50:09Z', input_tokens: 2365, cache_read_tokens: 12235, output_tokens: 184 },
+      { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: '2026-12-22T02:50:14Z', input_tokens: 2589, cache_read_tokens: 12235, output_tokens: 544 },
+      { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: '2026-12-22T02:50:14Z', input_tokens: 2589, cache_read_tokens: 12235, output_tokens: 544 },
+    ])
+    writeLines(childId, [
+      { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', created_at: '2026-12-22T02:50:00Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-22T02:50:00Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=inspect` },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: '2026-12-22T02:50:00Z', input_tokens: 5584, cache_read_tokens: 0, output_tokens: 200 },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: '2026-12-22T02:50:04Z', input_tokens: 2499, cache_read_tokens: 3334, output_tokens: 394 },
+    ])
+    writeLines(otherTicketId, [
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: '2026-12-22T02:50:00Z', input_tokens: 9999, cache_read_tokens: 0, output_tokens: 1 },
+    ])
+    writeLines(routerId, [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-22T02:50:00Z', content: `Created the following subagent:\n{\n  "conversationId": "${otherTicketId}"\n}` },
+      { step_index: 1, source: 'MODEL', type: 'GENERIC', created_at: '2026-12-22T02:50:01Z', content: `Created the following subagent:\n{\n  "conversationId": "${childId}"\n}` },
+    ])
+
+    const tree = readAgySessionTreeUsage({ brainDir: brain, conversationId: parentId, source: 'agy-cli' })
+    assert.ok(tree)
+    assert.equal(tree.totalTokens, 70107)
+    assert.equal(tree.inputTokens, 68172)
+    assert.equal(tree.cachedInputTokens, 38967)
+    assert.equal(tree.outputTokens, 1935)
+    assert.equal(tree.workerTokenUsage?.totalTokens, 58096)
+    assert.equal(tree.subagentTokenUsage?.totalTokens, 12011)
+    assert.deepEqual(tree.subagentSessionIds, [childId])
+
+    const treeAgain = readAgySessionTreeUsage({ brainDir: brain, conversationId: parentId, source: 'agy-cli' })
+    assert.equal(treeAgain?.totalTokens, 70107)
+
+    const routerTree = readAgySessionTreeUsage({ brainDir: brain, conversationId: routerId, source: 'agy-cli' })
+    assert.equal(routerTree, null)
+
+    const otherTree = readAgySessionTreeUsage({ brainDir: brain, conversationId: otherTicketId, source: 'agy-cli' })
+    assert.equal(otherTree?.totalTokens, 10000)
+
+    const agg = aggregateTokenUsage([tree, otherTree])
+    assert.ok(agg)
+    assert.equal(agg.totalTokens, 80107)
+    assert.equal(agg.workerTokenUsage?.totalTokens, 68096)
+    assert.equal(agg.subagentTokenUsage?.totalTokens, 12011)
+    assert.deepEqual(agg.subagentSessionIds, [childId])
+
+    const line = formatModelEvidenceLine({
+      requestedModel: 'gemini-helium-low',
+      confirmedModel: 'gemini-helium-low',
+      runtimeModelConfirmed: true,
+      tokenUsage: tree,
+    })
+    assert.ok(line.includes('Token=70107'))
+    assert.ok(line.includes('[Worker=58096, Subagent=12011]'))
+    assert.ok(formatTokenUsage(tree).includes('[Worker 58096 + Subagent 12011]'))
+    assert.ok(renderPanelHtml().includes('Subagent '))
+  })
+})
+
 test('P0-1: reconcileStartup 恢复已静默退出的 running 工单并保护 paused 与活跃工单', async () => {
   await withTempDir(async dir => {
     const repo = join(dir, 'repo')
@@ -491,8 +565,10 @@ test('P0-2: 三级模型证明区分配置与实际推理且 minTimestamp 过滤
         modelEvidenceSource: 'acp_config_options',
         startedAt: startAt,
       })
-      assert.equal(agyCfgOnly.ok, true)
+      assert.equal(agyCfgOnly.ok, false)
+      assert.equal(agyCfgOnly.unconfirmed, true)
       assert.equal(agyCfgOnly.runtimeVerified, false)
+      assert.match(agyCfgOnly.reason ?? '', /model_unconfirmed/)
 
       const codexCfgOnly = codexAdapter.verifyRuntimeModelEvidence({
         adapter: 'codex-app-server',
@@ -508,8 +584,60 @@ test('P0-2: 三级模型证明区分配置与实际推理且 minTimestamp 过滤
         modelEvidenceSource: 'codex_thread_start',
         startedAt: startAt,
       })
-      assert.equal(codexCfgOnly.ok, true)
+      assert.equal(codexCfgOnly.ok, false)
+      assert.equal(codexCfgOnly.unconfirmed, true)
       assert.equal(codexCfgOnly.runtimeVerified, false)
+      assert.match(codexCfgOnly.reason ?? '', /model_unconfirmed/)
+
+      const repoUnconf = join(dir, 'repo-unconf')
+      mkdirSync(repoUnconf, { recursive: true })
+      const unconfDomain = new Domain({ dbPath: join(dir, 'unconf.sqlite'), settings: makeSettings('gemini-helium-low') })
+      try {
+        const [tUnconf] = unconfDomain.submit({
+          opId: 'p02-unconf-sub',
+          workspace: repoUnconf,
+          channel: { surface: 'agy-cli', clientSessionId: 'u-unconf' },
+          message: 'config only must block',
+          tasks: [{ title: 'unconf', instructions: 'go', mode: 'live_read', role: 'worker', model: 'gemini-helium-low', modelLocked: true }],
+        })
+        const mockCfgOnlyAdapter: HostWorkerAdapter = {
+          adapter: 'agy-cli',
+          async startAssignment(ctx) {
+            return {
+              adapter: 'agy-cli',
+              assignmentId: ctx.assignmentId,
+              generation: ctx.generation,
+              hostSessionId: sid,
+              hostTurnId: 't-unconf',
+              pgid: 1,
+              requestedModel: 'gemini-helium-low',
+              confirmedModel: 'gemini-helium-low',
+              modelConfirmed: true,
+              modelEvidenceSource: 'acp_config_options',
+            }
+          },
+          async deliverInput(_h, b) { return { attemptId: b[0]?.attemptId ?? 'a', accepted: true, hostTurnId: 't' } },
+          async requestStop() {},
+          async confirmQuiescence() { return { quiescent: true, unknown: false, reason: 'done' } },
+          verifyRuntimeModelEvidence: h => agyAdapter.verifyRuntimeModelEvidence({ ...h, startedAt: startAt }),
+        }
+        await unconfDomain.dispatchLaunches({ 'agy-cli': mockCfgOnlyAdapter })
+        const launched = unconfDomain.get(tUnconf!.id)!
+        const blocked = await unconfDomain.verifyAndComplete(tUnconf!.id, {
+          assignmentId: launched.assignmentId!,
+          generation: launched.generation,
+          requirementsVersion: launched.requirementsVersion,
+          summary: 'done without runtime proof',
+          accepted: true,
+        }, { 'agy-cli': mockCfgOnlyAdapter })
+        assert.equal(blocked.status, 'failed')
+        assert.equal(blocked.generation, 1)
+        assert.equal(blocked.runtimeModelConfirmed, false)
+        assert.equal(blocked.modelUnconfirmed, true)
+        assert.match(blocked.waitReason ?? '', /model_unconfirmed/)
+      } finally {
+        unconfDomain.close()
+      }
 
       writeFileSync(
         join(agyLogDir, 'transcript.jsonl'),

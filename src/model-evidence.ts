@@ -286,6 +286,8 @@ export function formatModelEvidenceLine(info: {
     readonly inputTokens: number
     readonly cachedInputTokens: number
     readonly outputTokens: number
+    readonly workerTokenUsage?: { readonly totalTokens: number } | null
+    readonly subagentTokenUsage?: { readonly totalTokens: number } | null
   } | null
 }): string {
   const reqModel = info.requestedModel ?? 'default'
@@ -301,7 +303,11 @@ export function formatModelEvidenceLine(info: {
   const parts = [`模型=${actualModel}(要求=${reqModel}, 验证=${statusLabel}${effort ? `, 档位=${effort}` : ''})`]
   if (info.tokenUsage) {
     const uncached = Math.max(0, info.tokenUsage.inputTokens - info.tokenUsage.cachedInputTokens)
-    parts.push(`Token=${info.tokenUsage.totalTokens}(输入=${uncached}, 缓存=${info.tokenUsage.cachedInputTokens}, 输出=${info.tokenUsage.outputTokens})`)
+    const subTotal = info.tokenUsage.subagentTokenUsage?.totalTokens ?? 0
+    const splitSuffix = subTotal > 0
+      ? ` [Worker=${info.tokenUsage.workerTokenUsage?.totalTokens ?? Math.max(0, info.tokenUsage.totalTokens - subTotal)}, Subagent=${subTotal}]`
+      : ''
+    parts.push(`Token=${info.tokenUsage.totalTokens}(输入=${uncached}, 缓存=${info.tokenUsage.cachedInputTokens}, 输出=${info.tokenUsage.outputTokens})${splitSuffix}`)
   }
   return parts.join(' | ')
 }

@@ -676,6 +676,15 @@ export interface RouterSessionView {
   readonly updatedAt: string
 }
 
+export interface TokenUsageBreakdown {
+  readonly totalTokens: number
+  readonly inputTokens: number
+  readonly cachedInputTokens: number
+  readonly cacheWriteInputTokens: number
+  readonly outputTokens: number
+  readonly reasoningOutputTokens: number
+}
+
 export interface TokenUsageSummary {
   readonly totalTokens: number
   readonly inputTokens: number
@@ -685,6 +694,9 @@ export interface TokenUsageSummary {
   readonly reasoningOutputTokens: number
   readonly modelContextWindow?: number | null
   readonly costUsd?: number | null
+  readonly workerTokenUsage?: TokenUsageBreakdown | null
+  readonly subagentTokenUsage?: TokenUsageBreakdown | null
+  readonly subagentSessionIds?: readonly string[]
   readonly source: TokenUsageSource
   readonly updatedAt: string
 }
@@ -1103,6 +1115,8 @@ export function isSameTokenUsage(
     && a.cacheWriteInputTokens === b.cacheWriteInputTokens
     && a.outputTokens === b.outputTokens
     && a.reasoningOutputTokens === b.reasoningOutputTokens
+    && (a.workerTokenUsage?.totalTokens ?? 0) === (b.workerTokenUsage?.totalTokens ?? 0)
+    && (a.subagentTokenUsage?.totalTokens ?? 0) === (b.subagentTokenUsage?.totalTokens ?? 0)
     && (a.costUsd ?? null) === (b.costUsd ?? null)
   )
 }
@@ -1124,6 +1138,20 @@ export function aggregateTokenUsage(
   let modelContextWindow: number | null | undefined = undefined
   let costSum = 0
   let allHaveCost = true
+  let hasSubagent = false
+  let wTotal = 0
+  let wInput = 0
+  let wCached = 0
+  let wCacheWrite = 0
+  let wOutput = 0
+  let wReasoning = 0
+  let sTotal = 0
+  let sInput = 0
+  let sCached = 0
+  let sCacheWrite = 0
+  let sOutput = 0
+  let sReasoning = 0
+  const subagentIdSet = new Set<string>()
 
   for (const item of valid) {
     totalTokens += item.totalTokens
@@ -1132,6 +1160,32 @@ export function aggregateTokenUsage(
     cacheWriteInputTokens += item.cacheWriteInputTokens
     outputTokens += item.outputTokens
     reasoningOutputTokens += item.reasoningOutputTokens
+    if (item.subagentTokenUsage && item.subagentTokenUsage.totalTokens > 0) {
+      hasSubagent = true
+      const w = item.workerTokenUsage
+      wTotal += w?.totalTokens ?? Math.max(0, item.totalTokens - item.subagentTokenUsage.totalTokens)
+      wInput += w?.inputTokens ?? Math.max(0, item.inputTokens - item.subagentTokenUsage.inputTokens)
+      wCached += w?.cachedInputTokens ?? Math.max(0, item.cachedInputTokens - item.subagentTokenUsage.cachedInputTokens)
+      wCacheWrite += w?.cacheWriteInputTokens ?? Math.max(0, item.cacheWriteInputTokens - item.subagentTokenUsage.cacheWriteInputTokens)
+      wOutput += w?.outputTokens ?? Math.max(0, item.outputTokens - item.subagentTokenUsage.outputTokens)
+      wReasoning += w?.reasoningOutputTokens ?? Math.max(0, item.reasoningOutputTokens - item.subagentTokenUsage.reasoningOutputTokens)
+      sTotal += item.subagentTokenUsage.totalTokens
+      sInput += item.subagentTokenUsage.inputTokens
+      sCached += item.subagentTokenUsage.cachedInputTokens
+      sCacheWrite += item.subagentTokenUsage.cacheWriteInputTokens
+      sOutput += item.subagentTokenUsage.outputTokens
+      sReasoning += item.subagentTokenUsage.reasoningOutputTokens
+      for (const sid of item.subagentSessionIds ?? []) {
+        if (sid) subagentIdSet.add(sid)
+      }
+    } else {
+      wTotal += item.totalTokens
+      wInput += item.inputTokens
+      wCached += item.cachedInputTokens
+      wCacheWrite += item.cacheWriteInputTokens
+      wOutput += item.outputTokens
+      wReasoning += item.reasoningOutputTokens
+    }
     if (item.updatedAt > updatedAt) updatedAt = item.updatedAt
     if (typeof item.modelContextWindow === 'number' && item.modelContextWindow > 0) {
       modelContextWindow = Math.max(modelContextWindow ?? 0, item.modelContextWindow)
@@ -1152,6 +1206,27 @@ export function aggregateTokenUsage(
     reasoningOutputTokens,
     ...(modelContextWindow !== undefined ? { modelContextWindow } : {}),
     ...(allHaveCost ? { costUsd: Number(costSum.toFixed(6)) } : {}),
+    ...(hasSubagent
+      ? {
+          workerTokenUsage: {
+            totalTokens: wTotal,
+            inputTokens: wInput,
+            cachedInputTokens: wCached,
+            cacheWriteInputTokens: wCacheWrite,
+            outputTokens: wOutput,
+            reasoningOutputTokens: wReasoning,
+          },
+          subagentTokenUsage: {
+            totalTokens: sTotal,
+            inputTokens: sInput,
+            cachedInputTokens: sCached,
+            cacheWriteInputTokens: sCacheWrite,
+            outputTokens: sOutput,
+            reasoningOutputTokens: sReasoning,
+          },
+          subagentSessionIds: [...subagentIdSet],
+        }
+      : {}),
     source: 'aggregated',
     updatedAt,
   }

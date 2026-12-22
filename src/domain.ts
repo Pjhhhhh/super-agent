@@ -6241,6 +6241,7 @@ export class Domain {
       const modelKey = `${handle.assignmentId}:${handle.generation}`
       const modelMeta = this.store.getDoc<{
         specifiedModel?: string | null
+        specifiedReasoningEffort?: ReasoningEffort | null
         requestedModel?: string | null
         selectedModel?: string | null
         resolvedModelId?: string | null
@@ -6260,7 +6261,9 @@ export class Domain {
       const ticketMeta = getTicketMeta(this.store, stillVerifying.id)
       const isLocked = modelMeta?.modelLocked === true || ticketMeta.modelLocked === true
       const effectiveReqModel = modelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? modelMeta?.requestedModel ?? modelMeta?.selectedModel ?? null
-      if (effectiveReqModel && typeof adapter?.verifyRuntimeModelEvidence === 'function') {
+      const explicitReqEffort = modelMeta?.specifiedReasoningEffort ?? ticketMeta.specifiedReasoningEffort ?? null
+      const effectiveReqEffort = explicitReqEffort ?? (effectiveReqModel ? (modelMeta?.requestedReasoningEffort ?? null) : null)
+      if ((effectiveReqModel || explicitReqEffort) && typeof adapter?.verifyRuntimeModelEvidence === 'function') {
         const runtimeCheck = adapter.verifyRuntimeModelEvidence({
           adapter: handle.adapter,
           assignmentId: handle.assignmentId,
@@ -6274,30 +6277,31 @@ export class Domain {
           modelMismatch: modelMeta?.modelMismatch,
           modelEvidenceSource: modelMeta?.modelEvidenceSource ?? null,
           modelEvidenceAt: modelMeta?.modelEvidenceAt ?? null,
-          requestedReasoningEffort: modelMeta?.requestedReasoningEffort ?? null,
+          requestedReasoningEffort: effectiveReqEffort,
           confirmedReasoningEffort: modelMeta?.confirmedReasoningEffort ?? null,
           reasoningConfirmed: modelMeta?.reasoningConfirmed,
           reasoningMismatch: modelMeta?.reasoningMismatch,
           startedAt: handle.startedAt,
         })
+        const runtimeVerified = runtimeCheck.runtimeVerified === true
         this.store.saveDoc('assignment_model', modelKey, {
           ...(modelMeta ?? {}),
           confirmedModel: runtimeCheck.confirmedModel ?? modelMeta?.confirmedModel ?? null,
-          modelConfirmed: runtimeCheck.ok && !runtimeCheck.unconfirmed && !runtimeCheck.mismatch,
+          modelConfirmed: runtimeVerified ? true : (runtimeCheck.mismatch ? false : modelMeta?.modelConfirmed === true),
           modelMismatch: runtimeCheck.mismatch,
           modelUnconfirmed: runtimeCheck.unconfirmed,
-          runtimeModelConfirmed: runtimeCheck.runtimeVerified === true,
-          runtimeConfirmedModel: runtimeCheck.runtimeVerified === true ? (runtimeCheck.confirmedModel ?? null) : null,
+          runtimeModelConfirmed: runtimeVerified,
+          runtimeConfirmedModel: runtimeVerified ? (runtimeCheck.confirmedModel ?? null) : null,
           ...(runtimeCheck.evidenceSource ? { modelEvidenceSource: runtimeCheck.evidenceSource } : {}),
           ...(runtimeCheck.evidenceAt ? { modelEvidenceAt: runtimeCheck.evidenceAt } : {}),
           ...(runtimeCheck.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: runtimeCheck.confirmedReasoningEffort } : {}),
           ...(runtimeCheck.reasoningConfirmed !== undefined ? { reasoningConfirmed: runtimeCheck.reasoningConfirmed } : {}),
           ...(runtimeCheck.reasoningMismatch !== undefined ? { reasoningMismatch: runtimeCheck.reasoningMismatch } : {}),
         })
-        if (!runtimeCheck.ok) {
+        if (!runtimeCheck.ok || !runtimeVerified) {
           return this.fail(
             stillVerifying.id,
-            runtimeCheck.reason ?? `model_unconfirmed: 无法证明实际模型（要求 ${effectiveReqModel}）`,
+            runtimeCheck.reason ?? `model_unconfirmed: 缺少本次执行的实际推理证据（要求 ${effectiveReqModel ?? 'default'}/${effectiveReqEffort ?? 'default'}）`,
             handle.assignmentId,
             handle.generation,
           )

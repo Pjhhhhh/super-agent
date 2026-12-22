@@ -2160,24 +2160,10 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         runtimeVerified: true,
       }
     }
-    if ((!requestedModel || handle.modelConfirmed === true) && (!requestedEffort || handle.reasoningConfirmed === true)) {
-      return {
-        ok: true,
-        mismatch: false,
-        unconfirmed: false,
-        confirmedModel: handle.confirmedModel ?? null,
-        confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
-        reasoningConfirmed: handle.reasoningConfirmed,
-        reasoningMismatch: handle.reasoningMismatch,
-        evidenceSource: handle.modelEvidenceSource ?? null,
-        evidenceAt: handle.modelEvidenceAt ?? null,
-        runtimeVerified: false,
-      }
-    }
     return {
       ok: false,
       mismatch: handle.modelMismatch === true,
-      unconfirmed: true,
+      unconfirmed: handle.modelMismatch !== true,
       confirmedModel: handle.confirmedModel ?? null,
       confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
       reasoningConfirmed: handle.reasoningConfirmed,
@@ -2185,7 +2171,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       evidenceSource: handle.modelEvidenceSource ?? null,
       evidenceAt: handle.modelEvidenceAt ?? null,
       runtimeVerified: false,
-      reason: `model_unconfirmed: 缺少 Codex 实际模型或推理档位证明（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}）`,
+      reason: `model_unconfirmed: 缺少本次执行的 Codex 实际推理记录（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}）`,
     }
   }
 

@@ -787,7 +787,14 @@ const PANEL_SCRIPT = String.raw`
     const parts = ['new in ' + uncached, 'cached ' + usage.cachedInputTokens + ' (' + hitRate + '%)', 'out ' + usage.outputTokens];
     if (usage.reasoningOutputTokens > 0) parts.push('reason ' + usage.reasoningOutputTokens);
     const cost = typeof usage.costUsd === 'number' ? ' · $' + Number(usage.costUsd).toFixed(4) : '';
-    return usage.totalTokens + ' tok (' + parts.join(' / ') + ')' + cost;
+    const subTotal = usage.subagentTokenUsage && Number(usage.subagentTokenUsage.totalTokens || 0) > 0
+      ? Number(usage.subagentTokenUsage.totalTokens)
+      : 0;
+    const workerTotal = usage.workerTokenUsage && typeof usage.workerTokenUsage.totalTokens === 'number'
+      ? Number(usage.workerTokenUsage.totalTokens)
+      : Math.max(0, Number(usage.totalTokens || 0) - subTotal);
+    const splitSuffix = subTotal > 0 ? ' [Worker ' + workerTotal + ' + Subagent ' + subTotal + ']' : '';
+    return usage.totalTokens + ' tok (' + parts.join(' / ') + ')' + splitSuffix + cost;
   }
 
   function nowClock() {
