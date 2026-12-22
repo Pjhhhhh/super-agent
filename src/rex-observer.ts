@@ -96,7 +96,12 @@ export function formatTokenUsage(usage: TokenUsageSummary | null | undefined): s
 export function buildTakeoverCommand(poolKey: PoolKey, threadId: string | null | undefined): string | null {
   if (!threadId) return null
   try {
-    return poolKey === 'codex-cli' ? buildCodexResumeCommand(threadId) : buildAgyCliResumeCommand(threadId)
+    if (poolKey === 'codex-cli') return buildCodexResumeCommand(threadId)
+    if (poolKey === 'agy-cli') {
+      const agyCmd = buildAgyCliResumeCommand(threadId)
+      return agyCmd ? `super-agent takeover ${threadId}` : null
+    }
+    return buildAgyCliResumeCommand(threadId)
   } catch {
     return null
   }

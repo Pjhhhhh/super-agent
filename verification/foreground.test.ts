@@ -147,7 +147,7 @@ test('Codex Hook 只将独立明确的停单指令交给 Coordinator，原路由
   }
   await hook('如果取消 T-01 会怎样')
   assert.equal(domain.get('T-01')?.status, 'running')
-  assert.match(await hook('取消 T-01'), /操作编号/)
+  assert.match(await hook('取消 T-01'), /已提交控制/)
   assert.ok(['cancel_requested', 'cancelled'].includes(domain.get('T-01')!.status))
 })
 

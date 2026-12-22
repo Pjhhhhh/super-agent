@@ -101,8 +101,8 @@ function parseRoleOrchestrator(raw: unknown, model: string | null, scope: string
   const obj = asRecord(raw)
   if (!obj) throw new Error(`配置文件 ${scope}.orchestrator 必须为对象`)
   assertAllowedKeys(obj, ALLOWED_ORCHESTRATOR_KEYS, `${scope}.orchestrator`, '允许字段: source, planner, executor')
-  if (obj.source !== 'agy-app' && obj.source !== 'explicit') {
-    throw new Error(`配置文件 ${scope}.orchestrator.source 无效: ${String(obj.source)}（仅支持 agy-app | explicit）`)
+  if (obj.source !== 'agy-app' && obj.source !== 'agy-cli' && obj.source !== 'explicit') {
+    throw new Error(`配置文件 ${scope}.orchestrator.source 无效: ${String(obj.source)}（仅支持 agy-app | agy-cli | explicit）`)
   }
   if (model && !isAgyOrchestratorModel(model)) {
     throw new Error(`配置文件 ${scope}.orchestrator 仅适用于 Orchestrator 模型，当前 model 为 ${model}`)
@@ -117,11 +117,11 @@ function parseRoleOrchestrator(raw: unknown, model: string | null, scope: string
   }
   const planner = typeof obj.planner === 'string' && obj.planner.trim() ? obj.planner.trim() : null
   const executor = typeof obj.executor === 'string' && obj.executor.trim() ? obj.executor.trim() : null
-  if (obj.source === 'agy-app') {
+  if (obj.source === 'agy-app' || obj.source === 'agy-cli') {
     if (planner !== null || executor !== null) {
-      throw new Error(`配置文件 ${scope}.orchestrator.source 为 agy-app 时禁止同时指定 planner/executor（请改用 source: "explicit"）`)
+      throw new Error(`配置文件 ${scope}.orchestrator.source 为 ${obj.source} 时禁止同时指定 planner/executor（请改用 source: "explicit"）`)
     }
-    return { source: 'agy-app' }
+    return { source: obj.source }
   }
   if (planner === null && executor === null) {
     throw new Error(`配置文件 ${scope}.orchestrator.source 为 explicit 时至少需指定 planner 或 executor`)
@@ -139,12 +139,29 @@ export function defaultAgyAppConfigPath(): string {
   return join(homedir(), '.gemini', 'config', 'config.json')
 }
 
-function defaultAgyAppPlannerForModel(model?: string | null): string {
-  const norm = model ? normalizeModelToken(model) : ''
-  if (norm === 'gemini-pro-orchestrator' || norm.includes('carbon')) {
-    return 'gemini-4-carbon-high'
+export function defaultAgyCliSettingsPath(): string {
+  const override = process.env.SUPER_AGENT_AGY_CLI_SETTINGS_PATH?.trim()
+  if (override) return resolve(override)
+  return join(homedir(), '.gemini', 'antigravity-cli', 'settings.json')
+}
+
+const KNOWN_AGY_MODEL_ENUM_MAP: Readonly<Record<string, string>> = {
+  MODEL_PLACEHOLDER_M537: 'gemini-pro-orchestrator-neon',
+}
+
+function mapAgyConfigModelValue(raw: string): {
+  readonly model: string | null
+  readonly unmappedEnum: string | null
+} {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed === 'MODEL_UNSPECIFIED') {
+    return { model: null, unmappedEnum: null }
   }
-  return 'gemini-4-neon-high'
+  if (trimmed.startsWith('MODEL_')) {
+    const mapped = KNOWN_AGY_MODEL_ENUM_MAP[trimmed]
+    return mapped ? { model: mapped, unmappedEnum: null } : { model: null, unmappedEnum: trimmed }
+  }
+  return { model: trimmed, unmappedEnum: null }
 }
 
 export function readAgyAppOrchestratorSettings(options?: {
@@ -162,6 +179,7 @@ export function readAgyAppOrchestratorSettings(options?: {
       executor: null,
       plannerSource: 'unset',
       executorSource: 'unset',
+      failed: true,
       warning: `无法读取 AGY App 配置文件 ${configFile}（文件不存在）`,
     }
   }
@@ -176,6 +194,7 @@ export function readAgyAppOrchestratorSettings(options?: {
       executor: null,
       plannerSource: 'unset',
       executorSource: 'unset',
+      failed: true,
       warning: `无法解析 AGY App 配置文件 ${configFile}: ${error instanceof Error ? error.message : String(error)}`,
     }
   }
@@ -187,6 +206,7 @@ export function readAgyAppOrchestratorSettings(options?: {
       executor: null,
       plannerSource: 'unset',
       executorSource: 'unset',
+      failed: true,
       warning: `AGY App 配置文件 ${configFile} 格式无效`,
     }
   }
@@ -197,27 +217,88 @@ export function readAgyAppOrchestratorSettings(options?: {
   const rawExecutor = typeof userSettings.orchestratorExecutorModel === 'string'
     ? userSettings.orchestratorExecutorModel.trim()
     : ''
-  const hasExplicitPlanner = rawPlanner.length > 0 && rawPlanner !== 'MODEL_UNSPECIFIED'
-  const hasExplicitExecutor = rawExecutor.length > 0 && rawExecutor !== 'MODEL_UNSPECIFIED'
+  const mappedPlanner = mapAgyConfigModelValue(rawPlanner)
+  const mappedExecutor = mapAgyConfigModelValue(rawExecutor)
+  const warnings: string[] = []
+  if (mappedPlanner.unmappedEnum) {
+    warnings.push(`AGY App orchestratorModel 枚举 ${mappedPlanner.unmappedEnum} 暂未映射为已知 modelId`)
+  }
+  if (mappedExecutor.unmappedEnum) {
+    warnings.push(`AGY App orchestratorExecutorModel 枚举 ${mappedExecutor.unmappedEnum} 暂未映射为已知 modelId`)
+  }
   return {
     source: 'agy-app',
     configFile,
-    planner: hasExplicitPlanner ? rawPlanner : defaultAgyAppPlannerForModel(options?.model),
-    executor: hasExplicitExecutor ? rawExecutor : 'gemini-helium-high',
-    plannerSource: hasExplicitPlanner ? 'agy-app-setting' : 'agy-app-default',
-    executorSource: hasExplicitExecutor ? 'agy-app-setting' : 'agy-app-default',
+    planner: mappedPlanner.model,
+    executor: mappedExecutor.model,
+    plannerSource: mappedPlanner.model ? 'agy-app-setting' : 'agy-app-unspecified',
+    executorSource: mappedExecutor.model ? 'agy-app-setting' : 'agy-app-unspecified',
+    ...(mappedPlanner.unmappedEnum ? { unmappedPlannerEnum: mappedPlanner.unmappedEnum } : {}),
+    ...(mappedExecutor.unmappedEnum ? { unmappedExecutorEnum: mappedExecutor.unmappedEnum } : {}),
+    ...(warnings.length > 0 ? { warning: warnings.join('；') } : {}),
+  }
+}
+
+export function readAgyCliOrchestratorSettings(options?: {
+  readonly settingsPath?: string
+}): ResolvedOrchestratorSnapshot {
+  const configFile = options?.settingsPath?.trim()
+    ? resolve(options.settingsPath.trim())
+    : defaultAgyCliSettingsPath()
+  if (!existsSync(configFile)) {
+    return {
+      source: 'agy-cli',
+      configFile,
+      planner: null,
+      executor: null,
+      plannerSource: 'unset',
+      executorSource: 'unset',
+      failed: true,
+      warning: `无法读取 AGY CLI 配置文件 ${configFile}（文件不存在）`,
+    }
+  }
+  let parsed: Record<string, unknown> | undefined
+  try {
+    parsed = asRecord(JSON.parse(readFileSync(configFile, 'utf8')))
+  } catch (error) {
+    return {
+      source: 'agy-cli',
+      configFile,
+      planner: null,
+      executor: null,
+      plannerSource: 'unset',
+      executorSource: 'unset',
+      failed: true,
+      warning: `无法解析 AGY CLI 配置文件 ${configFile}: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const orch = asRecord(parsed?.orchestrator)
+  const planner = typeof orch?.planner === 'string' && orch.planner.trim() ? orch.planner.trim() : null
+  const executor = typeof orch?.executor === 'string' && orch.executor.trim() ? orch.executor.trim() : null
+  return {
+    source: 'agy-cli',
+    configFile,
+    planner,
+    executor,
+    plannerSource: planner ? 'agy-cli-setting' : 'unset',
+    executorSource: executor ? 'agy-cli-setting' : 'unset',
   }
 }
 
 export function resolveOrchestratorSnapshot(
   roleModel: RoleModel,
-  options?: { readonly agyAppConfigPath?: string },
+  options?: { readonly agyAppConfigPath?: string; readonly agyCliSettingsPath?: string },
 ): ResolvedOrchestratorSnapshot | null {
   if (!roleModel.orchestrator) return null
   if (roleModel.orchestrator.source === 'agy-app') {
     return readAgyAppOrchestratorSettings({
       configPath: options?.agyAppConfigPath,
       model: roleModel.model,
+    })
+  }
+  if (roleModel.orchestrator.source === 'agy-cli') {
+    return readAgyCliOrchestratorSettings({
+      settingsPath: options?.agyCliSettingsPath,
     })
   }
   const planner = roleModel.orchestrator.planner?.trim() || null

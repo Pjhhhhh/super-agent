@@ -219,17 +219,49 @@ async function forwardLine(rawLine) {
     inFlight.set(rpc.id, controller)
   }
   try {
-    let target = readDaemonTarget(homeDir)
+    const retryDelaysMs = [200, 500, 1000]
+    const isTransientRestartError = err => {
+      if (!err) return false
+      if (err.name === 'AbortError') return false
+      const msg = String(err.message || err)
+      const code = err.code || err.cause?.code || ''
+      return code === 'ECONNREFUSED'
+        || code === 'ENOENT'
+        || code === 'ECONNRESET'
+        || /ECONNREFUSED|ENOENT|ECONNRESET|daemon\.json|fetch failed|未运行/i.test(msg)
+    }
+    const readTargetWithRetry = async () => {
+      let lastErr
+      for (let i = 0; i <= retryDelaysMs.length; i++) {
+        try {
+          return readDaemonTarget(homeDir)
+        } catch (err) {
+          lastErr = err
+          if (i >= retryDelaysMs.length || !isTransientRestartError(err) || closing) throw err
+          await new Promise(r => setTimeout(r, retryDelaysMs[i]))
+        }
+      }
+      throw lastErr
+    }
+    let target = await readTargetWithRetry()
     if (rpc.method === 'initialize') {
       lastInitParams = rpc.params ?? {}
       let text
-      try {
-        text = await openSession(target, rpc, true)
-      } catch (err) {
-        invalidateDaemonTargetCache()
-        target = readDaemonTarget(homeDir)
-        text = await openSession(target, rpc, true)
+      let lastErr
+      for (let i = 0; i <= retryDelaysMs.length; i++) {
+        try {
+          text = await openSession(target, rpc, true)
+          lastErr = null
+          break
+        } catch (err) {
+          lastErr = err
+          if (i >= retryDelaysMs.length || !isTransientRestartError(err) || closing) break
+          invalidateDaemonTargetCache()
+          await new Promise(r => setTimeout(r, retryDelaysMs[i]))
+          try { target = await readTargetWithRetry() } catch (readErr) { lastErr = readErr; break }
+        }
       }
+      if (lastErr) throw lastErr
       if (hasId && !closing) {
         const normalized = text && text.trim()
           ? JSON.stringify(JSON.parse(text))
@@ -239,17 +271,25 @@ async function forwardLine(rawLine) {
       return
     }
     let res
-    try {
-      res = await sendRpcWithReconnect(target, rpc, controller.signal)
-    } catch (err) {
-      if (err && err.name === 'AbortError') throw err
-      invalidateDaemonTargetCache()
-      target = readDaemonTarget(homeDir)
-      res = await sendRpcWithReconnect(target, rpc, controller.signal)
+    let lastSendErr
+    for (let i = 0; i <= retryDelaysMs.length; i++) {
+      try {
+        res = await sendRpcWithReconnect(target, rpc, controller.signal)
+        lastSendErr = null
+        break
+      } catch (err) {
+        lastSendErr = err
+        if (err && err.name === 'AbortError') throw err
+        if (i >= retryDelaysMs.length || !isTransientRestartError(err) || closing) break
+        invalidateDaemonTargetCache()
+        await new Promise(r => setTimeout(r, retryDelaysMs[i]))
+        try { target = await readTargetWithRetry() } catch (readErr) { lastSendErr = readErr; break }
+      }
     }
+    if (lastSendErr) throw lastSendErr
     if (res.status === 401) {
       invalidateDaemonTargetCache()
-      target = readDaemonTarget(homeDir)
+      target = await readTargetWithRetry()
       res = await sendRpcWithReconnect(target, rpc, controller.signal)
     }
     const text = await res.text()

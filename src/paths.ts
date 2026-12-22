@@ -1,7 +1,7 @@
 /** @author Pjh */
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -143,7 +143,118 @@ export function ensureIsolatedAgyGeminiDir(homeDir: string): string {
     writeFileSync(mcpConfigPath, expected, { mode: 0o600 })
     chmodSync(mcpConfigPath, 0o600)
   }
+  sanitizeIsolatedAgyConfigJson(join(configDir, 'config.json'))
   return geminiDir
+}
+
+function sanitizeIsolatedAgyConfigJson(configPath: string): void {
+  if (!existsSync(configPath)) return
+  const prevConfig = readJsonRecordSafe(configPath)
+  const prevUserSettings = typeof prevConfig.userSettings === 'object' && prevConfig.userSettings !== null && !Array.isArray(prevConfig.userSettings)
+    ? (prevConfig.userSettings as Record<string, unknown>)
+    : null
+  if (!prevUserSettings) return
+  let changed = false
+  const nextUserSettings: Record<string, unknown> = { ...prevUserSettings }
+  for (const field of ['orchestratorModel', 'orchestratorExecutorModel'] as const) {
+    const val = nextUserSettings[field]
+    if (typeof val === 'string' && val.trim() && !val.trim().startsWith('MODEL_')) {
+      nextUserSettings[field] = 'MODEL_UNSPECIFIED'
+      changed = true
+    }
+  }
+  if (changed) {
+    writeJsonAtomic600(configPath, {
+      ...prevConfig,
+      userSettings: nextUserSettings,
+    })
+  }
+}
+
+export function ensureIsolatedAgyWorkerGeminiDir(
+  homeDir: string,
+  assignmentId: string,
+  generation: number,
+  orchestrator: ResolvedOrchestratorSnapshot | null,
+): string {
+  const sharedGeminiDir = ensureIsolatedAgyGeminiDir(homeDir)
+  const sharedBrainDir = join(sharedGeminiDir, 'antigravity-cli', 'brain')
+  mkdirSync(sharedBrainDir, { recursive: true, mode: 0o700 })
+  const safeId = assignmentId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'worker'
+  const safeGen = Number.isSafeInteger(generation) && generation >= 0 ? generation : 0
+  const workerGeminiDir = join(resolve(homeDir), 'agy-gemini-workers', `${safeId}-g${safeGen}`)
+  const workerConfigDir = join(workerGeminiDir, 'config')
+  const workerCliDir = join(workerGeminiDir, 'antigravity-cli')
+  mkdirSync(workerConfigDir, { recursive: true, mode: 0o700 })
+  mkdirSync(workerCliDir, { recursive: true, mode: 0o700 })
+  const mcpConfigPath = join(workerConfigDir, 'mcp_config.json')
+  const expectedMcp = '{"mcpServers":{}}\n'
+  let needsMcpWrite = true
+  try {
+    needsMcpWrite = readFileSync(mcpConfigPath, 'utf8') !== expectedMcp
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (needsMcpWrite) {
+    writeFileSync(mcpConfigPath, expectedMcp, { mode: 0o600 })
+    chmodSync(mcpConfigPath, 0o600)
+  }
+  const workerBrainLink = join(workerCliDir, 'brain')
+  let linkReady = false
+  try {
+    const stat = lstatSync(workerBrainLink)
+    if (stat.isSymbolicLink()) {
+      if (canonicalPath(workerBrainLink) === canonicalPath(sharedBrainDir)) {
+        linkReady = true
+      } else {
+        unlinkSync(workerBrainLink)
+      }
+    } else {
+      linkReady = true
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (!linkReady) {
+    symlinkSync(sharedBrainDir, workerBrainLink, 'dir')
+  }
+  syncIsolatedAgyOrchestratorSettings(workerGeminiDir, orchestrator)
+  return workerGeminiDir
+}
+
+export function ensureIsolatedAgyWatchdogHome(homeDir: string): {
+  readonly isolatedHome: string
+  readonly brainDir: string
+} {
+  const isolatedHome = join(resolve(homeDir), 'agy-watchdog-home')
+  const geminiDir = join(isolatedHome, '.gemini')
+  const cliDir = join(geminiDir, 'antigravity-cli')
+  const configDir = join(geminiDir, 'config')
+  const brainDir = join(cliDir, 'brain')
+  mkdirSync(cliDir, { recursive: true, mode: 0o700 })
+  mkdirSync(configDir, { recursive: true, mode: 0o700 })
+  mkdirSync(brainDir, { recursive: true, mode: 0o700 })
+  writeJsonAtomic600(join(configDir, 'mcp_config.json'), { mcpServers: {} })
+  writeJsonAtomic600(join(configDir, 'hooks.json'), {})
+  const hostToken = join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  const targetToken = join(cliDir, 'antigravity-oauth-token')
+  if (existsSync(hostToken)) {
+    let tokenReady = false
+    try {
+      const stat = lstatSync(targetToken)
+      if (stat.isSymbolicLink() && canonicalPath(targetToken) === canonicalPath(hostToken)) {
+        tokenReady = true
+      } else {
+        unlinkSync(targetToken)
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    if (!tokenReady) {
+      symlinkSync(hostToken, targetToken)
+    }
+  }
+  return { isolatedHome, brainDir }
 }
 
 function readJsonRecordSafe(filePath: string): Record<string, unknown> {
@@ -186,8 +297,10 @@ export function syncIsolatedAgyOrchestratorSettings(
   const configPath = join(configDir, 'config.json')
   const prevSettings = readJsonRecordSafe(settingsPath)
   const nextSettings: Record<string, unknown> = { ...prevSettings }
-  const planner = orchestrator?.planner?.trim() || ''
-  const executor = orchestrator?.executor?.trim() || ''
+  const rawPlanner = orchestrator?.planner?.trim() || ''
+  const rawExecutor = orchestrator?.executor?.trim() || ''
+  const planner = rawPlanner && !rawPlanner.startsWith('MODEL_') ? rawPlanner : ''
+  const executor = rawExecutor && !rawExecutor.startsWith('MODEL_') ? rawExecutor : ''
   if (orchestrator && (planner || executor)) {
     nextSettings.orchestrator = { planner, executor }
     writeJsonAtomic600(settingsPath, nextSettings)
@@ -195,26 +308,7 @@ export function syncIsolatedAgyOrchestratorSettings(
     delete nextSettings.orchestrator
     writeJsonAtomic600(settingsPath, nextSettings)
   }
-  const prevConfig = readJsonRecordSafe(configPath)
-  const prevUserSettings = typeof prevConfig.userSettings === 'object' && prevConfig.userSettings !== null && !Array.isArray(prevConfig.userSettings)
-    ? (prevConfig.userSettings as Record<string, unknown>)
-    : {}
-  const targetPlannerModel = planner || 'MODEL_UNSPECIFIED'
-  const targetExecutorModel = executor || 'MODEL_UNSPECIFIED'
-  if (
-    prevUserSettings.orchestratorModel !== targetPlannerModel
-    || prevUserSettings.orchestratorExecutorModel !== targetExecutorModel
-  ) {
-    const nextConfig: Record<string, unknown> = {
-      ...prevConfig,
-      userSettings: {
-        ...prevUserSettings,
-        orchestratorModel: targetPlannerModel,
-        orchestratorExecutorModel: targetExecutorModel,
-      },
-    }
-    writeJsonAtomic600(configPath, nextConfig)
-  }
+  sanitizeIsolatedAgyConfigJson(configPath)
 }
 
 export function normalizeLoopbackLsBaseUrl(rawAddress: string): string {

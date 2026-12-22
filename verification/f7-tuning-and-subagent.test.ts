@@ -316,7 +316,7 @@ rl.on('line', line => {
   })
 })
 
-test('F7-05: 默认 softTimeoutMs 为 12s 且 Codex Router 提示词包含直达工具前缀', async () => {
+test('F7-05: 默认 softTimeoutMs 为 18s 且 Codex Router 提示词包含直达工具前缀', async () => {
   await withTempDir(async dir => {
     const coord = new CoordinatorServer({
       paths: resolvePaths({ homeDir: join(dir, 'home') }),
@@ -326,7 +326,7 @@ test('F7-05: 默认 softTimeoutMs 为 12s 且 Codex Router 提示词包含直达
     })
     await coord.start()
     try {
-      assert.equal(coord.residentRouter.getSoftTimeoutMs(), 12_000)
+      assert.equal(coord.residentRouter.getSoftTimeoutMs(), 18_000)
     } finally {
       await coord.stop()
     }
@@ -1482,6 +1482,83 @@ test('P1-1-agy-effort-consistency: AGY 模型名与独立推理档位前置拦�
       }
     } finally {
       domain.close()
+    }
+  })
+})
+
+test('P0-6/P0-7: Hook 透传宿主原生命令与插件命令、路由技能前缀并转发媒体路径及放行 passthrough find', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'sa-home')
+    const paths = resolvePaths({ homeDir })
+    const repoDir = join(dir, 'repo')
+    mkdirSync(repoDir, { recursive: true })
+    const hookBin = resolve(process.cwd(), 'bin/auto-route-hook.mjs')
+    const receivedTexts: string[] = []
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      settings: makeSettings('gemini-helium-low'),
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      residentRouterHandler: async input => {
+        receivedTexts.push(input.items.map(i => i.text).join('\n'))
+        return 'routed-ok'
+      },
+    })
+    await coord.start()
+    try {
+      coord.domain.setAutoRoutePolicy({ defaultMode: 'auto-route' })
+      writeFileSync(paths.autoRoutePolicyPath, JSON.stringify({ version: 1, defaultMode: 'auto-route', surfaces: {} }), 'utf8')
+      const compactOut = await runHookStdin(
+        [hookBin, '--host', 'agy', '--event', 'PreInvocation', '--surface', 'agy-app', '--home', homeDir],
+        { conversationId: 'h-compact', invocationNum: 0, workspaceRoots: [repoDir], lastUserInput: '/compact' },
+      )
+      assert.equal(compactOut.trim(), '{}')
+
+      const egmOut = await runHookStdin(
+        [hookBin, '--host', 'agy', '--event', 'PreInvocation', '--surface', 'agy-app', '--home', homeDir],
+        { conversationId: 'h-egm', invocationNum: 0, workspaceRoots: [repoDir], lastUserInput: '/egm:review docs' },
+      )
+      assert.equal(egmOut.trim(), '{}')
+
+      const imgPath = join(dir, 'shot.png')
+      writeFileSync(imgPath, 'png')
+      const transcriptPath = join(dir, 'hook-media.jsonl')
+      writeFileSync(transcriptPath, `${JSON.stringify({
+        type: 'USER_INPUT',
+        step_index: 1,
+        content: '/no-prose /doc-maintenance 检查文档',
+        media: [{ path: imgPath }],
+      })}\n`, 'utf8')
+      const skillOut = await runHookStdin(
+        [hookBin, '--host', 'agy', '--event', 'PreInvocation', '--surface', 'agy-app', '--home', homeDir],
+        {
+          conversationId: 'h-skill',
+          invocationNum: 0,
+          workspaceRoots: [repoDir],
+          lastUserInput: '/no-prose /doc-maintenance 检查文档',
+          transcriptPath,
+        },
+      )
+      assert.ok(skillOut.includes('routed-ok'))
+      assert.equal(receivedTexts.length, 1)
+      assert.ok(receivedTexts[0]!.includes('/no-prose /doc-maintenance 检查文档'))
+      assert.ok(receivedTexts[0]!.includes(imgPath))
+
+      coord.domain.setAutoRoutePolicy({ defaultMode: 'passthrough' })
+      writeFileSync(paths.autoRoutePolicyPath, JSON.stringify({ version: 2, defaultMode: 'passthrough', surfaces: {} }), 'utf8')
+      const findOut = await runHookStdin(
+        [hookBin, '--host', 'agy', '--event', 'PreToolUse', '--surface', 'agy-app', '--home', homeDir],
+        {
+          conversationId: 'h-pass',
+          workspaceRoots: [repoDir],
+          toolCall: { name: 'run_command', args: { CommandLine: 'find . -name "*.md"', Cwd: repoDir } },
+        },
+      )
+      assert.equal(JSON.parse(findOut).decision, 'allow')
+    } finally {
+      await coord.stop()
     }
   })
 })

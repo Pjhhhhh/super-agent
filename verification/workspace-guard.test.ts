@@ -253,5 +253,27 @@ test('workspace-guard: 引号感知语法检查、Worker 回调免误伤、git -
     }
     assert.equal(check(reportCall, 'live_read').decision, 'allow')
     assert.equal(check(reportCall, 'write').decision, 'allow')
+
+    for (const cmd of [
+      'rg -S pattern',
+      'rg -S pattern 2>&1',
+      'sed -n \'1,20p\' README.md',
+    ]) {
+      assert.equal(check({ toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: cmd } } }, 'live_read').decision, 'allow', `live_read 应放行: ${cmd}`)
+    }
+    for (const cmd of [
+      'npm run typecheck 2>&1',
+      'node -e "console.log(1)"',
+      'node --input-type=module -e "console.log(1)"',
+      'npm test -- test/a.test.ts',
+      'npx tsc -p tsconfig.json',
+      'git switch -c feat/daily',
+      'git checkout -b feat/daily-2',
+    ]) {
+      assert.equal(check({ toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: cmd } } }, 'write').decision, 'allow', `write 应放行: ${cmd}`)
+    }
+    assert.notEqual(check({ toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: 'node -e "console.log(process.env)"' } } }, 'write').decision, 'allow')
+    assert.equal(check({ toolCall: { kind: 'read', name: 'read_file', rawInput: { Path: join(repo, 'settings.json') } } }, 'live_read').decision, 'allow')
+    assert.equal(check({ toolCall: { kind: 'read', name: 'read_file', rawInput: { Path: join(home, 'settings.json') } } }, 'live_read').decision, 'deny')
   })
 })

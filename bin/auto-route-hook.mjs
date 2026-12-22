@@ -719,7 +719,7 @@ async function cancelAgyCascadeInvocation(lsEndpoint, sessionId) {
 }
 
 function inspectTranscriptUserTail(transcriptPath) {
-  const empty = { userCount: 0, lastUserMarker: '', hasStepAfterLastUser: false }
+  const empty = { userCount: 0, lastUserMarker: '', hasStepAfterLastUser: false, lastUserMediaPaths: [] }
   if (!transcriptPath || !existsSync(transcriptPath)) return empty
   try {
     const stat = statSync(transcriptPath)
@@ -731,6 +731,38 @@ function inspectTranscriptUserTail(transcriptPath) {
     let userCount = 0
     let lastUserMarker = ''
     let hasStepAfterLastUser = false
+    let lastUserMediaPaths = []
+    const collectMediaPaths = (row, contentRaw) => {
+      const found = []
+      const pushCandidate = raw => {
+        if (typeof raw !== 'string') return
+        const p = raw.trim().replace(/^file:\/\//i, '')
+        if (!p || !p.startsWith('/') || p.includes('\0') || p.includes('\n')) return
+        if (!found.includes(p)) found.push(p)
+      }
+      if (Array.isArray(row?.media)) {
+        for (const item of row.media) {
+          if (typeof item === 'string') pushCandidate(item)
+          else if (item && typeof item === 'object') {
+            pushCandidate(item.path ?? item.filePath ?? item.uri ?? item.url)
+          }
+        }
+      }
+      if (Array.isArray(row?.attachments)) {
+        for (const item of row.attachments) {
+          if (typeof item === 'string') pushCandidate(item)
+          else if (item && typeof item === 'object') {
+            pushCandidate(item.path ?? item.filePath ?? item.uri ?? item.url)
+          }
+        }
+      }
+      if (typeof contentRaw === 'string' && contentRaw.includes('<ADDITIONAL_METADATA>')) {
+        for (const m of contentRaw.matchAll(/(?:file:\/\/)?(\/[^\s"'<>]+\.(?:png|jpe?g|webp|gif|pdf|txt|md|csv|json))/gi)) {
+          if (m[1]) pushCandidate(m[1])
+        }
+      }
+      return found
+    }
     const processLine = rawLine => {
       const line = rawLine.trim()
       if (!line) return
@@ -745,6 +777,7 @@ function inspectTranscriptUserTail(transcriptPath) {
             : (Array.isArray(row?.content) ? row.content.map(c => c?.text ?? '').join('') : String(row?.text ?? ''))
           const contentDigest = createHash('sha256').update(contentRaw).digest('hex').slice(0, 16)
           lastUserMarker = `${row?.step_index ?? userCount}:${userCount}:${contentDigest}`
+          lastUserMediaPaths = collectMediaPaths(row, contentRaw)
         } else if (userCount > 0) {
           hasStepAfterLastUser = true
         }
@@ -785,7 +818,7 @@ function inspectTranscriptUserTail(transcriptPath) {
     } finally {
       closeSync(fd)
     }
-    return { userCount, lastUserMarker, hasStepAfterLastUser }
+    return { userCount, lastUserMarker, hasStepAfterLastUser, lastUserMediaPaths }
   } catch {
     return empty
   }
@@ -1236,7 +1269,7 @@ function extractAllPathArgs(toolName, args) {
   return paths
 }
 
-function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
+function checkAdminIsolationBlock(input, homeDir, workspace, isWorker, allowBroadParentScan = false) {
   const toolCall = input.toolCall && typeof input.toolCall === 'object' ? input.toolCall : null
   const toolName = String(toolCall?.name ?? input.tool_name ?? input.toolName ?? '').trim()
   const toolArgs = (toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args
@@ -1304,14 +1337,14 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
     if (hitsProtectedTarget(rawTarget)) {
       return '禁止 Router 或 Worker 访问 Super Agent 独立管理凭证（admin/）或备份目录（backups/）。'
     }
-    if (isRecursiveSearchTool) {
+    if (isRecursiveSearchTool && !allowBroadParentScan) {
       const canon = canonicalizePath(expandHomeVars(rawTarget, homeDir), baseDir)
       if (enclosesProtectedDir(canon)) {
         return '禁止 Router 或 Worker 扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
       }
     }
   }
-  if (isRecursiveSearchTool && extractedPathArgs.length === 0 && enclosesProtectedDir(baseDirCanon)) {
+  if (isRecursiveSearchTool && !allowBroadParentScan && extractedPathArgs.length === 0 && enclosesProtectedDir(baseDirCanon)) {
     return '禁止 Router 或 Worker 扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
   }
 
@@ -1366,7 +1399,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
         if (b === 'ls' && roughTokens.slice(i + 1).some(t => /^-[A-Za-z]*R/.test(t) || t === '--recursive')) return true
         return false
       })
-      if (hasRoughRecursive && enclosesProtectedDir(baseDirCanon)) {
+      if (hasRoughRecursive && !allowBroadParentScan && enclosesProtectedDir(baseDirCanon)) {
         return '禁止 Router 或 Worker 在包含独立管理凭证（admin/）或备份目录（backups/）的目录中执行递归搜索。'
       }
       for (const rt of roughTokens) {
@@ -1375,7 +1408,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
           const pDir = dollarPrefix
             ? canonicalizePath(dollarPrefix.endsWith('/') ? dollarPrefix : dirname(dollarPrefix), baseDir)
             : baseDirCanon
-          if (isSensitiveCanon(pDir) || enclosesProtectedDir(pDir)) {
+          if (isSensitiveCanon(pDir) || (!allowBroadParentScan && enclosesProtectedDir(pDir))) {
             return '禁止 Router 或 Worker 通过未展开变量遍历 Super Agent 状态目录。'
           }
         }
@@ -1383,7 +1416,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
           if (hitsProtectedTarget(rt, baseDir, roughEnvMap)) {
             return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
           }
-          if (hasRoughRecursive && enclosesProtectedDir(canonicalizePath(rt, baseDir))) {
+          if (hasRoughRecursive && !allowBroadParentScan && enclosesProtectedDir(canonicalizePath(rt, baseDir))) {
             return '禁止 Router 或 Worker 递归扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
           }
         }
@@ -1393,7 +1426,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
           if (hitsProtectedTarget(val, baseDir, roughEnvMap)) {
             return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
           }
-          if (hasRoughRecursive && enclosesProtectedDir(canonicalizePath(val, baseDir))) {
+          if (hasRoughRecursive && !allowBroadParentScan && enclosesProtectedDir(canonicalizePath(val, baseDir))) {
             return '禁止 Router 或 Worker 递归扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
           }
         }
@@ -1440,10 +1473,12 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
       const isRecursiveSeg = RECURSIVE_SHELL_COMMANDS.has(segCmd)
         || (segCmd === 'ls' && tokens.slice(idx + 1).some(t => /^-[A-Za-z]*R/.test(t) || t === '--recursive'))
       const isSearchCmd = SEARCH_PATTERN_COMMANDS.has(segCmd)
+      const isFindCmd = segCmd === 'find'
       let sawPathArgForRecursive = false
       let hasExplicitPatternFlag = false
       let searchPositionalCount = 0
       let skipNextSearchFlagValue = false
+      let skipNextFindPatternValue = false
       let afterDoubleDash = false
       for (let tIdx = 0; tIdx < tokens.length; tIdx++) {
         const tok = tokens[tIdx]
@@ -1459,7 +1494,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
             const dollarPrefix = expandedTok.slice(0, expandedTok.indexOf('$'))
             if (dollarPrefix) {
               const pDir = canonicalizePath(dollarPrefix.endsWith('/') ? dollarPrefix : dirname(dollarPrefix), currentBaseDir)
-              if (isSensitiveCanon(pDir) || enclosesProtectedDir(pDir)) {
+              if (isSensitiveCanon(pDir) || (!allowBroadParentScan && enclosesProtectedDir(pDir))) {
                 return '禁止 Router 或 Worker 通过未展开变量遍历 Super Agent 状态目录。'
               }
             }
@@ -1474,17 +1509,36 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
             if (canon === homeDirCanon) {
               return '禁止 Router 或 Worker 通过 Shell 访问 Super Agent 状态根目录。'
             }
-            if (isRecursiveSeg && enclosesProtectedDir(canon)) {
+            if (isRecursiveSeg && !allowBroadParentScan && enclosesProtectedDir(canon)) {
               return '禁止 Router 或 Worker 递归扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
             }
             return null
           }
+          let isPatternArg = false
           if (tIdx > idx) {
-            if (isSearchCmd) {
-              if (skipNextSearchFlagValue) {
-                skipNextSearchFlagValue = false
+            if (isFindCmd) {
+              if (skipNextFindPatternValue) {
+                skipNextFindPatternValue = false
+                isPatternArg = true
+              } else if (
+                expandedTok === '-name'
+                || expandedTok === '-iname'
+                || expandedTok === '-path'
+                || expandedTok === '-ipath'
+                || expandedTok === '-wholename'
+                || expandedTok === '-regex'
+                || expandedTok === '-iregex'
+              ) {
+                skipNextFindPatternValue = true
+              } else if (!expandedTok.startsWith('-')) {
+                if (isRecursiveSeg) sawPathArgForRecursive = true
                 const err = checkValue(expandedTok)
                 if (err) return err
+              }
+            } else if (isSearchCmd) {
+              if (skipNextSearchFlagValue) {
+                skipNextSearchFlagValue = false
+                isPatternArg = true
               } else if (!afterDoubleDash && expandedTok === '--') {
                 afterDoubleDash = true
               } else if (!afterDoubleDash && expandedTok.startsWith('-')) {
@@ -1504,16 +1558,24 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
                 }
                 const eqIdx = expandedTok.indexOf('=')
                 if (eqIdx > 0 && eqIdx < expandedTok.length - 1) {
-                  const err = checkValue(expandedTok.slice(eqIdx + 1))
-                  if (err) return err
+                  const flagName = expandedTok.slice(0, eqIdx)
+                  if (flagName === '--regexp' || flagName === '-e' || flagName === '--glob' || flagName === '-g') {
+                    isPatternArg = true
+                  } else {
+                    const err = checkValue(expandedTok.slice(eqIdx + 1))
+                    if (err) return err
+                  }
                 }
               } else {
                 searchPositionalCount++
-                if ((hasExplicitPatternFlag && searchPositionalCount >= 1) || (!hasExplicitPatternFlag && searchPositionalCount >= 2)) {
+                const isPathPos = (hasExplicitPatternFlag && searchPositionalCount >= 1) || (!hasExplicitPatternFlag && searchPositionalCount >= 2)
+                if (isPathPos) {
                   sawPathArgForRecursive = true
+                  const err = checkValue(expandedTok)
+                  if (err) return err
+                } else {
+                  isPatternArg = true
                 }
-                const err = checkValue(expandedTok)
-                if (err) return err
               }
             } else if (!expandedTok.startsWith('-')) {
               if (isRecursiveSeg) {
@@ -1539,7 +1601,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
               return '禁止 Router 或 Worker 通过 Shell 参数引用 Super Agent 状态目录。'
             }
           }
-          if (/[*?[\]{}]/.test(expandedTok)) {
+          if (!isPatternArg && !allowBroadParentScan && /[*?[\]{}]/.test(expandedTok)) {
             const firstMeta = expandedTok.search(/[*?[\]{}]/)
             const globPrefix = expandedTok.slice(0, firstMeta)
             const prefixDir = globPrefix
@@ -1555,7 +1617,7 @@ function checkAdminIsolationBlock(input, homeDir, workspace, isWorker) {
           }
         }
       }
-      if (!isSafeSaCli && isRecursiveSeg && !sawPathArgForRecursive && enclosesProtectedDir(currentBaseCanon)) {
+      if (!isSafeSaCli && !allowBroadParentScan && isRecursiveSeg && !sawPathArgForRecursive && enclosesProtectedDir(currentBaseCanon)) {
         return '禁止 Router 或 Worker 在包含独立管理凭证（admin/）或备份目录（backups/）的目录中执行递归搜索。'
       }
       if (!isSafeSaCli && segCmd === 'cd') {
@@ -1788,16 +1850,28 @@ async function runHook() {
   const rawInput = await new Promise(resolveInput => {
     let data = ''
     let done = false
+    let idleTimer = null
+    let maxTimer = null
     const finish = () => {
       if (done) return
       done = true
+      if (idleTimer) clearTimeout(idleTimer)
+      if (maxTimer) clearTimeout(maxTimer)
       resolveInput(data)
     }
+    const armIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer)
+      idleTimer = setTimeout(finish, 900)
+    }
     process.stdin.setEncoding('utf8')
-    process.stdin.on('data', chunk => { data += chunk })
+    process.stdin.on('data', chunk => {
+      data += chunk
+      armIdle()
+    })
     process.stdin.on('end', finish)
     process.stdin.on('error', finish)
-    setTimeout(finish, 900)
+    armIdle()
+    maxTimer = setTimeout(finish, 5000)
   })
 
   const input = rawInput.trim() ? JSON.parse(rawInput.replace(/^\uFEFF/, '')) : {}
@@ -1820,7 +1894,10 @@ async function runHook() {
 
   const isWorker = isKnownWorkerSession(homeDir, sessionId, input, promptText)
   if (event === 'PreToolUse') {
-    const adminBlockReason = checkAdminIsolationBlock(input, homeDir, workspace, isWorker)
+    const prePolicy = loadPolicy(homeDir)
+    const preEffectiveMode = resolveEffectiveMode(prePolicy, surface)
+    const isUnmanagedPassthrough = !isWorker && process.env.SA_RESIDENT_ROUTER_SELF !== '1' && preEffectiveMode !== 'auto-route'
+    const adminBlockReason = checkAdminIsolationBlock(input, homeDir, workspace, isWorker, isUnmanagedPassthrough)
     if (adminBlockReason) {
       return formatHostOutput(host, event, { deny: true, reason: adminBlockReason })
     }
@@ -2108,11 +2185,24 @@ async function runHook() {
     }
   }
 
-  if (
-    isPromptTurn
-    && /^\/(?!sa(?:\s|$)|sa-follow(?:\s|$)|t(?:\s|$)|direct(?:\s|$))[a-z][a-z0-9_-]*(?:\s|$)/i.test(effectivePromptText)
-  ) {
-    return formatHostOutput(host, event, {})
+  const HOST_NATIVE_CONTROL_COMMANDS = new Set([
+    'compact', 'help', 'clear', 'model', 'models', 'exit', 'quit', 'reset', 'new',
+    'status', 'config', 'settings', 'login', 'logout', 'mcp', 'hooks', 'skills',
+    'agents', 'plugins', 'memory', 'init', 'permissions', 'doctor', 'version',
+    'cost', 'usage', 'fork', 'resume', 'sessions', 'copy', 'vim', 'theme',
+    'bug', 'feedback', 'release-notes', 'review', 'plan', 'goal', 'schedule',
+    'browser', 'teamwork', 'learn', 'boost', 'grill-me', 'swarm',
+  ])
+  if (isPromptTurn) {
+    const leadingSlash = /^\/([a-z][a-z0-9:_-]*)(?:\s|$)/i.exec(effectivePromptText)
+    if (leadingSlash) {
+      const cmdName = leadingSlash[1].toLowerCase()
+      const isSaOwn = cmdName === 'sa' || cmdName === 'sa-follow' || cmdName === 't' || cmdName === 'direct'
+      const isHostNativeOrPlugin = HOST_NATIVE_CONTROL_COMMANDS.has(cmdName) || cmdName.includes(':')
+      if (!isSaOwn && isHostNativeOrPlugin) {
+        return formatHostOutput(host, event, {})
+      }
+    }
   }
 
   if (effectiveMode !== 'auto-route') {
@@ -2208,10 +2298,17 @@ async function runHook() {
   }
 
   if (isPromptTurn) {
-    if (hasRichMediaAttachment(input, effectivePromptText)) {
+    const mediaPaths = Array.isArray(agyTailInfo?.lastUserMediaPaths)
+      ? agyTailInfo.lastUserMediaPaths
+      : (transcriptPath ? inspectTranscriptUserTail(transcriptPath).lastUserMediaPaths : [])
+    const hasInlineRichMedia = hasRichMediaAttachment(input, effectivePromptText)
+    if (hasInlineRichMedia && (!mediaPaths || mediaPaths.length === 0)) {
       return finishTurn(
         '检测到图片或附件上下文；请改用 /direct <指令> 由当前窗口多模态模型直接处理，避免丢失附件内容。',
       )
+    }
+    if (mediaPaths && mediaPaths.length > 0) {
+      effectivePromptText = `${effectivePromptText}\n\n[用户随消息上传的本地附件路径: ${mediaPaths.join(', ')}]`
     }
     if (!sessionId) {
       return formatHostOutput(host, event, {})

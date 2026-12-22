@@ -104,7 +104,7 @@ export type ModelEvidenceSource =
   | 'codex_turn_start'
   | 'codex_rollout'
 
-export type OrchestratorConfigSource = 'agy-app' | 'explicit'
+export type OrchestratorConfigSource = 'agy-app' | 'agy-cli' | 'explicit'
 
 export interface RoleOrchestratorConfig {
   readonly source: OrchestratorConfigSource
@@ -117,8 +117,11 @@ export interface ResolvedOrchestratorSnapshot {
   readonly configFile?: string | null
   readonly planner: string | null
   readonly executor: string | null
-  readonly plannerSource: 'explicit' | 'agy-app-setting' | 'agy-app-default' | 'unset'
-  readonly executorSource: 'explicit' | 'agy-app-setting' | 'agy-app-default' | 'unset'
+  readonly plannerSource: 'explicit' | 'agy-app-setting' | 'agy-app-unspecified' | 'agy-cli-setting' | 'unset'
+  readonly executorSource: 'explicit' | 'agy-app-setting' | 'agy-app-unspecified' | 'agy-cli-setting' | 'unset'
+  readonly failed?: boolean
+  readonly unmappedPlannerEnum?: string | null
+  readonly unmappedExecutorEnum?: string | null
   readonly warning?: string | null
 }
 
@@ -127,7 +130,7 @@ export interface OrchestratorRoleProof {
   readonly hostRecorded?: string | null
   readonly actual: string | null
   readonly effort?: ReasoningEffort | null
-  readonly status: 'confirmed' | 'alias_only' | 'not_invoked' | 'unconfirmed' | 'mismatch'
+  readonly status: 'confirmed' | 'outer_only' | 'alias_only' | 'not_invoked' | 'unconfirmed' | 'mismatch'
 }
 
 export interface OrchestratorModelProof {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -7,7 +7,7 @@ import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
-import { resolvePaths } from '../src/paths.ts'
+import { ensureIsolatedAgyWatchdogHome, resolvePaths } from '../src/paths.ts'
 import { Watchdog } from '../src/watchdog.ts'
 import {
   aggregateWatchdogTokenUsage,
@@ -16,6 +16,7 @@ import {
   createDefaultSemanticModelInvoker,
   createWatchdogSemanticDiagnoseHook,
   detectSemanticSuspect,
+  inspectTranscriptForSpin,
   listRecentWatchdogDiagnoses,
   parseSemanticVerdict,
   type SemanticModelInvokeInput,
@@ -669,6 +670,86 @@ test('watchdog-semantic: 冷却期后重复诊断保持提醒去重且独立累�
       }
       assert.equal(statusRpc.result?.structuredContent?.watchdogTokenUsage?.totalTokens, 2500)
       assert.equal(statusRpc.result?.structuredContent?.totalTokenUsage?.totalTokens, 2500)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('watchdog-semantic: 过滤 PLANNER_RESPONSE/read_file/rg 无匹配误判，隔离 Watchdog HOME 且消除双标点', async () => {
+  await withTempDir(async dir => {
+    const brainDir = join(dir, 'brain')
+    writeAgyTranscript(brainDir, 'fp-clean-1', [
+      { type: 'PLANNER_RESPONSE', step_index: 1, content: 'error failed denied rejected timeout' },
+      { type: 'GENERIC', status: 'DONE', tool_name: 'read_file', content: 'Error: sample body text' },
+      { type: 'TOOL_RESULT', status: 'DONE', tool_name: 'run_command', content: 'rg foo src\nCommand exited with code 1' },
+      { type: 'PLANNER_RESPONSE', step_index: 2, content: 'error failed denied rejected timeout' },
+      { type: 'GENERIC', status: 'DONE', tool_name: 'read_file', content: 'Error: sample body text' },
+      { type: 'TOOL_RESULT', status: 'DONE', tool_name: 'run_command', content: 'rg foo src\nCommand exited with code 1' },
+    ])
+    const insp = inspectTranscriptForSpin(join(brainDir, 'fp-clean-1', '.system_generated', 'logs', 'transcript.jsonl'))
+    assert.equal(insp.repeatedErrors.length, 0)
+
+    const isolated = ensureIsolatedAgyWatchdogHome(join(dir, 'sa-home'))
+    assert.equal(readFileSync(join(isolated.isolatedHome, '.gemini', 'config', 'mcp_config.json'), 'utf8'), '{\n  "mcpServers": {}\n}\n')
+    assert.equal(readFileSync(join(isolated.isolatedHome, '.gemini', 'config', 'hooks.json'), 'utf8'), '{}\n')
+
+    const paths = resolvePaths({ homeDir: join(dir, 'wd-home') })
+    const clock = makeClock()
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      clock: clock.now,
+      clockMs: clock.nowMs,
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'wd-punct-1',
+        workspace: dir,
+        message: '检查双标点',
+        channel: { surface: 'agy-app', clientSessionId: 'wd-win' },
+        tasks: [{ title: '标点验证', instructions: '运行', mode: 'live_read', role: 'worker', targetPool: 'agy-cli' }],
+      })
+      await coord.domain.dispatchTick({ memory: new InMemoryExecutorAdapter() })
+      const t = coord.domain.get(ticket!.id)!
+      const hook = createWatchdogSemanticDiagnoseHook({
+        domain: coord.domain,
+        paths,
+        clock: clock.now,
+        clockMs: clock.nowMs,
+        invoker: async () => ({
+          text: JSON.stringify({
+            verdict: 'looping',
+            confidence: 'high',
+            evidence: '重复操作',
+            suggestedAction: 'pause',
+            userMessage: '任务疑似停滞。',
+          }),
+          requestedModel: 'gemini-helium-low',
+          confirmedModel: 'gemini-helium-low',
+          runtimeModelConfirmed: true,
+        }),
+      })
+      await hook({
+        ticketId: t.id,
+        assignmentId: t.assignmentId!,
+        generation: t.generation,
+        poolKey: 'agy-cli',
+        role: 'watchdog',
+        accessMode: 'live_read',
+        roleModel: { model: 'gemini-helium-low' },
+        workspaceDir: dir,
+        reason: '疑似打转',
+        fingerprint: 'fp-punct',
+      })
+      const notices = coord.domain.store.listOutbox()
+      assert.equal(notices.length, 1)
+      assert.equal(notices[0]!.text.includes('。；'), false)
+      assert.equal(notices[0]!.text.includes('任务疑似停滞。如需介入'), true)
     } finally {
       await coord.stop()
     }
