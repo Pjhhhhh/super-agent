@@ -104,6 +104,38 @@ export type ModelEvidenceSource =
   | 'codex_turn_start'
   | 'codex_rollout'
 
+export type OrchestratorConfigSource = 'agy-app' | 'explicit'
+
+export interface RoleOrchestratorConfig {
+  readonly source: OrchestratorConfigSource
+  readonly planner?: string | null
+  readonly executor?: string | null
+}
+
+export interface ResolvedOrchestratorSnapshot {
+  readonly source: OrchestratorConfigSource
+  readonly configFile?: string | null
+  readonly planner: string | null
+  readonly executor: string | null
+  readonly plannerSource: 'explicit' | 'agy-app-setting' | 'agy-app-default' | 'unset'
+  readonly executorSource: 'explicit' | 'agy-app-setting' | 'agy-app-default' | 'unset'
+  readonly warning?: string | null
+}
+
+export interface OrchestratorRoleProof {
+  readonly requested: string | null
+  readonly hostRecorded?: string | null
+  readonly actual: string | null
+  readonly effort?: ReasoningEffort | null
+  readonly status: 'confirmed' | 'alias_only' | 'not_invoked' | 'unconfirmed' | 'mismatch'
+}
+
+export interface OrchestratorModelProof {
+  readonly source?: OrchestratorConfigSource | null
+  readonly planner: OrchestratorRoleProof
+  readonly executor: OrchestratorRoleProof
+}
+
 export interface ModelEvidenceFields {
   readonly resolvedModelId?: string | null
   readonly hostModelName?: string | null
@@ -115,6 +147,8 @@ export interface ModelEvidenceFields {
   readonly runtimeModelConfirmed?: boolean
   readonly runtimeConfirmedModel?: string | null
   readonly reasoningEvidenceSource?: ModelEvidenceSource | null
+  readonly orchestratorConfig?: ResolvedOrchestratorSnapshot | null
+  readonly orchestratorProof?: OrchestratorModelProof | null
 }
 
 export interface RoleModel {
@@ -122,6 +156,8 @@ export interface RoleModel {
   readonly model: string | null
   readonly reasoningEffort?: ReasoningEffort
   readonly fallbacks?: readonly RoleModel[]
+  readonly orchestrator?: RoleOrchestratorConfig
+  readonly resolvedOrchestrator?: ResolvedOrchestratorSnapshot
 }
 
 export interface RateLimitContext {
@@ -540,6 +576,7 @@ export interface HostWorkerAdapter {
     readonly evidenceSource: ModelEvidenceSource | null
     readonly evidenceAt: string | null
     readonly runtimeVerified?: boolean
+    readonly orchestratorProof?: OrchestratorModelProof | null
     readonly reason?: string
   }
   /** 可选。Coordinator 绑定后，适配器把异步失败交回 Domain，而不是只清内部状态。 */

@@ -17,8 +17,10 @@ import {
   type LaunchContext,
   type MissedResultCandidate,
   type ModelEvidenceSource,
+  type OrchestratorModelProof,
   type QuiescenceState,
   type ReasoningEffort,
+  type ResolvedOrchestratorSnapshot,
   type RoleModel,
   type TokenUsageSummary,
   type WorkerAsyncEvent,
@@ -30,13 +32,18 @@ import {
   assertModelAndEffortConsistent,
   extractModelConfigFromOptions,
   extractModelConfigFromUpdate,
+  isAgyOrchestratorModel,
   type AgyObservedModelConfig,
 } from '../model-evidence.ts'
 import {
   applyAgySessionModel,
   evaluateAgyRuntimeEvidence,
 } from '../model-proof.ts'
-import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from '../paths.ts'
+import {
+  ensureIsolatedAgyGeminiDir,
+  syncIsolatedAgyOrchestratorSettings,
+  type SuperAgentPaths,
+} from '../paths.ts'
 import {
   evaluateAgyWorkerPermission,
   isReadOnlyPermissionAllowed,
@@ -143,6 +150,7 @@ interface ManagedAgyCliSession {
   modelEvidenceAt: string | null
   acpVersion: string | null
   modelEvidenceLogPath: string | null
+  orchestratorConfig: ResolvedOrchestratorSnapshot | null
   observedModelConfig: AgyObservedModelConfig | null
   archivedTurnUsage: TokenUsageSummary | null
   activeTurnUsage: TokenUsageSummary | null
@@ -644,6 +652,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     readonly evidenceSource: ModelEvidenceSource | null
     readonly evidenceAt: string | null
     readonly runtimeVerified?: boolean
+    readonly orchestratorProof?: OrchestratorModelProof | null
     readonly reason?: string
   } {
     const requestedModel = handle.requestedModel?.trim() || null
@@ -668,6 +677,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       priorEvidenceSource: handle.modelEvidenceSource ?? null,
       priorEvidenceAt: handle.modelEvidenceAt ?? null,
       requireRuntimeEffortProof: true,
+      orchestratorConfig: handle.orchestratorConfig ?? session?.orchestratorConfig ?? null,
     })
     return verdict
   }
@@ -1006,6 +1016,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
             modelMismatch: session.modelMismatch,
             modelEvidenceSource: session.modelEvidenceSource,
             modelEvidenceAt: session.modelEvidenceAt,
+            orchestratorConfig: session.orchestratorConfig,
           })
           if (runtimeCheck.mismatch || (runtimeCheck.evidenceSource === 'agy_transcript' && !runtimeCheck.ok)) {
             session.modelMismatch = runtimeCheck.mismatch
@@ -1101,6 +1112,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.closed) throw new Error('AgyCliAdapter 已关闭')
+      if (this.usesDefaultBaseArgs && isAgyOrchestratorModel(roleModel.model)) {
+        const isolatedGeminiDir = ensureIsolatedAgyGeminiDir(this.options.paths.homeDir)
+        syncIsolatedAgyOrchestratorSettings(isolatedGeminiDir, roleModel.resolvedOrchestrator ?? null)
+      }
       const child = spawn(this.agyBin, this.resolveSpawnArgs(), {
         cwd: effectiveCwd,
         detached: true,
@@ -1138,6 +1153,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         modelEvidenceAt: null,
         acpVersion: null,
         modelEvidenceLogPath: null,
+        orchestratorConfig: roleModel.resolvedOrchestrator ?? null,
         observedModelConfig: null,
         archivedTurnUsage: null,
         activeTurnUsage: null,
@@ -1281,6 +1297,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           reasoningConfirmed: modelApply.reasoningConfirmed,
           reasoningMismatch: modelApply.reasoningMismatch,
           reasoningEvidenceSource: modelApply.reasoningEvidenceSource,
+          ...(session.orchestratorConfig ? { orchestratorConfig: session.orchestratorConfig } : {}),
           ...(modelApply.warning ? { modelWarning: modelApply.warning } : {}),
         }
       } catch (error) {
@@ -1718,6 +1735,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       modelEvidenceAt: handle.modelEvidenceAt ?? null,
       acpVersion: handle.acpVersion ?? null,
       modelEvidenceLogPath: handle.modelEvidenceLogPath ?? null,
+      orchestratorConfig: handle.orchestratorConfig ?? null,
       observedModelConfig: null,
       archivedTurnUsage: null,
       activeTurnUsage: null,

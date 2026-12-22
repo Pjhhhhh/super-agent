@@ -13,10 +13,16 @@ import {
   type HostRoutingSettings,
   type PoolKey,
   type ReasoningEffort,
+  type ResolvedOrchestratorSnapshot,
   type RoleModel,
+  type RoleOrchestratorConfig,
   type SurfacePoolConfig,
 } from './contracts.ts'
-import { assertModelAndEffortConsistent } from './model-evidence.ts'
+import {
+  assertModelAndEffortConsistent,
+  isAgyOrchestratorModel,
+  normalizeModelToken,
+} from './model-evidence.ts'
 
 export function defaultSettingsPath(homeDir?: string): string {
   const override = process.env.SUPER_AGENT_SETTINGS?.trim()
@@ -71,7 +77,8 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
 ])
 
 const ALLOWED_POOL_KEYS = new Set(['maxWorkers', 'adapter', 'account', 'roles'])
-const ALLOWED_ROLE_MODEL_KEYS = new Set(['model', 'provider', 'reasoningEffort', 'fallbacks'])
+const ALLOWED_ROLE_MODEL_KEYS = new Set(['model', 'provider', 'reasoningEffort', 'fallbacks', 'orchestrator'])
+const ALLOWED_ORCHESTRATOR_KEYS = new Set(['source', 'planner', 'executor'])
 const ALLOWED_ROLES = new Set(['router', 'worker', 'reviewer', 'watchdog'])
 
 function assertAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, scope: string, hint: string): void {
@@ -89,11 +96,146 @@ function parseReasoningEffort(value: unknown, scope?: string): ReasoningEffort |
   throw new Error(`${scope ?? 'reasoningEffort'} 无效: ${String(value)}（仅支持 low | medium | high | xhigh | max）`)
 }
 
+function parseRoleOrchestrator(raw: unknown, model: string | null, scope: string): RoleOrchestratorConfig | undefined {
+  if (raw === undefined || raw === null) return undefined
+  const obj = asRecord(raw)
+  if (!obj) throw new Error(`配置文件 ${scope}.orchestrator 必须为对象`)
+  assertAllowedKeys(obj, ALLOWED_ORCHESTRATOR_KEYS, `${scope}.orchestrator`, '允许字段: source, planner, executor')
+  if (obj.source !== 'agy-app' && obj.source !== 'explicit') {
+    throw new Error(`配置文件 ${scope}.orchestrator.source 无效: ${String(obj.source)}（仅支持 agy-app | explicit）`)
+  }
+  if (model && !isAgyOrchestratorModel(model)) {
+    throw new Error(`配置文件 ${scope}.orchestrator 仅适用于 Orchestrator 模型，当前 model 为 ${model}`)
+  }
+  const hasPlannerRaw = obj.planner !== undefined && obj.planner !== null
+  const hasExecutorRaw = obj.executor !== undefined && obj.executor !== null
+  if (hasPlannerRaw && typeof obj.planner !== 'string') {
+    throw new Error(`配置文件 ${scope}.orchestrator.planner 必须为字符串或 null`)
+  }
+  if (hasExecutorRaw && typeof obj.executor !== 'string') {
+    throw new Error(`配置文件 ${scope}.orchestrator.executor 必须为字符串或 null`)
+  }
+  const planner = typeof obj.planner === 'string' && obj.planner.trim() ? obj.planner.trim() : null
+  const executor = typeof obj.executor === 'string' && obj.executor.trim() ? obj.executor.trim() : null
+  if (obj.source === 'agy-app') {
+    if (planner !== null || executor !== null) {
+      throw new Error(`配置文件 ${scope}.orchestrator.source 为 agy-app 时禁止同时指定 planner/executor（请改用 source: "explicit"）`)
+    }
+    return { source: 'agy-app' }
+  }
+  if (planner === null && executor === null) {
+    throw new Error(`配置文件 ${scope}.orchestrator.source 为 explicit 时至少需指定 planner 或 executor`)
+  }
+  return {
+    source: 'explicit',
+    ...(planner !== null ? { planner } : {}),
+    ...(executor !== null ? { executor } : {}),
+  }
+}
+
+export function defaultAgyAppConfigPath(): string {
+  const override = process.env.SUPER_AGENT_AGY_APP_CONFIG_PATH?.trim()
+  if (override) return resolve(override)
+  return join(homedir(), '.gemini', 'config', 'config.json')
+}
+
+function defaultAgyAppPlannerForModel(model?: string | null): string {
+  const norm = model ? normalizeModelToken(model) : ''
+  if (norm === 'gemini-pro-orchestrator' || norm.includes('carbon')) {
+    return 'gemini-4-carbon-high'
+  }
+  return 'gemini-4-neon-high'
+}
+
+export function readAgyAppOrchestratorSettings(options?: {
+  readonly configPath?: string
+  readonly model?: string | null
+}): ResolvedOrchestratorSnapshot {
+  const configFile = options?.configPath?.trim()
+    ? resolve(options.configPath.trim())
+    : defaultAgyAppConfigPath()
+  if (!existsSync(configFile)) {
+    return {
+      source: 'agy-app',
+      configFile,
+      planner: null,
+      executor: null,
+      plannerSource: 'unset',
+      executorSource: 'unset',
+      warning: `无法读取 AGY App 配置文件 ${configFile}（文件不存在）`,
+    }
+  }
+  let parsed: Record<string, unknown> | undefined
+  try {
+    parsed = asRecord(JSON.parse(readFileSync(configFile, 'utf8')))
+  } catch (error) {
+    return {
+      source: 'agy-app',
+      configFile,
+      planner: null,
+      executor: null,
+      plannerSource: 'unset',
+      executorSource: 'unset',
+      warning: `无法解析 AGY App 配置文件 ${configFile}: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  if (!parsed) {
+    return {
+      source: 'agy-app',
+      configFile,
+      planner: null,
+      executor: null,
+      plannerSource: 'unset',
+      executorSource: 'unset',
+      warning: `AGY App 配置文件 ${configFile} 格式无效`,
+    }
+  }
+  const userSettings = asRecord(parsed.userSettings) ?? {}
+  const rawPlanner = typeof userSettings.orchestratorModel === 'string'
+    ? userSettings.orchestratorModel.trim()
+    : ''
+  const rawExecutor = typeof userSettings.orchestratorExecutorModel === 'string'
+    ? userSettings.orchestratorExecutorModel.trim()
+    : ''
+  const hasExplicitPlanner = rawPlanner.length > 0 && rawPlanner !== 'MODEL_UNSPECIFIED'
+  const hasExplicitExecutor = rawExecutor.length > 0 && rawExecutor !== 'MODEL_UNSPECIFIED'
+  return {
+    source: 'agy-app',
+    configFile,
+    planner: hasExplicitPlanner ? rawPlanner : defaultAgyAppPlannerForModel(options?.model),
+    executor: hasExplicitExecutor ? rawExecutor : 'gemini-helium-high',
+    plannerSource: hasExplicitPlanner ? 'agy-app-setting' : 'agy-app-default',
+    executorSource: hasExplicitExecutor ? 'agy-app-setting' : 'agy-app-default',
+  }
+}
+
+export function resolveOrchestratorSnapshot(
+  roleModel: RoleModel,
+  options?: { readonly agyAppConfigPath?: string },
+): ResolvedOrchestratorSnapshot | null {
+  if (!roleModel.orchestrator) return null
+  if (roleModel.orchestrator.source === 'agy-app') {
+    return readAgyAppOrchestratorSettings({
+      configPath: options?.agyAppConfigPath,
+      model: roleModel.model,
+    })
+  }
+  const planner = roleModel.orchestrator.planner?.trim() || null
+  const executor = roleModel.orchestrator.executor?.trim() || null
+  return {
+    source: 'explicit',
+    planner,
+    executor,
+    plannerSource: planner ? 'explicit' : 'unset',
+    executorSource: executor ? 'explicit' : 'unset',
+  }
+}
+
 function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false, scope = 'role'): RoleModel {
   if (raw === undefined || raw === null) return fallback
   const obj = asRecord(raw)
   if (!obj) throw new Error(`配置文件 ${scope} 必须为对象`)
-  assertAllowedKeys(obj, ALLOWED_ROLE_MODEL_KEYS, scope, '允许字段: model, provider, reasoningEffort, fallbacks')
+  assertAllowedKeys(obj, ALLOWED_ROLE_MODEL_KEYS, scope, '允许字段: model, provider, reasoningEffort, fallbacks, orchestrator')
   if (obj.model !== undefined && obj.model !== null && typeof obj.model !== 'string') {
     throw new Error(`配置文件 ${scope}.model 必须为字符串或 null`)
   }
@@ -105,6 +247,7 @@ function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false,
   const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
   const reasoningEffort = parseReasoningEffort(obj.reasoningEffort, `${scope}.reasoningEffort`) ?? (requireModel && !parsedModel ? fallback.reasoningEffort : undefined)
   assertModelAndEffortConsistent(model, reasoningEffort)
+  const orchestrator = parseRoleOrchestrator(obj.orchestrator, model, scope)
   if (obj.fallbacks !== undefined && !Array.isArray(obj.fallbacks)) {
     throw new Error(`配置文件 ${scope}.fallbacks 必须为数组`)
   }
@@ -112,7 +255,7 @@ function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false,
     ? obj.fallbacks.map((item, idx) => {
         const entry = asRecord(item)
         if (!entry) throw new Error(`配置文件 ${scope}.fallbacks[${idx}] 必须为对象`)
-        assertAllowedKeys(entry, ALLOWED_ROLE_MODEL_KEYS, `${scope}.fallbacks[${idx}]`, '允许字段: model, provider, reasoningEffort, fallbacks')
+        assertAllowedKeys(entry, ALLOWED_ROLE_MODEL_KEYS, `${scope}.fallbacks[${idx}]`, '允许字段: model, provider, reasoningEffort, fallbacks, orchestrator')
         const fm = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : null
         const fp = typeof entry.provider === 'string' && entry.provider.trim() ? entry.provider.trim() : undefined
         const fe = parseReasoningEffort(entry.reasoningEffort, `${scope}.fallbacks[${idx}].reasoningEffort`)
@@ -123,6 +266,7 @@ function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false,
     model,
     ...(provider !== undefined ? { provider } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    ...(orchestrator !== undefined ? { orchestrator } : {}),
     ...(fallbacks && fallbacks.length > 0 ? { fallbacks } : {}),
   }
 }

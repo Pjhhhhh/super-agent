@@ -250,6 +250,25 @@ export function parsePermissionOptions(rawOptions: unknown): PermissionOption[] 
   return result
 }
 
+export type ApprovalOptionIntent = 'allow' | 'deny' | 'unknown'
+
+const STRUCTURED_ALLOW_OPTION_RE = /^(?:allow_once|allow_always|approve_once|approve_always)$/i
+const STRUCTURED_DENY_OPTION_RE = /^(?:reject_once|reject_always|deny_once|deny_always)$/i
+const EN_DENY_OPTION_RE = /^(?:reject|deny|cancel|abort|no|nope|refuse|disallow|disapprove|forbid|block|decline)(?:$|[\s_:-])|\b(?:do\s+not|don't|not)\s+(?:allow|approve|permit|accept|confirm|proceed)\b|reject_(?:once|always)|deny_(?:once|always)/i
+const ZH_DENY_OPTION_RE = /(?:拒绝|否决|取消|驳回|打回|禁止|不予|不批准|不允许|不同意|不通过|不接受|不确认|不可|不要|不行|不放行|不执行|不得|暂不)|^否$/
+const EXPLICIT_ALLOW_OPTION_RE = /^(?:allow|approve|yes|ok|okay|confirm|accept|permit)(?:$|[\s_:-](?:once|always|this|all|it)$)|^(?:允许|批准|同意|确认|放行|通过|准许|同意执行|允许一次|仅本次允许|始终允许|本次允许|允许本次)$/i
+
+export function classifyApprovalOptionIntent(raw: unknown): ApprovalOptionIntent {
+  if (typeof raw !== 'string') return 'unknown'
+  const normalized = raw.trim().replace(/[。！!？?，,、；;]+$/g, '').trim()
+  if (!normalized) return 'unknown'
+  if (STRUCTURED_ALLOW_OPTION_RE.test(normalized)) return 'allow'
+  if (STRUCTURED_DENY_OPTION_RE.test(normalized)) return 'deny'
+  if (EN_DENY_OPTION_RE.test(normalized) || ZH_DENY_OPTION_RE.test(normalized)) return 'deny'
+  if (EXPLICIT_ALLOW_OPTION_RE.test(normalized)) return 'allow'
+  return 'unknown'
+}
+
 export function selectPermissionOutcome(
   options: readonly PermissionOption[],
   allow: boolean,

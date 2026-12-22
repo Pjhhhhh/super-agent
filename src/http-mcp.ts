@@ -750,6 +750,8 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     ...(ticket.reasoningConfirmed !== undefined ? { reasoningConfirmed: ticket.reasoningConfirmed } : {}),
     ...(ticket.reasoningMismatch !== undefined ? { reasoningMismatch: ticket.reasoningMismatch } : {}),
     ...(ticket.reasoningEvidenceSource !== undefined ? { reasoningEvidenceSource: ticket.reasoningEvidenceSource } : {}),
+    ...(ticket.orchestratorConfig !== undefined ? { orchestratorConfig: ticket.orchestratorConfig } : {}),
+    ...(ticket.orchestratorProof !== undefined ? { orchestratorProof: ticket.orchestratorProof } : {}),
     ...(ticket.modelWarning !== undefined ? { modelWarning: ticket.modelWarning } : {}),
     ...(ticket.retryAt !== undefined ? { retryAt: ticket.retryAt } : {}),
     ...(ticket.retryAtKnown !== undefined ? { retryAtKnown: ticket.retryAtKnown } : {}),

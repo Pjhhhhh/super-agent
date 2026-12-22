@@ -59,6 +59,8 @@ import {
   type LandingGateResult,
   type LaunchContext,
   type LeaseRecord,
+  type ModelEvidenceSource,
+  type OrchestratorModelProof,
   type OutboxRecord,
   type PoolKey,
   type QuiescenceState,
@@ -67,6 +69,7 @@ import {
   type ReconcileAuditMode,
   type ReconcileAuditRecord,
   type ReconcileProbeState,
+  type ResolvedOrchestratorSnapshot,
   type RetainedServiceRecord,
   type ReviewReportPayload,
   type ReviewStatus,
@@ -104,9 +107,16 @@ import {
 } from './subtasks.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
-import { assertModelAndEffortConsistent, formatModelEvidenceLine, resolveModelAndEffort } from './model-evidence.ts'
+import {
+  assertModelAndEffortConsistent,
+  formatModelEvidenceLine,
+  isAgyOrchestratorModel,
+  resolveModelAndEffort,
+} from './model-evidence.ts'
 import { evaluateCompletionModelProof, type AssignmentModelRecord } from './model-proof.ts'
 import { selectRoleModel } from './model-router.ts'
+import { resolveOrchestratorSnapshot } from './settings.ts'
+import { classifyApprovalOptionIntent } from './workspace-guard.ts'
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
 import {
   buildAdmissionKey,
@@ -399,6 +409,7 @@ export interface DomainOptions {
   readonly landingGate?: LandingGateCheck
   readonly maxGateRetries?: number
   readonly rateLimitBackoffMs?: number
+  readonly agyAppConfigPath?: string
   readonly rateLimitEvidence?: RateLimitEvidenceProvider
   readonly onLaunchPrepared?: (ctx: LaunchContext) => void
   readonly onWorkerHandleSaved?: (handle: WorkerHandle) => void
@@ -497,6 +508,7 @@ export class Domain {
   private landingGate: LandingGateCheck
   private readonly maxGateRetries: number
   private readonly rateLimitBackoffMs: number
+  private readonly agyAppConfigPath?: string
   private onLaunchPrepared?: (ctx: LaunchContext) => void
   private onWorkerHandleSaved?: (handle: WorkerHandle) => void
   private onGenerationEnded?: (assignmentId: string, generation: number) => void
@@ -558,6 +570,7 @@ export class Domain {
     this.landingGate = options.landingGate ?? (async () => ({ passed: true }))
     this.maxGateRetries = options.maxGateRetries ?? 1
     this.rateLimitBackoffMs = options.rateLimitBackoffMs ?? 15_000
+    this.agyAppConfigPath = options.agyAppConfigPath
     this.rateLimitEvidence = options.rateLimitEvidence
     this.onLaunchPrepared = options.onLaunchPrepared
     this.onWorkerHandleSaved = options.onWorkerHandleSaved
@@ -1558,6 +1571,8 @@ export class Domain {
       ...(assignmentView?.reasoningConfirmed !== undefined ? { reasoningConfirmed: assignmentView.reasoningConfirmed } : {}),
       ...(assignmentView?.reasoningMismatch !== undefined ? { reasoningMismatch: assignmentView.reasoningMismatch } : {}),
       ...(assignmentView?.reasoningEvidenceSource !== undefined ? { reasoningEvidenceSource: assignmentView.reasoningEvidenceSource } : {}),
+      ...(assignmentView?.orchestratorConfig !== undefined ? { orchestratorConfig: assignmentView.orchestratorConfig } : {}),
+      ...(assignmentView?.orchestratorProof !== undefined ? { orchestratorProof: assignmentView.orchestratorProof } : {}),
       ...(assignmentView?.modelWarning !== undefined ? { modelWarning: assignmentView.modelWarning } : {}),
       ...(assignmentView?.degraded !== undefined ? { degraded: assignmentView.degraded } : {}),
       ...(assignmentView?.degradeReason !== undefined ? { degradeReason: assignmentView.degradeReason } : {}),
@@ -1650,6 +1665,8 @@ export class Domain {
       reasoningConfirmed?: boolean
       reasoningMismatch?: boolean
       reasoningEvidenceSource?: TicketSummaryView['reasoningEvidenceSource']
+      orchestratorConfig?: ResolvedOrchestratorSnapshot | null
+      orchestratorProof?: OrchestratorModelProof | null
       modelWarning?: string | null
       degraded?: boolean
       degradeReason?: string | null
@@ -1695,6 +1712,8 @@ export class Domain {
         ...(modelMeta.reasoningConfirmed !== undefined ? { reasoningConfirmed: modelMeta.reasoningConfirmed } : {}),
         ...(modelMeta.reasoningMismatch !== undefined ? { reasoningMismatch: modelMeta.reasoningMismatch } : {}),
         ...(modelMeta.reasoningEvidenceSource !== undefined ? { reasoningEvidenceSource: modelMeta.reasoningEvidenceSource } : {}),
+        ...(modelMeta.orchestratorConfig !== undefined ? { orchestratorConfig: modelMeta.orchestratorConfig } : {}),
+        ...(modelMeta.orchestratorProof !== undefined ? { orchestratorProof: modelMeta.orchestratorProof } : {}),
         ...(modelMeta.modelWarning !== undefined ? { modelWarning: modelMeta.modelWarning } : {}),
         ...(modelMeta.degraded !== undefined ? { degraded: modelMeta.degraded } : {}),
         ...(modelMeta.degradeReason !== undefined ? { degradeReason: modelMeta.degradeReason } : {}),
@@ -2715,10 +2734,15 @@ export class Domain {
       fallbackModel: poolBase.model,
       fallbackEffort: poolBase.reasoningEffort,
     })
+    const keepOrchestrator = role !== 'router'
+      && role !== 'watchdog'
+      && isAgyOrchestratorModel(resolvedModel.model)
+      && poolBase.orchestrator !== undefined
     const baseModel: RoleModel = {
       model: resolvedModel.model,
       ...providerField,
       ...(resolvedModel.reasoningEffort !== undefined ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
+      ...(keepOrchestrator ? { orchestrator: poolBase.orchestrator } : {}),
       ...(!locked && poolBase.fallbacks ? { fallbacks: poolBase.fallbacks } : {}),
     }
     const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
@@ -2913,6 +2937,15 @@ export class Domain {
       this.store.saveDoc('launch_version', launchAttemptId, row.requirementsVersion)
       const { model, provider, reasoningEffort } = roleModel
       assertModelAndEffortConsistent(model, reasoningEffort)
+      const orchestratorSnapshot = row.role !== 'router'
+        && row.role !== 'watchdog'
+        && isAgyOrchestratorModel(model)
+        && roleModel.orchestrator
+        ? resolveOrchestratorSnapshot(roleModel, { agyAppConfigPath: this.agyAppConfigPath })
+        : null
+      const dispatchRoleModel: RoleModel = orchestratorSnapshot
+        ? { ...roleModel, resolvedOrchestrator: orchestratorSnapshot }
+        : roleModel
       this.store.saveDoc('launch_model', launchAttemptId, { model, provider, reasoningEffort })
       this.store.saveDoc('assignment_model', `${assignment.id}:${generation}`, {
         specifiedModel: meta.specifiedModel ?? null,
@@ -2921,6 +2954,7 @@ export class Domain {
         requestedModel: admission.requestedModel,
         selectedModel: admission.selectedModel,
         requestedReasoningEffort: roleModel.reasoningEffort ?? null,
+        ...(orchestratorSnapshot ? { orchestratorConfig: orchestratorSnapshot } : {}),
         degraded: admission.degraded,
         degradeReason: admission.degradeReason,
         retryAt: admission.retryAt,
@@ -2932,7 +2966,7 @@ export class Domain {
         ticketId: row.id,
         poolKey: execPool,
         ctx,
-        roleModel,
+        roleModel: dispatchRoleModel,
       }
     })
   }
@@ -3039,6 +3073,8 @@ export class Domain {
         || handle.reasoningConfirmed !== undefined
         || handle.reasoningMismatch !== undefined
         || handle.reasoningEvidenceSource !== undefined
+        || handle.orchestratorConfig !== undefined
+        || handle.orchestratorProof !== undefined
         || handle.modelWarning !== undefined
       ) {
         const modelKey = `${assignmentId}:${generation}`
@@ -3061,6 +3097,8 @@ export class Domain {
           ...(handle.reasoningConfirmed !== undefined ? { reasoningConfirmed: handle.reasoningConfirmed } : {}),
           ...(handle.reasoningMismatch !== undefined ? { reasoningMismatch: handle.reasoningMismatch } : {}),
           ...(handle.reasoningEvidenceSource !== undefined ? { reasoningEvidenceSource: handle.reasoningEvidenceSource } : {}),
+          ...(handle.orchestratorConfig !== undefined ? { orchestratorConfig: handle.orchestratorConfig } : {}),
+          ...(handle.orchestratorProof !== undefined ? { orchestratorProof: handle.orchestratorProof } : {}),
           ...(handle.modelWarning !== undefined ? { modelWarning: handle.modelWarning } : {}),
         })
       }
@@ -5465,13 +5503,14 @@ export class Domain {
       if (current.status !== 'pending') {
         throw new Error(`Attention ${current.id} 状态为 ${current.status}，无法重复处理`)
       }
-      if (
-        current.kind === 'approval'
-        && input.allow === true
-        && typeof input.reply === 'string'
-        && /^(?:reject|deny|reject_once|reject_always|拒绝|不同意|取消|否决|不允许)$/i.test(input.reply.trim())
-      ) {
-        throw new Error('审批参数冲突：拒绝选项不能与 allow=true 同时提交')
+      if (current.kind === 'approval' && !current.assignmentId.startsWith('ambiguous-event:')) {
+        const replyText = typeof input.reply === 'string' ? input.reply.trim() : ''
+        if (input.allow === true && replyText && classifyApprovalOptionIntent(replyText) === 'deny') {
+          throw new Error('审批参数冲突：否定选项不能与 allow=true 同时提交')
+        }
+        if (input.allow === undefined && replyText && classifyApprovalOptionIntent(replyText) === 'unknown') {
+          throw new Error('审批选项含义未明确，请明确选择允许或拒绝')
+        }
       }
       const at = this.now()
       const isAmbiguous = current.assignmentId.startsWith('ambiguous-event:')
@@ -6295,6 +6334,7 @@ export class Domain {
             confirmedReasoningEffort: modelMeta?.confirmedReasoningEffort ?? null,
             reasoningConfirmed: modelMeta?.reasoningConfirmed,
             reasoningMismatch: modelMeta?.reasoningMismatch,
+            orchestratorConfig: modelMeta?.orchestratorConfig ?? null,
             startedAt: handle.startedAt,
           })
         : null

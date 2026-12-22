@@ -10,6 +10,7 @@ import {
   isNoWorkspace,
   parseAutoRoutePolicy,
   type AutoRoutePolicy,
+  type ResolvedOrchestratorSnapshot,
 } from './contracts.ts'
 
 export interface SuperAgentPaths {
@@ -143,6 +144,77 @@ export function ensureIsolatedAgyGeminiDir(homeDir: string): string {
     chmodSync(mcpConfigPath, 0o600)
   }
   return geminiDir
+}
+
+function readJsonRecordSafe(filePath: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    return {}
+  }
+}
+
+function writeJsonAtomic600(filePath: string, data: Record<string, unknown>): void {
+  const dir = dirname(filePath)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const content = `${JSON.stringify(data, null, 2)}\n`
+  let needsWrite = true
+  try {
+    needsWrite = readFileSync(filePath, 'utf8') !== content
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (!needsWrite) return
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  writeFileSync(tmpPath, content, { mode: 0o600 })
+  chmodSync(tmpPath, 0o600)
+  renameSync(tmpPath, filePath)
+}
+
+export function syncIsolatedAgyOrchestratorSettings(
+  geminiDir: string,
+  orchestrator: ResolvedOrchestratorSnapshot | null,
+): void {
+  const resolved = resolve(geminiDir)
+  const cliDir = join(resolved, 'antigravity-cli')
+  const settingsPath = join(cliDir, 'settings.json')
+  const configDir = join(resolved, 'config')
+  const configPath = join(configDir, 'config.json')
+  const prevSettings = readJsonRecordSafe(settingsPath)
+  const nextSettings: Record<string, unknown> = { ...prevSettings }
+  const planner = orchestrator?.planner?.trim() || ''
+  const executor = orchestrator?.executor?.trim() || ''
+  if (orchestrator && (planner || executor)) {
+    nextSettings.orchestrator = { planner, executor }
+    writeJsonAtomic600(settingsPath, nextSettings)
+  } else if ('orchestrator' in nextSettings) {
+    delete nextSettings.orchestrator
+    writeJsonAtomic600(settingsPath, nextSettings)
+  }
+  const prevConfig = readJsonRecordSafe(configPath)
+  const prevUserSettings = typeof prevConfig.userSettings === 'object' && prevConfig.userSettings !== null && !Array.isArray(prevConfig.userSettings)
+    ? (prevConfig.userSettings as Record<string, unknown>)
+    : {}
+  const targetPlannerModel = planner || 'MODEL_UNSPECIFIED'
+  const targetExecutorModel = executor || 'MODEL_UNSPECIFIED'
+  if (
+    prevUserSettings.orchestratorModel !== targetPlannerModel
+    || prevUserSettings.orchestratorExecutorModel !== targetExecutorModel
+  ) {
+    const nextConfig: Record<string, unknown> = {
+      ...prevConfig,
+      userSettings: {
+        ...prevUserSettings,
+        orchestratorModel: targetPlannerModel,
+        orchestratorExecutorModel: targetExecutorModel,
+      },
+    }
+    writeJsonAtomic600(configPath, nextConfig)
+  }
 }
 
 export function normalizeLoopbackLsBaseUrl(rawAddress: string): string {

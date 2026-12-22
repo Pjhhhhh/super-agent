@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -941,7 +942,17 @@ export function createWatchdogSemanticDiagnoseHook(options: {
     const verdict = parseSemanticVerdict(raw.text, confirmedModel)
     const shouldNotify = verdict.verdict !== 'on_track' && verdict.confidence !== 'low'
     const diagnosedAt = nowIso()
-    const recordId = key('watchdog-semantic', ctx.ticketId, ctx.assignmentId, String(ctx.generation), ctx.fingerprint)
+    const advisoryId = key('watchdog-semantic', ctx.ticketId, ctx.assignmentId, String(ctx.generation), ctx.fingerprint)
+    const invocationToken = raw.hostSessionId?.trim() || randomUUID()
+    const recordId = key(
+      'watchdog-semantic-run',
+      ctx.ticketId,
+      ctx.assignmentId,
+      String(ctx.generation),
+      ctx.fingerprint,
+      diagnosedAt,
+      invocationToken,
+    )
     const record: SemanticDiagnosisRecord = {
       id: recordId,
       ticketId: ctx.ticketId,
@@ -974,7 +985,7 @@ export function createWatchdogSemanticDiagnoseHook(options: {
           ? '补充要求'
           : '暂停该任务'
       options.domain.store.enqueueOutbox({
-        id: recordId,
+        id: advisoryId,
         channel: {
           source: `local:${row.surface}`,
           thread: row.clientSessionId,
