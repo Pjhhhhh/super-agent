@@ -672,6 +672,98 @@ test('P0-2: 三级模型证明区分配置与实际推理且 minTimestamp 过滤
       })
       assert.equal(codexVerified.ok, true)
       assert.equal(codexVerified.runtimeVerified, true)
+
+      const repoLock = join(dir, 'repo-lock')
+      mkdirSync(repoLock, { recursive: true })
+      const lockDomain = new Domain({ dbPath: join(dir, 'lock.sqlite'), settings: makeSettings('gemini-helium-low') })
+      try {
+        const [tDisplayOk] = lockDomain.submit({
+          opId: 'p02-lock-display-ok',
+          workspace: repoLock,
+          channel: { surface: 'agy-cli', clientSessionId: 'u-lock-ok' },
+          message: 'display name matches locked model',
+          tasks: [{ title: 'lock-ok', instructions: 'go', mode: 'live_read', role: 'worker', model: 'gemini-helium-low', modelLocked: true }],
+        })
+        const displayOkAdapter: HostWorkerAdapter = {
+          adapter: 'agy-cli',
+          async startAssignment(ctx) {
+            return {
+              adapter: 'agy-cli',
+              assignmentId: ctx.assignmentId,
+              generation: ctx.generation,
+              hostSessionId: sid,
+              hostTurnId: 't-lock-ok',
+              pgid: 1,
+              requestedModel: 'gemini-helium-low',
+              hostModelName: 'Gemini Helium (Low)',
+              confirmedModel: 'Gemini Helium (Low)',
+              modelConfirmed: true,
+              modelEvidenceSource: 'acp_config_options',
+            }
+          },
+          async deliverInput(_h, b) { return { attemptId: b[0]?.attemptId ?? 'a', accepted: true, hostTurnId: 't' } },
+          async requestStop() {},
+          async confirmQuiescence() { return { quiescent: true, unknown: false, reason: 'done' } },
+          verifyRuntimeModelEvidence: h => agyAdapter.verifyRuntimeModelEvidence({ ...h, startedAt: startAt }),
+        }
+        await lockDomain.dispatchLaunches({ 'agy-cli': displayOkAdapter })
+        const okLaunched = lockDomain.get(tDisplayOk!.id)!
+        const okDone = await lockDomain.verifyAndComplete(tDisplayOk!.id, {
+          assignmentId: okLaunched.assignmentId!,
+          generation: okLaunched.generation,
+          requirementsVersion: okLaunched.requirementsVersion,
+          summary: 'done with display name config',
+          accepted: true,
+        }, { 'agy-cli': displayOkAdapter })
+        assert.equal(okDone.status, 'completed')
+        assert.equal(okDone.runtimeModelConfirmed, true)
+        assert.equal(okDone.modelMismatch, false)
+
+        const badSid = 'sess-lock-bad'
+        const badLogDir = join(brain, badSid, '.system_generated', 'logs')
+        mkdirSync(badLogDir, { recursive: true })
+        writeFileSync(
+          join(badLogDir, 'transcript.jsonl'),
+          `${JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-neon-medium', created_at: newAt })}\n`,
+        )
+        const [tDisplayBad] = lockDomain.submit({
+          opId: 'p02-lock-display-bad',
+          workspace: repoLock,
+          channel: { surface: 'agy-cli', clientSessionId: 'u-lock-bad' },
+          message: 'different model must stay blocked',
+          tasks: [{ title: 'lock-bad', instructions: 'go', mode: 'live_read', role: 'worker', model: 'gemini-helium-low', modelLocked: true }],
+        })
+        const displayBadAdapter: HostWorkerAdapter = {
+          ...displayOkAdapter,
+          async startAssignment(ctx) {
+            return {
+              adapter: 'agy-cli',
+              assignmentId: ctx.assignmentId,
+              generation: ctx.generation,
+              hostSessionId: badSid,
+              hostTurnId: 't-lock-bad',
+              pgid: 1,
+              requestedModel: 'gemini-helium-low',
+              hostModelName: 'Gemini Neon (Medium)',
+              confirmedModel: 'Gemini Neon (Medium)',
+              modelConfirmed: true,
+              modelEvidenceSource: 'acp_config_options',
+            }
+          },
+        }
+        await lockDomain.dispatchLaunches({ 'agy-cli': displayBadAdapter })
+        const badLaunched = lockDomain.get(tDisplayBad!.id)!
+        const badDone = await lockDomain.verifyAndComplete(tDisplayBad!.id, {
+          assignmentId: badLaunched.assignmentId!,
+          generation: badLaunched.generation,
+          requirementsVersion: badLaunched.requirementsVersion,
+          summary: 'wrong model must fail',
+          accepted: true,
+        }, { 'agy-cli': displayBadAdapter })
+        assert.equal(badDone.status, 'failed')
+      } finally {
+        lockDomain.close()
+      }
     } finally {
       agyAdapter.close()
       codexAdapter.close()

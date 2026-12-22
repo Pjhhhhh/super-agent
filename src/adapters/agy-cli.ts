@@ -1801,8 +1801,11 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
     const session = this.sessions.get(handle.assignmentId)
     const resolvedId = session?.resolvedModelId ?? handle.resolvedModelId ?? requestedModel
-    const expectedName = session?.expectedModelName ?? handle.hostModelName ?? null
     const modelsObj = session?.modelsObj ?? {}
+    const expectedName = session?.expectedModelName
+      ?? (handle.hostModelName && agyModelsMatch(handle.hostModelName, requestedModel, null, modelsObj)
+        ? handle.hostModelName
+        : null)
     const trEv = this.readRuntimeModelEvidence(handle.hostSessionId, handle.startedAt ?? null)
     if (trEv && trEv.plannerStepCount > 0) {
       if (trEv.models.length === 0) {

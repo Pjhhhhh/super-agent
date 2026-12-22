@@ -104,7 +104,7 @@ import {
 } from './subtasks.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
-import { formatModelEvidenceLine } from './model-evidence.ts'
+import { agyModelsMatch, formatModelEvidenceLine } from './model-evidence.ts'
 import { selectRoleModel } from './model-router.ts'
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
 import {
@@ -6250,6 +6250,8 @@ export class Domain {
         modelConfirmed?: boolean
         modelMismatch?: boolean
         modelUnconfirmed?: boolean
+        runtimeModelConfirmed?: boolean
+        runtimeConfirmedModel?: string | null
         modelEvidenceSource?: TicketSummaryView['modelEvidenceSource']
         modelEvidenceAt?: string | null
         requestedReasoningEffort?: ReasoningEffort | null
@@ -6263,6 +6265,7 @@ export class Domain {
       const effectiveReqModel = modelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? modelMeta?.requestedModel ?? modelMeta?.selectedModel ?? null
       const explicitReqEffort = modelMeta?.specifiedReasoningEffort ?? ticketMeta.specifiedReasoningEffort ?? null
       const effectiveReqEffort = explicitReqEffort ?? (effectiveReqModel ? (modelMeta?.requestedReasoningEffort ?? null) : null)
+      let latestModelMeta = modelMeta
       if ((effectiveReqModel || explicitReqEffort) && typeof adapter?.verifyRuntimeModelEvidence === 'function') {
         const runtimeCheck = adapter.verifyRuntimeModelEvidence({
           adapter: handle.adapter,
@@ -6284,7 +6287,7 @@ export class Domain {
           startedAt: handle.startedAt,
         })
         const runtimeVerified = runtimeCheck.runtimeVerified === true
-        this.store.saveDoc('assignment_model', modelKey, {
+        const nextModelMeta = {
           ...(modelMeta ?? {}),
           confirmedModel: runtimeCheck.confirmedModel ?? modelMeta?.confirmedModel ?? null,
           modelConfirmed: runtimeVerified ? true : (runtimeCheck.mismatch ? false : modelMeta?.modelConfirmed === true),
@@ -6297,7 +6300,9 @@ export class Domain {
           ...(runtimeCheck.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: runtimeCheck.confirmedReasoningEffort } : {}),
           ...(runtimeCheck.reasoningConfirmed !== undefined ? { reasoningConfirmed: runtimeCheck.reasoningConfirmed } : {}),
           ...(runtimeCheck.reasoningMismatch !== undefined ? { reasoningMismatch: runtimeCheck.reasoningMismatch } : {}),
-        })
+        }
+        this.store.saveDoc('assignment_model', modelKey, nextModelMeta)
+        latestModelMeta = nextModelMeta
         if (!runtimeCheck.ok || !runtimeVerified) {
           return this.fail(
             stillVerifying.id,
@@ -6307,13 +6312,24 @@ export class Domain {
           )
         }
       }
-      const lockedModel = modelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? null
-      const modelMismatch = modelMeta?.modelMismatch === true
-        || Boolean(lockedModel && modelMeta?.confirmedModel && modelMeta.confirmedModel !== lockedModel)
-      if (isLocked && (modelMismatch || modelMeta?.reasoningMismatch === true)) {
+      const lockedModel = latestModelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? null
+      const actualConfirmed = latestModelMeta?.confirmedModel ?? null
+      const isAgyAdapter = handle.adapter === 'agy-cli' || handle.adapter === 'agy-app'
+      const safeExpectedHostName = lockedModel && latestModelMeta?.hostModelName && agyModelsMatch(latestModelMeta.hostModelName, lockedModel)
+        ? latestModelMeta.hostModelName
+        : null
+      const lockedModelMismatch = Boolean(
+        lockedModel
+        && actualConfirmed
+        && (isAgyAdapter
+          ? !agyModelsMatch(actualConfirmed, lockedModel, safeExpectedHostName)
+          : actualConfirmed !== lockedModel),
+      )
+      const modelMismatch = latestModelMeta?.modelMismatch === true || lockedModelMismatch
+      if (isLocked && (modelMismatch || latestModelMeta?.reasoningMismatch === true)) {
         return this.fail(
           stillVerifying.id,
-          `实证模型或推理档位与锁定要求不符（要求 ${lockedModel ?? 'default'}，实证 ${modelMeta?.confirmedModel ?? '未知'}），禁止按原要求报成功`,
+          `实证模型或推理档位与锁定要求不符（要求 ${lockedModel ?? 'default'}，实证 ${actualConfirmed ?? '未知'}），禁止按原要求报成功`,
           handle.assignmentId,
           handle.generation,
         )
