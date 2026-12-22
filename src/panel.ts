@@ -817,6 +817,7 @@ const PANEL_SCRIPT = String.raw`
   const NO_WORKSPACE_LABEL = '无目录会话';
   const PROTOCOL_VERSION = '2026-01-26';
   const TERMINAL = { completed: true, cancelled: true };
+  const INACTIVE = { completed: true, cancelled: true, failed: true, paused: true };
   const RESUMABLE = { paused: true, failed: true, needs_reconcile: true };
   const UNSAFE_ID = /[\s"'$&|;<>\\\u0000-\u001f\u007f]/;
   const TAB_KEYS = ['overview', 'tickets', 'sessions', 'outbox'];
@@ -1255,7 +1256,8 @@ const PANEL_SCRIPT = String.raw`
     const routers = data.routerSessions || [];
     const activeRouters = routers.filter(function (s) { return s.status === 'active'; });
     const doneCount = tickets.filter(function (t) { return t.status === 'completed'; }).length;
-    const activeCount = tickets.filter(function (t) { return !TERMINAL[t.status] && t.status !== 'paused'; }).length;
+    const activeCount = tickets.filter(function (t) { return !INACTIVE[t.status]; }).length;
+    const reconcileCount = tickets.filter(function (t) { return t.status === 'needs_reconcile'; }).length;
     const usedSlots = pools.reduce(function (acc, p) { return acc + Number(p.activeSlots || 0); }, 0);
     const totalSlots = pools.reduce(function (acc, p) { return acc + Number(p.maxWorkers || 0); }, 0);
     const queuedSlots = pools.reduce(function (acc, p) { return acc + Number(p.queuedCount || 0); }, 0);
@@ -1267,6 +1269,7 @@ const PANEL_SCRIPT = String.raw`
       activeRouters: activeRouters,
       doneCount: doneCount,
       activeCount: activeCount,
+      reconcileCount: reconcileCount,
       usedSlots: usedSlots,
       totalSlots: totalSlots,
       queuedSlots: queuedSlots,
@@ -1301,16 +1304,16 @@ const PANEL_SCRIPT = String.raw`
       h('div', { className: 'top-meta' },
         pill,
         timeEl,
-        button('刷新', 'refresh', function () { refresh(false, false); }, { className: 'compact ghost' })));
+        button('刷新', 'refresh', function () { refresh(false, true); }, { className: 'compact ghost' })));
   }
 
-  function renderTabBar(counts, attentionCount) {
+  function renderTabBar(counts, attentionCount, activeCount, reconcileCount) {
     const bar = h('nav', { className: 'tab-bar', 'data-role': 'tab-bar', role: 'tablist' });
     const defs = [
-      { key: 'overview', label: '总览', count: null, alert: false },
-      { key: 'tickets', label: '工单', count: counts.tickets, alert: attentionCount > 0 },
-      { key: 'sessions', label: '会话', count: counts.sessions, alert: false },
-      { key: 'outbox', label: '回执', count: counts.outbox, alert: false }
+      { key: 'overview', label: '总览', count: null, alert: false, running: 0 },
+      { key: 'tickets', label: '工单', count: counts.tickets, alert: attentionCount > 0 || reconcileCount > 0, running: activeCount },
+      { key: 'sessions', label: '会话', count: counts.sessions, alert: false, running: 0 },
+      { key: 'outbox', label: '回执', count: counts.outbox, alert: false, running: 0 }
     ];
     domRefs.tabButtons = {};
     defs.forEach(function (def) {
@@ -1325,12 +1328,43 @@ const PANEL_SCRIPT = String.raw`
       },
       h('span', { text: def.label }),
       def.count !== null ? h('span', { className: 'tab-count', text: String(def.count) }) : null,
-      def.alert ? h('span', { className: 'tab-alert-dot', title: '存在待审批 Attention' }) : null);
+      def.running > 0 ? h('span', { className: 'pulse-dot', 'data-tone': 'ok', 'data-pulse': 'true', title: '运行中 ' + def.running }) : null,
+      def.alert ? h('span', { className: 'tab-alert-dot', title: attentionCount > 0 ? '存在待审批 Attention' : '存在需人工核对工单' }) : null);
       btn.addEventListener('click', function () { switchTab(def.key); });
       domRefs.tabButtons[def.key] = btn;
       bar.append(btn);
     });
     return bar;
+  }
+
+  function renderScopeBanner(data, m) {
+    const hiddenRunning = Math.max(0, m.usedSlots - m.activeCount);
+    const filter = data && data.filter;
+    const serverScoped = Boolean(filter && !filter.all && (filter.surface || filter.workspace));
+    if (hiddenRunning <= 0 && !(serverScoped && !state.surface && !state.workspace && !state.all)) {
+      return null;
+    }
+    const parts = [];
+    if (hiddenRunning > 0) {
+      parts.push('当前筛选范围外有 ' + hiddenRunning + ' 个运行中任务');
+    }
+    if (serverScoped) {
+      const scopeTags = [];
+      if (filter.surface) scopeTags.push(String(filter.surface));
+      if (filter.workspace) scopeTags.push(formatWorkspaceLabel(filter.workspace));
+      parts.push('当前视图范围：' + scopeTags.join(' · '));
+    }
+    const showAllBtn = button('显示全部', 'show-all-scope', function () {
+      state.all = true;
+      state.surface = '';
+      state.workspace = '';
+      switchTab('tickets');
+      refresh(false, true);
+    }, { className: 'compact primary', 'data-action': 'show-all-scope' });
+    return h('section', { className: 'diag-banner', 'data-role': 'scope-banner' },
+      h('div', { className: 'row between' },
+        h('span', { text: parts.join('（') + (hiddenRunning > 0 && serverScoped ? '）' : '') }),
+        showAllBtn));
   }
 
   function renderPolicyCard(data) {
@@ -1635,10 +1669,21 @@ const PANEL_SCRIPT = String.raw`
     allBox.checked = state.all;
     allBox.addEventListener('change', function () { state.all = allBox.checked; refresh(false, false); });
 
+    const hasActiveFilter = Boolean(state.surface || state.workspace || state.all);
+    const resetBtn = hasActiveFilter
+      ? button('重置', 'reset-filters', function () {
+          state.surface = '';
+          state.workspace = '';
+          state.all = false;
+          refresh(false, true);
+        }, { className: 'compact ghost', 'data-action': 'reset-filters' })
+      : null;
+
     return h('header', { className: 'toolbar', 'data-role': 'filters' },
       surfaceSelect,
       workspaceSelect,
-      h('label', { className: 'toggle-chip' }, allBox, h('span', { text: ' 全部范围 (--all)' })));
+      h('label', { className: 'toggle-chip' }, allBox, h('span', { text: ' 全部范围 (--all)' })),
+      resetBtn);
   }
 
   function attentionKindLabel(item, isAmbiguous) {
@@ -1911,7 +1956,9 @@ const PANEL_SCRIPT = String.raw`
       } else {
         actions.append(button('暂停', 'pause', function () { mutate('sa_control', { id: ticket.id, action: 'pause' }); }, { className: 'compact' }));
       }
-      actions.append(button('取消', 'cancel', function () { mutate('sa_control', { id: ticket.id, action: 'cancel' }); }, { className: 'compact danger' }));
+      if (ticket.status !== 'failed') {
+        actions.append(button('取消', 'cancel', function () { mutate('sa_control', { id: ticket.id, action: 'cancel' }); }, { className: 'compact danger' }));
+      }
     }
     actions.append(button(state.details[ticket.id] ? '收起' : '展开', 'expand', function () { toggleDetails(ticket); }, { className: 'compact' }));
     if (!noWorkspace) {
@@ -1963,7 +2010,7 @@ const PANEL_SCRIPT = String.raw`
       const shortId = String(session.clientSessionId || '').slice(0, 8);
       const prefix = session.isPartial ? '≥ ' : '';
       const isActive = session.status === 'active';
-      const selfText = '自身: ' + formatTokenUsageText(session.selfTokenUsage);
+      const selfText = '自身: ' + formatPoolCompactTokens(session.selfTokenUsage);
       const spawnedText = '派生 Ticket (' + ((session.ticketIds && session.ticketIds.length) || 0) + '): ' + formatCompactTokens(session.spawnedWorkerTokenUsage);
       const attrText = '归因小计: ' + prefix + formatCompactTokens(session.attributedTokenUsage);
       const cleanTitle = String(session.title || '只读 Router 主会话').replace(/\s+/g, ' ').trim();
@@ -1989,7 +2036,7 @@ const PANEL_SCRIPT = String.raw`
             })),
           h('div', { className: 'router-title', text: cleanTitle }))),
       h('div', { className: 'router-ledger', 'data-role': 'router-token-usage' },
-        h('span', { className: 'ledger-cell', text: selfText }),
+        h('span', { className: 'ledger-cell', title: formatTokenUsageText(session.selfTokenUsage), text: selfText }),
         h('span', { className: 'ledger-cell', text: spawnedText }),
         h('span', { className: 'ledger-cell', text: attrText })));
       box.append(card);
@@ -2080,7 +2127,7 @@ const PANEL_SCRIPT = String.raw`
       className: 'tab-panel',
       'data-tab-panel': 'tickets',
       'data-tab-hidden': state.tab === 'tickets' ? 'false' : 'true'
-    }, renderFilters(data), attentionBox, ticketBox);
+    }, renderFilters(data), renderScopeBanner(data, m), attentionBox, ticketBox);
   }
 
   function renderOutboxTab(m, receipts, ticketTitleById) {
@@ -2146,7 +2193,7 @@ const PANEL_SCRIPT = String.raw`
       tickets: metrics.tickets.length,
       sessions: metrics.routers.length,
       outbox: receipts.length
-    }, attentions.length));
+    }, attentions.length, metrics.activeCount, metrics.reconcileCount));
 
     const overviewPanel = h('div', {
       className: 'tab-panel',
@@ -2156,6 +2203,7 @@ const PANEL_SCRIPT = String.raw`
     renderWatchdogDiagnosesBanner(data.recentWatchdogDiagnoses, data.watchdogTokenUsage),
     renderPolicyCard(data),
     renderKpiAccordion(data, attentions, metrics),
+    renderScopeBanner(data, metrics),
     renderNeedsReconcileBanner(metrics.tickets),
     renderAttentionBanner(attentions),
     renderPools(data, metrics),

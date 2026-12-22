@@ -585,6 +585,22 @@ test('P1-5 工作区绑定会话拒绝跨目录 sa_submit，未绑定会话可�
     arguments: { all: true },
   }, { 'Mcp-Session-Id': globalSid })).json() as { result?: { structuredContent: { tickets: unknown[] } } }
   assert.equal(panel.result?.structuredContent.tickets.length, 2)
+
+  const rootSid = (await post('initialize', {}, {
+    'x-super-agent-workspace': '/',
+    'x-super-agent-multiplexed': '1',
+  })).headers.get('mcp-session-id')!
+  const rootPanel = await (await post('tools/call', {
+    name: 'sa_open_panel',
+    arguments: {},
+  }, { 'Mcp-Session-Id': rootSid })).json() as { result?: { structuredContent: { tickets: Array<{ id: string; ref: string }> } } }
+  assert.equal(rootPanel.result?.structuredContent.tickets.length, 2, '根目录 / 不应锁死全局面板可见性')
+  const readRes = await (await post('tools/call', {
+    name: 'sa_read',
+    arguments: { ref: rootPanel.result!.structuredContent.tickets[0]!.ref },
+  }, { 'Mcp-Session-Id': rootSid })).json() as { error?: { message: string }; result?: { isError?: boolean } }
+  assert.equal(readRes.error, undefined)
+  assert.notEqual(readRes.result?.isError, true)
 }))
 
 test('P1-6 默认 landingGate 以合并证据校验远端交付，不因 Worker 省略 evidence 误拒', () => isolated(async (c, a, work) => {

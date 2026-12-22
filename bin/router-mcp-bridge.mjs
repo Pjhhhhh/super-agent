@@ -108,8 +108,13 @@ function buildInitHeaders(authToken) {
   }
   try {
     const cwd = realpathSync(process.cwd())
-    if (/^[\x20-\x7e]+$/.test(cwd)) headers['x-super-agent-workspace'] = cwd
-    else headers['x-super-agent-workspace-encoded'] = encodeURIComponent(cwd)
+    let homeReal = ''
+    try { homeReal = realpathSync(homedir()) } catch {}
+    const skipWorkspaceHeader = /^\/+$/.test(cwd) || (isMultiplexed && Boolean(homeReal) && cwd === homeReal)
+    if (!skipWorkspaceHeader) {
+      if (/^[\x20-\x7e]+$/.test(cwd)) headers['x-super-agent-workspace'] = cwd
+      else headers['x-super-agent-workspace-encoded'] = encodeURIComponent(cwd)
+    }
   } catch {
     throw new Error('无法确认 MCP 工作目录')
   }
