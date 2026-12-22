@@ -2830,6 +2830,9 @@ export class CoordinatorServer {
           return
         }
       }
+      if (/^\/+$/.test(headerWorkspace)) {
+        headerWorkspace = ''
+      }
       let boundChannel: ChannelContext | undefined
       let pendingClientSessionId: string | undefined
       let multiplexed = headerMultiplexed

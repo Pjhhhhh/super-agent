@@ -1002,3 +1002,56 @@ test('12. 面板排序置顶活跃单、隐藏终态 Watchdog 提醒、回执倒
     }
   })
 })
+
+test('13. 面板 failed 不计入运行态且隐藏取消按钮、范围失配横幅可一键显示全部与重置筛选', async () => {
+  await withTempDir(async dir => {
+    const { coordinator } = await startCoordinator(dir)
+    try {
+      const hostClient = await openMcpClient(coordinator)
+      const panel = await mountPanel(coordinator, hostClient)
+      const snapshot = {
+        filter: { surface: 'agy-app', workspace: '/some/scoped/dir' },
+        policy: coordinator.domain.getAutoRoutePolicy(),
+        pools: [
+          { poolKey: 'agy-cli', maxWorkers: 10, activeSlots: 2, queuedCount: 0, rateLimited: false, tokenUsage: null },
+          { poolKey: 'codex-cli', maxWorkers: 10, activeSlots: 0, queuedCount: 0, rateLimited: false, tokenUsage: null },
+        ],
+        tickets: [
+          { id: 'T-10', poolKey: 'agy-cli', surface: 'agy-app', workspace: NO_WORKSPACE, title: '已失败单', status: 'failed', updatedAt: '2026-12-22T01:00:00.000Z' },
+          { id: 'T-11', poolKey: 'agy-cli', surface: 'agy-app', workspace: NO_WORKSPACE, title: '待核对单', status: 'needs_reconcile', updatedAt: '2026-12-22T02:00:00.000Z', waitReason: '等待人工核对' },
+        ],
+        attentions: [],
+        outbox: [],
+        routerSessions: [],
+        workspaces: [NO_WORKSPACE],
+      }
+      panel.deliver({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: snapshot } })
+
+      const kpiText = panel.root.byAttr('data-role', 'kpi-summary')[0]!.textContent
+      assert.ok(kpiText.includes('1 / 2'), 'failed 不应计入 activeCount')
+      const failedCard = panel.root.byAttr('data-ticket-id', 'T-10')[0]!
+      assert.equal(failedCard.byAttr('data-action', 'cancel').length, 0, 'failed 工单不应渲染取消按钮')
+      assert.equal(failedCard.byAttr('data-action', 'resume').length, 1, 'failed 工单应保留恢复按钮')
+
+      const ticketsTab = panel.root.byAttr('data-tab', 'tickets')[0]!
+      assert.equal(ticketsTab.find(el => el.className === 'pulse-dot').length, 1, '有活跃单时工单页签应显示运行脉动点')
+      assert.equal(ticketsTab.find(el => el.className === 'tab-alert-dot').length, 1, '有 needs_reconcile 时工单页签应显示提醒点')
+
+      const banners = panel.root.byAttr('data-role', 'scope-banner')
+      assert.equal(banners.length, 2, '总览与工单页签均应展示范围失配横幅')
+      assert.ok(banners[0]!.textContent.includes('当前筛选范围外有 1 个运行中任务'))
+
+      banners[0]!.byAttr('data-action', 'show-all-scope')[0]!.fire('click')
+      await panel.settle()
+      assert.deepEqual(panel.toolCalls.at(-1), { name: 'sa_status', arguments: { all: true } })
+      assert.equal(panel.root.byAttr('data-tab', 'tickets')[0]!.attrs['data-active'], 'true')
+
+      const resetBtn = panel.root.byAttr('data-action', 'reset-filters')[0]!
+      resetBtn.fire('click')
+      await panel.settle()
+      assert.deepEqual(panel.toolCalls.at(-1), { name: 'sa_status', arguments: {} })
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
