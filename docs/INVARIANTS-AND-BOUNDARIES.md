@@ -80,7 +80,7 @@
 | 工单显式 `allowSubagents: true` 后持久化读取与派生子工单 | 权限标记不丢失并继承至子工单 | 重启或经 `subtasks.ts` 保存后变回 `false` | [f7-tuning-and-subagent.test.ts](../verification/f7-tuning-and-subagent.test.ts) |
 | AGY 父 **Worker**（`58,096`）派生真实内部 Subagent（`12,011`） | 工单总量计 `70,107`，分项展示 `Worker` / `Subagent`，无关会话零混入，**Router** 账本零混入 | 漏计内部子代理或重复累计 `step_index` | [f7-tuning-and-subagent.test.ts](../verification/f7-tuning-and-subagent.test.ts) |
 | 父 **Ticket** 触发停止/取消 | 同步回收带 `SA_ASSIGNMENT_ID` 标记的脱组子进程并释放槽位 | 残留孤儿进程继续烧 Token 或死占执行槽 | [f7-tuning-and-subagent.test.ts](../verification/f7-tuning-and-subagent.test.ts) |
-| 真实宿主中 Subagent **已进入独立执行步骤**后父单取消 | 子会话停止、零残留 PID、槽位释放、已耗 Token 如实入账 | 仅测调用刚触发即取消（见下方缺口 3 清单） | 待补真机闭环 |
+| 真实宿主中 Subagent **已进入独立执行步骤**后父单取消 | 子会话停止、零残留 PID、槽位释放、已耗 Token 如实入账 | 仅测调用刚触发即取消（已于阶段 3 `b30fdbf` 闭环） | 隔离真机实证通过（`sa-stage3-verify-20261222152848`） |
 
 ---
 
@@ -113,12 +113,12 @@
 
 ---
 
-## 8. 3 项未闭环真机验收清单（架构收口后统一执行）
+## 8. 3 项未闭环真机验收清单（收口进度）
 
 | 编号与缺口 | 验收场景 | 通过判据 | 当前状态 |
 |---|---|---|---|
-| **缺口 2**：最新修复短真机冒烟（覆盖 `469ef7d` / `065e578` / `d9130bb`） | 隔离环境实跑 AGY App / CLI：① 显示名锁定 `gemini-helium-low` 结单；② `"取消？"` 防误触 vs `"取消。"` 直通；③ 快速连续两回合 **Router** 证明归属；④ 显式 `gemini-4-neon-medium` 覆盖池默认 `gemini-helium-low + low` | 4 项全部符合第 2、3 节真值表，真实转录与产品账本误差 `0%`，无 `failed_router` | 待执行（架构收口后） |
-| **缺口 3**：运行中内部 Subagent 取消真机实证 | 隔离 AGY Worker 显式 `allowSubagents: true`，派发耗时真实 `invoke_subagent` 任务；**确认子会话已产生独立执行步骤后**取消父单 | 子代理与父单均进入停止终态、零残留 PID、并发槽立即释放、父子已耗 Token 如实分账入库 | 待执行（架构收口后） |
-| **缺口 1**：正式环境切换与日常上线验收 | 将闭环版本合入 `main`；备份 `~/.local/state/super-agent/` 与全局 `hooks.json`；升级正式守护进程（替换旧 PID `56437`）并在正式入口跑短冒烟 | 正式 `sa_status`、`sa_policy`、Hooks 与回投全部正常且无测试数据污染，方可切入日常使用 | 待授权执行 |
+| **缺口 2**：最新修复短真机冒烟（覆盖 `469ef7d` / `065e578` / `d9130bb`） | 隔离环境实跑 AGY CLI：① 显示名锁定 `gemini-helium-low` 结单；② `"取消？"` 防误触 vs `"取消。"` 直通；③ 快速连续两回合 **Router** 证明归属；④ 显式 `gemini-4-neon-medium` 覆盖池默认 `gemini-helium-low + low` | 4 项全部符合第 2、3 节真值表，真实转录与产品账本误差 `0%`，无 `failed_router` | **已闭环（`b30fdbf`）**：G2-1 `T-01` `27,342`（误差 `0`、`验证=实际推理已验证`）；G2-2 `"取消？"` 走 `resident_router` 保持 `running`、`"取消。"` 走 `fast_path` 零模型取消且零残留 PID；G2-3 两回合 `plannerStepCount` `2→3`、`45,342`（误差 `0`、`failed_router: 0`）；G2-4 `T-03` 显式 `gemini-4-neon-medium` 未继承 `low`、`27,445`（误差 `0`） |
+| **缺口 3**：运行中内部 Subagent 取消真机实证 | 隔离 AGY Worker 显式 `allowSubagents: true`，派发耗时真实 `invoke_subagent` 任务；**确认子会话已产生独立执行步骤后**取消父单 | 子代理与父单均进入停止终态、零残留 PID、并发槽立即释放、父子已耗 Token 如实分账入库 | **已闭环（`b30fdbf`）**：子会话 `0e2553a2-d2c4-4e35-9d77-aac1a41c42a5` 已达 `plannerSteps: 1`/`2,517B` 后取消父单 `T-04`；终态 `cancelled`、`holdsSlot: false`、`quiescent: true`、零残留 PID；`4s`/`7s` 静默复查均为 `2,517B`/`1` 步；父子分账 `28,218 + 6,146 = 34,364`（误差 `0`） |
+| **缺口 1**：正式环境切换与日常上线验收 | 将闭环版本合入 `main`；备份 `~/.local/state/super-agent/` 与全局 `hooks.json`；升级正式守护进程（替换旧 PID `56437`）并在正式入口跑短冒烟 | 正式 `sa_status`、`sa_policy`、Hooks 与回投全部正常且无测试数据污染，方可切入日常使用 | 待授权执行（阶段 4） |
 
 相关决策依据：[ADR 0001](./adr/0001-standalone-core-over-dsh-fork.md)、[ADR 0002](./adr/0002-protocol-control-plane-over-thin-pty.md)、[ADR 0003](./adr/0003-dual-runtime-and-dual-forge-seams.md)、[ADR 0004](./adr/0004-auto-route-policy-gate-and-session-accounting.md)。
