@@ -294,8 +294,8 @@ test('watchdog-semantic: on_track 与低置信度仅落盘不发 Outbox，非法
       assert.equal(domain.store.listOutbox().length, 0)
       assert.equal(domain.get(ticketId)?.status, 'running')
       const records = listRecentWatchdogDiagnoses(domain.store, 10)
-      assert.equal(records.length, 1)
-      assert.equal(records[0]?.advisorySent, false)
+      assert.equal(records.length, 2)
+      assert.equal(records.every(item => item.advisorySent === false), true)
     } finally {
       domain.close()
     }
@@ -556,6 +556,119 @@ test('watchdog-semantic: 空输出替身不冒充请求模型，真实转录证�
       }
       assert.equal(statusRpc.result?.structuredContent?.watchdogTokenUsage?.totalTokens, 1250)
       assert.equal(statusRpc.result?.structuredContent?.totalTokenUsage?.totalTokens, 1250)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('watchdog-semantic: 冷却期后重复诊断保持提醒去重且独立累加两次 Token', async () => {
+  await withTempDir(async dir => {
+    const clock = makeClock()
+    const homeDir = join(dir, 'sa-home')
+    const repoDir = join(dir, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(repoDir, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    let callIdx = 0
+    const coord = new CoordinatorServer({
+      paths,
+      settings: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        diagnoseStalls: true,
+      },
+      port: 0,
+      adapters: { memory: adapter },
+      clock: clock.now,
+      clockMs: clock.nowMs,
+      monotonicMs: () => clock.nowMs(),
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      watchdogOptions: {
+        wakeTimeProvider: () => null,
+        hardTimeoutMs: 60 * 60 * 1000,
+      },
+      watchdogSemanticInvoker: async () => {
+        callIdx += 1
+        return {
+          text: JSON.stringify({
+            verdict: 'looping',
+            confidence: 'high',
+            evidence: `第 ${callIdx} 次确认原地重复`,
+            suggestedAction: 'pause',
+            userMessage: '任务疑似循环',
+          }),
+          modelUsed: 'gemini-helium-low',
+          requestedModel: 'gemini-helium-low',
+          confirmedModel: 'gemini-helium-low',
+          runtimeModelConfirmed: true,
+          modelMismatch: false,
+          modelEvidenceSource: 'agy_transcript',
+          hostSessionId: `wd-sess-${callIdx}`,
+          tokenUsage: {
+            totalTokens: 1250,
+            inputTokens: 1000,
+            cachedInputTokens: 200,
+            cacheWriteInputTokens: 0,
+            outputTokens: 250,
+            reasoningOutputTokens: 0,
+            source: 'agy-cli',
+            updatedAt: clock.now(),
+          },
+        }
+      },
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'wd-repeat-tok-1',
+        workspace: repoDir,
+        message: '验证重复诊断不覆盖前次 Token',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wd-repeat' },
+        tasks: [{ title: '重复诊断目标', instructions: '运行', mode: 'live_read', role: 'worker', targetPool: 'agy-cli' }],
+      })
+      await coord.domain.dispatchTick({ memory: adapter })
+      const handle = coord.domain.store.getWorkerHandle(coord.domain.get(ticket!.id)!.assignmentId)!
+      for (let i = 0; i < 3; i++) {
+        clock.advanceMs(5_000)
+        coord.domain.progress(ticket!.id, {
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          checkpoint: '卡住不动',
+          evidence: [{ code: 1 }],
+        })
+      }
+
+      const rep1 = await coord.watchdog.inspectOnce()
+      assert.equal(rep1.diagnoses[0]?.status, 'executed')
+      assert.equal(aggregateWatchdogTokenUsage(coord.domain.store)?.totalTokens, 1250)
+
+      clock.advanceMs(16 * 60 * 1000)
+      const rep2 = await coord.watchdog.inspectOnce()
+      assert.equal(rep2.diagnoses[0]?.status, 'executed')
+      assert.equal(callIdx, 2)
+      assert.equal(coord.domain.store.listOutbox().length, 1)
+      assert.equal(listRecentWatchdogDiagnoses(coord.domain.store, 10).length, 2)
+      assert.equal(aggregateWatchdogTokenUsage(coord.domain.store)?.totalTokens, 2500)
+
+      const baseHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` }
+      const initRes = await fetch(`http://127.0.0.1:${coord.port}/mcp`, {
+        method: 'POST',
+        headers: baseHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      const sessionId = initRes.headers.get('mcp-session-id')!
+      const statusRes = await fetch(`http://127.0.0.1:${coord.port}/mcp`, {
+        method: 'POST',
+        headers: { ...baseHeaders, 'Mcp-Session-Id': sessionId },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'sa_status', arguments: { all: true } } }),
+      })
+      const statusRpc = await statusRes.json() as {
+        result?: { structuredContent?: { watchdogTokenUsage?: { totalTokens?: number }; totalTokenUsage?: { totalTokens?: number } } }
+      }
+      assert.equal(statusRpc.result?.structuredContent?.watchdogTokenUsage?.totalTokens, 2500)
+      assert.equal(statusRpc.result?.structuredContent?.totalTokenUsage?.totalTokens, 2500)
     } finally {
       await coord.stop()
     }

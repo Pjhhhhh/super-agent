@@ -1,7 +1,7 @@
 /** @author Pjh */
 import assert from 'node:assert/strict'
 import { execFile as execFileCb } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -147,7 +147,7 @@ async function startCoordinator(dir: string, extra: { coalesceMs?: number } = {}
 
 async function submitTicket(
   client: McpClient,
-  args: { workspace?: string; surface: string; clientSessionId: string; title: string; mode?: string },
+  args: { workspace?: string; surface: string; clientSessionId: string; title: string; mode?: string; dependencies?: string[] },
 ) {
   const result = await client.call('sa_submit', {
     opId: `op-${args.title}`,
@@ -155,7 +155,13 @@ async function submitTicket(
     message: args.title,
     surface: args.surface,
     clientSessionId: args.clientSessionId,
-    tasks: [{ title: args.title, instructions: args.title, mode: args.mode ?? 'live_read', role: 'worker' }],
+    tasks: [{
+      title: args.title,
+      instructions: args.title,
+      mode: args.mode ?? 'live_read',
+      role: 'worker',
+      ...(args.dependencies ? { dependencies: args.dependencies } : {}),
+    }],
   })
   return result.tickets[0] as { id: string; assignmentId: string; workspace: string; threadId: string | null }
 }
@@ -1039,7 +1045,7 @@ test('13. 面板 failed 不计入运行态且隐藏取消按钮、范围失配�
 
       const banners = panel.root.byAttr('data-role', 'scope-banner')
       assert.equal(banners.length, 2, '总览与工单页签均应展示范围失配横幅')
-      assert.ok(banners[0]!.textContent.includes('当前筛选范围外有 1 个运行中任务'))
+      assert.ok(banners[0]!.textContent.includes('当前筛选范围外有 2 个运行中任务'))
 
       banners[0]!.byAttr('data-action', 'show-all-scope')[0]!.fire('click')
       await panel.settle()
@@ -1050,6 +1056,101 @@ test('13. 面板 failed 不计入运行态且隐藏取消按钮、范围失配�
       resetBtn.fire('click')
       await panel.settle()
       assert.deepEqual(panel.toolCalls.at(-1), { name: 'sa_status', arguments: {} })
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('14. 跨工作区运行中任务计数按 holdsSlot 排除 queued，且 Orchestrator 分层证明如实展示别名', async () => {
+  await withTempDir(async dir => {
+    const { coordinator } = await startCoordinator(dir)
+    try {
+      const currentSettings = coordinator.domain.getSettings()
+      coordinator.domain.updateSettings({
+        ...currentSettings,
+        pools: {
+          ...currentSettings.pools,
+          'agy-app': { ...currentSettings.pools['agy-app'], maxWorkers: 1 },
+          'agy-cli': { ...currentSettings.pools['agy-cli'], maxWorkers: 1 },
+        },
+      })
+      const wsA = join(dir, 'ws-a')
+      const wsB = join(dir, 'ws-b')
+      mkdirSync(wsA, { recursive: true })
+      mkdirSync(wsB, { recursive: true })
+      const clientA = await openMcpClient(coordinator, { 'x-super-agent-surface': 'agy-app', 'x-super-agent-client-session': 'tab-ws-a' })
+      const clientB = await openMcpClient(coordinator, { 'x-super-agent-surface': 'agy-app', 'x-super-agent-client-session': 'tab-ws-b' })
+      const runningA = await submitTicket(clientA, { surface: 'agy-app', clientSessionId: 'tab-ws-a', title: 'A仓运行任务', workspace: wsA })
+      const queuedB = await submitTicket(clientB, {
+        surface: 'agy-app',
+        clientSessionId: 'tab-ws-b',
+        title: 'B仓排队任务',
+        workspace: wsB,
+      })
+      assert.equal(coordinator.domain.get(runningA.id)?.status, 'running')
+      assert.equal(coordinator.domain.get(runningA.id)?.holdsSlot, true)
+      assert.equal(coordinator.domain.get(queuedB.id)?.status, 'queued')
+      assert.equal(coordinator.domain.get(queuedB.id)?.holdsSlot, false)
+
+      const hostClient = await openMcpClient(coordinator)
+      const panel = await mountPanel(coordinator, hostClient)
+      const wsFilter = panel.root.byAttr('data-role', 'workspace-filter')[0]!
+      wsFilter.value = wsB
+      wsFilter.fire('change')
+      await panel.settle()
+
+      const banners = panel.root.byAttr('data-role', 'scope-banner')
+      assert.ok(banners.length >= 1, '筛选到仅含 queued 的工作区 B 时应提示范围外运行中任务')
+      assert.ok(banners[0]!.textContent.includes('当前筛选范围外有 1 个运行中任务'))
+
+      banners[0]!.byAttr('data-action', 'show-all-scope')[0]!.fire('click')
+      await panel.settle()
+      assert.equal(panel.root.byAttr('data-ticket-id', runningA.id).length, 1)
+      assert.equal(panel.root.byAttr('data-ticket-id', queuedB.id).length, 1)
+      assert.equal(panel.root.byAttr('data-role', 'scope-banner').length, 0)
+
+      panel.deliver({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            policy: coordinator.domain.getAutoRoutePolicy(),
+            pools: [{ poolKey: 'agy-cli', maxWorkers: 8, activeSlots: 1, queuedCount: 0, rateLimited: false, tokenUsage: null }],
+            tickets: [{
+              id: 'T-ORCH',
+              poolKey: 'agy-cli',
+              surface: 'agy-app',
+              workspace: wsA,
+              title: 'Orchestrator 任务',
+              status: 'running',
+              holdsSlot: true,
+              requestedModel: 'gemini-pro-orchestrator-neon',
+              orchestratorConfig: {
+                source: 'agy-app',
+                planner: 'gemini-4-neon-high',
+                executor: 'gemini-helium-high',
+                plannerSource: 'agy-app-default',
+                executorSource: 'agy-app-default',
+              },
+              orchestratorProof: {
+                source: 'agy-app',
+                planner: { requested: 'gemini-4-neon-high', actual: 'gemini-pro-orchestrator-neon', status: 'confirmed' },
+                executor: { requested: 'gemini-helium-high', hostRecorded: 'gemini-flash-worker-agy', actual: null, effort: null, status: 'alias_only' },
+              },
+              updatedAt: '2026-12-22T03:00:00.000Z',
+            }],
+            attentions: [],
+            outbox: [],
+            routerSessions: [],
+            workspaces: [wsA],
+          },
+        },
+      })
+      const evText = panel.root.byAttr('data-role', 'model-evidence')[0]!.textContent
+      assert.ok(evText.includes('配置来源: AGY App'))
+      assert.ok(evText.includes('Planner: 要求=gemini-4-neon-high · 实际=gemini-pro-orchestrator-neon · 状态=已确认'))
+      assert.ok(evText.includes('宿主记录=gemini-flash-worker-agy · 实际模型=未确认 · 实际档位=未确认'))
     } finally {
       await coordinator.stop()
     }

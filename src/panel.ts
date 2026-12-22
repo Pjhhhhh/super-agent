@@ -1254,9 +1254,13 @@ const PANEL_SCRIPT = String.raw`
     const tickets = data.tickets || [];
     const pools = data.pools || [];
     const routers = data.routerSessions || [];
+    const SLOT_HOLDING = { launching: 1, running: 1, verifying: 1, pause_requested: 1, cancel_requested: 1 };
     const activeRouters = routers.filter(function (s) { return s.status === 'active'; });
     const doneCount = tickets.filter(function (t) { return t.status === 'completed'; }).length;
     const activeCount = tickets.filter(function (t) { return !INACTIVE[t.status]; }).length;
+    const heldSlots = tickets.filter(function (t) {
+      return typeof t.holdsSlot === 'boolean' ? t.holdsSlot : Boolean(SLOT_HOLDING[t.status]);
+    }).length;
     const reconcileCount = tickets.filter(function (t) { return t.status === 'needs_reconcile'; }).length;
     const usedSlots = pools.reduce(function (acc, p) { return acc + Number(p.activeSlots || 0); }, 0);
     const totalSlots = pools.reduce(function (acc, p) { return acc + Number(p.maxWorkers || 0); }, 0);
@@ -1269,6 +1273,7 @@ const PANEL_SCRIPT = String.raw`
       activeRouters: activeRouters,
       doneCount: doneCount,
       activeCount: activeCount,
+      heldSlots: heldSlots,
       reconcileCount: reconcileCount,
       usedSlots: usedSlots,
       totalSlots: totalSlots,
@@ -1338,7 +1343,7 @@ const PANEL_SCRIPT = String.raw`
   }
 
   function renderScopeBanner(data, m) {
-    const hiddenRunning = Math.max(0, m.usedSlots - m.activeCount);
+    const hiddenRunning = Math.max(0, m.usedSlots - m.heldSlots);
     const filter = data && data.filter;
     const serverScoped = Boolean(filter && !filter.all && (filter.surface || filter.workspace));
     if (hiddenRunning <= 0 && !(serverScoped && !state.surface && !state.workspace && !state.all)) {
@@ -1695,11 +1700,17 @@ const PANEL_SCRIPT = String.raw`
   }
 
   function classifyApprovalOption(optText) {
-    const trimmed = String(optText || '').trim();
-    if (/^(?:reject|deny|cancel|abort|no|refuse|disallow|block)(?:$|[\s_:-])|reject_once|reject_always|拒绝|不同意|取消|否决|不允许/i.test(trimmed)) {
+    const normalized = String(optText || '').trim().replace(/[。！!？?，,、；;]+$/g, '').trim();
+    if (!normalized) return 'unknown';
+    if (/^(?:allow_once|allow_always|approve_once|approve_always)$/i.test(normalized)) return 'allow';
+    if (/^(?:reject_once|reject_always|deny_once|deny_always)$/i.test(normalized)) return 'deny';
+    if (/^(?:reject|deny|cancel|abort|no|nope|refuse|disallow|disapprove|forbid|block|decline)(?:$|[\s_:-])|\b(?:do\s+not|don't|not)\s+(?:allow|approve|permit|accept|confirm|proceed)\b|reject_(?:once|always)|deny_(?:once|always)/i.test(normalized)) {
       return 'deny';
     }
-    if (/^(?:allow|approve|yes|ok|confirm|accept|permit)(?:$|[\s_:-])|allow_once|allow_always|允许|批准|同意|确认/i.test(trimmed)) {
+    if (/(?:拒绝|否决|取消|驳回|打回|禁止|不予|不批准|不允许|不同意|不通过|不接受|不确认|不可|不要|不行|不放行|不执行|不得|暂不)|^否$/.test(normalized)) {
+      return 'deny';
+    }
+    if (/^(?:allow|approve|yes|ok|okay|confirm|accept|permit)(?:$|[\s_:-](?:once|always|this|all|it)$)|^(?:允许|批准|同意|确认|放行|通过|准许|同意执行|允许一次|仅本次允许|始终允许|本次允许|允许本次)$/i.test(normalized)) {
       return 'allow';
     }
     return 'unknown';
@@ -1735,6 +1746,7 @@ const PANEL_SCRIPT = String.raw`
       return row;
     }
     const wrap = h('div', { className: 'section' });
+    const unknownHint = h('div', { className: 'inline-hint', 'data-role': 'approval-option-hint', hidden: true });
     if (Array.isArray(item.options) && item.options.length > 0) {
       const pills = h('div', { className: 'option-pills', 'data-role': 'attention-options' });
       const isApproval = item.kind === 'approval';
@@ -1742,10 +1754,19 @@ const PANEL_SCRIPT = String.raw`
         const optText = String(opt);
         if (isApproval) {
           const intent = classifyApprovalOption(optText);
-          const allowValue = intent === 'allow';
           const btnClass = intent === 'allow' ? 'compact primary' : intent === 'deny' ? 'compact danger' : 'compact';
           pills.append(button(formatApprovalOptionLabel(optText), 'option', function () {
-            mutate('sa_resolve_attention', { attentionId: item.id, allow: allowValue, reply: optText });
+            if (intent === 'allow') {
+              mutate('sa_resolve_attention', { attentionId: item.id, allow: true, reply: optText });
+              return;
+            }
+            if (intent === 'deny') {
+              mutate('sa_resolve_attention', { attentionId: item.id, allow: false, reply: optText });
+              return;
+            }
+            reply.value = optText;
+            unknownHint.hidden = false;
+            unknownHint.textContent = '选项「' + optText + '」含义未明确，请点击「允许」或「拒绝」确认';
           }, {
             className: btnClass,
             'data-role': 'attention-option',
@@ -1766,6 +1787,7 @@ const PANEL_SCRIPT = String.raw`
         }
       });
       wrap.append(pills);
+      wrap.append(unknownHint);
     }
     wrap.append(h('div', { className: 'row' },
       button(busy ? '提交中…' : '允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary', disabled: busy }),
@@ -1890,19 +1912,59 @@ const PANEL_SCRIPT = String.raw`
       }));
     }
     box.append(h('div', { className: 'ticket-meta', 'data-role': 'token-usage', text: 'Token 用量: ' + formatTokenUsageText(ticket.tokenUsage) }));
-    if (ticket.requestedModel || ticket.confirmedModel || ticket.modelMismatch || ticket.modelConfirmed || ticket.runtimeModelConfirmed) {
-      const mReq = ticket.requestedModel || 'default';
-      const mActual = ticket.confirmedModel || '未确认';
-      const mStatus = ticket.modelMismatch
-        ? '不匹配'
-        : ticket.runtimeModelConfirmed === true
-          ? '实际推理已验证'
-          : ticket.modelConfirmed === true
-            ? '配置已确认(缺推理记录)'
-            : '未确认';
-      const mEffort = ticket.confirmedReasoningEffort || ticket.requestedReasoningEffort || '';
-      const mText = '模型=' + mActual + '(要求=' + mReq + ', 验证=' + mStatus + (mEffort ? ', 档位=' + mEffort : '') + ')';
-      box.append(h('div', { className: 'ticket-meta', 'data-role': 'model-evidence', text: '模型证明: ' + mText }));
+    if (ticket.requestedModel || ticket.confirmedModel || ticket.modelMismatch || ticket.modelConfirmed || ticket.runtimeModelConfirmed || ticket.orchestratorConfig || ticket.orchestratorProof) {
+      const orchCfg = ticket.orchestratorConfig || null;
+      const orchProof = ticket.orchestratorProof || null;
+      if (orchCfg || orchProof) {
+        const mReq = ticket.requestedModel || 'default';
+        const srcLabel = (orchProof && orchProof.source === 'agy-app') || (orchCfg && orchCfg.source === 'agy-app')
+          ? 'AGY App'
+          : (orchProof && orchProof.source === 'explicit') || (orchCfg && orchCfg.source === 'explicit')
+            ? '独立配置'
+            : '默认';
+        const roleStatusLabel = function (s) {
+          if (s === 'confirmed') return '已确认';
+          if (s === 'not_invoked') return '本轮未调用';
+          if (s === 'alias_only') return '仅宿主别名';
+          if (s === 'mismatch') return '不匹配';
+          return '未确认';
+        };
+        const plannerReq = (orchProof && orchProof.planner && orchProof.planner.requested) || (orchCfg && orchCfg.planner) || mReq;
+        const plannerActual = (orchProof && orchProof.planner && orchProof.planner.actual) || '未确认';
+        const plannerState = orchProof && orchProof.planner ? roleStatusLabel(orchProof.planner.status) : (ticket.runtimeModelConfirmed === true ? '已确认' : '未确认');
+        const execReq = (orchProof && orchProof.executor && orchProof.executor.requested) || (orchCfg && orchCfg.executor) || '默认';
+        const execProof = orchProof && orchProof.executor ? orchProof.executor : null;
+        let execLine = 'Executor: 要求=' + execReq + ' · 状态=未确认';
+        if (execProof) {
+          if (execProof.status === 'not_invoked') {
+            execLine = 'Executor: 要求=' + execReq + ' · 状态=本轮未调用';
+          } else if (execProof.status === 'alias_only') {
+            execLine = 'Executor: 要求=' + execReq + ' · 宿主记录=' + (execProof.hostRecorded || '未记录') + ' · 实际模型=未确认 · 实际档位=未确认';
+          } else if (execProof.status === 'confirmed') {
+            execLine = 'Executor: 要求=' + execReq + ' · 实际=' + (execProof.actual || '未确认') + ' · 状态=已确认';
+          } else if (execProof.status === 'mismatch') {
+            execLine = 'Executor: 要求=' + execReq + ' · 实际=' + (execProof.actual || execProof.hostRecorded || '未知') + ' · 状态=不匹配';
+          }
+        }
+        const evBox = h('div', { className: 'ticket-meta', 'data-role': 'model-evidence' },
+          h('div', { text: 'Worker: ' + mReq + ' · 配置来源: ' + srcLabel }),
+          h('div', { text: 'Planner: 要求=' + plannerReq + ' · 实际=' + plannerActual + ' · 状态=' + plannerState }),
+          h('div', { text: execLine }));
+        box.append(evBox);
+      } else {
+        const mReq = ticket.requestedModel || 'default';
+        const mActual = ticket.confirmedModel || '未确认';
+        const mStatus = ticket.modelMismatch
+          ? '不匹配'
+          : ticket.runtimeModelConfirmed === true
+            ? '实际推理已验证'
+            : ticket.modelConfirmed === true
+              ? '配置已确认(缺推理记录)'
+              : '未确认';
+        const mEffort = ticket.confirmedReasoningEffort || ticket.requestedReasoningEffort || '';
+        const mText = '模型=' + mActual + '(要求=' + mReq + ', 验证=' + mStatus + (mEffort ? ', 档位=' + mEffort : '') + ')';
+        box.append(h('div', { className: 'ticket-meta', 'data-role': 'model-evidence', text: '模型证明: ' + mText }));
+      }
     }
     const cleanSummary = ticket.summary ? stripMachinePrefix(ticket.summary) : '';
     const cleanWaitReason = ticket.waitReason ? stripMachinePrefix(ticket.waitReason) : '';

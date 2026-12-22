@@ -1,6 +1,8 @@
 import type {
   ModelEvidenceSource,
+  OrchestratorModelProof,
   ReasoningEffort,
+  ResolvedOrchestratorSnapshot,
   RoleModel,
 } from './contracts.ts'
 import type { AgyTranscriptModelEvidence } from './adapters/agy-transcript.ts'
@@ -60,6 +62,7 @@ export interface RuntimeModelProofVerdict {
   readonly evidenceSource: ModelEvidenceSource | null
   readonly evidenceAt: string | null
   readonly runtimeVerified: boolean
+  readonly orchestratorProof?: OrchestratorModelProof | null
   readonly reason?: string
 }
 
@@ -83,6 +86,8 @@ export interface AssignmentModelRecord {
   readonly reasoningConfirmed?: boolean
   readonly reasoningMismatch?: boolean
   readonly modelLocked?: boolean
+  readonly orchestratorConfig?: ResolvedOrchestratorSnapshot | null
+  readonly orchestratorProof?: OrchestratorModelProof | null
   readonly [key: string]: unknown
 }
 
@@ -351,6 +356,7 @@ export function evaluateAgyRuntimeEvidence(input: {
   readonly priorEvidenceSource?: ModelEvidenceSource | null
   readonly priorEvidenceAt?: string | null
   readonly requireRuntimeEffortProof?: boolean
+  readonly orchestratorConfig?: ResolvedOrchestratorSnapshot | null
 }): RuntimeModelProofVerdict {
   const requestedModel = input.requestedModel?.trim() || null
   const requestedEffort = input.requestedReasoningEffort ?? null
@@ -401,20 +407,137 @@ export function evaluateAgyRuntimeEvidence(input: {
       requestedModel
       && (isAgyOrchestratorModel(requestedModel, expectedName) || isAgyOrchestratorModel(resolvedId, expectedName)),
     )
+    const orchCfg = input.orchestratorConfig ?? null
     const matchesExpectedModel = (candidate: string): boolean => Boolean(
       requestedModel
       && (agyModelsMatch(candidate, resolvedId, expectedName, modelsObj)
         || agyModelsMatch(candidate, requestedModel, expectedName, modelsObj)),
     )
-    if (requestedModel) {
-      const hasOrchestratorPlannerStep = isOrchestrator && trEv.models.some(matchesExpectedModel)
+    let orchestratorActual: string | null = null
+    let orchestratorProof: OrchestratorModelProof | null = null
+    if (requestedModel && isOrchestrator) {
+      const plannerModels = trEv.models.filter(matchesExpectedModel)
+      const executorAliasModels = trEv.models.filter(
+        m => !matchesExpectedModel(m) && isAgyOrchestratorExecutionModel(m),
+      )
+      const unexpectedModels = trEv.models.filter(
+        m => !matchesExpectedModel(m) && !isAgyOrchestratorExecutionModel(m),
+      )
+      const plannerRequested = orchCfg?.planner ?? requestedModel
+      const executorRequested = orchCfg?.executor ?? null
       const priorConfirmedOrchestrator = Boolean(
-        isOrchestrator && input.priorConfirmedModel && matchesExpectedModel(input.priorConfirmedModel),
+        input.priorConfirmedModel && matchesExpectedModel(input.priorConfirmedModel),
       )
-      const allowOrchestratorWorker = isOrchestrator && (hasOrchestratorPlannerStep || priorConfirmedOrchestrator)
-      const badModel = trEv.models.find(
-        m => !matchesExpectedModel(m) && !(allowOrchestratorWorker && isAgyOrchestratorExecutionModel(m)),
-      )
+      if (unexpectedModels.length > 0) {
+        const badModel = unexpectedModels[0]!
+        orchestratorProof = {
+          source: orchCfg?.source ?? null,
+          planner: {
+            requested: plannerRequested,
+            actual: plannerModels[0] ?? null,
+            status: plannerModels.length > 0 ? 'confirmed' : 'mismatch',
+          },
+          executor: {
+            requested: executorRequested,
+            hostRecorded: badModel,
+            actual: badModel,
+            effort: extractEffortFromModelName(badModel),
+            status: 'mismatch',
+          },
+        }
+        return {
+          ok: false,
+          mismatch: true,
+          unconfirmed: false,
+          hasRuntimeRecords: true,
+          confirmedModel: badModel,
+          confirmedReasoningEffort: extractEffortFromModelName(badModel),
+          reasoningConfirmed: requestedEffort ? false : undefined,
+          reasoningMismatch: false,
+          evidenceSource: 'agy_transcript',
+          evidenceAt: at,
+          runtimeVerified: false,
+          orchestratorProof,
+          reason: `实际推理模型 ${badModel} 与要求模型 ${requestedModel} 不一致`,
+        }
+      }
+      if (plannerModels.length === 0) {
+        const aliasModel = executorAliasModels[0] ?? null
+        orchestratorProof = {
+          source: orchCfg?.source ?? null,
+          planner: {
+            requested: plannerRequested,
+            actual: null,
+            status: priorConfirmedOrchestrator ? 'unconfirmed' : 'mismatch',
+          },
+          executor: {
+            requested: executorRequested,
+            hostRecorded: aliasModel,
+            actual: null,
+            effort: null,
+            status: aliasModel ? 'alias_only' : 'not_invoked',
+          },
+        }
+        if (!priorConfirmedOrchestrator) {
+          return {
+            ok: false,
+            mismatch: true,
+            unconfirmed: false,
+            hasRuntimeRecords: true,
+            confirmedModel: aliasModel,
+            confirmedReasoningEffort: aliasModel ? extractEffortFromModelName(aliasModel) : null,
+            reasoningConfirmed: requestedEffort ? false : undefined,
+            reasoningMismatch: false,
+            evidenceSource: 'agy_transcript',
+            evidenceAt: at,
+            runtimeVerified: false,
+            orchestratorProof,
+            reason: `实际推理模型 ${aliasModel ?? '未知'} 与要求模型 ${requestedModel} 不一致`,
+          }
+        }
+        return {
+          ok: false,
+          mismatch: false,
+          unconfirmed: true,
+          hasRuntimeRecords: true,
+          confirmedModel: null,
+          confirmedReasoningEffort: null,
+          reasoningConfirmed: requestedEffort ? false : undefined,
+          reasoningMismatch: false,
+          evidenceSource: 'agy_transcript',
+          evidenceAt: at,
+          runtimeVerified: false,
+          orchestratorProof,
+          reason: `model_unconfirmed: 仅观察到内部执行模型 ${aliasModel ?? '未知'}，缺少 Orchestrator Planner 实际推理记录，不得冒充 ${requestedModel} 实证`,
+        }
+      }
+      orchestratorActual = plannerModels[0]!
+      orchestratorProof = {
+        source: orchCfg?.source ?? null,
+        planner: {
+          requested: plannerRequested,
+          actual: orchestratorActual,
+          effort: extractEffortFromModelName(orchestratorActual),
+          status: 'confirmed',
+        },
+        executor: executorAliasModels.length > 0
+          ? {
+              requested: executorRequested,
+              hostRecorded: executorAliasModels[0]!,
+              actual: null,
+              effort: null,
+              status: 'alias_only',
+            }
+          : {
+              requested: executorRequested,
+              hostRecorded: null,
+              actual: null,
+              effort: null,
+              status: 'not_invoked',
+            },
+      }
+    } else if (requestedModel) {
+      const badModel = trEv.models.find(m => !matchesExpectedModel(m))
       if (badModel) {
         return {
           ok: false,
@@ -432,9 +555,6 @@ export function evaluateAgyRuntimeEvidence(input: {
         }
       }
     }
-    const orchestratorActual = isOrchestrator
-      ? (trEv.models.find(matchesExpectedModel) ?? requestedModel)
-      : null
     const actualModel = orchestratorActual ?? trEv.latestModel ?? trEv.models[0] ?? input.priorConfirmedModel ?? null
     const extractedEfforts = trEv.models
       .map(m => extractEffortFromModelName(m))
@@ -486,6 +606,7 @@ export function evaluateAgyRuntimeEvidence(input: {
         evidenceSource: 'agy_transcript',
         evidenceAt: at,
         runtimeVerified: true,
+        ...(orchestratorProof ? { orchestratorProof } : {}),
       }
     }
     const effectiveEffort = actualEffort ?? input.priorConfirmedEffort ?? null
@@ -503,6 +624,7 @@ export function evaluateAgyRuntimeEvidence(input: {
       evidenceSource: 'agy_transcript',
       evidenceAt: at,
       runtimeVerified: true,
+      ...(orchestratorProof ? { orchestratorProof } : {}),
     }
   }
 
@@ -671,6 +793,7 @@ export function evaluateCompletionModelProof(input: {
       ...(rc.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: rc.confirmedReasoningEffort } : {}),
       ...(rc.reasoningConfirmed !== undefined ? { reasoningConfirmed: rc.reasoningConfirmed } : {}),
       ...(rc.reasoningMismatch !== undefined ? { reasoningMismatch: rc.reasoningMismatch } : {}),
+      ...(rc.orchestratorProof !== undefined ? { orchestratorProof: rc.orchestratorProof } : {}),
     }
     if (!rc.ok || !runtimeVerified) {
       const effectiveReqModel = input.modelMeta?.specifiedModel ?? input.specifiedModel ?? input.modelMeta?.requestedModel ?? input.modelMeta?.selectedModel ?? null

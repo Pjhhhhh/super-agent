@@ -506,18 +506,88 @@ test('agy-app-approval: 真实面板选项按钮回调按审批/问题区分映�
         assignmentId: handle.assignmentId,
         generation: handle.generation,
         kind: 'approval',
-        prompt: '未知选项默认拒绝',
-        options: ['maybe_later'],
+        prompt: '未知选项不得自动放行',
+        options: ['maybe_later', '先看看'],
       })
+      const serverUnknownRes = await callMcpTool(
+        `http://127.0.0.1:${coord.port}/mcp`,
+        coord.authToken,
+        'sa_resolve_attention',
+        { opId: 'unknown-no-allow', attentionId: attUnknown.id, reply: 'maybe_later' },
+        headers,
+      )
+      assert.equal(Boolean(serverUnknownRes.json.error || serverUnknownRes.json.result?.isError), true)
+      assert.equal(coord.domain.store.getAttention(attUnknown.id)?.status, 'pending')
+
       const vm3 = await mountPanelVm(coord, headers)
       const unknownBtn = vm3.root.findAll(el => el.getAttribute('data-role') === 'attention-option' && el.getAttribute('data-option-value') === 'maybe_later')[0]
       assert.ok(unknownBtn)
       assert.equal(unknownBtn.getAttribute('data-option-intent'), 'unknown')
       unknownBtn.click()
       await vm3.settle()
-      const resolveUnknownCall = vm3.recordedCalls.find(c => c.name === 'sa_resolve_attention')
-      assert.equal(resolveUnknownCall?.args.allow, false)
+      assert.equal(vm3.recordedCalls.filter(c => c.name === 'sa_resolve_attention').length, 0)
+      assert.equal(coord.domain.store.getAttention(attUnknown.id)?.status, 'pending')
+      const unknownHint = vm3.root.findAll(el => el.getAttribute('data-role') === 'approval-option-hint')[0]
+      assert.ok(unknownHint)
+      assert.ok(unknownHint.textContent.includes('含义未明确'))
+      const explicitDenyBtn = vm3.root.findAll(el => el.getAttribute('data-action') === 'deny')[0]
+      assert.ok(explicitDenyBtn)
+      explicitDenyBtn.click()
+      await vm3.settle()
+      const resolveUnknownDeny = vm3.recordedCalls.find(c => c.name === 'sa_resolve_attention')
+      assert.equal(resolveUnknownDeny?.args.allow, false)
       assert.equal(coord.domain.store.getAttention(attUnknown.id)?.status, 'resolved')
+
+      for (const negOption of ['不批准', '不同意', '不允许', '拒绝']) {
+        const attNeg = coord.domain.raiseAttention({
+          id: ticket.id,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          kind: 'approval',
+          prompt: `否定选项测试 ${negOption}`,
+          options: ['批准', '允许', negOption],
+        })
+        const conflictNeg = await callMcpTool(
+          `http://127.0.0.1:${coord.port}/mcp`,
+          coord.authToken,
+          'sa_resolve_attention',
+          { opId: `conflict-neg-${negOption}`, attentionId: attNeg.id, allow: true, reply: negOption },
+          headers,
+        )
+        assert.equal(Boolean(conflictNeg.json.error || conflictNeg.json.result?.isError), true)
+        assert.equal(coord.domain.store.getAttention(attNeg.id)?.status, 'pending')
+
+        const vmNeg = await mountPanelVm(coord, headers)
+        const negBtn = vmNeg.root.findAll(el => el.getAttribute('data-role') === 'attention-option' && el.getAttribute('data-option-value') === negOption)[0]
+        assert.ok(negBtn, `应渲染 ${negOption}`)
+        assert.equal(negBtn.getAttribute('data-option-intent'), 'deny')
+        negBtn.click()
+        await vmNeg.settle()
+        const callNeg = vmNeg.recordedCalls.find(c => c.name === 'sa_resolve_attention')
+        assert.equal(callNeg?.args.allow, false)
+        assert.equal(callNeg?.args.reply, negOption)
+        const negOutcome = selectPermissionOutcome(permOptions, Boolean(callNeg?.args.allow)) as { outcome?: { optionId?: string } }
+        assert.equal(negOutcome.outcome?.optionId, 'reject_once')
+        assert.equal((coord.domain.store.getAttention(attNeg.id)?.response as { allow?: boolean })?.allow, false)
+      }
+
+      const attPos = coord.domain.raiseAttention({
+        id: ticket.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: 'approval',
+        prompt: '肯定中文选项',
+        options: ['批准', '不批准'],
+      })
+      const vmPos = await mountPanelVm(coord, headers)
+      const posBtn = vmPos.root.findAll(el => el.getAttribute('data-role') === 'attention-option' && el.getAttribute('data-option-value') === '批准')[0]
+      assert.ok(posBtn)
+      assert.equal(posBtn.getAttribute('data-option-intent'), 'allow')
+      posBtn.click()
+      await vmPos.settle()
+      const callPos = vmPos.recordedCalls.find(c => c.name === 'sa_resolve_attention')
+      assert.equal(callPos?.args.allow, true)
+      assert.equal((coord.domain.store.getAttention(attPos.id)?.response as { allow?: boolean })?.allow, true)
 
       const attQ = coord.domain.raiseAttention({
         id: ticket.id,
@@ -537,6 +607,25 @@ test('agy-app-approval: 真实面板选项按钮回调按审批/问题区分映�
       assert.equal(resolveQCall?.args.reply, 'JSON')
       assert.equal('allow' in (resolveQCall?.args ?? {}), false)
       assert.equal(coord.domain.store.getAttention(attQ.id)?.status, 'resolved')
+
+      const attQNeg = coord.domain.raiseAttention({
+        id: ticket.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: 'question',
+        prompt: '普通问题文本不受审批规则影响',
+        options: ['不批准', '保持原状'],
+      })
+      const vmQNeg = await mountPanelVm(coord, headers)
+      const qNegBtn = vmQNeg.root.findAll(el => el.getAttribute('data-role') === 'attention-option' && el.getAttribute('data-option-value') === '不批准')[0]
+      assert.ok(qNegBtn)
+      assert.equal(qNegBtn.getAttribute('data-option-intent'), 'reply')
+      qNegBtn.click()
+      await vmQNeg.settle()
+      const qNegCall = vmQNeg.recordedCalls.find(c => c.name === 'sa_resolve_attention')
+      assert.equal(qNegCall?.args.reply, '不批准')
+      assert.equal('allow' in (qNegCall?.args ?? {}), false)
+      assert.equal(coord.domain.store.getAttention(attQNeg.id)?.status, 'resolved')
     } finally {
       await coord.stop()
     }
