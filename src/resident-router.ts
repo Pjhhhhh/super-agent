@@ -4,7 +4,13 @@ import { chmodSync, existsSync, mkdirSync, realpathSync, unlinkSync } from 'node
 import { join, posix } from 'node:path'
 import WebSocket from 'ws'
 import { discoverConfiguredMcpServers } from './adapters/codex-app-server.ts'
-import { canonicalizeSandboxPath } from './adapters/seatbelt.ts'
+import {
+  buildCodexSensitiveFilesystemMap,
+  isRouterPermissionAllowed,
+  RESIDENT_ROUTER_MCP_NAME,
+} from './workspace-guard.ts'
+
+export { isRouterPermissionAllowed }
 import { readAgyTranscriptModelEvidence, snapshotAgyTranscriptBoundary } from './adapters/agy-transcript.ts'
 import { readCodexRolloutModelEvidence, snapshotCodexRolloutBoundary } from './adapters/codex-transcript.ts'
 import {
@@ -72,27 +78,6 @@ const WINDOW_MUTATING_TOOLS = new Set([
 ])
 const READ_ONLY_MEMORY_ACTIONS = new Set(['recall', 'history'])
 const WRITE_MEMORY_ACTIONS = new Set(['record', 'correct', 'revoke', 'propose', 'confirm', 'forget'])
-const ALLOWED_ROUTER_TOOLS = new Set([
-  'sa_submit',
-  'sa_follow',
-  'sa_status',
-  'sa_read',
-  'sa_control',
-  'sa_resolve_attention',
-  'sa_wait',
-  'sa_subscribe',
-  'sa_spawn_subtask',
-  'sa_takeover',
-  'sa_memory',
-  'sa_diagnose',
-  'sa_open_panel',
-])
-const ROUTER_FORBIDDEN_FILE_TOOL_PATTERN = /^(?:read_file|view_file|view_file_outline|view_code_item|list_dir|grep_search|find_by_name|read|grep|glob|ls|fetch)$/i
-const ROUTER_SENSITIVE_FILE_PATTERN = /(?:^|[\\/\s"'])(?:auth\.token|admin\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json|agy-app-endpoint\.json|auto-route-policy\.json|worker-sessions\.json|cli-sessions\.json|settings\.json)(?:$|[\\/\s"'])/i
-const ROUTER_SENSITIVE_SUBDIRS = ['admin', 'backups', 'worker-tokens', 'worker-claims'] as const
-const ROUTER_WRITE_OR_SHELL_PATTERN = /(?:write_file|edit_file|write_to_file|replace_file_content|create_file|delete_file|move_file|run_command|apply_patch|\bbash\b|\bshell\b|\bexec_command\b|terminal)/i
-const RESIDENT_ROUTER_MCP_NAME = 'super-agent-router'
-const SA_POLICY_PATTERN = /(?:^|[^a-z0-9])sa_policy(?:$|[^a-z0-9])/i
 const COLD_BOOT_MODEL_CATALOG_PATTERN = /(?:Unknown model ID|plan model not specified|model catalog unavailable|loadCodeAssist|failed to get model config)/i
 
 export type TurnEnvelope =
@@ -540,133 +525,6 @@ function selectAgyPermissionOutcome(rawOptions: unknown, allow: boolean): Record
   }
   const rejected = options.find(opt => opt.kind.includes('reject') || opt.kind.includes('deny'))
   return rejected ? { outcome: { outcome: 'selected', optionId: rejected.optionId } } : { outcome: { outcome: 'cancelled' } }
-}
-
-function collectPathVariants(rawHome: string): string[] {
-  const cleaned = rawHome.replace(/\\/g, '/').replace(/\/+$/, '')
-  const variants = new Set<string>()
-  if (cleaned) {
-    variants.add(cleaned)
-    variants.add(posix.normalize(cleaned))
-  }
-  try {
-    const resolved = realpathSync(rawHome).replace(/\\/g, '/').replace(/\/+$/, '')
-    if (resolved) variants.add(resolved)
-  } catch {}
-  return [...variants]
-}
-
-function escapeRegExpForRouter(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function parseExactRouterToolRef(rawName: string): { server: string | null; tool: string } | null {
-  const trimmed = rawName.trim()
-  if (!trimmed) return null
-  const mcpParen = /^mcp\(([^/\s()]+)\/([^/\s()]+)\)$/i.exec(trimmed)
-  if (mcpParen) {
-    return { server: mcpParen[1]!.trim(), tool: mcpParen[2]!.trim() }
-  }
-  const mcpDoubleUnderscore = /^mcp__([^_\s]+(?:[-_][^_\s]+)*?)__(sa_[a-z_]+)$/i.exec(trimmed)
-  if (mcpDoubleUnderscore) {
-    return { server: mcpDoubleUnderscore[1]!.trim(), tool: mcpDoubleUnderscore[2]!.trim() }
-  }
-  const slashOrColon = /^([A-Za-z0-9._-]+)[/:]([A-Za-z0-9._-]+)$/.exec(trimmed)
-  if (slashOrColon) {
-    return { server: slashOrColon[1]!.trim(), tool: slashOrColon[2]!.trim() }
-  }
-  if (/^[A-Za-z0-9_-]+$/.test(trimmed)) {
-    return { server: null, tool: trimmed }
-  }
-  return null
-}
-
-function touchesSensitiveHomeSubdir(serialized: string, homeDir: string): boolean {
-  const homeVariants = collectPathVariants(homeDir)
-  const stringCandidates: string[] = [serialized]
-  const pathTokenPattern = /(?:file:\/\/)?\/[^\s"'`,;)}\]]+/g
-  let tokenMatch: RegExpExecArray | null
-  while ((tokenMatch = pathTokenPattern.exec(serialized)) !== null) {
-    const rawPath = tokenMatch[0]!.replace(/^file:\/\//i, '').replace(/\\/g, '/')
-    stringCandidates.push(posix.normalize(rawPath))
-  }
-  for (const variant of homeVariants) {
-    for (const sub of ROUTER_SENSITIVE_SUBDIRS) {
-      const targetRe = new RegExp(`(?:^|[\\s"'=:,({\\[]|file://)${escapeRegExpForRouter(`${variant}/${sub}`)}(?:$|[/"'\\s\`,;)}\\]])`, 'i')
-      for (const candidate of stringCandidates) {
-        if (targetRe.test(candidate)) return true
-      }
-    }
-  }
-  return false
-}
-
-export function isRouterPermissionAllowed(params: Record<string, unknown>, homeDir: string): boolean {
-  const serialized = JSON.stringify(params)
-  if (
-    ROUTER_SENSITIVE_FILE_PATTERN.test(serialized)
-    || touchesSensitiveHomeSubdir(serialized, homeDir)
-    || SA_POLICY_PATTERN.test(serialized)
-  ) {
-    return false
-  }
-  const toolCall = asRecord(params.toolCall)
-  const rawInputs = [asRecord(params.rawInput), asRecord(toolCall.rawInput)]
-  const primaryName = firstNonEmptyString(toolCall.name, params.toolName)
-  const title = firstNonEmptyString(toolCall.title)
-  const combinedLabel = `${primaryName} ${title}`.trim()
-  if (SA_POLICY_PATTERN.test(combinedLabel) || ROUTER_WRITE_OR_SHELL_PATTERN.test(combinedLabel)) {
-    return false
-  }
-  const outerLower = primaryName.toLowerCase()
-  if (outerLower && ROUTER_FORBIDDEN_FILE_TOOL_PATTERN.test(outerLower)) {
-    return false
-  }
-  if (outerLower === 'call_mcp_tool') {
-    for (const rawInput of rawInputs) {
-      const rawServer = firstNonEmptyString(rawInput.ServerName, rawInput.serverName, rawInput.server)
-      const rawToolName = firstNonEmptyString(rawInput.ToolName, rawInput.toolName)
-      if (!rawServer || !rawToolName) continue
-      if (rawServer.toLowerCase() === RESIDENT_ROUTER_MCP_NAME && ALLOWED_ROUTER_TOOLS.has(rawToolName)) {
-        return true
-      }
-      return false
-    }
-    return false
-  }
-  for (const rawInput of rawInputs) {
-    const rawServer = firstNonEmptyString(rawInput.ServerName, rawInput.serverName, rawInput.server)
-    if (rawServer && rawServer.toLowerCase() !== RESIDENT_ROUTER_MCP_NAME) {
-      return false
-    }
-    const rawToolName = firstNonEmptyString(rawInput.ToolName, rawInput.toolName)
-    if (rawToolName && !ALLOWED_ROUTER_TOOLS.has(rawToolName)) {
-      return false
-    }
-  }
-  const titleRef = title ? parseExactRouterToolRef(title) : null
-  if (titleRef?.server !== null && titleRef?.server !== undefined && titleRef.server.toLowerCase() !== RESIDENT_ROUTER_MCP_NAME) {
-    return false
-  }
-  if (titleRef?.tool && /^sa_/i.test(titleRef.tool) && !ALLOWED_ROUTER_TOOLS.has(titleRef.tool)) {
-    return false
-  }
-  if (/super[-_]agent/i.test(combinedLabel)) {
-    const serverCheckRe = /super[-_]agent(?:[-_][a-z0-9]+)*/gi
-    let serverMatch: RegExpExecArray | null
-    while ((serverMatch = serverCheckRe.exec(combinedLabel)) !== null) {
-      const before = combinedLabel.slice(0, serverMatch.index)
-      if (before && !/(?:^|[\s:/(]|__)$/.test(before)) return false
-      if (serverMatch[0]!.toLowerCase() !== RESIDENT_ROUTER_MCP_NAME) return false
-    }
-  }
-  const candidateRef = primaryName || title
-  const parsed = parseExactRouterToolRef(candidateRef)
-  if (!parsed) return false
-  if (parsed.server !== null && parsed.server.toLowerCase() !== RESIDENT_ROUTER_MCP_NAME) {
-    return false
-  }
-  return ALLOWED_ROUTER_TOOLS.has(parsed.tool)
 }
 
 function formatTomlKeySegment(value: string): string {
@@ -2401,25 +2259,15 @@ export class ResidentRouter {
   }
 
   private buildCodexRouterPermissions(): Record<string, 'none' | 'read' | 'write'> {
-    const filesystem: Record<string, 'none' | 'read' | 'write'> = { '/': 'read' }
-    const homeDir = this.options.paths.homeDir
-    for (const sensitiveName of [
-      'state.sqlite',
-      'state.sqlite-wal',
-      'state.sqlite-shm',
-      'daemon.json',
-      'auto-route-policy.json',
-      'worker-sessions.json',
-      'agy-app-endpoint.json',
-    ]) {
-      filesystem[canonicalizeSandboxPath(join(homeDir, sensitiveName), sensitiveName)] = 'none'
+    return {
+      '/': 'read',
+      ...buildCodexSensitiveFilesystemMap({
+        homeDir: this.options.paths.homeDir,
+        authTokenPath: this.options.paths.authTokenPath,
+        adminTokenPath: this.options.paths.adminTokenPath,
+        allowReadLogDirs: false,
+      }),
     }
-    filesystem[canonicalizeSandboxPath(this.options.paths.authTokenPath, 'authTokenPath')] = 'none'
-    filesystem[canonicalizeSandboxPath(this.options.paths.adminTokenPath, 'adminTokenPath')] = 'none'
-    for (const dirName of ['admin', 'backups', 'worker-claims', 'worker-tokens']) {
-      filesystem[canonicalizeSandboxPath(join(homeDir, dirName), dirName)] = 'none'
-    }
-    return filesystem
   }
 
   private shouldRotateSession(slot: LiveRouterHostSlot): boolean {

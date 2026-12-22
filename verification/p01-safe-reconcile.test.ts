@@ -27,6 +27,7 @@ import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { linkChildTicket } from '../src/subtasks.ts'
+import { evaluateAgyWorkerPermission } from '../src/workspace-guard.ts'
 
 const execFileAsync = promisify(execFileCb)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -1397,15 +1398,21 @@ test('P0.1-3 人工权限隔离: 独立管理凭证、Seatbelt 内核阻断、Wo
         assert.equal(JSON.parse(res.stdout).decision, 'allow', `隔离 worktree 内 Worker 合法命令不得被误伤: ${legitimateWtCmd}`)
       }
 
-      const agyCli = new AgyCliAdapter({ paths })
-      const touches = (agyCli as unknown as {
-        touchesSensitiveStatePath: (s: string, own: string, ws?: string, p?: Record<string, unknown>) => boolean
-      }).touchesSensitiveStatePath.bind(agyCli)
-      assert.equal(touches(JSON.stringify({ path: adminTokenPath }), workerTokenFile, workA, { path: adminTokenPath }), true)
-      assert.equal(touches(JSON.stringify({ path: backupFile }), workerTokenFile, workA, { path: backupFile }), true)
-      assert.equal(touches(JSON.stringify({ path: '$SUPER_AGENT_HOME/backups/snap.sqlite' }), workerTokenFile, workA, { path: '$SUPER_AGENT_HOME/backups/snap.sqlite' }), true)
-      assert.equal(touches(JSON.stringify({ path: bareLink }), workerTokenFile, workA, { path: bareLink }), true)
-      assert.equal(touches(JSON.stringify({ path: join(workA, 'src', 'admin', 'index.ts') }), workerTokenFile, workA, { path: join(workA, 'src', 'admin', 'index.ts') }), false)
+      const effectiveHome = process.env.HOME || homeDir
+      const checkGuard = (targetPath: string) => evaluateAgyWorkerPermission({
+        params: { toolCall: { kind: 'read', name: 'read_file', rawInput: { Path: targetPath } } },
+        workspaceDir: workA,
+        accessMode: 'write',
+        workerTokenPath: workerTokenFile,
+        paths,
+        effectiveHome,
+        hasAttentionBridge: false,
+      })
+      assert.equal(checkGuard(adminTokenPath).decision, 'deny')
+      assert.equal(checkGuard(backupFile).decision, 'deny')
+      assert.equal(checkGuard('$SUPER_AGENT_HOME/backups/snap.sqlite').decision, 'deny')
+      assert.equal(checkGuard(bareLink).decision, 'deny')
+      assert.equal(checkGuard(join(workA, 'src', 'admin', 'index.ts')).decision, 'allow')
     } finally {
       await server.stop()
       await agyStub.close()

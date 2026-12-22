@@ -28,7 +28,7 @@ import {
   type WorkerInput,
 } from '../contracts.ts'
 import { classifyCodexMessages, hasCodexInputInHistory, readCodexAnswer, readCodexTurnCompletionEvidence } from '../codex-result.ts'
-import { isScopedLocalWorktreeCommandAllowed } from './agy-cli.ts'
+import { isScopedLocalWorktreeCommandAllowed, buildCodexSensitiveFilesystemMap } from '../workspace-guard.ts'
 import { readCodexRolloutModelEvidence } from './codex-transcript.ts'
 import { resolvePaths } from '../paths.ts'
 import {
@@ -1477,34 +1477,13 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     for (const root of seatbeltProfile.writableRoots) {
       filesystem[root] = 'write'
     }
-    for (const sensitiveName of [
-      'state.sqlite',
-      'state.sqlite-wal',
-      'state.sqlite-shm',
-      'daemon.json',
-      'auto-route-policy.json',
-      'worker-sessions.json',
-      'agy-app-endpoint.json',
-    ]) {
-      filesystem[canonicalizeSandboxPath(join(this.superAgentHome, sensitiveName), sensitiveName)] = 'none'
-    }
-    filesystem[seatbeltProfile.authTokenPath] = 'none'
-    if (seatbeltProfile.adminTokenPath) {
-      filesystem[seatbeltProfile.adminTokenPath] = 'none'
-    }
-    for (const dirName of ['leases', 'logs', 'seatbelt']) {
-      filesystem[canonicalizeSandboxPath(join(this.superAgentHome, dirName), dirName)] = 'read'
-    }
-    for (const dirName of ['admin', 'backups', 'worker-claims', 'worker-tokens']) {
-      filesystem[canonicalizeSandboxPath(join(this.superAgentHome, dirName), dirName)] = 'none'
-    }
-    if (
-      seatbeltProfile.workerTokenPath
-      && seatbeltProfile.workerTokenPath !== seatbeltProfile.authTokenPath
-      && seatbeltProfile.workerTokenPath !== seatbeltProfile.adminTokenPath
-    ) {
-      filesystem[seatbeltProfile.workerTokenPath] = 'read'
-    }
+    Object.assign(filesystem, buildCodexSensitiveFilesystemMap({
+      homeDir: this.superAgentHome,
+      authTokenPath: seatbeltProfile.authTokenPath,
+      adminTokenPath: seatbeltProfile.adminTokenPath,
+      workerTokenPath: seatbeltProfile.workerTokenPath,
+      allowReadLogDirs: true,
+    }))
 
     const config: Record<string, unknown> = {
       default_permissions: 'sa_worker',

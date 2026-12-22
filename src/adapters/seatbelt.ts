@@ -1,8 +1,18 @@
 /** @author Pjh */
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { AccessMode } from '../contracts.ts'
+import {
+  assertSafePathInput,
+  canonicalizePath,
+  collectSensitiveHardDenyDirs,
+  collectSensitiveStateFiles,
+  collectSensitiveWriteProtectedDirs,
+  expandPathVariants,
+} from '../workspace-guard.ts'
+
+export { canonicalizePath as canonicalizeSandboxPath }
 
 export const SANDBOX_EXEC_PATH = '/usr/bin/sandbox-exec'
 
@@ -61,42 +71,6 @@ export interface SeatbeltExecResult {
   readonly stderr: string
 }
 
-function assertSafePathInput(rawPath: string, label: string): string {
-  const trimmed = rawPath.trim()
-  if (!trimmed) throw new Error(`${label} 不能为空`)
-  if (/[\0\r\n]/.test(trimmed)) {
-    throw new Error(`${label} 包含非法控制字符，拒绝写入 Seatbelt 策略`)
-  }
-  return trimmed
-}
-
-export function canonicalizeSandboxPath(targetPath: string, label = '路径'): string {
-  const abs = resolve(assertSafePathInput(targetPath, label))
-  if (existsSync(abs)) {
-    try {
-      return realpathSync(abs)
-    } catch {
-      return abs
-    }
-  }
-  const trailing: string[] = []
-  let current = abs
-  while (true) {
-    const parent = dirname(current)
-    if (parent === current) break
-    trailing.unshift(basename(current))
-    current = parent
-    if (existsSync(current)) {
-      try {
-        return join(realpathSync(current), ...trailing)
-      } catch {
-        return abs
-      }
-    }
-  }
-  return abs
-}
-
 function escapeSbplString(value: string): string {
   if (/[\0\r\n]/.test(value)) {
     throw new Error('Seatbelt 策略路径包含非法控制字符')
@@ -108,69 +82,34 @@ function uniquePaths(paths: readonly string[]): string[] {
   return [...new Set(paths)]
 }
 
-function pathVariants(rawPath: string, label: string): string[] {
-  const resolved = resolve(assertSafePathInput(rawPath, label))
-  const canonical = canonicalizeSandboxPath(resolved, label)
-  return uniquePaths([resolved, canonical])
-}
-
-function collectSensitiveStateFiles(
-  superAgentHome: string,
-  rawAuthTokenPath: string,
-  rawAdminTokenPath: string,
-): string[] {
-  return uniquePaths([
-    ...pathVariants(rawAuthTokenPath, 'authTokenPath'),
-    ...pathVariants(rawAdminTokenPath, 'adminTokenPath'),
-    ...pathVariants(join(superAgentHome, 'state.sqlite'), 'state.sqlite'),
-    ...pathVariants(join(superAgentHome, 'state.sqlite-wal'), 'state.sqlite-wal'),
-    ...pathVariants(join(superAgentHome, 'state.sqlite-shm'), 'state.sqlite-shm'),
-    ...pathVariants(join(superAgentHome, 'daemon.json'), 'daemon.json'),
-    ...pathVariants(join(superAgentHome, 'auto-route-policy.json'), 'auto-route-policy.json'),
-    ...pathVariants(join(superAgentHome, 'worker-sessions.json'), 'worker-sessions.json'),
-    ...pathVariants(join(superAgentHome, 'agy-app-endpoint.json'), 'agy-app-endpoint.json'),
-  ])
-}
-
-function collectSensitiveStateDirs(superAgentHome: string): string[] {
-  return uniquePaths([
-    ...pathVariants(join(superAgentHome, 'admin'), 'admin'),
-    ...pathVariants(join(superAgentHome, 'backups'), 'backups'),
-  ])
-}
-
 /**
  * 为受管 codex app-server 守护进程树生成宿主级单调只拒（deny-only）Seatbelt 策略：
  * 在 macOS XNU 嵌套沙箱语义下，父层显式 deny 对全部子进程及内部命令不可撤销。
  */
 export function buildCodexHostGuardProfile(options: CodexHostGuardOptions): CodexHostGuardProfile {
-  const superAgentHome = canonicalizeSandboxPath(options.superAgentHome, 'superAgentHome')
+  const superAgentHome = canonicalizePath(options.superAgentHome, 'superAgentHome')
   const rawAuthTokenPath = options.authTokenPath?.trim() || join(options.superAgentHome, 'auth.token')
-  const authTokenPath = canonicalizeSandboxPath(rawAuthTokenPath, 'authTokenPath')
+  const authTokenPath = canonicalizePath(rawAuthTokenPath, 'authTokenPath')
   const rawAdminTokenPath = options.adminTokenPath?.trim() || join(options.superAgentHome, 'admin', 'admin.token')
-  const adminTokenPath = canonicalizeSandboxPath(rawAdminTokenPath, 'adminTokenPath')
+  const adminTokenPath = canonicalizePath(rawAdminTokenPath, 'adminTokenPath')
 
   const lines: string[] = [
     '(version 1)',
     '(allow default)',
   ]
 
-  for (const file of collectSensitiveStateFiles(options.superAgentHome, rawAuthTokenPath, rawAdminTokenPath)) {
+  for (const file of collectSensitiveStateFiles({ homeDir: options.superAgentHome, authTokenPath: rawAuthTokenPath, adminTokenPath: rawAdminTokenPath })) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(file)}"))`)
   }
 
-  for (const dir of collectSensitiveStateDirs(options.superAgentHome)) {
+  for (const dir of collectSensitiveHardDenyDirs(options.superAgentHome)) {
     lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
 
-  const protectedWriteDirs = uniquePaths([
-    ...['worker-claims', 'worker-tokens', 'direct-turns', 'leases', 'logs', 'seatbelt'].flatMap(dirName =>
-      pathVariants(join(options.superAgentHome, dirName), dirName),
-    ),
-    ...(options.seatbeltProfileDir?.trim()
-      ? pathVariants(options.seatbeltProfileDir, 'seatbeltProfileDir')
-      : []),
-  ])
+  const protectedWriteDirs = collectSensitiveWriteProtectedDirs(
+    options.superAgentHome,
+    options.seatbeltProfileDir?.trim() ? [options.seatbeltProfileDir] : [],
+  )
   for (const dir of protectedWriteDirs) {
     lines.push(`(deny file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
@@ -184,22 +123,22 @@ export function buildCodexHostGuardProfile(options: CodexHostGuardOptions): Code
 }
 
 export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltProfile {
-  const workspaceDir = canonicalizeSandboxPath(options.workspaceDir, 'workspaceDir')
+  const workspaceDir = canonicalizePath(options.workspaceDir, 'workspaceDir')
   const repoCommonDir = options.repoCommonDir?.trim()
-    ? canonicalizeSandboxPath(options.repoCommonDir, 'repoCommonDir')
+    ? canonicalizePath(options.repoCommonDir, 'repoCommonDir')
     : null
-  const superAgentHome = canonicalizeSandboxPath(options.superAgentHome, 'superAgentHome')
+  const superAgentHome = canonicalizePath(options.superAgentHome, 'superAgentHome')
   const rawAuthTokenPath = options.authTokenPath?.trim() || join(options.superAgentHome, 'auth.token')
-  const authTokenPath = canonicalizeSandboxPath(rawAuthTokenPath, 'authTokenPath')
+  const authTokenPath = canonicalizePath(rawAuthTokenPath, 'authTokenPath')
   const rawAdminTokenPath = options.adminTokenPath?.trim() || join(options.superAgentHome, 'admin', 'admin.token')
-  const adminTokenPath = canonicalizeSandboxPath(rawAdminTokenPath, 'adminTokenPath')
+  const adminTokenPath = canonicalizePath(rawAdminTokenPath, 'adminTokenPath')
   const workerTokenPath = options.workerTokenPath?.trim()
-    ? canonicalizeSandboxPath(options.workerTokenPath, 'workerTokenPath')
+    ? canonicalizePath(options.workerTokenPath, 'workerTokenPath')
     : null
 
   const extraWritable = (options.extraWritableDirs ?? [])
     .filter(item => item.trim().length > 0)
-    .map(item => canonicalizeSandboxPath(item, 'extraWritableDir'))
+    .map(item => canonicalizePath(item, 'extraWritableDir'))
 
   let writableRoots: string[]
   switch (options.accessMode) {
@@ -233,21 +172,19 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
     lines.push(`(allow file-write* (subpath "${escapeSbplString(root)}"))`)
   }
 
-  for (const file of collectSensitiveStateFiles(options.superAgentHome, rawAuthTokenPath, rawAdminTokenPath)) {
+  for (const file of collectSensitiveStateFiles({ homeDir: options.superAgentHome, authTokenPath: rawAuthTokenPath, adminTokenPath: rawAdminTokenPath })) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(file)}"))`)
   }
 
-  for (const dir of collectSensitiveStateDirs(options.superAgentHome)) {
+  for (const dir of collectSensitiveHardDenyDirs(options.superAgentHome)) {
     lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
 
-  for (const dirName of ['worker-claims', 'worker-tokens', 'leases', 'logs', 'seatbelt']) {
-    for (const variant of pathVariants(join(options.superAgentHome, dirName), dirName)) {
-      lines.push(`(deny file-write* (subpath "${escapeSbplString(variant)}"))`)
-    }
+  for (const dir of collectSensitiveWriteProtectedDirs(options.superAgentHome)) {
+    lines.push(`(deny file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
 
-  for (const variant of pathVariants(join(options.superAgentHome, 'worker-tokens'), 'worker-tokens')) {
+  for (const variant of expandPathVariants(join(options.superAgentHome, 'worker-tokens'), 'worker-tokens')) {
     lines.push(`(deny file-read* (subpath "${escapeSbplString(variant)}"))`)
   }
 
@@ -255,13 +192,13 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
     lines.push(`(allow file-read* (literal "${escapeSbplString(workerTokenPath)}"))`)
   }
 
-  for (const variant of pathVariants(rawAuthTokenPath, 'authTokenPath')) {
+  for (const variant of expandPathVariants(rawAuthTokenPath, 'authTokenPath')) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(variant)}"))`)
   }
-  for (const variant of pathVariants(rawAdminTokenPath, 'adminTokenPath')) {
+  for (const variant of expandPathVariants(rawAdminTokenPath, 'adminTokenPath')) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(variant)}"))`)
   }
-  for (const dir of collectSensitiveStateDirs(options.superAgentHome)) {
+  for (const dir of collectSensitiveHardDenyDirs(options.superAgentHome)) {
     lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
 
