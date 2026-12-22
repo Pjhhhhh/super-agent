@@ -967,11 +967,12 @@ export function createWatchdogSemanticDiagnoseHook(options: {
     }
     options.domain.store.saveDoc(WATCHDOG_DIAGNOSIS_DOC_KIND, recordId, record)
     if (shouldNotify) {
+      const taskLabel = row.title ? `「${row.title}」` : ctx.ticketId
       const actionHint = verdict.suggestedAction === 'cancel'
-        ? `取消 ${ctx.ticketId}`
+        ? '取消该任务'
         : verdict.suggestedAction === 'follow_up'
-          ? `补充要求给 ${ctx.ticketId}`
-          : `暂停 ${ctx.ticketId}`
+          ? '补充要求'
+          : '暂停该任务'
       options.domain.store.enqueueOutbox({
         id: recordId,
         channel: {
@@ -985,7 +986,7 @@ export function createWatchdogSemanticDiagnoseHook(options: {
         },
         kind: 'notice',
         ticketId: ctx.ticketId,
-        text: `[Watchdog 偏离提醒] ${ctx.ticketId}（${verdictLabel(verdict.verdict)}）：${verdict.userMessage}；如需介入可直接回复「${actionHint}」（仅建议，未修改代码或自动停止）。`,
+        text: `[Watchdog 偏离提醒] ${taskLabel}（${verdictLabel(verdict.verdict)}）：${verdict.userMessage}；如需介入可直接回复「${actionHint}」（仅建议，未修改代码或自动停止）。`,
       }, true)
     }
     return {

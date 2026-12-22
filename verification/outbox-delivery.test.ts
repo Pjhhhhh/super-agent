@@ -178,3 +178,72 @@ test('outbox-delivery: 发送失败回滚 claim/ack、并发去重、>6 条全�
     }
   })
 })
+
+test('outbox-delivery: 有标题工单推送隐藏 T-编号与机器前缀并保留审批快捷操作提示', async () => {
+  await withTempStore(async store => {
+    const transport: AgyAppPushTransport = {
+      async probeConversationIdle() { return { ok: true, idle: true } },
+      async sendSyncTrigger() { return true },
+    }
+    const relay = new OutboxRelay({
+      store,
+      coalesceMs: 10,
+      listSessions: () => [],
+      notificationsEnabled: false,
+      agyAppPushTransport: transport,
+      idlePushRetryMs: 60_000,
+    })
+    try {
+      store.insertTicketIndex({
+        seq: 1,
+        id: 'T-34',
+        coreId: 'core-34',
+        title: '优化项目文档与 README',
+        summary: '等待审批',
+        status: 'waiting',
+        role: 'worker',
+        accessMode: 'write',
+        gitDeliveryMode: 'local_only',
+        surface: 'agy-app',
+        poolKey: 'agy-cli',
+        clientSessionId: 'conv-title',
+        workspaceDir: '/repo',
+        repoCommonDir: '/repo/.git',
+        isolateWorktree: false,
+        requirementsVersion: 1,
+        activeGeneration: 1,
+        activeAssignmentId: 'asgn-34',
+        stopTarget: null,
+        gateRetries: 0,
+        dependencies: [],
+        waitReason: null,
+        launchAttemptId: null,
+        latestReportId: null,
+        eventId: 'ev-34',
+        threadKey: 'local:agy-app:conv-title',
+        checkpointAt: null,
+        createdAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      })
+      relay.recordAgyAppEndpoint('agy-app', 'conv-title', { address: 'http://127.0.0.1:4321', csrfToken: 'tok-title' })
+      store.enqueueOutbox({
+        id: 'ob-title-1',
+        channel: { source: 'local:agy-app', thread: 'conv-title', address: { workspace: '/repo' } },
+        kind: 'notice',
+        ticketId: 'T-34',
+        text: '[T-34 | kind=approval | gen=1 | ws=/repo] 请求执行本地校验命令',
+      }, true)
+      await relay.pushAgyAppOutboxIfIdle({ surface: 'agy-app', clientSessionId: 'conv-title' }, '/repo')
+      const claimed = relay.consumePushClaim({ surface: 'agy-app', clientSessionId: 'conv-title', normalizedWorkspace: '/repo' })
+      assert.equal(claimed.status, 'ok')
+      if (claimed.status === 'ok') {
+        assert.ok(claimed.claim.markdown.includes('**优化项目文档与 README**: 请求执行本地校验命令'))
+        assert.ok(!claimed.claim.markdown.includes('**[T-34]**'))
+        assert.ok(!claimed.claim.markdown.includes('[T-34 | kind=approval'))
+        assert.ok(claimed.claim.markdown.includes('快捷操作：'))
+      }
+    } finally {
+      relay.stop()
+    }
+  })
+})

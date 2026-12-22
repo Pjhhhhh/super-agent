@@ -1333,6 +1333,39 @@ const PANEL_SCRIPT = String.raw`
     return h('div', { className: 'kpi-accordion' }, toggleBtn, kpiGrid);
   }
 
+  function renderNeedsReconcileBanner(tickets) {
+    const reconcileList = (Array.isArray(tickets) ? tickets : []).filter(function (t) {
+      return t && t.status === 'needs_reconcile';
+    });
+    if (reconcileList.length === 0) return null;
+    const list = h('div', { className: 'spotlight-list' });
+    reconcileList.forEach(function (ticket) {
+      const label = ticket.title || ticket.id;
+      const reason = ticket.waitReason || '请核对执行状态';
+      const card = h('div', {
+        className: 'spotlight-card',
+        'data-role': 'needs-reconcile-card',
+        'data-ticket-id': ticket.id
+      },
+      h('div', { className: 'row between' },
+        h('div', { className: 'row' },
+          h('strong', { text: label }),
+          h('span', { className: 'badge', 'data-status': 'needs_reconcile', text: '需人工核对' }))),
+      h('div', { className: 'spotlight-prompt', text: reason }),
+      h('div', { className: 'row' },
+        button('恢复重试', 'reconcile-resume', function () { mutate('sa_control', { id: ticket.id, action: 'resume' }); }, { className: 'compact primary' }),
+        button('取消释放', 'reconcile-cancel', function () { mutate('sa_control', { id: ticket.id, action: 'cancel' }); }, { className: 'compact danger' }),
+        button('前往工单', 'jump-reconcile-tickets', function () { switchTab('tickets'); }, { className: 'compact' })));
+      list.append(card);
+    });
+    return h('section', { className: 'approval-spotlight', 'data-role': 'needs-reconcile-banner' },
+      h('div', { className: 'spotlight-head' },
+        h('div', { className: 'row' },
+          h('strong', { text: '需人工核对 (' + reconcileList.length + ')' }),
+          h('span', { className: 'badge', 'data-status': 'needs_reconcile', text: String(reconcileList.length) }))),
+      list);
+  }
+
   function renderAttentionBanner(attentions) {
     if (attentions.length === 0) return null;
     const firstPrompt = attentions[0] && attentions[0].prompt ? String(attentions[0].prompt) : '';
@@ -1652,7 +1685,10 @@ const PANEL_SCRIPT = String.raw`
       h('strong', { text: titleText }));
     advisories.slice(0, 3).forEach(function (item) {
       const label = item.verdict === 'looping' ? '疑似打转' : item.verdict === 'drifting' ? '疑似偏离目标' : '疑似停滞';
-      box.append(h('div', { text: item.ticketId + ' · ' + label + '：' + item.userMessage }));
+      const allTickets = (state.data && Array.isArray(state.data.tickets)) ? state.data.tickets : [];
+      const matched = allTickets.find(function (t) { return t && t.id === item.ticketId; });
+      const titleText = (matched && matched.title) ? matched.title : item.ticketId;
+      box.append(h('div', { text: titleText + ' · ' + label + '：' + item.userMessage }));
     });
     return box;
   }
@@ -1697,7 +1733,10 @@ const PANEL_SCRIPT = String.raw`
       const mText = '模型=' + mActual + '(要求=' + mReq + ', 验证=' + mStatus + (mEffort ? ', 档位=' + mEffort : '') + ')';
       box.append(h('div', { className: 'ticket-meta', 'data-role': 'model-evidence', text: '模型证明: ' + mText }));
     }
-    if (ticket.waitReason) box.append(h('div', { className: 'ticket-meta', text: '等待原因: ' + ticket.waitReason }));
+    if (ticket.waitReason) {
+      const reasonPrefix = ticket.status === 'needs_reconcile' ? '需人工核对原因: ' : '等待原因: ';
+      box.append(h('div', { className: 'ticket-meta', text: reasonPrefix + ticket.waitReason }));
+    }
     if (ticket.deliveryStage && ticket.deliveryStage !== 'working') {
       box.append(h('div', { className: 'ticket-meta', 'data-role': 'delivery-stage', text: '交付阶段: ' + ticket.deliveryStage }));
     }
@@ -1946,6 +1985,7 @@ const PANEL_SCRIPT = String.raw`
     renderWatchdogDiagnosesBanner(data.recentWatchdogDiagnoses, data.watchdogTokenUsage),
     renderPolicyCard(data),
     renderKpiAccordion(data, attentions, metrics),
+    renderNeedsReconcileBanner(metrics.tickets),
     renderAttentionBanner(attentions),
     renderPools(data, metrics),
     renderTeamSection(metrics));

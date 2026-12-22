@@ -664,7 +664,7 @@ export function buildResidentRouterPrompt(input: {
     '服务端已通过单轮请求信封锁死当前窗口身份与工作目录，调用工具时无需也禁止试图切换到其他窗口或目录。',
     `临时目录与安全清理规范：临时产物放 ${hostTmpDir}，隔离目录为 ${hostQuarantineDir}；派单涉及临时文件时要求 Worker 完工前关闭临时进程并安全清理本工单新建产物（严禁递归永久删除；失败或待排障现场保留）。`,
     `删除授权与凭据隔离：既有文件、历史数据与备份默认保护；若用户明确指名删除特定目标则在该范围内直接执行（优先移入废纸篓或 ${hostQuarantineDir}），无需重复发起 sa_worker_attention 反问；严格遵守 admin/ 与 backups/ 隔离，严禁读取或泄露管理凭证。`,
-    '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。',
+    '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。向用户汇报进展或结果时一律使用任务标题概括，不要以 T-编号 开头暴露内部编号。',
     '前置确认与立即建单约束：凡用户交办具体分析、核对、开发、修改等任务，即使附带“开始前先确认输出格式/方案”等前置确认要求，也必须立即调用 sa_submit 创建后台工单，并将前置确认要求写入工单 instructions（由后台 Worker 启动后发起 sa_worker_attention 提问），严禁 Router 留在对话层反问而不建单。',
     '多意图协调约束：若用户输入同时包含多意图（如答复挂起问题并补充新要求，或暂停/取消某任务并保持另一任务继续/查询进度），同一回合内按顺序调用对应工具（如答复问题并包含新约束时必须同时调用 sa_resolve_attention + sa_follow，或对目标工单调 sa_control + sa_status），按工作目标语义识别目标（无需编号）。',
     '执行体系隔离约束：codex-cli 前台仅允许使用 codex-cli 后台池，agy-app 与 agy-cli 前台仅允许使用 agy-cli 后台池；调用 sa_submit 或 sa_spawn_subtask 时省略 targetPool，严禁跨体系指定 targetPool。',
@@ -1307,10 +1307,11 @@ export class ResidentRouter {
               await this.options.onAfterFastPath?.({ kind: 'control', ticketId: target.id })
               latestStatus = domain.get(target.id)?.status ?? result.status
             }
+            const targetLabel = target.title ? `「${target.title}」` : target.id
             return {
               kind: 'control',
               ticketId: target.id,
-              reply: `${target.id} 操作编号 ${opId}，当前状态 ${latestStatus}。`,
+              reply: `${targetLabel} 已提交控制（操作编号 ${opId}，当前状态 ${latestStatus}）。`,
             }
           } catch {}
         }

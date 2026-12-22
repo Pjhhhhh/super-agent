@@ -7055,12 +7055,13 @@ export class Domain {
       this.onGenerationEnded?.(assignmentId, generation)
       const core = this.coreTicket(row)
       if (core.channels[0]) {
+        const label = row.title ? `「${row.title}」` : `工单 ${row.id}`
         this.store.enqueueOutbox({
           id: key('failed-alert', row.id, assignmentId, String(generation)),
           channel: core.channels[0],
           kind: 'notice',
           ticketId: row.id,
-          text: `工单 ${row.id} 失败: ${reason}`,
+          text: `${label} 执行失败: ${reason}`,
         }, true)
       }
       this.store.updateTicketIndex({
@@ -7090,12 +7091,13 @@ export class Domain {
         waitReason: reason,
         updatedAt: this.now(),
       })
+      const reconcileLabel = row.title ? `「${row.title}」` : `工单 ${row.id}`
       this.store.enqueueOutbox({
         id: key('reconcile-alert', row.id, assignmentId, String(generation)),
         channel: buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir),
         kind: 'notice',
         ticketId: row.id,
-        text: `工单 ${row.id} 需人工核对 (${reason})`,
+        text: `${reconcileLabel} 需人工核对 (${reason})`,
       }, true)
       return this.view(this.requireTicket(row.id))
     })

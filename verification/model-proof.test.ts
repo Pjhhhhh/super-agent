@@ -237,3 +237,72 @@ test('model-proof: 运行时证明裁决防污染 hostModelName，结单裁决�
   assert.equal(missingRuntime.ok, false)
   assert.equal(missingRuntime.nextModelMeta?.runtimeModelConfirmed, false)
 })
+
+test('model-proof: AGY Orchestrator 双模型证明允许同会话 worker-agy 执行步并拦截非法模型', () => {
+  const orchestratorModelsObj = {
+    availableModels: [
+      { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+      { modelId: 'gemini-helium-low', name: 'Gemini Helium (Low)' },
+    ],
+  }
+  const validDual = evaluateAgyRuntimeEvidence({
+    transcript: {
+      transcriptPath: '/tmp/orch.jsonl',
+      plannerStepCount: 3,
+      models: ['gemini-pro-orchestrator-neon', 'gemini-flash-worker-agy'],
+      latestModel: 'gemini-flash-worker-agy',
+      latestAt: '2026-12-22T09:15:17Z',
+    },
+    requestedModel: 'gemini-pro-orchestrator-neon',
+    hostModelName: 'Orchestrator (Neon)',
+    modelsObj: orchestratorModelsObj,
+  })
+  assert.equal(validDual.ok, true)
+  assert.equal(validDual.mismatch, false)
+  assert.equal(validDual.runtimeVerified, true)
+  assert.equal(validDual.confirmedModel, 'gemini-pro-orchestrator-neon')
+
+  const lockedOk = evaluateCompletionModelProof({
+    adapterName: 'agy-cli',
+    modelMeta: {
+      specifiedModel: 'gemini-pro-orchestrator-neon',
+      hostModelName: 'Orchestrator (Neon)',
+      confirmedModel: 'Orchestrator (Neon)',
+      modelLocked: true,
+    },
+    specifiedModel: 'gemini-pro-orchestrator-neon',
+    specifiedReasoningEffort: null,
+    modelLocked: true,
+    runtimeCheck: validDual,
+  })
+  assert.equal(lockedOk.ok, true)
+
+  const wrongThirdModel = evaluateAgyRuntimeEvidence({
+    transcript: {
+      transcriptPath: '/tmp/orch-bad.jsonl',
+      plannerStepCount: 2,
+      models: ['gemini-pro-orchestrator-neon', 'gemini-helium-low'],
+      latestModel: 'gemini-helium-low',
+      latestAt: '2026-12-22T09:15:17Z',
+    },
+    requestedModel: 'gemini-pro-orchestrator-neon',
+    hostModelName: 'Orchestrator (Neon)',
+    modelsObj: orchestratorModelsObj,
+  })
+  assert.equal(wrongThirdModel.ok, false)
+  assert.equal(wrongThirdModel.mismatch, true)
+
+  const workerOnlyNoOrch = evaluateAgyRuntimeEvidence({
+    transcript: {
+      transcriptPath: '/tmp/orch-missing.jsonl',
+      plannerStepCount: 1,
+      models: ['gemini-flash-worker-agy'],
+      latestModel: 'gemini-flash-worker-agy',
+      latestAt: '2026-12-22T09:15:17Z',
+    },
+    requestedModel: 'gemini-pro-orchestrator-neon',
+    modelsObj: orchestratorModelsObj,
+  })
+  assert.equal(workerOnlyNoOrch.ok, false)
+  assert.equal(workerOnlyNoOrch.mismatch, true)
+})
