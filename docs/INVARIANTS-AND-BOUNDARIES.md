@@ -113,12 +113,27 @@
 
 ---
 
-## 8. 3 项未闭环真机验收清单（收口进度）
+## 8. `Watchdog` 模型语义偏离诊断（只读两级漏斗）
+
+**硬不变量**：L1 确定性疑似前置门禁零模型调用，正常运行与 `waiting`/`rate_limited`/`wake_grace` 豁免态零打扰；L2 语义裁决严格只读，绝不自动改代码、绝不修改工单状态、绝不创建额外业务工单；中/高置信度偏离仅向原窗口投递幂等 `[Watchdog 偏离提醒]`，并受既有 15 分钟冷却与同指纹上限 2 次熔断保护。
+
+| 输入 / 条件 | 预期行为 | 禁止退化 | 归属测试 |
+|---|---|---|---|
+| 活跃 `running` **Ticket** 正常推进（无重复进展、无报错打转、未超软阈值） | L1 返回 `null`，模型调用 `0` 次，无 Outbox 提醒 | 定时全量烧模型或误报正常长任务 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
+| 同一代次连续 3 份 `progress` 摘要与证据完全相同 | L1 命中 `semantic_repeated_progress`，工单保持 `running` 不进入 `needs_reconcile`，仅进入 L2 诊断 | 误将存活工单转人工核对或打断执行 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
+| 转录活跃 `≥8` 步且同类归一化错误/拒绝签名重复 `≥3` 次 | L1 命中 `semantic_transcript_spin`，触发 L2 只读裁决 | 忽略原地重试死循环 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
+| L2 返回 `on_track` 或 `confidence: 'low'` | 落盘 `watchdog_diagnosis` 记录，Outbox 新增 `0` 条 | 低置信度噪音打扰原窗口 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
+| L2 返回 `looping`/`drifting`/`stalled` 且 `confidence` 为 `medium`/`high` | 落盘 `watchdog_diagnosis` 并向原窗写 1 条幂等 `[Watchdog 偏离提醒]`；工单保持 `running` 且不建新工单 | 自动停单、改代码或重复刷屏 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
+| L2 连续命中相同工单冷却期或同指纹上限 `2` 次 | 既有熔断器拦截，返回 `blocked`，不重复调用模型 | 异常循环导致持续扣费 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
+
+---
+
+## 9. 3 项未闭环真机验收清单（收口进度）
 
 | 编号与缺口 | 验收场景 | 通过判据 | 当前状态 |
 |---|---|---|---|
 | **缺口 2**：最新修复短真机冒烟（覆盖 `469ef7d` / `065e578` / `d9130bb`） | 隔离环境实跑 AGY CLI：① 显示名锁定 `gemini-helium-low` 结单；② `"取消？"` 防误触 vs `"取消。"` 直通；③ 快速连续两回合 **Router** 证明归属；④ 显式 `gemini-4-neon-medium` 覆盖池默认 `gemini-helium-low + low` | 4 项全部符合第 2、3 节真值表，真实转录与产品账本误差 `0%`，无 `failed_router` | **已闭环（`b30fdbf`）**：G2-1 `T-01` `27,342`（误差 `0`、`验证=实际推理已验证`）；G2-2 `"取消？"` 走 `resident_router` 保持 `running`、`"取消。"` 走 `fast_path` 零模型取消且零残留 PID；G2-3 两回合 `plannerStepCount` `2→3`、`45,342`（误差 `0`、`failed_router: 0`）；G2-4 `T-03` 显式 `gemini-4-neon-medium` 未继承 `low`、`27,445`（误差 `0`） |
 | **缺口 3**：运行中内部 Subagent 取消真机实证 | 隔离 AGY Worker 显式 `allowSubagents: true`，派发耗时真实 `invoke_subagent` 任务；**确认子会话已产生独立执行步骤后**取消父单 | 子代理与父单均进入停止终态、零残留 PID、并发槽立即释放、父子已耗 Token 如实分账入库 | **已闭环（`b30fdbf`）**：子会话 `0e2553a2-d2c4-4e35-9d77-aac1a41c42a5` 已达 `plannerSteps: 1`/`2,517B` 后取消父单 `T-04`；终态 `cancelled`、`holdsSlot: false`、`quiescent: true`、零残留 PID；`4s`/`7s` 静默复查均为 `2,517B`/`1` 步；父子分账 `28,218 + 6,146 = 34,364`（误差 `0`） |
-| **缺口 1**：正式环境切换与日常上线验收 | 将闭环版本合入 `main`；备份 `~/.local/state/super-agent/` 与全局 `hooks.json`；升级正式守护进程（替换旧 PID `56437`）并在正式入口跑短冒烟 | 正式 `sa_status`、`sa_policy`、Hooks 与回投全部正常且无测试数据污染，方可切入日常使用 | 待授权执行（阶段 4） |
+| **缺口 1**：正式环境切换与日常上线验收 | 将闭环版本合入 `main`；备份 `~/.local/state/super-agent/` 与全局 `hooks.json`；升级正式守护进程（替换旧 PID `56437`）并在正式入口跑短冒烟 | 正式 `sa_status`、`sa_policy`、Hooks 与回投全部正常且无测试数据污染，方可切入日常使用 | **已闭环（`main@6512103`）**：[PR #61](https://github.com/Pjhhhhh/super-agent/pull/61) 合入、Hooks 超时升至 `30s`、正式守护进程重启、`versionSkew: false` |
 
 相关决策依据：[ADR 0001](./adr/0001-standalone-core-over-dsh-fork.md)、[ADR 0002](./adr/0002-protocol-control-plane-over-thin-pty.md)、[ADR 0003](./adr/0003-dual-runtime-and-dual-forge-seams.md)、[ADR 0004](./adr/0004-auto-route-policy-gate-and-session-accounting.md)。
