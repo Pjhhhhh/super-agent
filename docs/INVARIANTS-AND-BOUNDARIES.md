@@ -125,6 +125,8 @@
 | L2 返回 `on_track` 或 `confidence: 'low'` | 落盘 `watchdog_diagnosis` 记录，Outbox 新增 `0` 条 | 低置信度噪音打扰原窗口 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
 | L2 返回 `looping`/`drifting`/`stalled` 且 `confidence` 为 `medium`/`high` | 落盘 `watchdog_diagnosis` 并向原窗写 1 条幂等 `[Watchdog 偏离提醒]`；工单保持 `running` 且不建新工单 | 自动停单、改代码或重复刷屏 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
 | L2 连续命中相同工单冷却期或同指纹上限 `2` 次 | 既有熔断器拦截，返回 `blocked`，不重复调用模型 | 异常循环导致持续扣费 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
+| L2 外部调用返回空输出或缺少转录/事件模型证据 | `confirmedModel: null`、`modelUsed: null`、`runtimeModelConfirmed: false`、`tokenUsage: null` | 用请求配置冒充已确认实际模型 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
+| L2 产生真实 Token 消耗 | `watchdogTokenUsage` 按诊断记录 ID 去重并入 `totalTokenUsage`，无消耗时不改变 `events.sock` 14 键契约 | 漏算 Watchdog 消耗导致面板总账偏低 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
 
 ---
 
@@ -136,7 +138,8 @@
 |---|---|---|---|
 | 任意 Tab 下存在待审 **Attention** | 侧栏置顶渲染 `data-role="approval-spotlight"`，新 `attention.id` 到达自动展开 | 仅藏在工单 Tab 内导致无感知 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
 | 调用 `sa_open_panel({ focusAttentionId })` | `structuredContent` 透传 `focusAttentionId`，侧栏展开并高亮目标卡；不传参数 `{}` 仍正常打开 | 破坏既有入口 `{}` 零参启动 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
-| 待审 **Attention** 携带 `options` 或正在提交 | 渲染一键选项按钮并在 `resolvingIds[id]` 期间禁用本卡全部按钮防重复提交 | 连点导致重复调用 `sa_resolve_attention` | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
+| 待审 **Attention** 携带 `options` 或正在提交 | `approval` 按意图映射（拒绝或未识别一律 `allow: false`），普通 `question` 仅传 `reply`；`resolvingIds[id]` 期间禁用按钮 | 拒绝选项误传 `allow: true` 或连点重复提交 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
+| 服务端收到 `approval` 且 `allow: true` + 显式拒绝词（如 `reject_once`） | `Domain.resolveAttention` 事务内直接拒收报错，绝不唤醒原生审批回调 | 绕过 UI 误批准拒绝请求 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
 | 侧栏审批与原窗 Fast Path `"批准。"` 并发/先后到达 | 先到唤醒挂起回调与工单，后到安全拒收重复处理，回调严格仅触发 `1` 次 | 双重唤醒、重复执行或崩溃 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
 | AGY App 空闲回投含 `kind=approval`/`kind=question` | 推送 Markdown 尾部附带应用内快捷指引（`"批准。"`/`"拒绝。"` + 侧栏面板），零系统级模态弹窗 | 调用 `display dialog` 弹系统框 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
 

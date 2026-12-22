@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -10,8 +10,10 @@ import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { Watchdog } from '../src/watchdog.ts'
 import {
+  aggregateWatchdogTokenUsage,
   buildSemanticDiagnosisPrompt,
   buildSemanticEvidencePack,
+  createDefaultSemanticModelInvoker,
   createWatchdogSemanticDiagnoseHook,
   detectSemanticSuspect,
   listRecentWatchdogDiagnoses,
@@ -405,6 +407,155 @@ test('watchdog-semantic: 多协议裁决解析、证据包截断与 CoordinatorS
       const recent = listRecentWatchdogDiagnoses(coord.domain.store, 5)
       assert.equal(recent.length, 1)
       assert.equal(recent[0]?.advisorySent, true)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('watchdog-semantic: 空输出替身不冒充请求模型，真实转录证明与独立 Token 分账准确并入总账', async () => {
+  await withTempDir(async dir => {
+    const emptyBin = join(dir, 'empty-stub.sh')
+    writeFileSync(emptyBin, '#!/bin/sh\nexit 0\n', 'utf8')
+    chmodSync(emptyBin, 0o755)
+    const emptyCwd = join(dir, 'empty-cwd')
+    mkdirSync(emptyCwd, { recursive: true })
+    const emptyInvoker = createDefaultSemanticModelInvoker({
+      agyBin: emptyBin,
+      codexBin: emptyBin,
+      brainDirs: [join(dir, 'brain')],
+      codexHomeDir: join(dir, 'codex-home'),
+    })
+    const agyEmpty = await emptyInvoker({
+      poolKey: 'agy-cli',
+      roleModel: { model: 'gemini-helium-low' },
+      prompt: 'hi',
+      emptyCwd,
+      timeoutMs: 5_000,
+    })
+    assert.equal(agyEmpty.confirmedModel, null)
+    assert.equal(agyEmpty.modelUsed, null)
+    assert.equal(agyEmpty.runtimeModelConfirmed, false)
+    assert.equal(agyEmpty.tokenUsage, null)
+    assert.throws(() => parseSemanticVerdict(agyEmpty.text))
+
+    const codexEmpty = await emptyInvoker({
+      poolKey: 'codex-cli',
+      roleModel: { model: 'gpt-6.2-sol' },
+      prompt: 'hi',
+      emptyCwd,
+      timeoutMs: 5_000,
+    })
+    assert.equal(codexEmpty.confirmedModel, null)
+    assert.equal(codexEmpty.modelUsed, null)
+    assert.equal(codexEmpty.runtimeModelConfirmed, false)
+    assert.equal(codexEmpty.tokenUsage, null)
+
+    const brainDir = join(dir, 'brain')
+    const convId = 'wd-proof-conv-1'
+    writeAgyTranscript(brainDir, convId, [
+      { type: 'PLANNER_RESPONSE', step_index: 1, model: 'gemini-helium-low', input_tokens: 1000, cache_read_tokens: 200, output_tokens: 50 },
+    ])
+    const verdictPayload = JSON.stringify({
+      verdict: 'looping',
+      confidence: 'high',
+      evidence: '重复报错',
+      suggestedAction: 'pause',
+      userMessage: '建议暂停',
+    })
+    const agyStub = join(dir, 'agy-json-stub.sh')
+    writeFileSync(
+      agyStub,
+      `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({
+        conversation_id: convId,
+        status: 'SUCCESS',
+        response: verdictPayload,
+        usage: { input_tokens: 1000, cache_read_tokens: 200, output_tokens: 50, total_tokens: 1250 },
+      }).replace(/'/g, "'\\''")}'\n`,
+      'utf8',
+    )
+    chmodSync(agyStub, 0o755)
+    const realShapeInvoker = createDefaultSemanticModelInvoker({ agyBin: agyStub, brainDirs: [brainDir] })
+    const homeDir = join(dir, 'sa-home')
+    const repoDir = join(dir, 'repo')
+    mkdirSync(homeDir, { recursive: true })
+    mkdirSync(repoDir, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const coord = new CoordinatorServer({
+      paths,
+      settings: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        diagnoseStalls: true,
+        pools: {
+          ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
+          'agy-cli': {
+            ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'],
+            roles: {
+              ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'].roles,
+              watchdog: { model: 'gemini-helium-low' },
+            },
+          },
+        },
+      },
+      port: 0,
+      adapters: { memory: adapter },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      watchdogOptions: { wakeTimeProvider: () => null },
+      watchdogSemanticInvoker: realShapeInvoker,
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'wd-proof-t1',
+        workspace: repoDir,
+        message: '验证 Watchdog 证明与独立计量',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wd-proof' },
+        tasks: [{ title: '任务', instructions: '执行', mode: 'live_read', role: 'worker', targetPool: 'agy-cli' }],
+      })
+      assert.ok(ticket)
+      await coord.domain.dispatchTick({ memory: adapter })
+      const handle = coord.domain.store.getWorkerHandle(coord.domain.get(ticket.id)!.assignmentId)!
+      for (let i = 0; i < 3; i++) {
+        coord.domain.progress(ticket.id, {
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          checkpoint: '卡住',
+          evidence: [{ code: 1 }],
+        })
+      }
+      const report = await coord.watchdog.inspectOnce()
+      assert.equal(report.diagnoses[0]?.status, 'executed')
+      const saved = listRecentWatchdogDiagnoses(coord.domain.store, 5)[0]!
+      assert.equal(saved.requestedModel, 'gemini-helium-low')
+      assert.equal(saved.confirmedModel, 'gemini-helium-low')
+      assert.equal(saved.runtimeModelConfirmed, true)
+      assert.equal(saved.modelMismatch, false)
+      assert.equal(saved.modelEvidenceSource, 'agy_transcript')
+      assert.equal(saved.tokenUsage?.totalTokens, 1250)
+
+      const wdUsage = aggregateWatchdogTokenUsage(coord.domain.store)
+      assert.equal(wdUsage?.totalTokens, 1250)
+      const baseHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` }
+      const initRes = await fetch(`http://127.0.0.1:${coord.port}/mcp`, {
+        method: 'POST',
+        headers: baseHeaders,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      })
+      assert.equal(initRes.status, 200)
+      const sessionId = initRes.headers.get('mcp-session-id')!
+      const statusRes = await fetch(`http://127.0.0.1:${coord.port}/mcp`, {
+        method: 'POST',
+        headers: { ...baseHeaders, 'Mcp-Session-Id': sessionId },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'sa_status', arguments: { all: true } } }),
+      })
+      assert.equal(statusRes.status, 200)
+      const statusRpc = await statusRes.json() as {
+        result?: { structuredContent?: { watchdogTokenUsage?: { totalTokens?: number }; totalTokenUsage?: { totalTokens?: number } } }
+      }
+      assert.equal(statusRpc.result?.structuredContent?.watchdogTokenUsage?.totalTokens, 1250)
+      assert.equal(statusRpc.result?.structuredContent?.totalTokenUsage?.totalTokens, 1250)
     } finally {
       await coord.stop()
     }
