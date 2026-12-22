@@ -1,15 +1,40 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { AgyCliAdapter, buildAgyCliWorkerPrompt } from '../src/adapters/agy-cli.ts'
-import { DEFAULT_HOST_ROUTING_SETTINGS, parseTokenUsage, type HostRoutingSettings } from '../src/contracts.ts'
+import { readAgyTranscriptModelEvidence } from '../src/adapters/agy-transcript.ts'
+import { CodexAppServerAdapter } from '../src/adapters/codex-app-server.ts'
+import { readCodexRolloutModelEvidence } from '../src/adapters/codex-transcript.ts'
+import { DEFAULT_HOST_ROUTING_SETTINGS, parseTokenUsage, type HostRoutingSettings, type HostWorkerAdapter, type WorkerHandle } from '../src/contracts.ts'
+import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { formatModelEvidenceLine } from '../src/model-evidence.ts'
+import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { buildResidentRouterPrompt } from '../src/resident-router.ts'
+
+async function runHookStdin(args: string[], payload: unknown): Promise<string> {
+  return await new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = ''
+    let err = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', chunk => { out += chunk })
+    child.stderr.on('data', chunk => { err += chunk })
+    child.on('error', rejectPromise)
+    child.on('close', code => {
+      if (code === 0) resolvePromise(out)
+      else rejectPromise(new Error(`hook exit ${code}: ${err}`))
+    })
+    child.stdin.end(JSON.stringify(payload))
+  })
+}
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-f7-')))
@@ -221,6 +246,30 @@ rl.on('line', line => {
     assert.ok(buildAgyCliWorkerPrompt(baseCtx).includes('禁止调用 invoke_subagent'))
     assert.ok(buildAgyCliWorkerPrompt({ ...baseCtx, allowSubagents: true }).includes('已按用户要求显式授权子代理'))
 
+    const subDomain = new Domain({ dbPath: join(dir, 'sub-meta.sqlite'), settings: makeSettings('gemini-helium-low') })
+    try {
+      const [subTicket] = subDomain.submit({
+        opId: 'f7-sub-persist',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 'w-sub' },
+        message: 'sub persist',
+        tasks: [{ title: 'sub', instructions: 'go', mode: 'live_read', role: 'worker', allowSubagents: true }],
+      })
+      const [subNo] = subDomain.submit({
+        opId: 'f7-sub-default',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 'w-sub' },
+        message: 'sub default',
+        tasks: [{ title: 'sub-no', instructions: 'go', mode: 'live_read', role: 'worker' }],
+      })
+      const prepared = subDomain.beginLaunch(subTicket!.id)
+      const preparedNo = subDomain.beginLaunch(subNo!.id)
+      assert.equal(prepared?.ctx.allowSubagents, true)
+      assert.equal(preparedNo?.ctx.allowSubagents, undefined)
+    } finally {
+      subDomain.close()
+    }
+
     const adapter = new AgyCliAdapter({ paths: resolvePaths({ homeDir: home }), agyBin: fakeAgy, baseArgs: [], transcriptBrainDir: brain })
     try {
       await adapter.startAssignment(baseCtx, { model: 'gemini-helium-low' })
@@ -287,5 +336,285 @@ test('F7-05: 默认 softTimeoutMs 为 12s 且 Codex Router 提示词包含直达
     })
     assert.ok(codexPrompt.includes('mcp__super_agent_router__sa_submit'))
     assert.ok(codexPrompt.includes('allowSubagents: true'))
+  })
+})
+
+test('P0-1: reconcileStartup 恢复已静默退出的 running 工单并保护 paused 与活跃工单', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    const repoWrite = join(dir, 'repo-write')
+    const home = join(dir, 'home')
+    mkdirSync(repo, { recursive: true })
+    mkdirSync(repoWrite, { recursive: true })
+    mkdirSync(home, { recursive: true })
+    const paths = resolvePaths({ homeDir: home })
+    const settings = makeSettings('gemini-helium-low')
+    const d1 = new Domain({ dbPath: paths.dbPath, settings })
+    const [tReadRequeue, tReadMissed, tAlive, tPaused] = d1.submit({
+      opId: 'p01-sub',
+      workspace: repo,
+      channel: { surface: 'agy-cli', clientSessionId: 'w-p01' },
+      message: 'restart recovery',
+      tasks: [
+        { title: 'read-requeue', instructions: 'read 1', mode: 'live_read', role: 'worker' },
+        { title: 'read-missed', instructions: 'read 2', mode: 'live_read', role: 'worker' },
+        { title: 'read-alive', instructions: 'read 3', mode: 'live_read', role: 'worker' },
+        { title: 'read-paused', instructions: 'read 4', mode: 'live_read', role: 'worker' },
+      ],
+    })
+    const [tWriteDead] = d1.submit({
+      opId: 'p01-sub-w',
+      workspace: repoWrite,
+      channel: { surface: 'agy-cli', clientSessionId: 'w-p01' },
+      message: 'write recovery',
+      tasks: [
+        { title: 'write-dead', instructions: 'write 1', mode: 'write', role: 'worker' },
+      ],
+    })
+    const makeMock = (aliveSet: Set<string>, missedMap: Map<string, string>): HostWorkerAdapter => ({
+      adapter: 'agy-cli',
+      capabilities: {
+        canSteerInFlight: false,
+        canDeliverWhenIdle: true,
+        canStopHard: true,
+        canResume: true,
+        canCollectMissedResult: true,
+        supportsAttentionBridge: false,
+        isolation: 'process_group',
+      },
+      async startAssignment(ctx) {
+        return {
+          adapter: 'agy-cli',
+          assignmentId: ctx.assignmentId,
+          generation: ctx.generation,
+          hostSessionId: `hs-${ctx.ticketId}`,
+          hostTurnId: `ht-${ctx.ticketId}`,
+          pgid: 12345,
+        }
+      },
+      async deliverInput(_h, batch) {
+        return { attemptId: batch[0]?.attemptId ?? 'a', accepted: true, hostTurnId: 't' }
+      },
+      async requestStop() {},
+      async probeQuiescenceOnce(h: WorkerHandle) {
+        const alive = aliveSet.has(h.hostSessionId)
+        return { quiescent: !alive, unknown: false, reason: alive ? 'still running' : 'exited' }
+      },
+      async confirmQuiescence(h: WorkerHandle) {
+        const alive = aliveSet.has(h.hostSessionId)
+        return { quiescent: !alive, unknown: false, reason: alive ? 'still running' : 'exited' }
+      },
+      collectMissedResult(h, ctx) {
+        const summary = missedMap.get(ctx.ticketId)
+        if (!summary) return null
+        return {
+          assignmentId: h.assignmentId,
+          generation: h.generation,
+          requirementsVersion: 1,
+          threadId: h.hostSessionId,
+          turnId: h.hostTurnId ?? null,
+          summary,
+          accepted: true,
+          evidence: [{ kind: 'manual', ref: 'missed-ok', note: summary }],
+        }
+      },
+    })
+    const initAlive = new Set([`hs-${tReadRequeue.id}`, `hs-${tReadMissed.id}`, `hs-${tWriteDead.id}`, `hs-${tAlive.id}`, `hs-${tPaused.id}`])
+    const launchAdapter = makeMock(initAlive, new Map())
+    await d1.dispatchLaunches({ 'agy-cli': launchAdapter })
+    d1.control({ opId: 'p01-pause', id: tPaused.id, action: 'pause' })
+    await d1.dispatchStops({ 'agy-cli': makeMock(new Set([`hs-${tReadRequeue.id}`, `hs-${tReadMissed.id}`, `hs-${tWriteDead.id}`, `hs-${tAlive.id}`]), new Map()) })
+    assert.equal(d1.get(tPaused.id)?.status, 'paused')
+    d1.close()
+
+    const d2 = new Domain({ dbPath: paths.dbPath, settings })
+    try {
+      const recoveryAlive = new Set([`hs-${tAlive.id}`])
+      const missedMap = new Map([[tReadMissed.id, '已完成漏报核验']])
+      const recAdapter = makeMock(recoveryAlive, missedMap)
+      const reconciled = await d2.reconcileStartup({ 'agy-cli': recAdapter })
+      assert.ok(reconciled.includes(tReadRequeue.id))
+      assert.ok(reconciled.includes(tReadMissed.id))
+      assert.ok(reconciled.includes(tWriteDead.id))
+      assert.equal(d2.get(tReadRequeue.id)?.status, 'queued')
+      assert.equal(d2.get(tReadRequeue.id)?.assignmentId, null)
+      assert.equal(d2.get(tReadMissed.id)?.status, 'completed')
+      assert.equal(d2.get(tWriteDead.id)?.status, 'needs_reconcile')
+      assert.equal(d2.get(tAlive.id)?.status, 'running')
+      assert.equal(d2.get(tPaused.id)?.status, 'paused')
+      await d2.dispatchLaunches({ 'agy-cli': makeMock(new Set([`hs-${tAlive.id}`, `hs-${tReadRequeue.id}`]), new Map()) })
+      assert.equal(d2.get(tReadRequeue.id)?.status, 'running')
+      assert.equal(d2.get(tReadRequeue.id)?.generation, 2)
+    } finally {
+      d2.close()
+    }
+  })
+})
+
+test('P0-2: 三级模型证明区分配置与实际推理且 minTimestamp 过滤旧步', async () => {
+  await withTempDir(async dir => {
+    const brain = join(dir, 'brain')
+    const codexHome = join(dir, 'codex')
+    const sid = 'sess-tier'
+    const tid = 'thread-tier'
+    const agyLogDir = join(brain, sid, '.system_generated', 'logs')
+    const codexSessDir = join(codexHome, 'sessions', '2026', '12', '22')
+    mkdirSync(agyLogDir, { recursive: true })
+    mkdirSync(codexSessDir, { recursive: true })
+    const oldAt = '2026-12-22T01:00:00.000Z'
+    const newAt = '2026-12-22T02:00:00.000Z'
+    const startAt = '2026-12-22T01:59:59.000Z'
+    writeFileSync(
+      join(agyLogDir, 'transcript.jsonl'),
+      `${JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-neon-medium', created_at: oldAt })}\n`,
+    )
+    writeFileSync(
+      join(codexSessDir, `rollout-2026-12-22-${tid}.jsonl`),
+      `${JSON.stringify({ type: 'turn_context', timestamp: oldAt, payload: { model: 'gpt-6.3-astra', effort: 'high' } })}\n`,
+    )
+    const agyFiltered = readAgyTranscriptModelEvidence({ brainDir: brain, conversationId: sid, minTimestamp: startAt })
+    assert.equal(agyFiltered?.plannerStepCount, 0)
+    const codexFiltered = readCodexRolloutModelEvidence({ threadId: tid, codexHomeDir: codexHome, minTimestamp: startAt })
+    assert.equal(codexFiltered?.turnContextCount, 0)
+
+    const agyAdapter = new AgyCliAdapter({ paths: resolvePaths({ homeDir: join(dir, 'h-agy') }), agyBin: 'agy', baseArgs: [], transcriptBrainDir: brain })
+    const codexAdapter = new CodexAppServerAdapter({ superAgentHome: join(dir, 'h-cx'), codexBin: 'codex', codexHome, autoSpawn: false })
+    try {
+      const agyCfgOnly = agyAdapter.verifyRuntimeModelEvidence({
+        adapter: 'agy-cli',
+        assignmentId: 'a1',
+        generation: 2,
+        hostSessionId: sid,
+        requestedModel: 'gemini-helium-low',
+        confirmedModel: 'gemini-helium-low',
+        modelConfirmed: true,
+        modelEvidenceSource: 'acp_config_options',
+        startedAt: startAt,
+      })
+      assert.equal(agyCfgOnly.ok, true)
+      assert.equal(agyCfgOnly.runtimeVerified, false)
+
+      const codexCfgOnly = codexAdapter.verifyRuntimeModelEvidence({
+        adapter: 'codex-app-server',
+        assignmentId: 'c1',
+        generation: 2,
+        hostSessionId: tid,
+        requestedModel: 'gpt-6.2-sol',
+        requestedReasoningEffort: 'low',
+        confirmedModel: 'gpt-6.2-sol',
+        confirmedReasoningEffort: 'low',
+        modelConfirmed: true,
+        reasoningConfirmed: true,
+        modelEvidenceSource: 'codex_thread_start',
+        startedAt: startAt,
+      })
+      assert.equal(codexCfgOnly.ok, true)
+      assert.equal(codexCfgOnly.runtimeVerified, false)
+
+      writeFileSync(
+        join(agyLogDir, 'transcript.jsonl'),
+        `${JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-neon-medium', created_at: oldAt })}\n${JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: newAt })}\n`,
+      )
+      writeFileSync(
+        join(codexSessDir, `rollout-2026-12-22-${tid}.jsonl`),
+        `${JSON.stringify({ type: 'turn_context', timestamp: oldAt, payload: { model: 'gpt-6.3-astra', effort: 'high' } })}\n${JSON.stringify({ type: 'turn_context', timestamp: newAt, payload: { model: 'gpt-6.2-sol', effort: 'low' } })}\n`,
+      )
+      const agyVerified = agyAdapter.verifyRuntimeModelEvidence({
+        adapter: 'agy-cli',
+        assignmentId: 'a1',
+        generation: 2,
+        hostSessionId: sid,
+        requestedModel: 'gemini-helium-low',
+        modelConfirmed: true,
+        startedAt: startAt,
+      })
+      assert.equal(agyVerified.ok, true)
+      assert.equal(agyVerified.runtimeVerified, true)
+
+      const codexVerified = codexAdapter.verifyRuntimeModelEvidence({
+        adapter: 'codex-app-server',
+        assignmentId: 'c1',
+        generation: 2,
+        hostSessionId: tid,
+        requestedModel: 'gpt-6.2-sol',
+        requestedReasoningEffort: 'low',
+        modelConfirmed: true,
+        reasoningConfirmed: true,
+        startedAt: startAt,
+      })
+      assert.equal(codexVerified.ok, true)
+      assert.equal(codexVerified.runtimeVerified, true)
+    } finally {
+      agyAdapter.close()
+      codexAdapter.close()
+    }
+
+    assert.ok(formatModelEvidenceLine({ requestedModel: 'm', confirmedModel: 'm', runtimeModelConfirmed: true }).includes('实际推理已验证'))
+    assert.ok(formatModelEvidenceLine({ requestedModel: 'm', confirmedModel: 'm', modelConfirmed: true, runtimeModelConfirmed: false }).includes('配置已确认(缺推理记录)'))
+    assert.ok(formatModelEvidenceLine({ requestedModel: 'm', confirmedModel: 'x', modelMismatch: true }).includes('不匹配'))
+    assert.ok(formatModelEvidenceLine({ requestedModel: 'm', modelUnconfirmed: true }).includes('未确认'))
+
+    const html = renderPanelHtml()
+    assert.ok(html.includes('model-evidence'))
+    assert.ok(html.includes('实际推理已验证'))
+    assert.ok(html.includes('配置已确认(缺推理记录)'))
+  })
+})
+
+test('P1-5: auto-route-hook 分块扫描 >100KB transcript 不截断早期 USER_INPUT', async () => {
+  await withTempDir(async dir => {
+    const home = join(dir, 'home')
+    const repo = join(dir, 'repo')
+    mkdirSync(home, { recursive: true })
+    mkdirSync(repo, { recursive: true })
+    writeFileSync(join(home, 'auto-route-policy.json'), JSON.stringify({ version: 1, defaultMode: 'auto-route', surfaces: {} }))
+    writeFileSync(join(home, 'auth.token'), 'tok-hook-big')
+    const capturedIds: string[] = []
+    const srv = createServer((req, res) => {
+      let body = ''
+      req.setEncoding('utf8')
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json')
+        if (req.url === '/router/turn') {
+          const parsed = JSON.parse(body || '{}') as { triggerId?: string }
+          if (parsed.triggerId) capturedIds.push(parsed.triggerId)
+          res.end(JSON.stringify({ reply: 'ok', status: 'replied' }))
+          return
+        }
+        res.end('{}')
+      })
+    })
+    await new Promise<void>(resolveListen => srv.listen(0, '127.0.0.1', resolveListen))
+    const port = (srv.address() as { port: number }).port
+    const sockDir = join(dir, 'sock')
+    mkdirSync(sockDir, { recursive: true })
+    writeFileSync(join(sockDir, 'events.sock'), '')
+    writeFileSync(join(home, 'daemon.json'), JSON.stringify({ pid: process.pid, port, socketDir: sockDir, startedAt: new Date().toISOString() }))
+    const hookBin = resolve(process.cwd(), 'bin/auto-route-hook.mjs')
+    const trA = join(dir, 'tr-a.jsonl')
+    const trB = join(dir, 'tr-b.jsonl')
+    const pad = `${JSON.stringify({ type: 'PLANNER_RESPONSE', text: 'x'.repeat(20_000) })}\n`
+    const userRow = `${JSON.stringify({ type: 'USER_INPUT', content: 'same-msg' })}\n`
+    writeFileSync(trA, `${userRow}${pad.repeat(5)}${userRow}`)
+    writeFileSync(trB, `${userRow}${userRow}${pad.repeat(5)}${userRow}`)
+    try {
+      for (const transcriptPath of [trA, trB]) {
+        await runHookStdin(
+          [hookBin, '--host', 'agy', '--surface', 'agy-app', '--event', 'PreInvocation', '--home', home],
+          {
+            conversationId: 'conv-big',
+            invocationNum: 0,
+            lastUserInput: 'same-msg',
+            workspacePaths: [repo],
+            transcriptPath,
+          },
+        )
+      }
+      assert.equal(capturedIds.length, 2)
+      assert.notEqual(capturedIds[0], capturedIds[1])
+    } finally {
+      srv.close()
+    }
   })
 })

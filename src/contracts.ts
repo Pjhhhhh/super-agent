@@ -308,6 +308,7 @@ export interface WorkerHandle extends ModelEvidenceFields {
   readonly reasoningMismatch?: boolean
   readonly modelWarning?: string | null
   readonly account?: string | null
+  readonly startedAt?: string | null
 }
 
 export interface WorkerInput {
@@ -538,6 +539,7 @@ export interface HostWorkerAdapter {
     readonly reasoningMismatch?: boolean
     readonly evidenceSource: ModelEvidenceSource | null
     readonly evidenceAt: string | null
+    readonly runtimeVerified?: boolean
     readonly reason?: string
   }
   /** 可选。Coordinator 绑定后，适配器把异步失败交回 Domain，而不是只清内部状态。 */

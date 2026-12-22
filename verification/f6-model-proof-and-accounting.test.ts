@@ -515,7 +515,7 @@ rl.on('line', line => {
           step_index: 1,
           type: 'PLANNER_RESPONSE',
           model: 'gemini-4-neon-medium',
-          created_at: '2026-12-22T01:00:00Z',
+          created_at: new Date().toISOString(),
           input_tokens: 100,
           output_tokens: 20,
         }) + '\n')

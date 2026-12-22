@@ -2641,6 +2641,7 @@ export class Domain {
           ...(inheritedEffort !== undefined ? { reasoningEffort: inheritedEffort } : {}),
           ...(inheritedLocked ? { modelLocked: true } : {}),
           ...(inheritedAccount ? { account: inheritedAccount } : {}),
+          ...(parentMeta.allowSubagents === true ? { allowSubagents: true } : {}),
           ...(input.reviewRequired === true ? { reviewRequired: true } : {}),
           ...(input.reviewTargetTicketId?.trim()
             ? { reviewTargetTicketId: input.reviewTargetTicketId.trim().toUpperCase() }
@@ -3467,14 +3468,106 @@ export class Domain {
         })
       }
     }
+    const uncertainTouched = new Set<string>()
     for (const row of [
       ...this.store.listTicketIndices({ status: 'running' }),
       ...this.store.listTicketIndices({ status: 'needs_reconcile' }),
     ]) {
       if (this.getStoredInputDeliveries(row.id).some(d => Boolean(d.inFlightAttemptId))) {
+        uncertainTouched.add(row.id)
         const changed = await this.reconcileUncertainInputs(row.id, adapters)
         if (changed) reconciled.push(row.id)
       }
+    }
+    for (const row of this.store.listTicketIndices({ status: 'running' })) {
+      if (uncertainTouched.has(row.id) || row.stopTarget || !row.activeAssignmentId) continue
+      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
+      if (!handle || handle.generation !== row.activeGeneration) continue
+      const adapter = adapters[handle.adapter]
+      if (!adapter?.probeQuiescenceOnce) continue
+      const wh: WorkerHandle = {
+        adapter: handle.adapter,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        hostSessionId: handle.hostSessionId,
+        hostTurnId: handle.hostTurnId,
+        pgid: handle.pgid,
+        startedAt: handle.startedAt,
+      }
+      const q: QuiescenceState = await adapter.probeQuiescenceOnce(wh)
+      if (!q.quiescent || q.unknown) continue
+      let recoveredMissed = false
+      if (adapter.collectMissedResult) {
+        try {
+          const missed = await adapter.collectMissedResult(wh, {
+            ticketId: row.id,
+            accessMode: row.accessMode,
+            gitDeliveryMode: row.gitDeliveryMode,
+            workspaceDir: handle.workspaceDir,
+          })
+          if (
+            missed
+            && missed.assignmentId === handle.assignmentId
+            && missed.generation === handle.generation
+            && missed.accepted === true
+          ) {
+            await this.verifyMissedResult(row.id, {
+              assignmentId: missed.assignmentId,
+              generation: missed.generation,
+              requirementsVersion: missed.requirementsVersion,
+              threadId: missed.threadId,
+              turnId: missed.turnId ?? null,
+              summary: missed.summary,
+              accepted: missed.accepted,
+              evidence: missed.evidence,
+            }, adapters)
+            reconciled.push(row.id)
+            recoveredMissed = true
+          }
+        } catch {}
+      }
+      if (recoveredMissed) continue
+      this.store.atomic(() => {
+        const fresh = this.requireTicket(row.id)
+        if (
+          fresh.status !== 'running'
+          || fresh.stopTarget
+          || fresh.activeAssignmentId !== handle.assignmentId
+          || fresh.activeGeneration !== handle.generation
+        ) {
+          return
+        }
+        const curHandle = this.store.getWorkerHandle(handle.assignmentId)
+        if (!curHandle || curHandle.generation !== handle.generation) return
+        if (fresh.accessMode === 'live_read') {
+          const reason = '启动恢复：只读执行进程已退出且无完工报告，已自动重排'
+          this.store.releaseLease(fresh.id, handle.assignmentId)
+          this.store.saveWorkerHandle({ ...curHandle, status: 'interrupted', endedAt: this.now() })
+          this.onGenerationEnded?.(handle.assignmentId, handle.generation)
+          this.ensurePendingAssignmentForResume(this.coreTicket(fresh), reason)
+          this.store.updateTicketIndex({
+            ...fresh,
+            status: 'queued',
+            activeAssignmentId: null,
+            launchAttemptId: null,
+            waitReason: reason,
+            updatedAt: this.now(),
+          })
+          reconciled.push(fresh.id)
+        } else {
+          this.store.markLeaseDirty(fresh.id, handle.assignmentId, handle.generation, true)
+          this.store.saveWorkerHandle({ ...curHandle, status: 'interrupted', endedAt: this.now() })
+          this.onGenerationEnded?.(handle.assignmentId, handle.generation)
+          this.store.updateTicketIndex({
+            ...fresh,
+            status: 'needs_reconcile',
+            launchAttemptId: null,
+            waitReason: '启动恢复：执行进程已退出且无完工报告，保留租约等待核对',
+            updatedAt: this.now(),
+          })
+          reconciled.push(fresh.id)
+        }
+      })
     }
     return reconciled
   }
@@ -3820,6 +3913,7 @@ export class Domain {
           ...(originMeta.specifiedReasoningEffort ? { reasoningEffort: originMeta.specifiedReasoningEffort } : {}),
           ...(originMeta.modelLocked ? { modelLocked: true } : {}),
           ...(originMeta.account ? { account: originMeta.account } : {}),
+          ...(originMeta.allowSubagents === true ? { allowSubagents: true } : {}),
         }],
       })
       return createdId!
@@ -6184,6 +6278,7 @@ export class Domain {
           confirmedReasoningEffort: modelMeta?.confirmedReasoningEffort ?? null,
           reasoningConfirmed: modelMeta?.reasoningConfirmed,
           reasoningMismatch: modelMeta?.reasoningMismatch,
+          startedAt: handle.startedAt,
         })
         this.store.saveDoc('assignment_model', modelKey, {
           ...(modelMeta ?? {}),
@@ -6191,8 +6286,8 @@ export class Domain {
           modelConfirmed: runtimeCheck.ok && !runtimeCheck.unconfirmed && !runtimeCheck.mismatch,
           modelMismatch: runtimeCheck.mismatch,
           modelUnconfirmed: runtimeCheck.unconfirmed,
-          runtimeModelConfirmed: runtimeCheck.ok && !runtimeCheck.unconfirmed && !runtimeCheck.mismatch,
-          runtimeConfirmedModel: runtimeCheck.confirmedModel ?? null,
+          runtimeModelConfirmed: runtimeCheck.runtimeVerified === true,
+          runtimeConfirmedModel: runtimeCheck.runtimeVerified === true ? (runtimeCheck.confirmedModel ?? null) : null,
           ...(runtimeCheck.evidenceSource ? { modelEvidenceSource: runtimeCheck.evidenceSource } : {}),
           ...(runtimeCheck.evidenceAt ? { modelEvidenceAt: runtimeCheck.evidenceAt } : {}),
           ...(runtimeCheck.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: runtimeCheck.confirmedReasoningEffort } : {}),
@@ -6598,6 +6693,7 @@ export class Domain {
         requestedModel?: string | null
         confirmedModel?: string | null
         modelConfirmed?: boolean
+        runtimeModelConfirmed?: boolean
         modelMismatch?: boolean
         modelUnconfirmed?: boolean
         requestedReasoningEffort?: ReasoningEffort | null
@@ -6610,6 +6706,7 @@ export class Domain {
             requestedModel: modelMeta?.requestedModel ?? null,
             confirmedModel: modelMeta?.confirmedModel ?? null,
             modelConfirmed: modelMeta?.modelConfirmed,
+            runtimeModelConfirmed: modelMeta?.runtimeModelConfirmed,
             modelMismatch: modelMeta?.modelMismatch,
             modelUnconfirmed: modelMeta?.modelUnconfirmed,
             requestedReasoningEffort: modelMeta?.requestedReasoningEffort ?? null,

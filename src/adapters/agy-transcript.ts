@@ -216,6 +216,7 @@ export function readAgyTranscriptModelEvidence(options: {
   readonly transcriptPath?: string
   readonly brainDir?: string
   readonly conversationId?: string
+  readonly minTimestamp?: string | null
 }): AgyTranscriptModelEvidence | null {
   let transcriptPath = options.transcriptPath?.trim() || ''
   if (!transcriptPath) {
@@ -231,6 +232,10 @@ export function readAgyTranscriptModelEvidence(options: {
   } catch {
     return null
   }
+  const minMs = typeof options.minTimestamp === 'string' && options.minTimestamp.trim()
+    ? Date.parse(options.minTimestamp)
+    : Number.NaN
+  const thresholdMs = Number.isFinite(minMs) ? minMs - 1_000 : null
   let plannerStepCount = 0
   const modelSet = new Set<string>()
   let latestModel: string | null = null
@@ -248,14 +253,19 @@ export function readAgyTranscriptModelEvidence(options: {
     }
     const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
     if (rowType !== 'PLANNER_RESPONSE') continue
+    const rowAt = typeof row.created_at === 'string' && row.created_at.trim() ? row.created_at.trim() : null
+    if (thresholdMs !== null && rowAt) {
+      const rowMs = Date.parse(rowAt)
+      if (Number.isFinite(rowMs) && rowMs < thresholdMs) continue
+    }
     plannerStepCount += 1
     const model = typeof row.model === 'string' && row.model.trim() ? row.model.trim() : null
     if (model) {
       modelSet.add(model)
       latestModel = model
     }
-    if (typeof row.created_at === 'string' && row.created_at.trim()) {
-      latestAt = row.created_at.trim()
+    if (rowAt) {
+      latestAt = rowAt
     }
   }
   return {

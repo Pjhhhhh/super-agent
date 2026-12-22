@@ -1764,12 +1764,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     return false
   }
 
-  private readRuntimeModelEvidence(hostSessionId: string) {
+  private readRuntimeModelEvidence(hostSessionId: string, minTimestamp?: string | null) {
     if (!hostSessionId) return null
     for (const brainDir of this.resolveBrainDirCandidates()) {
       const ev = readAgyTranscriptModelEvidence({
         brainDir,
         conversationId: hostSessionId,
+        ...(minTimestamp ? { minTimestamp } : {}),
       })
       if (ev) return ev
     }
@@ -1783,6 +1784,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     readonly confirmedModel: string | null
     readonly evidenceSource: ModelEvidenceSource | null
     readonly evidenceAt: string | null
+    readonly runtimeVerified?: boolean
     readonly reason?: string
   } {
     const requestedModel = handle.requestedModel?.trim() || null
@@ -1794,13 +1796,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         confirmedModel: handle.confirmedModel ?? null,
         evidenceSource: handle.modelEvidenceSource ?? null,
         evidenceAt: handle.modelEvidenceAt ?? null,
+        runtimeVerified: false,
       }
     }
     const session = this.sessions.get(handle.assignmentId)
     const resolvedId = session?.resolvedModelId ?? handle.resolvedModelId ?? requestedModel
     const expectedName = session?.expectedModelName ?? handle.hostModelName ?? null
     const modelsObj = session?.modelsObj ?? {}
-    const trEv = this.readRuntimeModelEvidence(handle.hostSessionId)
+    const trEv = this.readRuntimeModelEvidence(handle.hostSessionId, handle.startedAt ?? null)
     if (trEv && trEv.plannerStepCount > 0) {
       if (trEv.models.length === 0) {
         return {
@@ -1810,6 +1813,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           confirmedModel: null,
           evidenceSource: null,
           evidenceAt: trEv.latestAt ?? new Date().toISOString(),
+          runtimeVerified: false,
           reason: `model_unconfirmed: 无法证明实际模型（transcript 存在 ${trEv.plannerStepCount} 步推理但缺少 model 字段）`,
         }
       }
@@ -1822,6 +1826,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           confirmedModel: badModel,
           evidenceSource: 'agy_transcript',
           evidenceAt: trEv.latestAt ?? new Date().toISOString(),
+          runtimeVerified: false,
           reason: `实际推理模型 ${badModel} 与要求模型 ${requestedModel} 不一致`,
         }
       }
@@ -1832,6 +1837,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         confirmedModel: trEv.latestModel ?? trEv.models[0] ?? handle.confirmedModel ?? null,
         evidenceSource: 'agy_transcript',
         evidenceAt: trEv.latestAt ?? new Date().toISOString(),
+        runtimeVerified: true,
       }
     }
     if (handle.modelConfirmed === true) {
@@ -1842,6 +1848,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         confirmedModel: handle.confirmedModel ?? null,
         evidenceSource: handle.modelEvidenceSource ?? null,
         evidenceAt: handle.modelEvidenceAt ?? null,
+        runtimeVerified: false,
       }
     }
     return {
@@ -1851,6 +1858,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       confirmedModel: handle.confirmedModel ?? null,
       evidenceSource: handle.modelEvidenceSource ?? null,
       evidenceAt: handle.modelEvidenceAt ?? null,
+      runtimeVerified: false,
       reason: `model_unconfirmed: 无法证明实际模型（要求 ${requestedModel}）`,
     }
   }
@@ -2528,7 +2536,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         session.promptInFlight = false
         session.lastExitCode = code
         session.lastSignal = signal
-        if (session.sessionId) {
+        if (!this.closed && session.sessionId) {
           this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         }
         const denialDetail = session.lastPermissionDenial ? `; ${session.lastPermissionDenial}` : ''

@@ -40,9 +40,11 @@ interface UsageDiff {
   readonly diffTokens: number
   readonly diffPct: number
   readonly ledgerInput: number
+  readonly ledgerUncached: number
   readonly ledgerCached: number
   readonly ledgerOutput: number
   readonly rawInput: number
+  readonly rawUncached: number
   readonly rawCached: number
   readonly rawOutput: number
 }
@@ -177,16 +179,22 @@ function diffUsage(ledger: TokenUsageSummary | null, raw: TokenUsageSummary): Us
   const rt = raw.totalTokens
   const diffTokens = lt - rt
   const diffPct = rt > 0 ? Number(((diffTokens / rt) * 100).toFixed(2)) : (lt === 0 ? 0 : 100)
+  const li = ledger?.inputTokens ?? 0
+  const lc = ledger?.cachedInputTokens ?? 0
+  const ri = raw.inputTokens
+  const rc = raw.cachedInputTokens
   return {
     ledgerTotal: lt,
     rawTotal: rt,
     diffTokens,
     diffPct,
-    ledgerInput: ledger?.inputTokens ?? 0,
-    ledgerCached: ledger?.cachedInputTokens ?? 0,
+    ledgerInput: li,
+    ledgerUncached: Math.max(0, li - lc),
+    ledgerCached: lc,
     ledgerOutput: ledger?.outputTokens ?? 0,
-    rawInput: raw.inputTokens,
-    rawCached: raw.cachedInputTokens,
+    rawInput: ri,
+    rawUncached: Math.max(0, ri - rc),
+    rawCached: rc,
     rawOutput: raw.outputTokens,
   }
 }
@@ -344,15 +352,78 @@ async function waitForAllTerminal(
 }
 
 function collectWorkerSessionIds(coord: CoordinatorServer): string[] {
-  const ids: string[] = []
+  const ids = new Set<string>()
   for (const t of coord.domain.list()) {
-    const view = coord.domain.get(t.id)
-    if (view?.assignmentId) {
-      const h = coord.domain.store.getWorkerHandle(view.assignmentId)
-      if (h?.hostSessionId) ids.push(h.hostSessionId)
+    for (const h of coord.domain.store.listWorkerHandlesByTicket(t.id)) {
+      if (h.hostSessionId) ids.add(h.hostSessionId)
     }
   }
-  return ids
+  return [...ids]
+}
+
+function collectAllRouterSessionIds(
+  coord: CoordinatorServer,
+  homeDir: string,
+  host: 'agy-cli' | 'codex-cli',
+  trackedSids: Set<string>,
+  workerSids: readonly string[],
+): string[] {
+  const ids = new Set<string>(trackedSids)
+  const cur = coord.residentRouter.getHostSessionId(host)
+  if (cur) ids.add(cur)
+  if (host === 'agy-cli') {
+    const workerSet = new Set(workerSids)
+    const brainDir = join(homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
+    if (existsSync(brainDir)) {
+      for (const name of readdirSync(brainDir)) {
+        if (!workerSet.has(name) && existsSync(join(brainDir, name, '.system_generated', 'logs', 'transcript.jsonl'))) {
+          ids.add(name)
+        }
+      }
+    }
+  }
+  return [...ids]
+}
+
+async function waitForRouterTriggersDrained(
+  coord: CoordinatorServer,
+  timeoutMs = 180_000,
+): Promise<{
+  readonly completedCount: number
+  readonly failedCount: number
+  readonly timedOutCount: number
+  readonly undrainedCount: number
+  readonly statuses: Record<string, number>
+}> {
+  const pendingStates = new Set(['queued', 'in_progress', 'accepted_async', 'pending'])
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const docs = coord.domain.store.listDocs<{ readonly status?: string }>('router_trigger')
+    const active = docs.filter(d => pendingStates.has(d.value.status ?? ''))
+    if (active.length === 0) break
+    await sleep(500)
+  }
+  const docs = coord.domain.store.listDocs<{ readonly status?: string }>('router_trigger')
+  const statuses: Record<string, number> = {}
+  let completedCount = 0
+  let failedCount = 0
+  let timedOutCount = 0
+  let undrainedCount = 0
+  for (const d of docs) {
+    const st = d.value.status ?? 'unknown'
+    statuses[st] = (statuses[st] ?? 0) + 1
+    if (
+      st === 'completed'
+      || st === 'completed_router'
+      || st === 'completed_fast_path'
+      || st === 'replied'
+      || st === 'reconciled_after_restart'
+    ) completedCount += 1
+    else if (st === 'failed' || st === 'failed_router') failedCount += 1
+    else if (st === 'timed_out' || st === 'timeout') timedOutCount += 1
+    else if (pendingStates.has(st)) undrainedCount += 1
+  }
+  return { completedCount, failedCount, timedOutCount, undrainedCount, statuses }
 }
 
 function collectWorkerProofs(coord: CoordinatorServer, homeDir: string, host: 'agy-cli' | 'codex-cli'): Array<Record<string, unknown>> {
@@ -551,13 +622,14 @@ async function runExp1(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
 
     const routerFinalUsage = env.coord.residentRouter.getTokenUsage()
     const workerSids = collectWorkerSessionIds(env.coord)
+    const routerSids = collectAllRouterSessionIds(env.coord, env.homeDir, host, new Set(sessionIdsAtStage), workerSids)
     const workerProofs = collectWorkerProofs(env.coord, env.homeDir, host)
     const roView = env.coord.domain.get(ro!.id)
     const wrView = env.coord.domain.get(wr!.id)
     await env.closeAll()
     await sleep(300)
 
-    const routerRaw = sumRawUsageForRun(env.homeDir, host, sessionIdsAtStage)
+    const routerRaw = sumRawUsageForRun(env.homeDir, host, routerSids)
     const workerRaw = sumRawUsageForRun(env.homeDir, host, workerSids)
     const totalWorkerLedger: TokenUsageSummary = {
       totalTokens: (roView?.tokenUsage?.totalTokens ?? 0) + (wrView?.tokenUsage?.totalTokens ?? 0),
@@ -595,7 +667,7 @@ async function runExp1(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
 }
 
 async function runExp2(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, unknown>> {
-  const tiers = host === 'agy-cli'
+  const allTiers = host === 'agy-cli'
     ? [
         { ratePerMin: 1, count: 3 },
         { ratePerMin: 5, count: 5 },
@@ -604,9 +676,17 @@ async function runExp2(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
         { ratePerMin: 40, count: 10 },
       ]
     : [
-        { ratePerMin: 5, count: 5 },
+        { ratePerMin: 1, count: 2 },
+        { ratePerMin: 5, count: 4 },
+        { ratePerMin: 10, count: 5 },
         { ratePerMin: 20, count: 6 },
+        { ratePerMin: 40, count: 8 },
       ]
+  const tierFilterRaw = process.argv.find(a => a.startsWith('--tiers='))?.slice(8) ?? ''
+  const tierFilter = tierFilterRaw
+    ? new Set(tierFilterRaw.split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0))
+    : null
+  const tiers = tierFilter ? allTiers.filter(t => tierFilter.has(t.ratePerMin)) : allTiers
   const prompts = [
     '帮我查看当前有哪些任务在运行。',
     'CSV 和 JSON 有什么区别？简短一句话。',
@@ -622,8 +702,9 @@ async function runExp2(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
     const intervalMs = Math.round(60_000 / tier.ratePerMin)
     const latencies: number[] = []
     const queueTimes: number[] = []
+    const trackedRouterSids = new Set<string>()
     let errors = 0
-    let timeouts = 0
+    let acceptedAsyncCount = 0
     let routerInvocationsBefore = 0
     try {
       const warm = await env.coord.residentRouter.handleTurn({
@@ -633,6 +714,8 @@ async function runExp2(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
         text: '你好，准备就绪只回复“ok”。',
       })
       void warm
+      const warmSid = env.coord.residentRouter.getHostSessionId(host)
+      if (warmSid) trackedRouterSids.add(warmSid)
       assertRouterProof(env.coord, host, `exp2-${host}-${tier.ratePerMin}epm`)
       const baseRouterUsage = env.coord.residentRouter.getTokenUsage()
       routerInvocationsBefore = readHandledTurnCount(env.coord)
@@ -650,8 +733,10 @@ async function runExp2(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
           const dt = Date.now() - scheduledAt
           latencies.push(dt)
           queueTimes.push(Math.max(0, dt - 1000))
-          if (resp.status === 'accepted_async') timeouts += 1
+          if (resp.status === 'accepted_async') acceptedAsyncCount += 1
           if (resp.reply.includes('Router 处理失败：')) errors += 1
+          const curSid = env.coord.residentRouter.getHostSessionId(host)
+          if (curSid) trackedRouterSids.add(curSid)
         }).catch(() => {
           errors += 1
           latencies.push(Date.now() - scheduledAt)
@@ -661,14 +746,15 @@ async function runExp2(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
       }
       const injectEnd = Date.now()
       await Promise.all(promises)
+      const drainSummary = await waitForRouterTriggersDrained(env.coord, 180_000)
       const drainMs = Date.now() - injectEnd
       const totalMs = Date.now() - startAll
       const endRouterUsage = env.coord.residentRouter.getTokenUsage()
       const invocationsAfter = readHandledTurnCount(env.coord)
       const actualBatches = Math.max(1, invocationsAfter - routerInvocationsBefore)
       const deltaTokens = Math.max(0, (endRouterUsage?.totalTokens ?? 0) - (baseRouterUsage?.totalTokens ?? 0))
-      const sid = env.coord.residentRouter.getHostSessionId(host)
-      const raw = sid ? sumRawUsageForRun(env.homeDir, host, [sid]) : sumRawUsageForRun(env.homeDir, host, [])
+      const routerSids = collectAllRouterSessionIds(env.coord, env.homeDir, host, trackedRouterSids, [])
+      const raw = sumRawUsageForRun(env.homeDir, host, routerSids)
       await env.closeAll()
       const row = {
         ratePerMin: tier.ratePerMin,
@@ -681,7 +767,13 @@ async function runExp2(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
         deltaTokens,
         tokensPerEvent: Math.round(deltaTokens / tier.count),
         errors,
-        asyncTimeouts: timeouts,
+        acceptedAsyncCount,
+        completedCount: drainSummary.completedCount,
+        failedCount: drainSummary.failedCount,
+        timedOutCount: drainSummary.timedOutCount,
+        undrainedCount: drainSummary.undrainedCount,
+        triggerStatuses: drainSummary.statuses,
+        asyncTimeouts: acceptedAsyncCount,
         dropped: Math.max(0, tier.count - latencies.length),
         routerUsageDiff: diffUsage(endRouterUsage, raw),
       }
@@ -692,8 +784,9 @@ async function runExp2(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
       throw error
     }
   }
+  const suffix = tierFilter ? `-${[...tierFilter].sort((a, b) => a - b).join('_')}epm` : ''
   const res = { experiment: 'exp2_router_stress', host, tiers: tierResults }
-  saveResult(`exp2-${host}`, res)
+  saveResult(`exp2-${host}${suffix}`, res)
   return res
 }
 
@@ -724,6 +817,7 @@ async function runExp3(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
       const start = Date.now()
       let fastPathHits = 0
       const stepMs: number[] = []
+      const trackedSids = new Set<string>()
       if (mode === 'C_single_session_serial') {
         for (const item of sequence) {
           const t0 = Date.now()
@@ -733,6 +827,8 @@ async function runExp3(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
             workspace: env.repoDir,
             text: `单会话串行执行：${item.text}`,
           })
+          const curSid = env.coord.residentRouter.getHostSessionId(host)
+          if (curSid) trackedSids.add(curSid)
           stepMs.push(Date.now() - t0)
         }
       } else {
@@ -745,15 +841,17 @@ async function runExp3(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
             text: item.text,
           })
           if (r.route === 'fast_path') fastPathHits += 1
+          const curSid = env.coord.residentRouter.getHostSessionId(host)
+          if (curSid) trackedSids.add(curSid)
           stepMs.push(Date.now() - t0)
         }
       }
       const totalMs = Date.now() - start
       const routerCalls = readHandledTurnCount(env.coord)
       const usage = env.coord.residentRouter.getTokenUsage()
-      const sid = env.coord.residentRouter.getHostSessionId(host)
       const proof = assertRouterProof(env.coord, host, `exp3-${host}-${mode}`)
-      const raw = sid ? sumRawUsageForRun(env.homeDir, host, [sid]) : sumRawUsageForRun(env.homeDir, host, [])
+      const routerSids = collectAllRouterSessionIds(env.coord, env.homeDir, host, trackedSids, [])
+      const raw = sumRawUsageForRun(env.homeDir, host, routerSids)
       await env.closeAll()
       return {
         mode,
@@ -885,6 +983,7 @@ async function runExp5(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
   await env.coord.start()
   const perTurnMs: number[] = []
   const milestoneRows: Array<Record<string, unknown>> = []
+  const trackedSids = new Set<string>()
   let prevTotal = 0
   let prevCached = 0
   let prevInput = 0
@@ -898,6 +997,8 @@ async function runExp5(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
         workspace: env.repoDir,
         text: `第 ${i} 条简短提问：只回复 ok-${i}，不要建工单。`,
       })
+      const curSid = env.coord.residentRouter.getHostSessionId(host)
+      if (curSid) trackedSids.add(curSid)
       const dt = Date.now() - t0
       perTurnMs.push(dt)
       const u = env.coord.residentRouter.getTokenUsage()
@@ -928,9 +1029,9 @@ async function runExp5(host: 'agy-cli' | 'codex-cli'): Promise<Record<string, un
       }
     }
     const routerProof = assertRouterProof(env.coord, host, `exp5-${host}-warm`)
-    const sid = env.coord.residentRouter.getHostSessionId(host)
     const finalUsage = env.coord.residentRouter.getTokenUsage()
-    const raw = sid ? sumRawUsageForRun(env.homeDir, host, [sid]) : sumRawUsageForRun(env.homeDir, host, [])
+    const routerSids = collectAllRouterSessionIds(env.coord, env.homeDir, host, trackedSids, [])
+    const raw = sumRawUsageForRun(env.homeDir, host, routerSids)
     await env.closeAll()
 
     const freshDir = join(BENCH_ROOT, `exp5-${host}-fresh-${Date.now()}`)

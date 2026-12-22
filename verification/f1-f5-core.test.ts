@@ -672,21 +672,18 @@ test('F4: AGY App push-claim 归属校验/一次性消费/Hook 零模型渲染�
       while (Date.now() < deadline && !pushedText) {
         await new Promise(r => setTimeout(r, 20))
       }
-      const match = /^\[后台回执\]\s+([a-f0-9]{12})$/.exec(pushedText)
-      assert.ok(match, `unexpected push text: ${pushedText}`)
-      const nonce = match[1]!
+      assert.equal(pushedText, '[后台回执] 同步结果')
 
       const wrongSessionRes = await fetch(`http://127.0.0.1:${coord.port}/router/push-claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
         body: JSON.stringify({
-          nonce,
           surface: 'agy-app',
           clientSessionId: 'conv-other',
           workspace: repo,
         }),
       })
-      assert.equal(wrongSessionRes.status, 403)
+      assert.equal(wrongSessionRes.status, 404)
 
       const hookOut = await runHook(
         ['--host', 'agy', '--surface', 'agy-app', '--event', 'PreInvocation', '--home', homeDir],
@@ -706,7 +703,6 @@ test('F4: AGY App push-claim 归属校验/一次性消费/Hook 零模型渲染�
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
         body: JSON.stringify({
-          nonce,
           surface: 'agy-app',
           clientSessionId: 'conv-push-1',
           workspace: repo,

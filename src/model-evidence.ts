@@ -274,6 +274,7 @@ export function formatModelEvidenceLine(info: {
   readonly requestedModel?: string | null
   readonly confirmedModel?: string | null
   readonly modelConfirmed?: boolean
+  readonly runtimeModelConfirmed?: boolean
   readonly modelMismatch?: boolean
   readonly modelUnconfirmed?: boolean
   readonly requestedReasoningEffort?: string | null
@@ -291,11 +292,11 @@ export function formatModelEvidenceLine(info: {
   const actualModel = info.confirmedModel ?? '未确认'
   const statusLabel = info.modelMismatch
     ? '不匹配'
-    : info.modelConfirmed
-      ? '已通过'
-      : info.modelUnconfirmed
-        ? '未确认'
-        : '未验证'
+    : info.runtimeModelConfirmed === true
+      ? '实际推理已验证'
+      : info.modelConfirmed === true
+        ? '配置已确认(缺推理记录)'
+        : '未确认'
   const effort = info.confirmedReasoningEffort ?? info.requestedReasoningEffort ?? null
   const parts = [`模型=${actualModel}(要求=${reqModel}, 验证=${statusLabel}${effort ? `, 档位=${effort}` : ''})`]
   if (info.tokenUsage) {

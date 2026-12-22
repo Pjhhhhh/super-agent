@@ -226,6 +226,7 @@ export function readCodexRolloutModelEvidence(options: {
   readonly transcriptPath?: string
   readonly threadId?: string
   readonly codexHomeDir?: string
+  readonly minTimestamp?: string | null
 }): CodexRolloutModelEvidence | null {
   const rolloutPath = resolveCodexRolloutPath(options)
   if (!rolloutPath) return null
@@ -235,6 +236,10 @@ export function readCodexRolloutModelEvidence(options: {
   } catch {
     return null
   }
+  const minMs = typeof options.minTimestamp === 'string' && options.minTimestamp.trim()
+    ? Date.parse(options.minTimestamp)
+    : Number.NaN
+  const thresholdMs = Number.isFinite(minMs) ? minMs - 1_000 : null
   let turnContextCount = 0
   const modelSet = new Set<string>()
   const effortSet = new Set<ReasoningEffort>()
@@ -253,6 +258,11 @@ export function readCodexRolloutModelEvidence(options: {
     if (!obj || obj.type !== 'turn_context') continue
     const payload = asRecord(obj.payload)
     if (!payload) continue
+    const rowAt = typeof obj.timestamp === 'string' && obj.timestamp.trim() ? obj.timestamp.trim() : null
+    if (thresholdMs !== null && rowAt) {
+      const rowMs = Date.parse(rowAt)
+      if (Number.isFinite(rowMs) && rowMs < thresholdMs) continue
+    }
     turnContextCount += 1
     const model = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : null
     if (model) {
@@ -264,8 +274,8 @@ export function readCodexRolloutModelEvidence(options: {
       effortSet.add(effort)
       latestEffort = effort
     }
-    if (typeof obj.timestamp === 'string' && obj.timestamp.trim()) {
-      latestAt = obj.timestamp.trim()
+    if (rowAt) {
+      latestAt = rowAt
     }
   }
   return {

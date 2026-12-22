@@ -1531,8 +1531,13 @@ export class CoordinatorServer {
       && !adapter.hasExplicitTokenUsageCallback()
     ) {
       adapter.setTokenUsageCallback((assignmentId, generation, usage) => {
-        const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
-        if (updated) this.notifyChange('worker.usage', updated)
+        if (this.stopped) return
+        try {
+          const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
+          if (updated && !this.stopped) this.notifyChange('worker.usage', updated)
+        } catch (error) {
+          if (!this.stopped) throw error
+        }
       })
     }
   }
@@ -5503,8 +5508,8 @@ export class CoordinatorServer {
       sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
       return
     }
-    const nonce = typeof obj.nonce === 'string' ? obj.nonce.trim().toLowerCase() : ''
-    if (!/^[a-f0-9-]{8,64}$/.test(nonce)) {
+    const rawNonce = typeof obj.nonce === 'string' ? obj.nonce.trim().toLowerCase() : ''
+    if (rawNonce && !/^[a-f0-9-]{8,64}$/.test(rawNonce)) {
       sendJson(res, 400, { error: '回执凭证格式无效' })
       return
     }
@@ -5523,19 +5528,37 @@ export class CoordinatorServer {
     const rawWorkspace = typeof obj.workspace === 'string' && obj.workspace.trim() ? obj.workspace.trim() : ''
     const normalizedWs = rawWorkspace ? outboxWorkspace(this.normalizeRouterWorkspace(rawWorkspace)) : ''
     this.purgeExpiredPushClaims()
-    const claim = this.pendingPushClaims.get(nonce)
-    if (!claim) {
-      sendJson(res, 404, { error: '回执凭证不存在或已过期' })
-      return
+    const matchesClaim = (candidate: { surface: PoolKey; clientSessionId: string; workspace: string; acks: readonly { workspace: string }[] }) => {
+      const wsOk = !normalizedWs
+        || outboxWorkspace(candidate.workspace) === normalizedWs
+        || candidate.acks.some(a => outboxWorkspace(a.workspace) === normalizedWs)
+      return candidate.surface === surface && candidate.clientSessionId === clientSessionId && wsOk
     }
-    const wsMatch = !normalizedWs
-      || outboxWorkspace(claim.workspace) === normalizedWs
-      || claim.acks.some(a => outboxWorkspace(a.workspace) === normalizedWs)
-    if (claim.surface !== surface || claim.clientSessionId !== clientSessionId || !wsMatch) {
-      sendJson(res, 403, { error: '回执凭证不属于当前会话' })
-      return
+    let claimKey = rawNonce
+    let claim = rawNonce ? this.pendingPushClaims.get(rawNonce) : undefined
+    if (rawNonce) {
+      if (!claim) {
+        sendJson(res, 404, { error: '回执凭证不存在或已过期' })
+        return
+      }
+      if (!matchesClaim(claim)) {
+        sendJson(res, 403, { error: '回执凭证不属于当前会话' })
+        return
+      }
+    } else {
+      for (const [k, candidate] of this.pendingPushClaims.entries()) {
+        if (matchesClaim(candidate)) {
+          claimKey = k
+          claim = candidate
+          break
+        }
+      }
+      if (!claim) {
+        sendJson(res, 404, { error: '回执凭证不存在或已过期' })
+        return
+      }
     }
-    this.pendingPushClaims.delete(nonce)
+    this.pendingPushClaims.delete(claimKey)
     sendJson(res, 200, {
       markdown: claim.markdown,
       ackIds: claim.ackIds,
@@ -5679,7 +5702,7 @@ export class CoordinatorServer {
         },
         body: JSON.stringify({
           cascadeId: channel.clientSessionId,
-          items: [{ text: `[后台回执] ${nonce}` }],
+          items: [{ text: '[后台回执] 同步结果' }],
         }),
       })
       if (!pushRes.ok) {

@@ -2087,11 +2087,13 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         reasoningMismatch: handle.reasoningMismatch,
         evidenceSource: handle.modelEvidenceSource ?? null,
         evidenceAt: handle.modelEvidenceAt ?? null,
+        runtimeVerified: false,
       }
     }
     const rolloutEv = readCodexRolloutModelEvidence({
       threadId: handle.hostSessionId,
       codexHomeDir: this.codexHome,
+      ...(handle.startedAt ? { minTimestamp: handle.startedAt } : {}),
     })
     if (rolloutEv && rolloutEv.turnContextCount > 0) {
       const actualModel = rolloutEv.latestModel ?? rolloutEv.models[0] ?? handle.confirmedModel ?? null
@@ -2111,6 +2113,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
           reasoningMismatch: effortMismatch,
           evidenceSource: 'codex_rollout' as const,
           evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
+          runtimeVerified: false,
           reason: `Codex 实际推理模型 ${actualModel} 与要求模型 ${requestedModel} 不一致`,
         }
       }
@@ -2125,6 +2128,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
           reasoningMismatch: true,
           evidenceSource: 'codex_rollout' as const,
           evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
+          runtimeVerified: false,
           reason: `Codex 实际推理档位 ${actualEffort} 与要求档位 ${requestedEffort} 不一致`,
         }
       }
@@ -2139,6 +2143,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
           reasoningMismatch: false,
           evidenceSource: 'codex_rollout' as const,
           evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
+          runtimeVerified: false,
           reason: `model_unconfirmed: Codex rollout 缺少完整模型或推理档位证明（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}）`,
         }
       }
@@ -2152,6 +2157,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         reasoningMismatch: false,
         evidenceSource: 'codex_rollout' as const,
         evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
+        runtimeVerified: true,
       }
     }
     if ((!requestedModel || handle.modelConfirmed === true) && (!requestedEffort || handle.reasoningConfirmed === true)) {
@@ -2165,6 +2171,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         reasoningMismatch: handle.reasoningMismatch,
         evidenceSource: handle.modelEvidenceSource ?? null,
         evidenceAt: handle.modelEvidenceAt ?? null,
+        runtimeVerified: false,
       }
     }
     return {
@@ -2177,6 +2184,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       reasoningMismatch: handle.reasoningMismatch,
       evidenceSource: handle.modelEvidenceSource ?? null,
       evidenceAt: handle.modelEvidenceAt ?? null,
+      runtimeVerified: false,
       reason: `model_unconfirmed: 缺少 Codex 实际模型或推理档位证明（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}）`,
     }
   }

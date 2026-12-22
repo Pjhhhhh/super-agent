@@ -1486,6 +1486,20 @@ const PANEL_SCRIPT = String.raw`
       }));
     }
     box.append(h('div', { className: 'ticket-meta', 'data-role': 'token-usage', text: 'Token 用量: ' + formatTokenUsageText(ticket.tokenUsage) }));
+    if (ticket.requestedModel || ticket.confirmedModel || ticket.modelMismatch || ticket.modelConfirmed || ticket.runtimeModelConfirmed) {
+      const mReq = ticket.requestedModel || 'default';
+      const mActual = ticket.confirmedModel || '未确认';
+      const mStatus = ticket.modelMismatch
+        ? '不匹配'
+        : ticket.runtimeModelConfirmed === true
+          ? '实际推理已验证'
+          : ticket.modelConfirmed === true
+            ? '配置已确认(缺推理记录)'
+            : '未确认';
+      const mEffort = ticket.confirmedReasoningEffort || ticket.requestedReasoningEffort || '';
+      const mText = '模型=' + mActual + '(要求=' + mReq + ', 验证=' + mStatus + (mEffort ? ', 档位=' + mEffort : '') + ')';
+      box.append(h('div', { className: 'ticket-meta', 'data-role': 'model-evidence', text: '模型证明: ' + mText }));
+    }
     if (ticket.waitReason) box.append(h('div', { className: 'ticket-meta', text: '等待原因: ' + ticket.waitReason }));
     if (ticket.deliveryStage && ticket.deliveryStage !== 'working') {
       box.append(h('div', { className: 'ticket-meta', 'data-role': 'delivery-stage', text: '交付阶段: ' + ticket.deliveryStage }));

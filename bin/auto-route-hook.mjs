@@ -723,35 +723,64 @@ function inspectTranscriptUserTail(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return empty
   try {
     const stat = statSync(transcriptPath)
-    const tailLen = Math.min(stat.size, 64 * 1024)
-    if (tailLen <= 0) return empty
+    if (stat.size <= 0) return empty
+    const maxScanBytes = 16 * 1024 * 1024
+    const chunkSize = 64 * 1024
+    let offset = stat.size > maxScanBytes ? stat.size - maxScanBytes : 0
+    const skipFirstPartial = offset > 0
     let userCount = 0
     let lastUserMarker = ''
     let hasStepAfterLastUser = false
+    const processLine = rawLine => {
+      const line = rawLine.trim()
+      if (!line) return
+      try {
+        const row = JSON.parse(line)
+        const t = String(row?.type ?? '').toUpperCase()
+        if (t === 'USER_INPUT' || row?.role === 'user') {
+          userCount += 1
+          hasStepAfterLastUser = false
+          const contentRaw = typeof row?.content === 'string'
+            ? row.content
+            : (Array.isArray(row?.content) ? row.content.map(c => c?.text ?? '').join('') : String(row?.text ?? ''))
+          const contentDigest = createHash('sha256').update(contentRaw).digest('hex').slice(0, 16)
+          lastUserMarker = `${row?.step_index ?? userCount}:${userCount}:${contentDigest}`
+        } else if (userCount > 0) {
+          hasStepAfterLastUser = true
+        }
+      } catch {}
+    }
     const fd = openSync(transcriptPath, 'r')
     try {
-      const buf = Buffer.allocUnsafe(tailLen)
-      const start = stat.size - tailLen
-      const readLen = readSync(fd, buf, 0, tailLen, start)
-      const lines = buf.subarray(0, readLen).toString('utf8').split('\n')
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i].trim()
-        if (!line) continue
-        try {
-          const row = JSON.parse(line)
-          const t = String(row?.type ?? '').toUpperCase()
-          if (t === 'USER_INPUT' || row?.role === 'user') {
-            userCount += 1
-            hasStepAfterLastUser = false
-            const contentRaw = typeof row?.content === 'string'
-              ? row.content
-              : (Array.isArray(row?.content) ? row.content.map(c => c?.text ?? '').join('') : String(row?.text ?? ''))
-            const contentDigest = createHash('sha256').update(contentRaw).digest('hex').slice(0, 16)
-            lastUserMarker = `${row?.step_index ?? userCount}:${userCount}:${contentDigest}`
-          } else if (userCount > 0) {
-            hasStepAfterLastUser = true
+      const buf = Buffer.allocUnsafe(chunkSize)
+      let remainder = Buffer.alloc(0)
+      let droppedFirst = !skipFirstPartial
+      while (offset < stat.size) {
+        const toRead = Math.min(chunkSize, stat.size - offset)
+        const readLen = readSync(fd, buf, 0, toRead, offset)
+        if (readLen <= 0) break
+        offset += readLen
+        const combined = remainder.length > 0
+          ? Buffer.concat([remainder, buf.subarray(0, readLen)])
+          : buf.subarray(0, readLen)
+        let lineStart = 0
+        while (lineStart < combined.length) {
+          const nlIdx = combined.indexOf(0x0a, lineStart)
+          if (nlIdx === -1) break
+          const lineBuf = combined.subarray(lineStart, nlIdx)
+          lineStart = nlIdx + 1
+          if (!droppedFirst) {
+            droppedFirst = true
+            continue
           }
-        } catch {}
+          processLine(lineBuf.toString('utf8'))
+        }
+        remainder = lineStart < combined.length
+          ? Buffer.from(combined.subarray(lineStart))
+          : Buffer.alloc(0)
+      }
+      if (remainder.length > 0 && droppedFirst) {
+        processLine(remainder.toString('utf8'))
       }
     } finally {
       closeSync(fd)
@@ -1977,7 +2006,8 @@ async function runHook() {
   const policy = loadPolicy(homeDir)
   const effectiveMode = resolveEffectiveMode(policy, surface)
   const pushClaimMatch = host === 'agy' && event === 'PreInvocation' && isPromptTurn
-    ? /^\[后台回执\]\s+([a-f0-9-]{8,64})$/i.exec(effectivePromptText)
+    ? (/^\[后台回执\]\s+([a-f0-9-]{8,64})$/i.exec(effectivePromptText)
+      || /^\[后台回执\]\s+同步结果$/.exec(effectivePromptText))
     : null
   if (pushClaimMatch) {
     const pushDaemon = readLiveDaemon(homeDir)
@@ -1986,6 +2016,12 @@ async function runHook() {
     }
     let claim = null
     try {
+      const claimPayload = {
+        ...(pushClaimMatch[1] ? { nonce: pushClaimMatch[1] } : {}),
+        surface,
+        clientSessionId: sessionId,
+        workspace,
+      }
       const res = await fetch(`http://127.0.0.1:${pushDaemon.port}/router/push-claim`, {
         method: 'POST',
         signal: AbortSignal.timeout(5_000),
@@ -1993,12 +2029,7 @@ async function runHook() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${pushDaemon.authToken}`,
         },
-        body: JSON.stringify({
-          nonce: pushClaimMatch[1],
-          surface,
-          clientSessionId: sessionId,
-          workspace,
-        }),
+        body: JSON.stringify(claimPayload),
       })
       if (res.ok) claim = await res.json()
     } catch {}

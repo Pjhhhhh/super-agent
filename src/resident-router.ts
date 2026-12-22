@@ -2713,6 +2713,7 @@ export class ResidentRouter {
       })
       completion.catch(() => {})
       try {
+        const turnStartedAt = new Date().toISOString()
         const rawTurnStart = await this.sendLiveRpc(slot, 'turn/start', {
           threadId,
           input: [{ type: 'text', text: prompt, text_elements: [] }],
@@ -2734,6 +2735,7 @@ export class ResidentRouter {
         const rolloutEv = readCodexRolloutModelEvidence({
           threadId,
           codexHomeDir: process.env.CODEX_HOME,
+          minTimestamp: turnStartedAt,
         })
         if (rolloutEv && rolloutEv.turnContextCount > 0) {
           const reqModel = slot.model.model?.trim() || null
@@ -2800,6 +2802,7 @@ export class ResidentRouter {
       slot.agyTurnInFlight = true
       slot.latestAgyTurnUsage = null
       try {
+        const turnStartedAt = new Date().toISOString()
         const promptResult = await this.sendLiveRpc(slot, 'session/prompt', {
           sessionId,
           prompt: [{ type: 'text', text: prompt }],
@@ -2816,7 +2819,11 @@ export class ResidentRouter {
         const reqModel = slot.model.model?.trim() || null
         if (reqModel) {
           const brainDir = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
-          const trEv = readAgyTranscriptModelEvidence({ brainDir, conversationId: sessionId })
+          const trEv = readAgyTranscriptModelEvidence({
+            brainDir,
+            conversationId: sessionId,
+            minTimestamp: turnStartedAt,
+          })
           if (trEv && trEv.plannerStepCount > 0) {
             const resolvedId = slot.modelStatus?.resolvedModelId ?? reqModel
             const expectedName = slot.expectedModelName ?? slot.modelStatus?.hostModelName ?? null
