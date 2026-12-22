@@ -16,6 +16,7 @@ import {
   type RoleModel,
   type SurfacePoolConfig,
 } from './contracts.ts'
+import { assertModelAndEffortConsistent } from './model-evidence.ts'
 
 export function defaultSettingsPath(homeDir?: string): string {
   const override = process.env.SUPER_AGENT_SETTINGS?.trim()
@@ -103,6 +104,7 @@ function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false,
   }
   const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
   const reasoningEffort = parseReasoningEffort(obj.reasoningEffort, `${scope}.reasoningEffort`) ?? (requireModel && !parsedModel ? fallback.reasoningEffort : undefined)
+  assertModelAndEffortConsistent(model, reasoningEffort)
   if (obj.fallbacks !== undefined && !Array.isArray(obj.fallbacks)) {
     throw new Error(`配置文件 ${scope}.fallbacks 必须为数组`)
   }

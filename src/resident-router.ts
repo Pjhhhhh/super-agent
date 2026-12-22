@@ -371,6 +371,7 @@ interface LiveRouterHostSlot {
   liveAgyModelsObj: Record<string, unknown>
   expectedModelName: string | null
   observedModelConfig: AgyObservedModelConfig | null
+  configEvidenceSource: ModelEvidenceSource | null
   liveWs: WebSocket | null
   liveCodexSocketPath: string | null
   liveCodexTurnResolve: ((text: string) => void) | null
@@ -741,8 +742,16 @@ function isQuestionLikeOrAmbiguousForAttention(text: string): boolean {
   return /(?:是什么|什么是|为什么|为何|怎么|如何|进度|状态|汇报|总结|查询|暂停|取消|停止|恢复|吗$)/.test(trimmed)
 }
 
-function stripOuterPunctuation(value: string): string {
-  return value.trim().replace(/^[。.!！?？,，;；"'「」『』()（）\s]+|[。.!！?？,，;；"'「」『』()（）\s]+$/g, '')
+function hasQuestionOrQuoteFraming(value: string): boolean {
+  const trimmed = value.trim()
+  if (!trimmed) return false
+  if (/[?？]/.test(trimmed)) return true
+  if (/^["'“”‘’「」『』《》`()（）]|["'“”‘’「」『』《》`()（）]$/.test(trimmed)) return true
+  return false
+}
+
+function stripTerminalCommandPunctuation(value: string): string {
+  return value.trim().replace(/[。.!！,，;；\s]+$/g, '')
 }
 
 function parseExplicitOptionMatch(
@@ -751,14 +760,15 @@ function parseExplicitOptionMatch(
   options: readonly string[] | null,
 ): { readonly allow?: boolean; readonly reply: string } | null {
   const trimmed = text.trim()
-  const cleaned = stripOuterPunctuation(trimmed)
+  if (hasQuestionOrQuoteFraming(trimmed)) return null
+  const cleaned = stripTerminalCommandPunctuation(trimmed)
   const lower = cleaned.toLowerCase()
   if (!lower) return null
   if (Array.isArray(options) && options.length > 0) {
-    const matched = options.find(opt => stripOuterPunctuation(opt).toLowerCase() === lower)
+    const matched = options.find(opt => stripTerminalCommandPunctuation(opt).toLowerCase() === lower)
     if (matched) {
       if (kind === 'approval') {
-        const optLower = stripOuterPunctuation(matched).toLowerCase()
+        const optLower = stripTerminalCommandPunctuation(matched).toLowerCase()
         if (APPROVAL_ALLOW_TERMS.has(optLower)) return { allow: true, reply: trimmed }
         if (APPROVAL_DENY_TERMS.has(optLower)) return { allow: false, reply: trimmed }
       }
@@ -936,6 +946,7 @@ export class ResidentRouter {
       liveAgyModelsObj: {},
       expectedModelName: null,
       observedModelConfig: null,
+      configEvidenceSource: null,
       liveWs: null,
       liveCodexSocketPath: null,
       liveCodexTurnResolve: null,
@@ -1275,7 +1286,9 @@ export class ResidentRouter {
       }
     }
 
-    const controlMatch = /^(暂停|取消|停止|恢复)\s*(T-\d+)(?:\s+v(\d+))?$/i.exec(trimmed)
+    const controlMatch = !hasQuestionOrQuoteFraming(trimmed)
+      ? /^(暂停|取消|停止|恢复)\s*(T-\d+)(?:\s+v(\d+))?$/i.exec(stripTerminalCommandPunctuation(trimmed))
+      : null
     if (controlMatch) {
       const verb = controlMatch[1]!
       const id = controlMatch[2]!.toUpperCase()
@@ -1400,7 +1413,9 @@ export class ResidentRouter {
       }
     }
 
-    const singleControlMatch = /^(暂停|取消|停止|恢复)(?:当前|刚才的?|这个)?(?:任务|工单)?$/i.exec(stripOuterPunctuation(trimmed))
+    const singleControlMatch = !hasQuestionOrQuoteFraming(trimmed)
+      ? /^(暂停|取消|停止|恢复)(?:当前|刚才的?|这个)?(?:任务|工单)?$/i.exec(stripTerminalCommandPunctuation(trimmed))
+      : null
     if (singleControlMatch) {
       const verb = singleControlMatch[1]!
       const action: ControlAction = verb === '暂停' ? 'pause' : (verb === '恢复' ? 'resume' : 'cancel')
@@ -2492,6 +2507,7 @@ export class ResidentRouter {
         const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
         const applied = await this.applyAgyRouterModel(slot, sessionId, currentModelId, modelsObj)
         const { explicitModelMismatch, ...status } = applied
+        slot.configEvidenceSource = status.modelEvidenceSource ?? null
         slot.modelStatus = status
         this.persistState()
         if (
@@ -2648,6 +2664,7 @@ export class ResidentRouter {
       const modelMismatch = Boolean(slot.model.model && confirmedModel && confirmedModel !== slot.model.model)
       const confirmedEffort = parseEffortValue(firstNonEmptyString(started.effort, started.reasoningEffort, asRecord(started.thread).effort, asRecord(started.thread).reasoningEffort))
       const reasoningMismatch = Boolean(slot.model.reasoningEffort && confirmedEffort && confirmedEffort !== slot.model.reasoningEffort)
+      slot.configEvidenceSource = confirmedModel ? 'codex_thread_start' : null
       slot.modelStatus = {
         requestedModel: slot.model.model ?? null,
         resolvedModelId: slot.model.model ?? null,
@@ -2780,6 +2797,35 @@ export class ResidentRouter {
           if ((reqModel && !modelConfirmed) || (reqEffort && !reasoningConfirmed)) {
             throw new Error(slot.modelStatus.warning || 'model_unconfirmed')
           }
+        } else if (slot.model.model?.trim() || slot.model.reasoningEffort) {
+          const reqModel = slot.model.model?.trim() || null
+          const reqEffort = slot.model.reasoningEffort ?? null
+          const fallbackCfgSource = slot.configEvidenceSource
+            ?? (slot.modelStatus?.modelEvidenceSource === 'codex_rollout'
+              ? 'codex_thread_start'
+              : (slot.modelStatus?.modelEvidenceSource ?? null))
+          slot.modelStatus = {
+            ...(slot.modelStatus ?? {
+              requestedModel: reqModel,
+              resolvedModelId: reqModel,
+              confirmedModel: null,
+              modelApplied: false,
+              modelConfirmed: false,
+              modelMismatch: false,
+              requestedReasoningEffort: reqEffort,
+              confirmedReasoningEffort: null,
+              reasoningConfirmed: !reqEffort,
+              reasoningMismatch: false,
+              warning: null,
+            }),
+            modelUnconfirmed: true,
+            runtimeModelConfirmed: false,
+            runtimeConfirmedModel: null,
+            modelEvidenceSource: fallbackCfgSource,
+            modelEvidenceAt: null,
+            warning: 'model_unconfirmed: 当前回合缺少实际推理记录，未沿用上轮运行时证明',
+          }
+          this.persistState()
         }
         slot.sessionTurnCount += 1
         slot.sessionCachedTokens = slot.currentSessionTokenUsage?.cachedInputTokens ?? slot.sessionCachedTokens
@@ -2898,6 +2944,31 @@ export class ResidentRouter {
               warning: null,
             }
             this.persistState()
+          } else {
+            const fallbackCfgSource = slot.configEvidenceSource
+              ?? (slot.modelStatus?.modelEvidenceSource === 'agy_transcript'
+                ? 'acp_config_options'
+                : (slot.modelStatus?.modelEvidenceSource ?? null))
+            slot.modelStatus = {
+              ...(slot.modelStatus ?? {
+                requestedModel: reqModel,
+                confirmedModel: null,
+                modelConfirmed: false,
+                modelMismatch: false,
+                requestedReasoningEffort: slot.model.reasoningEffort ?? null,
+                confirmedReasoningEffort: null,
+                reasoningConfirmed: !slot.model.reasoningEffort,
+                reasoningMismatch: false,
+                warning: null,
+              }),
+              modelUnconfirmed: true,
+              runtimeModelConfirmed: false,
+              runtimeConfirmedModel: null,
+              modelEvidenceSource: fallbackCfgSource,
+              modelEvidenceAt: null,
+              warning: 'model_unconfirmed: 当前回合缺少实际推理记录，未沿用上轮运行时证明',
+            }
+            this.persistState()
           }
         }
         slot.sessionTurnCount += 1
@@ -2941,6 +3012,7 @@ export class ResidentRouter {
     this.invalidateSessionToken(slot)
     slot.hostSessionId = null
     slot.liveAgyModelsObj = {}
+    slot.configEvidenceSource = null
     slot.liveBuffer = ''
     slot.liveReplyText = ''
     slot.liveAgyTurnError = null

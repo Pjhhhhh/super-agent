@@ -104,7 +104,7 @@ import {
 } from './subtasks.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
-import { agyModelsMatch, formatModelEvidenceLine } from './model-evidence.ts'
+import { agyModelsMatch, assertModelAndEffortConsistent, formatModelEvidenceLine } from './model-evidence.ts'
 import { selectRoleModel } from './model-router.ts'
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
 import {
@@ -2241,6 +2241,7 @@ export class Domain {
       const specifiedModel = entry.task.model?.trim() || null
       const specifiedProvider = entry.task.provider?.trim() || null
       const specifiedReasoningEffort = entry.task.reasoningEffort ?? null
+      assertModelAndEffortConsistent(specifiedModel, specifiedReasoningEffort)
       const modelLocked = entry.task.modelLocked ?? Boolean(specifiedModel)
       const account = entry.task.account?.trim() || this.settings.pools[entry.poolKey].account?.trim() || null
       assertNoDependencyCycle(this.store, id, dependencies[index]!)
@@ -2580,6 +2581,7 @@ export class Domain {
     const inheritedModel = input.model !== undefined ? (input.model?.trim() || null) : (parentMeta.specifiedModel ?? null)
     const inheritedProvider = parentMeta.specifiedProvider ?? undefined
     const inheritedEffort = input.reasoningEffort ?? parentMeta.specifiedReasoningEffort ?? undefined
+    assertModelAndEffortConsistent(inheritedModel, inheritedEffort)
     const inheritedLocked = input.modelLocked ?? parentMeta.modelLocked ?? false
     const inheritedAccount = parentMeta.account ?? undefined
     const dependencies = (input.dependencies ?? []).map(d => d.trim()).filter(Boolean)
@@ -2892,6 +2894,7 @@ export class Domain {
       }
       this.store.saveDoc('launch_version', launchAttemptId, row.requirementsVersion)
       const { model, provider, reasoningEffort } = roleModel
+      assertModelAndEffortConsistent(model, reasoningEffort)
       this.store.saveDoc('launch_model', launchAttemptId, { model, provider, reasoningEffort })
       this.store.saveDoc('assignment_model', `${assignment.id}:${generation}`, {
         specifiedModel: meta.specifiedModel ?? null,

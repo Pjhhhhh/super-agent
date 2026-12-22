@@ -127,6 +127,30 @@ export function agyModelsMatch(
 
 const EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i
 const EFFORT_PAREN_RE = /\((?:low|medium|high|xhigh|max)\)/i
+const EFFORT_SUFFIX_CAPTURE_RE = /-(low|medium|high|xhigh|max)$/i
+const EFFORT_PAREN_CAPTURE_RE = /\((low|medium|high|xhigh|max)\)/i
+
+export function extractEffortFromModelName(model?: string | null): ReasoningEffort | null {
+  if (typeof model !== 'string') return null
+  const trimmed = model.trim()
+  if (!trimmed) return null
+  const suffixMatch = EFFORT_SUFFIX_CAPTURE_RE.exec(trimmed)
+  if (suffixMatch?.[1]) return parseEffortValue(suffixMatch[1])
+  const parenMatch = EFFORT_PAREN_CAPTURE_RE.exec(trimmed)
+  if (parenMatch?.[1]) return parseEffortValue(parenMatch[1])
+  return null
+}
+
+export function assertModelAndEffortConsistent(
+  model?: string | null,
+  reasoningEffort?: ReasoningEffort | null,
+): void {
+  if (!model || !reasoningEffort) return
+  const embedded = extractEffortFromModelName(model)
+  if (embedded && embedded !== reasoningEffort) {
+    throw new Error(`模型 ${model} 已包含推理档位 ${embedded}，与独立指定的推理档位 ${reasoningEffort} 冲突`)
+  }
+}
 
 function formatEffortLabel(effort: ReasoningEffort): string {
   if (effort === 'xhigh') return 'XHigh'

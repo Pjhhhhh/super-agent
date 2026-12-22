@@ -18,6 +18,7 @@ import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { buildResidentRouterPrompt } from '../src/resident-router.ts'
 import { formatTokenUsage } from '../src/rex-observer.ts'
+import { loadHostRoutingSettings } from '../src/settings.ts'
 
 async function runHookStdin(args: string[], payload: unknown): Promise<string> {
   return await new Promise((resolvePromise, rejectPromise) => {
@@ -835,6 +836,365 @@ test('P1-5: auto-route-hook 分块扫描 >100KB transcript 不截断早期 USER_
       assert.notEqual(capturedIds[0], capturedIds[1])
     } finally {
       srv.close()
+    }
+  })
+})
+
+test('P0-1-fast-path-intent: 疑问句与引用句不误触发控制或审批，明确祈使句仍直通', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    const home = join(dir, 'home')
+    mkdirSync(repo, { recursive: true })
+    mkdirSync(home, { recursive: true })
+    const fakeAgy = join(dir, 'fake-agy-fp.mjs')
+    writeFileSync(fakeAgy, `#!/usr/bin/env node
+import readline from 'node:readline'
+const write = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const rl = readline.createInterface({ input: process.stdin })
+rl.on('close', () => process.exit(0))
+rl.on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') write({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } })
+  else if (m.method === 'session/new') write({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'fp-' + process.pid, models: { availableModels: [{ modelId: 'gemini-helium-low', name: 'Gemini Helium (Low)' }] } } })
+  else if (m.method === 'session/set_model') write({ jsonrpc: '2.0', id: m.id, result: { modelId: m.params.modelId } })
+  else if (m.method === 'session/prompt') {
+    write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: '已交给 Router 澄清' } } } })
+    write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`, { mode: 0o755 })
+
+    const mem = new InMemoryExecutorAdapter()
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: home }),
+      port: 0,
+      adapters: { memory: mem },
+      settings: makeSettings('gemini-helium-low'),
+      residentRouterAgyBin: fakeAgy,
+    })
+    await coord.start()
+    try {
+      const [t] = coord.domain.submit({
+        opId: 'fp-intent-1',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 'w-fp' },
+        message: 'intent check',
+        tasks: [{ title: 't', instructions: 'go', mode: 'live_read', role: 'worker' }],
+      })
+      await coord.domain.dispatchLaunches({ memory: mem })
+      assert.equal(coord.domain.get(t!.id)?.status, 'running')
+
+      for (const ambiguous of ['取消？', '暂停?', '恢复？', '「取消」', '能取消吗？', `取消 ${t!.id}？`]) {
+        const res = await coord.residentRouter.handleTurn({
+          surface: 'agy-cli',
+          clientSessionId: 'w-fp',
+          workspace: repo,
+          text: ambiguous,
+        })
+        assert.notEqual(res.route, 'fast_path', `不应走 Fast Path: ${ambiguous}`)
+        assert.equal(coord.domain.get(t!.id)?.status, 'running', `状态不得变更: ${ambiguous}`)
+      }
+
+      const pauseRes = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'w-fp',
+        workspace: repo,
+        text: '暂停。',
+      })
+      assert.equal(pauseRes.route, 'fast_path')
+      await coord.domain.dispatchStops({ memory: mem })
+      assert.equal(coord.domain.get(t!.id)?.status, 'paused')
+
+      const resumeBad = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'w-fp',
+        workspace: repo,
+        text: '恢复？',
+      })
+      assert.notEqual(resumeBad.route, 'fast_path')
+      assert.equal(coord.domain.get(t!.id)?.status, 'paused')
+
+      const resumeOk = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'w-fp',
+        workspace: repo,
+        text: '恢复！',
+      })
+      assert.equal(resumeOk.route, 'fast_path')
+      await coord.domain.dispatchLaunches({ memory: mem })
+      assert.equal(coord.domain.get(t!.id)?.status, 'running')
+
+      const att = coord.domain.raiseAttention({
+        id: t!.id,
+        assignmentId: coord.domain.get(t!.id)!.assignmentId!,
+        generation: coord.domain.get(t!.id)!.generation,
+        kind: 'approval',
+        prompt: '是否批准提交？',
+        options: ['批准', '拒绝'],
+        dirtyWorktree: false,
+      })
+      const attBad = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'w-fp',
+        workspace: repo,
+        text: '批准？',
+      })
+      assert.notEqual(attBad.route, 'fast_path')
+      assert.equal(coord.domain.store.getAttention(att.id)?.status, 'pending')
+
+      const attQuote = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'w-fp',
+        workspace: repo,
+        text: '「批准」',
+      })
+      assert.notEqual(attQuote.route, 'fast_path')
+      assert.equal(coord.domain.store.getAttention(att.id)?.status, 'pending')
+
+      const attOk = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'w-fp',
+        workspace: repo,
+        text: '批准。',
+      })
+      assert.equal(attOk.route, 'fast_path')
+      assert.equal(coord.domain.store.getAttention(att.id)?.status, 'resolved')
+
+      const cancelOk = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'w-fp',
+        workspace: repo,
+        text: '取消。',
+      })
+      assert.equal(cancelOk.route, 'fast_path')
+      await coord.domain.dispatchStops({ memory: mem })
+      assert.equal(coord.domain.get(t!.id)?.status, 'cancelled')
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('P0-2-router-per-turn-proof: 常驻 Router 逐回合独立校验运行时证明不沿用上轮确认', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    const home = join(dir, 'home')
+    const brain = join(home, 'agy-gemini', 'antigravity-cli', 'brain')
+    const sid = 'rot-proof-sess'
+    const logDir = join(brain, sid, '.system_generated', 'logs')
+    mkdirSync(repo, { recursive: true })
+    mkdirSync(logDir, { recursive: true })
+
+    const fakeAgy = join(dir, 'fake-agy-turnproof.mjs')
+    writeFileSync(fakeAgy, `#!/usr/bin/env node
+import fs from 'node:fs'
+import path from 'node:path'
+import readline from 'node:readline'
+const write = o => process.stdout.write(JSON.stringify(o) + '\\n')
+const trPath = ${JSON.stringify(join(logDir, 'transcript.jsonl'))}
+let turn = 0
+const rl = readline.createInterface({ input: process.stdin })
+rl.on('close', () => process.exit(0))
+rl.on('line', line => {
+  if (!line.trim()) return
+  const m = JSON.parse(line)
+  if (m.method === 'initialize') write({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } })
+  else if (m.method === 'session/new') write({ jsonrpc: '2.0', id: m.id, result: { sessionId: ${JSON.stringify(sid)}, models: { availableModels: [{ modelId: 'gemini-helium-low', name: 'Gemini Helium (Low)' }] } } })
+  else if (m.method === 'session/set_model') write({ jsonrpc: '2.0', id: m.id, result: { modelId: m.params.modelId } })
+  else if (m.method === 'session/prompt') {
+    turn += 1
+    if (turn === 1) {
+      fs.mkdirSync(path.dirname(trPath), { recursive: true })
+      fs.appendFileSync(trPath, JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: new Date().toISOString(), input_tokens: 100, output_tokens: 10 }) + '\\n')
+    }
+    write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'turn-' + turn } } } })
+    write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
+  }
+})
+`, { mode: 0o755 })
+
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: home }),
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      settings: makeSettings('gemini-helium-low'),
+      residentRouterAgyBin: fakeAgy,
+    })
+    await coord.start()
+    try {
+      const r1 = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'u-tp',
+        workspace: repo,
+        text: '你好，第一轮问答',
+      })
+      assert.equal(r1.reply, 'turn-1')
+      const s1 = coord.residentRouter.getModelStatus('agy-cli')
+      assert.equal(s1?.modelConfirmed, true)
+      assert.equal(s1?.runtimeModelConfirmed, true)
+      assert.ok(s1?.modelEvidenceAt)
+
+      await new Promise(r => setTimeout(r, 1200))
+      const r2 = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'u-tp',
+        workspace: repo,
+        text: '你好，第二轮问答',
+      })
+      assert.equal(r2.reply, 'turn-2')
+      const s2 = coord.residentRouter.getModelStatus('agy-cli')
+      assert.equal(s2?.modelConfirmed, true)
+      assert.equal(s2?.runtimeModelConfirmed, false)
+      assert.equal(s2?.modelEvidenceAt, null)
+      assert.equal(s2?.modelUnconfirmed, true)
+      assert.notEqual(s2?.modelEvidenceSource, 'agy_transcript')
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('P1-1-agy-effort-consistency: AGY 模型名与独立推理档位前置拦截与运行时结单核验', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    const home = join(dir, 'home')
+    const brain = join(dir, 'brain')
+    const sid = 'sess-effort'
+    const logDir = join(brain, sid, '.system_generated', 'logs')
+    mkdirSync(repo, { recursive: true })
+    mkdirSync(home, { recursive: true })
+    mkdirSync(logDir, { recursive: true })
+
+    const badSettingsPath = join(dir, 'bad-settings.json')
+    writeFileSync(badSettingsPath, JSON.stringify({
+      schemaVersion: 2,
+      defaultSurface: 'agy-cli',
+      routerHost: 'agy-cli',
+      routing: 'same-surface',
+      guardrails: { maxExclusiveExec: 4 },
+      pools: {
+        'agy-cli': {
+          maxWorkers: 4,
+          adapter: 'agy-cli',
+          roles: {
+            router: { model: 'gemini-helium-low', reasoningEffort: 'high' },
+            worker: { model: 'gemini-helium-low' },
+            watchdog: { model: 'gemini-helium-low' },
+          },
+        },
+      },
+    }))
+    assert.throws(() => loadHostRoutingSettings(badSettingsPath), /冲突/)
+
+    const domain = new Domain({ dbPath: join(dir, 'eff.sqlite'), settings: makeSettings('gemini-helium-low') })
+    try {
+      assert.throws(() => {
+        domain.submit({
+          opId: 'p11-bad-submit',
+          workspace: repo,
+          channel: { surface: 'agy-cli', clientSessionId: 'u-eff' },
+          message: 'conflict effort',
+          tasks: [{ title: 'bad', instructions: 'go', mode: 'live_read', role: 'worker', model: 'gemini-helium-low', reasoningEffort: 'high', modelLocked: true }],
+        })
+      }, /冲突/)
+
+      const agyAdapter = new AgyCliAdapter({ paths: resolvePaths({ homeDir: home }), agyBin: 'agy', baseArgs: [], transcriptBrainDir: brain })
+      try {
+        await assert.rejects(() => agyAdapter.startAssignment({
+          ticketId: 'T-EFF',
+          assignmentId: 'a-eff',
+          generation: 1,
+          launchAttemptId: 'l-eff',
+          role: 'worker',
+          accessMode: 'live_read',
+          repoCommonDir: repo,
+          workspaceDir: repo,
+          instructions: 'go',
+          workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+          workerTokenPath: join(home, 'tok'),
+        }, { model: 'gemini-helium-low', reasoningEffort: 'high' }), /冲突/)
+
+        const nowAt = new Date().toISOString()
+        writeFileSync(
+          join(logDir, 'transcript.jsonl'),
+          `${JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: nowAt })}\n`,
+        )
+
+        const okCheck = agyAdapter.verifyRuntimeModelEvidence({
+          adapter: 'agy-cli',
+          assignmentId: 'a-ok',
+          generation: 1,
+          hostSessionId: sid,
+          requestedModel: 'gemini-helium-low',
+          requestedReasoningEffort: 'low',
+          startedAt: nowAt,
+        })
+        assert.equal(okCheck.ok, true)
+        assert.equal(okCheck.runtimeVerified, true)
+        assert.equal(okCheck.confirmedReasoningEffort, 'low')
+        assert.equal(okCheck.reasoningConfirmed, true)
+
+        const badCheck = agyAdapter.verifyRuntimeModelEvidence({
+          adapter: 'agy-cli',
+          assignmentId: 'a-bad',
+          generation: 1,
+          hostSessionId: sid,
+          requestedModel: 'gemini-helium-low',
+          requestedReasoningEffort: 'high',
+          startedAt: nowAt,
+        })
+        assert.equal(badCheck.ok, false)
+        assert.equal(badCheck.reasoningMismatch, true)
+        assert.equal(badCheck.reasoningConfirmed, false)
+        assert.equal(badCheck.confirmedReasoningEffort, 'low')
+
+        const [tBad] = domain.submit({
+          opId: 'p11-runtime-bad',
+          workspace: repo,
+          channel: { surface: 'agy-cli', clientSessionId: 'u-eff-2' },
+          message: 'runtime effort mismatch',
+          tasks: [{ title: 'rt-bad', instructions: 'go', mode: 'live_read', role: 'worker', model: 'gemini-helium-low', modelLocked: true }],
+        })
+        const mismatchAdapter: HostWorkerAdapter = {
+          adapter: 'agy-cli',
+          async startAssignment(ctx) {
+            return {
+              adapter: 'agy-cli',
+              assignmentId: ctx.assignmentId,
+              generation: ctx.generation,
+              hostSessionId: sid,
+              hostTurnId: 't-eff',
+              pgid: 1,
+              requestedModel: 'gemini-helium-low',
+              requestedReasoningEffort: 'high',
+              confirmedModel: 'gemini-helium-low',
+              modelConfirmed: true,
+              modelEvidenceSource: 'acp_config_options',
+            }
+          },
+          async deliverInput(_h, b) { return { attemptId: b[0]?.attemptId ?? 'a', accepted: true, hostTurnId: 't' } },
+          async requestStop() {},
+          async confirmQuiescence() { return { quiescent: true, unknown: false, reason: 'done' } },
+          verifyRuntimeModelEvidence: h => agyAdapter.verifyRuntimeModelEvidence({ ...h, requestedReasoningEffort: 'high', startedAt: nowAt }),
+        }
+        await domain.dispatchLaunches({ 'agy-cli': mismatchAdapter })
+        const launched = domain.get(tBad!.id)!
+        const doneBad = await domain.verifyAndComplete(tBad!.id, {
+          assignmentId: launched.assignmentId!,
+          generation: launched.generation,
+          requirementsVersion: launched.requirementsVersion,
+          summary: 'effort mismatch',
+          accepted: true,
+        }, { 'agy-cli': mismatchAdapter })
+        assert.equal(doneBad.status, 'failed')
+        assert.equal(doneBad.reasoningMismatch, true)
+        assert.equal(doneBad.reasoningConfirmed, false)
+      } finally {
+        agyAdapter.close()
+      }
+    } finally {
+      domain.close()
     }
   })
 })

@@ -28,7 +28,9 @@ import {
 import { evaluateHostInputHistory } from '../input-evidence.ts'
 import {
   agyModelsMatch,
+  assertModelAndEffortConsistent,
   composeAgyObservedModel,
+  extractEffortFromModelName,
   extractModelConfigFromOptions,
   extractModelConfigFromUpdate,
   parseEffortValue,
@@ -1782,62 +1784,128 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     readonly mismatch: boolean
     readonly unconfirmed: boolean
     readonly confirmedModel: string | null
+    readonly confirmedReasoningEffort?: ReasoningEffort | null
+    readonly reasoningConfirmed?: boolean
+    readonly reasoningMismatch?: boolean
     readonly evidenceSource: ModelEvidenceSource | null
     readonly evidenceAt: string | null
     readonly runtimeVerified?: boolean
     readonly reason?: string
   } {
     const requestedModel = handle.requestedModel?.trim() || null
-    if (!requestedModel) {
+    const requestedEffort = handle.requestedReasoningEffort ?? null
+    if (!requestedModel && !requestedEffort) {
       return {
         ok: true,
         mismatch: false,
         unconfirmed: false,
         confirmedModel: handle.confirmedModel ?? null,
+        confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
+        reasoningConfirmed: handle.reasoningConfirmed,
+        reasoningMismatch: handle.reasoningMismatch,
         evidenceSource: handle.modelEvidenceSource ?? null,
         evidenceAt: handle.modelEvidenceAt ?? null,
         runtimeVerified: false,
       }
     }
     const session = this.sessions.get(handle.assignmentId)
-    const resolvedId = session?.resolvedModelId ?? handle.resolvedModelId ?? requestedModel
+    const resolvedId = session?.resolvedModelId ?? handle.resolvedModelId ?? requestedModel ?? ''
     const modelsObj = session?.modelsObj ?? {}
     const expectedName = session?.expectedModelName
-      ?? (handle.hostModelName && agyModelsMatch(handle.hostModelName, requestedModel, null, modelsObj)
+      ?? (requestedModel && handle.hostModelName && agyModelsMatch(handle.hostModelName, requestedModel, null, modelsObj)
         ? handle.hostModelName
         : null)
     const trEv = this.readRuntimeModelEvidence(handle.hostSessionId, handle.startedAt ?? null)
     if (trEv && trEv.plannerStepCount > 0) {
-      if (trEv.models.length === 0) {
+      if (requestedModel && trEv.models.length === 0) {
         return {
           ok: false,
           mismatch: false,
           unconfirmed: true,
           confirmedModel: null,
+          confirmedReasoningEffort: null,
+          reasoningConfirmed: requestedEffort ? false : undefined,
+          reasoningMismatch: false,
           evidenceSource: null,
           evidenceAt: trEv.latestAt ?? new Date().toISOString(),
           runtimeVerified: false,
           reason: `model_unconfirmed: 无法证明实际模型（transcript 存在 ${trEv.plannerStepCount} 步推理但缺少 model 字段）`,
         }
       }
-      const badModel = trEv.models.find(m => !agyModelsMatch(m, resolvedId, expectedName, modelsObj) && !agyModelsMatch(m, requestedModel, expectedName, modelsObj))
-      if (badModel) {
+      if (requestedModel) {
+        const badModel = trEv.models.find(m => !agyModelsMatch(m, resolvedId, expectedName, modelsObj) && !agyModelsMatch(m, requestedModel, expectedName, modelsObj))
+        if (badModel) {
+          return {
+            ok: false,
+            mismatch: true,
+            unconfirmed: false,
+            confirmedModel: badModel,
+            confirmedReasoningEffort: extractEffortFromModelName(badModel),
+            reasoningConfirmed: requestedEffort ? false : undefined,
+            reasoningMismatch: false,
+            evidenceSource: 'agy_transcript',
+            evidenceAt: trEv.latestAt ?? new Date().toISOString(),
+            runtimeVerified: false,
+            reason: `实际推理模型 ${badModel} 与要求模型 ${requestedModel} 不一致`,
+          }
+        }
+      }
+      const actualModel = trEv.latestModel ?? trEv.models[0] ?? handle.confirmedModel ?? null
+      const extractedEfforts = trEv.models
+        .map(m => extractEffortFromModelName(m))
+        .filter((e): e is ReasoningEffort => e !== null)
+      const actualEffort = extractEffortFromModelName(actualModel) ?? extractedEfforts[0] ?? null
+      if (requestedEffort) {
+        const badEffort = extractedEfforts.find(e => e !== requestedEffort)
+        if (badEffort) {
+          return {
+            ok: false,
+            mismatch: false,
+            unconfirmed: false,
+            confirmedModel: actualModel,
+            confirmedReasoningEffort: badEffort,
+            reasoningConfirmed: false,
+            reasoningMismatch: true,
+            evidenceSource: 'agy_transcript',
+            evidenceAt: trEv.latestAt ?? new Date().toISOString(),
+            runtimeVerified: false,
+            reason: `AGY 实际推理档位 ${badEffort} 与要求档位 ${requestedEffort} 不一致`,
+          }
+        }
+        if (extractedEfforts.length === 0) {
+          return {
+            ok: false,
+            mismatch: false,
+            unconfirmed: true,
+            confirmedModel: actualModel,
+            confirmedReasoningEffort: null,
+            reasoningConfirmed: false,
+            reasoningMismatch: false,
+            evidenceSource: 'agy_transcript',
+            evidenceAt: trEv.latestAt ?? new Date().toISOString(),
+            runtimeVerified: false,
+            reason: `reasoning_unconfirmed: 缺少 AGY 实际推理档位证明（要求 ${requestedEffort}）`,
+          }
+        }
         return {
-          ok: false,
-          mismatch: true,
+          ok: true,
+          mismatch: false,
           unconfirmed: false,
-          confirmedModel: badModel,
+          confirmedModel: actualModel,
+          confirmedReasoningEffort: actualEffort,
+          reasoningConfirmed: true,
+          reasoningMismatch: false,
           evidenceSource: 'agy_transcript',
           evidenceAt: trEv.latestAt ?? new Date().toISOString(),
-          runtimeVerified: false,
-          reason: `实际推理模型 ${badModel} 与要求模型 ${requestedModel} 不一致`,
+          runtimeVerified: true,
         }
       }
       return {
         ok: true,
         mismatch: false,
         unconfirmed: false,
-        confirmedModel: trEv.latestModel ?? trEv.models[0] ?? handle.confirmedModel ?? null,
+        confirmedModel: actualModel,
+        ...(actualEffort ? { confirmedReasoningEffort: actualEffort, reasoningConfirmed: true, reasoningMismatch: false } : {}),
         evidenceSource: 'agy_transcript',
         evidenceAt: trEv.latestAt ?? new Date().toISOString(),
         runtimeVerified: true,
@@ -1848,10 +1916,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       mismatch: handle.modelMismatch === true,
       unconfirmed: handle.modelMismatch !== true,
       confirmedModel: handle.confirmedModel ?? null,
+      confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
+      reasoningConfirmed: handle.reasoningConfirmed,
+      reasoningMismatch: handle.reasoningMismatch,
       evidenceSource: handle.modelEvidenceSource ?? null,
       evidenceAt: handle.modelEvidenceAt ?? null,
       runtimeVerified: false,
-      reason: `model_unconfirmed: 缺少本次执行的实际推理记录（要求 ${requestedModel}，仅有配置确认 ${handle.modelEvidenceSource ?? 'none'}）`,
+      reason: `model_unconfirmed: 缺少本次执行的实际推理记录（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}，仅有配置确认 ${handle.modelEvidenceSource ?? 'none'}）`,
     }
   }
 
@@ -2154,7 +2225,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         const cfgEffort = extractModelConfigFromOptions(res.configOptions, 'acp_config_options')?.thoughtLevel
           ?? session.observedModelConfig?.thoughtLevel
           ?? null
-        const resolvedEffort = parseEffortValue(directEffort) ?? cfgEffort
+        const resolvedEffort = parseEffortValue(directEffort) ?? cfgEffort ?? extractEffortFromModelName(confirmedModel ?? resolvedModelId)
         if (resolvedEffort) {
           confirmedReasoningEffort = resolvedEffort
           reasoningEvidenceSource = directEffort ? 'acp_config_options' : (session.observedModelConfig?.source ?? 'acp_config_options')
@@ -2427,6 +2498,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   }
 
   async startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle> {
+    assertModelAndEffortConsistent(roleModel.model, roleModel.reasoningEffort)
     const noWorkspace = isNoWorkspace(ctx.workspaceDir)
     let effectiveCwd: string
     if (noWorkspace) {
