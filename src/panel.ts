@@ -58,6 +58,7 @@ body {
   color: var(--sa-fg);
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
 }
 main { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
 h1, h2, h3, p { margin: 0; }
@@ -354,22 +355,23 @@ button.ghost:hover:not(:disabled) { color: var(--sa-fg); border-color: var(--sa-
   transition: border-color 140ms ease, opacity 140ms ease;
 }
 .attention-banner:hover { border-color: var(--sa-warn-fg); }
-.attention-banner-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.attention-banner-main { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; flex: 1; }
 .attention-banner-prompt {
   font-size: 11.5px;
   opacity: 0.9;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 100%;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .attention-banner-cta { font-size: 11.5px; font-weight: 600; white-space: nowrap; flex-shrink: 0; }
 
 .section { display: flex; flex-direction: column; gap: 8px; }
 .section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 0 2px;
 }
 .section-head h2 {
@@ -529,6 +531,11 @@ button.ghost:hover:not(:disabled) { color: var(--sa-fg); border-color: var(--sa-
   background: var(--sa-card);
   border: 1px solid var(--sa-border);
 }
+.toolbar select {
+  max-width: 100%;
+  min-width: 0;
+  flex: 1 1 130px;
+}
 .toggle-chip {
   display: inline-flex;
   align-items: center;
@@ -617,11 +624,14 @@ button.ghost:hover:not(:disabled) { color: var(--sa-fg); border-color: var(--sa-
   gap: 4px;
   font-size: 11.5px;
   color: var(--sa-fg);
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .router-card { border-left: 3px solid var(--sa-info-fg); gap: 8px; }
 .router-card[data-router-status="idle"] { border-left-color: var(--sa-border-strong); }
-.router-top { display: flex; align-items: center; gap: 10px; }
-.router-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.router-top { display: flex; align-items: flex-start; gap: 10px; }
+.router-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.router-title { font-size: 12px; font-weight: 550; color: var(--sa-fg); word-break: break-word; overflow-wrap: anywhere; }
 .router-ledger {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -659,8 +669,20 @@ button.ghost:hover:not(:disabled) { color: var(--sa-fg); border-color: var(--sa-
   background: var(--sa-warn-bg); color: var(--sa-warn-fg);
 }
 
-.ticket-title { font-weight: 550; font-size: 12.5px; }
-.ticket-meta { font-size: 11.5px; color: var(--sa-fg-2); }
+.ticket-title { font-weight: 550; font-size: 12.5px; word-break: break-word; overflow-wrap: anywhere; }
+.ticket-meta { font-size: 11.5px; color: var(--sa-fg-2); word-break: break-word; overflow-wrap: anywhere; }
+.team-sub { font-size: 11.5px; color: var(--sa-fg-2); word-break: break-word; overflow-wrap: anywhere; }
+.ticket-summary {
+  font-size: 12px;
+  color: var(--sa-fg);
+  background: var(--sa-muted-bg);
+  padding: 6px 8px;
+  border-radius: 7px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
 .takeover-box {
   display: flex;
   align-items: center;
@@ -755,7 +777,22 @@ pre {
   font-size: 12px;
   color: var(--sa-fg-3);
 }
-.receipt { padding: 8px 11px; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 12px; }
+.receipt {
+  padding: 9px 11px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  font-size: 12px;
+}
+.receipt-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.receipt-body {
+  font-size: 12px;
+  color: var(--sa-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
 .error-banner {
   padding: 8px 11px;
   border-radius: 8px;
@@ -791,6 +828,7 @@ const PANEL_SCRIPT = String.raw`
     tab: 'overview',
     kpiCollapsed: true,
     spotlightCollapsed: false,
+    showIdleSessions: false,
     seenAttentionIds: {},
     focusAttentionId: '',
     resolvingIds: {},
@@ -830,6 +868,83 @@ const PANEL_SCRIPT = String.raw`
   function takeoverCommand(poolKey, threadId) {
     if (!threadId || UNSAFE_ID.test(threadId) || threadId.indexOf(String.fromCharCode(96)) !== -1) return null;
     return poolKey === 'codex-cli' ? 'codex resume ' + threadId : 'agy --conversation ' + threadId;
+  }
+
+  function stripMachinePrefix(text) {
+    return String(text || '')
+      .trim()
+      .replace(/^\[\s*T-\d+\s*\|\s*kind=(?:approval|question)\s*\|\s*gen=\d+\s*\|\s*ws=[^\]]+\]\s*/i, '')
+      .replace(/^工单\s+T-\d+\s+/, '');
+  }
+
+  function formatTicketStatusLabel(status) {
+    const map = {
+      running: '运行中',
+      waiting: '待确认',
+      needs_reconcile: '需人工核对',
+      paused: '已暂停',
+      completed: '已完成',
+      failed: '已失败',
+      cancelled: '已取消',
+      queued: '排队中',
+      launching: '启动中',
+      verifying: '验收中',
+      pause_requested: '暂停中',
+      cancel_requested: '取消中'
+    };
+    return map[status] || String(status || '');
+  }
+
+  function formatOutboxStatusLabel(status) {
+    const map = { sent: '已回投', pending: '待回投', withdrawn: '已撤回' };
+    return map[status] || String(status || '');
+  }
+
+  function formatOutboxKindLabel(kind) {
+    const map = { reply: '结果', notice: '通知', question: '提问' };
+    return map[kind] || String(kind || '');
+  }
+
+  function formatApprovalOptionLabel(optText) {
+    const map = {
+      allow_once: '允许一次',
+      allow_always: '始终允许',
+      reject_once: '拒绝本次',
+      reject_always: '始终拒绝'
+    };
+    return map[optText] || optText;
+  }
+
+  function formatPoolCompactTokens(usage) {
+    if (!usage) return '未上报';
+    const compact = formatCompactTokens(usage);
+    const input = Number(usage.inputTokens || 0);
+    const cached = Number(usage.cachedInputTokens || 0);
+    if (input > 0 && cached > 0) {
+      return compact + '（缓存 ' + Math.round((cached / input) * 100) + '%）';
+    }
+    return compact;
+  }
+
+  function isTicketTerminal(status) {
+    return status === 'completed' || status === 'cancelled' || status === 'failed';
+  }
+
+  function ticketNumericId(id) {
+    const m = /^T-(\d+)$/i.exec(String(id || ''));
+    return m ? Number(m[1]) : 0;
+  }
+
+  function sortTicketsForDisplay(tickets) {
+    return tickets.slice().sort(function (a, b) {
+      const aTerm = isTicketTerminal(a.status) ? 1 : 0;
+      const bTerm = isTicketTerminal(b.status) ? 1 : 0;
+      if (aTerm !== bTerm) return aTerm - bTerm;
+      const aTime = String(a.updatedAt || a.checkpointAt || a.createdAt || '');
+      const bTime = String(b.updatedAt || b.checkpointAt || b.createdAt || '');
+      if (aTime !== bTime) return bTime.localeCompare(aTime);
+      return ticketNumericId(b.id) - ticketNumericId(a.id);
+    });
   }
 
   function formatCompactTokens(usage) {
@@ -883,7 +998,7 @@ const PANEL_SCRIPT = String.raw`
       const next = d && d.nextOffset !== undefined ? d.nextOffset : '';
       return id + ':' + count + ':' + next;
     }).join(',');
-    return state.surface + '|' + state.workspace + '|' + (state.all ? '1' : '0') + '|' + detailKeys;
+    return state.surface + '|' + state.workspace + '|' + (state.all ? '1' : '0') + '|' + (state.showIdleSessions ? '1' : '0') + '|' + detailKeys;
   }
 
   function snapshotFingerprint(data) {
@@ -1272,9 +1387,12 @@ const PANEL_SCRIPT = String.raw`
 
   function renderKpiAccordion(data, attentions, m) {
     const slotPct = m.totalSlots > 0 ? Math.min(100, Math.round((m.usedSlots / m.totalSlots) * 100)) : 0;
-    const splitSub = (data.routerSelfTokenUsage || data.workerPoolTokenUsage)
+    const splitBase = (data.routerSelfTokenUsage || data.workerPoolTokenUsage)
       ? ('Router 协调 ' + formatCompactTokens(data.routerSelfTokenUsage) + ' + Worker 执行 ' + formatCompactTokens(data.workerPoolTokenUsage))
       : formatTokenUsageText(data.totalTokenUsage);
+    const splitSub = data.watchdogTokenUsage
+      ? (splitBase + ' + Watchdog ' + formatCompactTokens(data.watchdogTokenUsage))
+      : splitBase;
 
     const collapsedStr = state.kpiCollapsed ? 'true' : 'false';
     let checkState = 'idle';
@@ -1341,7 +1459,7 @@ const PANEL_SCRIPT = String.raw`
     const list = h('div', { className: 'spotlight-list' });
     reconcileList.forEach(function (ticket) {
       const label = ticket.title || ticket.id;
-      const reason = ticket.waitReason || '请核对执行状态';
+      const reason = stripMachinePrefix(ticket.waitReason) || '请核对执行状态';
       const card = h('div', {
         className: 'spotlight-card',
         'data-role': 'needs-reconcile-card',
@@ -1389,7 +1507,7 @@ const PANEL_SCRIPT = String.raw`
     const box = h('section', { className: 'section', 'data-role': 'pools' },
       h('div', { className: 'section-head' },
         h('h2', { text: '双执行池占用（AGY CLI / Codex CLI）' }, h('span', { className: 'count-pill', text: String(pools.length) })),
-        h('span', { className: 'ticket-meta', text: 'Worker 池汇总: ' + formatTokenUsageText(poolUsageSummary) })));
+        h('span', { className: 'ticket-meta', title: formatTokenUsageText(poolUsageSummary), text: 'Worker 池汇总: ' + formatPoolCompactTokens(poolUsageSummary) })));
 
     if (pools.length === 0) {
       box.append(h('div', { className: 'inline-hint', text: '暂无并发池数据' }));
@@ -1424,7 +1542,8 @@ const PANEL_SCRIPT = String.raw`
           h('span', { className: 'pool-name', text: pool.poolKey }),
           h('span', {
             className: 'pool-meta',
-            text: '排队 ' + pool.queuedCount + (pool.rateLimited ? ' · 冷却中（宿主余额未知）' : '') + (pool.legacyDrainingCount > 0 ? ' · 旧App退场 ' + pool.legacyDrainingCount : '') + ' · Token: ' + formatTokenUsageText(pool.tokenUsage)
+            title: formatTokenUsageText(pool.tokenUsage),
+            text: '排队 ' + pool.queuedCount + (pool.rateLimited ? ' · 冷却中（宿主余额未知）' : '') + (pool.legacyDrainingCount > 0 ? ' · 旧App退场 ' + pool.legacyDrainingCount : '') + ' · Token: ' + formatPoolCompactTokens(pool.tokenUsage)
           }))),
       h('div', { className: 'pool-right' },
         h('div', { className: 'bar-track pool-track' },
@@ -1580,7 +1699,7 @@ const PANEL_SCRIPT = String.raw`
           const intent = classifyApprovalOption(optText);
           const allowValue = intent === 'allow';
           const btnClass = intent === 'allow' ? 'compact primary' : intent === 'deny' ? 'compact danger' : 'compact';
-          pills.append(button(optText, 'option', function () {
+          pills.append(button(formatApprovalOptionLabel(optText), 'option', function () {
             mutate('sa_resolve_attention', { attentionId: item.id, allow: allowValue, reply: optText });
           }, {
             className: btnClass,
@@ -1626,8 +1745,8 @@ const PANEL_SCRIPT = String.raw`
       h('div', { className: 'row' },
         h('strong', { text: attentionTitle || item.ticketId }),
         attentionTitle ? h('span', { className: 'badge muted', 'data-role': 'ticket-id', text: item.ticketId }) : null,
-        h('span', { className: 'badge', 'data-status': 'waiting', text: attentionKindLabel(item, isAmbiguous) }),
-        h('span', { className: 'spotlight-prompt', text: item.prompt })));
+        h('span', { className: 'badge', 'data-status': 'waiting', text: attentionKindLabel(item, isAmbiguous) })),
+      h('div', { className: 'spotlight-prompt', text: stripMachinePrefix(item.prompt) }));
     box.append(buildAttentionActions(item, isAmbiguous, busy));
     return box;
   }
@@ -1666,7 +1785,7 @@ const PANEL_SCRIPT = String.raw`
             h('strong', { text: attentionTitle || item.ticketId }),
             attentionTitle ? h('span', { className: 'badge muted', text: item.ticketId }) : null,
             h('span', { className: 'badge', 'data-status': 'waiting', text: attentionKindLabel(item, isAmbiguous) }))),
-        h('div', { className: 'spotlight-prompt', text: item.prompt }),
+        h('div', { className: 'spotlight-prompt', text: stripMachinePrefix(item.prompt) }),
         buildAttentionActions(item, isAmbiguous, busy));
         list.append(card);
       });
@@ -1676,8 +1795,16 @@ const PANEL_SCRIPT = String.raw`
   }
 
   function renderWatchdogDiagnosesBanner(diagnoses, watchdogTokenUsage) {
-    const advisories = (Array.isArray(diagnoses) ? diagnoses : []).filter(function (d) { return d && d.advisorySent === true; });
-    if (advisories.length === 0 && !watchdogTokenUsage) return null;
+    const allTickets = (state.data && Array.isArray(state.data.tickets)) ? state.data.tickets : [];
+    const ticketById = {};
+    allTickets.forEach(function (t) { if (t && t.id) ticketById[t.id] = t; });
+    const advisories = (Array.isArray(diagnoses) ? diagnoses : []).filter(function (d) {
+      if (!d || d.advisorySent !== true) return false;
+      const ticket = ticketById[d.ticketId];
+      if (ticket && isTicketTerminal(ticket.status)) return false;
+      return true;
+    });
+    if (advisories.length === 0) return null;
     const titleText = watchdogTokenUsage
       ? ('Watchdog 偏离提醒（只读建议 · 累计用量 ' + formatCompactTokens(watchdogTokenUsage) + '）')
       : 'Watchdog 偏离提醒（只读建议，未自动停止或改代码）';
@@ -1685,10 +1812,9 @@ const PANEL_SCRIPT = String.raw`
       h('strong', { text: titleText }));
     advisories.slice(0, 3).forEach(function (item) {
       const label = item.verdict === 'looping' ? '疑似打转' : item.verdict === 'drifting' ? '疑似偏离目标' : '疑似停滞';
-      const allTickets = (state.data && Array.isArray(state.data.tickets)) ? state.data.tickets : [];
-      const matched = allTickets.find(function (t) { return t && t.id === item.ticketId; });
-      const titleText = (matched && matched.title) ? matched.title : item.ticketId;
-      box.append(h('div', { text: titleText + ' · ' + label + '：' + item.userMessage }));
+      const matched = ticketById[item.ticketId];
+      const itemTitle = (matched && matched.title) ? matched.title : item.ticketId;
+      box.append(h('div', { text: itemTitle + ' · ' + label + '：' + item.userMessage }));
     });
     return box;
   }
@@ -1704,7 +1830,7 @@ const PANEL_SCRIPT = String.raw`
     const head = h('div', { className: 'row between' },
       h('div', { className: 'row' },
         h('strong', { className: 'ticket-title', text: ticket.title || ticket.id }),
-        h('span', { className: 'badge', 'data-role': 'status', 'data-status': ticket.status, text: ticket.status }),
+        h('span', { className: 'badge', 'data-role': 'status', 'data-status': ticket.status, text: formatTicketStatusLabel(ticket.status) }),
         h('span', { className: 'badge', text: ticket.surface }),
         workspaceBadge),
       h('span', { className: 'badge muted', 'data-role': 'ticket-id', text: ticket.id }));
@@ -1733,9 +1859,14 @@ const PANEL_SCRIPT = String.raw`
       const mText = '模型=' + mActual + '(要求=' + mReq + ', 验证=' + mStatus + (mEffort ? ', 档位=' + mEffort : '') + ')';
       box.append(h('div', { className: 'ticket-meta', 'data-role': 'model-evidence', text: '模型证明: ' + mText }));
     }
-    if (ticket.waitReason) {
+    const cleanSummary = ticket.summary ? stripMachinePrefix(ticket.summary) : '';
+    const cleanWaitReason = ticket.waitReason ? stripMachinePrefix(ticket.waitReason) : '';
+    if (cleanSummary && cleanSummary !== cleanWaitReason) {
+      box.append(h('div', { className: 'ticket-summary', 'data-role': 'ticket-summary', text: cleanSummary }));
+    }
+    if (cleanWaitReason) {
       const reasonPrefix = ticket.status === 'needs_reconcile' ? '需人工核对原因: ' : '等待原因: ';
-      box.append(h('div', { className: 'ticket-meta', text: reasonPrefix + ticket.waitReason }));
+      box.append(h('div', { className: 'ticket-meta', text: reasonPrefix + cleanWaitReason }));
     }
     if (ticket.deliveryStage && ticket.deliveryStage !== 'working') {
       box.append(h('div', { className: 'ticket-meta', 'data-role': 'delivery-stage', text: '交付阶段: ' + ticket.deliveryStage }));
@@ -1803,12 +1934,31 @@ const PANEL_SCRIPT = String.raw`
     const box = h('section', { className: 'section', 'data-role': 'router-sessions' },
       h('div', { className: 'section-head' },
         h('h2', { text: '接入主会话 (Router)' }, h('span', { className: 'count-pill', text: String(routers.length) })),
-        h('span', { className: 'ticket-meta', text: 'Router 协调开销: ' + formatTokenUsageText(data.routerSelfTokenUsage) })));
+        h('span', { className: 'ticket-meta', title: formatTokenUsageText(data.routerSelfTokenUsage), text: 'Router 协调开销: ' + formatPoolCompactTokens(data.routerSelfTokenUsage) })));
     if (routers.length === 0) {
       box.append(h('div', { className: 'inline-hint', text: '当前无已接入的自动路由 Router 主会话（开启自动路由后下一轮新发话自动挂载）' }));
       return box;
     }
-    routers.forEach(function (session) {
+    const isMeaningfulSession = function (s) {
+      if (s.status === 'active') return true;
+      if (Array.isArray(s.ticketIds) && s.ticketIds.length > 0) return true;
+      if (s.selfTokenUsage && Number(s.selfTokenUsage.totalTokens || 0) > 0) return true;
+      if (s.spawnedWorkerTokenUsage && Number(s.spawnedWorkerTokenUsage.totalTokens || 0) > 0) return true;
+      return false;
+    };
+    const meaningful = routers.filter(isMeaningfulSession);
+    const idleEmpty = routers.filter(function (s) { return !isMeaningfulSession(s); });
+    const shouldFold = routers.length > 5 && idleEmpty.length > 0;
+    let visibleRouters = routers;
+    let hiddenCount = 0;
+    if (shouldFold && !state.showIdleSessions) {
+      visibleRouters = meaningful.slice();
+      if (visibleRouters.length < 3) {
+        visibleRouters = visibleRouters.concat(idleEmpty.slice(0, 3 - visibleRouters.length));
+      }
+      hiddenCount = Math.max(0, routers.length - visibleRouters.length);
+    }
+    visibleRouters.forEach(function (session) {
       const noWs = session.workspace === NO_WORKSPACE;
       const shortId = String(session.clientSessionId || '').slice(0, 8);
       const prefix = session.isPartial ? '≥ ' : '';
@@ -1816,6 +1966,7 @@ const PANEL_SCRIPT = String.raw`
       const selfText = '自身: ' + formatTokenUsageText(session.selfTokenUsage);
       const spawnedText = '派生 Ticket (' + ((session.ticketIds && session.ticketIds.length) || 0) + '): ' + formatCompactTokens(session.spawnedWorkerTokenUsage);
       const attrText = '归因小计: ' + prefix + formatCompactTokens(session.attributedTokenUsage);
+      const cleanTitle = String(session.title || '只读 Router 主会话').replace(/\s+/g, ' ').trim();
 
       const card = h('div', {
         className: 'router-card',
@@ -1826,24 +1977,36 @@ const PANEL_SCRIPT = String.raw`
         h('div', { className: 'pixel-frame sm' },
           h('div', { className: 'pixel-sprite sm' }, h('div', { className: 'pixel-art pixel-router' }))),
         h('div', { className: 'router-body' },
-          h('div', { className: 'row between' },
-            h('div', { className: 'row' },
-              h('span', { className: 'pulse-dot', 'data-tone': isActive ? 'ok' : 'idle', 'data-pulse': isActive ? 'true' : 'false' }),
-              h('strong', { text: shortId || '-' }),
-              h('span', { className: 'badge', 'data-status': isActive ? 'running' : 'paused', text: session.status }),
-              h('span', { className: 'badge', text: session.surface }),
-              h('span', {
-                className: noWs ? 'badge nows' : 'badge',
-                title: noWs ? NO_WORKSPACE_LABEL : session.workspace,
-                text: formatWorkspaceLabel(session.workspace)
-              })),
-            h('span', { className: 'ticket-title', text: session.title || '只读 Router 主会话' })))),
+          h('div', { className: 'row' },
+            h('span', { className: 'pulse-dot', 'data-tone': isActive ? 'ok' : 'idle', 'data-pulse': isActive ? 'true' : 'false' }),
+            h('strong', { text: shortId || '-' }),
+            h('span', { className: 'badge', 'data-status': isActive ? 'running' : 'paused', text: isActive ? '活跃' : '空闲' }),
+            h('span', { className: 'badge', text: session.surface }),
+            h('span', {
+              className: noWs ? 'badge nows' : 'badge',
+              title: noWs ? NO_WORKSPACE_LABEL : session.workspace,
+              text: formatWorkspaceLabel(session.workspace)
+            })),
+          h('div', { className: 'router-title', text: cleanTitle }))),
       h('div', { className: 'router-ledger', 'data-role': 'router-token-usage' },
         h('span', { className: 'ledger-cell', text: selfText }),
         h('span', { className: 'ledger-cell', text: spawnedText }),
         h('span', { className: 'ledger-cell', text: attrText })));
       box.append(card);
     });
+    if (shouldFold) {
+      if (!state.showIdleSessions && hiddenCount > 0) {
+        box.append(button('展开其余 ' + hiddenCount + ' 条历史空闲会话', 'toggle-idle-sessions', function () {
+          state.showIdleSessions = true;
+          render();
+        }, { className: 'compact ghost', 'data-action': 'toggle-idle-sessions' }));
+      } else if (state.showIdleSessions) {
+        box.append(button('收起历史空闲会话', 'toggle-idle-sessions', function () {
+          state.showIdleSessions = false;
+          render();
+        }, { className: 'compact ghost', 'data-action': 'toggle-idle-sessions' }));
+      }
+    }
     return box;
   }
 
@@ -1870,7 +2033,7 @@ const PANEL_SCRIPT = String.raw`
           h('span', { className: 'topo-node-sub', text: state.error ? '异常' : '在线' })),
         h('div', { className: 'topo-link', 'data-flowing': link2Active ? 'true' : 'false' }),
         h('div', { className: 'topo-node', 'data-node': 'pools', 'data-active': m.usedSlots > 0 ? 'true' : 'false' },
-          h('span', { className: 'topo-node-name', text: '3 Pools' }),
+          h('span', { className: 'topo-node-name', text: m.pools.length + ' Pools' }),
           h('span', { className: 'topo-node-sub', text: m.usedSlots + '/' + m.totalSlots + ' 槽位' })),
         h('div', { className: 'topo-link', 'data-flowing': link3Active ? 'true' : 'false' }),
         h('div', { className: 'topo-node', 'data-node': 'outbox', 'data-active': receipts.length > 0 ? 'true' : 'false' },
@@ -1910,7 +2073,7 @@ const PANEL_SCRIPT = String.raw`
         h('div', { className: 'empty-desc', text: emptyDesc }),
         h('div', { className: 'takeover-box' }, h('code', { text: 'super-agent on   # 或 super-agent submit --workspace <项目目录> --message "你的工单要求"' }))));
     } else {
-      tickets.forEach(function (ticket) { ticketBox.append(renderTicket(ticket)); });
+      sortTicketsForDisplay(tickets).forEach(function (ticket) { ticketBox.append(renderTicket(ticket)); });
     }
 
     return h('div', {
@@ -1920,19 +2083,23 @@ const PANEL_SCRIPT = String.raw`
     }, renderFilters(data), attentionBox, ticketBox);
   }
 
-  function renderOutboxTab(m, receipts) {
+  function renderOutboxTab(m, receipts, ticketTitleById) {
     const receiptBox = h('section', { className: 'section', 'data-role': 'outbox' },
       h('div', { className: 'section-head' },
         h('h2', { text: 'Outbox 回投' }, h('span', { className: 'count-pill', text: String(receipts.length) }))));
     if (receipts.length === 0) {
       receiptBox.append(h('div', { className: 'inline-hint', text: '暂无回执记录' }));
     } else {
-      receipts.slice(-8).forEach(function (item) {
+      receipts.slice(-12).reverse().forEach(function (item) {
+        const displayTitle = (item.ticketId && ticketTitleById && ticketTitleById[item.ticketId])
+          ? ticketTitleById[item.ticketId]
+          : (item.ticketId || '-');
         receiptBox.append(h('div', { className: 'receipt', 'data-outbox-status': item.status },
-          h('span', { className: 'badge', 'data-status': item.status, text: item.status }),
-          h('strong', { text: item.ticketId || '-' }),
-          h('span', { className: 'badge', text: item.kind }),
-          h('span', { text: item.text })));
+          h('div', { className: 'receipt-head' },
+            h('span', { className: 'badge', 'data-status': item.status, text: formatOutboxStatusLabel(item.status) }),
+            h('strong', { text: displayTitle }),
+            h('span', { className: 'badge', text: formatOutboxKindLabel(item.kind) })),
+          h('div', { className: 'receipt-body', text: stripMachinePrefix(item.text) })));
       });
     }
     return h('div', {
@@ -1956,7 +2123,11 @@ const PANEL_SCRIPT = String.raw`
 
     const tickets = data.tickets || [];
     const visibleIds = {};
-    tickets.forEach(function (ticket) { visibleIds[ticket.id] = true; });
+    const ticketTitleById = {};
+    tickets.forEach(function (ticket) {
+      visibleIds[ticket.id] = true;
+      if (ticket.title) ticketTitleById[ticket.id] = ticket.title;
+    });
     const attentions = (data.attentions || []).filter(function (item) { return visibleIds[item.ticketId]; });
     let hasNewAttention = false;
     attentions.forEach(function (item) {
@@ -1998,7 +2169,7 @@ const PANEL_SCRIPT = String.raw`
       'data-tab-hidden': state.tab === 'sessions' ? 'false' : 'true'
     }, renderRouterSessions(data, metrics));
 
-    const outboxPanel = renderOutboxTab(metrics, receipts);
+    const outboxPanel = renderOutboxTab(metrics, receipts, ticketTitleById);
 
     domRefs.tabPanels = {
       overview: overviewPanel,
