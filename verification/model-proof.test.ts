@@ -14,10 +14,16 @@ import {
   evaluateCompletionModelProof,
   type AgyModelRpcPort,
 } from '../src/model-proof.ts'
-import { ensureIsolatedAgyGeminiDir, resolvePaths, syncIsolatedAgyOrchestratorSettings } from '../src/paths.ts'
+import {
+  ensureIsolatedAgyGeminiDir,
+  ensureIsolatedAgyWorkerGeminiDir,
+  resolvePaths,
+  syncIsolatedAgyOrchestratorSettings,
+} from '../src/paths.ts'
 import {
   loadHostRoutingSettings,
   readAgyAppOrchestratorSettings,
+  readAgyCliOrchestratorSettings,
   resolveOrchestratorSnapshot,
 } from '../src/settings.ts'
 
@@ -380,10 +386,10 @@ test('settings & domain: Orchestrator 配置校验、AGY App config.json 跟随�
     }), 'utf8')
     const defaultSnap = readAgyAppOrchestratorSettings({ configPath: appConfigPath, model: 'gemini-pro-orchestrator-neon' })
     assert.equal(defaultSnap.source, 'agy-app')
-    assert.equal(defaultSnap.planner, 'gemini-4-neon-high')
-    assert.equal(defaultSnap.executor, 'gemini-helium-high')
-    assert.equal(defaultSnap.plannerSource, 'agy-app-default')
-    assert.equal(defaultSnap.executorSource, 'agy-app-default')
+    assert.equal(defaultSnap.planner, null)
+    assert.equal(defaultSnap.executor, null)
+    assert.equal(defaultSnap.plannerSource, 'agy-app-unspecified')
+    assert.equal(defaultSnap.executorSource, 'agy-app-unspecified')
 
     writeFileSync(appConfigPath, JSON.stringify({
       userSettings: {
@@ -474,11 +480,19 @@ test('settings & domain: Orchestrator 配置校验、AGY App config.json 跟随�
       orchestrator?: { planner?: string; executor?: string }
     }
     assert.deepEqual(isolatedCliCfg.orchestrator, { planner: 'gemini-4-carbon-high', executor: 'gemini-4-neon-medium' })
-    const isolatedAppCfg = JSON.parse(readFileSync(join(geminiDir, 'config', 'config.json'), 'utf8')) as {
+    const isolatedAppCfgPath = join(geminiDir, 'config', 'config.json')
+    writeFileSync(isolatedAppCfgPath, JSON.stringify({
+      userSettings: {
+        orchestratorModel: 'gemini-4-carbon-high',
+        orchestratorExecutorModel: 'gemini-4-neon-medium',
+      },
+    }), 'utf8')
+    syncIsolatedAgyOrchestratorSettings(geminiDir, customSnap)
+    const isolatedAppCfg = JSON.parse(readFileSync(isolatedAppCfgPath, 'utf8')) as {
       userSettings?: { orchestratorModel?: string; orchestratorExecutorModel?: string }
     }
-    assert.equal(isolatedAppCfg.userSettings?.orchestratorModel, 'gemini-4-carbon-high')
-    assert.equal(isolatedAppCfg.userSettings?.orchestratorExecutorModel, 'gemini-4-neon-medium')
+    assert.equal(isolatedAppCfg.userSettings?.orchestratorModel, 'MODEL_UNSPECIFIED')
+    assert.equal(isolatedAppCfg.userSettings?.orchestratorExecutorModel, 'MODEL_UNSPECIFIED')
 
     const capturedModels: RoleModel[] = []
     const baseAdapter = new InMemoryExecutorAdapter()
@@ -555,6 +569,147 @@ test('settings & domain: Orchestrator 配置校验、AGY App config.json 跟随�
     } finally {
       domain.close()
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('P0-1/P0-2/P0-3: 隔离 Worker 目录防覆盖、failed 配置阻断启动与 Orchestrator 子模型证明', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sa-p0123-'))
+  try {
+    const dirA = ensureIsolatedAgyWorkerGeminiDir(dir, 'asg-a', 1, {
+      source: 'explicit',
+      planner: 'gemini-4-neon-high',
+      executor: 'gemini-helium-high',
+      plannerSource: 'explicit',
+      executorSource: 'explicit',
+    })
+    const dirB = ensureIsolatedAgyWorkerGeminiDir(dir, 'asg-b', 1, {
+      source: 'explicit',
+      planner: 'gemini-4-carbon-low',
+      executor: 'gemini-helium-low',
+      plannerSource: 'explicit',
+      executorSource: 'explicit',
+    })
+    assert.notEqual(dirA, dirB)
+    const cfgA = JSON.parse(readFileSync(join(dirA, 'antigravity-cli', 'settings.json'), 'utf8')) as { orchestrator?: { executor?: string } }
+    const cfgB = JSON.parse(readFileSync(join(dirB, 'antigravity-cli', 'settings.json'), 'utf8')) as { orchestrator?: { executor?: string } }
+    assert.equal(cfgA.orchestrator?.executor, 'gemini-helium-high')
+    assert.equal(cfgB.orchestrator?.executor, 'gemini-helium-low')
+
+    const cliCfgPath = join(dir, 'cli-settings.json')
+    writeFileSync(cliCfgPath, JSON.stringify({
+      orchestrator: { planner: 'gemini-4-neon-high', executor: 'gemini-helium-high' },
+    }), 'utf8')
+    const cliSnap = readAgyCliOrchestratorSettings({ settingsPath: cliCfgPath })
+    assert.equal(cliSnap.source, 'agy-cli')
+    assert.equal(cliSnap.planner, 'gemini-4-neon-high')
+    assert.equal(cliSnap.executor, 'gemini-helium-high')
+    assert.equal(cliSnap.plannerSource, 'agy-cli-setting')
+
+    const paths = resolvePaths({ homeDir: join(dir, 'blocked-home') })
+    const missingAppCfg = join(dir, 'missing-config.json')
+    const settings: HostRoutingSettings = {
+      ...DEFAULT_HOST_ROUTING_SETTINGS,
+      pools: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
+        'agy-cli': {
+          ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'],
+          roles: {
+            ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'].roles,
+            worker: { model: 'gemini-pro-orchestrator-neon', orchestrator: { source: 'agy-app' } },
+          },
+        },
+      },
+    }
+    const domain = new Domain({ dbPath: paths.dbPath, settings, agyAppConfigPath: missingAppCfg })
+    try {
+      const [blockedTicket] = domain.submit({
+        opId: 'orch-fail-block-1',
+        workspace: dir,
+        message: '配置缺失阻断启动',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-fail' },
+        tasks: [{ title: '阻断任务', instructions: '运行', mode: 'live_read', role: 'worker', targetPool: 'agy-cli' }],
+      })
+      const handle = domain.beginLaunch(blockedTicket!.id)
+      assert.equal(handle, null)
+      const after = domain.get(blockedTicket!.id)!
+      assert.equal(after.status, 'paused')
+      assert.match(after.waitReason ?? '', /配置读取失败/)
+    } finally {
+      domain.close()
+    }
+
+    const orchModelsObj = {
+      availableModels: [
+        { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+        { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
+      ],
+    }
+    const concreteExec = evaluateAgyRuntimeEvidence({
+      transcript: {
+        transcriptPath: '/tmp/orch-concrete-exec.jsonl',
+        plannerStepCount: 2,
+        models: ['gemini-pro-orchestrator-neon', 'gemini-helium-high'],
+        latestModel: 'gemini-helium-high',
+        latestAt: '2026-12-22T09:20:00Z',
+      },
+      requestedModel: 'gemini-pro-orchestrator-neon',
+      orchestratorConfig: {
+        source: 'explicit',
+        planner: 'gemini-4-neon-high',
+        executor: 'gemini-helium-high',
+        plannerSource: 'explicit',
+        executorSource: 'explicit',
+      },
+      modelsObj: orchModelsObj,
+    })
+    assert.equal(concreteExec.ok, true)
+    assert.equal(concreteExec.orchestratorProof?.executor.status, 'confirmed')
+    assert.equal(concreteExec.orchestratorProof?.executor.actual, 'gemini-helium-high')
+
+    const familyConflict = evaluateAgyRuntimeEvidence({
+      transcript: {
+        transcriptPath: '/tmp/orch-family-conflict.jsonl',
+        plannerStepCount: 1,
+        models: ['gemini-pro-orchestrator-neon'],
+        latestModel: 'gemini-pro-orchestrator-neon',
+        latestAt: '2026-12-22T09:21:00Z',
+      },
+      requestedModel: 'gemini-pro-orchestrator-neon',
+      orchestratorConfig: {
+        source: 'explicit',
+        planner: 'gemini-4-carbon-low',
+        executor: 'gemini-helium-high',
+        plannerSource: 'explicit',
+        executorSource: 'explicit',
+      },
+      modelsObj: orchModelsObj,
+    })
+    assert.equal(familyConflict.ok, false)
+    assert.equal(familyConflict.mismatch, true)
+    assert.equal(familyConflict.orchestratorProof?.planner.status, 'mismatch')
+
+    const outerOnly = evaluateAgyRuntimeEvidence({
+      transcript: {
+        transcriptPath: '/tmp/orch-outer-only.jsonl',
+        plannerStepCount: 1,
+        models: ['gemini-pro-orchestrator-neon'],
+        latestModel: 'gemini-pro-orchestrator-neon',
+        latestAt: '2026-12-22T09:22:00Z',
+      },
+      requestedModel: 'gemini-pro-orchestrator-neon',
+      orchestratorConfig: {
+        source: 'explicit',
+        planner: 'gemini-4-neon-high',
+        executor: 'gemini-helium-high',
+        plannerSource: 'explicit',
+        executorSource: 'explicit',
+      },
+      modelsObj: orchModelsObj,
+    })
+    assert.equal(outerOnly.ok, true)
+    assert.equal(outerOnly.orchestratorProof?.planner.status, 'outer_only')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

@@ -626,6 +626,66 @@ test('agy-app-approval: 真实面板选项按钮回调按审批/问题区分映�
       assert.equal(qNegCall?.args.reply, '不批准')
       assert.equal('allow' in (qNegCall?.args ?? {}), false)
       assert.equal(coord.domain.store.getAttention(attQNeg.id)?.status, 'resolved')
+
+      const attNegFp = coord.domain.raiseAttention({
+        id: ticket.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: 'approval',
+        prompt: '允许覆盖测试文件？',
+        options: ['allow_once', 'reject_once'],
+      })
+      const fpDeny = await coord.residentRouter.handleTurn({
+        surface: 'agy-app',
+        clientSessionId: 'win-opt-1',
+        workspace: repoDir,
+        text: '不批准。',
+        triggerId: 'trg-fp-deny-zh',
+      })
+      assert.equal(fpDeny.route, 'fast_path')
+      const resolvedNeg = coord.domain.store.getAttention(attNegFp.id)
+      assert.equal(resolvedNeg?.status, 'resolved')
+      assert.equal((resolvedNeg?.response as { allow?: boolean } | null)?.allow, false)
+
+      const attRejectFp = coord.domain.raiseAttention({
+        id: ticket.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: 'approval',
+        prompt: '允许再次执行？',
+        options: ['allow_once', 'reject_once'],
+      })
+      const fpRejectOnce = await coord.residentRouter.handleTurn({
+        surface: 'agy-app',
+        clientSessionId: 'win-opt-1',
+        workspace: repoDir,
+        text: 'reject_once。',
+        triggerId: 'trg-fp-reject-once',
+      })
+      assert.equal(fpRejectOnce.route, 'fast_path')
+      const resolvedRejectOnce = coord.domain.store.getAttention(attRejectFp.id)
+      assert.equal(resolvedRejectOnce?.status, 'resolved')
+      assert.equal((resolvedRejectOnce?.response as { allow?: boolean } | null)?.allow, false)
+
+      const attReplyCard = coord.domain.raiseAttention({
+        id: ticket.id,
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        kind: 'approval',
+        prompt: '审批回复分类？',
+        options: ['allow_once', 'reject_once'],
+      })
+      const vmReply = await mountPanelVm(coord, headers)
+      const card = vmReply.root.findAll(el => el.getAttribute('data-attention-id') === attReplyCard.id)[0]!
+      const input = card.findAll(el => el.getAttribute('data-role') === 'attention-reply')[0]!
+      input.value = '不批准。'
+      const replyBtn = card.findAll(el => el.getAttribute('data-action') === 'reply')[0]!
+      replyBtn.click()
+      await vmReply.settle()
+      const replyCall = vmReply.recordedCalls.find(c => c.name === 'sa_resolve_attention')
+      assert.equal(replyCall?.args.allow, false)
+      assert.equal(replyCall?.args.reply, '不批准。')
+      assert.equal((coord.domain.store.getAttention(attReplyCard.id)?.response as { allow?: boolean } | null)?.allow, false)
     } finally {
       await coord.stop()
     }

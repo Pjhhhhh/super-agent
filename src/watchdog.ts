@@ -647,7 +647,12 @@ export class Watchdog {
       }
     }
 
-    const lastActivity = latestActivityMs(row, handle)
+    const adapterForMtime = this.adapters[handle.adapter] as TranscriptMtimeProvider | undefined
+    const rawMtime = adapterForMtime && typeof adapterForMtime.getTranscriptMtimeMs === 'function'
+      ? adapterForMtime.getTranscriptMtimeMs(handle.hostSessionId)
+      : null
+    const transcriptMtimeMs = typeof rawMtime === 'number' && Number.isFinite(rawMtime) ? rawMtime : null
+    const lastActivity = Math.max(latestActivityMs(row, handle) ?? 0, transcriptMtimeMs ?? 0) || null
     if (lastActivity !== null && (wallMs - lastActivity) >= this.hardTimeoutMs) {
       return {
         anomaly: 'hard_timeout',

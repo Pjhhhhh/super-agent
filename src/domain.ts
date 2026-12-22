@@ -1,6 +1,7 @@
 /** @author Pjh */
 import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
 import { type AllocatedWorktree, type TrialBase, type WorktreeCleanupResult, type WorkspaceManager } from './workspace-manager.ts'
 import { resolve } from 'node:path'
@@ -115,6 +116,7 @@ import {
 } from './model-evidence.ts'
 import { evaluateCompletionModelProof, type AssignmentModelRecord } from './model-proof.ts'
 import { selectRoleModel } from './model-router.ts'
+import { extractLatestReportDraftFromTranscript } from './adapters/agy-cli.ts'
 import { resolveOrchestratorSnapshot } from './settings.ts'
 import { classifyApprovalOptionIntent } from './workspace-guard.ts'
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
@@ -410,6 +412,8 @@ export interface DomainOptions {
   readonly maxGateRetries?: number
   readonly rateLimitBackoffMs?: number
   readonly agyAppConfigPath?: string
+  readonly agyCliSettingsPath?: string
+  readonly agyBrainDirs?: readonly string[]
   readonly rateLimitEvidence?: RateLimitEvidenceProvider
   readonly onLaunchPrepared?: (ctx: LaunchContext) => void
   readonly onWorkerHandleSaved?: (handle: WorkerHandle) => void
@@ -509,6 +513,8 @@ export class Domain {
   private readonly maxGateRetries: number
   private readonly rateLimitBackoffMs: number
   private readonly agyAppConfigPath?: string
+  private readonly agyCliSettingsPath?: string
+  private readonly agyBrainDirs?: readonly string[]
   private onLaunchPrepared?: (ctx: LaunchContext) => void
   private onWorkerHandleSaved?: (handle: WorkerHandle) => void
   private onGenerationEnded?: (assignmentId: string, generation: number) => void
@@ -571,6 +577,8 @@ export class Domain {
     this.maxGateRetries = options.maxGateRetries ?? 1
     this.rateLimitBackoffMs = options.rateLimitBackoffMs ?? 15_000
     this.agyAppConfigPath = options.agyAppConfigPath
+    this.agyCliSettingsPath = options.agyCliSettingsPath
+    this.agyBrainDirs = options.agyBrainDirs
     this.rateLimitEvidence = options.rateLimitEvidence
     this.onLaunchPrepared = options.onLaunchPrepared
     this.onWorkerHandleSaved = options.onWorkerHandleSaved
@@ -2812,6 +2820,34 @@ export class Domain {
         '请基于既有进展与工作区现状继续完成任务，避免重复已验证完成的工作。',
       ].join('\n'))
     }
+    if (row.activeGeneration > 0) {
+      const priorHandles = this.store.listWorkerHandlesByTicket(row.id)
+      const progressLines: string[] = []
+      for (const h of priorHandles.slice(-2)) {
+        const repIds = this.listAssignmentReportIds(h.assignmentId)
+        for (const repId of repIds.slice(-3)) {
+          const rep = this.getReport(repId)
+          if (rep && rep.summary.trim()) {
+            progressLines.push(`- gen=${h.generation} (${rep.state}): ${bounded(rep.summary.trim(), 500)}`)
+          }
+        }
+      }
+      const draftDoc = this.store.getDoc<{ summary?: string; deniedReason?: string | null; generation?: number }>('report_draft', row.id)
+      const handoffLines = [
+        `前代执行代次: gen=${row.activeGeneration}`,
+        ...(row.waitReason ? [`上一代中断/失败原因: ${bounded(row.waitReason, 500)}`] : []),
+        ...progressLines.slice(-4),
+        ...(draftDoc?.summary ? [`已保留的报告草稿(gen=${draftDoc.generation ?? row.activeGeneration}): ${bounded(draftDoc.summary, 800)}`] : []),
+        ...(draftDoc?.deniedReason ? [`草稿提交被拒原因: ${bounded(draftDoc.deniedReason, 300)}`] : []),
+      ]
+      if (handoffLines.length > 1) {
+        parts.push([
+          '[前代交接摘要]',
+          ...handoffLines,
+          '请基于既有进展与工作区现状继续完成，避免重复已完成工作。',
+        ].join('\n'))
+      }
+    }
     return scanAndRedactSecrets(parts.join('\n\n')).redacted
   }
 
@@ -2880,6 +2916,37 @@ export class Domain {
       if (!assignment || assignment.state !== 'pending' || !this.store.hasEffect('launch', assignment.id)) {
         return null
       }
+      const { model, provider, reasoningEffort } = roleModel
+      assertModelAndEffortConsistent(model, reasoningEffort)
+      const orchestratorSnapshot = row.role !== 'router'
+        && row.role !== 'watchdog'
+        && isAgyOrchestratorModel(model)
+        && roleModel.orchestrator
+        ? resolveOrchestratorSnapshot(roleModel, {
+            agyAppConfigPath: this.agyAppConfigPath,
+            agyCliSettingsPath: this.agyCliSettingsPath,
+          })
+        : null
+      if (orchestratorSnapshot?.failed) {
+        const failReason = `Orchestrator 模型配置读取失败，已阻止静默启动: ${orchestratorSnapshot.warning ?? '未知配置错误'}`
+        const atBlocked = this.now()
+        this.store.updateTicketIndex({
+          ...row,
+          status: 'paused',
+          waitReason: failReason,
+          updatedAt: atBlocked,
+        })
+        if (core.channels[0]) {
+          this.store.enqueueOutbox({
+            id: key('orch-config-failed', row.id, assignment.id, String(row.activeGeneration + 1)),
+            channel: core.channels[0],
+            kind: 'notice',
+            ticketId: row.id,
+            text: `${row.title ? `「${row.title}」` : row.id} ${failReason}`,
+          }, true)
+        }
+        return null
+      }
       const generation = row.activeGeneration + 1
       if (meta.reviewTargetTicketId) {
         this.refreshReviewerLaunchBinding(row, meta.reviewTargetTicketId, assignment.id, generation)
@@ -2935,14 +3002,6 @@ export class Domain {
         ...(meta.allowSubagents === true ? { allowSubagents: true } : {}),
       }
       this.store.saveDoc('launch_version', launchAttemptId, row.requirementsVersion)
-      const { model, provider, reasoningEffort } = roleModel
-      assertModelAndEffortConsistent(model, reasoningEffort)
-      const orchestratorSnapshot = row.role !== 'router'
-        && row.role !== 'watchdog'
-        && isAgyOrchestratorModel(model)
-        && roleModel.orchestrator
-        ? resolveOrchestratorSnapshot(roleModel, { agyAppConfigPath: this.agyAppConfigPath })
-        : null
       const dispatchRoleModel: RoleModel = orchestratorSnapshot
         ? { ...roleModel, resolvedOrchestrator: orchestratorSnapshot }
         : roleModel
@@ -6350,11 +6409,38 @@ export class Domain {
         this.store.saveDoc('assignment_model', modelKey, proof.nextModelMeta)
       }
       if (!proof.ok) {
+        let failureReason = proof.failReason ?? `model_unconfirmed: 缺少本次执行的实际推理证据`
+        if (handle.adapter === 'agy-cli') {
+          const brainDirs = this.agyBrainDirs && this.agyBrainDirs.length > 0
+            ? this.agyBrainDirs
+            : [
+                join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
+                join(homedir(), '.gemini', 'antigravity', 'brain'),
+              ]
+          const draft = extractLatestReportDraftFromTranscript(brainDirs, handle.hostSessionId)
+          if (draft) {
+            this.store.saveDoc('report_draft', stillVerifying.id, {
+              ...draft,
+              assignmentId: handle.assignmentId,
+              generation: handle.generation,
+              hostSessionId: handle.hostSessionId,
+              savedAt: this.now(),
+            })
+            const parts: string[] = []
+            if (draft.deniedReason) {
+              parts.push(`报告草稿提交曾被拒(${bounded(draft.deniedReason, 180)})`)
+            }
+            parts.push(failureReason)
+            parts.push(`已保留报告草稿，可通过 sa_read ticket:${stillVerifying.id} 查阅`)
+            failureReason = parts.join('；')
+          }
+        }
         return this.fail(
           stillVerifying.id,
-          proof.failReason ?? `model_unconfirmed: 缺少本次执行的实际推理证据`,
+          failureReason,
           handle.assignmentId,
           handle.generation,
+          { confirmedQuiescent: true },
         )
       }
     }
@@ -6619,7 +6705,25 @@ export class Domain {
       }
       const mergedEvidence = [...evidence, ...(gate.evidence ?? [])]
       const tree = this.store.getDoc<AllocatedWorktree>('worktree', fresh.id)
-      const finalSummary = [report.summary, gate.summary, tree ? '工作树 ' + tree.worktreePath + ' 分支 ' + tree.branchName : ''].filter(Boolean).join('\n')
+      let localDeliveryLine = ''
+      if (tree && this.workspaces && fresh.gitDeliveryMode === 'local_only' && fresh.accessMode === 'write' && report.accepted && gate.passed && !trial) {
+        const hasOtherMainLease = this.store.listLeases().some(l => l.ticketId !== fresh.id && l.workspaceDir === fresh.workspaceDir)
+        if (!hasOtherMainLease) {
+          const ff = this.workspaces.tryFastForwardLocalOnly(fresh.workspaceDir, tree)
+          localDeliveryLine = ff.merged
+            ? ff.reason
+            : `${ff.reason}${ff.hintCommand ? `（可手动执行: ${ff.hintCommand}）` : ''}`
+        } else {
+          const wtCommit = this.workspaces.currentCommit(tree.worktreePath)
+          localDeliveryLine = `主工作区当前被其他工单占用，已保留分支 ${tree.branchName}${wtCommit ? ` (${wtCommit.slice(0, 12)})` : ''}（可手动执行: git merge ${tree.branchName}）`
+        }
+      }
+      const finalSummary = [
+        report.summary,
+        gate.summary,
+        tree ? '工作树 ' + tree.worktreePath + ' 分支 ' + tree.branchName : '',
+        localDeliveryLine,
+      ].filter(Boolean).join('\n')
       const reportId = key(
         'report',
         currentHandle.assignmentId,
@@ -7081,14 +7185,20 @@ export class Domain {
     return this.verifyAndComplete(id, report, adapters)
   }
 
-  fail(id: string, reason: string, assignmentId: string, generation: number): TicketView {
+  fail(
+    id: string,
+    reason: string,
+    assignmentId: string,
+    generation: number,
+    opts?: { readonly confirmedQuiescent?: boolean },
+  ): TicketView {
     return this.store.atomic(() => {
       const row = this.requireTicket(id)
       const handle = this.activeHandle(row)
       if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused') return this.view(row)
       if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
       if (row.stopTarget || row.status === 'needs_reconcile' || this.isMigrationFrozen(row.id)) return this.view(row)
-      if (row.accessMode !== 'live_read') return this.needsReconcile(row.id,reason,assignmentId,generation)
+      if (row.accessMode !== 'live_read') return this.needsReconcile(row.id, reason, assignmentId, generation, opts)
       this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', reason)
       this.finishAssessment(row, '')
       this.store.releaseLease(row.id, assignmentId)
@@ -7114,7 +7224,13 @@ export class Domain {
     })
   }
 
-  needsReconcile(id: string, reason: string, assignmentId: string, generation: number): TicketView {
+  needsReconcile(
+    id: string,
+    reason: string,
+    assignmentId: string,
+    generation: number,
+    opts?: { readonly confirmedQuiescent?: boolean },
+  ): TicketView {
     return this.store.atomic(() => {
       const row = this.requireTicket(id)
       const handle = this.store.getWorkerHandle(row.activeAssignmentId)
@@ -7122,7 +7238,28 @@ export class Domain {
       if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
       this.withdrawAttention(row)
       if (row.accessMode === 'write') {
-        this.store.markLeaseDirty(row.id, assignmentId, generation, true)
+        let treatAsDirty = true
+        const canTrustClean = opts?.confirmedQuiescent === true
+          || handle.status === 'stopped'
+          || handle.status === 'completed'
+          || handle.status === 'failed'
+          || handle.status === 'interrupted'
+        if (canTrustClean && this.workspaces && !isNoWorkspace(handle.workspaceDir)) {
+          try {
+            const tree = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
+            const status = this.workspaces.inspectWorktreeStatus(handle.workspaceDir)
+            const headCommit = this.workspaces.currentCommit(handle.workspaceDir)
+            const baseCommit = tree?.baseCommit ?? this.store.getDoc<string>('launch_base_commit', handle.launchAttemptId)
+            if (!status.dirty && baseCommit && headCommit === baseCommit) {
+              treatAsDirty = false
+            }
+          } catch {}
+        }
+        if (treatAsDirty) {
+          this.store.markLeaseDirty(row.id, assignmentId, generation, true)
+        } else {
+          this.store.releaseLease(row.id, assignmentId)
+        }
       }
       this.onGenerationEnded?.(assignmentId, generation)
       this.store.updateTicketIndex({
@@ -7898,6 +8035,10 @@ export class Domain {
         }
       }
       if (tree) this.store.saveDoc('worktree', row.id, tree)
+      const launchBaseCommit = tree?.baseCommit ?? manager.currentCommit(workspaceDir)
+      if (launchBaseCommit) {
+        this.store.saveDoc('launch_base_commit', ctx.launchAttemptId, launchBaseCommit)
+      }
       this.store.updateTicketIndex({
         ...current,
         repoCommonDir,
@@ -8505,8 +8646,28 @@ export class Domain {
     const { instructions, ...summary } = this.view(row)
     const handles = this.store.listWorkerHandlesByTicket(row.id)
     const attentions = this.store.listAttentions(row.id)
+    const reportDraft = this.store.getDoc<{
+      summary?: string
+      accepted?: boolean
+      deniedReason?: string | null
+      assignmentId?: string
+      generation?: number
+      hostSessionId?: string
+      savedAt?: string
+    }>('report_draft', row.id)
     return [
       { kind: 'ticket', ...summary, instructions: bounded(instructions) },
+      ...(reportDraft?.summary ? [{
+        kind: 'report_draft',
+        ref: `report-draft:${row.id}`,
+        assignmentId: reportDraft.assignmentId ?? null,
+        generation: reportDraft.generation ?? null,
+        hostSessionId: reportDraft.hostSessionId ?? null,
+        accepted: reportDraft.accepted !== false,
+        deniedReason: reportDraft.deniedReason ?? null,
+        summary: bounded(reportDraft.summary, 4000),
+        savedAt: reportDraft.savedAt ?? null,
+      }] : []),
       ...row.dependencies.map(dependency => ({ kind: 'dependency', ref: ticketRef(dependency) })),
       ...this.resolveRequirementsWithText(row.id).map(({ triggerId, text, version, mode }) => ({
         kind: 'requirements',

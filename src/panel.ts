@@ -833,6 +833,8 @@ const PANEL_SCRIPT = String.raw`
     seenAttentionIds: {},
     focusAttentionId: '',
     resolvingIds: {},
+    attentionDrafts: {},
+    attentionHints: {},
     data: null,
     details: {},
     error: '',
@@ -868,7 +870,9 @@ const PANEL_SCRIPT = String.raw`
 
   function takeoverCommand(poolKey, threadId) {
     if (!threadId || UNSAFE_ID.test(threadId) || threadId.indexOf(String.fromCharCode(96)) !== -1) return null;
-    return poolKey === 'codex-cli' ? 'codex resume ' + threadId : 'agy --conversation ' + threadId;
+    if (poolKey === 'codex-cli') return 'codex resume ' + threadId;
+    if (poolKey === 'agy-cli') return 'super-agent takeover ' + threadId;
+    return 'agy --conversation ' + threadId;
   }
 
   function stripMachinePrefix(text) {
@@ -1204,6 +1208,8 @@ const PANEL_SCRIPT = String.raw`
     return callTool(name, payload).then(function () {
       if (attId) {
         delete state.resolvingIds[attId];
+        delete state.attentionDrafts[attId];
+        delete state.attentionHints[attId];
         if (state.focusAttentionId === attId) state.focusAttentionId = '';
       }
       return refresh(false, true);
@@ -1395,8 +1401,7 @@ const PANEL_SCRIPT = String.raw`
     const toggleBtn = button(toggleActionLabel, 'toggle-default-policy', function () {
       mutate('sa_policy', {
         action: 'set',
-        defaultMode: isDefaultAuto ? 'passthrough' : 'auto-route',
-        resetSurfaces: true
+        defaultMode: isDefaultAuto ? 'passthrough' : 'auto-route'
       });
     }, { className: isDefaultAuto ? 'compact' : 'compact primary' });
 
@@ -1717,7 +1722,12 @@ const PANEL_SCRIPT = String.raw`
   }
 
   function buildAttentionActions(item, isAmbiguous, busy) {
-    const reply = h('input', { type: 'text', placeholder: '输入补充答复或审批备注…', 'data-role': 'attention-reply', disabled: busy });
+    const draft = state.attentionDrafts[item.id] || '';
+    const savedHint = state.attentionHints[item.id] || '';
+    const reply = h('input', { type: 'text', placeholder: '输入补充答复或审批备注…', 'data-role': 'attention-reply', value: draft, disabled: busy });
+    reply.addEventListener('input', function () {
+      state.attentionDrafts[item.id] = reply.value;
+    });
     if (item.kind === 'takeover_review_conflict') {
       return h('div', { className: 'row' },
         button('授权改派到新体系', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'reassign' }); }, { className: 'compact primary', disabled: busy }),
@@ -1727,29 +1737,36 @@ const PANEL_SCRIPT = String.raw`
     if (isAmbiguous) {
       const candidates = Array.isArray(item.ambiguousCandidates) && item.ambiguousCandidates.length > 0
         ? item.ambiguousCandidates
-        : [{ ticketId: item.ticketId, title: '' }];
+        : [{ ticketId: item.ticketId, title: '', surface: item.surface, clientSessionId: item.clientSessionId }];
+      const leadCand = candidates[0] || {};
       const row = h('div', { className: 'row', 'data-role': 'ambiguous-actions' });
       candidates.forEach(function (cand) {
         const label = '转入 ' + cand.ticketId + (cand.title ? ' · ' + cand.title : '');
+        const ownerPayload = {};
+        if (cand.surface) ownerPayload.surface = cand.surface;
+        if (cand.clientSessionId) ownerPayload.clientSessionId = cand.clientSessionId;
         row.append(button(label, 'route-candidate', function () {
-          mutate('sa_resolve_attention', { attentionId: item.id, allow: true, targetTicketId: cand.ticketId });
+          mutate('sa_resolve_attention', Object.assign({ attentionId: item.id, allow: true, targetTicketId: cand.ticketId }, ownerPayload));
         }, { className: 'compact primary', 'data-target-ticket': cand.ticketId, disabled: busy }));
       });
+      const fallbackOwner = {};
+      if (leadCand.surface) fallbackOwner.surface = leadCand.surface;
+      if (leadCand.clientSessionId) fallbackOwner.clientSessionId = leadCand.clientSessionId;
       row.append(
         button('暂不处理', 'defer', function () {
-          mutate('sa_resolve_attention', { attentionId: item.id, defer: true });
+          mutate('sa_resolve_attention', Object.assign({ attentionId: item.id, defer: true }, fallbackOwner));
         }, { className: 'compact', disabled: busy }),
         button('忽略事件', 'dismiss', function () {
-          mutate('sa_resolve_attention', { attentionId: item.id, allow: false });
+          mutate('sa_resolve_attention', Object.assign({ attentionId: item.id, allow: false }, fallbackOwner));
         }, { className: 'compact danger', disabled: busy })
       );
       return row;
     }
     const wrap = h('div', { className: 'section' });
-    const unknownHint = h('div', { className: 'inline-hint', 'data-role': 'approval-option-hint', hidden: true });
+    const unknownHint = h('div', { className: 'inline-hint', 'data-role': 'approval-option-hint', hidden: !savedHint, text: savedHint });
+    const isApproval = item.kind === 'approval';
     if (Array.isArray(item.options) && item.options.length > 0) {
       const pills = h('div', { className: 'option-pills', 'data-role': 'attention-options' });
-      const isApproval = item.kind === 'approval';
       item.options.forEach(function (opt) {
         const optText = String(opt);
         if (isApproval) {
@@ -1765,8 +1782,11 @@ const PANEL_SCRIPT = String.raw`
               return;
             }
             reply.value = optText;
+            const hintMsg = '选项「' + optText + '」含义未明确，请点击「允许」或「拒绝」确认';
+            state.attentionDrafts[item.id] = optText;
+            state.attentionHints[item.id] = hintMsg;
             unknownHint.hidden = false;
-            unknownHint.textContent = '选项「' + optText + '」含义未明确，请点击「允许」或「拒绝」确认';
+            unknownHint.textContent = hintMsg;
           }, {
             className: btnClass,
             'data-role': 'attention-option',
@@ -1787,15 +1807,38 @@ const PANEL_SCRIPT = String.raw`
         }
       });
       wrap.append(pills);
-      wrap.append(unknownHint);
     }
+    wrap.append(unknownHint);
     wrap.append(h('div', { className: 'row' },
-      button(busy ? '提交中…' : '允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary', disabled: busy }),
-      button('拒绝', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false }); }, { className: 'compact danger', disabled: busy }),
+      button(busy ? '提交中…' : '允许', 'allow', function () {
+        const note = reply.value.trim();
+        mutate('sa_resolve_attention', note ? { attentionId: item.id, allow: true, reply: note } : { attentionId: item.id, allow: true });
+      }, { className: 'compact primary', disabled: busy }),
+      button('拒绝', 'deny', function () {
+        const note = reply.value.trim();
+        mutate('sa_resolve_attention', note ? { attentionId: item.id, allow: false, reply: note } : { attentionId: item.id, allow: false });
+      }, { className: 'compact danger', disabled: busy }),
       reply,
       button('回复', 'reply', function () {
-        if (!reply.value) return;
-        mutate('sa_resolve_attention', { attentionId: item.id, reply: reply.value });
+        const text = reply.value.trim();
+        if (!text) return;
+        if (isApproval) {
+          const intent = classifyApprovalOption(text);
+          if (intent === 'allow') {
+            mutate('sa_resolve_attention', { attentionId: item.id, allow: true, reply: text });
+            return;
+          }
+          if (intent === 'deny') {
+            mutate('sa_resolve_attention', { attentionId: item.id, allow: false, reply: text });
+            return;
+          }
+          const hintMsg = '输入「' + text + '」含义未明确，请点击「允许」或「拒绝」确认';
+          state.attentionHints[item.id] = hintMsg;
+          unknownHint.hidden = false;
+          unknownHint.textContent = hintMsg;
+          return;
+        }
+        mutate('sa_resolve_attention', { attentionId: item.id, reply: text });
       }, { className: 'compact', disabled: busy })));
     return wrap;
   }
@@ -1865,10 +1908,14 @@ const PANEL_SCRIPT = String.raw`
     const allTickets = (state.data && Array.isArray(state.data.tickets)) ? state.data.tickets : [];
     const ticketById = {};
     allTickets.forEach(function (t) { if (t && t.id) ticketById[t.id] = t; });
+    const seenTicket = {};
     const advisories = (Array.isArray(diagnoses) ? diagnoses : []).filter(function (d) {
       if (!d || d.advisorySent !== true) return false;
       const ticket = ticketById[d.ticketId];
       if (ticket && isTicketTerminal(ticket.status)) return false;
+      if (ticket && typeof ticket.generation === 'number' && typeof d.generation === 'number' && d.generation < ticket.generation) return false;
+      if (d.ticketId && seenTicket[d.ticketId]) return false;
+      if (d.ticketId) seenTicket[d.ticketId] = true;
       return true;
     });
     if (advisories.length === 0) return null;
@@ -1917,13 +1964,18 @@ const PANEL_SCRIPT = String.raw`
       const orchProof = ticket.orchestratorProof || null;
       if (orchCfg || orchProof) {
         const mReq = ticket.requestedModel || 'default';
-        const srcLabel = (orchProof && orchProof.source === 'agy-app') || (orchCfg && orchCfg.source === 'agy-app')
-          ? 'AGY App'
-          : (orchProof && orchProof.source === 'explicit') || (orchCfg && orchCfg.source === 'explicit')
-            ? '独立配置'
-            : '默认';
+        const srcRaw = (orchProof && orchProof.source) || (orchCfg && orchCfg.source) || '';
+        const srcUnspecified = orchCfg && orchCfg.plannerSource === 'agy-app-unspecified' && orchCfg.executorSource === 'agy-app-unspecified';
+        const srcLabel = srcRaw === 'agy-app'
+          ? (srcUnspecified ? 'AGY App (宿主默认未指定)' : (orchCfg && orchCfg.failed ? 'AGY App (读取失败)' : 'AGY App'))
+          : srcRaw === 'agy-cli'
+            ? 'AGY CLI'
+            : srcRaw === 'explicit'
+              ? '独立配置'
+              : '默认';
         const roleStatusLabel = function (s) {
           if (s === 'confirmed') return '已确认';
+          if (s === 'outer_only') return '外层已确认(档位未单独实证)';
           if (s === 'not_invoked') return '本轮未调用';
           if (s === 'alias_only') return '仅宿主别名';
           if (s === 'mismatch') return '不匹配';

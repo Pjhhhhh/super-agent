@@ -41,7 +41,7 @@ import {
 } from '../model-proof.ts'
 import {
   ensureIsolatedAgyGeminiDir,
-  syncIsolatedAgyOrchestratorSettings,
+  ensureIsolatedAgyWorkerGeminiDir,
   type SuperAgentPaths,
 } from '../paths.ts'
 import {
@@ -150,6 +150,7 @@ interface ManagedAgyCliSession {
   modelEvidenceAt: string | null
   acpVersion: string | null
   modelEvidenceLogPath: string | null
+  isolatedGeminiDir: string | null
   orchestratorConfig: ResolvedOrchestratorSnapshot | null
   observedModelConfig: AgyObservedModelConfig | null
   archivedTurnUsage: TokenUsageSummary | null
@@ -287,6 +288,77 @@ function listPgidPids(pgid: number): number[] {
 }
 
 const UNSAFE_SESSION_ID_PATTERN = /[\s"'`$&|;<>\\\u0000-\u001f\u007f]/
+
+export interface ExtractedReportDraft {
+  readonly accepted: boolean
+  readonly summary: string
+  readonly evidence?: readonly unknown[]
+  readonly requirementsVersion?: number
+  readonly deniedReason?: string | null
+}
+
+export function extractLatestReportDraftFromTranscript(
+  brainDirs: readonly string[],
+  hostSessionId: string,
+): ExtractedReportDraft | null {
+  const sid = hostSessionId.trim()
+  if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
+    return null
+  }
+  for (const brainDir of brainDirs) {
+    const transcriptPath = join(brainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
+    if (!existsSync(transcriptPath)) continue
+    let raw: string
+    try {
+      raw = readFileSync(transcriptPath, 'utf8')
+    } catch {
+      continue
+    }
+    let lastDraft: ExtractedReportDraft | null = null
+    let lastDenied: string | null = null
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed || !trimmed.includes('sa_worker_report')) continue
+      let row: Record<string, unknown>
+      try {
+        row = asRecord(JSON.parse(trimmed))
+      } catch {
+        continue
+      }
+      const toolCalls = Array.isArray(row.tool_calls) ? row.tool_calls : []
+      for (const tc of toolCalls) {
+        const call = asRecord(tc)
+        const name = firstNonEmptyString(call.name, call.tool_name)
+        const args = asRecord(call.args ?? call.arguments ?? call.input)
+        const innerTool = firstNonEmptyString(args.ToolName, args.toolName, args.tool_name)
+        const isReportCall = name.includes('sa_worker_report') || innerTool === 'sa_worker_report'
+        if (!isReportCall) continue
+        const payload = innerTool === 'sa_worker_report' ? asRecord(args.Arguments ?? args.arguments) : args
+        const summary = typeof payload.summary === 'string' ? payload.summary.trim() : ''
+        if (!summary) continue
+        const accepted = payload.accepted !== false
+        const evidence = Array.isArray(payload.evidence) ? payload.evidence : undefined
+        const reqVer = typeof payload.requirementsVersion === 'number' && Number.isSafeInteger(payload.requirementsVersion) && payload.requirementsVersion > 0
+          ? payload.requirementsVersion
+          : undefined
+        lastDraft = {
+          accepted,
+          summary,
+          ...(evidence ? { evidence } : {}),
+          ...(reqVer !== undefined ? { requirementsVersion: reqVer } : {}),
+        }
+      }
+      const content = typeof row.content === 'string' ? row.content : ''
+      if (content && /denied|rejected|禁止/i.test(content) && content.includes('sa_worker_report')) {
+        lastDenied = content.slice(0, 400)
+      }
+    }
+    if (lastDraft) {
+      return lastDenied ? { ...lastDraft, deniedReason: lastDenied } : lastDraft
+    }
+  }
+  return null
+}
 
 export function buildAgyCliResumeCommand(hostSessionId: string): string {
   if (typeof hostSessionId !== 'string' || !hostSessionId || UNSAFE_SESSION_ID_PATTERN.test(hostSessionId)) {
@@ -598,9 +670,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     session.activeTurnUsage = null
   }
 
-  private resolveSpawnArgs(): string[] {
+  private resolveSpawnArgs(overrideGeminiDir?: string | null): string[] {
     if (!this.usesDefaultBaseArgs) return [...this.baseArgs]
-    const isolatedGeminiDir = ensureIsolatedAgyGeminiDir(this.options.paths.homeDir)
+    const isolatedGeminiDir = overrideGeminiDir || ensureIsolatedAgyGeminiDir(this.options.paths.homeDir)
     return ['acp', '--stdio', '--gemini-dir', isolatedGeminiDir, '--app-data-dir', 'antigravity-cli']
   }
 
@@ -795,10 +867,12 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
-  private resolveAgyLogDirCandidates(): string[] {
+  private resolveAgyLogDirCandidates(isolatedGeminiDir?: string | null): string[] {
+    const workerLog = isolatedGeminiDir ? join(isolatedGeminiDir, 'antigravity-cli', 'log') : null
     const isolatedLog = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'log')
     const defaultLog = join(this.effectiveHome, '.gemini', 'antigravity-cli', 'log')
-    return isolatedLog === defaultLog ? [isolatedLog] : [isolatedLog, defaultLog]
+    const list = [workerLog, isolatedLog, defaultLog].filter((v): v is string => Boolean(v))
+    return [...new Set(list)]
   }
 
   private async tryApplyRoleModel(
@@ -834,7 +908,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       roleModel,
       currentModelId: newSessionMeta?.currentModelId ?? null,
       modelsObj,
-      logDirCandidates: this.resolveAgyLogDirCandidates(),
+      logDirCandidates: this.resolveAgyLogDirCandidates(session.isolatedGeminiDir),
       pid: session.child.pid ?? null,
       rethrow429: true,
       port: {
@@ -1112,11 +1186,16 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.closed) throw new Error('AgyCliAdapter 已关闭')
+      let workerGeminiDir: string | null = null
       if (this.usesDefaultBaseArgs && isAgyOrchestratorModel(roleModel.model)) {
-        const isolatedGeminiDir = ensureIsolatedAgyGeminiDir(this.options.paths.homeDir)
-        syncIsolatedAgyOrchestratorSettings(isolatedGeminiDir, roleModel.resolvedOrchestrator ?? null)
+        workerGeminiDir = ensureIsolatedAgyWorkerGeminiDir(
+          this.options.paths.homeDir,
+          ctx.assignmentId,
+          ctx.generation,
+          roleModel.resolvedOrchestrator ?? null,
+        )
       }
-      const child = spawn(this.agyBin, this.resolveSpawnArgs(), {
+      const child = spawn(this.agyBin, this.resolveSpawnArgs(workerGeminiDir), {
         cwd: effectiveCwd,
         detached: true,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1153,6 +1232,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         modelEvidenceAt: null,
         acpVersion: null,
         modelEvidenceLogPath: null,
+        isolatedGeminiDir: workerGeminiDir,
         orchestratorConfig: roleModel.resolvedOrchestrator ?? null,
         observedModelConfig: null,
         archivedTurnUsage: null,
@@ -1675,7 +1755,11 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
-  async resumeSession(handle: WorkerHandle): Promise<{ readonly resumed: boolean; readonly reason?: string }> {
+  async resumeSession(
+    handle: WorkerHandle,
+    context?: Partial<Pick<LaunchContext, 'ticketId' | 'workspaceDir' | 'repoCommonDir' | 'accessMode' | 'workerMcpUrl' | 'workerTokenPath' | 'role' | 'launchAttemptId'>>,
+    roleModel?: RoleModel,
+  ): Promise<{ readonly resumed: boolean; readonly reason?: string }> {
     const existing = this.sessions.get(handle.assignmentId)
     if (existing && !existing.exited && existing.sessionId === handle.hostSessionId) {
       return { resumed: true }
@@ -1684,11 +1768,30 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (!sid) {
       return { resumed: false, reason: '缺少 hostSessionId，无法恢复 AGY CLI 会话' }
     }
+    const workspaceDir = context?.workspaceDir?.trim() || process.cwd()
+    const repoCommonDir = context?.repoCommonDir?.trim() || workspaceDir
+    const accessMode = context?.accessMode ?? 'live_read'
+    const effCwd = isNoWorkspace(workspaceDir) ? this.options.paths.emptyWorkspaceDir : workspaceDir
+    const effOrch = roleModel?.resolvedOrchestrator ?? handle.orchestratorConfig ?? null
+    const effModel = roleModel?.model ?? handle.requestedModel ?? null
+    let workerGeminiDir: string | null = null
+    if (this.usesDefaultBaseArgs && isAgyOrchestratorModel(effModel)) {
+      workerGeminiDir = ensureIsolatedAgyWorkerGeminiDir(
+        this.options.paths.homeDir,
+        handle.assignmentId,
+        handle.generation,
+        effOrch,
+      )
+    }
     const env: NodeJS.ProcessEnv = { ...process.env }
     stripInheritedHostEnv(env)
     env.HOME = this.effectiveHome
-    const child = spawn(this.agyBin, this.resolveSpawnArgs(), {
-      cwd: process.cwd(),
+    if (context?.ticketId) env.SA_TICKET_ID = context.ticketId
+    env.SA_ASSIGNMENT_ID = handle.assignmentId
+    env.SA_GENERATION = String(handle.generation)
+    env.SA_WORKER_HOST = '1'
+    const child = spawn(this.agyBin, this.resolveSpawnArgs(workerGeminiDir), {
+      cwd: effCwd,
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       env,
@@ -1699,17 +1802,17 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       child,
       pgid: child.pid ?? null,
       ctx: {
-        ticketId: '',
+        ticketId: context?.ticketId ?? '',
         assignmentId: handle.assignmentId,
         generation: handle.generation,
-        launchAttemptId: '',
-        role: 'worker',
-        accessMode: 'live_read',
-        repoCommonDir: process.cwd(),
-        workspaceDir: process.cwd(),
+        launchAttemptId: context?.launchAttemptId ?? '',
+        role: context?.role ?? 'worker',
+        accessMode,
+        repoCommonDir,
+        workspaceDir,
         instructions: '',
-        workerMcpUrl: '',
-        workerTokenPath: '',
+        workerMcpUrl: context?.workerMcpUrl ?? '',
+        workerTokenPath: context?.workerTokenPath ?? '',
       },
       sessionId: sid,
       turnSeq: 0,
@@ -1735,7 +1838,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       modelEvidenceAt: handle.modelEvidenceAt ?? null,
       acpVersion: handle.acpVersion ?? null,
       modelEvidenceLogPath: handle.modelEvidenceLogPath ?? null,
-      orchestratorConfig: handle.orchestratorConfig ?? null,
+      isolatedGeminiDir: workerGeminiDir,
+      orchestratorConfig: effOrch,
       observedModelConfig: null,
       archivedTurnUsage: null,
       activeTurnUsage: null,

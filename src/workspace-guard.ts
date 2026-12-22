@@ -38,7 +38,7 @@ export const SENSITIVE_ISOLATED_DIR_NAMES = ['admin', 'backups', 'worker-claims'
 export const SENSITIVE_WRITE_PROTECTED_DIR_NAMES = ['worker-claims', 'worker-tokens', 'direct-turns', 'leases', 'logs', 'seatbelt'] as const
 export const SENSITIVE_READABLE_LOG_DIR_NAMES = ['leases', 'logs', 'seatbelt'] as const
 
-export const SENSITIVE_STATE_TOKEN_PATTERN = /(?:^|[\\/\s"'])(?:auth\.token|admin\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json|agy-app-endpoint\.json|auto-route-policy\.json|worker-sessions\.json|cli-sessions\.json|settings\.json)(?:$|[\\/\s"'])/i
+export const SENSITIVE_STATE_TOKEN_PATTERN = /(?:^|[\\/\s"'])(?:auth\.token|admin\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json|agy-app-endpoint\.json|auto-route-policy\.json|worker-sessions\.json|cli-sessions\.json|(?:antigravity-cli|antigravity|super-agent|\.gemini|\.codex)[\\/]settings\.json)(?:$|[\\/\s"'])/i
 
 const ROUTER_FORBIDDEN_FILE_TOOL_PATTERN = /^(?:read_file|view_file|view_file_outline|view_code_item|list_dir|grep_search|find_by_name|read|grep|glob|ls|fetch)$/i
 const ROUTER_WRITE_OR_SHELL_PATTERN = /(?:write_file|edit_file|write_to_file|replace_file_content|create_file|delete_file|move_file|run_command|apply_patch|\bbash\b|\bshell\b|\bexec_command\b|terminal)/i
@@ -400,10 +400,48 @@ function cloneWithoutWriteBodyFields(params: Record<string, unknown>): Record<st
   return cloned
 }
 
-function detectUnsupportedShellSyntax(commandLine: string): string | null {
+function stripHarmlessStderrRedirect(commandLine: string): string {
+  let out = ''
   let quote: "'" | '"' | null = null
   for (let i = 0; i < commandLine.length; i++) {
     const ch = commandLine[i]!
+    if (quote === "'") {
+      out += ch
+      if (ch === "'") quote = null
+      continue
+    }
+    if (quote === '"') {
+      out += ch
+      if (ch === '\\' && i + 1 < commandLine.length) {
+        out += commandLine[++i]!
+        continue
+      }
+      if (ch === '"') quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      out += ch
+      continue
+    }
+    if (
+      commandLine.slice(i, i + 4) === '2>&1'
+      && (i === 0 || /\s/.test(commandLine[i - 1]!))
+      && (i + 4 === commandLine.length || /[\s&]/.test(commandLine[i + 4]!))
+    ) {
+      i += 3
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+function detectUnsupportedShellSyntax(commandLine: string): string | null {
+  const normalized = stripHarmlessStderrRedirect(commandLine)
+  let quote: "'" | '"' | null = null
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i]!
     if (ch === '\r' || ch === '\n' || ch === '\0') {
       return 'run_command 不支持管道(|)、重定向(> <)、分号(;)、换行或子命令替换，请改用内置工具或 && 串联的简单命令'
     }
@@ -412,7 +450,7 @@ function detectUnsupportedShellSyntax(commandLine: string): string | null {
       continue
     }
     if (quote === '"') {
-      if (ch === '\\' && i + 1 < commandLine.length) {
+      if (ch === '\\' && i + 1 < normalized.length) {
         i += 1
         continue
       }
@@ -420,7 +458,7 @@ function detectUnsupportedShellSyntax(commandLine: string): string | null {
         quote = null
         continue
       }
-      if (ch === '`' || (ch === '$' && commandLine[i + 1] === '(')) {
+      if (ch === '`' || (ch === '$' && normalized[i + 1] === '(')) {
         return 'run_command 双引号内不支持未转义的反引号或命令替换 $()，字面搜索请改用单引号'
       }
       continue
@@ -429,11 +467,11 @@ function detectUnsupportedShellSyntax(commandLine: string): string | null {
       quote = ch
       continue
     }
-    if (ch === '|' || ch === ';' || ch === '<' || ch === '>' || ch === '`' || (ch === '$' && commandLine[i + 1] === '(')) {
+    if (ch === '|' || ch === ';' || ch === '<' || ch === '>' || ch === '`' || (ch === '$' && normalized[i + 1] === '(')) {
       return 'run_command 不支持管道(|)、重定向(> <)、分号(;)或子命令替换，请改用内置工具或 && 串联的简单命令'
     }
     if (ch === '&') {
-      if (commandLine[i + 1] === '&') {
+      if (normalized[i + 1] === '&') {
         i += 1
         continue
       }
@@ -447,19 +485,20 @@ function detectUnsupportedShellSyntax(commandLine: string): string | null {
 }
 
 function splitAndTokens(commandLine: string): string[][] | null {
-  if (detectUnsupportedShellSyntax(commandLine) !== null) return null
+  const normalized = stripHarmlessStderrRedirect(commandLine)
+  if (detectUnsupportedShellSyntax(normalized) !== null) return null
   const segments: string[][] = []
   let current: string[] = []
   let token = ''
   let inToken = false
   let quote: "'" | '"' | null = null
-  for (let i = 0; i < commandLine.length; i++) {
-    const ch = commandLine[i]!
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i]!
     if (quote) {
       if (ch === quote) {
         quote = null
-      } else if (quote === '"' && ch === '\\' && i + 1 < commandLine.length) {
-        token += commandLine[++i]!
+      } else if (quote === '"' && ch === '\\' && i + 1 < normalized.length) {
+        token += normalized[++i]!
       } else {
         token += ch
       }
@@ -472,7 +511,7 @@ function splitAndTokens(commandLine: string): string[][] | null {
     }
     if (ch === '\\') return null
     if (ch === '&') {
-      if (commandLine[i + 1] !== '&') return null
+      if (normalized[i + 1] !== '&') return null
       if (inToken) {
         current.push(token)
         token = ''
@@ -707,10 +746,17 @@ function isAllowedNodeTestArg(rawArg: string, workspaceDir: string): boolean {
   }
 }
 
+const FORBIDDEN_SCRIPT_FLAGS = new Set([
+  '--require', '-r', '--import', '--loader', '--experimental-loader',
+  '--eval', '-e', '--print', '-p', '--test-reporter', '--inspect', '--inspect-brk', '--env-file',
+])
+
 function isSafeLocalScriptArg(rawArg: string, workspaceDir: string): boolean {
   if (!rawArg || rawArg.includes('\0') || /[*?[{]/.test(rawArg) || rawArg.includes('..') || rawArg.startsWith('~') || rawArg.startsWith('/')) {
     return false
   }
+  const flagKey = rawArg.includes('=') ? rawArg.slice(0, rawArg.indexOf('=')) : rawArg
+  if (FORBIDDEN_SCRIPT_FLAGS.has(flagKey)) return false
   if (/^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._,:-]+)?$/.test(rawArg) || /^-[A-Za-z0-9]+$/.test(rawArg)) {
     return true
   }
@@ -946,8 +992,25 @@ function isAllowedGitSegment(rawArgs: readonly string[], workspaceDir: string, a
     return pathCount >= 1
   }
   if (sub === 'checkout') {
-    if (rest[0] !== '--' || rest.length < 2) return false
-    return rest.slice(1).every(arg => !isDotGitRelativePath(arg, effectiveWs) && isRelativeSafeWorkspacePath(arg, effectiveWs))
+    if (rest[0] === '--' && rest.length >= 2) {
+      return rest.slice(1).every(arg => !isDotGitRelativePath(arg, effectiveWs) && isRelativeSafeWorkspacePath(arg, effectiveWs))
+    }
+    if ((rest[0] === '-b' || rest[0] === '-B') && rest.length === 2) {
+      const branch = rest[1] ?? ''
+      return /^[A-Za-z0-9._/-]+$/.test(branch) && !branch.startsWith('-') && !branch.includes('..') && !branch.endsWith('.lock') && branch !== '.git'
+    }
+    return false
+  }
+  if (sub === 'switch') {
+    if (rest.length === 1) {
+      const branch = rest[0]!
+      return !branch.startsWith('-') && /^[A-Za-z0-9._/-]+$/.test(branch) && !branch.includes('..') && !branch.endsWith('.lock')
+    }
+    if (rest.length === 2 && (rest[0] === '-c' || rest[0] === '-C')) {
+      const branch = rest[1]!
+      return !branch.startsWith('-') && /^[A-Za-z0-9._/-]+$/.test(branch) && !branch.includes('..') && !branch.endsWith('.lock')
+    }
+    return false
   }
   return false
 }
@@ -1065,6 +1128,12 @@ function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: strin
     }
     return pathCount >= 1
   }
+  if (cmd === 'sed') {
+    if (rest.length < 3 || rest[0] !== '-n') return false
+    const script = rest[1]!
+    if (!/^\d+(?:,(?:\d+|\$))?p$/.test(script)) return false
+    return rest.slice(2).every(arg => isSafeReadOnlyPathArg(arg, workspaceDir))
+  }
   if (cmd === 'grep' || cmd === 'rg') {
     let sawDoubleDash = false
     let hasExplicitPattern = false
@@ -1130,7 +1199,7 @@ function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: strin
           hasFilesFlag = true
           continue
         }
-        if (/^-[inIrHnEFPvcoqlwU]+$/.test(arg) || ALLOWED_SEARCH_LONG_FLAGS.has(arg)) {
+        if (/^-[inIrHnEFPvcoqlwUS]+$/.test(arg) || ALLOWED_SEARCH_LONG_FLAGS.has(arg) || arg === '--smart-case') {
           continue
         }
         return false
@@ -1139,7 +1208,7 @@ function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: strin
     }
     const pathArgs = hasExplicitPattern || (cmd === 'rg' && hasFilesFlag) ? positionals : positionals.slice(1)
     if (!hasExplicitPattern && !(cmd === 'rg' && hasFilesFlag) && positionals.length < 1) return false
-    if (!(cmd === 'rg' && hasFilesFlag) && pathArgs.length < 1) return false
+    if (cmd === 'grep' && pathArgs.length < 1) return false
     return pathArgs.every(p => isSafeReadOnlyPathArg(p, workspaceDir))
   }
   if (cmd === 'git') {
@@ -1184,6 +1253,10 @@ export function isScopedLocalWorktreeCommandAllowed(
     const rest = tokens.slice(1)
     if (cmd === 'npm' || cmd === 'pnpm' || cmd === 'yarn') {
       if (rest.length === 1 && (rest[0] === '-v' || rest[0] === '--version' || rest[0] === 'test')) continue
+      if (rest.length >= 2 && rest[0] === 'test' && rest[1] === '--') {
+        if (!rest.slice(2).every(a => isSafeLocalScriptArg(a, workspaceDir))) return false
+        continue
+      }
       if (rest.length >= 2 && rest[0] === 'run') {
         const scriptName = rest[1]!
         if (!/^[A-Za-z0-9:._-]+$/.test(scriptName) || FORBIDDEN_NPM_RUN_SCRIPTS.has(scriptName.toLowerCase())) {
@@ -1198,10 +1271,21 @@ export function isScopedLocalWorktreeCommandAllowed(
     }
     if (cmd === 'node') {
       let idx = 0
+      let inputTypeModule = false
       while (idx < rest.length) {
         const flag = rest[idx]!
         if (flag === '--no-warnings' || flag === '--enable-source-maps' || flag === '--experimental-strip-types') {
           idx += 1
+          continue
+        }
+        if (flag === '--input-type=module') {
+          inputTypeModule = true
+          idx += 1
+          continue
+        }
+        if (flag === '--input-type' && rest[idx + 1] === 'module') {
+          inputTypeModule = true
+          idx += 2
           continue
         }
         if (flag.startsWith('--conditions=')) {
@@ -1248,6 +1332,18 @@ export function isScopedLocalWorktreeCommandAllowed(
         }
         continue
       }
+      if (tail[0] === '-e' || tail[0] === '--eval') {
+        const code = tail[1] ?? ''
+        const dangerous = SENSITIVE_STATE_TOKEN_PATTERN.test(code)
+          || /\b(?:child_process|spawn|exec|execFile|execSync|unlink|rmSync|rmdir|process|eval\s*\(|new\s+Function)\b/.test(code)
+          || code.includes('..')
+          || /\/etc\/|\/System\/|\.ssh\/|\.gemini\/|\.codex\//.test(code)
+        if (tail.length === 2 && code.trim().length > 0 && !dangerous) {
+          continue
+        }
+        return false
+      }
+      if (inputTypeModule && !tail[0]) return false
       const script = tail[0]!
       if (
         script.startsWith('-')
@@ -1315,7 +1411,7 @@ export function isScopedLocalWorktreeCommandAllowed(
       const toolArgs = rest.slice(toolIdx + 1)
       if (toolName === 'tsc' && toolArgs.some(a => a === '-w' || a === '--watch')) return false
       if (!toolArgs.every(a => {
-        if (a === '-p' || a === '--package' || a === '--yes' || a === '-y') return false
+        if (a === '--yes' || a === '-y') return false
         if (a.startsWith('-')) return /^--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._,:-]+)?$/.test(a)
         return !isDotGitRelativePath(a, workspaceDir) && isTokenSafeInsideWorkspace(a, workspaceDir)
       })) {
@@ -1937,6 +2033,7 @@ export function isRouterPermissionAllowed(params: Record<string, unknown>, homeD
   const serialized = JSON.stringify(params)
   if (
     SENSITIVE_STATE_TOKEN_PATTERN.test(serialized)
+    || /(?:^|[\\/\s"'])settings\.json(?:$|[\\/\s"'])/i.test(serialized)
     || touchesSensitiveHomeSubdir(serialized, homeDir)
     || SA_POLICY_PATTERN.test(serialized)
   ) {

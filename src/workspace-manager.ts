@@ -933,6 +933,105 @@ export class WorkspaceManager {
     const res = this.tryExecGit(['-C', workspaceDir, 'merge-base', '--is-ancestor', baseCommit, headCommit])
     return res.ok
   }
+
+  tryFastForwardLocalOnly(
+    mainWorkspaceDir: string,
+    tree: AllocatedWorktree,
+  ): {
+    readonly merged: boolean
+    readonly branchName: string
+    readonly commit?: string
+    readonly mainBranch?: string
+    readonly reason: string
+    readonly hintCommand?: string
+  } {
+    const commit = this.currentCommit(tree.worktreePath)
+    if (!commit) {
+      return {
+        merged: false,
+        branchName: tree.branchName,
+        reason: '独立工作树缺少有效提交',
+      }
+    }
+    if (commit === tree.baseCommit) {
+      return {
+        merged: false,
+        branchName: tree.branchName,
+        commit,
+        reason: '独立工作树未产生新提交',
+      }
+    }
+    const wtStatus = this.inspectWorktreeStatus(tree.worktreePath)
+    if (wtStatus.dirty) {
+      return {
+        merged: false,
+        branchName: tree.branchName,
+        commit,
+        reason: '独立工作树存在未提交改动，已保留分支等待处理',
+        hintCommand: `git -C ${mainWorkspaceDir} merge ${tree.branchName}`,
+      }
+    }
+    const mainInsp = this.inspectWorkspace(mainWorkspaceDir)
+    if (!mainInsp.isGitRepo) {
+      return {
+        merged: false,
+        branchName: tree.branchName,
+        commit,
+        reason: '主工作区不是有效 Git 仓库，已保留独立分支',
+        hintCommand: `git merge ${tree.branchName}`,
+      }
+    }
+    const mainStatus = this.inspectWorktreeStatus(mainWorkspaceDir)
+    if (mainStatus.dirty) {
+      return {
+        merged: false,
+        branchName: tree.branchName,
+        commit,
+        reason: '主工作区存在未提交改动，未自动合入',
+        hintCommand: `git merge ${tree.branchName}`,
+      }
+    }
+    const branchRes = this.tryExecGit(['-C', mainWorkspaceDir, 'symbolic-ref', '--quiet', '--short', 'HEAD'])
+    const mainBranch = branchRes.ok ? branchRes.stdout.trim() : ''
+    if (!mainBranch) {
+      return {
+        merged: false,
+        branchName: tree.branchName,
+        commit,
+        reason: '主工作区处于游离 HEAD 状态，未自动合入',
+        hintCommand: `git merge ${tree.branchName}`,
+      }
+    }
+    const mainHead = this.currentCommit(mainWorkspaceDir)
+    if (!mainHead || !this.isAncestorCommit(mainWorkspaceDir, mainHead, commit)) {
+      return {
+        merged: false,
+        branchName: tree.branchName,
+        commit,
+        mainBranch,
+        reason: `主工作区分支 ${mainBranch} 已产生新提交，无法快进合入`,
+        hintCommand: `git merge ${tree.branchName}`,
+      }
+    }
+    const mergeRes = this.tryExecGit(['-C', mainWorkspaceDir, 'merge', '--ff-only', commit])
+    if (!mergeRes.ok) {
+      return {
+        merged: false,
+        branchName: tree.branchName,
+        commit,
+        mainBranch,
+        reason: `快进合入 ${mainBranch} 失败: ${mergeRes.message}`,
+        hintCommand: `git merge ${tree.branchName}`,
+      }
+    }
+    return {
+      merged: true,
+      branchName: tree.branchName,
+      commit,
+      mainBranch,
+      reason: `已快进合入主工作区分支 ${mainBranch} (${commit.slice(0, 12)})`,
+    }
+  }
 }
 
 async function defaultRunCommand(

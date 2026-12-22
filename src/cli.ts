@@ -1,8 +1,9 @@
 /** @author Pjh */
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { clearLine, createInterface, cursorTo } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
@@ -667,7 +668,8 @@ function usage(): string {
     '  inbox --surface S --session S --workspace D [--once] [--codex-socket P] [--allow-model-turn]  空闲时接收后台回执，完整写出后确认',
     '  agy [--workspace D | --no-workspace] [--session ID] [--home D]  交互式 AGY CLI 薄包装器，空闲时实时回投后台回执',
     '  codex [--workspace D | --no-workspace] [--session ID] [--home D] [--codex-home D]  交互式 Codex CLI 薄包装器，空闲时实时回投后台回执',
-    '  takeover T-01 --surface S --session S --workspace D --revision N  仅转交前台与未确认回执',
+    '  takeover <ticketId|sessionId> [--dry-run] [--home D]  本机接管 AGY/Codex 隔离会话',
+  '  takeover T-01 --surface S --session S --workspace D --revision N  仅转交前台与未确认回执',
     '  trial T-01 --surface S --session S --workspace D --revision N --report R --text 要求 --allow  本地独立工作树试修',
     '  event --input <JSON文件或->  提交一条本机来源记录',
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
@@ -801,6 +803,94 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       return
     }
     throw new Error('a2a 仅支持 delegate | accept | progress | attention | answer | complete | cancel | revoke | audit')
+  }
+  if (
+    command === 'takeover'
+    && parsed.positionals[0]?.trim()
+    && !parsed.flags.has('--surface')
+    && !parsed.flags.has('--session')
+    && !parsed.flags.has('--scope')
+    && !parsed.flags.has('--tickets')
+  ) {
+    const targetRef = parsed.positionals[0]!.trim()
+    const dryRun = parsed.booleans.has('--dry-run')
+    const paths = resolvePaths({ homeDir: homeOverride })
+    let resolvedSessionId = targetRef
+    let resolvedPool: string | null = null
+    if (/^T-\d+$/i.test(targetRef) && existsSync(paths.dbPath)) {
+      const domain = new Domain({ dbPath: paths.dbPath })
+      try {
+        const row = domain.store.getTicketIndex(targetRef.toUpperCase())
+        if (!row) throw new Error(`找不到工单 ${targetRef}`)
+        const handles = domain.store.listWorkerHandlesByTicket(row.id)
+        const latest = handles[handles.length - 1]
+        if (!latest?.hostSessionId) throw new Error(`工单 ${row.id} 尚无可接管的宿主会话`)
+        resolvedSessionId = latest.hostSessionId
+        resolvedPool = latest.adapter === 'codex-app-server' ? 'codex-cli' : 'agy-cli'
+      } finally {
+        domain.close()
+      }
+    }
+    if (!resolvedSessionId || resolvedSessionId.includes('/') || resolvedSessionId.includes('\\') || resolvedSessionId.includes('..') || resolvedSessionId.includes('\0')) {
+      throw new Error(`无效的会话 ID: ${resolvedSessionId}`)
+    }
+    if (resolvedPool === 'codex-cli') {
+      const cmd = 'codex'
+      const args = ['resume', resolvedSessionId]
+      if (dryRun) {
+        process.stdout.write(JSON.stringify({ ok: true, poolKey: 'codex-cli', sessionId: resolvedSessionId, command: `${cmd} ${args.join(' ')}`, linked: [] }) + '\n')
+        return
+      }
+      const child = spawn(cmd, args, { stdio: 'inherit' })
+      await new Promise<void>((res, rej) => {
+        child.on('exit', code => code === 0 ? res() : rej(new Error(`codex 退出码 ${code ?? 'unknown'}`)))
+        child.on('error', rej)
+      })
+      return
+    }
+    const hostCliRoot = join(homedir(), '.gemini', 'antigravity-cli')
+    const isolatedCliRoot = join(paths.homeDir, 'agy-gemini', 'antigravity-cli')
+    const linked: string[] = []
+    const ensureSymlink = (src: string, dest: string) => {
+      if (!existsSync(src)) return
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 })
+      let alreadyLinked = false
+      try {
+        const st = lstatSync(dest)
+        if (st.isSymbolicLink() && realpathSync(dest) === realpathSync(src)) {
+          alreadyLinked = true
+        } else if (st.isSymbolicLink()) {
+          unlinkSync(dest)
+        } else {
+          return
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+      }
+      if (!alreadyLinked && !dryRun) {
+        symlinkSync(src, dest)
+      }
+      linked.push(dest)
+    }
+    ensureSymlink(join(isolatedCliRoot, 'brain', resolvedSessionId), join(hostCliRoot, 'brain', resolvedSessionId))
+    for (const ext of ['', '.pb', '.json', '.jsonl', '.sqlite', '.db']) {
+      ensureSymlink(
+        join(isolatedCliRoot, 'conversations', `${resolvedSessionId}${ext}`),
+        join(hostCliRoot, 'conversations', `${resolvedSessionId}${ext}`),
+      )
+    }
+    const agyCmd = 'agy'
+    const agyArgs = ['--conversation', resolvedSessionId]
+    if (dryRun) {
+      process.stdout.write(JSON.stringify({ ok: true, poolKey: 'agy-cli', sessionId: resolvedSessionId, command: `${agyCmd} ${agyArgs.join(' ')}`, linked }) + '\n')
+      return
+    }
+    const child = spawn(agyCmd, agyArgs, { stdio: 'inherit' })
+    await new Promise<void>((res, rej) => {
+      child.on('exit', code => code === 0 ? res() : rej(new Error(`agy 退出码 ${code ?? 'unknown'}`)))
+      child.on('error', rej)
+    })
+    return
   }
   const settingsOverride = parsed.flags.get('--settings')
 

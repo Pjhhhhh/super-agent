@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { key } from '../vendor/deepseek/core/index.ts'
@@ -17,7 +17,7 @@ import {
 } from './contracts.ts'
 import type { Domain } from './domain.ts'
 import { agyModelsMatch, extractEffortFromModelName } from './model-evidence.ts'
-import type { SuperAgentPaths } from './paths.ts'
+import { ensureIsolatedAgyWatchdogHome, type SuperAgentPaths } from './paths.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 import type { WatchdogDiagnoseHook, WatchdogDiagnosisContext, WatchdogDiagnosisResult } from './watchdog.ts'
 
@@ -182,13 +182,28 @@ function parseTimestampMs(raw?: string | null): number | null {
   return Number.isFinite(ms) ? ms : null
 }
 
-function lastActivityMs(row: TicketIndexRow, handle: WorkerHandleRow | undefined): number | null {
+function lastActivityMs(
+  row: TicketIndexRow,
+  handle: WorkerHandleRow | undefined,
+  transcriptMtimeMs?: number | null,
+): number | null {
   const candidates = [
     parseTimestampMs(row.checkpointAt),
     parseTimestampMs(handle?.startedAt ?? null),
     parseTimestampMs(row.updatedAt),
+    typeof transcriptMtimeMs === 'number' && Number.isFinite(transcriptMtimeMs) ? transcriptMtimeMs : null,
   ].filter((value): value is number => value !== null)
   return candidates.length > 0 ? Math.max(...candidates) : null
+}
+
+function getTranscriptMtimeMs(transcriptPath: string | null): number | null {
+  if (!transcriptPath || !existsSync(transcriptPath)) return null
+  try {
+    const ms = statSync(transcriptPath).mtimeMs
+    return Number.isFinite(ms) ? ms : null
+  } catch {
+    return null
+  }
 }
 
 function readRecentProgressReports(
@@ -264,17 +279,22 @@ function extractStepSummaryAndError(row: Record<string, unknown>): {
     const toolName = typeof row.tool_name === 'string' ? row.tool_name : ''
     const content = typeof row.content === 'string' ? row.content : ''
     const label = toolName ? `planner:${toolName}` : `planner:${truncate(content || 'step', 100)}`
-    const err = /error|failed|denied|rejected|timeout/i.test(content) ? content : null
-    return { isStep: true, summary: truncate(label, MAX_STEP_CHARS), errorText: err, tokens: agyTokens }
+    return { isStep: true, summary: truncate(label, MAX_STEP_CHARS), errorText: null, tokens: agyTokens }
   }
 
   if (upperType === 'TOOL_RESULT' || upperType === 'ERROR_MESSAGE' || upperType === 'GENERIC') {
     const content = typeof row.content === 'string' ? row.content : ''
     const status = typeof row.status === 'string' ? row.status : ''
     const toolName = typeof row.tool_name === 'string' ? row.tool_name : (typeof row.name === 'string' ? row.name : rowType)
+    const lowerTool = toolName.toLowerCase()
+    const isReadBody = upperType === 'GENERIC' && status.toUpperCase() === 'DONE'
+      || ((lowerTool === 'read_file' || lowerTool === 'view_file' || lowerTool === 'grep_search' || lowerTool === 'find_by_name') && status.toUpperCase() !== 'ERROR' && status.toUpperCase() !== 'FAILED')
+    const isSearchNoMatch = (lowerTool.includes('rg') || lowerTool.includes('grep') || /(?:^|\s)(?:rg|grep)\b/.test(content))
+      && /Command exited with code 1\b/i.test(content)
+      && !/stderr|error:|ENOENT|EACCES/i.test(content)
     const isErr = upperType === 'ERROR_MESSAGE'
       || /error|failed|denied|rejected/i.test(status)
-      || /(?:^|\s)(?:Error:|ERR_|FAIL\b|ENOENT|EACCES|permission denied|rejected|Command exited with code [1-9])/i.test(content)
+      || (!isReadBody && !isSearchNoMatch && /(?:^|\s)(?:Error:|ERR_|FAIL\b|ENOENT|EACCES|permission denied|rejected|Command exited with code [1-9])/i.test(content))
     const label = isErr ? `error:${toolName}:${truncate(content, 110)}` : `tool:${toolName}:${truncate(content, 80)}`
     return {
       isStep: false,
@@ -411,8 +431,9 @@ export function detectSemanticSuspect(
     Math.max(1_000, options.hardTimeoutMs - 1_000),
   )
 
-  const lastMs = lastActivityMs(row, handle)
-  const ageMs = lastMs !== null && lastMs <= wallMs ? wallMs - lastMs : 0
+  const transcriptMtimeMs = getTranscriptMtimeMs(transcriptPath)
+  const checkpointLastMs = lastActivityMs(row, handle)
+  const checkpointAgeMs = checkpointLastMs !== null && checkpointLastMs <= wallMs ? wallMs - checkpointLastMs : 0
   const maxRepeatedError = inspection.repeatedErrors.reduce((max, line) => {
     const match = /^(\d+)x\s/.exec(line)
     const n = match?.[1] ? Number(match[1]) : 0
@@ -427,17 +448,24 @@ export function detectSemanticSuspect(
   }
 
   const tokenObserved = Math.max(inspection.tokenTotal, handle.tokenUsage?.totalTokens ?? 0)
-  if (inspection.stepCount >= 10 && tokenObserved >= spinTokenThreshold && ageMs >= spinIdleMs) {
+  if (inspection.stepCount >= 10 && tokenObserved >= spinTokenThreshold && checkpointAgeMs >= spinIdleMs) {
     return {
       kind: 'semantic_transcript_spin',
-      reason: `推理 ${inspection.stepCount} 步、消耗 ${tokenObserved} Token 且超过 ${Math.round(ageMs / 1000)}s 无新进展`,
+      reason: `推理 ${inspection.stepCount} 步、消耗 ${tokenObserved} Token 且超过 ${Math.round(checkpointAgeMs / 1000)}s 无新进展`,
     }
   }
 
-  if (inspection.stepCount >= 3 && ageMs >= softNoCheckpointMs && ageMs < options.hardTimeoutMs) {
+  if (inspection.stepCount < 3 && transcriptMtimeMs !== null && transcriptMtimeMs <= wallMs && (wallMs - transcriptMtimeMs) >= 180_000 && checkpointAgeMs < options.hardTimeoutMs) {
     return {
       kind: 'semantic_long_no_checkpoint',
-      reason: `已连续活跃 ${Math.round(ageMs / 1000)}s（${inspection.stepCount} 步推理）未记录阶段检查点`,
+      reason: `启动后超过 ${Math.round((wallMs - transcriptMtimeMs) / 1000)}s 仍停留在早期静默状态（仅 ${inspection.stepCount} 步推理）`,
+    }
+  }
+
+  if (inspection.stepCount >= 3 && checkpointAgeMs >= softNoCheckpointMs && checkpointAgeMs < options.hardTimeoutMs) {
+    return {
+      kind: 'semantic_long_no_checkpoint',
+      reason: `已连续活跃 ${Math.round(checkpointAgeMs / 1000)}s（${inspection.stepCount} 步推理）未记录阶段检查点`,
     }
   }
 
@@ -470,6 +498,9 @@ export function buildSemanticEvidencePack(options: {
   const row = options.domain.store.getTicketIndex(options.ctx.ticketId)
   const handle = options.domain.store.getWorkerHandle(options.ctx.assignmentId)
   const nowMs = options.clockMs ? options.clockMs() : Date.now()
+  const transcriptPath = handle
+    ? resolveTranscriptPathForHandle(options.paths, handle, options.brainDirs, options.codexHomeDir)
+    : null
   const lastMs = row ? lastActivityMs(row, handle) : null
   const ageMs = lastMs !== null && lastMs <= nowMs ? nowMs - lastMs : null
   const recentProgress = row
@@ -477,9 +508,6 @@ export function buildSemanticEvidencePack(options: {
         .map(item => truncate(item.summary, 140))
         .filter(Boolean)
     : []
-  const transcriptPath = handle
-    ? resolveTranscriptPathForHandle(options.paths, handle, options.brainDirs, options.codexHomeDir)
-    : null
   const inspection = inspectTranscriptForSpin(transcriptPath)
   const ticketSummary = options.domain.get(options.ctx.ticketId)
   const rawInstructions = ticketSummary?.instructions ?? ticketSummary?.summary ?? ''
@@ -808,12 +836,17 @@ function collectCodexInvokeProof(
 export function createDefaultSemanticModelInvoker(options?: {
   readonly agyBin?: string
   readonly codexBin?: string
+  readonly homeDir?: string
   readonly brainDirs?: readonly string[]
   readonly codexHomeDir?: string
 }): SemanticModelInvoker {
   const agyBin = options?.agyBin?.trim() || 'agy'
   const codexBin = options?.codexBin?.trim() || 'codex'
-  const brainCandidates = resolveAgyBrainCandidates(undefined, options?.brainDirs)
+  const isolatedWatchdog = options?.homeDir ? ensureIsolatedAgyWatchdogHome(options.homeDir) : null
+  const baseBrainCandidates = resolveAgyBrainCandidates(options?.homeDir, options?.brainDirs)
+  const brainCandidates = isolatedWatchdog
+    ? [...new Set([isolatedWatchdog.brainDir, ...baseBrainCandidates])]
+    : baseBrainCandidates
   return async input => {
     const env = buildIsolatedDiagnosticEnv()
     const timeoutSec = Math.max(10, Math.min(35, Math.floor(input.timeoutMs / 1000)))
@@ -848,6 +881,9 @@ export function createDefaultSemanticModelInvoker(options?: {
       }
     }
 
+    if (isolatedWatchdog) {
+      env.HOME = isolatedWatchdog.isolatedHome
+    }
     const args = [
       '--no-server',
       '--output-format', 'json',
@@ -908,7 +944,11 @@ export function createWatchdogSemanticDiagnoseHook(options: {
   readonly brainDirs?: readonly string[]
   readonly codexHomeDir?: string
 }): WatchdogDiagnoseHook {
-  const invoker = options.invoker ?? createDefaultSemanticModelInvoker()
+  const invoker = options.invoker ?? createDefaultSemanticModelInvoker({
+    homeDir: options.paths.homeDir,
+    brainDirs: options.brainDirs,
+    codexHomeDir: options.codexHomeDir,
+  })
   const timeoutMs = options.timeoutMs ?? DEFAULT_SEMANTIC_TIMEOUT_MS
   const nowIso = options.clock ?? (() => new Date().toISOString())
 
@@ -997,7 +1037,7 @@ export function createWatchdogSemanticDiagnoseHook(options: {
         },
         kind: 'notice',
         ticketId: ctx.ticketId,
-        text: `[Watchdog 偏离提醒] ${taskLabel}（${verdictLabel(verdict.verdict)}）：${verdict.userMessage}；如需介入可直接回复「${actionHint}」（仅建议，未修改代码或自动停止）。`,
+        text: `[Watchdog 偏离提醒] ${taskLabel}（${verdictLabel(verdict.verdict)}）：${verdict.userMessage.replace(/[。；;\s]+$/u, '')}。如需介入可直接回复「${actionHint}」（仅建议，未修改代码或自动停止）。`,
       }, true)
     }
     return {

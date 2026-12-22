@@ -501,8 +501,8 @@ test('5. 面板 SEP-1865 握手、(surface, workspace) 过滤、--all、无目�
       assert.ok(!panel.root.textContent.includes(NO_WORKSPACE), '面板文本不得泄漏哨兵 sa:no-workspace')
 
       const takeover = rowOf(noWs.id).byAttr('data-role', 'takeover')[0]!
-      assert.equal(takeover.textContent, `agy --conversation ${noWs.threadId}`)
-      assert.equal(rowOf(cliTicket.id).byAttr('data-role', 'takeover')[0]!.textContent, `agy --conversation ${cliTicket.threadId}`)
+      assert.equal(takeover.textContent, `super-agent takeover ${noWs.threadId}`)
+      assert.equal(rowOf(cliTicket.id).byAttr('data-role', 'takeover')[0]!.textContent, `super-agent takeover ${cliTicket.threadId}`)
 
       const surfaceSelect = panel.root.byAttr('data-role', 'surface-filter')[0]!
       const workspaceSelect = () => panel.root.byAttr('data-role', 'workspace-filter')[0]!
@@ -653,7 +653,7 @@ test('7. CLI 真实入口：watch --once、status 对齐无目录/接管字段�
       assert.ok(once.includes('Super Agent 看板'))
       assert.ok(once.includes(noWs.id) && once.includes('无目录会话') && once.includes('repo-cli'))
       assert.ok(!once.includes(NO_WORKSPACE))
-      assert.ok(once.includes(`接管: agy --conversation ${noWs.threadId}`))
+      assert.ok(once.includes(`接管: super-agent takeover ${noWs.threadId}`))
 
       const { stdout: onlyNoWs } = await execFile(cliBin, ['watch', '--once', '--no-workspace', '--home', homeDir], { encoding: 'utf8' })
       assert.ok(onlyNoWs.includes('无目录会话') && !onlyNoWs.includes('repo-cli'))
@@ -663,7 +663,7 @@ test('7. CLI 真实入口：watch --once、status 对齐无目录/接管字段�
       assert.equal(status.tickets.length, 1)
       assert.equal(status.tickets[0]!.workspace, NO_WORKSPACE)
       assert.equal(status.tickets[0]!.workspaceLabel, '无目录会话')
-      assert.equal(status.tickets[0]!.takeoverCommand, `agy --conversation ${noWs.threadId}`)
+      assert.equal(status.tickets[0]!.takeoverCommand, `super-agent takeover ${noWs.threadId}`)
 
       await assert.rejects(() => execFile(cliBin, ['watch', '--once', '--no-workspace', '--workspace', dir, '--home', homeDir]))
 
@@ -1151,6 +1151,14 @@ test('14. 跨工作区运行中任务计数按 holdsSlot 排除 queued，且 Orc
       assert.ok(evText.includes('配置来源: AGY App'))
       assert.ok(evText.includes('Planner: 要求=gemini-4-neon-high · 实际=gemini-pro-orchestrator-neon · 状态=已确认'))
       assert.ok(evText.includes('宿主记录=gemini-flash-worker-agy · 实际模型=未确认 · 实际档位=未确认'))
+
+      const cliBin = resolve(process.cwd(), 'bin/super-agent.mjs')
+      const { stdout: takeoverDry } = await execFile(cliBin, ['takeover', 'sess-dry-123', '--dry-run', '--home', join(dir, 'home-takeover')], { encoding: 'utf8' })
+      const parsedTakeover = JSON.parse(takeoverDry) as { ok?: boolean; poolKey?: string; sessionId?: string; command?: string }
+      assert.equal(parsedTakeover.ok, true)
+      assert.equal(parsedTakeover.poolKey, 'agy-cli')
+      assert.equal(parsedTakeover.sessionId, 'sess-dry-123')
+      assert.equal(parsedTakeover.command, 'agy --conversation sess-dry-123')
     } finally {
       await coordinator.stop()
     }

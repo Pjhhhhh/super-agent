@@ -1395,7 +1395,7 @@ test('V6: 只读工作区命令白名单、子代理未完成拦截与 Fast Path
     assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('ls link*/*', ws), false)
     assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('tail -f orders.csv', ws), false)
     assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('grep foo', ws), false)
-    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('rg foo', ws), false)
+    assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('rg foo', ws), true)
     assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('rg --pre=sh foo orders.csv', ws), false)
     assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('ls -la | cat', ws), false)
     assert.equal(isScopedReadOnlyWorkspaceCommandAllowed('ls -la > out.txt', ws), false)

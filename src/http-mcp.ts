@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import { AgyAppAdapter } from './adapters/agy-app.ts'
 import { AgyCliAdapter, type AgyCliAsyncError } from './adapters/agy-cli.ts'
-import { readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
+import { readAgySessionTreeUsage, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest, type CodexApprovalBridgeDecision } from './adapters/codex-app-server.ts'
 import { WorkspaceManager, createWorkspaceLandingGate } from './workspace-manager.ts'
 import { ForgeChannel, type DeliverResult, type ForgeStepRecord } from './forge-channel.ts'
@@ -973,6 +973,11 @@ export class CoordinatorServer {
       dbPath: this.paths.dbPath,
       settings,
       workspaces,
+      agyBrainDirs: [
+        join(this.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain'),
+        join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
+        join(homedir(), '.gemini', 'antigravity', 'brain'),
+      ],
       rateLimitEvidence: options.rateLimitEvidence,
       landingGate: async ctx => {
         if (ctx.accessMode === 'live_read') return { passed: true, satisfied: ['只读任务无需工作区交付'] }
@@ -2062,6 +2067,8 @@ export class CoordinatorServer {
         const resync = ['dispatch.tick', 'worker.report', 'ticket.controlled', 'ticket.submitted', 'watchdog.tick'].includes(type)
           ? {tickets: allTickets} : {}
         const routerData = this.buildRouterSessionsSnapshot(allTickets)
+        const watchdogTokenUsage = routerData.watchdogTokenUsage
+        const recentWatchdogDiagnoses = listRecentWatchdogDiagnoses(this.domain.store, 10)
         this.eventStream.publish(type as StreamEventType, {
           ...base,
           ...resync,
@@ -2070,6 +2077,8 @@ export class CoordinatorServer {
           routerSelfTokenUsage: routerData.routerSelfTokenUsage,
           workerPoolTokenUsage: routerData.workerPoolTokenUsage,
           totalTokenUsage: routerData.totalTokenUsage,
+          ...(watchdogTokenUsage ? { watchdogTokenUsage } : {}),
+          ...(recentWatchdogDiagnoses.length > 0 ? { recentWatchdogDiagnoses } : {}),
           pools: this.buildPools(allTickets),
           outbox: this.recentOutbox(allTickets),
         })
@@ -3114,14 +3123,21 @@ export class CoordinatorServer {
       const prevAt = this.transcriptPollAt.get(key) ?? 0
       if (nowMs - prevAt < (isActive ? 2000 : 30_000)) continue
       this.transcriptPollAt.set(key, nowMs)
-      const brainDir = handle.adapter === 'agy-cli'
-        ? join(homedir(), '.gemini', 'antigravity-cli', 'brain')
-        : join(homedir(), '.gemini', 'antigravity', 'brain')
-      const usage = readAgyTranscriptUsage({
-        brainDir,
-        conversationId: handle.hostSessionId,
-        source: handle.adapter,
-      })
+      const usage = handle.adapter === 'agy-cli'
+        ? (readAgySessionTreeUsage({
+            brainDir: join(this.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain'),
+            conversationId: handle.hostSessionId,
+            source: 'agy-cli',
+          }) ?? readAgySessionTreeUsage({
+            brainDir: join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
+            conversationId: handle.hostSessionId,
+            source: 'agy-cli',
+          }))
+        : readAgyTranscriptUsage({
+            brainDir: join(homedir(), '.gemini', 'antigravity', 'brain'),
+            conversationId: handle.hostSessionId,
+            source: handle.adapter,
+          })
       if (usage && !isSameTokenUsage(handle.tokenUsage, usage)) {
         this.domain.recordTokenUsage(handle.assignmentId, handle.generation, usage)
       }
@@ -4606,7 +4622,21 @@ export class CoordinatorServer {
     }
 
     if (name === decisionMemoryTool.name) {
-      if (session.multiplexed) throw new Error('长期决定需要独立绑定的前台会话')
+      if (session.multiplexed) {
+        const ws = session.defaultWorkspace
+        const activeInWs = ws
+          ? this.domain.store.listRouterSessions().filter(s => s.status === 'active' && s.workspaceDir === ws)
+          : []
+        if (activeInWs.length === 1) {
+          const only = activeInWs[0]!
+          return callDecisionMemory(
+            this.domain,
+            { workspace: ws, channel: { surface: only.surface, clientSessionId: only.clientSessionId } },
+            args,
+          )
+        }
+        throw new Error('长期决定需要独立绑定的前台会话')
+      }
       return callDecisionMemory(this.domain, { workspace: session.defaultWorkspace, channel: session.channel }, args)
     }
 

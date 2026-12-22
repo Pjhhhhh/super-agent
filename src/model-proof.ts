@@ -416,26 +416,68 @@ export function evaluateAgyRuntimeEvidence(input: {
     let orchestratorActual: string | null = null
     let orchestratorProof: OrchestratorModelProof | null = null
     if (requestedModel && isOrchestrator) {
-      const plannerModels = trEv.models.filter(matchesExpectedModel)
+      const plannerConfigured = orchCfg?.planner?.trim() || null
+      const executorConfigured = orchCfg?.executor?.trim() || null
+      const matchesPlannerSubmodel = (candidate: string): boolean => Boolean(
+        plannerConfigured && agyModelsMatch(candidate, plannerConfigured, null, modelsObj),
+      )
+      const matchesExecutorSubmodel = (candidate: string): boolean => Boolean(
+        executorConfigured && agyModelsMatch(candidate, executorConfigured, null, modelsObj),
+      )
+      const outerOrchModels = trEv.models.filter(matchesExpectedModel)
+      const concretePlannerModels = trEv.models.filter(
+        m => !matchesExpectedModel(m) && matchesPlannerSubmodel(m),
+      )
+      const concreteExecutorModels = trEv.models.filter(
+        m => !matchesExpectedModel(m) && !matchesPlannerSubmodel(m) && matchesExecutorSubmodel(m),
+      )
       const executorAliasModels = trEv.models.filter(
-        m => !matchesExpectedModel(m) && isAgyOrchestratorExecutionModel(m),
+        m => !matchesExpectedModel(m) && !matchesPlannerSubmodel(m) && !matchesExecutorSubmodel(m) && isAgyOrchestratorExecutionModel(m),
       )
       const unexpectedModels = trEv.models.filter(
-        m => !matchesExpectedModel(m) && !isAgyOrchestratorExecutionModel(m),
+        m => !matchesExpectedModel(m) && !matchesPlannerSubmodel(m) && !matchesExecutorSubmodel(m) && !isAgyOrchestratorExecutionModel(m),
       )
-      const plannerRequested = orchCfg?.planner ?? requestedModel
-      const executorRequested = orchCfg?.executor ?? null
+      const plannerRequested = plannerConfigured ?? requestedModel
+      const executorRequested = executorConfigured
       const priorConfirmedOrchestrator = Boolean(
         input.priorConfirmedModel && matchesExpectedModel(input.priorConfirmedModel),
       )
+      const executorProofForValid = (): OrchestratorModelProof['executor'] => {
+        if (concreteExecutorModels.length > 0) {
+          const ex = concreteExecutorModels[0]!
+          return {
+            requested: executorRequested,
+            hostRecorded: ex,
+            actual: ex,
+            effort: extractEffortFromModelName(ex),
+            status: 'confirmed',
+          }
+        }
+        if (executorAliasModels.length > 0) {
+          return {
+            requested: executorRequested,
+            hostRecorded: executorAliasModels[0]!,
+            actual: null,
+            effort: null,
+            status: 'alias_only',
+          }
+        }
+        return {
+          requested: executorRequested,
+          hostRecorded: null,
+          actual: null,
+          effort: null,
+          status: 'not_invoked',
+        }
+      }
       if (unexpectedModels.length > 0) {
         const badModel = unexpectedModels[0]!
         orchestratorProof = {
           source: orchCfg?.source ?? null,
           planner: {
             requested: plannerRequested,
-            actual: plannerModels[0] ?? null,
-            status: plannerModels.length > 0 ? 'confirmed' : 'mismatch',
+            actual: concretePlannerModels[0] ?? outerOrchModels[0] ?? null,
+            status: concretePlannerModels.length > 0 ? 'confirmed' : outerOrchModels.length > 0 ? 'outer_only' : 'mismatch',
           },
           executor: {
             requested: executorRequested,
@@ -461,8 +503,9 @@ export function evaluateAgyRuntimeEvidence(input: {
           reason: `实际推理模型 ${badModel} 与要求模型 ${requestedModel} 不一致`,
         }
       }
-      if (plannerModels.length === 0) {
+      if (outerOrchModels.length === 0 && concretePlannerModels.length === 0) {
         const aliasModel = executorAliasModels[0] ?? null
+        const execActual = concreteExecutorModels[0] ?? null
         orchestratorProof = {
           source: orchCfg?.source ?? null,
           planner: {
@@ -470,13 +513,21 @@ export function evaluateAgyRuntimeEvidence(input: {
             actual: null,
             status: priorConfirmedOrchestrator ? 'unconfirmed' : 'mismatch',
           },
-          executor: {
-            requested: executorRequested,
-            hostRecorded: aliasModel,
-            actual: null,
-            effort: null,
-            status: aliasModel ? 'alias_only' : 'not_invoked',
-          },
+          executor: execActual
+            ? {
+                requested: executorRequested,
+                hostRecorded: execActual,
+                actual: execActual,
+                effort: extractEffortFromModelName(execActual),
+                status: 'confirmed',
+              }
+            : {
+                requested: executorRequested,
+                hostRecorded: aliasModel,
+                actual: null,
+                effort: null,
+                status: aliasModel ? 'alias_only' : 'not_invoked',
+              },
         }
         if (!priorConfirmedOrchestrator) {
           return {
@@ -484,15 +535,15 @@ export function evaluateAgyRuntimeEvidence(input: {
             mismatch: true,
             unconfirmed: false,
             hasRuntimeRecords: true,
-            confirmedModel: aliasModel,
-            confirmedReasoningEffort: aliasModel ? extractEffortFromModelName(aliasModel) : null,
+            confirmedModel: execActual ?? aliasModel,
+            confirmedReasoningEffort: (execActual ?? aliasModel) ? extractEffortFromModelName(execActual ?? aliasModel) : null,
             reasoningConfirmed: requestedEffort ? false : undefined,
             reasoningMismatch: false,
             evidenceSource: 'agy_transcript',
             evidenceAt: at,
             runtimeVerified: false,
             orchestratorProof,
-            reason: `实际推理模型 ${aliasModel ?? '未知'} 与要求模型 ${requestedModel} 不一致`,
+            reason: `实际推理模型 ${execActual ?? aliasModel ?? '未知'} 与要求模型 ${requestedModel} 不一致`,
           }
         }
         return {
@@ -508,33 +559,62 @@ export function evaluateAgyRuntimeEvidence(input: {
           evidenceAt: at,
           runtimeVerified: false,
           orchestratorProof,
-          reason: `model_unconfirmed: 仅观察到内部执行模型 ${aliasModel ?? '未知'}，缺少 Orchestrator Planner 实际推理记录，不得冒充 ${requestedModel} 实证`,
+          reason: `model_unconfirmed: 仅观察到内部执行模型 ${execActual ?? aliasModel ?? '未知'}，缺少 Orchestrator Planner 实际推理记录，不得冒充 ${requestedModel} 实证`,
         }
       }
-      orchestratorActual = plannerModels[0]!
+      const outerModel = outerOrchModels[0] ?? null
+      const plannerConcrete = concretePlannerModels[0] ?? null
+      if (!plannerConcrete && outerModel && plannerConfigured) {
+        const lowerPlanner = plannerConfigured.toLowerCase()
+        const lowerOuter = outerModel.toLowerCase()
+        const familyConflict = (lowerPlanner.includes('carbon') && lowerOuter.includes('neon'))
+          || (lowerPlanner.includes('neon') && !lowerOuter.includes('neon') && lowerOuter.includes('orchestrator'))
+          || (lowerPlanner.includes('helium') && lowerOuter.includes('orchestrator'))
+          || (lowerPlanner.includes('hydrogen') && lowerOuter.includes('orchestrator'))
+        if (familyConflict) {
+          orchestratorProof = {
+            source: orchCfg?.source ?? null,
+            planner: {
+              requested: plannerRequested,
+              hostRecorded: outerModel,
+              actual: outerModel,
+              effort: null,
+              status: 'mismatch',
+            },
+            executor: executorProofForValid(),
+          }
+          return {
+            ok: false,
+            mismatch: true,
+            unconfirmed: false,
+            hasRuntimeRecords: true,
+            confirmedModel: outerModel,
+            confirmedReasoningEffort: null,
+            reasoningConfirmed: requestedEffort ? false : undefined,
+            reasoningMismatch: false,
+            evidenceSource: 'agy_transcript',
+            evidenceAt: at,
+            runtimeVerified: false,
+            orchestratorProof,
+            reason: `Orchestrator Planner 要求 ${plannerConfigured}，实际外层模型为 ${outerModel}，系列不匹配`,
+          }
+        }
+      }
+      orchestratorActual = plannerConcrete ?? outerModel!
+      const plannerEffort = extractEffortFromModelName(orchestratorActual)
+      const plannerStatus: OrchestratorModelProof['planner']['status'] = plannerConcrete
+        ? 'confirmed'
+        : (plannerConfigured && plannerEffort === null ? 'outer_only' : 'confirmed')
       orchestratorProof = {
         source: orchCfg?.source ?? null,
         planner: {
           requested: plannerRequested,
+          ...(outerModel && plannerConcrete ? { hostRecorded: outerModel } : {}),
           actual: orchestratorActual,
-          effort: extractEffortFromModelName(orchestratorActual),
-          status: 'confirmed',
+          effort: plannerEffort,
+          status: plannerStatus,
         },
-        executor: executorAliasModels.length > 0
-          ? {
-              requested: executorRequested,
-              hostRecorded: executorAliasModels[0]!,
-              actual: null,
-              effort: null,
-              status: 'alias_only',
-            }
-          : {
-              requested: executorRequested,
-              hostRecorded: null,
-              actual: null,
-              effort: null,
-              status: 'not_invoked',
-            },
+        executor: executorProofForValid(),
       }
     } else if (requestedModel) {
       const badModel = trEv.models.find(m => !matchesExpectedModel(m))

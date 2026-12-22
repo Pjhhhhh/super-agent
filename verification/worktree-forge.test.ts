@@ -19,6 +19,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type LeaseRecord } from '../src/contracts.ts'
+import { extractLatestReportDraftFromTranscript } from '../src/adapters/agy-cli.ts'
+import { Domain } from '../src/domain.ts'
+import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
 import { ForgeChannel, parseTeaConfigYaml, resolveDefaultTeaConfigPath } from '../src/forge-channel.ts'
 import { ensurePaths, resolvePaths } from '../src/paths.ts'
 import {
@@ -911,5 +914,106 @@ test('6. resolveDefaultTeaConfigPath 兼容 macOS 默认 tea 配置路径并保�
     mkdirSync(join(xdgDir, 'tea'), { recursive: true })
     writeFileSync(xdgConfig, 'logins: []\n', 'utf8')
     assert.equal(resolveDefaultTeaConfigPath(dir, { XDG_CONFIG_HOME: xdgDir }), xdgConfig)
+  })
+})
+
+test('7. P0-5/P0-8/P1-3: local_only 快进合入、干净写工作树释放租约、report_draft 保留与前代交接摘要', async () => {
+  await withTempDir(async dir => {
+    const repoDir = join(dir, 'repo-ff')
+    initGitRepo(repoDir)
+    const paths = resolvePaths({ homeDir: join(dir, 'sa-home') })
+    ensurePaths(paths)
+    const manager = new WorkspaceManager({ paths })
+    const wtClean = manager.allocateWorktree(repoDir, { ticketId: 'T-01', generation: 1 })
+    writeFileSync(join(wtClean.worktreePath, 'added.txt'), 'ok\n', 'utf8')
+    git(['add', 'added.txt'], wtClean.worktreePath)
+    git(['commit', '-m', 'add file'], wtClean.worktreePath)
+    const ffOk = manager.tryFastForwardLocalOnly(repoDir, wtClean)
+    assert.equal(ffOk.merged, true)
+    assert.equal(readFileSync(join(repoDir, 'added.txt'), 'utf8'), 'ok\n')
+
+    const wtDirtyMain = manager.allocateWorktree(repoDir, { ticketId: 'T-02', generation: 1 })
+    writeFileSync(join(wtDirtyMain.worktreePath, 'branch-only.txt'), 'b\n', 'utf8')
+    git(['add', 'branch-only.txt'], wtDirtyMain.worktreePath)
+    git(['commit', '-m', 'branch commit'], wtDirtyMain.worktreePath)
+    writeFileSync(join(repoDir, 'uncommitted.txt'), 'dirty\n', 'utf8')
+    const ffBlocked = manager.tryFastForwardLocalOnly(repoDir, wtDirtyMain)
+    assert.equal(ffBlocked.merged, false)
+    assert.ok(ffBlocked.hintCommand?.includes(wtDirtyMain.branchName))
+    rmSync(join(repoDir, 'uncommitted.txt'))
+
+    const brainDir = join(dir, 'brain')
+    const logDir = join(brainDir, 'sess-draft-1', '.system_generated', 'logs')
+    mkdirSync(logDir, { recursive: true })
+    writeFileSync(join(logDir, 'transcript.jsonl'), [
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'sa_worker_report', args: { accepted: true, summary: '已完成的分析报告草稿内容', requirementsVersion: 1 } }],
+      }),
+      JSON.stringify({
+        type: 'TOOL_RESULT',
+        content: 'sa_worker_report permission denied',
+      }),
+    ].join('\n') + '\n', 'utf8')
+    const draft = extractLatestReportDraftFromTranscript([brainDir], 'sess-draft-1')
+    assert.equal(draft?.summary, '已完成的分析报告草稿内容')
+    assert.ok(draft?.deniedReason?.includes('denied'))
+
+    const domain = new Domain({
+      dbPath: paths.dbPath,
+      workspaces: manager,
+      agyBrainDirs: [brainDir],
+      settings: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        pools: {
+          ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
+          'agy-cli': {
+            ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'],
+            roles: {
+              ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'].roles,
+              worker: { model: 'gemini-helium-low' },
+            },
+          },
+        },
+      },
+    })
+    try {
+      const [tClean] = domain.submit({
+        opId: 'reconcile-clean-1',
+        workspace: repoDir,
+        message: '干净写工作树释放租约',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-wt' },
+        tasks: [{ title: '写任务', instructions: '运行', mode: 'write', role: 'worker', targetPool: 'agy-cli', gitDeliveryMode: 'local_only' }],
+      })
+      const mem = new InMemoryExecutorAdapter()
+      await domain.dispatchLaunches({ 'agy-cli': mem })
+      const launched = domain.get(tClean!.id)!
+      domain.needsReconcile(launched.id, '模拟中断', launched.assignmentId!, launched.generation, { confirmedQuiescent: true })
+      assert.equal(domain.store.listLeases(repoDir).length, 0)
+
+      domain.store.saveDoc('report_draft', launched.id, {
+        summary: '上一代草稿摘要',
+        deniedReason: '报告权限被拒',
+        assignmentId: launched.assignmentId!,
+        generation: launched.generation,
+        hostSessionId: 'sess-draft-1',
+        savedAt: new Date().toISOString(),
+      })
+      const desc = domain.read(launched.ref)
+      assert.ok(desc)
+      const draftItem = (desc.items as Array<{ kind?: string; summary?: string }>).find(i => i.kind === 'report_draft')
+      assert.equal(draftItem?.summary, '上一代草稿摘要')
+      const freshHandle = domain.store.getWorkerHandle(launched.assignmentId!)!
+      domain.store.saveWorkerHandle({ ...freshHandle, status: 'stopped', endedAt: new Date().toISOString() })
+      const freshRow = domain.store.getTicketIndex(launched.id)!
+      domain.store.updateTicketIndex({ ...freshRow, status: 'paused', waitReason: '报告权限被拒' })
+      const resumed = domain.control({ opId: 'resume-handoff-1', id: launched.id, action: 'resume' })
+      assert.equal(resumed.status, 'queued')
+      const nextHandle = domain.beginLaunch(launched.id)
+      assert.ok(nextHandle?.ctx.instructions.includes('[前代交接摘要]'))
+      assert.ok(nextHandle?.ctx.instructions.includes('上一代草稿摘要'))
+    } finally {
+      domain.close()
+    }
   })
 })

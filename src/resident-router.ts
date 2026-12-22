@@ -6,6 +6,7 @@ import WebSocket from 'ws'
 import { discoverConfiguredMcpServers } from './adapters/codex-app-server.ts'
 import {
   buildCodexSensitiveFilesystemMap,
+  classifyApprovalOptionIntent,
   isRouterPermissionAllowed,
   RESIDENT_ROUTER_MCP_NAME,
 } from './workspace-guard.ts'
@@ -58,13 +59,11 @@ function buildLocalChannelRef(channel: ChannelContext, workspaceDir: string) {
 }
 
 export const RESIDENT_ROUTER_TOKEN_HEADER = 'x-super-agent-resident-router-token'
-const DEFAULT_SOFT_TIMEOUT_MS = 12_000
+const DEFAULT_SOFT_TIMEOUT_MS = 18_000
 const DEFAULT_HARD_TIMEOUT_MS = 60_000
 const DEFAULT_STOP_GRACE_MS = 1_500
 const DEFAULT_MAX_SESSION_TURNS = 35
 const DEFAULT_MAX_SESSION_CACHED_TOKENS = 1_000_000
-const APPROVAL_ALLOW_TERMS = new Set(['allow', 'approve', 'approved', 'yes', '批准', '允许', '同意'])
-const APPROVAL_DENY_TERMS = new Set(['deny', 'reject', 'rejected', 'no', '拒绝', '不同意', '否决', '不允许'])
 const WINDOW_MUTATING_TOOLS = new Set([
   'sa_submit',
   'sa_follow',
@@ -358,6 +357,7 @@ interface LiveRouterHostSlot {
   expectedModelName: string | null
   observedModelConfig: AgyObservedModelConfig | null
   configEvidenceSource: ModelEvidenceSource | null
+  lastClientSessionId: string | null
   liveWs: WebSocket | null
   liveCodexSocketPath: string | null
   liveCodexTurnResolve: ((text: string) => void) | null
@@ -627,16 +627,17 @@ function parseExplicitOptionMatch(
     const matched = options.find(opt => stripTerminalCommandPunctuation(opt).toLowerCase() === lower)
     if (matched) {
       if (kind === 'approval') {
-        const optLower = stripTerminalCommandPunctuation(matched).toLowerCase()
-        if (APPROVAL_ALLOW_TERMS.has(optLower)) return { allow: true, reply: trimmed }
-        if (APPROVAL_DENY_TERMS.has(optLower)) return { allow: false, reply: trimmed }
+        const intent = classifyApprovalOptionIntent(matched)
+        if (intent === 'allow') return { allow: true, reply: trimmed }
+        if (intent === 'deny') return { allow: false, reply: trimmed }
       }
       return { reply: matched.trim() }
     }
   }
   if (kind === 'approval') {
-    if (APPROVAL_ALLOW_TERMS.has(lower)) return { allow: true, reply: trimmed }
-    if (APPROVAL_DENY_TERMS.has(lower)) return { allow: false, reply: trimmed }
+    const intent = classifyApprovalOptionIntent(cleaned)
+    if (intent === 'allow') return { allow: true, reply: trimmed }
+    if (intent === 'deny') return { allow: false, reply: trimmed }
   }
   return null
 }
@@ -652,6 +653,7 @@ export function buildResidentRouterPrompt(input: {
   readonly items: readonly { readonly triggerId: string; readonly text: string }[]
   readonly snapshot: ResidentRouterContextSnapshot
   readonly routerHost?: ExecutionPoolKey
+  readonly previousClientSessionId?: string | null
 }): string {
   const isCodexTarget = input.envelope.kind === 'window'
     ? input.envelope.surface === 'codex-cli'
@@ -665,8 +667,10 @@ export function buildResidentRouterPrompt(input: {
     `临时目录与安全清理规范：临时产物放 ${hostTmpDir}，隔离目录为 ${hostQuarantineDir}；派单涉及临时文件时要求 Worker 完工前关闭临时进程并安全清理本工单新建产物（严禁递归永久删除；失败或待排障现场保留）。`,
     `删除授权与凭据隔离：既有文件、历史数据与备份默认保护；若用户明确指名删除特定目标则在该范围内直接执行（优先移入废纸篓或 ${hostQuarantineDir}），无需重复发起 sa_worker_attention 反问；严格遵守 admin/ 与 backups/ 隔离，严禁读取或泄露管理凭证。`,
     '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。向用户汇报进展或结果时一律使用任务标题概括，不要以 T-编号 开头暴露内部编号。',
+    '完整保留用户约束：用户指定的每一个 /skill、模型、推理档位、工具与交付限制必须原样写入 sa_submit / sa_follow 的 instructions，严禁擅自删减。',
     '前置确认与立即建单约束：凡用户交办具体分析、核对、开发、修改等任务，即使附带“开始前先确认输出格式/方案”等前置确认要求，也必须立即调用 sa_submit 创建后台工单，并将前置确认要求写入工单 instructions（由后台 Worker 启动后发起 sa_worker_attention 提问），严禁 Router 留在对话层反问而不建单。',
-    '多意图协调约束：若用户输入同时包含多意图（如答复挂起问题并补充新要求，或暂停/取消某任务并保持另一任务继续/查询进度），同一回合内按顺序调用对应工具（如答复问题并包含新约束时必须同时调用 sa_resolve_attention + sa_follow，或对目标工单调 sa_control + sa_status），按工作目标语义识别目标（无需编号）。',
+    '多意图与原子停止约束：若用户输入同时包含多意图，同一回合内按顺序调用对应工具（例如 sa_resolve_attention + sa_follow，或 sa_control + sa_status，按工作目标语义识别目标，无需编号）；当用户同时表达拒绝当前审批并停止/取消任务（或停止全部 Worker）时，直接对目标工单调用 sa_control(action="cancel")（服务端会自动撤回待决审批并停机），严禁先调用 sa_resolve_attention(allow=false) 唤醒 Worker。',
+    '状态准确约束：回复中的工单状态与并发排队说明必须基于工具调用返回后的最新状态，严禁凭派单/恢复前的旧锁状态推测或预测后续执行顺序。',
     '执行体系隔离约束：codex-cli 前台仅允许使用 codex-cli 后台池，agy-app 与 agy-cli 前台仅允许使用 agy-cli 后台池；调用 sa_submit 或 sa_spawn_subtask 时省略 targetPool，严禁跨体系指定 targetPool。',
     '可恢复控制约定：状态为 paused、failed 或已静默 needs_reconcile 的工单，用户要求恢复/重试或取消时均可调用 sa_control(action="resume" | "cancel") 处理。',
     '工具调用约定：只读任务传 mode="live_read"；写码或本地提交任务传 mode="write"、gitDeliveryMode="local_only"，省略 isolateWorktree 由系统按冲突自动隔离。',
@@ -675,7 +679,10 @@ export function buildResidentRouterPrompt(input: {
     '追问活跃工单调 sa_follow；答复挂起 Attention 调 sa_resolve_attention；暂停/恢复/取消调 sa_control；除非用户明确要求同步等待，否则绝不调 sa_wait。',
   ]
   if (input.envelope.kind === 'window') {
-    lines.push(`当前窗口信封: surface=${input.envelope.surface}, workspace=${input.envelope.workspace}`)
+    lines.push(`当前窗口信封: surface=${input.envelope.surface}, clientSessionId=${input.envelope.clientSessionId}, workspace=${input.envelope.workspace}`)
+    if (input.previousClientSessionId && input.previousClientSessionId !== input.envelope.clientSessionId) {
+      lines.push(`跨窗切换提醒: 上一回合来自另一窗口(${input.previousClientSessionId})；严禁自动对上一窗口的非本窗工单调用 sa_follow；仅当用户明确要求在本窗接管时才可调用 sa_takeover，且必须在回复中明示已从原窗口接管。`)
+    }
   } else {
     lines.push(`当前外部来源信封: sourceScope=${input.envelope.sourceScope}, workspace=${input.envelope.workspace}`)
   }
@@ -806,6 +813,7 @@ export class ResidentRouter {
       expectedModelName: null,
       observedModelConfig: null,
       configEvidenceSource: null,
+      lastClientSessionId: null,
       liveWs: null,
       liveCodexSocketPath: null,
       liveCodexTurnResolve: null,
@@ -1179,10 +1187,11 @@ export class ResidentRouter {
           await this.options.onAfterFastPath?.({ kind: 'control', ticketId: id })
           latestStatus = domain.get(id)?.status ?? result.status
         }
+        const ticketLabel = domain.get(id)?.title ? `「${domain.get(id)!.title}」` : id
         return {
           kind: 'control',
           ticketId: id,
-          reply: `${id} 操作编号 ${opId}，当前状态 ${latestStatus}。`,
+          reply: `${ticketLabel} 已提交控制，当前状态 ${latestStatus}。`,
         }
       } catch (error) {
         return {
@@ -1273,11 +1282,13 @@ export class ResidentRouter {
     }
 
     const singleControlMatch = !hasQuestionOrQuoteFraming(trimmed)
-      ? /^(暂停|取消|停止|恢复)(?:当前|刚才的?|这个)?(?:任务|工单)?$/i.exec(stripTerminalCommandPunctuation(trimmed))
+      ? /^(暂停|取消|停止|恢复重试|恢复|重试|继续)(?:当前|刚才的?|这个)?(?:任务|工单)?$/i.exec(stripTerminalCommandPunctuation(trimmed))
       : null
     if (singleControlMatch) {
       const verb = singleControlMatch[1]!
-      const action: ControlAction = verb === '暂停' ? 'pause' : (verb === '恢复' ? 'resume' : 'cancel')
+      const action: ControlAction = verb === '暂停'
+        ? 'pause'
+        : ((verb === '恢复' || verb === '恢复重试' || verb === '重试' || verb === '继续') ? 'resume' : 'cancel')
       const eligible = snapshot.activeTickets.filter(t => {
         if (action === 'pause') return t.status === 'running' || t.status === 'launching' || t.status === 'queued'
         if (action === 'resume') return t.status === 'paused' || t.status === 'failed' || t.status === 'needs_reconcile'
@@ -1311,7 +1322,7 @@ export class ResidentRouter {
             return {
               kind: 'control',
               ticketId: target.id,
-              reply: `${targetLabel} 已提交控制（操作编号 ${opId}，当前状态 ${latestStatus}）。`,
+              reply: `${targetLabel} 已提交控制，当前状态 ${latestStatus}。`,
             }
           } catch {}
         }
@@ -2399,12 +2410,17 @@ export class ResidentRouter {
   }
 
   private async executeWithHostSession(input: ResidentRouterHandlerInput, slot: LiveRouterHostSlot): Promise<ResidentRouterHandlerResult> {
+    const previousClientSessionId = slot.lastClientSessionId
     const prompt = buildResidentRouterPrompt({
       envelope: input.envelope,
       items: input.items,
       snapshot: input.snapshot,
       routerHost: slot.host,
+      previousClientSessionId,
     })
+    if (input.envelope.kind === 'window') {
+      slot.lastClientSessionId = input.envelope.clientSessionId
+    }
     if (slot.host === 'codex-cli') {
       const threadId = await this.ensureLiveCodexSession(slot, input.mcpUrl)
       slot.liveReplyText = ''

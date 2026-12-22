@@ -1386,6 +1386,8 @@ export class ForgeChannel {
       const branchName = inspection.isGitRepo
         ? (input.branchName?.trim() || await this.resolveCurrentBranch(inspection.workspaceDir).catch(() => undefined))
         : undefined
+      const commit = inspection.isGitRepo ? this.workspaceManager.currentCommit(inspection.workspaceDir) : undefined
+      const hint = branchName ? `；可手动执行 git merge ${branchName} 合入主分支` : ''
       return {
         status: 'local_only',
         platform: target.kind === 'github' || target.kind === 'gitea' ? target.kind : 'local',
@@ -1394,7 +1396,8 @@ export class ForgeChannel {
         prCreated: false,
         merged: false,
         ...(branchName !== undefined ? { branchName } : {}),
-        summary: '按 local_only 策略保留本地提交，未推送分支也未创建 PR',
+        ...(commit !== undefined ? { verifiedCommit: commit } : {}),
+        summary: `按 local_only 策略保留本地提交${commit ? ` (${commit.slice(0, 12)})` : ''}，未推送分支也未创建 PR${hint}`,
       }
     }
 
