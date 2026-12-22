@@ -937,3 +937,68 @@ test('11. 面板渲染包含 needs_reconcile 提醒与标题优先展示', () =>
   assert.ok(html.includes('needs-reconcile-banner'))
   assert.ok(html.includes('需人工核对原因: '))
 })
+
+test('12. 面板排序置顶活跃单、隐藏终态 Watchdog 提醒、回执倒序去前缀、动态 Pools 与折叠空闲会话', async () => {
+  await withTempDir(async dir => {
+    const { coordinator } = await startCoordinator(dir)
+    try {
+      const hostClient = await openMcpClient(coordinator)
+      const panel = await mountPanel(coordinator, hostClient)
+      const snapshot = {
+        policy: coordinator.domain.getAutoRoutePolicy(),
+        pools: [
+          { poolKey: 'agy-cli', maxWorkers: 10, activeSlots: 1, queuedCount: 0, rateLimited: false, tokenUsage: { totalTokens: 5000, inputTokens: 4500, cachedInputTokens: 3600, outputTokens: 500 } },
+          { poolKey: 'codex-cli', maxWorkers: 10, activeSlots: 0, queuedCount: 0, rateLimited: false, tokenUsage: null },
+        ],
+        tickets: [
+          { id: 'T-01', poolKey: 'agy-cli', surface: 'agy-app', workspace: NO_WORKSPACE, title: '旧已完成任务', status: 'completed', updatedAt: '2026-12-21T00:00:00.000Z', summary: '旧结果摘要' },
+          { id: 'T-02', poolKey: 'agy-cli', surface: 'agy-app', workspace: NO_WORKSPACE, title: '新已失败任务', status: 'failed', updatedAt: '2026-12-22T01:00:00.000Z', summary: '失败摘要', waitReason: '工单 T-02 模型不匹配' },
+          { id: 'T-03', poolKey: 'agy-cli', surface: 'agy-app', workspace: NO_WORKSPACE, title: '当前运行任务', status: 'running', updatedAt: '2026-12-22T02:00:00.000Z', summary: '正在执行测试' },
+        ],
+        attentions: [],
+        outbox: [
+          { id: 'ob-1', ticketId: 'T-01', kind: 'reply', status: 'sent', text: '最早的回执' },
+          { id: 'ob-2', ticketId: 'T-03', kind: 'notice', status: 'pending', text: '[T-03 | kind=approval | gen=1 | ws=/repo] 最新审批请求' },
+        ],
+        recentWatchdogDiagnoses: [
+          { id: 'd-done', ticketId: 'T-02', verdict: 'looping', userMessage: '终态不应显示', advisorySent: true },
+        ],
+        watchdogTokenUsage: { totalTokens: 1200, inputTokens: 1000, cachedInputTokens: 0, outputTokens: 200 },
+        routerSessions: [
+          { clientSessionId: 'active-s1', surface: 'agy-app', workspace: NO_WORKSPACE, status: 'active', title: '当前主会话\n补充', ticketIds: ['T-03'], selfTokenUsage: { totalTokens: 300, inputTokens: 200, cachedInputTokens: 0, outputTokens: 100 } },
+          { clientSessionId: 'idle-1', surface: 'agy-cli', workspace: NO_WORKSPACE, status: 'idle', title: null, ticketIds: [], selfTokenUsage: null },
+          { clientSessionId: 'idle-2', surface: 'agy-cli', workspace: NO_WORKSPACE, status: 'idle', title: null, ticketIds: [], selfTokenUsage: null },
+          { clientSessionId: 'idle-3', surface: 'agy-cli', workspace: NO_WORKSPACE, status: 'idle', title: null, ticketIds: [], selfTokenUsage: null },
+          { clientSessionId: 'idle-4', surface: 'agy-cli', workspace: NO_WORKSPACE, status: 'idle', title: null, ticketIds: [], selfTokenUsage: null },
+          { clientSessionId: 'idle-5', surface: 'agy-cli', workspace: NO_WORKSPACE, status: 'idle', title: null, ticketIds: [], selfTokenUsage: null },
+        ],
+        workspaces: [NO_WORKSPACE],
+      }
+      panel.deliver({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: snapshot } })
+
+      const ticketIdsInOrder = panel.root.find(el => 'data-ticket-id' in el.attrs).map(el => el.attrs['data-ticket-id'])
+      assert.deepEqual(ticketIdsInOrder, ['T-03', 'T-02', 'T-01'], '活跃单应置顶，终态单按更新时间倒序')
+      assert.equal(panel.root.byAttr('data-role', 'watchdog-advisories').length, 0, '终态工单的 Watchdog 提醒应隐藏')
+      assert.equal(panel.root.byAttr('data-ticket-id', 'T-03')[0]!.byAttr('data-role', 'status')[0]!.textContent, '运行中')
+      assert.equal(panel.root.byAttr('data-ticket-id', 'T-03')[0]!.byAttr('data-role', 'ticket-summary')[0]!.textContent, '正在执行测试')
+      assert.ok(panel.root.byAttr('data-role', 'kpi-summary')[0]!.textContent.includes('Watchdog 1.2k tok'))
+      assert.ok(panel.root.byAttr('data-node', 'pools')[0]!.textContent.includes('2 Pools'))
+
+      const receipts = panel.root.find(el => 'data-outbox-status' in el.attrs)
+      assert.equal(receipts.length, 2)
+      assert.ok(receipts[0]!.textContent.includes('当前运行任务') && receipts[0]!.textContent.includes('最新审批请求'))
+      assert.ok(!receipts[0]!.textContent.includes('[T-03 | kind=approval'))
+      assert.ok(receipts[0]!.textContent.includes('待回投'))
+      assert.ok(receipts[1]!.textContent.includes('旧已完成任务'))
+
+      assert.equal(panel.root.find(el => 'data-router-session' in el.attrs).length, 3, '超过 5 条且含空闲空会话时应默认折叠')
+      const expandBtn = panel.root.byAttr('data-action', 'toggle-idle-sessions')[0]!
+      assert.ok(expandBtn.textContent.includes('展开其余 3 条历史空闲会话'))
+      expandBtn.fire('click')
+      assert.equal(panel.root.find(el => 'data-router-session' in el.attrs).length, 6, '点击展开后应显示全部会话')
+      assert.ok(panel.root.byAttr('data-action', 'toggle-idle-sessions')[0]!.textContent.includes('收起历史空闲会话'))
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
