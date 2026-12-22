@@ -5,11 +5,12 @@ import { join, posix } from 'node:path'
 import WebSocket from 'ws'
 import { discoverConfiguredMcpServers } from './adapters/codex-app-server.ts'
 import { canonicalizeSandboxPath } from './adapters/seatbelt.ts'
-import { readAgyTranscriptModelEvidence } from './adapters/agy-transcript.ts'
-import { readCodexRolloutModelEvidence } from './adapters/codex-transcript.ts'
+import { readAgyTranscriptModelEvidence, snapshotAgyTranscriptBoundary } from './adapters/agy-transcript.ts'
+import { readCodexRolloutModelEvidence, snapshotCodexRolloutBoundary } from './adapters/codex-transcript.ts'
 import {
   agyModelsMatch,
   composeAgyObservedModel,
+  extractEffortFromModelName,
   extractModelConfigFromOptions,
   extractModelConfigFromUpdate,
   parseEffortValue,
@@ -2731,6 +2732,10 @@ export class ResidentRouter {
       completion.catch(() => {})
       try {
         const turnStartedAt = new Date().toISOString()
+        const codexBoundary = snapshotCodexRolloutBoundary({
+          threadId,
+          codexHomeDir: process.env.CODEX_HOME,
+        })
         const rawTurnStart = await this.sendLiveRpc(slot, 'turn/start', {
           threadId,
           input: [{ type: 'text', text: prompt, text_elements: [] }],
@@ -2738,6 +2743,7 @@ export class ResidentRouter {
         }, this.hardTimeoutMs)
         const turnResp = asRecord(rawTurnStart)
         const turnObj = asRecord(turnResp.turn)
+        const turnId = firstNonEmptyString(turnObj.id, turnObj.turnId, turnResp.turnId) || null
         const reqModelBefore = slot.model.model?.trim() || null
         const reqEffortBefore = slot.model.reasoningEffort ?? null
         const turnModel = firstNonEmptyString(turnObj.model, turnResp.model) || null
@@ -2753,6 +2759,8 @@ export class ResidentRouter {
           threadId,
           codexHomeDir: process.env.CODEX_HOME,
           minTimestamp: turnStartedAt,
+          boundary: codexBoundary,
+          turnId,
         })
         if (rolloutEv && rolloutEv.turnContextCount > 0) {
           const reqModel = slot.model.model?.trim() || null
@@ -2823,6 +2831,9 @@ export class ResidentRouter {
             runtimeConfirmedModel: null,
             modelEvidenceSource: fallbackCfgSource,
             modelEvidenceAt: null,
+            reasoningEvidenceSource: slot.modelStatus?.reasoningEvidenceSource === 'codex_rollout'
+              ? (slot.modelStatus?.confirmedReasoningEffort ? 'codex_thread_start' : null)
+              : (slot.modelStatus?.reasoningEvidenceSource ?? null),
             warning: 'model_unconfirmed: 当前回合缺少实际推理记录，未沿用上轮运行时证明',
           }
           this.persistState()
@@ -2849,6 +2860,11 @@ export class ResidentRouter {
       slot.latestAgyTurnUsage = null
       try {
         const turnStartedAt = new Date().toISOString()
+        const brainDir = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
+        const agyBoundary = snapshotAgyTranscriptBoundary({
+          brainDir,
+          conversationId: sessionId,
+        })
         const promptResult = await this.sendLiveRpc(slot, 'session/prompt', {
           sessionId,
           prompt: [{ type: 'text', text: prompt }],
@@ -2864,11 +2880,11 @@ export class ResidentRouter {
         }
         const reqModel = slot.model.model?.trim() || null
         if (reqModel) {
-          const brainDir = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
           const trEv = readAgyTranscriptModelEvidence({
             brainDir,
             conversationId: sessionId,
             minTimestamp: turnStartedAt,
+            boundary: agyBoundary,
           })
           if (trEv && trEv.plannerStepCount > 0) {
             const resolvedId = slot.modelStatus?.resolvedModelId ?? reqModel
@@ -2921,19 +2937,23 @@ export class ResidentRouter {
               this.persistState()
               throw new Error(slot.modelStatus.warning ?? 'AGY Router 实际推理模型不匹配')
             }
+            const actualModel = trEv.latestModel ?? trEv.models[0] ?? slot.modelStatus?.confirmedModel ?? null
+            const inferredEffort = extractEffortFromModelName(actualModel)
+            const reqEffort = slot.model.reasoningEffort ?? null
+            const confirmedEffort = inferredEffort ?? slot.modelStatus?.confirmedReasoningEffort ?? null
             slot.modelStatus = {
               ...(slot.modelStatus ?? {
                 requestedModel: reqModel,
-                confirmedModel: trEv.latestModel ?? trEv.models[0] ?? null,
+                confirmedModel: actualModel,
                 modelConfirmed: true,
                 modelMismatch: false,
-                requestedReasoningEffort: slot.model.reasoningEffort ?? null,
-                confirmedReasoningEffort: null,
-                reasoningConfirmed: !slot.model.reasoningEffort,
+                requestedReasoningEffort: reqEffort,
+                confirmedReasoningEffort: confirmedEffort,
+                reasoningConfirmed: !reqEffort || confirmedEffort === reqEffort,
                 reasoningMismatch: false,
                 warning: null,
               }),
-              confirmedModel: trEv.latestModel ?? trEv.models[0] ?? slot.modelStatus?.confirmedModel ?? null,
+              confirmedModel: actualModel,
               modelConfirmed: true,
               modelMismatch: false,
               modelUnconfirmed: false,
@@ -2941,6 +2961,9 @@ export class ResidentRouter {
               runtimeConfirmedModel: trEv.latestModel ?? trEv.models[0] ?? null,
               modelEvidenceSource: 'agy_transcript',
               modelEvidenceAt: trEv.latestAt ?? new Date().toISOString(),
+              confirmedReasoningEffort: confirmedEffort,
+              reasoningConfirmed: !reqEffort || confirmedEffort === reqEffort,
+              ...(inferredEffort ? { reasoningEvidenceSource: 'agy_transcript' as const } : {}),
               warning: null,
             }
             this.persistState()

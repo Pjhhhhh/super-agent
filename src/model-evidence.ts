@@ -152,6 +152,41 @@ export function assertModelAndEffortConsistent(
   }
 }
 
+export function resolveModelAndEffort(input: {
+  readonly explicitModel?: string | null
+  readonly explicitEffort?: ReasoningEffort | null
+  readonly fallbackModel?: string | null
+  readonly fallbackEffort?: ReasoningEffort | null
+}): {
+  readonly model: string | null
+  readonly reasoningEffort: ReasoningEffort | undefined
+} {
+  const explicitModel = typeof input.explicitModel === 'string' && input.explicitModel.trim()
+    ? input.explicitModel.trim()
+    : null
+  const explicitEffort = input.explicitEffort ?? null
+  const fallbackModel = typeof input.fallbackModel === 'string' && input.fallbackModel.trim()
+    ? input.fallbackModel.trim()
+    : null
+  const fallbackEffort = input.fallbackEffort ?? null
+  if (explicitModel && explicitEffort) {
+    assertModelAndEffortConsistent(explicitModel, explicitEffort)
+  }
+  const model = explicitModel ?? fallbackModel
+  let reasoningEffort: ReasoningEffort | undefined
+  if (explicitEffort) {
+    reasoningEffort = explicitEffort
+  } else if (explicitModel) {
+    reasoningEffort = extractEffortFromModelName(explicitModel) !== null
+      ? undefined
+      : (fallbackEffort ?? undefined)
+  } else {
+    reasoningEffort = fallbackEffort ?? undefined
+  }
+  assertModelAndEffortConsistent(model, reasoningEffort)
+  return { model, reasoningEffort }
+}
+
 function formatEffortLabel(effort: ReasoningEffort): string {
   if (effort === 'xhigh') return 'XHigh'
   return `${effort.charAt(0).toUpperCase()}${effort.slice(1)}`

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -985,7 +986,7 @@ test('P0-2-router-per-turn-proof: 常驻 Router 逐回合独立校验运行时�
     const logDir = join(brain, sid, '.system_generated', 'logs')
     mkdirSync(repo, { recursive: true })
     mkdirSync(logDir, { recursive: true })
-
+    const fixedAtFile = join(dir, 'agy-fixed-at.txt')
     const fakeAgy = join(dir, 'fake-agy-turnproof.mjs')
     writeFileSync(fakeAgy, `#!/usr/bin/env node
 import fs from 'node:fs'
@@ -993,6 +994,8 @@ import path from 'node:path'
 import readline from 'node:readline'
 const write = o => process.stdout.write(JSON.stringify(o) + '\\n')
 const trPath = ${JSON.stringify(join(logDir, 'transcript.jsonl'))}
+const fixedAtFile = ${JSON.stringify(fixedAtFile)}
+let fixedAt = ''
 let turn = 0
 const rl = readline.createInterface({ input: process.stdin })
 rl.on('close', () => process.exit(0))
@@ -1004,9 +1007,17 @@ rl.on('line', line => {
   else if (m.method === 'session/set_model') write({ jsonrpc: '2.0', id: m.id, result: { modelId: m.params.modelId } })
   else if (m.method === 'session/prompt') {
     turn += 1
+    fs.mkdirSync(path.dirname(trPath), { recursive: true })
     if (turn === 1) {
-      fs.mkdirSync(path.dirname(trPath), { recursive: true })
-      fs.appendFileSync(trPath, JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: new Date().toISOString(), input_tokens: 100, output_tokens: 10 }) + '\\n')
+      fixedAt = new Date().toISOString().slice(0, 19) + 'Z'
+      fs.writeFileSync(fixedAtFile, fixedAt)
+      fs.appendFileSync(trPath, JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: fixedAt, input_tokens: 100, output_tokens: 10 }) + '\\n')
+    } else if (turn === 2) {
+      fs.appendFileSync(trPath, JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: 'turn-2-no-planner' }) + '\\n')
+    } else if (turn === 3) {
+      fixedAt = new Date().toISOString().slice(0, 19) + 'Z'
+      fs.writeFileSync(fixedAtFile, fixedAt)
+      fs.appendFileSync(trPath, JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', created_at: fixedAt, input_tokens: 120, output_tokens: 12 }) + '\\n')
     }
     write({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'turn-' + turn } } } })
     write({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } })
@@ -1033,9 +1044,9 @@ rl.on('line', line => {
       const s1 = coord.residentRouter.getModelStatus('agy-cli')
       assert.equal(s1?.modelConfirmed, true)
       assert.equal(s1?.runtimeModelConfirmed, true)
+      assert.equal(s1?.modelEvidenceSource, 'agy_transcript')
       assert.ok(s1?.modelEvidenceAt)
 
-      await new Promise(r => setTimeout(r, 1200))
       const r2 = await coord.residentRouter.handleTurn({
         surface: 'agy-cli',
         clientSessionId: 'u-tp',
@@ -1049,8 +1060,284 @@ rl.on('line', line => {
       assert.equal(s2?.modelEvidenceAt, null)
       assert.equal(s2?.modelUnconfirmed, true)
       assert.notEqual(s2?.modelEvidenceSource, 'agy_transcript')
+
+      const r3 = await coord.residentRouter.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'u-tp',
+        workspace: repo,
+        text: '你好，第三轮问答',
+      })
+      assert.equal(r3.reply, 'turn-3')
+      const s3 = coord.residentRouter.getModelStatus('agy-cli')
+      assert.equal(s3?.modelConfirmed, true)
+      assert.equal(s3?.runtimeModelConfirmed, true)
+      assert.equal(s3?.modelEvidenceSource, 'agy_transcript')
+      assert.equal(s3?.modelEvidenceAt, readFileSync(fixedAtFile, 'utf8').trim())
     } finally {
       await coord.stop()
+    }
+  })
+})
+
+test('P0-2-codex-router-rapid-turn-proof: Codex Router 快速连续回合按字节边界与 turn_id 独立校验', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    const home = join(dir, 'home')
+    const codexHome = join(dir, 'codex-home')
+    const sessionsDir = join(codexHome, 'sessions', '2026', '12', '22')
+    const threadId = '019a0000-0000-7000-8000-000000000099'
+    const rolloutPath = join(sessionsDir, `rollout-2026-12-22T01-00-00-${threadId}.jsonl`)
+    mkdirSync(repo, { recursive: true })
+    mkdirSync(home, { recursive: true })
+    mkdirSync(sessionsDir, { recursive: true })
+    const fixedAtFile = join(dir, 'codex-fixed-at.txt')
+    const fakeCodex = join(dir, 'fake-codex-turnproof.mjs')
+    const wsModulePath = createRequire(import.meta.url).resolve('ws')
+    writeFileSync(fakeCodex, `#!/usr/bin/env node
+import fs from 'node:fs'
+import path from 'node:path'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+const require = createRequire(import.meta.url)
+const { WebSocketServer } = require(${JSON.stringify(wsModulePath)})
+const listenIdx = process.argv.indexOf('--listen')
+const sockUrl = process.argv[listenIdx + 1]
+const sockPath = sockUrl.replace(/^unix:\\/\\//, '')
+const rolloutPath = ${JSON.stringify(rolloutPath)}
+const threadId = ${JSON.stringify(threadId)}
+const fixedAtFile = ${JSON.stringify(fixedAtFile)}
+let fixedAt = ''
+let turn = 0
+const server = createServer()
+const wss = new WebSocketServer({ server })
+wss.on('connection', ws => {
+  ws.on('message', raw => {
+    const m = JSON.parse(String(raw))
+    if (m.method === 'initialize') {
+      ws.send(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { userAgent: 'fake-codex' } }))
+    } else if (m.method === 'thread/start') {
+      ws.send(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { thread: { id: threadId, model: 'gpt-6.2-sol' }, model: 'gpt-6.2-sol', effort: 'low' } }))
+    } else if (m.method === 'turn/start') {
+      turn += 1
+      const turnId = 'turn-' + turn
+      fs.mkdirSync(path.dirname(rolloutPath), { recursive: true })
+      if (turn === 1 || turn === 3) {
+        fixedAt = new Date().toISOString().slice(0, 19) + 'Z'
+        fs.writeFileSync(fixedAtFile, fixedAt)
+        fs.appendFileSync(rolloutPath, JSON.stringify({
+          timestamp: fixedAt,
+          type: 'turn_context',
+          payload: { turn_id: turnId, model: 'gpt-6.2-sol', effort: 'low' },
+        }) + '\\n')
+      }
+      ws.send(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { turn: { id: turnId, model: 'gpt-6.2-sol', effort: 'low' } } }))
+      setImmediate(() => {
+        ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'codex-' + turnId } }))
+        ws.send(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: turnId, status: 'completed' } } }))
+      })
+    }
+  })
+})
+server.listen(sockPath)
+process.on('SIGTERM', () => { wss.close(); server.close(); process.exit(0) })
+`, { mode: 0o755 })
+
+    const prevCodexHome = process.env.CODEX_HOME
+    process.env.CODEX_HOME = codexHome
+    const settings: HostRoutingSettings = {
+      ...makeSettings('gemini-helium-low'),
+      routerHost: 'codex-cli',
+    }
+    const coord = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: home }),
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      settings,
+      residentRouterCodexBin: fakeCodex,
+    })
+    await coord.start()
+    try {
+      const r1 = await coord.residentRouter.handleTurn({
+        surface: 'codex-cli',
+        clientSessionId: 'u-ctp',
+        workspace: repo,
+        text: '你好，Codex 第一轮',
+      })
+      assert.equal(r1.reply, 'codex-turn-1')
+      const s1 = coord.residentRouter.getModelStatus('codex-cli')
+      assert.equal(s1?.modelConfirmed, true)
+      assert.equal(s1?.runtimeModelConfirmed, true)
+      assert.equal(s1?.reasoningConfirmed, true)
+      assert.equal(s1?.modelEvidenceSource, 'codex_rollout')
+      assert.equal(s1?.reasoningEvidenceSource, 'codex_rollout')
+
+      const r2 = await coord.residentRouter.handleTurn({
+        surface: 'codex-cli',
+        clientSessionId: 'u-ctp',
+        workspace: repo,
+        text: '你好，Codex 第二轮',
+      })
+      assert.equal(r2.reply, 'codex-turn-2')
+      const s2 = coord.residentRouter.getModelStatus('codex-cli')
+      assert.equal(s2?.modelConfirmed, true)
+      assert.equal(s2?.runtimeModelConfirmed, false)
+      assert.equal(s2?.modelEvidenceAt, null)
+      assert.equal(s2?.modelUnconfirmed, true)
+      assert.equal(s2?.modelEvidenceSource, 'codex_thread_start')
+      assert.notEqual(s2?.reasoningEvidenceSource, 'codex_rollout')
+
+      const r3 = await coord.residentRouter.handleTurn({
+        surface: 'codex-cli',
+        clientSessionId: 'u-ctp',
+        workspace: repo,
+        text: '你好，Codex 第三轮',
+      })
+      assert.equal(r3.reply, 'codex-turn-3')
+      const s3 = coord.residentRouter.getModelStatus('codex-cli')
+      assert.equal(s3?.modelConfirmed, true)
+      assert.equal(s3?.runtimeModelConfirmed, true)
+      assert.equal(s3?.reasoningConfirmed, true)
+      assert.equal(s3?.modelEvidenceSource, 'codex_rollout')
+      assert.equal(s3?.reasoningEvidenceSource, 'codex_rollout')
+      assert.equal(s3?.modelEvidenceAt, readFileSync(fixedAtFile, 'utf8').trim())
+    } finally {
+      await coord.stop()
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = prevCodexHome
+    }
+  })
+})
+
+test('P1-2-model-effort-precedence: 显式自带档位模型覆盖池与父单默认档位，显式冲突仍拒绝', async () => {
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const settings: HostRoutingSettings = {
+      ...DEFAULT_HOST_ROUTING_SETTINGS,
+      routerHost: 'agy-cli',
+      pools: {
+        'agy-app': {
+          ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'],
+          roles: {
+            router: { model: 'gemini-helium-low', reasoningEffort: 'low' },
+            worker: { model: 'gemini-helium-low', reasoningEffort: 'low' },
+            watchdog: { model: 'gemini-helium-low', reasoningEffort: 'low' },
+          },
+        },
+        'agy-cli': {
+          ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'],
+          roles: {
+            router: { model: 'gemini-helium-low', reasoningEffort: 'low' },
+            worker: { model: 'gemini-helium-low', reasoningEffort: 'low' },
+            watchdog: { model: 'gemini-helium-low', reasoningEffort: 'low' },
+          },
+        },
+        'codex-cli': {
+          ...DEFAULT_HOST_ROUTING_SETTINGS.pools['codex-cli'],
+          roles: {
+            router: { model: 'gpt-6.2-sol', reasoningEffort: 'low' },
+            worker: { model: 'gpt-6.2-sol', reasoningEffort: 'low' },
+            watchdog: { model: 'gpt-6.2-sol', reasoningEffort: 'low' },
+          },
+        },
+      },
+    }
+    const domain = new Domain({ dbPath: join(dir, 'prec.sqlite'), settings })
+    try {
+      const [tOverride] = domain.submit({
+        opId: 'prec-override',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 'u-prec' },
+        message: 'override model only',
+        tasks: [{ title: 'ov', instructions: 'go', mode: 'live_read', role: 'worker', model: 'gemini-4-neon-medium' }],
+      })
+      const ovLaunch = domain.beginLaunch(tOverride!.id)
+      assert.ok(ovLaunch)
+      assert.equal(ovLaunch.roleModel.model, 'gemini-4-neon-medium')
+      assert.equal(ovLaunch.roleModel.reasoningEffort, undefined)
+
+      assert.throws(() => {
+        domain.submit({
+          opId: 'prec-conflict',
+          workspace: repo,
+          channel: { surface: 'agy-cli', clientSessionId: 'u-prec' },
+          message: 'explicit conflict',
+          tasks: [{ title: 'cf', instructions: 'go', mode: 'live_read', role: 'worker', model: 'gemini-4-neon-medium', reasoningEffort: 'low' }],
+        })
+      }, /冲突/)
+
+      const [tDefault] = domain.submit({
+        opId: 'prec-default',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 'u-prec' },
+        message: 'pool default',
+        tasks: [{ title: 'df', instructions: 'go', mode: 'live_read', role: 'worker' }],
+      })
+      const dfLaunch = domain.beginLaunch(tDefault!.id)
+      assert.ok(dfLaunch)
+      assert.equal(dfLaunch.roleModel.model, 'gemini-helium-low')
+      assert.equal(dfLaunch.roleModel.reasoningEffort, 'low')
+
+      const [tParent] = domain.submit({
+        opId: 'prec-parent',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 'u-prec' },
+        message: 'parent explicit',
+        tasks: [{ title: 'parent', instructions: 'go', mode: 'live_read', role: 'worker', model: 'gemini-helium-low', reasoningEffort: 'low' }],
+      })
+      const childOverride = domain.spawnChildTicket({
+        opId: 'prec-child-ov',
+        parentTicketId: tParent!.id,
+        title: 'child-ov',
+        instructions: 'go child',
+        mode: 'live_read',
+        role: 'worker',
+        model: 'gemini-4-neon-medium',
+      })
+      const childOvLaunch = domain.beginLaunch(childOverride.id)
+      assert.ok(childOvLaunch)
+      assert.equal(childOvLaunch.roleModel.model, 'gemini-4-neon-medium')
+      assert.equal(childOvLaunch.roleModel.reasoningEffort, undefined)
+
+      assert.throws(() => {
+        domain.spawnChildTicket({
+          opId: 'prec-child-cf',
+          parentTicketId: tParent!.id,
+          title: 'child-cf',
+          instructions: 'go child',
+          mode: 'live_read',
+          role: 'worker',
+          model: 'gemini-4-neon-medium',
+          reasoningEffort: 'low',
+        })
+      }, /冲突/)
+
+      const childInherit = domain.spawnChildTicket({
+        opId: 'prec-child-inh',
+        parentTicketId: tParent!.id,
+        title: 'child-inh',
+        instructions: 'go child',
+        mode: 'live_read',
+        role: 'worker',
+      })
+      const childInhLaunch = domain.beginLaunch(childInherit.id)
+      assert.ok(childInhLaunch)
+      assert.equal(childInhLaunch.roleModel.model, 'gemini-helium-low')
+      assert.equal(childInhLaunch.roleModel.reasoningEffort, 'low')
+
+      const [tCodexNoEffort] = domain.submit({
+        opId: 'prec-codex-ov',
+        workspace: repo,
+        channel: { surface: 'codex-cli', clientSessionId: 'u-prec-codex' },
+        message: 'codex model without effort',
+        tasks: [{ title: 'cx', instructions: 'go', mode: 'live_read', role: 'worker', model: 'gpt-6.3-astra' }],
+      })
+      const cxLaunch = domain.beginLaunch(tCodexNoEffort!.id)
+      assert.ok(cxLaunch)
+      assert.equal(cxLaunch.roleModel.model, 'gpt-6.3-astra')
+      assert.equal(cxLaunch.roleModel.reasoningEffort, 'low')
+    } finally {
+      domain.close()
     }
   })
 })

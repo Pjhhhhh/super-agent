@@ -204,6 +204,13 @@ export function readAgyTranscriptUsage(options: {
   return entry.summary
 }
 
+export interface AgyTranscriptBoundary {
+  readonly transcriptPath: string
+  readonly byteOffset: number
+  readonly maxStepIndex: number | null
+  readonly plannerLineCount: number
+}
+
 export interface AgyTranscriptModelEvidence {
   readonly transcriptPath: string
   readonly plannerStepCount: number
@@ -212,25 +219,111 @@ export interface AgyTranscriptModelEvidence {
   readonly latestAt: string | null
 }
 
+function resolveAgyEvidenceTranscriptPath(options: {
+  readonly transcriptPath?: string
+  readonly brainDir?: string
+  readonly conversationId?: string
+}): string | null {
+  const explicit = options.transcriptPath?.trim() || ''
+  if (explicit) return explicit
+  const conversationId = options.conversationId?.trim() || ''
+  const brainDir = options.brainDir?.trim() || ''
+  if (!brainDir || !isSafeConversationId(conversationId)) return null
+  return join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')
+}
+
+export function snapshotAgyTranscriptBoundary(options: {
+  readonly transcriptPath?: string
+  readonly brainDir?: string
+  readonly conversationId?: string
+}): AgyTranscriptBoundary | null {
+  const transcriptPath = resolveAgyEvidenceTranscriptPath(options)
+  if (!transcriptPath) return null
+  if (!existsSync(transcriptPath)) {
+    return {
+      transcriptPath,
+      byteOffset: 0,
+      maxStepIndex: null,
+      plannerLineCount: 0,
+    }
+  }
+  let buf: Buffer
+  try {
+    buf = readFileSync(transcriptPath)
+  } catch {
+    return {
+      transcriptPath,
+      byteOffset: 0,
+      maxStepIndex: null,
+      plannerLineCount: 0,
+    }
+  }
+  let maxStepIndex: number | null = null
+  let plannerLineCount = 0
+  for (const line of buf.toString('utf8').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let row: Record<string, unknown>
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
+      row = parsed as Record<string, unknown>
+    } catch {
+      continue
+    }
+    const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
+    if (rowType !== 'PLANNER_RESPONSE') continue
+    plannerLineCount += 1
+    if (typeof row.step_index === 'number' && Number.isFinite(row.step_index)) {
+      maxStepIndex = maxStepIndex === null ? row.step_index : Math.max(maxStepIndex, row.step_index)
+    }
+  }
+  return {
+    transcriptPath,
+    byteOffset: buf.length,
+    maxStepIndex,
+    plannerLineCount,
+  }
+}
+
 export function readAgyTranscriptModelEvidence(options: {
   readonly transcriptPath?: string
   readonly brainDir?: string
   readonly conversationId?: string
   readonly minTimestamp?: string | null
+  readonly boundary?: AgyTranscriptBoundary | null
 }): AgyTranscriptModelEvidence | null {
-  let transcriptPath = options.transcriptPath?.trim() || ''
-  if (!transcriptPath) {
-    const conversationId = options.conversationId?.trim() || ''
-    const brainDir = options.brainDir?.trim() || ''
-    if (!brainDir || !isSafeConversationId(conversationId)) return null
-    transcriptPath = join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')
-  }
-  if (!existsSync(transcriptPath)) return null
-  let raw = ''
+  const transcriptPath = resolveAgyEvidenceTranscriptPath(options)
+  if (!transcriptPath || !existsSync(transcriptPath)) return null
+  let buf: Buffer
   try {
-    raw = readFileSync(transcriptPath, 'utf8')
+    buf = readFileSync(transcriptPath)
   } catch {
     return null
+  }
+  const boundary = options.boundary
+  const samePath = Boolean(boundary && resolve(boundary.transcriptPath) === resolve(transcriptPath))
+  let raw = ''
+  let minStepExclusive: number | null = null
+  if (samePath && boundary && boundary.byteOffset > 0) {
+    if (buf.length === boundary.byteOffset) {
+      return {
+        transcriptPath,
+        plannerStepCount: 0,
+        models: [],
+        latestModel: null,
+        latestAt: null,
+      }
+    }
+    if (buf.length > boundary.byteOffset) {
+      raw = buf.subarray(boundary.byteOffset).toString('utf8')
+      minStepExclusive = boundary.maxStepIndex
+    } else {
+      raw = buf.toString('utf8')
+      minStepExclusive = null
+    }
+  } else {
+    raw = buf.toString('utf8')
   }
   const minMs = typeof options.minTimestamp === 'string' && options.minTimestamp.trim()
     ? Date.parse(options.minTimestamp)
@@ -253,6 +346,14 @@ export function readAgyTranscriptModelEvidence(options: {
     }
     const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
     if (rowType !== 'PLANNER_RESPONSE') continue
+    if (
+      minStepExclusive !== null
+      && typeof row.step_index === 'number'
+      && Number.isFinite(row.step_index)
+      && row.step_index <= minStepExclusive
+    ) {
+      continue
+    }
     const rowAt = typeof row.created_at === 'string' && row.created_at.trim() ? row.created_at.trim() : null
     if (thresholdMs !== null && rowAt) {
       const rowMs = Date.parse(rowAt)

@@ -55,6 +55,7 @@ export function resolveCodexRolloutPath(options: {
   readonly transcriptPath?: string
   readonly threadId?: string
   readonly codexHomeDir?: string
+  readonly skipNegativeCache?: boolean
 }): string | null {
   const explicit = options.transcriptPath?.trim()
   if (explicit && existsSync(explicit)) return explicit
@@ -67,17 +68,20 @@ export function resolveCodexRolloutPath(options: {
     if (existsSync(cached)) return cached
     rolloutPathCache.delete(cacheKey)
   }
-  const missingUntil = missingRolloutCache.get(cacheKey)
   const nowMs = Date.now()
-  if (missingUntil !== undefined && nowMs < missingUntil) {
-    return null
-  }
-  if (missingUntil !== undefined) {
-    missingRolloutCache.delete(cacheKey)
+  if (!options.skipNegativeCache) {
+    const missingUntil = missingRolloutCache.get(cacheKey)
+    if (missingUntil !== undefined && nowMs < missingUntil) {
+      return null
+    }
+    if (missingUntil !== undefined) {
+      missingRolloutCache.delete(cacheKey)
+    }
   }
   const sessionsDir = join(codexHome, 'sessions')
   const found = findRolloutPathRecursive(sessionsDir, `-${threadId}.jsonl`, 0)
   if (found) {
+    missingRolloutCache.delete(cacheKey)
     if (rolloutPathCache.size >= MAX_CACHE_ENTRIES) {
       const oldest = rolloutPathCache.keys().next().value
       if (oldest) rolloutPathCache.delete(oldest)
@@ -85,11 +89,13 @@ export function resolveCodexRolloutPath(options: {
     rolloutPathCache.set(cacheKey, found)
     return found
   }
-  if (missingRolloutCache.size >= MAX_CACHE_ENTRIES) {
-    const oldest = missingRolloutCache.keys().next().value
-    if (oldest) missingRolloutCache.delete(oldest)
+  if (!options.skipNegativeCache) {
+    if (missingRolloutCache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = missingRolloutCache.keys().next().value
+      if (oldest) missingRolloutCache.delete(oldest)
+    }
+    missingRolloutCache.set(cacheKey, nowMs + NEGATIVE_CACHE_TTL_MS)
   }
-  missingRolloutCache.set(cacheKey, nowMs + NEGATIVE_CACHE_TTL_MS)
   return null
 }
 
@@ -203,6 +209,13 @@ export function readCodexRolloutUsage(options: {
   return summary
 }
 
+export interface CodexRolloutBoundary {
+  readonly rolloutPath: string | null
+  readonly byteOffset: number
+  readonly turnContextCount: number
+  readonly seenTurnIds: readonly string[]
+}
+
 export interface CodexRolloutModelEvidence {
   readonly rolloutPath: string
   readonly turnContextCount: number
@@ -222,20 +235,104 @@ function parseEffortToken(value: unknown): ReasoningEffort | null {
   return null
 }
 
+function extractPayloadTurnId(payload: Record<string, unknown>): string | null {
+  const raw = payload.turn_id ?? payload.turnId
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null
+}
+
+export function snapshotCodexRolloutBoundary(options: {
+  readonly transcriptPath?: string
+  readonly threadId?: string
+  readonly codexHomeDir?: string
+}): CodexRolloutBoundary {
+  const rolloutPath = resolveCodexRolloutPath({ ...options, skipNegativeCache: true })
+  if (!rolloutPath || !existsSync(rolloutPath)) {
+    return {
+      rolloutPath: null,
+      byteOffset: 0,
+      turnContextCount: 0,
+      seenTurnIds: [],
+    }
+  }
+  let buf: Buffer
+  try {
+    buf = readFileSync(rolloutPath)
+  } catch {
+    return {
+      rolloutPath: null,
+      byteOffset: 0,
+      turnContextCount: 0,
+      seenTurnIds: [],
+    }
+  }
+  let turnContextCount = 0
+  const seenTurnIdSet = new Set<string>()
+  for (const line of buf.toString('utf8').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || !trimmed.includes('turn_context')) continue
+    let obj: Record<string, unknown> | null = null
+    try {
+      obj = asRecord(JSON.parse(trimmed))
+    } catch {
+      continue
+    }
+    if (!obj || obj.type !== 'turn_context') continue
+    const payload = asRecord(obj.payload)
+    if (!payload) continue
+    turnContextCount += 1
+    const rowTurnId = extractPayloadTurnId(payload)
+    if (rowTurnId) seenTurnIdSet.add(rowTurnId)
+  }
+  return {
+    rolloutPath,
+    byteOffset: buf.length,
+    turnContextCount,
+    seenTurnIds: [...seenTurnIdSet],
+  }
+}
+
 export function readCodexRolloutModelEvidence(options: {
   readonly transcriptPath?: string
   readonly threadId?: string
   readonly codexHomeDir?: string
   readonly minTimestamp?: string | null
+  readonly boundary?: CodexRolloutBoundary | null
+  readonly turnId?: string | null
 }): CodexRolloutModelEvidence | null {
-  const rolloutPath = resolveCodexRolloutPath(options)
+  const rolloutPath = resolveCodexRolloutPath({ ...options, skipNegativeCache: true })
   if (!rolloutPath) return null
-  let raw = ''
+  let buf: Buffer
   try {
-    raw = readFileSync(rolloutPath, 'utf8')
+    buf = readFileSync(rolloutPath)
   } catch {
     return null
   }
+  const boundary = options.boundary
+  const boundaryMatches = Boolean(boundary && (boundary.rolloutPath === null || resolve(boundary.rolloutPath) === resolve(rolloutPath)))
+  let raw = ''
+  let seenTurnIdSet = new Set<string>()
+  if (boundaryMatches && boundary && boundary.byteOffset > 0) {
+    if (buf.length === boundary.byteOffset) {
+      return {
+        rolloutPath,
+        turnContextCount: 0,
+        models: [],
+        efforts: [],
+        latestModel: null,
+        latestEffort: null,
+        latestAt: null,
+      }
+    }
+    if (buf.length > boundary.byteOffset) {
+      raw = buf.subarray(boundary.byteOffset).toString('utf8')
+      seenTurnIdSet = new Set(boundary.seenTurnIds)
+    } else {
+      raw = buf.toString('utf8')
+    }
+  } else {
+    raw = buf.toString('utf8')
+  }
+  const expectedTurnId = typeof options.turnId === 'string' && options.turnId.trim() ? options.turnId.trim() : null
   const minMs = typeof options.minTimestamp === 'string' && options.minTimestamp.trim()
     ? Date.parse(options.minTimestamp)
     : Number.NaN
@@ -258,6 +355,9 @@ export function readCodexRolloutModelEvidence(options: {
     if (!obj || obj.type !== 'turn_context') continue
     const payload = asRecord(obj.payload)
     if (!payload) continue
+    const rowTurnId = extractPayloadTurnId(payload)
+    if (expectedTurnId && rowTurnId && rowTurnId !== expectedTurnId) continue
+    if (rowTurnId && seenTurnIdSet.has(rowTurnId)) continue
     const rowAt = typeof obj.timestamp === 'string' && obj.timestamp.trim() ? obj.timestamp.trim() : null
     if (thresholdMs !== null && rowAt) {
       const rowMs = Date.parse(rowAt)

@@ -104,7 +104,7 @@ import {
 } from './subtasks.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
-import { agyModelsMatch, assertModelAndEffortConsistent, formatModelEvidenceLine } from './model-evidence.ts'
+import { agyModelsMatch, assertModelAndEffortConsistent, formatModelEvidenceLine, resolveModelAndEffort } from './model-evidence.ts'
 import { selectRoleModel } from './model-router.ts'
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
 import {
@@ -2242,6 +2242,17 @@ export class Domain {
       const specifiedProvider = entry.task.provider?.trim() || null
       const specifiedReasoningEffort = entry.task.reasoningEffort ?? null
       assertModelAndEffortConsistent(specifiedModel, specifiedReasoningEffort)
+      const entryRoles = this.settings.pools[entry.poolKey].roles
+      const entryPoolBase = entry.role === 'router' ? entryRoles.router
+        : entry.role === 'reviewer' ? (entryRoles.reviewer ?? entryRoles.worker)
+        : entry.role === 'watchdog' ? entryRoles.watchdog
+        : entryRoles.worker
+      resolveModelAndEffort({
+        explicitModel: specifiedModel,
+        explicitEffort: specifiedReasoningEffort,
+        fallbackModel: entryPoolBase.model,
+        fallbackEffort: entryPoolBase.reasoningEffort,
+      })
       const modelLocked = entry.task.modelLocked ?? Boolean(specifiedModel)
       const account = entry.task.account?.trim() || this.settings.pools[entry.poolKey].account?.trim() || null
       assertNoDependencyCycle(this.store, id, dependencies[index]!)
@@ -2578,10 +2589,16 @@ export class Domain {
     const workspace = input.workspace ? this.normalizeWorkspace(input.workspace) : parentRow.workspaceDir
     const priority = input.priority !== undefined ? normalizePriority(input.priority) : parentMeta.priority
     const budgetTokens = input.budgetTokens !== undefined ? Math.trunc(input.budgetTokens) : parentMeta.budgetTokens
-    const inheritedModel = input.model !== undefined ? (input.model?.trim() || null) : (parentMeta.specifiedModel ?? null)
+    const clearingParentModel = input.model !== undefined && !(input.model?.trim() ?? '')
+    const resolvedChild = resolveModelAndEffort({
+      explicitModel: input.model !== undefined ? (input.model?.trim() || null) : null,
+      explicitEffort: input.reasoningEffort ?? null,
+      fallbackModel: clearingParentModel ? null : (parentMeta.specifiedModel ?? null),
+      fallbackEffort: clearingParentModel ? null : (parentMeta.specifiedReasoningEffort ?? null),
+    })
+    const inheritedModel = resolvedChild.model
     const inheritedProvider = parentMeta.specifiedProvider ?? undefined
-    const inheritedEffort = input.reasoningEffort ?? parentMeta.specifiedReasoningEffort ?? undefined
-    assertModelAndEffortConsistent(inheritedModel, inheritedEffort)
+    const inheritedEffort = resolvedChild.reasoningEffort
     const inheritedLocked = input.modelLocked ?? parentMeta.modelLocked ?? false
     const inheritedAccount = parentMeta.account ?? undefined
     const dependencies = (input.dependencies ?? []).map(d => d.trim()).filter(Boolean)
@@ -2691,16 +2708,16 @@ export class Domain {
     } else if (poolBase.provider !== undefined) {
       providerField = { provider: poolBase.provider }
     }
-    let effortField: { reasoningEffort: ReasoningEffort } | Record<string, never> = {}
-    if (meta.specifiedReasoningEffort !== undefined && meta.specifiedReasoningEffort !== null) {
-      effortField = { reasoningEffort: meta.specifiedReasoningEffort }
-    } else if (poolBase.reasoningEffort !== undefined) {
-      effortField = { reasoningEffort: poolBase.reasoningEffort }
-    }
+    const resolvedModel = resolveModelAndEffort({
+      explicitModel: meta.specifiedModel,
+      explicitEffort: meta.specifiedReasoningEffort,
+      fallbackModel: poolBase.model,
+      fallbackEffort: poolBase.reasoningEffort,
+    })
     const baseModel: RoleModel = {
-      model: meta.specifiedModel ?? poolBase.model,
+      model: resolvedModel.model,
       ...providerField,
-      ...effortField,
+      ...(resolvedModel.reasoningEffort !== undefined ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
       ...(!locked && poolBase.fallbacks ? { fallbacks: poolBase.fallbacks } : {}),
     }
     const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
@@ -5809,6 +5826,9 @@ export class Domain {
         const meta = getTicketMeta(this.store, row.id)
         const targetPool = decision === 'reassign' ? conflict.targetPool : conflict.fromPool
         if (decision === 'reassign') {
+          if (conflict.newModel?.trim()) {
+            assertModelAndEffortConsistent(conflict.newModel.trim(), conflict.newReasoningEffort ?? null)
+          }
           const previousModelLock = meta.specifiedModel || meta.modelLocked
             ? {
                 poolKey: conflict.fromPool,
@@ -9693,6 +9713,7 @@ export class Domain {
           }
         : meta.previousModelLock ?? null
       if (mig.newModel?.trim()) {
+        assertModelAndEffortConsistent(mig.newModel.trim(), mig.newReasoningEffort ?? null)
         saveTicketMeta(this.store, row.id, {
           previousModelLock,
           specifiedModel: mig.newModel.trim(),

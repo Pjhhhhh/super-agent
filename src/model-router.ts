@@ -3,6 +3,7 @@ import {
   isPoolKey, type AgentRole, type RateLimitContext, type RateLimitDecision,
   type RateLimitEvidence, type ReasoningEffort, type RoleModel,
 } from './contracts.ts'
+import { extractEffortFromModelName } from './model-evidence.ts'
 
 export type TaskComplexity = 'simple' | 'standard' | 'complex'
 
@@ -85,7 +86,7 @@ function usesAutoThinkingLevel(model?: string | null): boolean {
 }
 
 function modelEncodesThinkingLevel(model?: string | null): boolean {
-  return typeof model === 'string' && /-(?:low|medium|high|xhigh|max)$/i.test(model.trim())
+  return extractEffortFromModelName(model) !== null
 }
 
 export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision {
