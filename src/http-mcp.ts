@@ -506,6 +506,7 @@ const ROUTER_TOOLS = [
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
         all: { type: 'boolean' },
+        focusAttentionId: { type: 'string' },
       },
     },
   },
@@ -5271,9 +5272,13 @@ export class CoordinatorServer {
       const scoped = session.workspaceBound && session.defaultWorkspace
         ? {...args, workspace:session.defaultWorkspace, all:false} : args
       const structured = this.buildPanelStructuredContent(scoped, channel)
+      const focusAttentionId = typeof args.focusAttentionId === 'string' && args.focusAttentionId.trim()
+        ? args.focusAttentionId.trim()
+        : undefined
+      const out = focusAttentionId ? { ...structured, focusAttentionId } : structured
       return {
         content: [{ type: 'text', text: `Super Agent 当前工单数: ${structured.tickets.length}` }],
-        structuredContent: structured,
+        structuredContent: out,
       }
     }
 

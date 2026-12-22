@@ -707,7 +707,13 @@ export class OutboxRelay {
           : (item.ticketId ? [item.ticketId] : [])
         const idPrefix = ids.length > 0 ? `**[${ids.join(', ')}]** ` : ''
         const title = item.title ? `${item.title}: ` : ''
-        return `- ${idPrefix}${title}${item.text.trim()}`
+        const bodyText = item.text.trim()
+        const needsInAppHint = (bodyText.includes('kind=approval') || bodyText.includes('kind=question'))
+          && !bodyText.includes('快捷操作：')
+        const hint = needsInAppHint
+          ? '\n  快捷操作：直接回复「批准。」或「拒绝。」，或在侧栏 Super Agent 面板一键审批。'
+          : ''
+        return `- ${idPrefix}${title}${bodyText}${hint}`
       })
       const markdown = `**[后台回执]**\n${lines.join('\n')}`
       const nonce = randomBytes(6).toString('hex')
