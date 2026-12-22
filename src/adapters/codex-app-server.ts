@@ -29,6 +29,7 @@ import {
 } from '../contracts.ts'
 import { classifyCodexMessages, hasCodexInputInHistory, readCodexAnswer, readCodexTurnCompletionEvidence } from '../codex-result.ts'
 import { isScopedLocalWorktreeCommandAllowed, buildCodexSensitiveFilesystemMap } from '../workspace-guard.ts'
+import { evaluateCodexRuntimeEvidence } from '../model-proof.ts'
 import { readCodexRolloutModelEvidence } from './codex-transcript.ts'
 import { resolvePaths } from '../paths.ts'
 import {
@@ -2055,103 +2056,25 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   verifyRuntimeModelEvidence(handle: WorkerHandle) {
     const requestedModel = handle.requestedModel?.trim() || null
     const requestedEffort = handle.requestedReasoningEffort ?? null
-    if (!requestedModel && !requestedEffort) {
-      return {
-        ok: true,
-        mismatch: false,
-        unconfirmed: false,
-        confirmedModel: handle.confirmedModel ?? null,
-        confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
-        reasoningConfirmed: handle.reasoningConfirmed,
-        reasoningMismatch: handle.reasoningMismatch,
-        evidenceSource: handle.modelEvidenceSource ?? null,
-        evidenceAt: handle.modelEvidenceAt ?? null,
-        runtimeVerified: false,
-      }
-    }
-    const rolloutEv = readCodexRolloutModelEvidence({
-      threadId: handle.hostSessionId,
-      codexHomeDir: this.codexHome,
-      ...(handle.startedAt ? { minTimestamp: handle.startedAt } : {}),
+    const rolloutEv = (requestedModel || requestedEffort)
+      ? readCodexRolloutModelEvidence({
+          threadId: handle.hostSessionId,
+          codexHomeDir: this.codexHome,
+          ...(handle.startedAt ? { minTimestamp: handle.startedAt } : {}),
+        })
+      : null
+    return evaluateCodexRuntimeEvidence({
+      rollout: rolloutEv,
+      requestedModel,
+      requestedReasoningEffort: requestedEffort,
+      priorConfirmedModel: handle.confirmedModel ?? null,
+      priorConfirmedEffort: handle.confirmedReasoningEffort ?? null,
+      priorModelMismatch: handle.modelMismatch === true,
+      priorReasoningConfirmed: handle.reasoningConfirmed,
+      priorReasoningMismatch: handle.reasoningMismatch,
+      priorEvidenceSource: handle.modelEvidenceSource ?? null,
+      priorEvidenceAt: handle.modelEvidenceAt ?? null,
     })
-    if (rolloutEv && rolloutEv.turnContextCount > 0) {
-      const actualModel = rolloutEv.latestModel ?? rolloutEv.models[0] ?? handle.confirmedModel ?? null
-      const actualEffort = rolloutEv.latestEffort ?? rolloutEv.efforts[0] ?? handle.confirmedReasoningEffort ?? null
-      const modelMismatch = Boolean(requestedModel && rolloutEv.models.some(m => m !== requestedModel))
-      const modelConfirmed = Boolean(requestedModel && !modelMismatch && rolloutEv.models.length > 0 && rolloutEv.models.every(m => m === requestedModel))
-      const effortMismatch = Boolean(requestedEffort && rolloutEv.efforts.some(e => e !== requestedEffort))
-      const effortConfirmed = !requestedEffort || (!effortMismatch && rolloutEv.efforts.length > 0 && rolloutEv.efforts.every(e => e === requestedEffort))
-      if (modelMismatch) {
-        return {
-          ok: false,
-          mismatch: true,
-          unconfirmed: false,
-          confirmedModel: actualModel,
-          confirmedReasoningEffort: actualEffort,
-          reasoningConfirmed: effortConfirmed,
-          reasoningMismatch: effortMismatch,
-          evidenceSource: 'codex_rollout' as const,
-          evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
-          runtimeVerified: false,
-          reason: `Codex 实际推理模型 ${actualModel} 与要求模型 ${requestedModel} 不一致`,
-        }
-      }
-      if (effortMismatch) {
-        return {
-          ok: false,
-          mismatch: false,
-          unconfirmed: false,
-          confirmedModel: actualModel,
-          confirmedReasoningEffort: actualEffort,
-          reasoningConfirmed: false,
-          reasoningMismatch: true,
-          evidenceSource: 'codex_rollout' as const,
-          evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
-          runtimeVerified: false,
-          reason: `Codex 实际推理档位 ${actualEffort} 与要求档位 ${requestedEffort} 不一致`,
-        }
-      }
-      if ((requestedModel && !modelConfirmed) || (requestedEffort && !effortConfirmed)) {
-        return {
-          ok: false,
-          mismatch: false,
-          unconfirmed: true,
-          confirmedModel: actualModel,
-          confirmedReasoningEffort: actualEffort,
-          reasoningConfirmed: effortConfirmed,
-          reasoningMismatch: false,
-          evidenceSource: 'codex_rollout' as const,
-          evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
-          runtimeVerified: false,
-          reason: `model_unconfirmed: Codex rollout 缺少完整模型或推理档位证明（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}）`,
-        }
-      }
-      return {
-        ok: true,
-        mismatch: false,
-        unconfirmed: false,
-        confirmedModel: actualModel,
-        confirmedReasoningEffort: actualEffort,
-        reasoningConfirmed: effortConfirmed,
-        reasoningMismatch: false,
-        evidenceSource: 'codex_rollout' as const,
-        evidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
-        runtimeVerified: true,
-      }
-    }
-    return {
-      ok: false,
-      mismatch: handle.modelMismatch === true,
-      unconfirmed: handle.modelMismatch !== true,
-      confirmedModel: handle.confirmedModel ?? null,
-      confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
-      reasoningConfirmed: handle.reasoningConfirmed,
-      reasoningMismatch: handle.reasoningMismatch,
-      evidenceSource: handle.modelEvidenceSource ?? null,
-      evidenceAt: handle.modelEvidenceAt ?? null,
-      runtimeVerified: false,
-      reason: `model_unconfirmed: 缺少本次执行的 Codex 实际推理记录（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}）`,
-    }
   }
 
   checkInputInHistory(

@@ -14,16 +14,16 @@ export { isRouterPermissionAllowed }
 import { readAgyTranscriptModelEvidence, snapshotAgyTranscriptBoundary } from './adapters/agy-transcript.ts'
 import { readCodexRolloutModelEvidence, snapshotCodexRolloutBoundary } from './adapters/codex-transcript.ts'
 import {
-  agyModelsMatch,
-  composeAgyObservedModel,
-  extractEffortFromModelName,
   extractModelConfigFromOptions,
   extractModelConfigFromUpdate,
   parseEffortValue,
-  readAgyServerLogModelEvidence,
-  resolveAgyModelEntry,
   type AgyObservedModelConfig,
 } from './model-evidence.ts'
+import {
+  applyAgySessionModel,
+  evaluateAgyRuntimeEvidence,
+  evaluateCodexRuntimeEvidence,
+} from './model-proof.ts'
 import {
   aggregateTokenUsage,
   DEFAULT_AGY_ROUTER_MODEL,
@@ -2034,194 +2034,41 @@ export class ResidentRouter {
     currentModelId: string | null,
     modelsObj: Record<string, unknown> = {},
   ): Promise<ResidentRouterModelStatus & { readonly explicitModelMismatch: boolean }> {
-    const requestedModelId = slot.model.model?.trim() || null
-    const resolvedEntry = requestedModelId
-      ? resolveAgyModelEntry(requestedModelId, modelsObj)
-      : { modelId: null, name: null }
-    const modelId = resolvedEntry.modelId
-    const expectedName = resolvedEntry.name
-    slot.expectedModelName = expectedName
-    const requestedEffort = slot.model.reasoningEffort ?? null
-    let resolvedModelId: string | null = modelId
-    let confirmedModel: string | null = null
-    let hostModelName: string | null = expectedName
-    let modelApplied = !modelId
-    let modelConfirmed = false
-    let modelMismatch = false
-    let modelUnconfirmed = false
-    let explicitModelMismatch = false
-    let modelEvidenceSource: ModelEvidenceSource | null = null
-    let modelEvidenceAt: string | null = null
-    let acpVersion: string | null = null
-    let modelEvidenceLogPath: string | null = null
-    let confirmedEffort: string | null = null
-    let reasoningConfirmed = !requestedEffort
-    let reasoningMismatch = false
-    let reasoningEvidenceSource: ModelEvidenceSource | null = null
-    const warnings: string[] = []
-
-    const evaluateCandidate = (
-      candidate: string,
-      source: ModelEvidenceSource,
-      at = new Date().toISOString(),
-      candidateName?: string | null,
-    ): void => {
-      confirmedModel = candidateName?.trim() || candidate
-      modelEvidenceSource = source
-      modelEvidenceAt = at
-      if (modelId && (agyModelsMatch(candidate, modelId, expectedName, modelsObj) || agyModelsMatch(candidate, requestedModelId!, expectedName, modelsObj))) {
-        modelApplied = true
-        modelConfirmed = true
-        modelMismatch = false
-        modelUnconfirmed = false
-        explicitModelMismatch = false
-      } else {
-        modelApplied = false
-        modelConfirmed = false
-        modelMismatch = true
-        modelUnconfirmed = false
-        explicitModelMismatch = true
-        warnings.push(`${source} 返回模型 ${confirmedModel} 与请求 ${requestedModelId} 不一致`)
-      }
-    }
-
-    const recordModelReply = (raw: unknown, viaSource: 'acp_set_model_result' | 'acp_config_options') => {
-      const rec = asRecord(raw)
-      const returned = firstNonEmptyString(rec.modelId, rec.model)
-      if (returned) {
-        evaluateCandidate(returned, viaSource)
-        return
-      }
-      const cfg = extractModelConfigFromOptions(rec.configOptions, viaSource)
-      if (cfg?.modelId && modelId) {
-        const composed = composeAgyObservedModel(cfg, modelId, expectedName)
-        evaluateCandidate(composed.candidateId, cfg.source, cfg.at, composed.candidateName)
-        return
-      }
-      modelApplied = true
-      modelConfirmed = false
-      modelMismatch = false
-      explicitModelMismatch = false
-    }
-
-    if (modelId) {
-      slot.observedModelConfig = null
-      const readObserved = (): AgyObservedModelConfig | null => slot.observedModelConfig
-      try {
-        const res = await this.sendLiveRpc(slot, 'session/set_model', { sessionId, modelId })
-        recordModelReply(res, 'acp_set_model_result')
-      } catch (err) {
-        try {
-          const fallbackRes = await this.sendLiveRpc(slot, 'session/set_config_option', {
-            sessionId,
-            configId: 'model',
-            value: modelId,
-          })
-          recordModelReply(fallbackRes, 'acp_config_options')
-        } catch (fallbackErr) {
-          modelApplied = false
-          if (currentModelId && !agyModelsMatch(currentModelId, modelId, expectedName, modelsObj)) {
-            confirmedModel = currentModelId
-            modelMismatch = true
-            explicitModelMismatch = true
-          }
-          warnings.push(`模型设置失败(${err instanceof Error ? err.message : String(err)} / ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)})`)
-        }
-      }
-
-      const obs1 = readObserved()
-      if (!modelConfirmed && !explicitModelMismatch && obs1?.modelId) {
-        const composed = composeAgyObservedModel(obs1, modelId, expectedName)
-        evaluateCandidate(composed.candidateId, obs1.source, obs1.at, composed.candidateName)
-      }
-
-      if (!modelConfirmed && !explicitModelMismatch && modelApplied) {
-        try {
-          const cfgRes = await this.sendLiveRpc(slot, 'session/set_config_option', {
-            sessionId,
-            configId: 'model',
-            value: modelId,
-          })
-          recordModelReply(cfgRes, 'acp_config_options')
-        } catch {}
-      }
-
-      const obs2 = readObserved()
-      if (!modelConfirmed && !explicitModelMismatch && obs2?.modelId) {
-        const composed = composeAgyObservedModel(obs2, modelId, expectedName)
-        evaluateCandidate(composed.candidateId, obs2.source, obs2.at, composed.candidateName)
-      }
-
-      if (!modelConfirmed && !explicitModelMismatch && modelApplied) {
-        for (const logDir of this.resolveAgyLogDirCandidates()) {
-          const logEv = readAgyServerLogModelEvidence({ logDir, sessionId, pid: slot.liveChild?.pid ?? null })
-          if (!logEv) continue
-          acpVersion = logEv.acpVersion
-          modelEvidenceLogPath = logEv.logPath
-          hostModelName = logEv.hostModelName
-          if (logEv.resolvedModelId) resolvedModelId = logEv.resolvedModelId
-          evaluateCandidate(logEv.hostModelName, 'agy_acp_server_log', logEv.at, logEv.hostModelName)
-          break
-        }
-      }
-
-      if (!modelConfirmed && !explicitModelMismatch) {
-        modelUnconfirmed = true
-        warnings.push(`model_unconfirmed: 无法证明实际模型（请求 ${requestedModelId}）`)
-      }
-    }
-
-    if (requestedEffort && !explicitModelMismatch) {
-      const mapped = requestedEffort === 'max' ? 'xhigh' : requestedEffort
-      try {
-        const res = await this.sendLiveRpc(slot, 'session/set_config_option', {
-          sessionId,
-          configId: 'thought_level',
-          value: mapped,
-        })
-        const resRec = asRecord(res)
-        const directEffort = firstNonEmptyString(resRec.value, resRec.thoughtLevel, resRec.effort)
-        const cfgEffort = extractModelConfigFromOptions(resRec.configOptions, 'acp_config_options')?.thoughtLevel
-          ?? slot.observedModelConfig?.thoughtLevel
-          ?? null
-        const resolvedEffort = parseEffortValue(directEffort) ?? cfgEffort
-        if (resolvedEffort) {
-          confirmedEffort = resolvedEffort
-          reasoningEvidenceSource = directEffort ? 'acp_config_options' : (slot.observedModelConfig?.source ?? 'acp_config_options')
-          if (resolvedEffort === mapped || resolvedEffort === requestedEffort) {
-            reasoningConfirmed = true
-          } else {
-            reasoningConfirmed = false
-            reasoningMismatch = true
-            warnings.push(`推理档位返回 ${resolvedEffort} 与请求 ${mapped} 不一致`)
-          }
-        }
-      } catch (err) {
-        reasoningConfirmed = false
-        warnings.push(`推理档位设置失败: ${err instanceof Error ? err.message : String(err)}`)
-      }
-    }
-
+    const applied = await applyAgySessionModel({
+      sessionId,
+      roleModel: slot.model,
+      currentModelId,
+      modelsObj,
+      logDirCandidates: this.resolveAgyLogDirCandidates(),
+      pid: slot.liveChild?.pid ?? null,
+      rethrow429: false,
+      port: {
+        sendRpc: (method, params) => this.sendLiveRpc(slot, method, params),
+        getObservedConfig: () => slot.observedModelConfig,
+        resetObservedConfig: () => { slot.observedModelConfig = null },
+      },
+    })
+    slot.expectedModelName = applied.expectedModelName
     return {
-      requestedModel: requestedModelId,
-      resolvedModelId,
-      confirmedModel,
-      hostModelName,
-      modelApplied,
-      modelConfirmed,
-      modelMismatch,
-      modelUnconfirmed,
-      explicitModelMismatch,
-      modelEvidenceSource,
-      modelEvidenceAt,
-      acpVersion,
-      modelEvidenceLogPath,
-      requestedReasoningEffort: requestedEffort,
-      confirmedReasoningEffort: confirmedEffort,
-      reasoningConfirmed,
-      reasoningMismatch,
-      reasoningEvidenceSource,
-      warning: warnings.length ? warnings.join('; ') : null,
+      requestedModel: applied.requestedModel,
+      resolvedModelId: applied.resolvedModelId,
+      confirmedModel: applied.confirmedModel,
+      hostModelName: applied.hostModelName,
+      modelApplied: applied.modelApplied,
+      modelConfirmed: applied.modelConfirmed,
+      modelMismatch: applied.modelMismatch,
+      modelUnconfirmed: applied.modelUnconfirmed,
+      explicitModelMismatch: applied.explicitModelMismatch,
+      modelEvidenceSource: applied.modelEvidenceSource,
+      modelEvidenceAt: applied.modelEvidenceAt,
+      acpVersion: applied.acpVersion,
+      modelEvidenceLogPath: applied.modelEvidenceLogPath,
+      requestedReasoningEffort: applied.requestedReasoningEffort,
+      confirmedReasoningEffort: applied.confirmedReasoningEffort,
+      reasoningConfirmed: applied.reasoningConfirmed,
+      reasoningMismatch: applied.reasoningMismatch,
+      reasoningEvidenceSource: applied.reasoningEvidenceSource,
+      warning: applied.warning,
     }
   }
 
@@ -2610,52 +2457,47 @@ export class ResidentRouter {
           boundary: codexBoundary,
           turnId,
         })
-        if (rolloutEv && rolloutEv.turnContextCount > 0) {
-          const reqModel = slot.model.model?.trim() || null
-          const reqEffort = slot.model.reasoningEffort ?? null
-          const actualModel = rolloutEv.latestModel ?? rolloutEv.models[0] ?? turnModel ?? slot.modelStatus?.confirmedModel ?? null
-          const actualEffort = rolloutEv.latestEffort ?? rolloutEv.efforts[0] ?? turnEffort ?? slot.modelStatus?.confirmedReasoningEffort ?? null
-          const modelMismatch = Boolean(reqModel && rolloutEv.models.some(m => m !== reqModel))
-          const effortMismatch = Boolean(reqEffort && rolloutEv.efforts.some(e => e !== reqEffort))
-          const modelConfirmed = Boolean(reqModel && !modelMismatch && rolloutEv.models.length > 0 && rolloutEv.models.every(m => m === reqModel))
-          const reasoningConfirmed = !reqEffort || (!effortMismatch && rolloutEv.efforts.length > 0 && rolloutEv.efforts.every(e => e === reqEffort))
+        const reqModel = slot.model.model?.trim() || null
+        const reqEffort = slot.model.reasoningEffort ?? null
+        const verdict = evaluateCodexRuntimeEvidence({
+          rollout: rolloutEv,
+          requestedModel: reqModel,
+          requestedReasoningEffort: reqEffort,
+          turnModel,
+          turnEffort,
+          priorConfirmedModel: slot.modelStatus?.confirmedModel ?? null,
+          priorConfirmedEffort: parseEffortValue(slot.modelStatus?.confirmedReasoningEffort),
+          priorModelMismatch: slot.modelStatus?.modelMismatch === true,
+          priorReasoningConfirmed: slot.modelStatus?.reasoningConfirmed,
+          priorReasoningMismatch: slot.modelStatus?.reasoningMismatch,
+          priorEvidenceSource: slot.modelStatus?.modelEvidenceSource ?? null,
+          priorEvidenceAt: slot.modelStatus?.modelEvidenceAt ?? null,
+        })
+        if (verdict.hasRuntimeRecords) {
           slot.modelStatus = {
             requestedModel: reqModel,
             resolvedModelId: reqModel,
-            confirmedModel: actualModel,
-            modelApplied: !modelMismatch,
-            modelConfirmed,
-            modelMismatch,
-            modelUnconfirmed: Boolean(reqModel && !modelConfirmed && !modelMismatch),
-            modelEvidenceSource: 'codex_rollout',
-            modelEvidenceAt: rolloutEv.latestAt ?? new Date().toISOString(),
-            runtimeModelConfirmed: modelConfirmed,
-            runtimeConfirmedModel: actualModel,
+            confirmedModel: verdict.confirmedModel,
+            modelApplied: !verdict.mismatch,
+            modelConfirmed: verdict.runtimeVerified,
+            modelMismatch: verdict.mismatch,
+            modelUnconfirmed: verdict.unconfirmed,
+            modelEvidenceSource: verdict.evidenceSource ?? 'codex_rollout',
+            modelEvidenceAt: verdict.evidenceAt,
+            runtimeModelConfirmed: verdict.runtimeVerified,
+            runtimeConfirmedModel: verdict.confirmedModel,
             requestedReasoningEffort: reqEffort,
-            confirmedReasoningEffort: actualEffort,
-            reasoningConfirmed,
-            reasoningMismatch: effortMismatch,
-            reasoningEvidenceSource: actualEffort ? 'codex_rollout' : null,
-            warning: modelMismatch
-              ? `Codex 实际推理模型 ${actualModel} 与要求 ${reqModel} 不一致`
-              : (effortMismatch
-                ? `Codex 实际推理档位 ${actualEffort} 与要求 ${reqEffort} 不一致`
-                : (reqModel && !modelConfirmed
-                  ? `model_unconfirmed: Codex rollout 缺少模型标识（要求 ${reqModel}）`
-                  : (reqEffort && !reasoningConfirmed
-                    ? `reasoning_unconfirmed: Codex rollout 缺少推理档位标识（要求 ${reqEffort}）`
-                    : null))),
+            confirmedReasoningEffort: verdict.confirmedReasoningEffort ?? null,
+            reasoningConfirmed: verdict.reasoningConfirmed ?? !reqEffort,
+            reasoningMismatch: verdict.reasoningMismatch ?? false,
+            reasoningEvidenceSource: verdict.confirmedReasoningEffort ? 'codex_rollout' : null,
+            warning: verdict.ok ? null : (verdict.reason ?? 'Codex 实际推理模型或档位未确认'),
           }
           this.persistState()
-          if (modelMismatch || effortMismatch) {
+          if (!verdict.ok) {
             throw new Error(slot.modelStatus.warning || 'Codex 实际推理模型或档位不匹配')
           }
-          if ((reqModel && !modelConfirmed) || (reqEffort && !reasoningConfirmed)) {
-            throw new Error(slot.modelStatus.warning || 'model_unconfirmed')
-          }
-        } else if (slot.model.model?.trim() || slot.model.reasoningEffort) {
-          const reqModel = slot.model.model?.trim() || null
-          const reqEffort = slot.model.reasoningEffort ?? null
+        } else if (reqModel || reqEffort) {
           const fallbackCfgSource = slot.configEvidenceSource
             ?? (slot.modelStatus?.modelEvidenceSource === 'codex_rollout'
               ? 'codex_thread_start'
@@ -2734,87 +2576,55 @@ export class ResidentRouter {
             minTimestamp: turnStartedAt,
             boundary: agyBoundary,
           })
-          if (trEv && trEv.plannerStepCount > 0) {
-            const resolvedId = slot.modelStatus?.resolvedModelId ?? reqModel
-            const expectedName = slot.expectedModelName ?? slot.modelStatus?.hostModelName ?? null
-            if (trEv.models.length === 0) {
-              slot.modelStatus = {
-                ...(slot.modelStatus ?? {
-                  requestedModel: reqModel,
-                  confirmedModel: null,
-                  modelConfirmed: false,
-                  modelMismatch: false,
-                  requestedReasoningEffort: slot.model.reasoningEffort ?? null,
-                  confirmedReasoningEffort: null,
-                  reasoningConfirmed: !slot.model.reasoningEffort,
-                  reasoningMismatch: false,
-                  warning: null,
-                }),
-                modelConfirmed: false,
-                modelUnconfirmed: true,
-                runtimeModelConfirmed: false,
-                warning: `model_unconfirmed: Router transcript 存在推理步骤但缺少 model 字段`,
-              }
-              this.persistState()
-              throw new Error(slot.modelStatus.warning ?? 'model_unconfirmed')
-            }
-            const badModel = trEv.models.find(m => !agyModelsMatch(m, resolvedId, expectedName, slot.liveAgyModelsObj) && !agyModelsMatch(m, reqModel, expectedName, slot.liveAgyModelsObj))
-            if (badModel) {
-              slot.modelStatus = {
-                ...(slot.modelStatus ?? {
-                  requestedModel: reqModel,
-                  confirmedModel: badModel,
-                  modelConfirmed: false,
-                  modelMismatch: true,
-                  requestedReasoningEffort: slot.model.reasoningEffort ?? null,
-                  confirmedReasoningEffort: null,
-                  reasoningConfirmed: !slot.model.reasoningEffort,
-                  reasoningMismatch: false,
-                  warning: null,
-                }),
-                confirmedModel: badModel,
-                modelConfirmed: false,
-                modelMismatch: true,
-                modelUnconfirmed: false,
-                runtimeModelConfirmed: false,
-                runtimeConfirmedModel: badModel,
-                modelEvidenceSource: 'agy_transcript',
-                modelEvidenceAt: trEv.latestAt ?? new Date().toISOString(),
-                warning: `AGY Router 实际推理模型 ${badModel} 与要求 ${reqModel} 不一致`,
-              }
-              this.persistState()
-              throw new Error(slot.modelStatus.warning ?? 'AGY Router 实际推理模型不匹配')
-            }
-            const actualModel = trEv.latestModel ?? trEv.models[0] ?? slot.modelStatus?.confirmedModel ?? null
-            const inferredEffort = extractEffortFromModelName(actualModel)
-            const reqEffort = slot.model.reasoningEffort ?? null
-            const confirmedEffort = inferredEffort ?? slot.modelStatus?.confirmedReasoningEffort ?? null
+          const reqEffort = slot.model.reasoningEffort ?? null
+          const verdict = evaluateAgyRuntimeEvidence({
+            transcript: trEv,
+            requestedModel: reqModel,
+            resolvedModelId: slot.modelStatus?.resolvedModelId ?? reqModel,
+            expectedModelName: slot.expectedModelName ?? null,
+            hostModelName: slot.modelStatus?.hostModelName ?? null,
+            modelsObj: slot.liveAgyModelsObj,
+            requestedReasoningEffort: reqEffort,
+            priorConfirmedModel: slot.modelStatus?.confirmedModel ?? null,
+            priorConfirmedEffort: parseEffortValue(slot.modelStatus?.confirmedReasoningEffort),
+            priorModelMismatch: slot.modelStatus?.modelMismatch === true,
+            priorReasoningConfirmed: slot.modelStatus?.reasoningConfirmed,
+            priorReasoningMismatch: slot.modelStatus?.reasoningMismatch,
+            priorEvidenceSource: slot.modelStatus?.modelEvidenceSource ?? null,
+            priorEvidenceAt: slot.modelStatus?.modelEvidenceAt ?? null,
+            requireRuntimeEffortProof: false,
+          })
+          if (verdict.hasRuntimeRecords) {
             slot.modelStatus = {
               ...(slot.modelStatus ?? {
                 requestedModel: reqModel,
-                confirmedModel: actualModel,
-                modelConfirmed: true,
-                modelMismatch: false,
+                confirmedModel: verdict.confirmedModel,
+                modelConfirmed: verdict.runtimeVerified,
+                modelMismatch: verdict.mismatch,
                 requestedReasoningEffort: reqEffort,
-                confirmedReasoningEffort: confirmedEffort,
-                reasoningConfirmed: !reqEffort || confirmedEffort === reqEffort,
-                reasoningMismatch: false,
+                confirmedReasoningEffort: verdict.confirmedReasoningEffort ?? null,
+                reasoningConfirmed: verdict.reasoningConfirmed ?? !reqEffort,
+                reasoningMismatch: verdict.reasoningMismatch ?? false,
                 warning: null,
               }),
-              confirmedModel: actualModel,
-              modelConfirmed: true,
-              modelMismatch: false,
-              modelUnconfirmed: false,
-              runtimeModelConfirmed: true,
-              runtimeConfirmedModel: trEv.latestModel ?? trEv.models[0] ?? null,
-              modelEvidenceSource: 'agy_transcript',
-              modelEvidenceAt: trEv.latestAt ?? new Date().toISOString(),
-              confirmedReasoningEffort: confirmedEffort,
-              reasoningConfirmed: !reqEffort || confirmedEffort === reqEffort,
-              ...(inferredEffort ? { reasoningEvidenceSource: 'agy_transcript' as const } : {}),
-              warning: null,
+              confirmedModel: verdict.confirmedModel,
+              modelConfirmed: verdict.runtimeVerified,
+              modelMismatch: verdict.mismatch,
+              modelUnconfirmed: verdict.unconfirmed,
+              runtimeModelConfirmed: verdict.runtimeVerified,
+              runtimeConfirmedModel: verdict.mismatch ? verdict.confirmedModel : (verdict.runtimeVerified ? verdict.confirmedModel : null),
+              ...(verdict.evidenceSource ? { modelEvidenceSource: verdict.evidenceSource } : {}),
+              ...(verdict.evidenceAt ? { modelEvidenceAt: verdict.evidenceAt } : {}),
+              ...(verdict.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: verdict.confirmedReasoningEffort } : {}),
+              ...(verdict.reasoningConfirmed !== undefined ? { reasoningConfirmed: verdict.reasoningConfirmed } : {}),
+              ...(verdict.reasoningMismatch !== undefined ? { reasoningMismatch: verdict.reasoningMismatch } : {}),
+              ...(verdict.evidenceSource === 'agy_transcript' && verdict.confirmedReasoningEffort ? { reasoningEvidenceSource: 'agy_transcript' as const } : {}),
+              warning: verdict.ok ? null : (verdict.reason ?? 'model_unconfirmed'),
             }
             this.persistState()
+            if (!verdict.ok) {
+              throw new Error(slot.modelStatus.warning ?? 'AGY Router 实际推理模型不匹配')
+            }
           } else {
             const fallbackCfgSource = slot.configEvidenceSource
               ?? (slot.modelStatus?.modelEvidenceSource === 'agy_transcript'
@@ -2826,9 +2636,9 @@ export class ResidentRouter {
                 confirmedModel: null,
                 modelConfirmed: false,
                 modelMismatch: false,
-                requestedReasoningEffort: slot.model.reasoningEffort ?? null,
+                requestedReasoningEffort: reqEffort,
                 confirmedReasoningEffort: null,
-                reasoningConfirmed: !slot.model.reasoningEffort,
+                reasoningConfirmed: !reqEffort,
                 reasoningMismatch: false,
                 warning: null,
               }),

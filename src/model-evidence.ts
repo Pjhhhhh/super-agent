@@ -296,7 +296,7 @@ export function readAgyServerLogModelEvidence(options: {
     ? [...files.filter(f => f.endsWith(pidSuffix)), ...files.filter(f => !f.endsWith(pidSuffix))]
     : files
   const escapedSid = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const switchRe = new RegExp(`Switching model in session\\s+${escapedSid}\\s+to:\\s+([^(\\r\\n]+?)(?:\\s*\\(enum:\\s*([^)\\r\\n]+)\\))?\\s*$`)
+  const switchRe = new RegExp(`Switching model in session\\s+${escapedSid}\\s+to:\\s+(.+?)(?:\\s*\\(enum:\\s*([^)\\r\\n]+)\\))?\\s*$`)
   const versionRe = /Language server version:\s*([^\s\r\n]+)/
   for (const name of ordered) {
     if (pidSuffix && !name.endsWith(pidSuffix)) continue

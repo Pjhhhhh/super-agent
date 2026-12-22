@@ -27,17 +27,15 @@ import {
 } from '../contracts.ts'
 import { evaluateHostInputHistory } from '../input-evidence.ts'
 import {
-  agyModelsMatch,
   assertModelAndEffortConsistent,
-  composeAgyObservedModel,
-  extractEffortFromModelName,
   extractModelConfigFromOptions,
   extractModelConfigFromUpdate,
-  parseEffortValue,
-  readAgyServerLogModelEvidence,
-  resolveAgyModelEntry,
   type AgyObservedModelConfig,
 } from '../model-evidence.ts'
+import {
+  applyAgySessionModel,
+  evaluateAgyRuntimeEvidence,
+} from '../model-proof.ts'
 import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from '../paths.ts'
 import {
   evaluateAgyWorkerPermission,
@@ -650,136 +648,28 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   } {
     const requestedModel = handle.requestedModel?.trim() || null
     const requestedEffort = handle.requestedReasoningEffort ?? null
-    if (!requestedModel && !requestedEffort) {
-      return {
-        ok: true,
-        mismatch: false,
-        unconfirmed: false,
-        confirmedModel: handle.confirmedModel ?? null,
-        confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
-        reasoningConfirmed: handle.reasoningConfirmed,
-        reasoningMismatch: handle.reasoningMismatch,
-        evidenceSource: handle.modelEvidenceSource ?? null,
-        evidenceAt: handle.modelEvidenceAt ?? null,
-        runtimeVerified: false,
-      }
-    }
     const session = this.sessions.get(handle.assignmentId)
-    const resolvedId = session?.resolvedModelId ?? handle.resolvedModelId ?? requestedModel ?? ''
-    const modelsObj = session?.modelsObj ?? {}
-    const expectedName = session?.expectedModelName
-      ?? (requestedModel && handle.hostModelName && agyModelsMatch(handle.hostModelName, requestedModel, null, modelsObj)
-        ? handle.hostModelName
-        : null)
-    const trEv = this.readRuntimeModelEvidence(handle.hostSessionId, handle.startedAt ?? null)
-    if (trEv && trEv.plannerStepCount > 0) {
-      if (requestedModel && trEv.models.length === 0) {
-        return {
-          ok: false,
-          mismatch: false,
-          unconfirmed: true,
-          confirmedModel: null,
-          confirmedReasoningEffort: null,
-          reasoningConfirmed: requestedEffort ? false : undefined,
-          reasoningMismatch: false,
-          evidenceSource: null,
-          evidenceAt: trEv.latestAt ?? new Date().toISOString(),
-          runtimeVerified: false,
-          reason: `model_unconfirmed: 无法证明实际模型（transcript 存在 ${trEv.plannerStepCount} 步推理但缺少 model 字段）`,
-        }
-      }
-      if (requestedModel) {
-        const badModel = trEv.models.find(m => !agyModelsMatch(m, resolvedId, expectedName, modelsObj) && !agyModelsMatch(m, requestedModel, expectedName, modelsObj))
-        if (badModel) {
-          return {
-            ok: false,
-            mismatch: true,
-            unconfirmed: false,
-            confirmedModel: badModel,
-            confirmedReasoningEffort: extractEffortFromModelName(badModel),
-            reasoningConfirmed: requestedEffort ? false : undefined,
-            reasoningMismatch: false,
-            evidenceSource: 'agy_transcript',
-            evidenceAt: trEv.latestAt ?? new Date().toISOString(),
-            runtimeVerified: false,
-            reason: `实际推理模型 ${badModel} 与要求模型 ${requestedModel} 不一致`,
-          }
-        }
-      }
-      const actualModel = trEv.latestModel ?? trEv.models[0] ?? handle.confirmedModel ?? null
-      const extractedEfforts = trEv.models
-        .map(m => extractEffortFromModelName(m))
-        .filter((e): e is ReasoningEffort => e !== null)
-      const actualEffort = extractEffortFromModelName(actualModel) ?? extractedEfforts[0] ?? null
-      if (requestedEffort) {
-        const badEffort = extractedEfforts.find(e => e !== requestedEffort)
-        if (badEffort) {
-          return {
-            ok: false,
-            mismatch: false,
-            unconfirmed: false,
-            confirmedModel: actualModel,
-            confirmedReasoningEffort: badEffort,
-            reasoningConfirmed: false,
-            reasoningMismatch: true,
-            evidenceSource: 'agy_transcript',
-            evidenceAt: trEv.latestAt ?? new Date().toISOString(),
-            runtimeVerified: false,
-            reason: `AGY 实际推理档位 ${badEffort} 与要求档位 ${requestedEffort} 不一致`,
-          }
-        }
-        if (extractedEfforts.length === 0) {
-          return {
-            ok: false,
-            mismatch: false,
-            unconfirmed: true,
-            confirmedModel: actualModel,
-            confirmedReasoningEffort: null,
-            reasoningConfirmed: false,
-            reasoningMismatch: false,
-            evidenceSource: 'agy_transcript',
-            evidenceAt: trEv.latestAt ?? new Date().toISOString(),
-            runtimeVerified: false,
-            reason: `reasoning_unconfirmed: 缺少 AGY 实际推理档位证明（要求 ${requestedEffort}）`,
-          }
-        }
-        return {
-          ok: true,
-          mismatch: false,
-          unconfirmed: false,
-          confirmedModel: actualModel,
-          confirmedReasoningEffort: actualEffort,
-          reasoningConfirmed: true,
-          reasoningMismatch: false,
-          evidenceSource: 'agy_transcript',
-          evidenceAt: trEv.latestAt ?? new Date().toISOString(),
-          runtimeVerified: true,
-        }
-      }
-      return {
-        ok: true,
-        mismatch: false,
-        unconfirmed: false,
-        confirmedModel: actualModel,
-        ...(actualEffort ? { confirmedReasoningEffort: actualEffort, reasoningConfirmed: true, reasoningMismatch: false } : {}),
-        evidenceSource: 'agy_transcript',
-        evidenceAt: trEv.latestAt ?? new Date().toISOString(),
-        runtimeVerified: true,
-      }
-    }
-    return {
-      ok: false,
-      mismatch: handle.modelMismatch === true,
-      unconfirmed: handle.modelMismatch !== true,
-      confirmedModel: handle.confirmedModel ?? null,
-      confirmedReasoningEffort: handle.confirmedReasoningEffort ?? null,
-      reasoningConfirmed: handle.reasoningConfirmed,
-      reasoningMismatch: handle.reasoningMismatch,
-      evidenceSource: handle.modelEvidenceSource ?? null,
-      evidenceAt: handle.modelEvidenceAt ?? null,
-      runtimeVerified: false,
-      reason: `model_unconfirmed: 缺少本次执行的实际推理记录（要求 ${requestedModel ?? 'default'}/${requestedEffort ?? 'default'}，仅有配置确认 ${handle.modelEvidenceSource ?? 'none'}）`,
-    }
+    const trEv = (requestedModel || requestedEffort)
+      ? this.readRuntimeModelEvidence(handle.hostSessionId, handle.startedAt ?? null)
+      : null
+    const verdict = evaluateAgyRuntimeEvidence({
+      transcript: trEv,
+      requestedModel,
+      resolvedModelId: session?.resolvedModelId ?? handle.resolvedModelId ?? null,
+      expectedModelName: session?.expectedModelName ?? null,
+      hostModelName: handle.hostModelName ?? null,
+      modelsObj: session?.modelsObj ?? {},
+      requestedReasoningEffort: requestedEffort,
+      priorConfirmedModel: handle.confirmedModel ?? null,
+      priorConfirmedEffort: handle.confirmedReasoningEffort ?? null,
+      priorModelMismatch: handle.modelMismatch === true,
+      priorReasoningConfirmed: handle.reasoningConfirmed,
+      priorReasoningMismatch: handle.reasoningMismatch,
+      priorEvidenceSource: handle.modelEvidenceSource ?? null,
+      priorEvidenceAt: handle.modelEvidenceAt ?? null,
+      requireRuntimeEffortProof: true,
+    })
+    return verdict
   }
 
   private handleInboundLine(session: ManagedAgyCliSession, line: string): void {
@@ -927,221 +817,56 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     readonly reasoningEvidenceSource: ModelEvidenceSource | null
     readonly warning?: string
   }> {
-    const requestedModelId = typeof roleModel.model === 'string' && roleModel.model.trim()
-      ? roleModel.model.trim()
-      : null
     const modelsObj = newSessionMeta?.modelsObj ?? {}
     session.modelsObj = modelsObj
-    const resolvedEntry = requestedModelId
-      ? resolveAgyModelEntry(requestedModelId, modelsObj)
-      : { modelId: null, name: null }
-    const modelId = resolvedEntry.modelId
-    const expectedName = resolvedEntry.name
-    session.expectedModelName = expectedName
-    let resolvedModelId: string | null = modelId
-    let confirmedModel: string | null = null
-    let hostModelName: string | null = expectedName
-    let modelApplied = !modelId
-    let modelConfirmed = false
-    let modelMismatch = false
-    let modelUnconfirmed = false
-    let modelEvidenceSource: ModelEvidenceSource | null = null
-    let modelEvidenceAt: string | null = null
-    let acpVersion: string | null = null
-    let modelEvidenceLogPath: string | null = null
-    const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
-    let confirmedReasoningEffort: ReasoningEffort | null = null
-    let reasoningConfirmed = !requestedReasoningEffort
-    let reasoningMismatch = false
-    let reasoningApplied = !roleModel.reasoningEffort
-    let reasoningEvidenceSource: ModelEvidenceSource | null = null
-    const warnings: string[] = []
-
-    const evaluateCandidateModel = (
-      candidate: string,
-      source: ModelEvidenceSource,
-      at = new Date().toISOString(),
-      candidateName?: string | null,
-    ): void => {
-      confirmedModel = candidateName?.trim() || candidate
-      modelEvidenceSource = source
-      modelEvidenceAt = at
-      if (modelId && (agyModelsMatch(candidate, modelId, expectedName, modelsObj) || agyModelsMatch(candidate, requestedModelId!, expectedName, modelsObj))) {
-        modelApplied = true
-        modelConfirmed = true
-        modelMismatch = false
-        modelUnconfirmed = false
-      } else {
-        modelApplied = false
-        modelConfirmed = false
-        modelMismatch = true
-        modelUnconfirmed = false
-        warnings.push(`${source} 返回模型 ${confirmedModel} 与请求 ${requestedModelId} 不一致`)
-      }
-    }
-
-    const applyModelResponse = (raw: unknown, methodSource: 'acp_set_model_result' | 'acp_config_options'): void => {
-      const res = asRecord(raw)
-      const direct = firstNonEmptyString(res.modelId, res.model)
-      if (direct) {
-        evaluateCandidateModel(direct, methodSource)
-        return
-      }
-      const cfg = extractModelConfigFromOptions(res.configOptions, methodSource)
-      if (cfg?.modelId && modelId) {
-        const composed = composeAgyObservedModel(cfg, modelId, expectedName)
-        evaluateCandidateModel(composed.candidateId, cfg.source, cfg.at, composed.candidateName)
-        return
-      }
-      modelApplied = true
-      modelConfirmed = false
-      modelMismatch = false
-    }
-
-    if (modelId) {
-      session.observedModelConfig = null
-      const readObserved = (): AgyObservedModelConfig | null => session.observedModelConfig
-      try {
-        const raw = await this.sendRequest(session, 'session/set_model', { sessionId, modelId }, this.handshakeTimeoutMs)
-        applyModelResponse(raw, 'acp_set_model_result')
-      } catch (error) {
-        if ((error as { status?: number }).status === 429) throw error
-        try {
-          const raw = await this.sendRequest(
-            session,
-            'session/set_config_option',
-            { sessionId, configId: 'model', value: modelId },
-            this.handshakeTimeoutMs,
-          )
-          applyModelResponse(raw, 'acp_config_options')
-        } catch (fallbackError) {
-          if ((fallbackError as { status?: number }).status === 429) throw fallbackError
-          if (newSessionMeta?.currentModelId && !agyModelsMatch(newSessionMeta.currentModelId, modelId, expectedName, modelsObj)) {
-            confirmedModel = newSessionMeta.currentModelId
-            modelMismatch = true
-          }
-          warnings.push(`模型设置被拒绝: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`)
-        }
-      }
-
-      const obs1 = readObserved()
-      if (!modelConfirmed && !modelMismatch && obs1?.modelId) {
-        const composed = composeAgyObservedModel(obs1, modelId, expectedName)
-        evaluateCandidateModel(composed.candidateId, obs1.source, obs1.at, composed.candidateName)
-      }
-
-      if (!modelConfirmed && !modelMismatch && modelApplied) {
-        try {
-          const cfgRaw = await this.sendRequest(
-            session,
-            'session/set_config_option',
-            { sessionId, configId: 'model', value: modelId },
-            this.handshakeTimeoutMs,
-          )
-          applyModelResponse(cfgRaw, 'acp_config_options')
-        } catch {}
-      }
-
-      const obs2 = readObserved()
-      if (!modelConfirmed && !modelMismatch && obs2?.modelId) {
-        const composed = composeAgyObservedModel(obs2, modelId, expectedName)
-        evaluateCandidateModel(composed.candidateId, obs2.source, obs2.at, composed.candidateName)
-      }
-
-      if (!modelConfirmed && !modelMismatch && modelApplied) {
-        for (const logDir of this.resolveAgyLogDirCandidates()) {
-          const logEv = readAgyServerLogModelEvidence({ logDir, sessionId, pid: session.child.pid ?? null })
-          if (!logEv) continue
-          acpVersion = logEv.acpVersion
-          modelEvidenceLogPath = logEv.logPath
-          hostModelName = logEv.hostModelName
-          if (logEv.resolvedModelId) resolvedModelId = logEv.resolvedModelId
-          evaluateCandidateModel(logEv.hostModelName, 'agy_acp_server_log', logEv.at, logEv.hostModelName)
-          break
-        }
-      }
-
-      if (!modelConfirmed && !modelMismatch) {
-        modelUnconfirmed = true
-        warnings.push(`model_unconfirmed: 无法证明实际模型（请求 ${requestedModelId}）`)
-      }
-    }
-
-    if (roleModel.reasoningEffort && !modelMismatch) {
-      const mapped = roleModel.reasoningEffort === 'max' ? 'xhigh' : roleModel.reasoningEffort
-      try {
-        const raw = await this.sendRequest(
-          session,
-          'session/set_config_option',
-          { sessionId, configId: 'thought_level', value: mapped },
-          this.handshakeTimeoutMs,
-        )
-        const res = asRecord(raw)
-        const directEffort = firstNonEmptyString(res.value, res.thoughtLevel, res.effort)
-        const cfgEffort = extractModelConfigFromOptions(res.configOptions, 'acp_config_options')?.thoughtLevel
-          ?? session.observedModelConfig?.thoughtLevel
-          ?? null
-        const resolvedEffort = parseEffortValue(directEffort) ?? cfgEffort ?? extractEffortFromModelName(confirmedModel ?? resolvedModelId)
-        if (resolvedEffort) {
-          confirmedReasoningEffort = resolvedEffort
-          reasoningEvidenceSource = directEffort ? 'acp_config_options' : (session.observedModelConfig?.source ?? 'acp_config_options')
-          if (resolvedEffort === mapped || resolvedEffort === roleModel.reasoningEffort) {
-            reasoningConfirmed = true
-            reasoningMismatch = false
-            reasoningApplied = true
-          } else {
-            reasoningConfirmed = false
-            reasoningMismatch = true
-            reasoningApplied = false
-            warnings.push(`推理档位返回 ${resolvedEffort} 与请求 ${mapped} 不一致`)
-          }
-        } else {
-          confirmedReasoningEffort = null
-          reasoningConfirmed = false
-          reasoningMismatch = false
-          reasoningApplied = true
-        }
-      } catch (error) {
-        if ((error as { status?: number }).status === 429) throw error
-        reasoningApplied = false
-        reasoningConfirmed = false
-        warnings.push(`推理档位 ${mapped} 设置失败: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    }
-
-    session.requestedModel = requestedModelId
-    session.resolvedModelId = resolvedModelId
-    session.confirmedModel = confirmedModel
-    session.hostModelName = hostModelName
-    session.modelApplied = modelApplied
-    session.modelConfirmed = modelConfirmed
-    session.modelMismatch = modelMismatch
-    session.modelUnconfirmed = modelUnconfirmed
-    session.modelEvidenceSource = modelEvidenceSource
-    session.modelEvidenceAt = modelEvidenceAt
-    session.acpVersion = acpVersion
-    session.modelEvidenceLogPath = modelEvidenceLogPath
-    session.reasoningApplied = reasoningApplied
+    const applied = await applyAgySessionModel({
+      sessionId,
+      roleModel,
+      currentModelId: newSessionMeta?.currentModelId ?? null,
+      modelsObj,
+      logDirCandidates: this.resolveAgyLogDirCandidates(),
+      pid: session.child.pid ?? null,
+      rethrow429: true,
+      port: {
+        sendRpc: (method, params) => this.sendRequest(session, method, params, this.handshakeTimeoutMs),
+        getObservedConfig: () => session.observedModelConfig,
+        resetObservedConfig: () => { session.observedModelConfig = null },
+      },
+    })
+    session.expectedModelName = applied.expectedModelName
+    session.requestedModel = applied.requestedModel
+    session.resolvedModelId = applied.resolvedModelId
+    session.confirmedModel = applied.confirmedModel
+    session.hostModelName = applied.hostModelName
+    session.modelApplied = applied.modelApplied
+    session.modelConfirmed = applied.modelConfirmed
+    session.modelMismatch = applied.modelMismatch
+    session.modelUnconfirmed = applied.modelUnconfirmed
+    session.modelEvidenceSource = applied.modelEvidenceSource
+    session.modelEvidenceAt = applied.modelEvidenceAt
+    session.acpVersion = applied.acpVersion
+    session.modelEvidenceLogPath = applied.modelEvidenceLogPath
+    session.reasoningApplied = applied.reasoningApplied
     return {
-      requestedModel: requestedModelId,
-      resolvedModelId,
-      confirmedModel,
-      hostModelName,
-      modelApplied,
-      modelConfirmed,
-      modelMismatch,
-      modelUnconfirmed,
-      modelEvidenceSource,
-      modelEvidenceAt,
-      acpVersion,
-      modelEvidenceLogPath,
-      requestedReasoningEffort,
-      confirmedReasoningEffort,
-      reasoningConfirmed,
-      reasoningMismatch,
-      reasoningApplied,
-      reasoningEvidenceSource,
-      ...(warnings.length ? { warning: warnings.join('; ') } : {}),
+      requestedModel: applied.requestedModel,
+      resolvedModelId: applied.resolvedModelId,
+      confirmedModel: applied.confirmedModel,
+      hostModelName: applied.hostModelName,
+      modelApplied: applied.modelApplied,
+      modelConfirmed: applied.modelConfirmed,
+      modelMismatch: applied.modelMismatch,
+      modelUnconfirmed: applied.modelUnconfirmed,
+      modelEvidenceSource: applied.modelEvidenceSource,
+      modelEvidenceAt: applied.modelEvidenceAt,
+      acpVersion: applied.acpVersion,
+      modelEvidenceLogPath: applied.modelEvidenceLogPath,
+      requestedReasoningEffort: applied.requestedReasoningEffort,
+      confirmedReasoningEffort: applied.confirmedReasoningEffort,
+      reasoningConfirmed: applied.reasoningConfirmed,
+      reasoningMismatch: applied.reasoningMismatch,
+      reasoningApplied: applied.reasoningApplied,
+      reasoningEvidenceSource: applied.reasoningEvidenceSource,
+      ...(applied.warning ? { warning: applied.warning } : {}),
     }
   }
 

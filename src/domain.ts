@@ -104,7 +104,8 @@ import {
 } from './subtasks.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import { consumeTrialPreauth } from './trial-preauth.ts'
-import { agyModelsMatch, assertModelAndEffortConsistent, formatModelEvidenceLine, resolveModelAndEffort } from './model-evidence.ts'
+import { assertModelAndEffortConsistent, formatModelEvidenceLine, resolveModelAndEffort } from './model-evidence.ts'
+import { evaluateCompletionModelProof, type AssignmentModelRecord } from './model-proof.ts'
 import { selectRoleModel } from './model-router.ts'
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
 import {
@@ -6262,97 +6263,48 @@ export class Domain {
     }
     if (report.accepted) {
       const modelKey = `${handle.assignmentId}:${handle.generation}`
-      const modelMeta = this.store.getDoc<{
-        specifiedModel?: string | null
-        specifiedReasoningEffort?: ReasoningEffort | null
-        requestedModel?: string | null
-        selectedModel?: string | null
-        resolvedModelId?: string | null
-        hostModelName?: string | null
-        confirmedModel?: string | null
-        modelConfirmed?: boolean
-        modelMismatch?: boolean
-        modelUnconfirmed?: boolean
-        runtimeModelConfirmed?: boolean
-        runtimeConfirmedModel?: string | null
-        modelEvidenceSource?: TicketSummaryView['modelEvidenceSource']
-        modelEvidenceAt?: string | null
-        requestedReasoningEffort?: ReasoningEffort | null
-        confirmedReasoningEffort?: ReasoningEffort | null
-        reasoningConfirmed?: boolean
-        reasoningMismatch?: boolean
-        modelLocked?: boolean
-      }>('assignment_model', modelKey)
+      const modelMeta = this.store.getDoc<AssignmentModelRecord>('assignment_model', modelKey)
       const ticketMeta = getTicketMeta(this.store, stillVerifying.id)
       const isLocked = modelMeta?.modelLocked === true || ticketMeta.modelLocked === true
       const effectiveReqModel = modelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? modelMeta?.requestedModel ?? modelMeta?.selectedModel ?? null
       const explicitReqEffort = modelMeta?.specifiedReasoningEffort ?? ticketMeta.specifiedReasoningEffort ?? null
       const effectiveReqEffort = explicitReqEffort ?? (effectiveReqModel ? (modelMeta?.requestedReasoningEffort ?? null) : null)
-      let latestModelMeta = modelMeta
-      if ((effectiveReqModel || explicitReqEffort) && typeof adapter?.verifyRuntimeModelEvidence === 'function') {
-        const runtimeCheck = adapter.verifyRuntimeModelEvidence({
-          adapter: handle.adapter,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          hostSessionId: handle.hostSessionId,
-          requestedModel: effectiveReqModel,
-          resolvedModelId: modelMeta?.resolvedModelId ?? null,
-          confirmedModel: modelMeta?.confirmedModel ?? null,
-          hostModelName: modelMeta?.hostModelName ?? null,
-          modelConfirmed: modelMeta?.modelConfirmed,
-          modelMismatch: modelMeta?.modelMismatch,
-          modelEvidenceSource: modelMeta?.modelEvidenceSource ?? null,
-          modelEvidenceAt: modelMeta?.modelEvidenceAt ?? null,
-          requestedReasoningEffort: effectiveReqEffort,
-          confirmedReasoningEffort: modelMeta?.confirmedReasoningEffort ?? null,
-          reasoningConfirmed: modelMeta?.reasoningConfirmed,
-          reasoningMismatch: modelMeta?.reasoningMismatch,
-          startedAt: handle.startedAt,
-        })
-        const runtimeVerified = runtimeCheck.runtimeVerified === true
-        const nextModelMeta = {
-          ...(modelMeta ?? {}),
-          confirmedModel: runtimeCheck.confirmedModel ?? modelMeta?.confirmedModel ?? null,
-          modelConfirmed: runtimeVerified ? true : (runtimeCheck.mismatch ? false : modelMeta?.modelConfirmed === true),
-          modelMismatch: runtimeCheck.mismatch,
-          modelUnconfirmed: runtimeCheck.unconfirmed,
-          runtimeModelConfirmed: runtimeVerified,
-          runtimeConfirmedModel: runtimeVerified ? (runtimeCheck.confirmedModel ?? null) : null,
-          ...(runtimeCheck.evidenceSource ? { modelEvidenceSource: runtimeCheck.evidenceSource } : {}),
-          ...(runtimeCheck.evidenceAt ? { modelEvidenceAt: runtimeCheck.evidenceAt } : {}),
-          ...(runtimeCheck.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: runtimeCheck.confirmedReasoningEffort } : {}),
-          ...(runtimeCheck.reasoningConfirmed !== undefined ? { reasoningConfirmed: runtimeCheck.reasoningConfirmed } : {}),
-          ...(runtimeCheck.reasoningMismatch !== undefined ? { reasoningMismatch: runtimeCheck.reasoningMismatch } : {}),
-        }
-        this.store.saveDoc('assignment_model', modelKey, nextModelMeta)
-        latestModelMeta = nextModelMeta
-        if (!runtimeCheck.ok || !runtimeVerified) {
-          return this.fail(
-            stillVerifying.id,
-            runtimeCheck.reason ?? `model_unconfirmed: 缺少本次执行的实际推理证据（要求 ${effectiveReqModel ?? 'default'}/${effectiveReqEffort ?? 'default'}）`,
-            handle.assignmentId,
-            handle.generation,
-          )
-        }
-      }
-      const lockedModel = latestModelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? null
-      const actualConfirmed = latestModelMeta?.confirmedModel ?? null
-      const isAgyAdapter = handle.adapter === 'agy-cli' || handle.adapter === 'agy-app'
-      const safeExpectedHostName = lockedModel && latestModelMeta?.hostModelName && agyModelsMatch(latestModelMeta.hostModelName, lockedModel)
-        ? latestModelMeta.hostModelName
+      const runtimeCheck = (effectiveReqModel || explicitReqEffort) && typeof adapter?.verifyRuntimeModelEvidence === 'function'
+        ? adapter.verifyRuntimeModelEvidence({
+            adapter: handle.adapter,
+            assignmentId: handle.assignmentId,
+            generation: handle.generation,
+            hostSessionId: handle.hostSessionId,
+            requestedModel: effectiveReqModel,
+            resolvedModelId: modelMeta?.resolvedModelId ?? null,
+            confirmedModel: modelMeta?.confirmedModel ?? null,
+            hostModelName: modelMeta?.hostModelName ?? null,
+            modelConfirmed: modelMeta?.modelConfirmed,
+            modelMismatch: modelMeta?.modelMismatch,
+            modelEvidenceSource: modelMeta?.modelEvidenceSource ?? null,
+            modelEvidenceAt: modelMeta?.modelEvidenceAt ?? null,
+            requestedReasoningEffort: effectiveReqEffort,
+            confirmedReasoningEffort: modelMeta?.confirmedReasoningEffort ?? null,
+            reasoningConfirmed: modelMeta?.reasoningConfirmed,
+            reasoningMismatch: modelMeta?.reasoningMismatch,
+            startedAt: handle.startedAt,
+          })
         : null
-      const lockedModelMismatch = Boolean(
-        lockedModel
-        && actualConfirmed
-        && (isAgyAdapter
-          ? !agyModelsMatch(actualConfirmed, lockedModel, safeExpectedHostName)
-          : actualConfirmed !== lockedModel),
-      )
-      const modelMismatch = latestModelMeta?.modelMismatch === true || lockedModelMismatch
-      if (isLocked && (modelMismatch || latestModelMeta?.reasoningMismatch === true)) {
+      const proof = evaluateCompletionModelProof({
+        adapterName: handle.adapter,
+        modelMeta,
+        specifiedModel: ticketMeta.specifiedModel ?? null,
+        specifiedReasoningEffort: ticketMeta.specifiedReasoningEffort ?? null,
+        modelLocked: isLocked,
+        runtimeCheck,
+      })
+      if (runtimeCheck && proof.nextModelMeta) {
+        this.store.saveDoc('assignment_model', modelKey, proof.nextModelMeta)
+      }
+      if (!proof.ok) {
         return this.fail(
           stillVerifying.id,
-          `实证模型或推理档位与锁定要求不符（要求 ${lockedModel ?? 'default'}，实证 ${actualConfirmed ?? '未知'}），禁止按原要求报成功`,
+          proof.failReason ?? `model_unconfirmed: 缺少本次执行的实际推理证据`,
           handle.assignmentId,
           handle.generation,
         )
