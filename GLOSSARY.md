@@ -71,7 +71,7 @@ _Avoid_: 消息回执、回调队列
 ### 角色与工作区隔离
 
 **Router**:
-面向当前工作目录或无目录会话（`sa:no-workspace`）的只读主会话（`Main Session`），支持 `agy-app`、`agy-cli`、`codex-cli` 三前台入口（`SurfaceKey`）。仅在生效 **Policy** 为 `auto-route`（或显式调用协调入口）时承担 **Eval** 研判、稳定拆单、决定并发度，派单后默认全双工异步立即返回，并在用户下次发话时汇总 **Outbox** 回投；其自身协调 Token 开销与后台隔离 **Worker** 执行开销分账核算。
+由 **Coordinator** 持久托管的只读常驻轻量协调会话（`ResidentRouter`），按生态隔离维护 `agy-cli`（默认 `gemini-helium-low`，承接 `agy-app` 与 `agy-cli`）与 `codex-cli`（默认 `gpt-6.2-sol` / `low`）独立槽位，仅暴露协调工具。仅在生效 **Policy** 为 `auto-route`（或显式调用协调入口）时承担 **Eval** 研判、拆单与自然语言协调；明确归属的答复与控制优先走程序 Fast Path（零模型调用）。达到软轮转阈值（默认 35 轮或累计缓存 100 万 Token）时自动轮转会话；其协调 Token 与后台 **Worker** 执行开销分账核算。
 _Avoid_: 前台助手、ControlSurface
 
 **Coordinator**:

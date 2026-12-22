@@ -4,6 +4,7 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from 'node:path'
 import {
+  aggregateTokenUsage,
   formatWorkerInputEnvelope,
   isNoWorkspace,
   parseTokenUsage,
@@ -15,6 +16,7 @@ import {
   type HostWorkerAdapter,
   type LaunchContext,
   type MissedResultCandidate,
+  type ModelEvidenceSource,
   type QuiescenceState,
   type ReasoningEffort,
   type RoleModel,
@@ -24,8 +26,33 @@ import {
   type WorkerInput,
 } from '../contracts.ts'
 import { evaluateHostInputHistory } from '../input-evidence.ts'
+import {
+  assertModelAndEffortConsistent,
+  extractModelConfigFromOptions,
+  extractModelConfigFromUpdate,
+  type AgyObservedModelConfig,
+} from '../model-evidence.ts'
+import {
+  applyAgySessionModel,
+  evaluateAgyRuntimeEvidence,
+} from '../model-proof.ts'
 import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from '../paths.ts'
-import { readAgyTranscriptUsage } from './agy-transcript.ts'
+import {
+  evaluateAgyWorkerPermission,
+  isReadOnlyPermissionAllowed,
+  isScopedLocalWorktreeCommandAllowed,
+  isScopedReadOnlyWorkspaceCommandAllowed,
+  parsePermissionOptions,
+  selectPermissionOutcome,
+} from '../workspace-guard.ts'
+import { readAgySessionTreeUsage, readAgyTranscriptModelEvidence } from './agy-transcript.ts'
+import { findAssignmentProcessIdsAsync } from './codex-app-server.ts'
+
+export {
+  isReadOnlyPermissionAllowed,
+  isScopedLocalWorktreeCommandAllowed,
+  isScopedReadOnlyWorkspaceCommandAllowed,
+}
 
 export const DEFAULT_AGY_CLI_ARGS = [
   'acp',
@@ -105,10 +132,23 @@ interface ManagedAgyCliSession {
   quotaWarning: string | null
   quotaReported: boolean
   requestedModel: string | null
+  resolvedModelId: string | null
   confirmedModel: string | null
+  hostModelName: string | null
   modelApplied: boolean
   modelConfirmed: boolean
+  modelMismatch: boolean
+  modelUnconfirmed: boolean
+  modelEvidenceSource: ModelEvidenceSource | null
+  modelEvidenceAt: string | null
+  acpVersion: string | null
+  modelEvidenceLogPath: string | null
+  observedModelConfig: AgyObservedModelConfig | null
+  archivedTurnUsage: TokenUsageSummary | null
+  activeTurnUsage: TokenUsageSummary | null
   reasoningApplied: boolean
+  expectedModelName: string | null
+  modelsObj: Record<string, unknown>
   lastStopReason: string | null
   lastExitCode: number | null
   lastSignal: NodeJS.Signals | null
@@ -179,120 +219,6 @@ function stripInheritedHostEnv(env: NodeJS.ProcessEnv): void {
   delete env.SA_SURFACE
 }
 
-const NON_EXEC_WRITE_TOOL_PATTERN = /(?:^|[^a-z0-9_])(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|create_file)(?:[^a-z0-9_]|$)/i
-
-function extractToolCallLocationPaths(toolCall: Record<string, unknown>): string[] {
-  if (!Array.isArray(toolCall.locations)) return []
-  return toolCall.locations
-    .map(loc => asRecord(loc).path)
-    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-    .map(v => v.trim())
-}
-
-function extractMergedToolInput(params: Record<string, unknown>, toolCall: Record<string, unknown>): Record<string, unknown> {
-  return {
-    ...asRecord(params.args),
-    ...asRecord(params.rawInput),
-    ...asRecord(toolCall.args),
-    ...asRecord(toolCall.rawInput),
-  }
-}
-
-function collectObjectPathFields(obj: Record<string, unknown>, out: Set<string>): void {
-  for (const key of ['Path', 'file_path', 'filePath', 'TargetFile', 'AbsolutePath', 'path', 'file', 'targetPath']) {
-    const val = obj[key]
-    if (typeof val === 'string' && val.trim().length > 0) {
-      out.add(val.trim())
-    }
-  }
-}
-
-function extractAllWriteTargetPaths(
-  params: Record<string, unknown>,
-  toolCall: Record<string, unknown>,
-  mergedInput: Record<string, unknown>,
-): string[] {
-  const out = new Set<string>()
-  collectObjectPathFields(mergedInput, out)
-  collectObjectPathFields(toolCall, out)
-  collectObjectPathFields(params, out)
-  for (const locPath of extractToolCallLocationPaths(toolCall)) {
-    out.add(locPath)
-  }
-  for (const arr of [toolCall.content, params.content]) {
-    if (!Array.isArray(arr)) continue
-    for (const item of arr) {
-      collectObjectPathFields(asRecord(item), out)
-    }
-  }
-  for (const arr of [mergedInput.Edits, mergedInput.files, mergedInput.ReplacementChunks]) {
-    if (!Array.isArray(arr)) continue
-    for (const item of arr) {
-      collectObjectPathFields(asRecord(item), out)
-    }
-  }
-  return [...out]
-}
-
-function cloneWithoutWriteBodyFields(params: Record<string, unknown>): Record<string, unknown> {
-  const bodyKeys = ['Content', 'CodeContent', 'content', 'ReplacementContent', 'TargetContent', 'old_string', 'new_string', 'Target', 'Replacement', 'oldText', 'newText']
-  const stripChunkList = (items: readonly unknown[]): unknown[] => items.map(chunk => {
-    if (typeof chunk !== 'object' || chunk === null || Array.isArray(chunk)) return chunk
-    const copy: Record<string, unknown> = { ...asRecord(chunk) }
-    for (const k of bodyKeys) {
-      if (typeof copy[k] === 'string') {
-        delete copy[k]
-      } else if (k === 'content' && typeof copy[k] === 'object' && copy[k] !== null && !Array.isArray(copy[k])) {
-        const nested: Record<string, unknown> = { ...asRecord(copy[k]) }
-        for (const nk of ['text', 'oldText', 'newText', 'Content', 'content']) {
-          if (typeof nested[nk] === 'string') delete nested[nk]
-        }
-        copy[k] = nested
-      }
-    }
-    return copy
-  })
-  const stripBody = (obj: Record<string, unknown>): Record<string, unknown> => {
-    const out: Record<string, unknown> = { ...obj }
-    for (const key of bodyKeys) {
-      if (typeof out[key] === 'string') {
-        delete out[key]
-      } else if (key === 'content' && Array.isArray(out[key])) {
-        out[key] = stripChunkList(out[key])
-      }
-    }
-    if (Array.isArray(out.ReplacementChunks)) {
-      out.ReplacementChunks = stripChunkList(out.ReplacementChunks)
-    }
-    if (Array.isArray(out.Edits)) {
-      out.Edits = stripChunkList(out.Edits)
-    }
-    if (Array.isArray(out.files)) {
-      out.files = stripChunkList(out.files)
-    }
-    return out
-  }
-  const cloned: Record<string, unknown> = stripBody(params)
-  if (typeof params.toolCall === 'object' && params.toolCall !== null && !Array.isArray(params.toolCall)) {
-    const tc = asRecord(params.toolCall)
-    const tcClone = stripBody(tc)
-    if (typeof tc.rawInput === 'object' && tc.rawInput !== null && !Array.isArray(tc.rawInput)) {
-      tcClone.rawInput = stripBody(asRecord(tc.rawInput))
-    }
-    if (typeof tc.args === 'object' && tc.args !== null && !Array.isArray(tc.args)) {
-      tcClone.args = stripBody(asRecord(tc.args))
-    }
-    cloned.toolCall = tcClone
-  }
-  if (typeof params.rawInput === 'object' && params.rawInput !== null && !Array.isArray(params.rawInput)) {
-    cloned.rawInput = stripBody(asRecord(params.rawInput))
-  }
-  if (typeof params.args === 'object' && params.args !== null && !Array.isArray(params.args)) {
-    cloned.args = stripBody(asRecord(params.args))
-  }
-  return cloned
-}
-
 function isRateLimitSignal(code: unknown, message: string): boolean {
   if (code === 429) return true
   const upper = message.toUpperCase()
@@ -361,18 +287,6 @@ export function buildAgyCliResumeCommand(hostSessionId: string): string {
   return `agy --conversation ${hostSessionId}`
 }
 
-function expandPathVariants(targetPath: string): string[] {
-  const variants = new Set<string>([targetPath])
-  try {
-    variants.add(realpathSync(targetPath))
-  } catch {
-    try {
-      variants.add(join(realpathSync(dirname(targetPath)), basename(targetPath)))
-    } catch {}
-  }
-  return [...variants]
-}
-
 export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
   const noWs = isNoWorkspace(ctx.workspaceDir)
   const workspaceSection = noWs
@@ -403,7 +317,9 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
     '',
     '[执行纪律]',
     '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
-    '- 禁止调用 invoke_subagent、define_subagent、run_workflow 或 swarm 委派子代理（会导致当前执行轮在子代理返回前提前结束）；所有目录检查、文件读写、测试与 sa_worker_report 必须在当前会话内直接完成。',
+    ctx.allowSubagents === true
+      ? '- 本工单已按用户要求显式授权子代理（allowSubagents=true）：可按需调用 invoke_subagent / define_subagent / manage_subagents 协作，但必须等待所有子代理结束并清理后再调用 sa_worker_report；严禁越权触碰敏感路径。'
+      : '- 禁止调用 invoke_subagent、define_subagent、run_workflow 或 swarm 委派子代理（会导致当前执行轮在子代理返回前提前结束）；所有目录检查、文件读写、测试与 sa_worker_report 必须在当前会话内直接完成。',
     ...modeRules,
     '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
     `- 请通过已挂载的 super-agent-worker MCP 工具（sa_worker_progress、sa_worker_attention、sa_worker_report）向 ${ctx.workerMcpUrl} 上报进展与完工结论。`,
@@ -416,60 +332,6 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
   ].join('\n')
 }
 
-interface PermissionOption {
-  readonly optionId: string
-  readonly kind: string
-}
-
-function parsePermissionOptions(rawOptions: unknown): PermissionOption[] {
-  if (!Array.isArray(rawOptions)) return []
-  const result: PermissionOption[] = []
-  for (const item of rawOptions) {
-    const obj = asRecord(item)
-    const optionId = typeof obj.optionId === 'string' && obj.optionId.trim() ? obj.optionId.trim() : ''
-    if (!optionId) continue
-    const kind = typeof obj.kind === 'string' ? obj.kind.toLowerCase() : ''
-    result.push({ optionId, kind })
-  }
-  return result
-}
-
-function selectPermissionOutcome(
-  options: readonly PermissionOption[],
-  allow: boolean,
-): Record<string, unknown> {
-  if (allow) {
-    const chosen = options.find(opt => opt.kind === 'allow_once')
-      ?? options.find(opt => opt.kind.includes('allow'))
-    if (chosen) {
-      return { outcome: { outcome: 'selected', optionId: chosen.optionId } }
-    }
-    return { outcome: { outcome: 'cancelled' } }
-  }
-  const rejected = options.find(opt => opt.kind.includes('reject') || opt.kind.includes('deny'))
-  if (rejected) {
-    return { outcome: { outcome: 'selected', optionId: rejected.optionId } }
-  }
-  return { outcome: { outcome: 'cancelled' } }
-}
-
-const READ_ONLY_KINDS = new Set(['read', 'search', 'fetch'])
-const WRITE_OR_EXEC_PATTERN = /(write|edit|delete|remove|create|patch|apply|exec|shell|bash|command|terminal|run_|mkdir|touch|chmod|chown|mv|rm)/i
-const WORKER_TOOL_PATTERN = /(super-agent-worker|sa_worker_progress|sa_worker_attention|sa_worker_report)/i
-const SUBAGENT_DELEGATION_TOOL_PATTERN = /(?:^|[^a-z0-9_])(invoke_subagent|define_subagent|manage_subagents|run_workflow|swarm)(?:[^a-z0-9_]|$)/i
-const READ_ONLY_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'branch'])
-const FORBIDDEN_FIND_FLAGS = new Set([
-  '-exec', '-execdir', '-ok', '-okdir', '-delete',
-  '-fprint', '-fprint0', '-fprintf', '-fls', '-files0-from',
-])
-const ALLOWED_FIND_SIMPLE_FLAGS = new Set([
-  '-not', '!', '-a', '-and', '-o', '-or', '-print', '-print0', '-prune', '-empty',
-])
-const ALLOWED_SEARCH_LONG_FLAGS = new Set([
-  '--line-number', '--ignore-case', '--fixed-strings', '--files-with-matches',
-  '--count', '--only-matching', '--hidden', '--no-ignore', '--files',
-])
-
 function firstNonEmptyString(...candidates: readonly unknown[]): string {
   for (const candidate of candidates) {
     if (typeof candidate === 'string' && candidate.trim()) {
@@ -477,736 +339,6 @@ function firstNonEmptyString(...candidates: readonly unknown[]): string {
     }
   }
   return ''
-}
-
-function resolveAgyAvailableModelId(requested: string, modelsObj: Record<string, unknown>): string {
-  const rawList = Array.isArray(modelsObj.availableModels) ? modelsObj.availableModels : []
-  const items = rawList
-    .map(entry => {
-      const obj = asRecord(entry)
-      const modelId = firstNonEmptyString(obj.modelId, obj.id)
-      const name = firstNonEmptyString(obj.name)
-      return modelId ? { modelId, name } : null
-    })
-    .filter((x): x is { modelId: string; name: string } => x !== null)
-  if (items.length === 0) return requested
-  const exact = items.find(item => item.modelId === requested)
-  if (exact) return exact.modelId
-  const reqLower = requested.toLowerCase()
-  const isLightAlias = reqLower === 'flash' || reqLower === 'flash_lite' || reqLower === 'hydrogen'
-  const byName = !isLightAlias ? items.find(item => item.name.toLowerCase() === reqLower) : undefined
-  if (byName) return byName.modelId
-  if (isLightAlias) {
-    return items.find(item => item.modelId === 'gemini-4-hydrogen-low')?.modelId
-      ?? items.find(item => /hydrogen/i.test(item.modelId) || /hydrogen/i.test(item.name))?.modelId
-      ?? items.find(item => /flash/i.test(item.modelId) || /flash/i.test(item.name))?.modelId
-      ?? requested
-  }
-  return requested
-}
-
-function splitAndTokens(commandLine: string): string[][] | null {
-  if (/[\n\r\0`$|;<>]/.test(commandLine)) return null
-  const segments: string[][] = []
-  let current: string[] = []
-  let token = ''
-  let inToken = false
-  let quote: "'" | '"' | null = null
-  for (let i = 0; i < commandLine.length; i++) {
-    const ch = commandLine[i]!
-    if (quote) {
-      if (ch === quote) {
-        quote = null
-      } else if (quote === '"' && ch === '\\' && i + 1 < commandLine.length) {
-        token += commandLine[++i]!
-      } else {
-        token += ch
-      }
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      inToken = true
-      continue
-    }
-    if (ch === '\\') return null
-    if (ch === '&') {
-      if (commandLine[i + 1] !== '&') return null
-      if (inToken) {
-        current.push(token)
-        token = ''
-        inToken = false
-      }
-      if (current.length === 0) return null
-      segments.push(current)
-      current = []
-      i++
-      continue
-    }
-    if (/\s/.test(ch)) {
-      if (inToken) {
-        current.push(token)
-        token = ''
-        inToken = false
-      }
-      continue
-    }
-    if (ch === '(' || ch === ')' || ch === '{' || ch === '}') return null
-    token += ch
-    inToken = true
-  }
-  if (quote) return null
-  if (inToken) current.push(token)
-  if (current.length === 0) return null
-  segments.push(current)
-  return segments
-}
-
-const ALLOWED_NODE_TEST_EXT = /\.(?:js|mjs|cjs|ts|mts)$/i
-const ALLOWED_GIT_DELIVERY_MODES = new Set<GitDeliveryMode>(['local_only', 'push_pr', 'auto_merge_authorized'])
-const SAFE_GIT_REV_PATTERN = /^[A-Za-z0-9._^~/-]+$/
-const SAFE_TEST_NAME_PATTERN = /^[A-Za-z0-9_.,:+\-*()[\]\s\u4e00-\u9fa5]+$/
-
-function isTokenSafeInsideWorkspace(rawArg: string, workspaceDir: string): boolean {
-  if (!rawArg || rawArg.includes('..') || rawArg.startsWith('~') || rawArg.includes('\0')) return false
-  if (rawArg === '.' || rawArg === './') return true
-  const resolvedWs = resolvePath(workspaceDir)
-  let realWs = resolvedWs
-  try { realWs = realpathSync(resolvedWs) } catch {}
-  const target = isAbsolute(rawArg) ? resolvePath(rawArg) : resolvePath(resolvedWs, rawArg)
-  let realTarget = target
-  const missing: string[] = []
-  let cursor = target
-  while (true) {
-    try {
-      const resolvedCursor = realpathSync(cursor)
-      realTarget = missing.length > 0 ? join(resolvedCursor, ...missing.reverse()) : resolvedCursor
-      break
-    } catch {
-      const parent = dirname(cursor)
-      if (parent === cursor) break
-      missing.push(basename(cursor))
-      cursor = parent
-    }
-  }
-  return realTarget === realWs || realTarget.startsWith(realWs + sep)
-}
-
-function isRelativeSafeWorkspacePath(rawArg: string, workspaceDir: string): boolean {
-  if (!rawArg || rawArg.startsWith('/') || rawArg.startsWith('~') || rawArg.includes('..') || rawArg.includes('\0')) {
-    return false
-  }
-  return isTokenSafeInsideWorkspace(rawArg, workspaceDir)
-}
-
-function isSafeGitRev(rawRev: string): boolean {
-  if (!rawRev || rawRev.startsWith('-') || rawRev.startsWith('/') || rawRev.includes('..')) return false
-  return SAFE_GIT_REV_PATTERN.test(rawRev)
-}
-
-function isAllowedTestNamePattern(pattern: string): boolean {
-  if (!pattern || /(?:data:|file:)/i.test(pattern)) return false
-  return SAFE_TEST_NAME_PATTERN.test(pattern)
-}
-
-function isAllowedNodeTestArg(rawArg: string, workspaceDir: string): boolean {
-  if (!isTokenSafeInsideWorkspace(rawArg, workspaceDir) || isDotGitRelativePath(rawArg, workspaceDir)) return false
-  if (ALLOWED_NODE_TEST_EXT.test(rawArg)) return true
-  const resolvedTarget = isAbsolute(rawArg) ? resolvePath(rawArg) : resolvePath(workspaceDir, rawArg)
-  try {
-    return statSync(resolvedTarget).isDirectory()
-  } catch {
-    return false
-  }
-}
-
-function isSafeLocalScriptArg(rawArg: string, workspaceDir: string): boolean {
-  if (!rawArg || rawArg.includes('\0') || /[*?[{]/.test(rawArg) || rawArg.includes('..') || rawArg.startsWith('~') || rawArg.startsWith('/')) {
-    return false
-  }
-  if (/^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._,:-]+)?$/.test(rawArg) || /^-[A-Za-z0-9]+$/.test(rawArg)) {
-    return true
-  }
-  return !isDotGitRelativePath(rawArg, workspaceDir) && isRelativeSafeWorkspacePath(rawArg, workspaceDir)
-}
-
-function normalizeForPlatformPathCompare(p: string): string {
-  return process.platform === 'darwin' || process.platform === 'win32' ? p.toLowerCase() : p
-}
-
-function isInsideDotGitDir(realTarget: string, realWs: string): boolean {
-  const gitDir = normalizeForPlatformPathCompare(join(realWs, '.git'))
-  const target = normalizeForPlatformPathCompare(realTarget)
-  return target === gitDir || target.startsWith(gitDir + sep)
-}
-
-function resolveRealPathWithAncestors(rawPath: string, workspaceDir: string): string {
-  const resolvedWs = resolvePath(workspaceDir)
-  const target = isAbsolute(rawPath) ? resolvePath(rawPath) : resolvePath(resolvedWs, rawPath)
-  let realTarget = target
-  const missing: string[] = []
-  let cursor = target
-  while (true) {
-    try {
-      const resolvedCursor = realpathSync(cursor)
-      realTarget = missing.length > 0 ? join(resolvedCursor, ...missing.reverse()) : resolvedCursor
-      break
-    } catch {
-      const parent = dirname(cursor)
-      if (parent === cursor) break
-      missing.push(basename(cursor))
-      cursor = parent
-    }
-  }
-  return realTarget
-}
-
-function isDotGitRelativePath(rawArg: string, workspaceDir?: string): boolean {
-  const normalized = posix.normalize(rawArg.replace(/\\/g, '/'))
-  if (normalized.split('/').some(seg => seg.toLowerCase() === '.git')) return true
-  if (workspaceDir && !isNoWorkspace(workspaceDir)) {
-    const resolvedWs = resolvePath(workspaceDir)
-    let realWs = resolvedWs
-    try { realWs = realpathSync(resolvedWs) } catch {}
-    const realTarget = resolveRealPathWithAncestors(rawArg, workspaceDir)
-    if (isInsideDotGitDir(realTarget, realWs)) return true
-  }
-  return false
-}
-
-function isAllowedGitSegment(args: readonly string[], workspaceDir: string): boolean {
-  const sub = args[0] ?? ''
-  const rest = args.slice(1)
-  if (sub === 'status') {
-    let sawDoubleDash = false
-    for (const arg of rest) {
-      if (!sawDoubleDash && arg === '--') {
-        sawDoubleDash = true
-        continue
-      }
-      if (!sawDoubleDash && arg.startsWith('-')) {
-        if (
-          /^-[sb]+$/.test(arg)
-          || arg === '--short'
-          || arg === '--branch'
-          || arg === '--porcelain'
-          || arg === '--untracked-files=all'
-          || arg === '--untracked-files=normal'
-          || arg === '--untracked-files=no'
-        ) {
-          continue
-        }
-        return false
-      }
-      if (!isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
-    }
-    return true
-  }
-  if (sub === 'diff') {
-    let sawDoubleDash = false
-    for (const arg of rest) {
-      if (!sawDoubleDash && arg === '--') {
-        sawDoubleDash = true
-        continue
-      }
-      if (!sawDoubleDash && arg.startsWith('-')) {
-        if (
-          arg === '--stat'
-          || arg === '--name-only'
-          || arg === '--name-status'
-          || arg === '--cached'
-          || arg === '--staged'
-          || arg === '--numstat'
-          || arg === '--check'
-          || /^-U\d+$/.test(arg)
-        ) {
-          continue
-        }
-        return false
-      }
-      if (!sawDoubleDash && !arg.includes('/') && !arg.includes(':') && isSafeGitRev(arg)) {
-        continue
-      }
-      if (!isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
-    }
-    return true
-  }
-  if (sub === 'branch') {
-    for (const arg of rest) {
-      if (
-        arg === '--show-current'
-        || arg === '-a'
-        || arg === '--all'
-        || arg === '-l'
-        || arg === '--list'
-        || arg === '-v'
-        || arg === '-vv'
-      ) {
-        continue
-      }
-      return false
-    }
-    return true
-  }
-  if (sub === 'log') {
-    for (let i = 0; i < rest.length; i++) {
-      const arg = rest[i]!
-      if (
-        arg === '--oneline'
-        || arg === '--stat'
-        || arg === '--name-only'
-        || arg === '--name-status'
-        || arg === '--decorate'
-        || arg === '--no-merges'
-        || /^-[1-9]\d*$/.test(arg)
-      ) {
-        continue
-      }
-      if (arg === '-n') {
-        const next = rest[i + 1] ?? ''
-        if (!/^[1-9]\d*$/.test(next)) return false
-        i++
-        continue
-      }
-      return false
-    }
-    return true
-  }
-  if (sub === 'show') {
-    let targetCount = 0
-    for (const arg of rest) {
-      if (arg === '--stat' || arg === '--name-only' || arg === '--name-status') continue
-      if (arg.startsWith('-')) return false
-      targetCount += 1
-      if (targetCount > 1) return false
-      const colonIdx = arg.indexOf(':')
-      if (colonIdx >= 0) {
-        const revPart = arg.slice(0, colonIdx)
-        const pathPart = arg.slice(colonIdx + 1)
-        if (!isSafeGitRev(revPart) || !isRelativeSafeWorkspacePath(pathPart, workspaceDir)) return false
-      } else if (!isSafeGitRev(arg)) {
-        return false
-      }
-    }
-    return true
-  }
-  if (sub === 'rev-parse') {
-    if (rest.length === 0) return false
-    for (const arg of rest) {
-      if (
-        arg === '--short'
-        || arg === '--verify'
-        || arg === '--abbrev-ref'
-        || arg === '--show-toplevel'
-        || arg === 'HEAD'
-      ) {
-        continue
-      }
-      return false
-    }
-    return true
-  }
-  if (sub === 'add') {
-    if (rest.length === 0) return false
-    let sawDoubleDash = false
-    for (const arg of rest) {
-      if (!sawDoubleDash && arg === '--') {
-        sawDoubleDash = true
-        continue
-      }
-      if (!sawDoubleDash && arg.startsWith('-')) {
-        if (arg === '-u' || arg === '-A' || arg === '--all') continue
-        return false
-      }
-      if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
-    }
-    return true
-  }
-  if (sub === 'commit') {
-    if (rest.length === 0) return false
-    let msgCount = 0
-    for (let i = 0; i < rest.length; i++) {
-      const arg = rest[i]!
-      if (arg === '-a') continue
-      if (arg === '-m' || arg === '-am') {
-        const next = rest[i + 1] ?? ''
-        if (!next.length) return false
-        msgCount += 1
-        i++
-        continue
-      }
-      return false
-    }
-    return msgCount >= 1
-  }
-  return false
-}
-
-function isSafeReadOnlyPathArg(rawArg: string, workspaceDir: string): boolean {
-  if (
-    !rawArg
-    || rawArg.includes('\0')
-    || rawArg.includes('..')
-    || rawArg.startsWith('~')
-    || rawArg.startsWith('-')
-    || /[*?[{]/.test(rawArg)
-  ) {
-    return false
-  }
-  return isTokenSafeInsideWorkspace(rawArg, workspaceDir)
-}
-
-function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: string): boolean {
-  const cmd = tokens[0] ?? ''
-  const rest = tokens.slice(1)
-  if ((cmd === 'node' || cmd === 'npm') && rest.length === 1 && (rest[0] === '-v' || rest[0] === '--version')) {
-    return true
-  }
-  if (cmd === 'python3' && rest.length === 1 && (rest[0] === '-V' || rest[0] === '--version')) {
-    return true
-  }
-  if (cmd === 'pwd') {
-    return rest.length === 0 || (rest.length === 1 && (rest[0] === '-L' || rest[0] === '-P'))
-  }
-  if (cmd === 'ls') {
-    let sawDoubleDash = false
-    for (const arg of rest) {
-      if (!sawDoubleDash && arg === '--') {
-        sawDoubleDash = true
-        continue
-      }
-      if (!sawDoubleDash && arg.startsWith('-')) {
-        if (/^-[1alhFRrtSdCGp@]+$/.test(arg) || arg === '--color=never' || arg === '--color=auto') {
-          continue
-        }
-        return false
-      }
-      if (!isSafeReadOnlyPathArg(arg, workspaceDir)) return false
-    }
-    return true
-  }
-  if (cmd === 'find') {
-    let idx = 0
-    while (idx < rest.length) {
-      const arg = rest[idx]!
-      if (arg.startsWith('-') || arg === '!') break
-      if (/[*?[]/.test(arg) || !isTokenSafeInsideWorkspace(arg, workspaceDir)) return false
-      idx++
-    }
-    while (idx < rest.length) {
-      const arg = rest[idx]!
-      const lower = arg.toLowerCase()
-      if (FORBIDDEN_FIND_FLAGS.has(lower)) return false
-      if (lower === '-maxdepth' || lower === '-mindepth') {
-        const next = rest[idx + 1] ?? ''
-        if (!/^\d+$/.test(next)) return false
-        idx += 2
-        continue
-      }
-      if (lower === '-type') {
-        const next = rest[idx + 1] ?? ''
-        if (!/^[fdl]$/.test(next)) return false
-        idx += 2
-        continue
-      }
-      if (lower === '-name' || lower === '-iname' || lower === '-path' || lower === '-ipath') {
-        const next = rest[idx + 1] ?? ''
-        if (!next || next.includes('\0')) return false
-        idx += 2
-        continue
-      }
-      if (ALLOWED_FIND_SIMPLE_FLAGS.has(lower)) {
-        idx++
-        continue
-      }
-      return false
-    }
-    return true
-  }
-  if (cmd === 'cat' || cmd === 'head' || cmd === 'tail' || cmd === 'wc') {
-    let sawDoubleDash = false
-    let pathCount = 0
-    for (let i = 0; i < rest.length; i++) {
-      const arg = rest[i]!
-      if (!sawDoubleDash && arg === '--') {
-        sawDoubleDash = true
-        continue
-      }
-      if (!sawDoubleDash && arg.startsWith('-')) {
-        if (cmd === 'cat') {
-          if (/^-[nbsetv]+$/.test(arg)) continue
-          return false
-        }
-        if (cmd === 'wc') {
-          if (/^-[lwcLm]+$/.test(arg)) continue
-          return false
-        }
-        if (arg === '-n' || arg === '-c') {
-          const next = rest[i + 1] ?? ''
-          if (!/^\d+$/.test(next)) return false
-          i++
-          continue
-        }
-        if (/^-[1-9]\d*$/.test(arg) || arg === '-q' || arg === '-v') continue
-        return false
-      }
-      if (!isSafeReadOnlyPathArg(arg, workspaceDir)) return false
-      pathCount++
-    }
-    return pathCount >= 1
-  }
-  if (cmd === 'grep' || cmd === 'rg') {
-    let sawDoubleDash = false
-    let hasExplicitPattern = false
-    let hasFilesFlag = false
-    const positionals: string[] = []
-    for (let i = 0; i < rest.length; i++) {
-      const arg = rest[i]!
-      if (!sawDoubleDash && arg === '--') {
-        sawDoubleDash = true
-        continue
-      }
-      if (!sawDoubleDash && arg.startsWith('-')) {
-        if (
-          arg === '-f'
-          || arg === '--file'
-          || arg.startsWith('--file=')
-          || arg === '--pre'
-          || arg.startsWith('--pre=')
-          || arg === '--pre-glob'
-          || arg.startsWith('--pre-glob=')
-        ) {
-          return false
-        }
-        if (arg === '-e') {
-          const next = rest[i + 1] ?? ''
-          if (!next || next.includes('\0')) return false
-          hasExplicitPattern = true
-          i++
-          continue
-        }
-        if (arg === '-g' || arg === '--glob') {
-          const next = rest[i + 1] ?? ''
-          if (!next || next.includes('\0') || next.includes('..') || next.startsWith('/') || next.startsWith('~')) return false
-          i++
-          continue
-        }
-        if (arg.startsWith('--glob=')) {
-          const value = arg.slice('--glob='.length)
-          if (!value || value.includes('\0') || value.includes('..') || value.startsWith('/') || value.startsWith('~')) return false
-          continue
-        }
-        if (arg === '-A' || arg === '-B' || arg === '-C' || arg === '-m') {
-          const next = rest[i + 1] ?? ''
-          if (!/^\d+$/.test(next)) return false
-          i++
-          continue
-        }
-        if (arg.startsWith('--max-count=')) {
-          if (!/^\d+$/.test(arg.slice('--max-count='.length))) return false
-          continue
-        }
-        if (arg === '-t') {
-          const next = rest[i + 1] ?? ''
-          if (!/^[a-z0-9]+$/i.test(next)) return false
-          i++
-          continue
-        }
-        if (arg.startsWith('--type=')) {
-          if (!/^[a-z0-9]+$/i.test(arg.slice('--type='.length))) return false
-          continue
-        }
-        if (arg === '--files') {
-          hasFilesFlag = true
-          continue
-        }
-        if (/^-[inIrHnEFPvcoqlwU]+$/.test(arg) || ALLOWED_SEARCH_LONG_FLAGS.has(arg)) {
-          continue
-        }
-        return false
-      }
-      positionals.push(arg)
-    }
-    const pathArgs = hasExplicitPattern || (cmd === 'rg' && hasFilesFlag) ? positionals : positionals.slice(1)
-    if (!hasExplicitPattern && !(cmd === 'rg' && hasFilesFlag) && positionals.length < 1) return false
-    if (!(cmd === 'rg' && hasFilesFlag) && pathArgs.length < 1) return false
-    return pathArgs.every(p => isSafeReadOnlyPathArg(p, workspaceDir))
-  }
-  if (cmd === 'git') {
-    const sub = rest[0] ?? ''
-    if (!READ_ONLY_GIT_SUBCOMMANDS.has(sub)) return false
-    return isAllowedGitSegment(rest, workspaceDir)
-  }
-  return false
-}
-
-export function isScopedReadOnlyWorkspaceCommandAllowed(
-  commandLine: string,
-  workspaceDir: string,
-): boolean {
-  if (!workspaceDir || isNoWorkspace(workspaceDir)) return false
-  if (/[\n\r\0]/.test(commandLine)) return false
-  const trimmed = commandLine.trim()
-  if (!trimmed) return false
-  const segments = splitAndTokens(trimmed)
-  if (!segments || segments.length === 0) return false
-  return segments.every(tokens => isAllowedReadOnlySegment(tokens, workspaceDir))
-}
-
-export function isScopedLocalWorktreeCommandAllowed(
-  commandLine: string,
-  workspaceDir: string,
-  accessMode: AccessMode,
-  gitDeliveryMode?: GitDeliveryMode,
-): boolean {
-  if (accessMode !== 'write' || !workspaceDir || isNoWorkspace(workspaceDir)) return false
-  if (gitDeliveryMode !== undefined && !ALLOWED_GIT_DELIVERY_MODES.has(gitDeliveryMode)) return false
-  if (/[\n\r\0]/.test(commandLine)) return false
-  const trimmed = commandLine.trim()
-  if (!trimmed) return false
-  const segments = splitAndTokens(trimmed)
-  if (!segments || segments.length === 0) return false
-  for (const tokens of segments) {
-    if (isAllowedReadOnlySegment(tokens, workspaceDir)) continue
-    const cmd = tokens[0] ?? ''
-    const rest = tokens.slice(1)
-    if (cmd === 'npm') {
-      const isExactTest = rest.length === 1 && rest[0] === 'test'
-      const isExactRun = rest.length === 2 && rest[0] === 'run' && (rest[1] === 'test' || rest[1] === 'typecheck')
-      if (!isExactTest && !isExactRun) return false
-      continue
-    }
-    if (cmd === 'node') {
-      if (rest.length < 1) return false
-      if (rest[0] === '--test') {
-        for (let i = 1; i < rest.length; i++) {
-          const arg = rest[i]!
-          if (arg === '--test-only') continue
-          if (arg.startsWith('--test-concurrency=')) {
-            if (!/^[1-9]\d*$/.test(arg.slice('--test-concurrency='.length))) return false
-            continue
-          }
-          if (arg.startsWith('--test-name-pattern=')) {
-            if (!isAllowedTestNamePattern(arg.slice('--test-name-pattern='.length))) return false
-            continue
-          }
-          if (arg === '--test-name-pattern') {
-            const pattern = rest[i + 1] ?? ''
-            if (!isAllowedTestNamePattern(pattern)) return false
-            i++
-            continue
-          }
-          if (arg.startsWith('-')) return false
-          if (!isAllowedNodeTestArg(arg, workspaceDir)) return false
-        }
-        continue
-      }
-      const script = rest[0]!
-      if (
-        script.startsWith('-')
-        || !/\.(?:js|mjs|cjs)$/i.test(script)
-        || /[*?[{]/.test(script)
-        || isDotGitRelativePath(script, workspaceDir)
-        || !isRelativeSafeWorkspacePath(script, workspaceDir)
-        || !rest.slice(1).every(a => isSafeLocalScriptArg(a, workspaceDir))
-      ) {
-        return false
-      }
-      continue
-    }
-    if (cmd === 'python3') {
-      if (rest.length >= 2 && rest[0] === '-m' && rest[1] === 'unittest') {
-        for (let i = 2; i < rest.length; i++) {
-          const arg = rest[i]!
-          if (arg === '-v' || arg === 'discover') continue
-          if (arg === '-s') {
-            const dirArg = rest[i + 1] ?? ''
-            if (isDotGitRelativePath(dirArg, workspaceDir) || !isRelativeSafeWorkspacePath(dirArg, workspaceDir)) return false
-            i++
-            continue
-          }
-          if (arg === '-p') {
-            const pat = rest[i + 1] ?? ''
-            if (!pat || pat.includes('/') || pat.includes('\\') || pat.includes('..') || !pat.endsWith('.py')) return false
-            i++
-            continue
-          }
-          if (arg.startsWith('-')) return false
-          if (!/\.py$/i.test(arg) || isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
-        }
-        continue
-      }
-      const pyScript = rest[0] ?? ''
-      if (
-        rest.length < 1
-        || pyScript.startsWith('-')
-        || !/\.py$/i.test(pyScript)
-        || /[*?[{]/.test(pyScript)
-        || isDotGitRelativePath(pyScript, workspaceDir)
-        || !isRelativeSafeWorkspacePath(pyScript, workspaceDir)
-        || !rest.slice(1).every(a => isSafeLocalScriptArg(a, workspaceDir))
-      ) {
-        return false
-      }
-      continue
-    }
-    if (
-      cmd.startsWith('./')
-      && /\.(?:js|mjs|cjs|py)$/i.test(cmd)
-      && !/[*?[{]/.test(cmd)
-      && !isDotGitRelativePath(cmd, workspaceDir)
-      && isRelativeSafeWorkspacePath(cmd, workspaceDir)
-      && rest.every(a => isSafeLocalScriptArg(a, workspaceDir))
-    ) {
-      continue
-    }
-    if (cmd === 'mkdir') {
-      let pathCount = 0
-      for (const arg of rest) {
-        if (arg === '-p' || arg === '-v' || arg === '-pv' || arg === '-vp') continue
-        if (arg.startsWith('-')) return false
-        if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
-        pathCount += 1
-      }
-      if (pathCount < 1) return false
-      continue
-    }
-    if (cmd === 'chmod') {
-      if (rest.length < 2) return false
-      const mode = rest[0]!
-      if (!new Set(['+x', 'u+x', 'a+x', '755', '0755']).has(mode)) return false
-      for (let i = 1; i < rest.length; i++) {
-        const arg = rest[i]!
-        if (isDotGitRelativePath(arg, workspaceDir) || !isRelativeSafeWorkspacePath(arg, workspaceDir)) return false
-      }
-      continue
-    }
-    if (cmd === 'git') {
-      if (!isAllowedGitSegment(rest, workspaceDir)) return false
-      continue
-    }
-    return false
-  }
-  return true
-}
-
-export function isReadOnlyPermissionAllowed(params: Record<string, unknown>): boolean {
-  const toolCall = asRecord(params.toolCall)
-  const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
-  const title = typeof toolCall.title === 'string' ? toolCall.title : ''
-  const name = firstNonEmptyString(toolCall.name, params.toolName)
-  const combinedLabel = `${name} ${title}`.trim()
-
-  if (SUBAGENT_DELEGATION_TOOL_PATTERN.test(combinedLabel)) {
-    return false
-  }
-  if (WORKER_TOOL_PATTERN.test(combinedLabel)) {
-    return true
-  }
-  if (READ_ONLY_KINDS.has(kind) && !WRITE_OR_EXEC_PATTERN.test(combinedLabel)) {
-    return true
-  }
-  return false
 }
 
 export class AgyCliAdapter implements HostWorkerAdapter {
@@ -1366,287 +498,45 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     } catch {}
   }
 
-  private expandRuntimeHome(raw: string): string {
-    return raw
-      .replace(/\$\{SUPER_AGENT_HOME\}/g, this.options.paths.homeDir)
-      .replace(/\$SUPER_AGENT_HOME\b/g, this.options.paths.homeDir)
-      .replace(/\$\{HOME\}/g, this.effectiveHome)
-      .replace(/\$HOME\b/g, this.effectiveHome)
-      .replace(/(^|["'\s=:])~(?=\/|$|["'\s:])/g, `$1${this.effectiveHome}`)
-  }
-
-  private resolveRealTargetPath(rawPath: string, workspaceDir: string): string {
-    const expanded = this.expandRuntimeHome(rawPath.trim())
-    const baseDir = !isNoWorkspace(workspaceDir) ? workspaceDir : this.effectiveHome
-    const resolvedTarget = resolvePath(baseDir, expanded)
-    const missingParts: string[] = []
-    let cursor = resolvedTarget
-    while (true) {
-      try {
-        const realCursor = realpathSync(cursor)
-        return missingParts.length > 0 ? join(realCursor, ...missingParts.reverse()) : realCursor
-      } catch {
-        const parent = dirname(cursor)
-        if (parent === cursor) return resolvedTarget
-        missingParts.push(basename(cursor))
-        cursor = parent
-      }
-    }
-  }
-
-  private stripSafeWorkspaceReferences(input: string, workspaceDir: string): string {
-    if (!workspaceDir || isNoWorkspace(workspaceDir)) return input
-    const variants = expandPathVariants(workspaceDir).sort((a, b) => b.length - a.length)
-    let out = input
-    for (const wsVariant of variants) {
-      if (!wsVariant) continue
-      let result = ''
-      let cursor = 0
-      while (cursor < out.length) {
-        const idx = out.indexOf(wsVariant, cursor)
-        if (idx === -1) {
-          result += out.slice(cursor)
-          break
-        }
-        const beforeChar = idx > 0 ? out[idx - 1]! : ''
-        const afterStart = idx + wsVariant.length
-        const boundaryOk = !beforeChar || /["'\s=,;:([{\\]/.test(beforeChar)
-        if (!boundaryOk) {
-          result += out.slice(cursor, afterStart)
-          cursor = afterStart
-          continue
-        }
-        const restSlice = out.slice(afterStart)
-        const tailMatch = /^['"]?(?:[/\\][^\s"'`,;)}\]]*)?/.exec(restSlice)
-        const rawTail = tailMatch ? tailMatch[0]! : ''
-        const hasTraversal = /%2e/i.test(rawTail) || /(?:^|[/\\'"])\.\.(?:$|[/\\'"])/.test(rawTail)
-        const cleanedTail = rawTail.replace(/['"]/g, '')
-        const candidatePath = `${wsVariant}${cleanedTail}`
-        const isSafeTail = !hasTraversal
-          && (cleanedTail === '' || cleanedTail.startsWith('/') || cleanedTail.startsWith('\\'))
-          && this.isPathInsideWorkspace(candidatePath, workspaceDir)
-        if (isSafeTail) {
-          result += out.slice(cursor, idx)
-          result += '<SA_WS>'
-          const tailKeep = rawTail.startsWith("'") || rawTail.startsWith('"') ? rawTail[0]! : ''
-          result += tailKeep
-          cursor = afterStart + rawTail.length
-        } else {
-          result += out.slice(cursor, afterStart)
-          cursor = afterStart
-        }
-      }
-      out = result
-    }
-    return out
-  }
-
-  private touchesSensitiveStatePath(
-    serializedParams: string,
-    ownWorkerTokenPath: string,
-    workspaceDir?: string,
-    params?: Record<string, unknown>,
-  ): boolean {
-    let sanitized = this.expandRuntimeHome(serializedParams)
-    for (const ownVariant of expandPathVariants(ownWorkerTokenPath)) {
-      sanitized = sanitized.split(ownVariant).join('')
-    }
-    const protectedPaths = [
-      this.options.paths.authTokenPath,
-      this.options.paths.adminDir,
-      this.options.paths.adminTokenPath,
-      this.options.paths.backupsDir,
-      this.options.paths.dbPath,
-      this.options.paths.daemonInfoPath,
-      this.options.paths.autoRoutePolicyPath,
-      this.options.paths.workerSessionsPath,
-      this.options.paths.agyAppEndpointPath,
-      this.options.paths.workerClaimsDir,
-      this.options.paths.workerTokenDir,
-    ]
-    const protectedRealVariants = protectedPaths.flatMap(p => expandPathVariants(p))
-    const homeRealVariants = expandPathVariants(this.options.paths.homeDir)
-    for (const variant of protectedRealVariants) {
-      if (sanitized.includes(variant)) return true
-    }
-    if (params && workspaceDir) {
-      const toolCall = asRecord(params.toolCall)
-      const mergedInput = extractMergedToolInput(params, toolCall)
-      const candidates = [
-        ...extractAllWriteTargetPaths(params, toolCall, mergedInput),
-        mergedInput.DirectoryPath, mergedInput.SearchPath, mergedInput.Directory, mergedInput.File,
-        mergedInput.cwd, mergedInput.Cwd,
-      ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      for (const candidate of candidates) {
-        const realTarget = this.resolveRealTargetPath(candidate, workspaceDir)
-        if (protectedRealVariants.some(v => realTarget === v || realTarget.startsWith(v + sep))) {
-          return true
-        }
-        if (homeRealVariants.some(hv => realTarget === hv || hv.startsWith(realTarget + sep))) {
-          return true
-        }
-      }
-    }
-    let sanitizedForWsStrip = sanitized
-    if (params && workspaceDir && !isNoWorkspace(workspaceDir)) {
-      const toolCall = asRecord(params.toolCall)
-      const mergedInput = extractMergedToolInput(params, toolCall)
-      const toolName = firstNonEmptyString(toolCall.name, params.toolName)
-      const toolTitle = firstNonEmptyString(toolCall.title)
-      const toolKind = firstNonEmptyString(toolCall.kind).toLowerCase()
-      const isExecTool = /(exec|shell|bash|command|terminal)/i.test(`${toolKind} ${toolName} ${toolTitle}`)
-      const isPatchTool = /(?:^|[^a-z0-9_])apply_patch(?:[^a-z0-9_]|$)/i.test(`${toolName} ${toolTitle}`)
-      const isWriteTool = !isPatchTool && (
-        toolKind === 'edit'
-        || toolKind === 'write'
-        || NON_EXEC_WRITE_TOOL_PATTERN.test(toolName)
-        || NON_EXEC_WRITE_TOOL_PATTERN.test(toolTitle)
-      )
-      const hasCommandLine = typeof mergedInput.CommandLine === 'string' || typeof mergedInput.command === 'string' || typeof mergedInput.cmd === 'string'
-      const writeCandidates = extractAllWriteTargetPaths(params, toolCall, mergedInput)
-      if (
-        !isExecTool
-        && !hasCommandLine
-        && isWriteTool
-        && writeCandidates.length > 0
-        && writeCandidates.every(p => this.isPathInsideWorkspace(p, workspaceDir))
-      ) {
-        sanitizedForWsStrip = this.expandRuntimeHome(JSON.stringify(cloneWithoutWriteBodyFields(params)))
-        for (const ownVariant of expandPathVariants(ownWorkerTokenPath)) {
-          sanitizedForWsStrip = sanitizedForWsStrip.split(ownVariant).join('')
-        }
-      }
-    }
-    const withoutWorkspace = workspaceDir && !isNoWorkspace(workspaceDir)
-      ? this.stripSafeWorkspaceReferences(sanitizedForWsStrip, workspaceDir)
-      : sanitizedForWsStrip
-    for (const hv of homeRealVariants) {
-      if (withoutWorkspace.includes(hv)) return true
-    }
-    if (/(?:^|[\\/\s"'])(?:auth\.token|admin\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json)(?:$|[\\/\s"'])/i.test(sanitizedForWsStrip)) {
-      return true
-    }
-    return false
-  }
-
-  private isPathInsideWorkspace(rawPath: string, workspaceDir: string): boolean {
-    if (!rawPath || isNoWorkspace(workspaceDir)) return false
-    const resolvedWs = resolvePath(workspaceDir)
-    let realWs = resolvedWs
-    try { realWs = realpathSync(resolvedWs) } catch {}
-    const normWs = normalizeForPlatformPathCompare(realWs)
-    const normTarget = normalizeForPlatformPathCompare(this.resolveRealTargetPath(rawPath, workspaceDir))
-    return normTarget === normWs || normTarget.startsWith(normWs + sep)
-  }
-
-  private isWritablePathInsideWorkspace(rawPath: string, workspaceDir: string): boolean {
-    if (!this.isPathInsideWorkspace(rawPath, workspaceDir)) return false
-    const resolvedWs = resolvePath(workspaceDir)
-    let realWs = resolvedWs
-    try { realWs = realpathSync(resolvedWs) } catch {}
-    const realTarget = this.resolveRealTargetPath(rawPath, workspaceDir)
-    return !isInsideDotGitDir(realTarget, realWs)
-  }
-
   private async handlePermissionRequest(
     session: ManagedAgyCliSession,
     rpcId: string | number | null,
     params: Record<string, unknown>,
   ): Promise<void> {
-    const serialized = JSON.stringify(params)
-    const touchesSensitive = this.touchesSensitiveStatePath(
-      serialized,
-      session.ctx.workerTokenPath,
-      session.ctx.workspaceDir,
-      params,
-    )
-    const readOnlyMode = isNoWorkspace(session.ctx.workspaceDir) || session.ctx.accessMode === 'live_read'
     const options = parsePermissionOptions(params.options)
+    const verdict = evaluateAgyWorkerPermission({
+      params,
+      workspaceDir: session.ctx.workspaceDir,
+      accessMode: session.ctx.accessMode,
+      gitDeliveryMode: session.ctx.gitDeliveryMode ?? 'local_only',
+      allowSubagents: session.ctx.allowSubagents === true,
+      workerTokenPath: session.ctx.workerTokenPath,
+      paths: this.options.paths,
+      effectiveHome: this.effectiveHome,
+      hasAttentionBridge: Boolean(this.attentionBridge),
+    })
     let allow = false
-
-    const toolCall = asRecord(params.toolCall)
-    const kind = typeof toolCall.kind === 'string' ? toolCall.kind.toLowerCase().trim() : ''
-    const title = typeof toolCall.title === 'string' ? toolCall.title : ''
-    const name = firstNonEmptyString(toolCall.name, params.toolName)
-    const combinedLabel = `${name} ${title}`.trim()
-    const mergedInput = extractMergedToolInput(params, toolCall)
-    const isExecCommand = /(exec|shell|bash|command|terminal)/i.test(`${kind} ${combinedLabel}`)
-    const cmdLine = firstNonEmptyString(mergedInput.CommandLine, mergedInput.command, mergedInput.cmd)
-    const isSubagentTool = SUBAGENT_DELEGATION_TOOL_PATTERN.test(combinedLabel)
-    const writePathCandidates = extractAllWriteTargetPaths(params, toolCall, mergedInput)
-    const rawPath = writePathCandidates[0] ?? ''
-    const touchesDotGitWrite = !isExecCommand && writePathCandidates.some(
-      p => this.isPathInsideWorkspace(p, session.ctx.workspaceDir) && !this.isWritablePathInsideWorkspace(p, session.ctx.workspaceDir),
-    )
-    const hasUnsupportedShellSyntax = isExecCommand && Boolean(cmdLine) && (
-      /(?:[|;><`\r\n]|[$]\()/.test(cmdLine) || /(?:^|[^&])&(?:[^&]|$)/.test(cmdLine)
-    )
-
-    if (!touchesSensitive && !isSubagentTool) {
-      if (isReadOnlyPermissionAllowed(params)) {
-        allow = true
-      } else if (
-        isExecCommand
-        && cmdLine
-        && !isNoWorkspace(session.ctx.workspaceDir)
-        && isScopedReadOnlyWorkspaceCommandAllowed(cmdLine, session.ctx.workspaceDir)
-      ) {
-        allow = true
-      } else if (!readOnlyMode) {
-        const isPatchTool = /(?:^|[^a-z0-9_])apply_patch(?:[^a-z0-9_]|$)/i.test(combinedLabel)
-        const isKnownWriteTool = NON_EXEC_WRITE_TOOL_PATTERN.test(combinedLabel)
-        if (
-          isExecCommand
-          && cmdLine
-          && isScopedLocalWorktreeCommandAllowed(
-            cmdLine,
-            session.ctx.workspaceDir,
-            session.ctx.accessMode,
-            session.ctx.gitDeliveryMode ?? 'local_only',
-          )
-        ) {
-          allow = true
-        } else if (
-          !isExecCommand
-          && !cmdLine
-          && !isPatchTool
-          && (kind === 'edit' || kind === 'write' || isKnownWriteTool)
-          && writePathCandidates.length > 0
-          && writePathCandidates.every(p => this.isWritablePathInsideWorkspace(p, session.ctx.workspaceDir))
-        ) {
-          allow = true
-        } else if (!touchesDotGitWrite && !hasUnsupportedShellSyntax && this.attentionBridge) {
-          try {
-            const decision = await this.attentionBridge({
-              ticketId: session.ctx.ticketId,
-              assignmentId: session.ctx.assignmentId,
-              generation: session.ctx.generation,
-              kind: 'approval',
-              prompt: `AGY CLI 请求操作权限 (${combinedLabel || kind || 'unknown'})${rawPath ? `: ${rawPath}` : ''}`,
-              options: options.map(o => o.optionId),
-            })
-            allow = decision.allow === true
-          } catch {
-            allow = false
-          }
-        }
+    if (verdict.decision === 'allow') {
+      allow = true
+    } else if (verdict.decision === 'ask_attention' && this.attentionBridge) {
+      try {
+        const decision = await this.attentionBridge({
+          ticketId: session.ctx.ticketId,
+          assignmentId: session.ctx.assignmentId,
+          generation: session.ctx.generation,
+          kind: 'approval',
+          prompt: verdict.prompt,
+          options: [...verdict.optionIds],
+        })
+        allow = decision.allow === true
+      } catch {
+        allow = false
       }
-    }
-
-    if (!allow) {
-      const targetHint = rawPath ? ` ${rawPath}` : (cmdLine ? ` ${cmdLine.slice(0, 80)}` : '')
-      const reason = touchesSensitive
-        ? '触碰受保护路径或工作区边界外目标'
-        : touchesDotGitWrite
-          ? '禁止直接写入 .git 目录'
-          : hasUnsupportedShellSyntax
-            ? 'run_command 不支持管道(|)、重定向(> <)、分号(;)或子命令替换，请改用内置工具或 && 串联的简单命令'
-            : isSubagentTool
-              ? '禁止委派子代理'
-              : readOnlyMode
-                ? '只读模式禁止写入或执行命令'
-                : '未在工作树授权白名单内或用户拒绝审批'
-      session.lastPermissionDenial = `权限拒绝(${combinedLabel || kind || 'unknown'}${targetHint}): ${reason}`
+      if (!allow) {
+        session.lastPermissionDenial = verdict.denialSummary
+      }
+    } else if (verdict.decision === 'deny') {
+      session.lastPermissionDenial = verdict.denialSummary
     }
 
     const result = selectPermissionOutcome(options, allow)
@@ -1679,10 +569,25 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const agyTurnUsage = asRecord(asRecord(update._meta).antigravity).turnUsage
     const candidate = obj.tokenUsage ?? obj.usage ?? meta.usage ?? agyTurnUsage ?? update.usage ?? obj
     const parsed = parseTokenUsage(candidate, 'agy-cli')
-    if (parsed) {
-      session.protocolUsageReported = true
+    if (!parsed || parsed.totalTokens <= 0) return
+    session.protocolUsageReported = true
+    const candidateRec = asRecord(candidate)
+    const isCumulative = typeof candidateRec.total === 'object' && candidateRec.total !== null && !Array.isArray(candidateRec.total)
+    if (isCumulative) {
       this.onTokenUsage?.(session.ctx.assignmentId, session.ctx.generation, parsed)
+      return
     }
+    session.activeTurnUsage = parsed
+    const combined = aggregateTokenUsage([session.archivedTurnUsage, session.activeTurnUsage])
+    if (combined) {
+      this.onTokenUsage?.(session.ctx.assignmentId, session.ctx.generation, combined)
+    }
+  }
+
+  private archiveActiveTurnUsage(session: ManagedAgyCliSession): void {
+    if (!session.activeTurnUsage) return
+    session.archivedTurnUsage = aggregateTokenUsage([session.archivedTurnUsage, session.activeTurnUsage])
+    session.activeTurnUsage = null
   }
 
   private resolveSpawnArgs(): string[] {
@@ -1700,11 +605,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   }
 
   private syncTranscriptUsage(assignmentId: string, generation: number, hostSessionId: string): boolean {
-    const session = this.sessions.get(assignmentId)
-    if (session?.protocolUsageReported) return true
     if (!hostSessionId) return false
     for (const brainDir of this.resolveBrainDirCandidates()) {
-      const usage = readAgyTranscriptUsage({
+      const usage = readAgySessionTreeUsage({
         brainDir,
         conversationId: hostSessionId,
         source: 'agy-cli',
@@ -1715,6 +618,58 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       }
     }
     return false
+  }
+
+  private readRuntimeModelEvidence(hostSessionId: string, minTimestamp?: string | null) {
+    if (!hostSessionId) return null
+    for (const brainDir of this.resolveBrainDirCandidates()) {
+      const ev = readAgyTranscriptModelEvidence({
+        brainDir,
+        conversationId: hostSessionId,
+        ...(minTimestamp ? { minTimestamp } : {}),
+      })
+      if (ev) return ev
+    }
+    return null
+  }
+
+  verifyRuntimeModelEvidence(handle: WorkerHandle): {
+    readonly ok: boolean
+    readonly mismatch: boolean
+    readonly unconfirmed: boolean
+    readonly confirmedModel: string | null
+    readonly confirmedReasoningEffort?: ReasoningEffort | null
+    readonly reasoningConfirmed?: boolean
+    readonly reasoningMismatch?: boolean
+    readonly evidenceSource: ModelEvidenceSource | null
+    readonly evidenceAt: string | null
+    readonly runtimeVerified?: boolean
+    readonly reason?: string
+  } {
+    const requestedModel = handle.requestedModel?.trim() || null
+    const requestedEffort = handle.requestedReasoningEffort ?? null
+    const session = this.sessions.get(handle.assignmentId)
+    const trEv = (requestedModel || requestedEffort)
+      ? this.readRuntimeModelEvidence(handle.hostSessionId, handle.startedAt ?? null)
+      : null
+    const verdict = evaluateAgyRuntimeEvidence({
+      transcript: trEv,
+      requestedModel,
+      resolvedModelId: session?.resolvedModelId ?? handle.resolvedModelId ?? null,
+      expectedModelName: session?.expectedModelName ?? null,
+      hostModelName: handle.hostModelName ?? null,
+      modelsObj: session?.modelsObj ?? {},
+      requestedReasoningEffort: requestedEffort,
+      priorConfirmedModel: handle.confirmedModel ?? null,
+      priorConfirmedEffort: handle.confirmedReasoningEffort ?? null,
+      priorModelMismatch: handle.modelMismatch === true,
+      priorReasoningConfirmed: handle.reasoningConfirmed,
+      priorReasoningMismatch: handle.reasoningMismatch,
+      priorEvidenceSource: handle.modelEvidenceSource ?? null,
+      priorEvidenceAt: handle.modelEvidenceAt ?? null,
+      requireRuntimeEffortProof: true,
+    })
+    return verdict
   }
 
   private handleInboundLine(session: ManagedAgyCliSession, line: string): void {
@@ -1733,6 +688,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         this.reportUsagePayload(session, msg.params)
         const params = asRecord(msg.params)
         const update = asRecord(params.update)
+        const observedCfg = extractModelConfigFromUpdate(update)
+        if (observedCfg) {
+          session.observedModelConfig = observedCfg
+        }
         if (update.sessionUpdate === 'agent_message_chunk') {
           const content = asRecord(update.content)
           const text = typeof content.text === 'string' ? content.text : ''
@@ -1826,11 +785,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
-  private parseEffort(value: string | undefined): ReasoningEffort | null {
-    if (value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max') {
-      return value
-    }
-    return null
+  private resolveAgyLogDirCandidates(): string[] {
+    const isolatedLog = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'log')
+    const defaultLog = join(this.effectiveHome, '.gemini', 'antigravity-cli', 'log')
+    return isolatedLog === defaultLog ? [isolatedLog] : [isolatedLog, defaultLog]
   }
 
   private async tryApplyRoleModel(
@@ -1840,134 +798,75 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     newSessionMeta?: { readonly currentModelId?: string | null; readonly modelsObj?: Record<string, unknown> },
   ): Promise<{
     readonly requestedModel: string | null
+    readonly resolvedModelId: string | null
     readonly confirmedModel: string | null
+    readonly hostModelName: string | null
     readonly modelApplied: boolean
     readonly modelConfirmed: boolean
     readonly modelMismatch: boolean
+    readonly modelUnconfirmed: boolean
+    readonly modelEvidenceSource: ModelEvidenceSource | null
+    readonly modelEvidenceAt: string | null
+    readonly acpVersion: string | null
+    readonly modelEvidenceLogPath: string | null
     readonly requestedReasoningEffort: ReasoningEffort | null
     readonly confirmedReasoningEffort: ReasoningEffort | null
     readonly reasoningConfirmed: boolean
     readonly reasoningMismatch: boolean
     readonly reasoningApplied: boolean
+    readonly reasoningEvidenceSource: ModelEvidenceSource | null
     readonly warning?: string
   }> {
-    const requestedModelId = typeof roleModel.model === 'string' && roleModel.model.trim()
-      ? roleModel.model.trim()
-      : null
-    const modelId = requestedModelId
-      ? resolveAgyAvailableModelId(requestedModelId, newSessionMeta?.modelsObj ?? {})
-      : null
-    let confirmedModel: string | null = null
-    let modelApplied = !modelId
-    let modelConfirmed = false
-    let modelMismatch = false
-    const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
-    let confirmedReasoningEffort: ReasoningEffort | null = null
-    let reasoningConfirmed = !requestedReasoningEffort
-    let reasoningMismatch = false
-    let reasoningApplied = !roleModel.reasoningEffort
-    const warnings: string[] = []
-
-    const applyModelResponse = (raw: unknown, methodName: string): void => {
-      const res = asRecord(raw)
-      const returned = firstNonEmptyString(res.modelId, res.model)
-      if (!returned) {
-        confirmedModel = null
-        modelApplied = true
-        modelConfirmed = false
-        modelMismatch = false
-        return
-      }
-      confirmedModel = returned
-      if (returned === modelId) {
-        modelApplied = true
-        modelConfirmed = true
-        modelMismatch = false
-      } else {
-        modelApplied = false
-        modelConfirmed = false
-        modelMismatch = true
-        warnings.push(`${methodName} 返回模型 ${returned} 与请求 ${modelId} 不一致`)
-      }
-    }
-
-    if (modelId) {
-      try {
-        const raw = await this.sendRequest(session, 'session/set_model', { sessionId, modelId }, this.handshakeTimeoutMs)
-        applyModelResponse(raw, 'session/set_model')
-      } catch (error) {
-        if ((error as { status?: number }).status === 429) throw error
-        try {
-          const raw = await this.sendRequest(
-            session,
-            'session/set_config_option',
-            { sessionId, configId: 'model', value: modelId },
-            this.handshakeTimeoutMs,
-          )
-          applyModelResponse(raw, 'session/set_config_option(model)')
-        } catch (fallbackError) {
-          if ((fallbackError as { status?: number }).status === 429) throw fallbackError
-          if (newSessionMeta?.currentModelId && newSessionMeta.currentModelId !== modelId) {
-            confirmedModel = newSessionMeta.currentModelId
-            modelMismatch = true
-          }
-          warnings.push(`模型设置被拒绝: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`)
-        }
-      }
-    }
-    if (roleModel.reasoningEffort) {
-      const mapped = roleModel.reasoningEffort === 'max' ? 'xhigh' : roleModel.reasoningEffort
-      try {
-        const raw = await this.sendRequest(
-          session,
-          'session/set_config_option',
-          { sessionId, configId: 'thought_level', value: mapped },
-          this.handshakeTimeoutMs,
-        )
-        const res = asRecord(raw)
-        const returnedEffort = firstNonEmptyString(res.value, res.thoughtLevel, res.effort)
-        if (returnedEffort) {
-          confirmedReasoningEffort = this.parseEffort(returnedEffort)
-          if (returnedEffort === mapped || returnedEffort === roleModel.reasoningEffort) {
-            reasoningConfirmed = true
-            reasoningMismatch = false
-            reasoningApplied = true
-          } else {
-            reasoningConfirmed = false
-            reasoningMismatch = true
-            reasoningApplied = false
-            warnings.push(`推理档位返回 ${returnedEffort} 与请求 ${mapped} 不一致`)
-          }
-        } else {
-          confirmedReasoningEffort = null
-          reasoningConfirmed = false
-          reasoningMismatch = false
-          reasoningApplied = true
-        }
-      } catch (error) {
-        if ((error as { status?: number }).status === 429) throw error
-        reasoningApplied = false
-        reasoningConfirmed = false
-        warnings.push(`推理档位 ${mapped} 设置失败: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    }
-    session.requestedModel = requestedModelId
-    session.confirmedModel = confirmedModel
-    session.modelApplied = modelApplied
-    session.modelConfirmed = modelConfirmed
-    session.reasoningApplied = reasoningApplied
+    const modelsObj = newSessionMeta?.modelsObj ?? {}
+    session.modelsObj = modelsObj
+    const applied = await applyAgySessionModel({
+      sessionId,
+      roleModel,
+      currentModelId: newSessionMeta?.currentModelId ?? null,
+      modelsObj,
+      logDirCandidates: this.resolveAgyLogDirCandidates(),
+      pid: session.child.pid ?? null,
+      rethrow429: true,
+      port: {
+        sendRpc: (method, params) => this.sendRequest(session, method, params, this.handshakeTimeoutMs),
+        getObservedConfig: () => session.observedModelConfig,
+        resetObservedConfig: () => { session.observedModelConfig = null },
+      },
+    })
+    session.expectedModelName = applied.expectedModelName
+    session.requestedModel = applied.requestedModel
+    session.resolvedModelId = applied.resolvedModelId
+    session.confirmedModel = applied.confirmedModel
+    session.hostModelName = applied.hostModelName
+    session.modelApplied = applied.modelApplied
+    session.modelConfirmed = applied.modelConfirmed
+    session.modelMismatch = applied.modelMismatch
+    session.modelUnconfirmed = applied.modelUnconfirmed
+    session.modelEvidenceSource = applied.modelEvidenceSource
+    session.modelEvidenceAt = applied.modelEvidenceAt
+    session.acpVersion = applied.acpVersion
+    session.modelEvidenceLogPath = applied.modelEvidenceLogPath
+    session.reasoningApplied = applied.reasoningApplied
     return {
-      requestedModel: requestedModelId,
-      confirmedModel,
-      modelApplied,
-      modelConfirmed,
-      modelMismatch,
-      requestedReasoningEffort,
-      confirmedReasoningEffort,
-      reasoningConfirmed,
-      reasoningMismatch,
-      reasoningApplied,
-      ...(warnings.length ? { warning: warnings.join('; ') } : {}),
+      requestedModel: applied.requestedModel,
+      resolvedModelId: applied.resolvedModelId,
+      confirmedModel: applied.confirmedModel,
+      hostModelName: applied.hostModelName,
+      modelApplied: applied.modelApplied,
+      modelConfirmed: applied.modelConfirmed,
+      modelMismatch: applied.modelMismatch,
+      modelUnconfirmed: applied.modelUnconfirmed,
+      modelEvidenceSource: applied.modelEvidenceSource,
+      modelEvidenceAt: applied.modelEvidenceAt,
+      acpVersion: applied.acpVersion,
+      modelEvidenceLogPath: applied.modelEvidenceLogPath,
+      requestedReasoningEffort: applied.requestedReasoningEffort,
+      confirmedReasoningEffort: applied.confirmedReasoningEffort,
+      reasoningConfirmed: applied.reasoningConfirmed,
+      reasoningMismatch: applied.reasoningMismatch,
+      reasoningApplied: applied.reasoningApplied,
+      reasoningEvidenceSource: applied.reasoningEvidenceSource,
+      ...(applied.warning ? { warning: applied.warning } : {}),
     }
   }
 
@@ -2066,6 +965,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     session.quotaWarning = null
     session.quotaReported = false
     session.lastPermissionDenial = null
+    session.activeTurnUsage = null
     const turnToken = ++session.turnSeq
     const timeoutMs = this.promptTimeoutMs > 0 ? this.promptTimeoutMs : undefined
     void this.sendRequest(session, 'session/prompt', {
@@ -2074,6 +974,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }, timeoutMs).then(result => {
       if (session.turnSeq === turnToken) {
         this.reportUsagePayload(session, result)
+        this.archiveActiveTurnUsage(session)
         this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         session.promptInFlight = false
         const resRec = asRecord(result)
@@ -2090,6 +991,42 @@ export class AgyCliAdapter implements HostWorkerAdapter {
             })
           }
           return
+        }
+        if (session.requestedModel) {
+          const runtimeCheck = this.verifyRuntimeModelEvidence({
+            adapter: this.adapter,
+            assignmentId: session.ctx.assignmentId,
+            generation: session.ctx.generation,
+            hostSessionId: session.sessionId,
+            requestedModel: session.requestedModel,
+            resolvedModelId: session.resolvedModelId,
+            confirmedModel: session.confirmedModel,
+            hostModelName: session.hostModelName,
+            modelConfirmed: session.modelConfirmed,
+            modelMismatch: session.modelMismatch,
+            modelEvidenceSource: session.modelEvidenceSource,
+            modelEvidenceAt: session.modelEvidenceAt,
+          })
+          if (runtimeCheck.mismatch || (runtimeCheck.evidenceSource === 'agy_transcript' && !runtimeCheck.ok)) {
+            session.modelMismatch = runtimeCheck.mismatch
+            session.modelUnconfirmed = runtimeCheck.unconfirmed
+            session.confirmedModel = runtimeCheck.confirmedModel
+            session.modelEvidenceSource = runtimeCheck.evidenceSource
+            session.modelEvidenceAt = runtimeCheck.evidenceAt
+            this.publishAsync(session, 'error', runtimeCheck.reason ?? '实际推理模型校验未通过', {
+              model: runtimeCheck.confirmedModel ?? session.requestedModel,
+              stopReason,
+            })
+            return
+          }
+          if (runtimeCheck.evidenceSource === 'agy_transcript') {
+            session.modelConfirmed = true
+            session.modelMismatch = false
+            session.modelUnconfirmed = false
+            session.confirmedModel = runtimeCheck.confirmedModel
+            session.modelEvidenceSource = 'agy_transcript'
+            session.modelEvidenceAt = runtimeCheck.evidenceAt
+          }
         }
         if (stopReason !== 'end_turn') {
           const msg = stopReason === 'cancelled'
@@ -2109,6 +1046,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       }
     }).catch((error: unknown) => {
       if (session.turnSeq !== turnToken) return
+      this.archiveActiveTurnUsage(session)
       this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
       session.promptInFlight = false
       const msg = error instanceof Error ? error.message : String(error)
@@ -2141,6 +1079,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   }
 
   async startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle> {
+    assertModelAndEffortConsistent(roleModel.model, roleModel.reasoningEffort)
     const noWorkspace = isNoWorkspace(ctx.workspaceDir)
     let effectiveCwd: string
     if (noWorkspace) {
@@ -2188,10 +1127,23 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         quotaWarning: null,
         quotaReported: false,
         requestedModel: typeof roleModel.model === 'string' && roleModel.model.trim() ? roleModel.model.trim() : null,
+        resolvedModelId: null,
         confirmedModel: null,
+        hostModelName: null,
         modelApplied: false,
         modelConfirmed: false,
+        modelMismatch: false,
+        modelUnconfirmed: false,
+        modelEvidenceSource: null,
+        modelEvidenceAt: null,
+        acpVersion: null,
+        modelEvidenceLogPath: null,
+        observedModelConfig: null,
+        archivedTurnUsage: null,
+        activeTurnUsage: null,
         reasoningApplied: !roleModel.reasoningEffort,
+        expectedModelName: null,
+        modelsObj: {},
         lastStopReason: null,
         lastExitCode: null,
         lastSignal: null,
@@ -2229,7 +1181,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         session.promptInFlight = false
         session.lastExitCode = code
         session.lastSignal = signal
-        if (session.sessionId) {
+        if (!this.closed && session.sessionId) {
           this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
         }
         const denialDetail = session.lastPermissionDenial ? `; ${session.lastPermissionDenial}` : ''
@@ -2295,6 +1247,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           if (this.closed) throw new Error('AgyCliAdapter 已关闭')
           continue
         }
+        if (modelApply.modelMismatch || (modelApply.requestedModel && !modelApply.modelConfirmed)) {
+          throw new Error(
+            modelApply.warning
+              || (modelApply.modelMismatch
+                ? `AGY CLI 模型不匹配: 请求 ${modelApply.requestedModel}，实际 ${modelApply.confirmedModel}`
+                : `model_unconfirmed: 无法证明实际模型（请求 ${modelApply.requestedModel}）`),
+          )
+        }
         this.sessions.set(ctx.assignmentId, session)
         this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
 
@@ -2306,13 +1266,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           hostTurnId: `turn-${ctx.generation}-1`,
           pgid: session.pgid,
           requestedModel: modelApply.requestedModel,
+          resolvedModelId: modelApply.resolvedModelId,
           confirmedModel: modelApply.confirmedModel,
+          hostModelName: modelApply.hostModelName,
           modelConfirmed: modelApply.modelConfirmed,
           modelMismatch: modelApply.modelMismatch,
+          modelUnconfirmed: modelApply.modelUnconfirmed,
+          modelEvidenceSource: modelApply.modelEvidenceSource,
+          modelEvidenceAt: modelApply.modelEvidenceAt,
+          acpVersion: modelApply.acpVersion,
+          modelEvidenceLogPath: modelApply.modelEvidenceLogPath,
           requestedReasoningEffort: modelApply.requestedReasoningEffort,
           confirmedReasoningEffort: modelApply.confirmedReasoningEffort,
           reasoningConfirmed: modelApply.reasoningConfirmed,
           reasoningMismatch: modelApply.reasoningMismatch,
+          reasoningEvidenceSource: modelApply.reasoningEvidenceSource,
           ...(modelApply.warning ? { modelWarning: modelApply.warning } : {}),
         }
       } catch (error) {
@@ -2388,6 +1356,31 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         }
       }
     }
+    try {
+      const tagged = await findAssignmentProcessIdsAsync(handle.assignmentId)
+      if (tagged.length > 0) {
+        for (const pid of tagged) {
+          try { process.kill(pid, 'SIGTERM') } catch {}
+        }
+        const tagDeadline = Date.now() + this.stopGraceMs
+        let remaining = tagged
+        while (Date.now() < tagDeadline) {
+          remaining = await findAssignmentProcessIdsAsync(handle.assignmentId)
+          if (remaining.length === 0) break
+          await sleep(30)
+        }
+        if (remaining.length > 0) {
+          for (const pid of remaining) {
+            try { process.kill(pid, 'SIGKILL') } catch {}
+          }
+          const killTagDeadline = Date.now() + 300
+          while (Date.now() < killTagDeadline) {
+            if ((await findAssignmentProcessIdsAsync(handle.assignmentId)).length === 0) break
+            await sleep(20)
+          }
+        }
+      }
+    } catch {}
     this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
   }
 
@@ -2410,6 +1403,12 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (isPgidAlive(pgid)) {
       return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(pgid) }
     }
+    try {
+      const taggedRemaining = await findAssignmentProcessIdsAsync(handle.assignmentId)
+      if (taggedRemaining.length > 0) {
+        return { quiescent: false, reason: '仍存在带 SA_ASSIGNMENT_ID 标签的未退出子进程', remainingPids: taggedRemaining }
+      }
+    } catch {}
     if (!this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId) && waitForUsage) {
       await sleep(150)
       this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
@@ -2708,10 +1707,23 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       quotaWarning: null,
       quotaReported: false,
       requestedModel: handle.requestedModel ?? null,
+      resolvedModelId: handle.resolvedModelId ?? null,
       confirmedModel: handle.confirmedModel ?? null,
+      hostModelName: handle.hostModelName ?? null,
       modelApplied: handle.modelConfirmed ?? false,
       modelConfirmed: handle.modelConfirmed ?? false,
+      modelMismatch: handle.modelMismatch ?? false,
+      modelUnconfirmed: handle.modelUnconfirmed ?? false,
+      modelEvidenceSource: handle.modelEvidenceSource ?? null,
+      modelEvidenceAt: handle.modelEvidenceAt ?? null,
+      acpVersion: handle.acpVersion ?? null,
+      modelEvidenceLogPath: handle.modelEvidenceLogPath ?? null,
+      observedModelConfig: null,
+      archivedTurnUsage: null,
+      activeTurnUsage: null,
       reasoningApplied: true,
+      expectedModelName: handle.hostModelName ?? null,
+      modelsObj: {},
       lastStopReason: null,
       lastExitCode: null,
       lastSignal: null,

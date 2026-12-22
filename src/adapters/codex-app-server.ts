@@ -28,6 +28,9 @@ import {
   type WorkerInput,
 } from '../contracts.ts'
 import { classifyCodexMessages, hasCodexInputInHistory, readCodexAnswer, readCodexTurnCompletionEvidence } from '../codex-result.ts'
+import { isScopedLocalWorktreeCommandAllowed, buildCodexSensitiveFilesystemMap } from '../workspace-guard.ts'
+import { evaluateCodexRuntimeEvidence } from '../model-proof.ts'
+import { readCodexRolloutModelEvidence } from './codex-transcript.ts'
 import { resolvePaths } from '../paths.ts'
 import {
   buildSeatbeltProfile,
@@ -557,7 +560,7 @@ function buildWorkerDeveloperInstructions(
   seatbeltProfilePath: string,
 ): string {
   const modeRule = ctx.accessMode === 'write'
-    ? `当前访问模式为 write，仅允许在 ${ctx.workspaceDir} 及必要仓库元数据目录 ${ctx.repoCommonDir} 内写入。`
+    ? `当前访问模式为 write，仅允许在 ${ctx.workspaceDir} 及必要仓库元数据目录 ${ctx.repoCommonDir} 内写入。运行 Python 测试或脚本时请使用 PYTHONDONTWRITEBYTECODE=1（避免产生 __pycache__ 或调用 rm -rf）；无需手动删除缓存目录。`
     : `当前访问模式为 ${ctx.accessMode}，严禁修改工作区文件或执行写入操作。`
   return [
     `[Super Agent Worker 契约]`,
@@ -1313,6 +1316,42 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         }
       }
 
+      if (
+        (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval')
+        && session.ctx.accessMode === 'write'
+      ) {
+        const rawCmd = Array.isArray(params.command)
+          ? params.command.map(String).join(' ')
+          : (typeof params.command === 'string' ? params.command : '')
+        const unwrapped = rawCmd.trim().replace(/^\/bin\/(?:z?sh)\s+-[a-z]*c\s+(['"])([\s\S]*)\1$/, '$2').trim()
+        const cmdToCheck = unwrapped || rawCmd.trim()
+        const reqCwd = typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd.trim() : session.ctx.workspaceDir
+        const safeCwd = (() => {
+          try {
+            const cReq = canonicalizeSandboxPath(reqCwd, 'cwd')
+            const cWs = canonicalizeSandboxPath(session.ctx.workspaceDir, 'workspaceDir')
+            return cReq === cWs || cReq.startsWith(cWs + '/')
+          } catch {
+            return false
+          }
+        })()
+        const hasRm = /(?:^|[\s;&])rm(?:\s|$)/.test(cmdToCheck)
+        const hasPushOrForce = /\bgit\s+(?:push|reset|clean|rebase|checkout|switch)\b|\s--force\b/.test(cmdToCheck)
+        if (
+          safeCwd
+          && cmdToCheck
+          && !hasRm
+          && !hasPushOrForce
+          && isScopedLocalWorktreeCommandAllowed(cmdToCheck, reqCwd, 'write', session.ctx.gitDeliveryMode ?? 'local_only')
+        ) {
+          if (!entry.resolved) {
+            entry.resolved = true
+            this.sendServerResponse(requestId, buildApprovalRpcResult(method, params, { allow: true }, false))
+          }
+          return
+        }
+      }
+
       if (!this.attentionBridge) {
         const result = buildApprovalRpcResult(method, params, { allow: false }, Boolean(session?.stopped))
         if (!entry.resolved) {
@@ -1439,34 +1478,13 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     for (const root of seatbeltProfile.writableRoots) {
       filesystem[root] = 'write'
     }
-    for (const sensitiveName of [
-      'state.sqlite',
-      'state.sqlite-wal',
-      'state.sqlite-shm',
-      'daemon.json',
-      'auto-route-policy.json',
-      'worker-sessions.json',
-      'agy-app-endpoint.json',
-    ]) {
-      filesystem[canonicalizeSandboxPath(join(this.superAgentHome, sensitiveName), sensitiveName)] = 'none'
-    }
-    filesystem[seatbeltProfile.authTokenPath] = 'none'
-    if (seatbeltProfile.adminTokenPath) {
-      filesystem[seatbeltProfile.adminTokenPath] = 'none'
-    }
-    for (const dirName of ['leases', 'logs', 'seatbelt']) {
-      filesystem[canonicalizeSandboxPath(join(this.superAgentHome, dirName), dirName)] = 'read'
-    }
-    for (const dirName of ['admin', 'backups', 'worker-claims', 'worker-tokens']) {
-      filesystem[canonicalizeSandboxPath(join(this.superAgentHome, dirName), dirName)] = 'none'
-    }
-    if (
-      seatbeltProfile.workerTokenPath
-      && seatbeltProfile.workerTokenPath !== seatbeltProfile.authTokenPath
-      && seatbeltProfile.workerTokenPath !== seatbeltProfile.adminTokenPath
-    ) {
-      filesystem[seatbeltProfile.workerTokenPath] = 'read'
-    }
+    Object.assign(filesystem, buildCodexSensitiveFilesystemMap({
+      homeDir: this.superAgentHome,
+      authTokenPath: seatbeltProfile.authTokenPath,
+      adminTokenPath: seatbeltProfile.adminTokenPath,
+      workerTokenPath: seatbeltProfile.workerTokenPath,
+      allowReadLogDirs: true,
+    }))
 
     const config: Record<string, unknown> = {
       default_permissions: 'sa_worker',
@@ -1539,10 +1557,28 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     }
 
     const rawThreadStart = await this.sendRequest('thread/start', threadStartParams)
-    const threadObj = asRecord(asRecord(rawThreadStart).thread)
+    const threadResp = asRecord(rawThreadStart)
+    const threadObj = asRecord(threadResp.thread)
     const threadId = typeof threadObj.id === 'string' && threadObj.id.trim() ? threadObj.id.trim() : ''
     if (!threadId) {
       throw new Error('Codex thread/start 响应缺少有效的 thread.id')
+    }
+    const pickStr = (...vals: readonly unknown[]) => {
+      for (const v of vals) if (typeof v === 'string' && v.trim()) return v.trim()
+      return null
+    }
+    const parseEffort = (v: string | null): ReasoningEffort | null => (
+      v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max' ? v : null
+    )
+    const requestedModel = roleModel.model?.trim() || null
+    const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
+    const threadModel = pickStr(threadObj.model, threadResp.model)
+    const threadEffort = parseEffort(pickStr(threadObj.effort, threadResp.effort, threadObj.reasoningEffort, threadResp.reasoningEffort))
+    if (requestedModel && threadModel && threadModel !== requestedModel) {
+      throw new Error(`Codex thread/start 返回模型 ${threadModel} 与请求 ${requestedModel} 不一致`)
+    }
+    if (requestedReasoningEffort && threadEffort && threadEffort !== requestedReasoningEffort) {
+      throw new Error(`Codex thread/start 返回档位 ${threadEffort} 与请求 ${requestedReasoningEffort} 不一致`)
     }
 
     const session: ActiveSession = {
@@ -1587,45 +1623,49 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       session.threadStatus = session.turnActive ? 'active' : 'idle'
       this.replayEarlyTurnEvents(session, threadId, turnId)
 
+      const turnResp = asRecord(rawTurnStart)
+      const turnModel = pickStr(turnObj.model, turnResp.model)
+      const confirmedModel = turnModel ?? threadModel
+      const modelConfirmed = Boolean(requestedModel && confirmedModel === requestedModel)
+      const modelMismatch = Boolean(requestedModel && confirmedModel && confirmedModel !== requestedModel)
+      const modelEvidenceSource = turnModel ? 'codex_turn_start' as const : (threadModel ? 'codex_thread_start' as const : null)
+      const turnEffort = parseEffort(pickStr(turnObj.effort, turnResp.effort, turnObj.reasoningEffort, turnResp.reasoningEffort))
+      const confirmedReasoningEffort = turnEffort ?? threadEffort
+      const reasoningConfirmed = Boolean(requestedReasoningEffort && confirmedReasoningEffort === requestedReasoningEffort)
+      const reasoningMismatch = Boolean(requestedReasoningEffort && confirmedReasoningEffort && confirmedReasoningEffort !== requestedReasoningEffort)
+      const reasoningEvidenceSource = turnEffort ? 'codex_turn_start' as const : (threadEffort ? 'codex_thread_start' as const : null)
+      const warnings: string[] = []
+      if (modelMismatch) warnings.push(`Codex 实证模型 ${confirmedModel} 与请求 ${requestedModel} 不一致`)
+      if (reasoningMismatch) warnings.push(`Codex 实证档位 ${confirmedReasoningEffort} 与请求 ${requestedReasoningEffort} 不一致`)
+      if (modelMismatch || reasoningMismatch) {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          try {
+            await this.sendRequest('turn/interrupt', { threadId, turnId })
+          } catch {}
+        }
+        throw new Error(warnings.join('; '))
+      }
+
       return {
         adapter: this.adapter,
         assignmentId: ctx.assignmentId,
         generation: ctx.generation,
         hostSessionId: threadId,
         hostTurnId: turnId,
-        ...(() => {
-          const threadResp = asRecord(rawThreadStart)
-          const turnResp = asRecord(rawTurnStart)
-          const pickStr = (...vals: readonly unknown[]) => {
-            for (const v of vals) if (typeof v === 'string' && v.trim()) return v.trim()
-            return null
-          }
-          const parseEffort = (v: string | null): ReasoningEffort | null => (
-            v === 'low' || v === 'medium' || v === 'high' || v === 'xhigh' || v === 'max' ? v : null
-          )
-          const requestedModel = roleModel.model?.trim() || null
-          const confirmedModel = pickStr(turnObj.model, turnResp.model, threadObj.model, threadResp.model)
-          const modelConfirmed = Boolean(requestedModel && confirmedModel === requestedModel)
-          const modelMismatch = Boolean(requestedModel && confirmedModel && confirmedModel !== requestedModel)
-          const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
-          const confirmedReasoningEffort = parseEffort(pickStr(turnObj.effort, turnResp.effort, turnObj.reasoningEffort, turnResp.reasoningEffort))
-          const reasoningConfirmed = Boolean(requestedReasoningEffort && confirmedReasoningEffort === requestedReasoningEffort)
-          const reasoningMismatch = Boolean(requestedReasoningEffort && confirmedReasoningEffort && confirmedReasoningEffort !== requestedReasoningEffort)
-          const warnings: string[] = []
-          if (modelMismatch) warnings.push(`Codex 实证模型 ${confirmedModel} 与请求 ${requestedModel} 不一致`)
-          if (reasoningMismatch) warnings.push(`Codex 实证档位 ${confirmedReasoningEffort} 与请求 ${requestedReasoningEffort} 不一致`)
-          return {
-            requestedModel,
-            confirmedModel,
-            modelConfirmed,
-            modelMismatch,
-            requestedReasoningEffort,
-            confirmedReasoningEffort,
-            reasoningConfirmed,
-            reasoningMismatch,
-            ...(warnings.length ? { modelWarning: warnings.join('; ') } : {}),
-          }
-        })(),
+        requestedModel,
+        resolvedModelId: requestedModel,
+        confirmedModel,
+        modelConfirmed,
+        modelMismatch,
+        modelUnconfirmed: Boolean(requestedModel && !modelConfirmed && !modelMismatch),
+        modelEvidenceSource,
+        modelEvidenceAt: modelEvidenceSource ? new Date().toISOString() : null,
+        requestedReasoningEffort,
+        confirmedReasoningEffort,
+        reasoningConfirmed,
+        reasoningMismatch,
+        reasoningEvidenceSource,
+        ...(warnings.length ? { modelWarning: warnings.join('; ') } : {}),
       }
     } catch (error) {
       session.stopped = true
@@ -2011,6 +2051,30 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         try { unlinkSync(this.codexSocketPath) } catch {}
       }
     }
+  }
+
+  verifyRuntimeModelEvidence(handle: WorkerHandle) {
+    const requestedModel = handle.requestedModel?.trim() || null
+    const requestedEffort = handle.requestedReasoningEffort ?? null
+    const rolloutEv = (requestedModel || requestedEffort)
+      ? readCodexRolloutModelEvidence({
+          threadId: handle.hostSessionId,
+          codexHomeDir: this.codexHome,
+          ...(handle.startedAt ? { minTimestamp: handle.startedAt } : {}),
+        })
+      : null
+    return evaluateCodexRuntimeEvidence({
+      rollout: rolloutEv,
+      requestedModel,
+      requestedReasoningEffort: requestedEffort,
+      priorConfirmedModel: handle.confirmedModel ?? null,
+      priorConfirmedEffort: handle.confirmedReasoningEffort ?? null,
+      priorModelMismatch: handle.modelMismatch === true,
+      priorReasoningConfirmed: handle.reasoningConfirmed,
+      priorReasoningMismatch: handle.reasoningMismatch,
+      priorEvidenceSource: handle.modelEvidenceSource ?? null,
+      priorEvidenceAt: handle.modelEvidenceAt ?? null,
+    })
   }
 
   checkInputInHistory(

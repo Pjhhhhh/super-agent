@@ -344,12 +344,20 @@ rl.on('line', async line => {
   t.after(() => agyCli.close())
 
   writeFileSync(join(dir, 'tok1'), 'tok-1')
+  await assert.rejects(
+    () => agyCli.startAssignment({
+      ticketId: 'T-31', assignmentId: 'a-31-bad', generation: 1, launchAttemptId: 'la-31-bad',
+      role: 'worker', accessMode: 'live_read', repoCommonDir: work, workspaceDir: work,
+      instructions: 'CHUNK_429', workerMcpUrl: 'http://127.0.0.1:1/mcp/worker', workerTokenPath: join(dir, 'tok1'),
+    }, { model: 'gemini-custom' }),
+    /model_unconfirmed|模型设置被拒绝/,
+  )
   const h1 = await agyCli.startAssignment({
     ticketId: 'T-31', assignmentId: 'a-31', generation: 1, launchAttemptId: 'la-31',
     role: 'worker', accessMode: 'live_read', repoCommonDir: work, workspaceDir: work,
     instructions: 'CHUNK_429', workerMcpUrl: 'http://127.0.0.1:1/mcp/worker', workerTokenPath: join(dir, 'tok1'),
-  }, { model: 'gemini-custom' })
-  assert.equal(h1.requestedModel, 'gemini-custom')
+  }, { model: null })
+  assert.equal(h1.requestedModel, null)
   assert.equal(h1.confirmedModel, null)
   assert.equal(h1.modelConfirmed, false)
   for (let i = 0; i < 40 && !events.some(e => e.assignmentId === 'a-31'); i++) await new Promise(r => setTimeout(r, 25))

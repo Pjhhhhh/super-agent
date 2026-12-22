@@ -84,10 +84,13 @@ export function formatTokenUsage(usage: TokenUsageSummary | null | undefined): s
   if (!usage) return '未上报'
   const parts = [`in ${usage.inputTokens}`, `cached ${usage.cachedInputTokens}`, `out ${usage.outputTokens}`]
   if (usage.reasoningOutputTokens > 0) parts.push(`reason ${usage.reasoningOutputTokens}`)
+  const subTotal = usage.subagentTokenUsage?.totalTokens ?? 0
+  const workerTotal = usage.workerTokenUsage?.totalTokens ?? Math.max(0, usage.totalTokens - subTotal)
+  const splitSuffix = subTotal > 0 ? ` [Worker ${workerTotal} + Subagent ${subTotal}]` : ''
   const cost = typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd)
     ? ` · $${usage.costUsd.toFixed(4)}`
     : ''
-  return `${usage.totalTokens} tok (${parts.join(' / ')})${cost}`
+  return `${usage.totalTokens} tok (${parts.join(' / ')})${splitSuffix}${cost}`
 }
 
 export function buildTakeoverCommand(poolKey: PoolKey, threadId: string | null | undefined): string | null {

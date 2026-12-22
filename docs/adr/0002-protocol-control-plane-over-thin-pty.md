@@ -5,4 +5,4 @@
 - **Considered Options**:
   1. 复用旧式薄 PTY 包装器 + `tmux` 分窗挂起后台作业（与图形端 `agy app` 不互通，且终端热键冲突频繁）。
   2. 协议化角色感知控制面 + `launchd` 保活 + `rex` 只读观察窗（选中）。
-- **Consequences**: `agy cli`、`agy app` 与 `codex cli` 三端入口操作语义一致；关闭任意客户端窗口或 `rex` 观察窗格均不会中断后台运行中的 **Assignment**。
+- **Consequences**: `agy cli`、`agy app` 与 `codex cli` 三端入口操作语义一致；关闭任意客户端窗口或 `rex` 观察窗格均不会中断后台运行中的 **Assignment**；空闲原窗主动回投统一通过宿主协议或受控薄包装器完成（AGY App 经 `/router/push-claim` 结合 `[后台回执] 同步结果` 一次性会话校验无 hex nonce 渲染），并按 `reconcileStartup` 恢复重启前遗留的 `launching`/`running` 工单。

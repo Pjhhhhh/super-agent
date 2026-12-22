@@ -18,6 +18,7 @@ import {
   type TicketStatus,
 } from './contracts.ts'
 import { resolvePaths, type SuperAgentPaths } from './paths.ts'
+import { isPathStrictlyInsideDir } from './workspace-guard.ts'
 
 const execFileAsync = promisify(execFileCb)
 
@@ -217,11 +218,6 @@ function validateBranchName(branchName: string): string {
     throw new Error(`语义分支名无效（须符合 feat|fix|docs|refactor|chore|test/<slug>）: ${branchName}`)
   }
   return trimmed
-}
-
-function isPathInsideDir(targetPath: string, containerDir: string): boolean {
-  const rel = relative(containerDir, targetPath)
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
 }
 
 function atomicWriteJson(targetPath: string, payload: unknown): void {
@@ -546,7 +542,7 @@ export class WorkspaceManager {
 
     const managedRoot = normalizeExistingOrResolved(this.paths.worktreeDir)
     const normalizedPath = normalizeExistingOrResolved(worktreePath)
-    if (!isPathInsideDir(normalizedPath, managedRoot)) {
+    if (!isPathStrictlyInsideDir(normalizedPath, managedRoot)) {
       throw new Error(`拒绝回收非受管 worktree 目录: ${normalizedPath}`)
     }
 
@@ -733,7 +729,7 @@ export class WorkspaceManager {
         repoCommonDir: expectedRepoCommonDir,
       }
     }
-    if (!isPathInsideDir(normalizedPath, managedRoot) || normalizedPath !== expectedManagedPath) {
+    if (!isPathStrictlyInsideDir(normalizedPath, managedRoot) || normalizedPath !== expectedManagedPath) {
       return {
         removed: false,
         preserved: true,
@@ -900,7 +896,7 @@ export class WorkspaceManager {
     if (!files.length) throw new Error('试修缺少可核验的文件改动')
     return files.map(file => {
       const path = join(tree.worktreePath, file)
-      if (!isPathInsideDir(path, workspaceDir)) throw new Error('试修改动超出预查目录授权范围')
+      if (!isPathStrictlyInsideDir(path, workspaceDir)) throw new Error('试修改动超出预查目录授权范围')
       const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
       if (stat?.isSymbolicLink()) {
         let target: string
@@ -909,7 +905,7 @@ export class WorkspaceManager {
         } catch {
           throw new Error('试修改动超出预查目录授权范围')
         }
-        if (!isPathInsideDir(target, workspaceDir)) throw new Error('试修改动超出预查目录授权范围')
+        if (!isPathStrictlyInsideDir(target, workspaceDir)) throw new Error('试修改动超出预查目录授权范围')
       }
       return { file, version: stat ? `${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}` : 'deleted' }
     })

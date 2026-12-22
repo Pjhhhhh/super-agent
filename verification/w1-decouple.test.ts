@@ -283,8 +283,8 @@ test('W1-02: 三入口两执行池路由、共享 AGY CLI 池、显式跨池、�
       legacySettingsPath,
       JSON.stringify({
         pools: {
-          'agy-app': { adapter: 'agy-app', maxWorkers: 5, model: 'claude-sonnet-4' },
-          'codex-cli': { adapter: 'codex-app-server', maxWorkers: 3, model: 'gpt-5.3-codex' },
+          'agy-app': { adapter: 'agy-app', maxWorkers: 5, roles: { worker: { model: 'claude-sonnet-4' } } },
+          'codex-cli': { adapter: 'codex-app-server', maxWorkers: 3, roles: { worker: { model: 'gpt-5.3-codex' } } },
         },
       }),
       'utf8',
@@ -293,6 +293,8 @@ test('W1-02: 三入口两执行池路由、共享 AGY CLI 池、显式跨池、�
     assert.equal(loaded.pools['agy-cli']?.adapter, 'agy-cli')
     assert.equal(loaded.pools['agy-cli']?.maxWorkers, 5)
     assert.equal(loaded.pools['agy-app']?.adapter, 'agy-cli')
+    assert.equal(loaded.pools['agy-cli']?.roles.worker.model, 'claude-sonnet-4')
+    assert.equal(loaded.pools['codex-cli']?.roles.worker.model, 'gpt-5.3-codex')
 
     const repo = join(dir, 'repo')
     mkdirSync(repo, { recursive: true })

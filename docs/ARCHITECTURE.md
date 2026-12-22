@@ -72,8 +72,8 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
   - **权威 `AccessMode` 租约与只读镜像**：SQLite `sa_lease` 表是全机目录 `AccessMode` 租约的唯一权威真源。工作区按 `(repoCommonDir, worktreePath)` 识别，`repoCommonDir` 通过 `git rev-parse --git-common-dir` 解析。提交后异步向 `<repoCommonDir>/sa-lease.json`（非 Git 目录向 `$SUPER_AGENT_HOME/leases/<sha256>.json`）写入只读诊断镜像。
   - **独立工作树**：显式请求隔离或同仓写入需要并发时，`Coordinator` 在后台准备 `git worktree`，将实际路径写入执行上下文和租约。交付回执包含工作树与分支。释放租约后仍保留现场，不能据工单终态推断工作树已回收。
 
-### 3.2 `Router`（只读主会话与离线事件驱动双通路）
-- **路由与 `/direct`**：三端缺省策略为 `passthrough`，已有显式策略继续生效。启用 `auto-route` 后，Hook 识别后台 Worker，限制主会话直接写入及轮询。`/direct <任务>` 可申请单轮直通，租约有效期 5 分钟，在 `Stop` 或下一轮非 `/direct` 输入时撤销。
+### 3.2 `Router`（生态隔离常驻轻量协调器与离线事件驱动双通路）
+- **常驻轻量 `Router` 与路由门控**：三端缺省策略为 `passthrough`，已有显式策略继续生效。启用 `auto-route` 后，Hook 拦截前台纯文本发话转发至 `Coordinator` 托管的 `ResidentRouter`（前台重模型 0 调用）：`agy-app` 与 `agy-cli` 仅接入 `agy-cli` 槽位（默认 `gemini-helium-low`），`codex-cli` 仅接入 `codex-cli` 槽位（默认 `gpt-6.2-sol` / `low`），严禁跨生态混用。默认软超时 `12s`，超时先返回异步受理回执并拦截前台重模型，完成后经 `Outbox` 主动回投；支持软轮转（默认 35 轮或累计缓存 100 万 Token）并在停机排空期间对已生效操作记录 `reconciled_after_restart`。`/direct <任务>` 可申请单轮直通，租约有效期 5 分钟，在 `Stop` 或下一轮非 `/direct` 输入时撤销。
 - **目录、会话与主动接管迁移**：前台传递当前工作目录。`sa_takeover` / `takeover` / `/router/foreground` 支持按 `scope: 'ticket' | 'project' | 'pool'` 主动接管：同池换窗保留健康执行并迁移未消费回执（在途 `inFlight` 旧 `ackId` 过期失效）；跨体系接管经统一停止屏障与静默确认后迁移至目标执行池（`waiting` 未知静默、适配器缺失或停机失败均入 `needs_reconcile` 保锁，父单 `foregroundRevision` 过期阻断后代迁移，父停机失败级联阻断子单迁移，`cancel_requested`/`pause_requested` 迁移后不复活）。若旧体系存在显式独立复核，生成 `takeover_review_conflict` 审批由用户选择 `reassign`、`keep_original` 或 `keep_paused`。
 - **异步受理与扩权不可变**：`sa_submit` 返回工单编号和状态。`PostToolUse` 提示主会话向用户报告受理并结束本轮。AGY 提示执行一次 `super-agent await-outbox` 监听整批工单，Codex 可在下一次心跳取回结果。仅在明确要求同步等待时使用 `sa_wait`。`sa_follow` 遇到扩权请求时保持原 `Mandate` 不变，通过 `escalateFollow` 创建新工单并保留原单与证据。
 - **父子工单与 `Thread` 生命周期**：`sa_spawn_subtask`（`src/subtasks.ts`）派生子工单时强制权限、交付与工作区单调收敛，父工单暂停或取消级联作用于非终态子工单。子工单全部完成后，`runDispatchTick` 自动将父工单重入验收；子工单失败且父工单无显式跟踪 `Thread` 时阻止父单自动成功。`POST /threads/lifecycle` 显式管理 `trackLifecycle` 线程结单，`contextOnly: true` 订阅不阻塞结单。
@@ -90,7 +90,7 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
   - `Domain.projectRows` 批量预加载 Handle、待处理 `Attention` 与 `Lease`，使列表与面板状态组装保持 `O(1)` SQLite 查询；`queryTicketRows` 默认按 `archiveRetentionDays`（默认 `14` 天）折叠超期终态工单（活跃工单恒可见，可通过 `--include-archived` 与 `sa_read` 直读）；`EventStreamServer` 在无订阅者时通过 `advanceSeq()` 跳过快照组装。
 - **`Store.atomic()` 与两阶段防裂脑派单**：
   - `Store.atomic()` 外层采用 `BEGIN IMMEDIATE`、嵌套层使用 `SAVEPOINT`，异常分支检查 SQLite `db.isInTransaction` 后再回滚，杜绝嵌套状态错位。
-  - 派单严格遵循两阶段异步调度，不在事务内执行进程拉起或网络 I/O：1) 事务内将 `Assignment` 置 `launching` 并写入 `launch_attempt_id`；2) 事务外调用 `HostWorkerAdapter.startAssignment` 并落盘 `sa_worker_handle`；3) 以 `(assignmentId, generation, launchAttemptId)` 原子 CAS 切入 `running` 并删除 `sa_engine_effect('launch')`。守护进程重启恢复时优先读取 `sa_worker_handle` 查活、核对 `[sa-input]` 信封日志与静默状态。
+  - 派单严格遵循两阶段异步调度，不在事务内执行进程拉起或网络 I/O：1) 事务内将 `Assignment` 置 `launching` 并写入 `launch_attempt_id`；2) 事务外调用 `HostWorkerAdapter.startAssignment` 并落盘 `sa_worker_handle`；3) 以 `(assignmentId, generation, launchAttemptId)` 原子 CAS 切入 `running` 并删除 `sa_engine_effect('launch')`。守护进程重启恢复（`reconcileStartup`）同时核验 `launching` 与 `running` 工单的 `probeQuiescenceOnce` 静默状态：对已退出无报告的 `live_read` 工单自动重排，`write`/`exclusive_exec` 工单保留租约置 `needs_reconcile`，若有可接受漏报则先经 `verifyMissedResult` 验收。
 - **本机目录布局、`SUN_LEN` 短路径 Socket 与统一 CLI**：
   - `$SUPER_AGENT_HOME` 默认 `~/.local/state/super-agent/`（`0700`）；配置文件位于 `~/.config/super-agent/settings.json`（`0600`）。
   - `events.sock` 与 `codex.sock` 统一置于 `${TMPDIR:-/tmp}/sa-<uid>-<homeHash8>/`（`0700`，路径严格低于 80 字节，规避 macOS 104 字节 `SUN_LEN` 限制）。

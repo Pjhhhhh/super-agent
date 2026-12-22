@@ -3,6 +3,7 @@ import {
   isPoolKey, type AgentRole, type RateLimitContext, type RateLimitDecision,
   type RateLimitEvidence, type ReasoningEffort, type RoleModel,
 } from './contracts.ts'
+import { extractEffortFromModelName } from './model-evidence.ts'
 
 export type TaskComplexity = 'simple' | 'standard' | 'complex'
 
@@ -84,6 +85,10 @@ function usesAutoThinkingLevel(model?: string | null): boolean {
   return typeof model === 'string' && /^gemini-pro-orchestrator(?:-|$)/i.test(model.trim())
 }
 
+function modelEncodesThinkingLevel(model?: string | null): boolean {
+  return extractEffortFromModelName(model) !== null
+}
+
 export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision {
   if (req.failure?.kind === 'rate_limit') {
     if (req.locked) {
@@ -125,7 +130,9 @@ export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision 
   if (failures > 0 && fallbacks.length > 0 && !req.locked) {
     const idx = Math.min(failures - 1, fallbacks.length - 1)
     const chosen = fallbacks[idx]!
-    const fallbackDefaultEffort = usesAutoThinkingLevel(chosen.model) ? undefined : COMPLEXITY_EFFORT[req.complexity]
+    const fallbackDefaultEffort = (usesAutoThinkingLevel(chosen.model) || modelEncodesThinkingLevel(chosen.model))
+      ? undefined
+      : COMPLEXITY_EFFORT[req.complexity]
     const fallbackEffort = chosen.reasoningEffort ?? fallbackDefaultEffort
     return {
       allowed: true,
@@ -137,7 +144,7 @@ export function selectRoleModel(req: ModelRoutingRequest): ModelRoutingDecision 
   }
 
   let defaultEffort: ReasoningEffort | undefined
-  if (!usesAutoThinkingLevel(req.baseModel.model)) {
+  if (!usesAutoThinkingLevel(req.baseModel.model) && !modelEncodesThinkingLevel(req.baseModel.model)) {
     defaultEffort = req.role === 'router' || req.role === 'watchdog' ? 'low' : COMPLEXITY_EFFORT[req.complexity]
   }
   const selectedEffort = req.baseModel.reasoningEffort ?? defaultEffort

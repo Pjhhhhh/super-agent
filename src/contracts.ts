@@ -94,6 +94,29 @@ export type AttentionKind = 'question' | 'approval' | 'takeover_review_conflict'
 export type AttentionStatus = 'pending' | 'resolved' | 'expired' | 'withdrawn'
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
+export type ModelEvidenceSource =
+  | 'acp_set_model_result'
+  | 'acp_config_options'
+  | 'acp_session_update'
+  | 'agy_transcript'
+  | 'agy_acp_server_log'
+  | 'codex_thread_start'
+  | 'codex_turn_start'
+  | 'codex_rollout'
+
+export interface ModelEvidenceFields {
+  readonly resolvedModelId?: string | null
+  readonly hostModelName?: string | null
+  readonly modelUnconfirmed?: boolean
+  readonly modelEvidenceSource?: ModelEvidenceSource | null
+  readonly modelEvidenceAt?: string | null
+  readonly acpVersion?: string | null
+  readonly modelEvidenceLogPath?: string | null
+  readonly runtimeModelConfirmed?: boolean
+  readonly runtimeConfirmedModel?: string | null
+  readonly reasoningEvidenceSource?: ModelEvidenceSource | null
+}
+
 export interface RoleModel {
   readonly provider?: string
   readonly model: string | null
@@ -245,6 +268,7 @@ export interface TaskInput {
   readonly reasoningEffort?: ReasoningEffort
   readonly modelLocked?: boolean
   readonly account?: string
+  readonly allowSubagents?: boolean
   readonly reviewRequired?: boolean
   readonly reviewTargetTicketId?: string
 }
@@ -263,9 +287,10 @@ export interface LaunchContext {
   readonly instructions: string
   readonly workerMcpUrl: string
   readonly workerTokenPath: string
+  readonly allowSubagents?: boolean
 }
 
-export interface WorkerHandle {
+export interface WorkerHandle extends ModelEvidenceFields {
   readonly adapter: AdapterKind
   readonly assignmentId: string
   readonly generation: number
@@ -283,6 +308,7 @@ export interface WorkerHandle {
   readonly reasoningMismatch?: boolean
   readonly modelWarning?: string | null
   readonly account?: string | null
+  readonly startedAt?: string | null
 }
 
 export interface WorkerInput {
@@ -503,6 +529,19 @@ export interface HostWorkerAdapter {
     },
   ): Promise<MissedResultCandidate | null> | MissedResultCandidate | null
   resumeSession?(handle: WorkerHandle): Promise<{ readonly resumed: boolean; readonly reason?: string }>
+  verifyRuntimeModelEvidence?(handle: WorkerHandle): {
+    readonly ok: boolean
+    readonly mismatch: boolean
+    readonly unconfirmed: boolean
+    readonly confirmedModel: string | null
+    readonly confirmedReasoningEffort?: ReasoningEffort | null
+    readonly reasoningConfirmed?: boolean
+    readonly reasoningMismatch?: boolean
+    readonly evidenceSource: ModelEvidenceSource | null
+    readonly evidenceAt: string | null
+    readonly runtimeVerified?: boolean
+    readonly reason?: string
+  }
   /** 可选。Coordinator 绑定后，适配器把异步失败交回 Domain，而不是只清内部状态。 */
   setAsyncEventCallback?(cb: (event: WorkerAsyncEvent) => void): void
 }
@@ -637,6 +676,15 @@ export interface RouterSessionView {
   readonly updatedAt: string
 }
 
+export interface TokenUsageBreakdown {
+  readonly totalTokens: number
+  readonly inputTokens: number
+  readonly cachedInputTokens: number
+  readonly cacheWriteInputTokens: number
+  readonly outputTokens: number
+  readonly reasoningOutputTokens: number
+}
+
 export interface TokenUsageSummary {
   readonly totalTokens: number
   readonly inputTokens: number
@@ -646,6 +694,9 @@ export interface TokenUsageSummary {
   readonly reasoningOutputTokens: number
   readonly modelContextWindow?: number | null
   readonly costUsd?: number | null
+  readonly workerTokenUsage?: TokenUsageBreakdown | null
+  readonly subagentTokenUsage?: TokenUsageBreakdown | null
+  readonly subagentSessionIds?: readonly string[]
   readonly source: TokenUsageSource
   readonly updatedAt: string
 }
@@ -689,7 +740,7 @@ export interface OutboxRecord {
   readonly updatedAt: string
 }
 
-export interface TicketSummaryView {
+export interface TicketSummaryView extends ModelEvidenceFields {
   readonly id: string
   readonly coreId: string
   readonly surface: PoolKey
@@ -771,7 +822,7 @@ export interface TicketView extends TicketSummaryView {
   readonly instructions: string
 }
 
-export interface AssignmentView {
+export interface AssignmentView extends ModelEvidenceFields {
   readonly id: string
   readonly ticketId: string
   readonly generation: number
@@ -981,11 +1032,16 @@ export function parseTokenUsage(
   const cacheWriteInputTokens = cacheWriteRaw ?? 0
   const outputTokens = outputRaw ?? 0
   const reasoningOutputTokens = reasoningRaw ?? 0
-  const isNonOverlappingAgy = totalRaw !== undefined
-    && source !== 'codex-app-server'
+  const isNonOverlappingAgy = source !== 'codex-app-server'
     && source !== 'codex-rollout'
     && cachedInputTokens + cacheWriteInputTokens > 0
-    && rawInput + cachedInputTokens + cacheWriteInputTokens + outputTokens + reasoningOutputTokens === totalRaw
+    && (
+      (totalRaw === undefined && (source === 'agy-cli' || source === 'agy-app'))
+      || (totalRaw !== undefined && (
+        rawInput + cachedInputTokens + cacheWriteInputTokens + outputTokens === totalRaw
+        || rawInput + cachedInputTokens + cacheWriteInputTokens + outputTokens + reasoningOutputTokens === totalRaw
+      ))
+    )
   const inputTokens = isNonOverlappingAgy
     ? rawInput + cachedInputTokens + cacheWriteInputTokens
     : rawInput
@@ -995,6 +1051,14 @@ export function parseTokenUsage(
   const costUsd = readNonNegativeFloat(root, 'costUsd', 'cost_usd', 'totalCostUsd', 'total_cost_usd')
     ?? readNonNegativeFloat(obj, 'costUsd', 'cost_usd')
 
+  const sourceTag = typeof root.source === 'string' && (
+    root.source === 'codex-app-server'
+    || root.source === 'codex-rollout'
+    || root.source === 'agy-cli'
+    || root.source === 'agy-app'
+    || root.source === 'worker-report'
+    || root.source === 'aggregated'
+  ) ? root.source : source
   return {
     totalTokens,
     inputTokens,
@@ -1004,14 +1068,7 @@ export function parseTokenUsage(
     reasoningOutputTokens,
     ...(contextWindow !== undefined ? { modelContextWindow: contextWindow } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
-    source: typeof root.source === 'string' && (
-      root.source === 'codex-app-server'
-      || root.source === 'codex-rollout'
-      || root.source === 'agy-cli'
-      || root.source === 'agy-app'
-      || root.source === 'worker-report'
-      || root.source === 'aggregated'
-    ) ? root.source : source,
+    source: sourceTag,
     updatedAt: typeof root.updatedAt === 'string' && root.updatedAt ? root.updatedAt : updatedAt,
   }
 }
@@ -1058,6 +1115,8 @@ export function isSameTokenUsage(
     && a.cacheWriteInputTokens === b.cacheWriteInputTokens
     && a.outputTokens === b.outputTokens
     && a.reasoningOutputTokens === b.reasoningOutputTokens
+    && (a.workerTokenUsage?.totalTokens ?? 0) === (b.workerTokenUsage?.totalTokens ?? 0)
+    && (a.subagentTokenUsage?.totalTokens ?? 0) === (b.subagentTokenUsage?.totalTokens ?? 0)
     && (a.costUsd ?? null) === (b.costUsd ?? null)
   )
 }
@@ -1079,6 +1138,20 @@ export function aggregateTokenUsage(
   let modelContextWindow: number | null | undefined = undefined
   let costSum = 0
   let allHaveCost = true
+  let hasSubagent = false
+  let wTotal = 0
+  let wInput = 0
+  let wCached = 0
+  let wCacheWrite = 0
+  let wOutput = 0
+  let wReasoning = 0
+  let sTotal = 0
+  let sInput = 0
+  let sCached = 0
+  let sCacheWrite = 0
+  let sOutput = 0
+  let sReasoning = 0
+  const subagentIdSet = new Set<string>()
 
   for (const item of valid) {
     totalTokens += item.totalTokens
@@ -1087,6 +1160,32 @@ export function aggregateTokenUsage(
     cacheWriteInputTokens += item.cacheWriteInputTokens
     outputTokens += item.outputTokens
     reasoningOutputTokens += item.reasoningOutputTokens
+    if (item.subagentTokenUsage && item.subagentTokenUsage.totalTokens > 0) {
+      hasSubagent = true
+      const w = item.workerTokenUsage
+      wTotal += w?.totalTokens ?? Math.max(0, item.totalTokens - item.subagentTokenUsage.totalTokens)
+      wInput += w?.inputTokens ?? Math.max(0, item.inputTokens - item.subagentTokenUsage.inputTokens)
+      wCached += w?.cachedInputTokens ?? Math.max(0, item.cachedInputTokens - item.subagentTokenUsage.cachedInputTokens)
+      wCacheWrite += w?.cacheWriteInputTokens ?? Math.max(0, item.cacheWriteInputTokens - item.subagentTokenUsage.cacheWriteInputTokens)
+      wOutput += w?.outputTokens ?? Math.max(0, item.outputTokens - item.subagentTokenUsage.outputTokens)
+      wReasoning += w?.reasoningOutputTokens ?? Math.max(0, item.reasoningOutputTokens - item.subagentTokenUsage.reasoningOutputTokens)
+      sTotal += item.subagentTokenUsage.totalTokens
+      sInput += item.subagentTokenUsage.inputTokens
+      sCached += item.subagentTokenUsage.cachedInputTokens
+      sCacheWrite += item.subagentTokenUsage.cacheWriteInputTokens
+      sOutput += item.subagentTokenUsage.outputTokens
+      sReasoning += item.subagentTokenUsage.reasoningOutputTokens
+      for (const sid of item.subagentSessionIds ?? []) {
+        if (sid) subagentIdSet.add(sid)
+      }
+    } else {
+      wTotal += item.totalTokens
+      wInput += item.inputTokens
+      wCached += item.cachedInputTokens
+      wCacheWrite += item.cacheWriteInputTokens
+      wOutput += item.outputTokens
+      wReasoning += item.reasoningOutputTokens
+    }
     if (item.updatedAt > updatedAt) updatedAt = item.updatedAt
     if (typeof item.modelContextWindow === 'number' && item.modelContextWindow > 0) {
       modelContextWindow = Math.max(modelContextWindow ?? 0, item.modelContextWindow)
@@ -1107,6 +1206,27 @@ export function aggregateTokenUsage(
     reasoningOutputTokens,
     ...(modelContextWindow !== undefined ? { modelContextWindow } : {}),
     ...(allHaveCost ? { costUsd: Number(costSum.toFixed(6)) } : {}),
+    ...(hasSubagent
+      ? {
+          workerTokenUsage: {
+            totalTokens: wTotal,
+            inputTokens: wInput,
+            cachedInputTokens: wCached,
+            cacheWriteInputTokens: wCacheWrite,
+            outputTokens: wOutput,
+            reasoningOutputTokens: wReasoning,
+          },
+          subagentTokenUsage: {
+            totalTokens: sTotal,
+            inputTokens: sInput,
+            cachedInputTokens: sCached,
+            cacheWriteInputTokens: sCacheWrite,
+            outputTokens: sOutput,
+            reasoningOutputTokens: sReasoning,
+          },
+          subagentSessionIds: [...subagentIdSet],
+        }
+      : {}),
     source: 'aggregated',
     updatedAt,
   }
