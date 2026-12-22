@@ -562,6 +562,62 @@ button.ghost:hover:not(:disabled) { color: var(--sa-fg); border-color: var(--sa-
 .ticket[data-ticket-status="waiting"], .ticket[data-ticket-status="paused"] { border-left-color: var(--sa-warn-fg); }
 .ticket[data-ticket-status="failed"], .ticket[data-ticket-status="needs_reconcile"] { border-left-color: var(--sa-err-fg); }
 .attention { border-left: 3px solid var(--sa-warn-fg); }
+.approval-spotlight {
+  border: 1px solid var(--sa-warn-fg);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--sa-warn-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.spotlight-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.spotlight-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.spotlight-card {
+  border: 1px solid var(--sa-border-strong);
+  border-left: 3px solid var(--sa-warn-fg);
+  border-radius: 9px;
+  padding: 9px 11px;
+  background: var(--sa-card);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.spotlight-card[data-focused="true"] {
+  border-color: var(--sa-warn-fg);
+  box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.22);
+}
+.spotlight-prompt {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  color: var(--sa-fg);
+}
+.option-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.diag-banner {
+  border: 1px solid var(--sa-warn-fg);
+  border-radius: 10px;
+  padding: 8px 11px;
+  background: var(--sa-warn-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--sa-fg);
+}
 .router-card { border-left: 3px solid var(--sa-info-fg); gap: 8px; }
 .router-card[data-router-status="idle"] { border-left-color: var(--sa-border-strong); }
 .router-top { display: flex; align-items: center; gap: 10px; }
@@ -734,6 +790,10 @@ const PANEL_SCRIPT = String.raw`
     all: false,
     tab: 'overview',
     kpiCollapsed: true,
+    spotlightCollapsed: false,
+    seenAttentionIds: {},
+    focusAttentionId: '',
+    resolvingIds: {},
     data: null,
     details: {},
     error: '',
@@ -881,6 +941,10 @@ const PANEL_SCRIPT = String.raw`
     }
     if (message.method === 'ui/notifications/tool-result') {
       const structured = message.params && message.params.structuredContent;
+      if (structured && typeof structured.focusAttentionId === 'string' && structured.focusAttentionId) {
+        state.focusAttentionId = structured.focusAttentionId;
+        state.spotlightCollapsed = false;
+      }
       if (structured && Array.isArray(structured.tickets)) acceptData(structured, false, false);
     } else if (message.method === 'ui/notifications/host-context-changed') {
       applyHostContext(message.params);
@@ -1011,13 +1075,24 @@ const PANEL_SCRIPT = String.raw`
 
   function mutate(name, args) {
     const payload = { opId: uuid() };
-    const attention = args.attentionId && (state.data.attentions || []).find(function (item) { return item.id === args.attentionId; });
+    const attId = args.attentionId ? String(args.attentionId) : '';
+    if (name === 'sa_resolve_attention' && attId) {
+      if (state.resolvingIds[attId]) return Promise.resolve();
+      state.resolvingIds[attId] = true;
+      render();
+    }
+    const attention = attId && (state.data.attentions || []).find(function (item) { return item.id === attId; });
     const rev = resolveMutationRevision(args, attention);
     if (rev > 0) payload.foregroundRevision = rev;
     Object.keys(args).forEach(function (key) { payload[key] = args[key]; });
     return callTool(name, payload).then(function () {
+      if (attId) {
+        delete state.resolvingIds[attId];
+        if (state.focusAttentionId === attId) state.focusAttentionId = '';
+      }
       return refresh(false, true);
     }).catch(function (error) {
+      if (attId) delete state.resolvingIds[attId];
       let msg = (error && error.message) ? String(error.message) : String(error);
       if (msg.indexOf('not found') !== -1 || msg.indexOf('permission_denied') !== -1) {
         msg += '（宿主 MCP 工具列表仍为旧缓存，请在 MCP 设置中刷新 super-agent 或重启客户端后重试）';
@@ -1414,56 +1489,135 @@ const PANEL_SCRIPT = String.raw`
       h('label', { className: 'toggle-chip' }, allBox, h('span', { text: ' 全部范围 (--all)' })));
   }
 
+  function attentionKindLabel(item, isAmbiguous) {
+    if (isAmbiguous) return '多义路由';
+    if (item.kind === 'approval') return '待审批';
+    if (item.kind === 'question') return '待答复';
+    if (item.kind === 'takeover_review_conflict') return '待确认改派';
+    return String(item.kind || '待确认');
+  }
+
+  function buildAttentionActions(item, isAmbiguous, busy) {
+    const reply = h('input', { type: 'text', placeholder: '输入补充答复或审批备注…', 'data-role': 'attention-reply', disabled: busy });
+    if (item.kind === 'takeover_review_conflict') {
+      return h('div', { className: 'row' },
+        button('授权改派到新体系', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'reassign' }); }, { className: 'compact primary', disabled: busy }),
+        button('保留原体系复核', 'reply', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'keep_original' }); }, { className: 'compact', disabled: busy }),
+        button('暂保持暂停', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false, decision: 'keep_paused' }); }, { className: 'compact danger', disabled: busy }));
+    }
+    if (isAmbiguous) {
+      const candidates = Array.isArray(item.ambiguousCandidates) && item.ambiguousCandidates.length > 0
+        ? item.ambiguousCandidates
+        : [{ ticketId: item.ticketId, title: '' }];
+      const row = h('div', { className: 'row', 'data-role': 'ambiguous-actions' });
+      candidates.forEach(function (cand) {
+        const label = '转入 ' + cand.ticketId + (cand.title ? ' · ' + cand.title : '');
+        row.append(button(label, 'route-candidate', function () {
+          mutate('sa_resolve_attention', { attentionId: item.id, allow: true, targetTicketId: cand.ticketId });
+        }, { className: 'compact primary', 'data-target-ticket': cand.ticketId, disabled: busy }));
+      });
+      row.append(
+        button('暂不处理', 'defer', function () {
+          mutate('sa_resolve_attention', { attentionId: item.id, defer: true });
+        }, { className: 'compact', disabled: busy }),
+        button('忽略事件', 'dismiss', function () {
+          mutate('sa_resolve_attention', { attentionId: item.id, allow: false });
+        }, { className: 'compact danger', disabled: busy })
+      );
+      return row;
+    }
+    const wrap = h('div', { className: 'section' });
+    if (Array.isArray(item.options) && item.options.length > 0) {
+      const pills = h('div', { className: 'option-pills', 'data-role': 'attention-options' });
+      item.options.forEach(function (opt) {
+        const optText = String(opt);
+        pills.append(button(optText, 'option', function () {
+          mutate('sa_resolve_attention', { attentionId: item.id, allow: true, reply: optText });
+        }, { className: 'compact primary', 'data-role': 'attention-option', disabled: busy }));
+      });
+      wrap.append(pills);
+    }
+    wrap.append(h('div', { className: 'row' },
+      button(busy ? '提交中…' : '允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary', disabled: busy }),
+      button('拒绝', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false }); }, { className: 'compact danger', disabled: busy }),
+      reply,
+      button('回复', 'reply', function () {
+        if (!reply.value) return;
+        mutate('sa_resolve_attention', { attentionId: item.id, reply: reply.value });
+      }, { className: 'compact', disabled: busy })));
+    return wrap;
+  }
+
   function renderAttention(item) {
     const isAmbiguous = Boolean(
       item.ambiguous
       || (typeof item.assignmentId === 'string' && item.assignmentId.indexOf('ambiguous-event:') === 0)
     );
-    const reply = h('input', { type: 'text', placeholder: '输入补充答复或审批备注…', 'data-role': 'attention-reply' });
+    const busy = Boolean(state.resolvingIds[item.id]);
     const attentionTicket = (state.data.tickets || []).find(function (t) { return t.id === item.ticketId; });
     const attentionTitle = item.ticketTitle || (attentionTicket && attentionTicket.title) || '';
     const box = h('div', { className: 'attention', 'data-attention-id': item.id },
       h('div', { className: 'row' },
         h('strong', { text: attentionTitle || item.ticketId }),
         attentionTitle ? h('span', { className: 'badge muted', 'data-role': 'ticket-id', text: item.ticketId }) : null,
-        h('span', { className: 'badge', 'data-status': 'waiting', text: isAmbiguous ? '多义路由' : item.kind }),
-        h('span', { text: item.prompt })));
-    let row;
-    if (item.kind === 'takeover_review_conflict') {
-      row = h('div', { className: 'row' },
-        button('授权改派到新体系', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'reassign' }); }, { className: 'compact primary' }),
-        button('保留原体系复核', 'reply', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'keep_original' }); }, { className: 'compact' }),
-        button('暂保持暂停', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false, decision: 'keep_paused' }); }, { className: 'compact danger' }));
-    } else if (isAmbiguous) {
-      const candidates = Array.isArray(item.ambiguousCandidates) && item.ambiguousCandidates.length > 0
-        ? item.ambiguousCandidates
-        : [{ ticketId: item.ticketId, title: '' }];
-      row = h('div', { className: 'row', 'data-role': 'ambiguous-actions' });
-      candidates.forEach(function (cand) {
-        const label = '转入 ' + cand.ticketId + (cand.title ? ' · ' + cand.title : '');
-        row.append(button(label, 'route-candidate', function () {
-          mutate('sa_resolve_attention', { attentionId: item.id, allow: true, targetTicketId: cand.ticketId });
-        }, { className: 'compact primary', 'data-target-ticket': cand.ticketId }));
+        h('span', { className: 'badge', 'data-status': 'waiting', text: attentionKindLabel(item, isAmbiguous) }),
+        h('span', { className: 'spotlight-prompt', text: item.prompt })));
+    box.append(buildAttentionActions(item, isAmbiguous, busy));
+    return box;
+  }
+
+  function renderApprovalSpotlight(attentions) {
+    if (!attentions || attentions.length === 0) return null;
+    const toggleLabel = state.spotlightCollapsed ? ('展开审批 (' + attentions.length + ')') : '收起';
+    const box = h('section', { className: 'approval-spotlight', 'data-role': 'approval-spotlight' },
+      h('div', { className: 'spotlight-head' },
+        h('div', { className: 'row' },
+          h('strong', { text: '应用内待审批与提问' }),
+          h('span', { className: 'badge', 'data-status': 'waiting', text: String(attentions.length) })),
+        button(toggleLabel, 'spotlight-toggle', function () {
+          state.spotlightCollapsed = !state.spotlightCollapsed;
+          render();
+        }, { className: 'compact ghost', 'data-role': 'spotlight-toggle' })));
+    if (!state.spotlightCollapsed) {
+      const list = h('div', { className: 'spotlight-list' });
+      attentions.forEach(function (item) {
+        const isAmbiguous = Boolean(
+          item.ambiguous
+          || (typeof item.assignmentId === 'string' && item.assignmentId.indexOf('ambiguous-event:') === 0)
+        );
+        const busy = Boolean(state.resolvingIds[item.id]);
+        const attentionTicket = (state.data.tickets || []).find(function (t) { return t.id === item.ticketId; });
+        const attentionTitle = item.ticketTitle || (attentionTicket && attentionTicket.title) || '';
+        const focused = state.focusAttentionId === item.id ? 'true' : 'false';
+        const card = h('div', {
+          className: 'spotlight-card',
+          'data-role': 'spotlight-card',
+          'data-attention-id': item.id,
+          'data-focused': focused
+        },
+        h('div', { className: 'row between' },
+          h('div', { className: 'row' },
+            h('strong', { text: attentionTitle || item.ticketId }),
+            attentionTitle ? h('span', { className: 'badge muted', text: item.ticketId }) : null,
+            h('span', { className: 'badge', 'data-status': 'waiting', text: attentionKindLabel(item, isAmbiguous) }))),
+        h('div', { className: 'spotlight-prompt', text: item.prompt }),
+        buildAttentionActions(item, isAmbiguous, busy));
+        list.append(card);
       });
-      row.append(
-        button('暂不处理', 'defer', function () {
-          mutate('sa_resolve_attention', { attentionId: item.id, defer: true });
-        }, { className: 'compact' }),
-        button('忽略事件', 'dismiss', function () {
-          mutate('sa_resolve_attention', { attentionId: item.id, allow: false });
-        }, { className: 'compact danger' })
-      );
-    } else {
-      row = h('div', { className: 'row' },
-        button('允许', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true }); }, { className: 'compact primary' }),
-        button('拒绝', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false }); }, { className: 'compact danger' }),
-        reply,
-        button('回复', 'reply', function () {
-          if (!reply.value) return;
-          mutate('sa_resolve_attention', { attentionId: item.id, reply: reply.value });
-        }, { className: 'compact' }));
+      box.append(list);
     }
-    box.append(row);
+    return box;
+  }
+
+  function renderWatchdogDiagnosesBanner(diagnoses) {
+    const advisories = (Array.isArray(diagnoses) ? diagnoses : []).filter(function (d) { return d && d.advisorySent === true; });
+    if (advisories.length === 0) return null;
+    const box = h('section', { className: 'diag-banner', 'data-role': 'watchdog-advisories' },
+      h('strong', { text: 'Watchdog 偏离提醒（只读建议，未自动停止或改代码）' }));
+    advisories.slice(0, 3).forEach(function (item) {
+      const label = item.verdict === 'looping' ? '疑似打转' : item.verdict === 'drifting' ? '疑似偏离目标' : '疑似停滞';
+      box.append(h('div', { text: item.ticketId + ' · ' + label + '：' + item.userMessage }));
+    });
     return box;
   }
 
@@ -1729,8 +1883,18 @@ const PANEL_SCRIPT = String.raw`
     const visibleIds = {};
     tickets.forEach(function (ticket) { visibleIds[ticket.id] = true; });
     const attentions = (data.attentions || []).filter(function (item) { return visibleIds[item.ticketId]; });
+    let hasNewAttention = false;
+    attentions.forEach(function (item) {
+      if (!state.seenAttentionIds[item.id]) {
+        state.seenAttentionIds[item.id] = true;
+        hasNewAttention = true;
+      }
+    });
+    if (hasNewAttention) state.spotlightCollapsed = false;
     const receipts = (data.outbox || []).filter(function (item) { return !item.ticketId || visibleIds[item.ticketId]; });
     const metrics = computeMetrics(data, receipts);
+    const spotlight = renderApprovalSpotlight(attentions);
+    if (spotlight) root.append(spotlight);
 
     root.append(renderTabBar({
       tickets: metrics.tickets.length,
@@ -1743,6 +1907,7 @@ const PANEL_SCRIPT = String.raw`
       'data-tab-panel': 'overview',
       'data-tab-hidden': state.tab === 'overview' ? 'false' : 'true'
     },
+    renderWatchdogDiagnosesBanner(data.recentWatchdogDiagnoses),
     renderPolicyCard(data),
     renderKpiAccordion(data, attentions, metrics),
     renderAttentionBanner(attentions),

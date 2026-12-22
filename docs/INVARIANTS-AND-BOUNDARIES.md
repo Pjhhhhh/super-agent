@@ -128,7 +128,21 @@
 
 ---
 
-## 9. 3 项未闭环真机验收清单（收口进度）
+## 9. AGY App 应用内审批交互（方案 B）
+
+**硬不变量**：全部审批交互限定在 AGY App 应用内（侧栏 MCP App 置顶审批卡 + 原对话窗快捷回复），严禁调用 `osascript display dialog` 或任何系统级模态弹窗；侧栏 `sa_resolve_attention` 与原窗 Fast Path `"批准。"`/`"拒绝。"` 共享同一 `Attention` 幂等锁，先到生效并唤醒 **Worker**，后到安全受控不二次执行。
+
+| 输入 / 条件 | 预期行为 | 禁止退化 | 归属测试 |
+|---|---|---|---|
+| 任意 Tab 下存在待审 **Attention** | 侧栏置顶渲染 `data-role="approval-spotlight"`，新 `attention.id` 到达自动展开 | 仅藏在工单 Tab 内导致无感知 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
+| 调用 `sa_open_panel({ focusAttentionId })` | `structuredContent` 透传 `focusAttentionId`，侧栏展开并高亮目标卡；不传参数 `{}` 仍正常打开 | 破坏既有入口 `{}` 零参启动 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
+| 待审 **Attention** 携带 `options` 或正在提交 | 渲染一键选项按钮并在 `resolvingIds[id]` 期间禁用本卡全部按钮防重复提交 | 连点导致重复调用 `sa_resolve_attention` | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
+| 侧栏审批与原窗 Fast Path `"批准。"` 并发/先后到达 | 先到唤醒挂起回调与工单，后到安全拒收重复处理，回调严格仅触发 `1` 次 | 双重唤醒、重复执行或崩溃 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
+| AGY App 空闲回投含 `kind=approval`/`kind=question` | 推送 Markdown 尾部附带应用内快捷指引（`"批准。"`/`"拒绝。"` + 侧栏面板），零系统级模态弹窗 | 调用 `display dialog` 弹系统框 | [agy-app-approval.test.ts](../verification/agy-app-approval.test.ts) |
+
+---
+
+## 10. 3 项未闭环真机验收清单（收口进度）
 
 | 编号与缺口 | 验收场景 | 通过判据 | 当前状态 |
 |---|---|---|---|
