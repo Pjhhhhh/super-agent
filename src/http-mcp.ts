@@ -1415,8 +1415,39 @@ export class CoordinatorServer {
   get workerMcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp/worker` }
 
   private readonly nativeRequests = new Map<string, (decision: CodexApprovalBridgeDecision) => void>()
+  private readonly attentionQueues = new Map<string, Promise<void>>()
 
   private requestCodexAttention(request: CodexApprovalBridgeRequest): Promise<CodexApprovalBridgeDecision> {
+    const { ticketId, signal } = request
+    const prior = this.attentionQueues.get(ticketId)
+    let releaseQueue!: () => void
+    const current = new Promise<void>(resolve => { releaseQueue = resolve })
+    const chained = (prior ?? Promise.resolve()).then(() => current)
+    this.attentionQueues.set(ticketId, chained)
+    const run = async (): Promise<CodexApprovalBridgeDecision> => {
+      if (prior) {
+        await new Promise<void>(resolve => {
+          const onAbort = () => resolve()
+          signal?.addEventListener('abort', onAbort, { once: true })
+          prior.then(() => {
+            signal?.removeEventListener('abort', onAbort)
+            resolve()
+          })
+        })
+      }
+      try {
+        return await this.requestCodexAttentionSerial(request)
+      } finally {
+        releaseQueue()
+        if (this.attentionQueues.get(ticketId) === chained) {
+          this.attentionQueues.delete(ticketId)
+        }
+      }
+    }
+    return run()
+  }
+
+  private requestCodexAttentionSerial(request: CodexApprovalBridgeRequest): Promise<CodexApprovalBridgeDecision> {
     const {ticketId, assignmentId, generation, threadId, turnId, kind, prompt, options, signal} = request
     const handle = this.domain.store.getWorkerHandle(assignmentId)
     if (this.stopped || signal?.aborted || !handle || handle.ticketId !== ticketId ||
@@ -1448,6 +1479,17 @@ export class CoordinatorServer {
     this.notifyChange('worker.attention', {...record, ticket:attentionTicket})
     this.notifyAttentionDesktop(record, attentionTicket)
     return response
+  }
+
+  private cancelPendingNativeRequestsForTicket(ticketId: string, knownIds?: readonly string[]): void {
+    const ids = knownIds
+      ?? this.domain.store.listAttentions(ticketId).filter(a => a.status === 'pending').map(a => a.id)
+    for (const id of ids) {
+      const resolver = this.nativeRequests.get(id)
+      if (resolver) {
+        resolver({ allow: false })
+      }
+    }
   }
 
   private notifyOnce(dedupeKey: string, title: string, subtitle: string, message: string): void {
@@ -1559,11 +1601,13 @@ export class CoordinatorServer {
   private matchesAsyncIdentity(
     adapter: HostWorkerAdapter,
     info: { ticketId: string; assignmentId: string; generation: number },
+    opts?: { readonly allowWaiting?: boolean },
   ): boolean {
     const row = this.domain.store.getTicketIndex(info.ticketId)
     const handle = this.domain.store.getWorkerHandle(info.assignmentId)
+    const statusOk = row?.status === 'running' || (opts?.allowWaiting === true && row?.status === 'waiting')
     return !!row
-      && row.status === 'running'
+      && statusOk
       && row.activeAssignmentId === info.assignmentId
       && row.activeGeneration === info.generation
       && !!handle
@@ -1573,7 +1617,8 @@ export class CoordinatorServer {
   }
 
   private async handleWorkerAsyncEvent(adapter: HostWorkerAdapter, event: WorkerAsyncEvent): Promise<void> {
-    if (this.stopped || !this.matchesAsyncIdentity(adapter, event)) return
+    const allowWaiting = event.kind !== 'idle'
+    if (this.stopped || !this.matchesAsyncIdentity(adapter, event, { allowWaiting })) return
     if (event.kind === 'idle') {
       const dispatch = await this.domain.dispatchDeliveries(this.adapters)
       if (!this.stopped) {
@@ -1646,8 +1691,12 @@ export class CoordinatorServer {
           kind: 'timeout' as const,
           message: event.message + '；无法确认整个执行进程组已静默：' + (quiescence.reason ?? '状态未知'),
         }
+    const prePendingAttIds = this.domain.store.listAttentions(event.ticketId)
+      .filter(a => a.status === 'pending')
+      .map(a => a.id)
     const updated = this.domain.observeWorkerEvent(observed)
     if (updated) {
+      this.cancelPendingNativeRequestsForTicket(event.ticketId, prePendingAttIds)
       this.drainOutbox()
       this.notifyChange('ticket.controlled', { ticket: updated })
       this.notifyTerminalDesktop(updated)
@@ -4931,6 +4980,50 @@ export class CoordinatorServer {
               : undefined
           })()
         : undefined
+      if (session.residentRouter) {
+        const slimTicket = (t: ReturnType<typeof compactTicketForRouter>) => ({
+          id: t.id,
+          title: t.title,
+          status: t.status,
+          mode: t.mode,
+          poolKey: t.poolKey,
+          generation: t.generation,
+          workspace: t.workspace,
+          holdsSlot: t.holdsSlot,
+          waitReason: t.waitReason ?? null,
+          requestedModel: t.requestedModel ?? null,
+          confirmedModel: t.confirmedModel ?? null,
+          updatedAt: t.updatedAt,
+          ...(typeof t.summary === 'string' && t.summary ? { summary: truncateText(t.summary, 200) } : {}),
+        })
+        const activeTickets = structured.tickets
+          .filter(t => !['completed', 'failed', 'cancelled'].includes(t.status))
+          .map(compactTicketForRouter)
+        const recentTerminal = structured.tickets
+          .filter(t => ['completed', 'failed', 'cancelled'].includes(t.status))
+          .slice(-5)
+          .map(compactTicketForRouter)
+        const routerPayload = {
+          policy: structured.policy,
+          pools: structured.pools.map(p => ({
+            poolKey: p.poolKey,
+            maxWorkers: p.maxWorkers,
+            activeSlots: p.activeSlots,
+            queuedCount: p.queuedCount,
+            rateLimited: p.rateLimited,
+          })),
+          activeCount: activeTickets.length,
+          terminalShown: recentTerminal.length,
+          tickets: [...activeTickets.map(slimTicket), ...recentTerminal.map(slimTicket)],
+          attentions: structured.attentions,
+          outbox: compactOutboxForRouter(structured.outbox, 5),
+          ...(subtaskTree ? { subtaskTree } : {}),
+        }
+        return {
+          content: [{ type: 'text', text: JSON.stringify(routerPayload) }],
+          structuredContent: routerPayload,
+        }
+      }
       const compactTextPayload = {
         ...structured,
         ...(subtaskTree ? { subtaskTree } : {}),

@@ -57,7 +57,7 @@ const ALLOWED_TSC_BOOL_FLAGS = new Set([
 ])
 const SUBAGENT_DELEGATION_TOOL_PATTERN = /(?:^|[^a-z0-9_])(invoke_subagent|define_subagent|manage_subagents|run_workflow|swarm)(?:[^a-z0-9_]|$)/i
 const ALLOWED_WORKER_SUBAGENT_TOOL_PATTERN = /(?:^|[^a-z0-9_])(invoke_subagent|define_subagent|manage_subagents)(?:[^a-z0-9_]|$)/i
-const READ_ONLY_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'branch'])
+const READ_ONLY_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'rev-parse', 'branch', 'ls-files', 'describe'])
 const FORBIDDEN_FIND_FLAGS = new Set([
   '-exec', '-execdir', '-ok', '-okdir', '-delete',
   '-fprint', '-fprint0', '-fprintf', '-fls', '-files0-from',
@@ -896,23 +896,36 @@ function isAllowedGitSegment(rawArgs: readonly string[], workspaceDir: string, a
     return true
   }
   if (sub === 'show') {
-    let targetCount = 0
+    let sawDoubleDash = false
     for (const arg of rest) {
-      if (
-        arg === '--stat'
-        || arg === '--name-only'
-        || arg === '--name-status'
-        || arg === '--no-patch'
-        || arg === '--quiet'
-        || arg === '--oneline'
-        || arg.startsWith('--format=')
-        || arg.startsWith('--pretty=')
-      ) {
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
         continue
       }
-      if (arg.startsWith('-')) return false
-      targetCount += 1
-      if (targetCount > 1) return false
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (
+          arg === '--stat'
+          || arg === '--name-only'
+          || arg === '--name-status'
+          || arg === '--no-patch'
+          || arg === '--quiet'
+          || arg === '--oneline'
+          || arg === '-p'
+          || arg === '--patch'
+          || arg === '-s'
+          || /^-U\d+$/.test(arg)
+          || /^--unified=\d+$/.test(arg)
+          || arg.startsWith('--format=')
+          || arg.startsWith('--pretty=')
+        ) {
+          continue
+        }
+        return false
+      }
+      if (sawDoubleDash) {
+        if (!isRelativeSafeWorkspacePath(arg, effectiveWs)) return false
+        continue
+      }
       const colonIdx = arg.indexOf(':')
       if (colonIdx >= 0) {
         const revPart = arg.slice(0, colonIdx)
@@ -921,6 +934,48 @@ function isAllowedGitSegment(rawArgs: readonly string[], workspaceDir: string, a
       } else if (!isSafeGitRev(arg)) {
         return false
       }
+    }
+    return true
+  }
+  if (sub === 'ls-files') {
+    let sawDoubleDash = false
+    for (const arg of rest) {
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
+        continue
+      }
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (
+          arg === '-c' || arg === '--cached'
+          || arg === '-o' || arg === '--others'
+          || arg === '-m' || arg === '--modified'
+          || arg === '-d' || arg === '--deleted'
+          || arg === '-i' || arg === '--ignored'
+          || arg === '--exclude-standard'
+          || arg === '-z'
+          || arg === '--full-name'
+        ) {
+          continue
+        }
+        return false
+      }
+      if (!isRelativeSafeWorkspacePath(arg, effectiveWs)) return false
+    }
+    return true
+  }
+  if (sub === 'describe') {
+    for (const arg of rest) {
+      if (arg.startsWith('-')) {
+        if (
+          arg === '--tags' || arg === '--always' || arg === '--abbrev=0'
+          || /^--abbrev=\d+$/.test(arg) || arg === '--long' || arg === '--all'
+          || arg === '--dirty' || arg === '--exact-match'
+        ) {
+          continue
+        }
+        return false
+      }
+      if (!isSafeGitRev(arg)) return false
     }
     return true
   }
@@ -1040,6 +1095,32 @@ function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: strin
   }
   if (cmd === 'pwd') {
     return rest.length === 0 || (rest.length === 1 && (rest[0] === '-L' || rest[0] === '-P'))
+  }
+  if (cmd === 'which') {
+    return rest.length >= 1 && rest.every(arg => /^[A-Za-z0-9._-]+$/.test(arg))
+  }
+  if (cmd === 'stat' || cmd === 'realpath' || cmd === 'readlink' || cmd === 'basename' || cmd === 'dirname') {
+    let sawDoubleDash = false
+    let valueCount = 0
+    for (const arg of rest) {
+      if (!sawDoubleDash && arg === '--') {
+        sawDoubleDash = true
+        continue
+      }
+      if (!sawDoubleDash && arg.startsWith('-')) {
+        if (cmd === 'readlink' && (arg === '-f' || arg === '-n')) continue
+        if (cmd === 'stat' && (arg === '-f' || arg === '-L' || arg === '-x')) continue
+        if (cmd === 'realpath' && (arg === '-m' || arg === '-e')) continue
+        return false
+      }
+      if (cmd === 'basename' || cmd === 'dirname') {
+        if (arg.includes('\0') || arg.includes('..') || /[;&|`$()]/.test(arg)) return false
+      } else if (!isSafeReadOnlyPathArg(arg, workspaceDir)) {
+        return false
+      }
+      valueCount += 1
+    }
+    return valueCount >= 1
   }
   if (cmd === 'ls') {
     let sawDoubleDash = false
@@ -1274,7 +1355,14 @@ export function isScopedLocalWorktreeCommandAllowed(
       let inputTypeModule = false
       while (idx < rest.length) {
         const flag = rest[idx]!
-        if (flag === '--no-warnings' || flag === '--enable-source-maps' || flag === '--experimental-strip-types') {
+        if (
+          flag === '--no-warnings'
+          || flag === '--enable-source-maps'
+          || flag === '--experimental-strip-types'
+          || flag === '--experimental-transform-types'
+          || /^--test-reporter=(?:spec|tap|dot|junit|lcov)$/.test(flag)
+          || /^--test-timeout=\d+$/.test(flag)
+        ) {
           idx += 1
           continue
         }

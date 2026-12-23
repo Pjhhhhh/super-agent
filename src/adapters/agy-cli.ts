@@ -129,6 +129,7 @@ interface ManagedAgyCliSession {
   sessionId: string
   turnSeq: number
   promptInFlight: boolean
+  steerCancelRequested: boolean
   exited: boolean
   readonly exitPromise: Promise<void>
   readonly pendingRequests: Map<number, PendingRpc>
@@ -1157,6 +1158,15 @@ export class AgyCliAdapter implements HostWorkerAdapter {
             session.modelEvidenceAt = runtimeCheck.evidenceAt
           }
         }
+        if (session.steerCancelRequested && !session.exited && !session.closingIntentionally) {
+          session.steerCancelRequested = false
+          this.armIdleTimer(session)
+          this.publishAsync(session, 'idle', 'AGY CLI 已中断旧执行轮并空闲，等待投递新要求', {
+            model: session.confirmedModel ?? session.requestedModel,
+            stopReason,
+          })
+          return
+        }
         if (stopReason !== 'end_turn') {
           const msg = stopReason === 'cancelled'
             ? 'AGY CLI 执行已取消 (stopReason=cancelled)'
@@ -1178,6 +1188,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       this.archiveActiveTurnUsage(session)
       this.syncTranscriptUsage(session.ctx.assignmentId, session.ctx.generation, session.sessionId)
       session.promptInFlight = false
+      if (session.steerCancelRequested && !session.exited && !session.closingIntentionally) {
+        session.steerCancelRequested = false
+        this.armIdleTimer(session)
+        this.publishAsync(session, 'idle', 'AGY CLI 已中断旧执行轮并空闲，等待投递新要求', {
+          model: session.confirmedModel ?? session.requestedModel,
+        })
+        return
+      }
       const msg = error instanceof Error ? error.message : String(error)
       const status = typeof error === 'object' && error !== null && 'status' in error
         ? (error as { status?: unknown }).status
@@ -1255,6 +1273,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         sessionId: '',
         turnSeq: 0,
         promptInFlight: false,
+        steerCancelRequested: false,
         exited: false,
         exitPromise,
         pendingRequests: new Map(),
@@ -1443,6 +1462,17 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       return { attemptId, accepted: false, reason: 'AGY CLI 会话已退出或未连接' }
     }
     if (session.promptInFlight) {
+      const hasFollow = batch.some(item => item.kind === 'follow')
+      if (hasFollow && !session.steerCancelRequested && !session.closingIntentionally) {
+        session.steerCancelRequested = true
+        this.sendNotification(session, 'session/cancel', { sessionId: handle.hostSessionId })
+        return {
+          attemptId,
+          accepted: false,
+          unavailable: false,
+          reason: 'AGY CLI 已请求中断旧执行轮，待静默后立即投递新要求',
+        }
+      }
       return {
         attemptId,
         accepted: false,
@@ -1861,6 +1891,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       sessionId: sid,
       turnSeq: 0,
       promptInFlight: false,
+      steerCancelRequested: false,
       exited: false,
       exitPromise,
       pendingRequests: new Map(),

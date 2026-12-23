@@ -377,6 +377,7 @@ test('Category A (P0-01): 真实 Worker Report 接口复核语义分离、防误
             instructions: '提交 v1 实现',
             mode: 'write',
             role: 'worker',
+            isolateWorktree: false,
             gitDeliveryMode: 'push_pr',
             reviewRequired: true,
           }],

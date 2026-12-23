@@ -205,7 +205,7 @@ test('W2 启动 429 仅豁免原 Assignment，同池另一单仍启动并接受�
   const checked = await watchdog.inspectOnce()
   assert.deepEqual(checked.exemptedRateLimited, ['T-01'])
   assert.deepEqual(checked.reconciled.map(entry => entry.ticketId), ['T-02'])
-  assert.equal(checked.diagnoses[0]?.status, 'executed')
+  assert.equal(checked.diagnoses.length, 0)
   assert.equal(domain.get('T-02')?.status, 'needs_reconcile')
   assert.deepEqual((await domain.dispatchTick({ memory: adapter })).launched, [])
   clock.advanceAwake(15_000)
@@ -282,7 +282,7 @@ test('9. Watchdog Attention/429 零诊断豁免、孤儿检测与过期代次 (a
       assert.equal(report1.reconciled[0]?.ticketId, 'T-03')
       assert.equal(report1.reconciled[0]?.anomaly, 'orphan_quiescent')
       assert.equal(domain.get('T-03')?.status, 'needs_reconcile')
-      assert.equal(diagnoseCalls, 1)
+      assert.equal(diagnoseCalls, 0)
 
       const directWaitDiag = await watchdog.requestDiagnosis({
         ticketId: 'T-01',
@@ -308,7 +308,7 @@ test('9. Watchdog Attention/429 零诊断豁免、孤儿检测与过期代次 (a
       })
       assert.equal(directRateDiag.status, 'skipped_exempt')
       assert.equal(directRateDiag.exemptReason, 'rate_limited')
-      assert.equal(diagnoseCalls, 1)
+      assert.equal(diagnoseCalls, 0)
 
       await domain.reconcile({ opId: 'reconcile-t3', id: 'T-03', action: 'retry', adapters: { memory: adapter } })
       await domain.dispatchTick({ memory: adapter })
@@ -363,7 +363,7 @@ test('9. Watchdog Attention/429 零诊断豁免、孤儿检测与过期代次 (a
       const raceReport = await inspectPromise
       assert.equal(raceReport.reconciled[0]?.applied, false)
       assert.equal(domain.get('T-03')?.status, 'completed')
-      assert.equal(diagnoseCalls, 1)
+      assert.equal(diagnoseCalls, 0)
 
       domain.submit({
         opId: 'attention-race-sub',
@@ -414,7 +414,7 @@ test('9. Watchdog Attention/429 零诊断豁免、孤儿检测与过期代次 (a
       const t4Entry = attRaceReport.reconciled.find(entry => entry.ticketId === 'T-04')
       assert.equal(t4Entry?.applied, false)
       assert.equal(domain.get('T-04')?.status, 'waiting', '并发切入 waiting 的工单不得被误置 needs_reconcile')
-      assert.equal(diagnoseCalls, 1)
+      assert.equal(diagnoseCalls, 0)
     } finally {
       domain.close()
     }

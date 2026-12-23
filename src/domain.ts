@@ -8435,7 +8435,13 @@ export class Domain {
             row.id,
             existing.map(d => (
               batchIds.has(d.inputId)
-                ? { ...d, state: 'queued' as const, inFlightAttemptId: null, updatedAt: at }
+                ? {
+                    ...d,
+                    state: 'queued' as const,
+                    attempts: ack.unavailable === true ? d.attempts : Math.max(0, d.attempts - 1),
+                    inFlightAttemptId: null,
+                    updatedAt: at,
+                  }
                 : d
             )),
           )

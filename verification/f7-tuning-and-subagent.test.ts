@@ -326,7 +326,7 @@ test('F7-05: 默认 softTimeoutMs 为 18s 且 Codex Router 提示词包含直达
     })
     await coord.start()
     try {
-      assert.equal(coord.residentRouter.getSoftTimeoutMs(), 18_000)
+      assert.equal(coord.residentRouter.getSoftTimeoutMs(), 21_000)
     } finally {
       await coord.stop()
     }
@@ -1520,7 +1520,7 @@ test('P0-6/P0-7: Hook 透传宿主原生命令与插件命令、路由技能前�
         [hookBin, '--host', 'agy', '--event', 'PreInvocation', '--surface', 'agy-app', '--home', homeDir],
         { conversationId: 'h-egm', invocationNum: 0, workspaceRoots: [repoDir], lastUserInput: '/egm:review docs' },
       )
-      assert.equal(egmOut.trim(), '{}')
+      assert.ok(egmOut.includes('routed-ok'))
 
       const imgPath = join(dir, 'shot.png')
       writeFileSync(imgPath, 'png')
@@ -1542,9 +1542,10 @@ test('P0-6/P0-7: Hook 透传宿主原生命令与插件命令、路由技能前�
         },
       )
       assert.ok(skillOut.includes('routed-ok'))
-      assert.equal(receivedTexts.length, 1)
-      assert.ok(receivedTexts[0]!.includes('/no-prose /doc-maintenance 检查文档'))
-      assert.ok(receivedTexts[0]!.includes(imgPath))
+      assert.equal(receivedTexts.length, 2)
+      assert.ok(receivedTexts[0]!.includes('/egm:review docs'))
+      assert.ok(receivedTexts[1]!.includes('/no-prose /doc-maintenance 检查文档'))
+      assert.ok(receivedTexts[1]!.includes(imgPath))
 
       coord.domain.setAutoRoutePolicy({ defaultMode: 'passthrough' })
       writeFileSync(paths.autoRoutePolicyPath, JSON.stringify({ version: 2, defaultMode: 'passthrough', surfaces: {} }), 'utf8')

@@ -987,14 +987,14 @@ export class Watchdog {
         statusAfter: cas.ticket?.status ?? null,
       })
 
-      if (cas.applied && row.role !== 'watchdog') {
+      if (cas.applied && row.role !== 'watchdog' && detected.anomaly !== 'orphan_quiescent') {
         const currentPool = this.domain.store.getTicketIndex(row.id)?.poolKey ?? row.poolKey
         pendingDiagnoses.push({
           ticketId: row.id,
           assignmentId: handle.assignmentId,
           generation: handle.generation,
           poolKey: resolveEffectiveExecutionPool(currentPool),
-          workspaceDir: row.workspaceDir,
+          workspaceDir: handle.workspaceDir || row.workspaceDir,
           reason: detected.reason,
           fingerprint,
         })

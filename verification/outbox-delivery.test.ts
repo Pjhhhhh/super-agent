@@ -237,7 +237,7 @@ test('outbox-delivery: 有标题工单推送隐藏 T-编号与机器前缀并保
       const claimed = relay.consumePushClaim({ surface: 'agy-app', clientSessionId: 'conv-title', normalizedWorkspace: '/repo' })
       assert.equal(claimed.status, 'ok')
       if (claimed.status === 'ok') {
-        assert.ok(claimed.claim.markdown.includes('**优化项目文档与 README**: 请求执行本地校验命令'))
+        assert.ok(claimed.claim.markdown.includes('**优化项目文档与 README**：请求执行本地校验命令'))
         assert.ok(!claimed.claim.markdown.includes('**[T-34]**'))
         assert.ok(!claimed.claim.markdown.includes('[T-34 | kind=approval'))
         assert.ok(claimed.claim.markdown.includes('快捷操作：'))
