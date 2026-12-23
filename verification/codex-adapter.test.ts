@@ -600,7 +600,7 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
     assert.equal(threadStart.params.model, 'test-model-alias')
     assert.equal(threadStart.params.modelProvider, 'custom-provider')
     assert.equal(threadStart.params.sandbox, 'workspace-write')
-    assert.equal(threadStart.params.approvalPolicy, 'on-request')
+    assert.equal(threadStart.params.approvalPolicy, 'never')
     const cfg = threadStart.params.config as Record<string, unknown>
     assert.equal(cfg['mcp_servers.github.enabled'], false)
     assert.equal(cfg['mcp_servers.cua-driver.enabled'], false)
@@ -629,7 +629,9 @@ test('3. 真实短路径 Unix Socket JSON-RPC 全协议流转、MCP 断言拦截
     assert.equal(turnStart.params.threadId, handle.hostSessionId)
     assert.equal(turnStart.params.effort, 'high')
     assert.deepEqual(turnStart.params.input, [{ type: 'text', text: launchCtx.instructions, text_elements: [] }])
+    assert.equal(turnStart.params.approvalPolicy, 'never')
     assert.equal((turnStart.params.sandboxPolicy as Record<string, unknown>).type, 'workspaceWrite')
+    assert.equal((turnStart.params.sandboxPolicy as Record<string, unknown>).excludeTmpdirEnvVar, false)
 
     const ack = await adapter.deliverInput(handle, [{
       id: 'in-1',

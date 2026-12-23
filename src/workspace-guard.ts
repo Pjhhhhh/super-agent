@@ -1957,6 +1957,7 @@ export function evaluateAgyWorkerPermission(input: {
   readonly paths: SuperAgentPaths
   readonly effectiveHome: string
   readonly hasAttentionBridge: boolean
+  readonly sandboxedTurbo?: boolean
 }): AgyPermissionVerdict {
   const { params, workspaceDir, accessMode, paths, effectiveHome } = input
   const toolCall = asRecord(params.toolCall)
@@ -2016,6 +2017,22 @@ export function evaluateAgyWorkerPermission(input: {
   if (!touchesSensitive && !touchesOutOfWorkspaceWrite && !isRecursiveRm && (!isSubagentTool || subagentAllowed)) {
     if (subagentAllowed) {
       return { decision: 'allow', reason: '已显式授权调用内部子代理工具' }
+    }
+    if (input.sandboxedTurbo === true) {
+      if (touchesDotGitWrite) {
+        return makeDeny('禁止直接修改 .git 目录内部文件')
+      }
+      if (
+        isExecCommand
+        && cmdLine
+        && (input.gitDeliveryMode ?? 'local_only') === 'local_only'
+        && /\bgit\s+push\b/i.test(cmdLine)
+      ) {
+        return makeDeny('local_only 模式禁止执行远端 git push')
+      }
+      if (!readOnlyMode) {
+        return { decision: 'allow', reason: '内核 Seatbelt 沙箱保护下的 Turbo 自动放行' }
+      }
     }
     if (isReadOnlyPermissionAllowed(params)) {
       return { decision: 'allow', reason: '只读工具或 Worker 回调工具已放行' }

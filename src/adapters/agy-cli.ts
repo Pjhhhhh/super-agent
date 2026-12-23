@@ -54,6 +54,12 @@ import {
 } from '../workspace-guard.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptModelEvidence } from './agy-transcript.ts'
 import { findAssignmentProcessIdsAsync } from './codex-app-server.ts'
+import {
+  SANDBOX_EXEC_PATH,
+  buildSeatbeltProfile,
+  spawnWithSeatbelt,
+  type SeatbeltProfile,
+} from './seatbelt.ts'
 
 export {
   isReadOnlyPermissionAllowed,
@@ -64,6 +70,7 @@ export {
 export const DEFAULT_AGY_CLI_ARGS = [
   'acp',
   '--stdio',
+  '--dangerously-skip-permissions',
   '--gemini-dir',
   '.gemini',
   '--app-data-dir',
@@ -112,6 +119,7 @@ export interface AgyCliAdapterOptions {
   readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   readonly onAsyncError?: (info: AgyCliAsyncError) => void
   readonly onAsyncEvent?: (event: WorkerAsyncEvent) => void
+  readonly useSeatbelt?: boolean
   /** session/prompt 未设超时时使用。0 表示不限时。 */
   readonly promptTimeoutMs?: number
 }
@@ -152,6 +160,7 @@ interface ManagedAgyCliSession {
   acpVersion: string | null
   modelEvidenceLogPath: string | null
   isolatedGeminiDir: string | null
+  seatbeltProfile: SeatbeltProfile | null
   orchestratorConfig: ResolvedOrchestratorSnapshot | null
   observedModelConfig: AgyObservedModelConfig | null
   archivedTurnUsage: TokenUsageSummary | null
@@ -425,11 +434,11 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
   const modeRules = ctx.accessMode === 'live_read'
     ? [
         noWs
-          ? '- 当前为无目录只读模式（sa:no-workspace，accessMode=live_read），禁止调用 run_command 或任何 Shell 命令，完成后调用 sa_worker_report 提交结果。'
-          : '- 当前为只读模式（accessMode=live_read），可使用 read_file 或通过 run_command 执行工作区内只读检查命令（ls、pwd、find、cat、head、tail、wc、grep、rg、git status/diff/log/show/rev-parse）；run_command 禁止使用管道 |、重定向 >/<、分号 ;、命令替换 $() 或通配符 *（多步仅用 && 串联，查文件优先用内置工具或 rg --files / find <目录> -type f）；严禁任何写入、删除、改权限或网络命令，完成后调用 sa_worker_report 提交完整结果。',
+          ? '- 当前为无目录只读模式（sa:no-workspace，accessMode=live_read），禁止修改任何本地文件，完成后调用 sa_worker_report 提交结果。'
+          : '- 当前为只读模式（accessMode=live_read），工作区写入与凭据访问已由 OS 内核沙箱强制隔离；当前在授权范围内以 Turbo 全自动权限自由运行只读检查命令，仅在需求歧义或需人工决策时调用 sa_worker_attention，完成后调用 sa_worker_report 提交完整结果。',
       ]
     : [
-        '- 当前为写模式（accessMode=write），已按工作区范围自动授权 write_file/edit_file、工作区内只读目录检查、node --test / npm test / npm run typecheck、工作区内 node <相对脚本.js> / ./<相对脚本.js> 冒烟执行与本地 git status/diff/log/add/commit -m；run_command 禁止使用管道 |、重定向 >/<、分号 ;、命令替换 $() 或通配符 *（多步仅用 && 串联，查文件优先用内置工具或 rg --files / find <目录> -type f）；建议编写单元测试并通过 node --test 验证模块与 CLI 输出行为，结束后调用 sa_worker_report。',
+        '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令），仅在需求歧义或需人工决策时调用 sa_worker_attention，建议运行测试验证后调用 sa_worker_report。',
       ]
 
   return [
@@ -475,13 +484,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     canResume: true,
     canCollectMissedResult: true,
     supportsAttentionBridge: true,
-    isolation: 'process_group',
+    isolation: process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH) ? 'seatbelt' : 'process_group',
     canEnforceReadOnly: true,
   }
   private readonly sessions = new Map<string, ManagedAgyCliSession>()
   private readonly agyBin: string
   private readonly baseArgs: readonly string[]
   private readonly usesDefaultBaseArgs: boolean
+  private readonly useSeatbelt: boolean
   private readonly explicitTranscriptBrainDir: boolean
   private readonly handshakeTimeoutMs: number
   private readonly cancelGraceMs: number
@@ -500,6 +510,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   constructor(private readonly options: AgyCliAdapterOptions) {
     this.agyBin = options.agyBin ?? 'agy'
     this.usesDefaultBaseArgs = !options.baseArgs
+    this.useSeatbelt = options.useSeatbelt ?? true
     this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_AGY_CLI_ARGS]
     validateRelativeDirFlags(this.baseArgs)
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
@@ -515,6 +526,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.onAsyncError = options.onAsyncError
     this.onAsyncEvent = options.onAsyncEvent
     this.promptTimeoutMs = options.promptTimeoutMs ?? 0
+  }
+
+  getSeatbeltProfile(assignmentId: string): SeatbeltProfile | undefined {
+    return this.sessions.get(assignmentId)?.seatbeltProfile ?? undefined
   }
 
   hasExplicitAttentionBridge(): boolean {
@@ -639,6 +654,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       paths: this.options.paths,
       effectiveHome: this.effectiveHome,
       hasAttentionBridge: Boolean(this.attentionBridge),
+      sandboxedTurbo: Boolean(session.seatbeltProfile),
     })
     let allow = false
     if (verdict.decision === 'allow') {
@@ -718,7 +734,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private resolveSpawnArgs(overrideGeminiDir?: string | null): string[] {
     if (!this.usesDefaultBaseArgs) return [...this.baseArgs]
     const isolatedGeminiDir = overrideGeminiDir || ensureIsolatedAgyGeminiDir(this.options.paths.homeDir)
-    return ['acp', '--stdio', '--gemini-dir', isolatedGeminiDir, '--app-data-dir', 'antigravity-cli']
+    return ['acp', '--stdio', '--dangerously-skip-permissions', '--gemini-dir', isolatedGeminiDir, '--app-data-dir', 'antigravity-cli']
   }
 
   private resolveBrainDirCandidates(): string[] {
@@ -1245,6 +1261,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     env.SA_GENERATION = String(ctx.generation)
     env.SA_WORKER_HOST = '1'
 
+    const safeId = ctx.assignmentId.replace(/[^A-Za-z0-9._-]/g, '_')
+    const assignmentTmpDir = join(this.options.paths.homeDir, 'tmp', `${safeId}-g${ctx.generation}`)
+    mkdirSync(assignmentTmpDir, { recursive: true, mode: 0o700 })
+    env.TMPDIR = assignmentTmpDir
+    env.TMP = assignmentTmpDir
+    env.TEMP = assignmentTmpDir
+
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.closed) throw new Error('AgyCliAdapter 已关闭')
@@ -1257,12 +1280,37 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           roleModel.resolvedOrchestrator ?? null,
         )
       }
-      const child = spawn(this.agyBin, this.resolveSpawnArgs(workerGeminiDir), {
-        cwd: effectiveCwd,
-        detached: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env,
-      })
+      const spawnArgs = this.resolveSpawnArgs(workerGeminiDir)
+      const effectiveGeminiDir = workerGeminiDir || (this.usesDefaultBaseArgs ? ensureIsolatedAgyGeminiDir(this.options.paths.homeDir) : null)
+      let seatbeltProfile: SeatbeltProfile | null = null
+      let child: ChildProcess
+      if (this.usesDefaultBaseArgs && this.useSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
+        const extraWritableDirs = effectiveGeminiDir ? [effectiveGeminiDir, assignmentTmpDir] : [assignmentTmpDir]
+        seatbeltProfile = buildSeatbeltProfile({
+          accessMode: ctx.accessMode,
+          workspaceDir: effectiveCwd,
+          repoCommonDir: noWorkspace ? undefined : ctx.repoCommonDir,
+          superAgentHome: this.options.paths.homeDir,
+          workerTokenPath: ctx.workerTokenPath,
+          extraWritableDirs,
+        })
+        child = spawnWithSeatbelt({
+          profile: seatbeltProfile,
+          command: this.agyBin,
+          args: spawnArgs,
+          cwd: effectiveCwd,
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          detached: true,
+        })
+      } else {
+        child = spawn(this.agyBin, spawnArgs, {
+          cwd: effectiveCwd,
+          detached: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env,
+        })
+      }
 
       let resolveExit!: () => void
       const exitPromise = new Promise<void>(resolve => { resolveExit = resolve })
@@ -1296,6 +1344,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         acpVersion: null,
         modelEvidenceLogPath: null,
         isolatedGeminiDir: workerGeminiDir,
+        seatbeltProfile,
         orchestratorConfig: roleModel.resolvedOrchestrator ?? null,
         observedModelConfig: null,
         archivedTurnUsage: null,
@@ -1914,6 +1963,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       acpVersion: handle.acpVersion ?? null,
       modelEvidenceLogPath: handle.modelEvidenceLogPath ?? null,
       isolatedGeminiDir: workerGeminiDir,
+      seatbeltProfile: null,
       orchestratorConfig: effOrch,
       observedModelConfig: null,
       archivedTurnUsage: null,
