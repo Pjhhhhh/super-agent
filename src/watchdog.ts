@@ -13,6 +13,7 @@ import {
   type TicketView,
   type WorkerHandle,
 } from './contracts.ts'
+import { isProcessGroupAlive } from './adapters/process-group.ts'
 import type { Domain } from './domain.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 
@@ -255,15 +256,7 @@ export async function readMacOsWakeTimeMsAsync(): Promise<number | null> {
   }
 }
 
-export function isProcessGroupAliveDefault(pgid: number): boolean {
-  if (!Number.isSafeInteger(pgid) || pgid <= 0) return false
-  try {
-    process.kill(-pgid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
+export const isProcessGroupAliveDefault = isProcessGroupAlive
 
 export function buildErrorFingerprint(anomaly: WatchdogAnomalyKind, detail: string): string {
   const normalized = detail

@@ -1,10 +1,9 @@
 /** @author Pjh */
-import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import {
   formatWorkerInputEnvelope,
@@ -31,7 +30,14 @@ import { classifyCodexMessages, hasCodexInputInHistory, readCodexAnswer, readCod
 import { isScopedLocalWorktreeCommandAllowed, buildCodexSensitiveFilesystemMap } from '../workspace-guard.ts'
 import { evaluateCodexRuntimeEvidence } from '../model-proof.ts'
 import { readCodexRolloutModelEvidence } from './codex-transcript.ts'
+import {
+  findAssignmentProcessIds,
+  findAssignmentProcessIdsAsync,
+  invalidatePsSnapshotCache,
+} from './process-group.ts'
 import { resolvePaths } from '../paths.ts'
+
+export { findAssignmentProcessIds, findAssignmentProcessIdsAsync }
 import {
   SANDBOX_EXEC_PATH,
   buildCodexHostGuardProfile,
@@ -192,7 +198,6 @@ export interface CodexAppServerAdapterOptions {
   readonly stopGraceMs?: number
   readonly quiescencePollMs?: number
   readonly quiescenceTimeoutMs?: number
-  readonly isTicketVerifying?: (assignmentId: string) => boolean
   readonly attentionBridge?: CodexAttentionBridge
   readonly onNotification?: (notification: CodexServerNotification) => void
   readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
@@ -326,10 +331,6 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
 function formatTomlKeySegment(segment: string): string {
   if (/^[A-Za-z0-9_-]+$/.test(segment)) return segment
   return `"${segment.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
@@ -371,137 +372,6 @@ function isPidAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM'
   }
-}
-
-const execFileAsync = promisify(execFile)
-const PS_SNAPSHOT_TTL_MS = 100
-let psSnapshotCache: { expiresAt: number; envOutput: string; treeOutput: string } | null = null
-let psSnapshotInFlight: Promise<{ envOutput: string; treeOutput: string }> | null = null
-
-function invalidatePsSnapshotCache(): void {
-  psSnapshotCache = null
-  psSnapshotInFlight = null
-}
-
-async function readPsSnapshotAsync(): Promise<{ envOutput: string; treeOutput: string }> {
-  const nowMs = Date.now()
-  if (psSnapshotCache && nowMs < psSnapshotCache.expiresAt) {
-    return psSnapshotCache
-  }
-  if (psSnapshotInFlight) {
-    return psSnapshotInFlight
-  }
-  const run = (async () => {
-    const [envRes, treeRes] = await Promise.all([
-      execFileAsync('/bin/ps', ['eww', '-axo', 'pid=,pgid=,command='], {
-        encoding: 'utf8',
-        maxBuffer: 16 * 1024 * 1024,
-      }),
-      execFileAsync('/bin/ps', ['-axo', 'pid=,ppid='], {
-        encoding: 'utf8',
-        maxBuffer: 8 * 1024 * 1024,
-      }),
-    ])
-    if (!envRes.stdout.trim() || !treeRes.stdout.trim()) throw new Error('无法读取受控进程快照')
-    const snap = {
-      expiresAt: Date.now() + PS_SNAPSHOT_TTL_MS,
-      envOutput: envRes.stdout,
-      treeOutput: treeRes.stdout,
-    }
-    psSnapshotCache = snap
-    return snap
-  })()
-  psSnapshotInFlight = run
-  try {
-    return await run
-  } finally {
-    if (psSnapshotInFlight === run) {
-      psSnapshotInFlight = null
-    }
-  }
-}
-
-function collectAssignmentProcessIdsFromOutputs(
-  envOutput: string,
-  treeOutput: string,
-  assignmentId: string,
-  excludePids: ReadonlySet<number>,
-): number[] {
-  const trimmed = assignmentId.trim()
-  if (!trimmed || !envOutput) return []
-
-  const markerRe = new RegExp(`(?:^|\\s)SA_ASSIGNMENT_ID=${escapeRegExp(trimmed)}(?:\\s|$)`)
-  const roots = new Set<number>()
-  for (const rawLine of envOutput.split('\n')) {
-    const line = rawLine.trim()
-    if (!line || !markerRe.test(line)) continue
-    const match = /^(\d+)\s+\d+\s+/.exec(line)
-    if (!match) continue
-    const pid = Number(match[1])
-    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || excludePids.has(pid)) continue
-    roots.add(pid)
-  }
-
-  if (roots.size === 0) return []
-
-  const childrenByParent = new Map<number, number[]>()
-  for (const rawLine of treeOutput.split('\n')) {
-    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(rawLine)
-    if (!match) continue
-    const pid = Number(match[1])
-    const ppid = Number(match[2])
-    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(ppid)) continue
-    const list = childrenByParent.get(ppid) ?? []
-    list.push(pid)
-    childrenByParent.set(ppid, list)
-  }
-
-  const collected = new Set<number>(roots)
-  const queue = [...roots]
-  while (queue.length > 0) {
-    const current = queue.shift()!
-    for (const childPid of childrenByParent.get(current) ?? []) {
-      if (childPid === process.pid || excludePids.has(childPid) || collected.has(childPid)) continue
-      collected.add(childPid)
-      queue.push(childPid)
-    }
-  }
-  return [...collected].sort((a, b) => a - b)
-}
-
-export function findAssignmentProcessIds(
-  assignmentId: string,
-  excludePids: ReadonlySet<number> = new Set(),
-): number[] {
-  const trimmed = assignmentId.trim()
-  if (!trimmed) return []
-  let envOutput = ''
-  try {
-    envOutput = execFileSync('/bin/ps', ['eww', '-axo', 'pid=,pgid=,command='], {
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-    })
-  } catch {
-    return []
-  }
-  let treeOutput = ''
-  try {
-    treeOutput = execFileSync('/bin/ps', ['-axo', 'pid=,ppid='], {
-      encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
-    })
-  } catch {}
-  return collectAssignmentProcessIdsFromOutputs(envOutput, treeOutput, trimmed, excludePids)
-}
-
-export async function findAssignmentProcessIdsAsync(
-  assignmentId: string,
-  excludePids: ReadonlySet<number> = new Set(),
-): Promise<number[]> {
-  const trimmed = assignmentId.trim()
-  if (!trimmed) return []
-  const { envOutput, treeOutput } = await readPsSnapshotAsync()
-  return collectAssignmentProcessIdsFromOutputs(envOutput, treeOutput, trimmed, excludePids)
 }
 
 function isToolExplicitlyReadOnly(tool: CodexMcpTool | undefined): boolean {
@@ -771,7 +641,6 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   private readonly stopGraceMs: number
   private readonly quiescencePollMs: number
   private readonly quiescenceTimeoutMs: number
-  private verifyingCheck?: (assignmentId: string) => boolean
   private attentionBridge?: CodexAttentionBridge
   private readonly onNotification?: (notification: CodexServerNotification) => void
   private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
@@ -820,7 +689,6 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     this.stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
     this.quiescencePollMs = options.quiescencePollMs ?? DEFAULT_QUIESCENCE_POLL_MS
     this.quiescenceTimeoutMs = options.quiescenceTimeoutMs ?? DEFAULT_QUIESCENCE_TIMEOUT_MS
-    this.verifyingCheck = options.isTicketVerifying
     this.attentionBridge = options.attentionBridge
     this.onNotification = options.onNotification
     this.onTokenUsage = options.onTokenUsage
@@ -833,14 +701,6 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
 
   setAttentionBridge(bridge: CodexAttentionBridge): void {
     this.attentionBridge = bridge
-  }
-
-  hasExplicitVerifyingCheck(): boolean {
-    return this.verifyingCheck !== undefined
-  }
-
-  setVerifyingCheck(check: (assignmentId: string) => boolean): void {
-    this.verifyingCheck = check
   }
 
   hasExplicitTokenUsageCallback(): boolean {
@@ -2032,7 +1892,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
 
   async confirmQuiescence(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState> {
     let latest = await this.probeQuiescenceOnce(handle, options)
-    if (latest.quiescent || latest.unknown || !this.verifyingCheck?.(handle.assignmentId) || this.quiescenceTimeoutMs <= 0) {
+    if (latest.quiescent || latest.unknown || options?.forVerification !== true || this.quiescenceTimeoutMs <= 0) {
       return latest
     }
     const deadline = Date.now() + this.quiescenceTimeoutMs

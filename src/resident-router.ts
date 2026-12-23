@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, realpathSync, unlinkSync } from 'node
 import { join, posix } from 'node:path'
 import WebSocket from 'ws'
 import { discoverConfiguredMcpServers } from './adapters/codex-app-server.ts'
+import { isProcessGroupAlive } from './adapters/process-group.ts'
 import {
   buildCodexSensitiveFilesystemMap,
   classifyApprovalOptionIntent,
@@ -457,16 +458,6 @@ function parsePositiveIntEnv(name: string): number | undefined {
   const raw = Number(process.env[name])
   if (!Number.isFinite(raw) || raw < 1) return undefined
   return Math.trunc(raw)
-}
-
-function isPgidAlive(pgid: number): boolean {
-  if (!Number.isSafeInteger(pgid) || pgid <= 0) return false
-  try {
-    process.kill(-pgid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
-  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -2728,13 +2719,13 @@ export class ResidentRouter {
     if (child && !child.killed) {
       try { child.stdin?.end() } catch {}
     }
-    if (pgid && pgid > 0 && isPgidAlive(pgid)) {
+    if (pgid && pgid > 0 && isProcessGroupAlive(pgid)) {
       try { process.kill(-pgid, 'SIGTERM') } catch {}
       const deadline = Date.now() + this.stopGraceMs
-      while (Date.now() < deadline && isPgidAlive(pgid)) {
+      while (Date.now() < deadline && isProcessGroupAlive(pgid)) {
         await sleep(25)
       }
-      if (isPgidAlive(pgid)) {
+      if (isProcessGroupAlive(pgid)) {
         try { process.kill(-pgid, 'SIGKILL') } catch {}
       }
     }

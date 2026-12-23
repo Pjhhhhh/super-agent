@@ -201,14 +201,12 @@ rl.on('line', line => {
 `, 'utf8')
   chmodSync(mockAgy, 0o755)
 
-  let verifying = true
   const adapter = new AgyCliAdapter({
     paths,
     agyBin: mockAgy,
     baseArgs: ['acp', '--stdio'],
     homeEnvDir: fakeHome,
     stopGraceMs: 600,
-    isTicketVerifying: () => verifying,
   })
 
   try {
@@ -219,7 +217,7 @@ rl.on('line', line => {
       workerMcpUrl: 'http://127.0.0.1:1/mcp/worker', workerTokenPath: tokenPath,
     }, { model: null })
     await new Promise(r => setTimeout(r, 80))
-    const q1 = await adapter.confirmQuiescence(h1)
+    const q1 = await adapter.confirmQuiescence(h1, { forVerification: true })
     assert.equal(q1.quiescent, true)
 
     writeFileSync(childDelayMs, '5000', 'utf8')
@@ -230,9 +228,8 @@ rl.on('line', line => {
       workerMcpUrl: 'http://127.0.0.1:1/mcp/worker', workerTokenPath: tokenPath,
     }, { model: null })
     await new Promise(r => setTimeout(r, 80))
-    const q2 = await adapter.confirmQuiescence(h2)
+    const q2 = await adapter.confirmQuiescence(h2, { forVerification: true })
     assert.equal(q2.quiescent, false)
-    verifying = false
     await adapter.requestStop(h2, 'cleanup')
   } finally {
     adapter.close()

@@ -5616,7 +5616,7 @@ export class Domain {
         hostSessionId: handle.hostSessionId,
         hostTurnId: handle.hostTurnId,
         pgid: handle.pgid,
-      })
+      }, { forVerification: true })
       : { quiescent: false, unknown:true, reason:'执行端缺失，无法确认静默' }
 
     const stillVerifying = this.requireTicket(prepared.row.id)

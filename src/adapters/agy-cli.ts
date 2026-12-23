@@ -1,5 +1,5 @@
 /** @author Pjh */
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from 'node:path'
@@ -18,6 +18,7 @@ import {
   type MissedResultCandidate,
   type ModelEvidenceSource,
   type OrchestratorModelProof,
+  type QuiescenceProbeOptions,
   type QuiescenceState,
   type ReasoningEffort,
   type ResolvedOrchestratorSnapshot,
@@ -53,7 +54,11 @@ import {
   selectPermissionOutcome,
 } from '../workspace-guard.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptModelEvidence } from './agy-transcript.ts'
-import { findAssignmentProcessIdsAsync } from './codex-app-server.ts'
+import {
+  findAssignmentProcessIdsAsync,
+  isProcessGroupAlive,
+  listProcessGroupPids,
+} from './process-group.ts'
 import {
   SANDBOX_EXEC_PATH,
   buildSeatbeltProfile,
@@ -114,7 +119,6 @@ export interface AgyCliAdapterOptions {
   readonly cancelGraceMs?: number
   readonly stopGraceMs?: number
   readonly idleKeepAliveMs?: number
-  readonly isTicketVerifying?: (assignmentId: string) => boolean
   readonly attentionBridge?: AgyCliAttentionBridge
   readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   readonly onAsyncError?: (info: AgyCliAsyncError) => void
@@ -268,32 +272,6 @@ function validateRelativeDirFlags(args: readonly string[]): void {
         }
       }
     }
-  }
-}
-
-function isPgidAlive(pgid: number): boolean {
-  if (!Number.isSafeInteger(pgid) || pgid <= 0) return false
-  try {
-    process.kill(-pgid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
-  }
-}
-
-function listPgidPids(pgid: number): number[] {
-  try {
-    const output = execFileSync('pgrep', ['-g', String(pgid)], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
-    const pids = output
-      .split(/\s+/)
-      .map(token => Number(token.trim()))
-      .filter(pid => Number.isSafeInteger(pid) && pid > 0)
-    return pids.length > 0 ? pids : [pgid]
-  } catch {
-    return [pgid]
   }
 }
 
@@ -499,7 +477,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private readonly idleKeepAliveMs: number
   private readonly effectiveHome: string
   private readonly transcriptBrainDir: string
-  private verifyingCheck?: (assignmentId: string) => boolean
   private attentionBridge?: AgyCliAttentionBridge
   private onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   private onAsyncError?: (info: AgyCliAsyncError) => void
@@ -520,7 +497,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
     this.explicitTranscriptBrainDir = Boolean(options.transcriptBrainDir?.trim())
     this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(this.effectiveHome, '.gemini', 'antigravity-cli', 'brain')
-    this.verifyingCheck = options.isTicketVerifying
     this.attentionBridge = options.attentionBridge
     this.onTokenUsage = options.onTokenUsage
     this.onAsyncError = options.onAsyncError
@@ -538,14 +514,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   setAttentionBridge(bridge: AgyCliAttentionBridge): void {
     this.attentionBridge = bridge
-  }
-
-  hasExplicitVerifyingCheck(): boolean {
-    return this.verifyingCheck !== undefined
-  }
-
-  setVerifyingCheck(check: (assignmentId: string) => boolean): void {
-    this.verifyingCheck = check
   }
 
   hasExplicitTokenUsageCallback(): boolean {
@@ -574,7 +542,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     message: string,
     extra?: { readonly retryAfterMs?: number | null; readonly model?: string | null; readonly stopReason?: string | null },
   ): void {
-    if (this.verifyingCheck?.(session.ctx.assignmentId) === true) return
     const event: WorkerAsyncEvent = {
       ticketId: session.ctx.ticketId,
       assignmentId: session.ctx.assignmentId,
@@ -1564,13 +1531,13 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       if (sameOwner) {
         try { process.kill(-pgid, 'SIGTERM') } catch {}
         const deadline = Date.now() + this.stopGraceMs
-        while (Date.now() < deadline && isPgidAlive(pgid)) {
+        while (Date.now() < deadline && isProcessGroupAlive(pgid)) {
           await sleep(25)
         }
-        if (isPgidAlive(pgid)) {
+        if (isProcessGroupAlive(pgid)) {
           try { process.kill(-pgid, 'SIGKILL') } catch {}
           const killDeadline = Date.now() + 300
-          while (Date.now() < killDeadline && isPgidAlive(pgid)) {
+          while (Date.now() < killDeadline && isProcessGroupAlive(pgid)) {
             await sleep(20)
           }
         }
@@ -1609,19 +1576,19 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const session = this.sessions.get(handle.assignmentId)
     if (session && (session.pgid !== pgid
         || session.ctx.generation !== handle.generation || session.sessionId !== handle.hostSessionId)) {
-      if (session.pgid && session.pgid > 1 && Number.isSafeInteger(session.pgid) && isPgidAlive(session.pgid)) {
-        return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(session.pgid) }
+      if (session.pgid && session.pgid > 1 && Number.isSafeInteger(session.pgid) && isProcessGroupAlive(session.pgid)) {
+        return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listProcessGroupPids(session.pgid) }
       }
-      if (pgid && pgid > 1 && Number.isSafeInteger(pgid) && isPgidAlive(pgid)) {
-        return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(pgid) }
+      if (pgid && pgid > 1 && Number.isSafeInteger(pgid) && isProcessGroupAlive(pgid)) {
+        return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listProcessGroupPids(pgid) }
       }
       return { quiescent: false, unknown: true, conflict: true, reason: 'AGY 执行进程组或会话归属不符' }
     }
     if (!pgid || pgid <= 1 || !Number.isSafeInteger(pgid)) {
       return { quiescent: false, unknown: true, reason: '缺少有效的 AGY 执行进程组' }
     }
-    if (isPgidAlive(pgid)) {
-      return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listPgidPids(pgid) }
+    if (isProcessGroupAlive(pgid)) {
+      return { quiescent: false, reason: '进程组仍存在未退出的子进程', remainingPids: listProcessGroupPids(pgid) }
     }
     try {
       const taggedRemaining = await findAssignmentProcessIdsAsync(handle.assignmentId)
@@ -1641,9 +1608,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     return this.inspectGroup(handle, false)
   }
 
-  async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
+  async confirmQuiescence(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState> {
     const session = this.sessions.get(handle.assignmentId)
-    if (session && this.verifyingCheck?.(handle.assignmentId) === true) {
+    if (session && options?.forVerification === true) {
       session.closingIntentionally = true
       if (!session.exited) {
         this.clearIdleTimer(session)
@@ -1655,7 +1622,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       const waitMs = session.exited ? Math.min(this.stopGraceMs, 1_000) : this.stopGraceMs
       const deadline = Date.now() + waitMs
       while (Date.now() < deadline) {
-        const pgidDone = !handle.pgid || handle.pgid <= 1 || !isPgidAlive(handle.pgid)
+        const pgidDone = !handle.pgid || handle.pgid <= 1 || !isProcessGroupAlive(handle.pgid)
         if (session.exited && pgidDone) break
         await sleep(25)
       }
