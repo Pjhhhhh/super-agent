@@ -12,7 +12,7 @@ import {
   type TokenUsageSummary,
 } from '../src/contracts.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
 

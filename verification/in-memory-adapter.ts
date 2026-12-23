@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import type {
   DeliveryAck, ExecutorCapabilities, HostWorkerAdapter, LaunchContext, QuiescenceState, RoleModel, WorkerHandle, WorkerInput,
-} from './contracts.ts'
+} from '../src/contracts.ts'
 
 export interface InMemorySession {
   readonly ctx: LaunchContext

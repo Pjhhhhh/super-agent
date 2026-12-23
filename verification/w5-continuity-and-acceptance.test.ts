@@ -576,14 +576,13 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
 
     try {
       mkdirSync(join(ws, 'sub-root'), { recursive: true })
-      const [tLong, tReviewWait, tMissed] = domain.submit({
+      const [tLong, tMissed] = domain.submit({
         opId: 'w18-sub',
         workspace: join(ws, 'sub-root'),
         channel: { surface: 'agy-app', clientSessionId: 'app-wd' },
         message: 'Watchdog 精准分类',
         tasks: [
           { key: 'long', title: '长跑进度单', instructions: '持续上报', mode: 'live_read', role: 'worker' },
-          { key: 'rev', title: '待复核单', instructions: '需复核', mode: 'live_read', role: 'worker', reviewRequired: true },
           { key: 'miss', title: '漏报单', instructions: '已完成但漏调 report', mode: 'live_read', role: 'worker' },
         ],
       })
@@ -598,13 +597,6 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
       })
 
       await domain.dispatchTick({ 'agy-cli': adapter })
-      const vRev = domain.get(tReviewWait.id)!
-      adapter.markExited(vRev.assignmentId!)
-      await domain.complete(tReviewWait.id, {
-        assignmentId: vRev.assignmentId!, generation: vRev.generation, requirementsVersion: 1,
-        accepted: true, summary: '本地产物已完等待复核',
-      }, adapter)
-      assert.equal(domain.get(tReviewWait.id)!.status, 'verifying')
 
       const vMiss = domain.get(tMissed.id)!
       adapter.markExited(vMiss.assignmentId!, {
@@ -630,7 +622,6 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
       clock.advanceMs(25_000)
       const report = await watchdog.inspectOnce()
 
-      assert.ok(report.exemptedNormalWait?.includes(tReviewWait.id), 'pending_review 必须被 Watchdog 豁免')
       assert.equal(domain.get(tLong.id)!.status, 'running', '持续更新 checkpoint 的长任务不应被误杀')
       assert.equal(domain.get(tMissed.id)!.status, 'completed', '漏报有完整结果时应走 verifyMissedResult 自动收尾')
 
@@ -640,9 +631,6 @@ test('W5-18 Watchdog 区分正常等待与真实故障：豁免 parent_join/pend
       assert.equal(domain.store.listLeases().some(l => l.ticketId === tUnkReal.id), true, '失联且不能证停前必须保留写租约')
       assert.ok(diagPools.includes('agy-cli'), '来自 agy-app 的诊断必须在 agy-cli 池执行')
       assert.equal(diagPools.includes('agy-app' as PoolKey), false)
-
-      const indExplain = await new IndependentWatchdog(paths, { now: clock.nowMs }).explainTicket(tReviewWait.id)
-      assert.equal(indExplain.signal, 'pending_review')
 
       const wsCap = join(dir, 'ws-cap')
       mkdirSync(wsCap, { recursive: true })

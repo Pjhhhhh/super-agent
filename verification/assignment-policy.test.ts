@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import test, { type TestContext } from 'node:test'
 import type { TaskInput, TicketView } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 
 const task = (title: string, mode: TaskInput['mode'] = 'write', extra: Partial<TaskInput> = {}): TaskInput =>
   ({ title, instructions:title, role:'worker', mode, ...extra })

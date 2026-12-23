@@ -1720,7 +1720,6 @@ const PANEL_SCRIPT = String.raw`
     if (isAmbiguous) return '多义路由';
     if (item.kind === 'approval') return '待审批';
     if (item.kind === 'question') return '待答复';
-    if (item.kind === 'takeover_review_conflict') return '待确认改派';
     return String(item.kind || '待确认');
   }
 
@@ -1748,12 +1747,6 @@ const PANEL_SCRIPT = String.raw`
     reply.addEventListener('input', function () {
       state.attentionDrafts[item.id] = reply.value;
     });
-    if (item.kind === 'takeover_review_conflict') {
-      return h('div', { className: 'row' },
-        button('授权改派到新体系', 'allow', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'reassign' }); }, { className: 'compact primary', disabled: busy }),
-        button('保留原体系复核', 'reply', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: true, decision: 'keep_original' }); }, { className: 'compact', disabled: busy }),
-        button('暂保持暂停', 'deny', function () { mutate('sa_resolve_attention', { attentionId: item.id, allow: false, decision: 'keep_paused' }); }, { className: 'compact danger', disabled: busy }));
-    }
     if (isAmbiguous) {
       const candidates = Array.isArray(item.ambiguousCandidates) && item.ambiguousCandidates.length > 0
         ? item.ambiguousCandidates
@@ -2049,9 +2042,6 @@ const PANEL_SCRIPT = String.raw`
     }
     if (ticket.deliveryStage && ticket.deliveryStage !== 'working') {
       box.append(h('div', { className: 'ticket-meta', 'data-role': 'delivery-stage', text: '交付阶段: ' + ticket.deliveryStage }));
-    }
-    if (ticket.reviewStatus && ticket.reviewStatus !== 'not_required') {
-      box.append(h('div', { className: 'ticket-meta', 'data-role': 'review-status', text: '复核状态: ' + ticket.reviewStatus }));
     }
     if (ticket.verification && ticket.verification.missing && ticket.verification.missing.length) {
       box.append(h('div', { className: 'ticket-meta', 'data-role': 'verification-missing', text: '验收缺口: ' + ticket.verification.missing.join('; ') }));

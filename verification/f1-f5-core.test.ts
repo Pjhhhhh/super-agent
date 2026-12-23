@@ -21,7 +21,7 @@ import {
 } from '../src/contracts.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { codexInboxDisplay, formatInboxReceiptLines } from '../src/inbox.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { ensureIsolatedAgyGeminiDir, ensurePaths, resolvePaths } from '../src/paths.ts'
 import { buildResidentRouterPrompt, isRouterPermissionAllowed, type PersistedRouterTriggerDoc } from '../src/resident-router.ts'
 import { defaultSettingsPath } from '../src/settings.ts'

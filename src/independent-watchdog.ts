@@ -69,7 +69,6 @@ interface Observation {
   version: number
   workerVersion: number | null
   waitingChildren?: number
-  waitingReview?: number
 }
 
 function explain(row: Observation, ageMs: number | null, repeated: boolean, inWakeGrace: boolean, hardTimeoutMs = DEFAULT_HARD_TIMEOUT_MS) {
@@ -86,7 +85,6 @@ function explain(row: Observation, ageMs: number | null, repeated: boolean, inWa
   }
 
   if (row.status === 'verifying') {
-    if (row.waitingReview) return { signal: 'pending_review', reason: '本地已验收，正常等待 Reviewer 复核结论' }
     if (row.waitingChildren) return { signal: 'waiting_children', reason: '主单本地已验收，正常等待子工单完成汇聚' }
   }
   if (inWakeGrace) return { signal: 'wake_grace', reason: '系统刚唤醒，宽限期内暂缓判断停滞' }
@@ -150,8 +148,7 @@ function readSnapshot(
         t.status, t.updated_at AS updatedAt, t.checkpoint_at AS checkpointAt, h.started_at AS startedAt,
         t.requirements_version AS version, h.requirements_version AS workerVersion,
         t.wait_reason LIKE '宿主限流退避:%' AS rateLimited,
-        EXISTS (SELECT 1 FROM sa_aggregate p WHERE p.kind='parent_join' AND p.id=t.id) AS waitingChildren,
-        EXISTS (SELECT 1 FROM sa_aggregate r WHERE r.kind='pending_review' AND r.id=t.id) AS waitingReview
+        EXISTS (SELECT 1 FROM sa_aggregate p WHERE p.kind='parent_join' AND p.id=t.id) AS waitingChildren
       FROM sa_ticket_index t
       LEFT JOIN sa_worker_handle h ON h.assignment_id = t.active_assignment_id
         AND h.ticket_id = t.id AND h.generation = t.active_generation

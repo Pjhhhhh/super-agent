@@ -6,13 +6,12 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
-import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
 import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, NO_WORKSPACE_SCOPE } from '../src/contracts.ts'
 import { getDeliveryAudit } from '../src/delivery-audit.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { IndependentWatchdog } from '../src/independent-watchdog.ts'
 import { resolvePaths } from '../src/paths.ts'
 
@@ -508,80 +507,6 @@ test('W3：agy-cli prompt 超时无法证实静默时保留租约并待核对', 
   assert.match(after.waitReason ?? '', /超时/)
   assert.equal(c.domain.store.listLeases().some(lease => lease.assignmentId === after.assignmentId), true)
   assert.notEqual(after.status, 'completed')
-})
-
-test('W3：agy-app 能力未知时拒绝追加，只读由 Coordinator 安全重排且未静默不放租约', async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-w3-app-')))
-  const ws = join(root, 'repo')
-  mkdirSync(ws)
-  const paths = resolvePaths({ homeDir: join(root, 'home') })
-  let runState = 'RUN_STATE_RUNNING'
-  const adapter = new AgyAppAdapter({
-    endpoint: { address: '127.0.0.1:9', csrfToken: 'csrf' },
-    quiescencePollMs: 20,
-    quiescenceTimeoutMs: 40,
-    autoArchive: false,
-    fetchImpl: async (input, init) => {
-      const url = String(input)
-      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-      if (url.endsWith('/CreateConversation')) {
-        return new Response(JSON.stringify({ conversation: { id: 'conv-w3', state: { runState } } }), { status: 200 })
-      }
-      if (url.endsWith('/GetConversation')) {
-        return new Response(JSON.stringify({ id: body.conversationId, state: { runState } }), { status: 200 })
-      }
-      if (url.endsWith('/UpdateConversation')) {
-        return new Response(JSON.stringify({ id: body.conversationId, annotations: body.annotations }), { status: 200 })
-      }
-      return new Response('{}', { status: 404 })
-    },
-  })
-  const c = new CoordinatorServer({
-    paths, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS,
-    adapters: { 'agy-app': adapter }, watchdogIntervalMs: null,
-  })
-  await c.start()
-  t.after(() => c.stop())
-  const [readTicket] = c.domain.submit({
-    opId: 'w3-app-read', workspace: ws,
-    channel: { surface: 'agy-app', clientSessionId: 's-w3-app' },
-    message: 'desktop follow', tasks: [{ title: 't', instructions: 'read', mode: 'live_read', role: 'reviewer' }],
-  })
-  c.domain.start(readTicket!.id, { hostSessionId: 'conv-w3', adapter: 'agy-app' })
-  const reading = c.domain.get(readTicket!.id)!
-  assert.equal(reading.status, 'running')
-  c.domain.follow({ opId: 'w3-follow-read', id: readTicket!.id, text: '追加一句' })
-  await c.runDispatchTick()
-  const requeued = c.domain.get(readTicket!.id)!
-  assert.equal(requeued.status, 'pause_requested')
-  assert.equal(requeued.stopTarget, 'queued')
-  assert.match(requeued.waitReason ?? '', /退出后台执行池/)
-  assert.equal(adapter.stopRequestSent(reading.assignmentId!), true)
-  assert.equal(c.domain.store.listLeases().some(lease => lease.assignmentId === reading.assignmentId), true)
-  runState = 'RUN_STATE_IDLE'
-  await c.runDispatchTick()
-  assert.equal(c.domain.get(readTicket!.id)?.status, 'queued')
-  assert.equal(c.domain.store.listLeases().some(lease => lease.assignmentId === reading.assignmentId), false)
-
-  runState = 'RUN_STATE_RUNNING'
-  const writeRoot = join(root, 'write-repo')
-  mkdirSync(writeRoot)
-  const [writeTicket] = c.domain.submit({
-    opId: 'w3-app-write', workspace: writeRoot,
-    channel: { surface: 'agy-app', clientSessionId: 's-w3-write' },
-    message: 'desktop write follow',
-    tasks: [{ title: 'w', instructions: 'edit', mode: 'write', role: 'worker' }],
-  })
-  c.domain.start(writeTicket!.id, { hostSessionId: 'conv-w3-write', adapter: 'agy-app' })
-  const writing = c.domain.get(writeTicket!.id)!
-  assert.equal(writing.status, 'running')
-  c.domain.follow({ opId: 'w3-follow-write', id: writeTicket!.id, text: '改验收标准' })
-  await c.runDispatchTick()
-  const held = c.domain.get(writeTicket!.id)!
-  assert.equal(held.status, 'needs_reconcile')
-  assert.match(held.waitReason ?? '', /退出后台执行池|未证实/)
-  assert.equal(c.domain.store.listLeases(writeRoot).length, 1)
-  assert.equal(adapter.stopRequestSent(writing.assignmentId!), false)
 })
 
 test('W3：旧 assignment 与 generation 的异步回调不改变新代次', async t => {

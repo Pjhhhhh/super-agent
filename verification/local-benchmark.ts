@@ -4,7 +4,7 @@ import { performance } from 'node:perf_hooks'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { Domain } from '../src/domain.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { OutboxRelay } from '../src/outbox-relay.ts'
 
 const strategies = ['subscribed', 'without_direct', 'single_neutral', 'single_prefer_delegation'] as const

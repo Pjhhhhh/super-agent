@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
-import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
 import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import { readCodexRolloutUsage, resolveCodexRolloutPath } from '../src/adapters/codex-transcript.ts'
@@ -15,7 +14,7 @@ import { buildCodexHostGuardProfile } from '../src/adapters/seatbelt.ts'
 import { computeEffectiveTokens, DEFAULT_AUTO_ROUTE_POLICY, DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { OutboxRelay } from '../src/outbox-relay.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { SourcePoller, type SourcePollComment } from '../src/source-poller.ts'
@@ -143,52 +142,41 @@ test('P1. sa_status/sa_worker_progress/sa_worker_report 省略 instructions 且 
   })
 })
 
-test('P2. Watchdog.inspectOnce 对运行中 agy-app Worker 走 probeQuiescenceOnce 并发探测而不触发 15s 轮询', async () => {
+test('P2. Watchdog.inspectOnce 对运行中 agy-cli Worker 走 probeQuiescenceOnce 并发探测而不触发 15s 轮询', async () => {
   await withTempDir(async dir => {
-    let getConversationCalls = 0
-    let convSeq = 0
-    const mockLs = createServer((req, res) => {
-      if (req.url?.includes('CreateConversation')) {
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ conversation: { id: `conv-p2-${++convSeq}` } }))
-        return
-      }
-      if (req.url?.includes('GetConversation')) {
-        getConversationCalls++
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ state: { runState: 'RUN_STATE_RUNNING' } }))
-        return
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({}))
-    })
-    await new Promise<void>(resolve => mockLs.listen(0, '127.0.0.1', () => resolve()))
-    const port = (mockLs.address() as { port: number }).port
-
+    let probeCalls = 0
+    let confirmCalls = 0
     const homeDir = join(dir, 'home')
     const repo = join(dir, 'repo')
     mkdirSync(homeDir, { recursive: true })
     mkdirSync(repo, { recursive: true })
     const paths = resolvePaths({ homeDir })
-    const agyAdapter = new AgyAppAdapter({
-      paths,
-      endpoint: { address: `127.0.0.1:${port}`, csrfToken: 'test-csrf' },
-      quiescencePollMs: 50,
-      quiescenceTimeoutMs: 5_000,
-      autoArchive: false,
-    })
+    const agyAdapter = {
+      adapter: 'agy-cli' as const,
+      startAssignment: async () => { throw new Error('unused') },
+      deliverInput: async () => ({ attemptId: 'noop', accepted: false }),
+      requestStop: async () => {},
+      probeQuiescenceOnce: async () => {
+        probeCalls++
+        return { quiescent: false as const }
+      },
+      confirmQuiescence: async () => {
+        confirmCalls++
+        return { quiescent: false as const }
+      },
+    }
     const settings: HostRoutingSettings = {
       ...DEFAULT_HOST_ROUTING_SETTINGS,
       pools: {
         ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
-        'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], adapter: 'agy-app', maxWorkers: 8 },
+        'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], adapter: 'agy-cli', maxWorkers: 8 },
       },
     }
     const coordinator = new CoordinatorServer({
       paths,
       port: 0,
       settings,
-      adapters: { 'agy-app': agyAdapter },
+      adapters: { 'agy-cli': agyAdapter },
       watchdogIntervalMs: null,
     })
     await coordinator.start()
@@ -199,10 +187,10 @@ test('P2. Watchdog.inspectOnce 对运行中 agy-app Worker 走 probeQuiescenceOn
           opId: `p2-sub-${i}`,
           workspace: repo,
           message: `task ${i}`,
-          channel: { surface: 'agy-app', clientSessionId: `tab-${i}` },
+          channel: { surface: 'agy-cli', clientSessionId: `tab-${i}` },
           tasks: [{ title: `T-${i}`, instructions: 'run', mode: 'live_read', role: 'worker' }],
         })
-        coordinator.domain.start(tk!.id, { hostSessionId: `conv-p2-${i}`, adapter: 'agy-app' })
+        coordinator.domain.start(tk!.id, { hostSessionId: `conv-p2-${i}`, adapter: 'agy-cli' })
       }
 
       const t0 = Date.now()
@@ -210,11 +198,11 @@ test('P2. Watchdog.inspectOnce 对运行中 agy-app Worker 走 probeQuiescenceOn
       const elapsedMs = Date.now() - t0
       assert.equal(report.inspectedCount, 3)
       assert.equal(report.reconciled.length, 0)
-      assert.equal(getConversationCalls, 3, '3 个运行中 Worker 每轮 inspectOnce 应仅发 3 次 GetConversation')
+      assert.equal(probeCalls, 3, '3 个运行中 Worker 每轮 inspectOnce 应仅调用 3 次 probeQuiescenceOnce')
+      assert.equal(confirmCalls, 0, 'inspectOnce 不得阻塞进入 confirmQuiescence 轮询')
       assert.ok(elapsedMs < 2000, `inspectOnce 不得阻塞进入 5s/15s confirmQuiescence 轮询 (实际 ${elapsedMs}ms)`)
     } finally {
       await coordinator.stop()
-      await new Promise<void>(resolve => mockLs.close(() => resolve()))
     }
   })
 })
@@ -801,69 +789,6 @@ test('P7. 事件驱动与 Thread 订阅直通：Fast Path 绕过 Router、sa_sub
     } finally {
       await coordinator.stop()
     }
-  })
-})
-
-test('P8. AgyAppAdapter.hasPendingBackgroundTask 结构化过滤源码正则字面量并准确识别合法后台任务', async () => {
-  await withTempDir(async dir => {
-    const brainDir = join(dir, 'brain')
-    const convId = 'conv-p8-1'
-    const logsDir = join(brainDir, convId, '.system_generated', 'logs')
-    mkdirSync(logsDir, { recursive: true })
-
-    const transcriptPath = join(logsDir, 'transcript.jsonl')
-    writeFileSync(transcriptPath, [
-      JSON.stringify({
-        step_index: 1,
-        source: 'MODEL',
-        type: 'PLANNER_RESPONSE',
-        content: 'const BACKGROUND_TASK_START_PATTERN = /Tool is running as a background task with task id: ([^\\s\\\\"]+)/',
-      }),
-      JSON.stringify({
-        step_index: 2,
-        source: 'SYSTEM',
-        type: 'GENERIC',
-        content: 'Read file: const re = /Tool is running as a background task with task id: (([^/',
-      }),
-    ].join('\n') + '\n')
-
-    const adapter = new AgyAppAdapter({
-      transcriptBrainDir: brainDir,
-      fetchImpl: async () => new Response(JSON.stringify({ state: { runState: 'RUN_STATE_IDLE' } }), { status: 200 }),
-      endpoint: { address: 'http://127.0.0.1:59999', csrfToken: 'test-csrf' },
-    })
-
-    assert.equal(adapter.hasPendingBackgroundTask(convId), null, '不得误匹配正则字面量源码')
-    const q1 = await adapter.probeQuiescenceOnce({
-      adapter: 'agy-app',
-      assignmentId: 'a-p8-1',
-      generation: 1,
-      hostSessionId: convId,
-    })
-    assert.equal(q1.quiescent, true)
-
-    appendFileSync(transcriptPath, JSON.stringify({
-      step_index: 3,
-      source: 'SYSTEM',
-      type: 'GENERIC',
-      content: 'Tool is running as a background task with task id: bg-task-123456',
-    }) + '\n')
-    assert.equal(adapter.hasPendingBackgroundTask(convId), 'bg-task-123456')
-    const q2 = await adapter.probeQuiescenceOnce({
-      adapter: 'agy-app',
-      assignmentId: 'a-p8-1',
-      generation: 1,
-      hostSessionId: convId,
-    })
-    assert.equal(q2.quiescent, false)
-
-    appendFileSync(transcriptPath, JSON.stringify({
-      step_index: 4,
-      source: 'SYSTEM',
-      type: 'GENERIC',
-      content: 'Task id "bg-task-123456" finished with result: ok',
-    }) + '\n')
-    assert.equal(adapter.hasPendingBackgroundTask(convId), null)
   })
 })
 

@@ -4,7 +4,6 @@ import { chmodSync, realpathSync, existsSync, mkdirSync, readdirSync, readFileSy
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve as resolvePath } from 'node:path'
-import { AgyAppAdapter } from './adapters/agy-app.ts'
 import { AgyCliAdapter, type AgyCliAsyncError } from './adapters/agy-cli.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest, type CodexApprovalBridgeDecision } from './adapters/codex-app-server.ts'
@@ -29,8 +28,6 @@ import {
   parseGitDeliveryMode,
   parseOptionalReasoningEffort,
   parsePoolKey,
-  parseReviewVerdict,
-  parseTakeoverReviewConflictDecision,
   parseTokenUsage,
   POOL_KEYS,
   resolveEffectiveExecutionPool,
@@ -51,7 +48,6 @@ import {
   type PoolKey,
   type RateLimitEvidenceProvider,
   type ReasoningEffort,
-  type ReviewReportPayload,
   type RouterSessionView,
   type TaskInput,
   type TicketStatus,
@@ -102,7 +98,6 @@ import {
   type TurnEnvelope,
 } from './resident-router.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
-import { buildWorkbenchSystemTurn, takeOverWorkbenchForeground, type ProjectMapping, type WorkbenchIdentity } from './foreground-workbench.ts'
 import {
   aggregateWatchdogTokenUsage,
   createWatchdogSemanticDiagnoseHook,
@@ -209,7 +204,7 @@ const ROUTER_TOOLS = [
   decisionMemoryTool,
   {
     name: 'sa_submit',
-    description: '向 Coordinator 提交新工单并按来源入口分池拆单。指定单项复核时沿用 reviewRequired: true',
+    description: '向 Coordinator 提交新工单并按来源入口分池拆单。',
     annotations: { destructiveHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -272,8 +267,6 @@ const ROUTER_TOOLS = [
                 enum: ['local_only', 'push_pr', 'auto_merge_authorized'],
                 description: 'Git 交付策略',
               },
-              reviewRequired: { type: 'boolean', description: '是否在本地验收后绑定当前版本人工/独立复核' },
-              reviewTargetTicketId: { type: 'string', description: '单项复核工单指向的目标工单 ID' },
               threads: {
                 type: 'array',
                 items: { type: 'string' },
@@ -371,8 +364,6 @@ const ROUTER_TOOLS = [
         workspace: { type: 'string' },
         gitDeliveryMode: { type: 'string', enum: ['local_only', 'push_pr', 'auto_merge_authorized'] },
         isolateWorktree: { type: 'boolean' },
-        reviewRequired: { type: 'boolean' },
-        reviewTargetTicketId: { type: 'string' },
         targetPool: { type: 'string', enum: ['agy-cli', 'codex-cli'] },
         priority: { type: 'integer' },
         budgetTokens: { type: 'integer', minimum: 1 },
@@ -448,7 +439,6 @@ const ROUTER_TOOLS = [
         allow: { type: 'boolean' },
         defer: { type: 'boolean', description: '仅用于多义事件：暂缓处理并保留待办' },
         scope: { type: 'string', enum: ['once'] },
-        decision: { type: 'string', enum: ['reassign', 'keep_original', 'keep_paused'] },
         targetTicketId: { type: 'string', description: '多义事件路由时显式指定接手工单编号' },
         reply: { type: 'string' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
@@ -567,17 +557,6 @@ const WORKER_TOOLS = [
         turnId: { type: 'string' },
         evidence: {},
         tokenUsage: { type: 'object' },
-        reviewVerdict: {
-          type: 'object',
-          required: ['verdict', 'targetTicketId'],
-          properties: {
-            verdict: { type: 'string', enum: ['approved', 'changes_requested', 'rejected', 'inconclusive'] },
-            targetTicketId: { type: 'string' },
-            targetRequirementsVersion: { type: 'integer', minimum: 1 },
-            targetArtifactDigest: { type: 'string' },
-            summary: { type: 'string' },
-          },
-        },
       },
     },
   },
@@ -771,8 +750,6 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     ...(ticket.parentTicketId !== undefined ? { parentTicketId: ticket.parentTicketId } : {}),
     ...(ticket.childTicketIds !== undefined ? { childTicketIds: ticket.childTicketIds } : {}),
     ...(ticket.deliveryStage !== undefined ? { deliveryStage: ticket.deliveryStage } : {}),
-    ...(ticket.reviewRequired ? { reviewRequired: true } : {}),
-    ...(ticket.reviewStatus && ticket.reviewStatus !== 'not_required' ? { reviewStatus: ticket.reviewStatus } : {}),
     ...(ticket.childBlockers?.length ? { childBlockers: ticket.childBlockers } : {}),
     ...(ticket.verification ? { verification: ticket.verification } : {}),
     ...(ticket.stopState && ticket.stopState !== 'none' ? { stopState: ticket.stopState } : {}),
@@ -800,9 +777,9 @@ function compactOutboxForRouter(items: readonly OutboxRecord[], limit = 6) {
 }
 
 function assertNoRemovedReviewModeFields(obj: Record<string, unknown>): void {
-  for (const field of ['autoReview', 'reviewerCount', 'maxReworkRounds'] as const) {
+  for (const field of ['autoReview', 'reviewerCount', 'maxReworkRounds', 'reviewRequired', 'reviewTargetTicketId'] as const) {
     if (Object.prototype.hasOwnProperty.call(obj, field) && obj[field] !== undefined) {
-      throw new Error(`参数 ${field} 已移除：Super Agent 不再提供内置双审或多人审查模式`)
+      throw new Error(`参数 ${field} 已移除：Super Agent 不再提供内置复核或双审状态机`)
     }
   }
 }
@@ -828,20 +805,9 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
     const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
     const reasoningEffort = parseOptionalEffort(obj.reasoningEffort)
     const account = typeof obj.account === 'string' && obj.account.trim() ? obj.account.trim() : undefined
-    const reviewTargetTicketIdRaw = obj.reviewTargetTicketId
-    let reviewTargetTicketId: string | undefined
-    if (reviewTargetTicketIdRaw !== undefined && reviewTargetTicketIdRaw !== null) {
-      if (typeof reviewTargetTicketIdRaw !== 'string' || !/^T-\d+$/i.test(reviewTargetTicketIdRaw.trim())) {
-        throw new Error('reviewTargetTicketId 必须为合法工单编号')
-      }
-      reviewTargetTicketId = reviewTargetTicketIdRaw.trim().toUpperCase()
-    }
     assertNoRemovedReviewModeFields(obj)
     if (obj.allowSubagents !== undefined && typeof obj.allowSubagents !== 'boolean') {
       throw new Error('allowSubagents 必须为布尔值')
-    }
-    if (obj.reviewRequired !== undefined && typeof obj.reviewRequired !== 'boolean') {
-      throw new Error('reviewRequired 必须为布尔值')
     }
     return {
       ...(typeof obj.key === 'string' ? { key: obj.key } : {}),
@@ -864,8 +830,6 @@ function parseTaskInputs(rawTasks: unknown): TaskInput[] {
       ...(typeof obj.modelLocked === 'boolean' ? { modelLocked: obj.modelLocked } : {}),
       ...(account !== undefined ? { account } : {}),
       ...(obj.allowSubagents === true ? { allowSubagents: true } : {}),
-      ...(obj.reviewRequired !== undefined ? { reviewRequired: obj.reviewRequired } : {}),
-      ...(reviewTargetTicketId !== undefined ? { reviewTargetTicketId } : {}),
     }
   })
 }
@@ -885,8 +849,6 @@ export class CoordinatorServer {
   readonly authToken: string
   readonly adminToken: string
   private readonly adapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
-  private readonly manageLegacyAgyAppDrain: boolean
-  private readonly legacyUsageCb?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
   private readonly coalesceMs: number
   private readonly allowOrigins: ReadonlySet<string>
   private readonly panelHtmlProvider: () => string
@@ -932,15 +894,12 @@ export class CoordinatorServer {
     this.adminToken = loadOrCreateAdminToken(this.paths.adminTokenPath, this.authToken)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath(this.paths.homeDir))
     if (options.adapters !== undefined) {
-      this.manageLegacyAgyAppDrain = false
       this.adapters = { ...options.adapters }
     } else {
       const recordUsage = (assignmentId: string, generation: number, usage: TokenUsageSummary) => {
         const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
         if (updated) this.notifyChange('worker.usage', updated)
       }
-      this.manageLegacyAgyAppDrain = true
-      this.legacyUsageCb = recordUsage
       this.ownedCodexAdapter = new CodexAppServerAdapter({
         superAgentHome: this.paths.homeDir,
         codexSocketPath: this.paths.codexSockPath,
@@ -1214,7 +1173,6 @@ export class CoordinatorServer {
       } : {}),
       ...options.watchdogOptions,
     })
-    this.syncLegacyAgyAppDrainAdapter()
     const notificationsEnabled = options.notificationsEnabled !== undefined
       ? options.notificationsEnabled
       : (options.desktopNotifier !== undefined ? true : this.requestedPort !== 0)
@@ -1395,21 +1353,6 @@ export class CoordinatorServer {
     for (const s of this.sessions.values()) sse += s.sseClients.size
     return this.eventStream.clientCount + sse
   }
-
-  hasLegacyAgyAppDrainChannel(): boolean {
-    return Boolean(this.adapters['agy-app'])
-  }
-
-  syncLegacyAgyAppDrainAdapter(): void {
-    if (!this.manageLegacyAgyAppDrain) return
-    if (this.domain.hasInFlightLegacyAgyAppExecutions()) {
-      if (!this.adapters['agy-app']) {
-        this.adapters['agy-app'] = new AgyAppAdapter({ paths: this.paths, onTokenUsage: this.legacyUsageCb })
-      }
-      return
-    }
-    delete this.adapters['agy-app']
-  }
   get port(): number { return this.boundPort }
   get mcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp` }
   get workerMcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp/worker` }
@@ -1525,7 +1468,7 @@ export class CoordinatorServer {
     ticket?: TicketSummaryView,
   ): void {
     const dedupeKey = `attention:${record.id}`
-    const kindLabel = record.kind === 'approval' ? '待审批' : record.kind === 'takeover_review_conflict' ? '待确认改派' : '待答复'
+    const kindLabel = record.kind === 'approval' ? '待审批' : '待答复'
     const subtitle = `${truncateText(ticket?.title || record.ticketId, 52)} · ${kindLabel}`
     const body = sanitizeCompactSummary(record.prompt, 120) || '需要你的确认'
     this.notifyOnce(dedupeKey, 'Super Agent 需要你决定', subtitle, body)
@@ -1583,7 +1526,7 @@ export class CoordinatorServer {
       })
     }
     if (
-      (adapter instanceof AgyCliAdapter || adapter instanceof AgyAppAdapter || adapter instanceof CodexAppServerAdapter)
+      (adapter instanceof AgyCliAdapter || adapter instanceof CodexAppServerAdapter)
       && !adapter.hasExplicitTokenUsageCallback()
     ) {
       adapter.setTokenUsageCallback((assignmentId, generation, usage) => {
@@ -2007,11 +1950,9 @@ export class CoordinatorServer {
       this.syncWorkerSessionsMirror()
       await this.eventStream.start()
       this.stopped = false
-      this.syncLegacyAgyAppDrainAdapter()
       await this.domain.reconcileStartup(this.adapters)
       this.residentRouter.reconcileStartup()
       this.reconcileStaleActiveRouterSessions({ startup: true })
-      this.syncLegacyAgyAppDrainAdapter()
       if (this.domain.store.listTicketIndices({status:'queued'}).length || this.domain.hasPendingReconcileWork()) this.scheduleDispatch()
       for (const item of this.domain.store.listPendingAttentions()) {
         if (this.domain.store.getDoc('native_request',item.id)) this.domain.expireAttention(item.id)
@@ -2228,8 +2169,7 @@ export class CoordinatorServer {
   private async scheduleControls() {
     const dispatched = this.domain.dispatchStops(this.adapters).then(summary => {
       if (!this.stopped) {
-        this.syncLegacyAgyAppDrainAdapter()
-        if (summary.stopped.length || summary.errors.length) this.notifyChange('dispatch.tick', summary)
+          if (summary.stopped.length || summary.errors.length) this.notifyChange('dispatch.tick', summary)
         if (summary.stopped.some(id => this.domain.get(id)?.status === 'queued')) {
           void this.scheduleDispatch()
         }
@@ -2313,7 +2253,6 @@ export class CoordinatorServer {
       errors: [...poolResults.flatMap(r => r.errors), ...deliveries.errors, ...controls.errors],
     }
     if (!this.stopped) {
-      this.syncLegacyAgyAppDrainAdapter()
       this.drainOutbox()
       if (summary.delivered.length || summary.stopped.length || summary.errors.length) {
         this.notifyChange('dispatch.tick', summary)
@@ -2338,8 +2277,7 @@ export class CoordinatorServer {
       return this.domain.needsReconcile(id, '执行轮验收异常 ' + String(error), assignmentId, generation)
     }).then(view => {
       if (!this.stopped && view) {
-        this.syncLegacyAgyAppDrainAdapter()
-        this.drainOutbox()
+          this.drainOutbox()
         this.notifyChange('worker.report', view)
         this.notifyTerminalDesktop(view)
         if (view.status !== 'verifying' || this.domain.listReadyWaitingParents().length > 0 || this.domain.hasPendingReconcileWork()) void this.scheduleDispatch()
@@ -2407,8 +2345,7 @@ export class CoordinatorServer {
       await this.checkPendingResults()
       const report = await this.watchdog.inspectOnce()
       if (!this.stopped) {
-        this.syncLegacyAgyAppDrainAdapter()
-        this.drainOutbox()
+          this.drainOutbox()
         if (report.autoRecovered?.length) {
           void this.scheduleDispatch()
         }
@@ -2731,7 +2668,6 @@ export class CoordinatorServer {
         },
       })
       const dispatch = await this.scheduleControls()
-      this.syncLegacyAgyAppDrainAdapter()
       const ticket = this.domain.get(controlled.id) ?? controlled
       this.notifyChange('ticket.controlled', { ticket, dispatch })
       const audit = this.domain.getReconcileAudit(ticket.id).at(-1) ?? null
@@ -3202,7 +3138,7 @@ export class CoordinatorServer {
       if (!isActive && !isRecentMissing) continue
       if (!ticket.activeAssignmentId) continue
       const handle = this.domain.store.getWorkerHandle(ticket.activeAssignmentId)
-      if (!handle || (handle.adapter !== 'agy-app' && handle.adapter !== 'agy-cli')) continue
+      if (!handle || handle.adapter !== 'agy-cli') continue
       if (!isActive && handle.tokenUsage !== null) continue
       const key = `worker:${handle.assignmentId}:${handle.generation}`
       const prevAt = this.transcriptPollAt.get(key) ?? 0
@@ -3534,16 +3470,13 @@ export class CoordinatorServer {
     const settings = this.domain.getSettings()
     return EXECUTION_POOL_KEYS.map((poolKey: ExecutionPoolKey) => {
       const poolTickets = allTickets.filter(t => resolveEffectiveExecutionPool(t.poolKey) === poolKey)
-      const legacyDrainingCount = poolKey === 'agy-cli'
-        ? poolTickets.filter(t => t.poolKey === 'agy-app' && t.holdsSlot).length
-        : 0
       return {
         poolKey,
         maxWorkers: settings.pools[poolKey].maxWorkers,
         activeSlots: poolTickets.filter(t => t.holdsSlot).length,
         queuedCount: poolTickets.filter(t => t.status === 'queued').length,
         rateLimited: this.domain.isPoolRateLimited(poolKey),
-        legacyDrainingCount,
+        legacyDrainingCount: 0,
         quotaScope: 'local_slots_only' as const,
         tokenUsage: aggregateTokenUsage(poolTickets.map(t => t.tokenUsage)),
       }
@@ -3818,15 +3751,7 @@ export class CoordinatorServer {
         }
         const expected = body.foregroundRevision
         if (typeof expected !== 'number' || !Number.isSafeInteger(expected)) throw new Error('请指定前台版本')
-        const useWorkbench = body.workbenchIdentity && typeof body.workbenchIdentity === 'object'
-          && Array.isArray(body.projectMappings)
-        const change = useWorkbench
-          ? takeOverWorkbenchForeground(this.domain.store, body.projectMappings as readonly ProjectMapping[], {
-              ticketId: id,
-              identity: body.workbenchIdentity as WorkbenchIdentity,
-              expectedRevision: expected,
-            })
-          : this.domain.store.takeOverTicket(id, surface, workspace, clientSessionId, expected)
+        const change = this.domain.store.takeOverTicket(id, surface, workspace, clientSessionId, expected)
         this.outboxRelay.releaseTransferred(change.moved)
         this.drainOutbox()
         const ticketView = this.domain.get(id)
@@ -3835,14 +3760,6 @@ export class CoordinatorServer {
           id,
           foregroundRevision: change.revision,
           pending: change.moved.length,
-          ...(useWorkbench ? {
-            systemTurn: buildWorkbenchSystemTurn({
-              eventId: `takeover:${id}:${change.revision}`,
-              ticketId: id,
-              summary: ticketView?.summary ?? `前台已接管至 ${clientSessionId}`,
-              foregroundRevision: change.revision,
-            }),
-          } : {}),
         })
       }
 
@@ -3855,16 +3772,6 @@ export class CoordinatorServer {
         throw new Error('前台与工单范围不匹配')
       }
       this.checkForeground(id, { surface, clientSessionId }, body.foregroundRevision)
-      if (body.action === 'trial') {
-        const started = await this.domain.startTrial({
-          id, opId: String(body.opId ?? ''), channel: { surface, clientSessionId }, workspace,
-          reportRef: String(body.reportRef ?? ''), instructions: String(body.instructions ?? ''),
-          foregroundRevision: Number(body.foregroundRevision ?? 0), authorized: body.authorized === true,
-          ...(typeof body.preauthId === 'string' && body.preauthId.trim() ? { preauthId: body.preauthId.trim() } : {}),
-        })
-        await this.scheduleDispatch()
-        return sendJson(res, 200, compactTicketForRouter(started))
-      }
       if (body.action !== 'pause' && body.action !== 'cancel' && body.action !== 'resume') throw new Error('无效前台操作')
       const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId : randomUUID()
       const result = this.domain.control({ opId, id, action: body.action })
@@ -5193,17 +5100,7 @@ export class CoordinatorServer {
     if (name === 'sa_spawn_subtask') {
       const childModel = parseOptionalModel(args.model, 'model')
       const childEffort = parseOptionalEffort(args.reasoningEffort)
-      let reviewTargetTicketId: string | undefined
-      if (args.reviewTargetTicketId !== undefined && args.reviewTargetTicketId !== null) {
-        if (typeof args.reviewTargetTicketId !== 'string' || !/^T-\d+$/i.test(args.reviewTargetTicketId.trim())) {
-          throw new Error('reviewTargetTicketId 必须为合法工单编号')
-        }
-        reviewTargetTicketId = args.reviewTargetTicketId.trim().toUpperCase()
-      }
       assertNoRemovedReviewModeFields(args)
-      if (args.reviewRequired !== undefined && typeof args.reviewRequired !== 'boolean') {
-        throw new Error('reviewRequired 必须为布尔值')
-      }
       if (args.isolateWorktree !== undefined && typeof args.isolateWorktree !== 'boolean') {
         throw new Error('isolateWorktree 必须为布尔值')
       }
@@ -5224,8 +5121,6 @@ export class CoordinatorServer {
         ...(childModel !== undefined ? { model: childModel } : {}),
         ...(childEffort !== undefined ? { reasoningEffort: childEffort } : {}),
         ...(typeof args.modelLocked === 'boolean' ? { modelLocked: args.modelLocked } : {}),
-        ...(args.reviewRequired !== undefined ? { reviewRequired: args.reviewRequired } : {}),
-        ...(reviewTargetTicketId !== undefined ? { reviewTargetTicketId } : {}),
         ...(args.targetPool !== undefined ? { targetPool: parseExecutionPoolKey(args.targetPool, 'targetPool') } : {}),
       })
       void this.scheduleDispatch()
@@ -5368,7 +5263,6 @@ export class CoordinatorServer {
         controlled = this.domain.control({ opId, id: ticketId, action })
       }
       const dispatch = action === 'resume' ? await this.scheduleDispatch() : await this.scheduleControls()
-      this.syncLegacyAgyAppDrainAdapter()
       const ticket = this.domain.get(controlled.id) ?? controlled
       this.notifyChange('ticket.controlled', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)
@@ -5408,9 +5302,6 @@ export class CoordinatorServer {
       if (args.defer !== undefined && typeof args.defer !== 'boolean') {
         throw new Error('defer 必须为布尔值')
       }
-      const decision = args.decision !== undefined
-        ? parseTakeoverReviewConflictDecision(args.decision)
-        : undefined
       const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
       const targetTicketId = typeof args.targetTicketId === 'string' && args.targetTicketId.trim()
         ? args.targetTicketId.trim().toUpperCase()
@@ -5423,7 +5314,6 @@ export class CoordinatorServer {
         ...(typeof args.defer === 'boolean' ? { defer: args.defer } : {}),
         ...(args.scope === 'once' ? { scope: 'once' as const } : {}),
         ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
-        ...(decision !== undefined ? { decision } : {}),
         ...(targetTicketId !== undefined ? { targetTicketId } : {}),
         ...(holder ? { callerChannel: holder } : {}),
         ...(ambigCaller?.workspace !== undefined
@@ -5573,42 +5463,6 @@ export class CoordinatorServer {
             && !Number.isSafeInteger(args.requirementsVersion)) {
           throw new Error('请明确回报已处理的 requirementsVersion，不得推定最新版')
         }
-        let reviewVerdict: ReviewReportPayload | undefined
-        if (args.reviewVerdict !== undefined) {
-          if (typeof args.reviewVerdict !== 'object' || args.reviewVerdict === null || Array.isArray(args.reviewVerdict)) {
-            throw new Error('reviewVerdict 必须为对象')
-          }
-          const rv = args.reviewVerdict as Record<string, unknown>
-          const verdict = parseReviewVerdict(rv.verdict)
-          const rawTargetId = typeof rv.targetTicketId === 'string' ? rv.targetTicketId.trim().toUpperCase() : ''
-          if (!/^T-\d+$/.test(rawTargetId)) {
-            throw new Error('reviewVerdict.targetTicketId 必须为合法工单编号')
-          }
-          if (rv.targetRequirementsVersion !== undefined
-              && (typeof rv.targetRequirementsVersion !== 'number' || !Number.isSafeInteger(rv.targetRequirementsVersion) || rv.targetRequirementsVersion < 1)) {
-            throw new Error('reviewVerdict.targetRequirementsVersion 必须为正整数')
-          }
-          if (rv.targetArtifactDigest !== undefined && rv.targetArtifactDigest !== null
-              && (typeof rv.targetArtifactDigest !== 'string' || !rv.targetArtifactDigest.trim())) {
-            throw new Error('reviewVerdict.targetArtifactDigest 必须为非空字符串')
-          }
-          if (rv.summary !== undefined && typeof rv.summary !== 'string') {
-            throw new Error('reviewVerdict.summary 必须为字符串')
-          }
-          let artifactDigestField: { targetArtifactDigest?: string | null } = {}
-          if (typeof rv.targetArtifactDigest === 'string') {
-            artifactDigestField = { targetArtifactDigest: rv.targetArtifactDigest.trim() }
-          } else if (rv.targetArtifactDigest === null) {
-            artifactDigestField = { targetArtifactDigest: null }
-          }
-          reviewVerdict = {
-            verdict,
-            targetTicketId: rawTargetId,
-            ...(typeof rv.targetRequirementsVersion === 'number' ? { targetRequirementsVersion: rv.targetRequirementsVersion } : {}),
-            ...artifactDigestField,
-            ...(typeof rv.summary === 'string' ? { summary: rv.summary } : {}),
-          }
-        }
         const reportInput: ReportInput = {
           assignmentId: tokenRecord.assignmentId,
           generation: tokenRecord.generation,
@@ -5618,14 +5472,13 @@ export class CoordinatorServer {
           summary: String(args.summary ?? ''),
           accepted: args.accepted === true,
           ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
-          ...(reviewVerdict ? { reviewVerdict } : {}),
         }
         const prepared = this.domain.prepareVerification(tokenRecord.ticketId, reportInput)
         let view = prepared.view
         if (prepared.proceed && prepared.handle) {
           const verifying = this.verifyResult(tokenRecord.ticketId, tokenRecord.assignmentId, tokenRecord.generation, 'verifying',
             () => this.domain.finishVerification(prepared, reportInput, this.adapters))
-          if (prepared.handle.adapter === 'agy-app' || prepared.handle.adapter === 'codex-app-server') {
+          if (prepared.handle.adapter === 'codex-app-server') {
             const payload = {id:tokenRecord.ticketId,status:'verifying'}
             sendJson(res,200,rpcOk(id,{content:[{type:'text',text:JSON.stringify(payload)}],structuredContent:payload}))
             return

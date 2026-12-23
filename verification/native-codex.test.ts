@@ -11,7 +11,7 @@ import { codexInboxDisplay, listenInbox } from '../src/inbox.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS } from '../src/contracts.ts'
 import { resolvePaths } from '../src/paths.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { setTimeout as delay } from 'node:timers/promises'
 
 type Message = {

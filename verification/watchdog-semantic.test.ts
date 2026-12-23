@@ -6,7 +6,7 @@ import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { ensureIsolatedAgyWatchdogHome, resolvePaths } from '../src/paths.ts'
 import { Watchdog } from '../src/watchdog.ts'
 import {

@@ -11,7 +11,7 @@ import { readAgyTranscriptUsage } from '../src/adapters/agy-transcript.ts'
 import { readCodexRolloutUsage } from '../src/adapters/codex-transcript.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { evaluatePreToolGuard, installHostHooks } from '../src/hooks-config.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
 

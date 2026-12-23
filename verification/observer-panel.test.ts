@@ -10,7 +10,7 @@ import { promisify } from 'node:util'
 import vm from 'node:vm'
 import { EventStreamServer, type StreamFrame } from '../src/event-stream.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { renderPanelHtml } from '../src/panel.ts'
 import { ensurePaths, resolvePaths } from '../src/paths.ts'
 import {

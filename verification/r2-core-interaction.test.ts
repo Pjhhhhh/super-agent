@@ -1056,29 +1056,6 @@ test('R2-3 (T31): 桌面通知替身验证派单零弹窗、重试与内部诊�
       assert.equal(notifications.length, 5, 'needs_reconcile 应触发 1 次桌面通知')
       assert.ok(notifications[4]!.subtitle.includes('发布镜像归档核查') && !notifications[4]!.subtitle.includes(rView.id))
 
-      const subReviewLock = await mcpCall<{ tickets: Array<{ id: string }> }>(port, coord.authToken, sid, 'sa_submit', {
-        opId: 'r2-31-rev-lock',
-        message: '验证复核改派冲突通知',
-        tasks: [{ title: '审校安全策略清单', instructions: '独立复核安全策略', mode: 'live_read', role: 'reviewer', targetPool: 'agy-cli' }],
-      })
-      await coord.runDispatchTick()
-      const revId = subReviewLock.data.tickets[0]!.id
-      const sidCodex = await mcpInit(port, coord.authToken, {
-        'x-super-agent-surface': 'codex-cli',
-        'x-super-agent-client-session': 'win-codex-tk',
-        'x-super-agent-workspace': realWs,
-      })
-      const conflictTk = await mcpCall<{ summary: { blocked: number } }>(port, coord.authToken, sidCodex, 'sa_takeover', {
-        opId: 'r2-31-conflict-tk',
-        scope: 'ticket',
-        ticketIds: [revId],
-        foregroundRevision: 0,
-      })
-      assert.equal(conflictTk.isError, false)
-      assert.equal(conflictTk.data.summary.blocked, 1)
-      assert.equal(notifications.length, 6, '跨体系接管复核冲突产生的 Attention 须触发桌面通知')
-      assert.ok(notifications[5]!.subtitle.includes('审校安全策略清单') && notifications[5]!.subtitle.includes('待确认改派'))
-
       const pendingOutbox = coord.domain.store.pendingOutbox({ source: 'local:agy-cli', thread: 'win-t31', workspace: realWs })
       assert.ok(pendingOutbox.some(o => o.text.includes('8/8 单测通过')), '低打扰策略绝不能删除或提前 ACK 真实 Outbox 证据')
       const audit = coord.domain.store.getDoc<{ foregroundVisibleAt: string | null; userReadAt: string | null }>(
@@ -1101,7 +1078,7 @@ test('R2-3 (T31): 桌面通知替身验证派单零弹窗、重试与内部诊�
         agy.markExited(mv.assignmentId!)
         const mTok = readFileSync(coord.domain.workerTokenPathFor(mv.id, mv.assignmentId!, mv.generation), 'utf8').trim()
         await workerCall(port, mTok, 'sa_worker_report', { summary: 'done', accepted: true, requirementsVersion: mv.requirementsVersion })
-        assert.equal(notifications.length, 6, 'SA_DISABLE_NOTIFICATIONS=1 开关必须生效')
+        assert.equal(notifications.length, 5, 'SA_DISABLE_NOTIFICATIONS=1 开关必须生效')
       } finally {
         if (prevEnv === undefined) delete process.env.SA_DISABLE_NOTIFICATIONS
         else process.env.SA_DISABLE_NOTIFICATIONS = prevEnv

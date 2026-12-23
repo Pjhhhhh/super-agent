@@ -19,7 +19,6 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { promisify } from 'node:util'
-import { AgyAppAdapter, buildAgyAppWorkerPrompt } from '../src/adapters/agy-app.ts'
 import {
   AgyCliAdapter,
   DEFAULT_AGY_CLI_ARGS,
@@ -40,7 +39,7 @@ import {
 } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import {
   ensurePaths,
   loadAgyAppEndpointInfo,
@@ -570,168 +569,6 @@ test('T05-3. 免锁真并发、单飞 runDispatchTick、429 按 Assignment 退�
       }
     } finally {
       try { await coordinator1.stop() } catch {}
-    }
-  })
-})
-
-test('T05-4. AgyAppAdapter 环回 Mock Connect 服务、防 SSRF、隔离 worktree 与防因果自死锁', async () => {
-  await withTempDir(async dir => {
-    const homeDir = join(dir, 'home')
-    const mainRepo = join(dir, 'main-repo')
-    const worktreeRepo = join(dir, 'wt-repo')
-    mkdirSync(mainRepo, { recursive: true })
-    mkdirSync(worktreeRepo, { recursive: true })
-    const paths = resolvePaths({ homeDir })
-    ensurePaths(paths)
-
-    const capturedRequests: {
-      path: string
-      headers: Record<string, string | string[] | undefined>
-      body: Record<string, unknown>
-    }[] = []
-    const runStates = new Map<string, string>()
-    let convSeq = 0
-
-    const mockServer: Server = createServer((req, res) => {
-      const chunks: Buffer[] = []
-      req.on('data', (c: Buffer) => chunks.push(c))
-      req.on('end', () => {
-        const raw = Buffer.concat(chunks).toString('utf8')
-        const body = raw ? JSON.parse(raw) as Record<string, unknown> : {}
-        capturedRequests.push({ path: req.url ?? '/', headers: req.headers, body })
-        res.setHeader('Content-Type', 'application/json')
-
-        if (req.url === '/product.v1.ConversationService/CreateConversation') {
-          const id = `conv-mock-${++convSeq}`
-          runStates.set(id, 'RUN_STATE_RUNNING')
-          res.end(JSON.stringify({ conversation: { id, state: { runState: 'RUN_STATE_RUNNING' } } }))
-          return
-        }
-        if (req.url === '/product.v1.ConversationService/GetConversation') {
-          const id = String(body.conversationId ?? '')
-          if (id === 'conv-missing-404') {
-            res.statusCode = 404
-            res.end(JSON.stringify({ code: 'not_found', message: 'not found' }))
-            return
-          }
-          const state = runStates.get(id) ?? 'RUN_STATE_IDLE'
-          res.end(JSON.stringify({ id, state: { runState: state } }))
-          return
-        }
-        if (req.url === '/product.v1.ConversationService/UpdateConversation') {
-          res.end(JSON.stringify({ id: body.conversationId, annotations: body.annotations }))
-          return
-        }
-        res.statusCode = 404
-        res.end(JSON.stringify({ code: 'not_found' }))
-      })
-    })
-
-    await new Promise<void>(resolveListen => mockServer.listen(0, '127.0.0.1', () => resolveListen()))
-    const addr = mockServer.address()
-    assert.ok(addr && typeof addr !== 'string')
-    const mockAddress = `127.0.0.1:${addr.port}`
-
-    try {
-      const evilAdapter = new AgyAppAdapter({
-        endpoint: { address: 'https://evil.example:443', csrfToken: 'secret-csrf' },
-      })
-      await assert.rejects(() => evilAdapter.startAssignment({
-        ticketId: 'T-EVIL',
-        assignmentId: 'a-evil',
-        generation: 1,
-        launchAttemptId: 'l-evil',
-        role: 'worker',
-        accessMode: 'live_read',
-        repoCommonDir: NO_WORKSPACE_SCOPE,
-        workspaceDir: NO_WORKSPACE_SCOPE,
-        instructions: 'ssrf check',
-        workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
-        workerTokenPath: '/tmp/t',
-      }, { model: null }), /退出后台执行池/)
-      await assert.rejects(() => evilAdapter.requestStop({
-        adapter: 'agy-app',
-        assignmentId: 'a-evil',
-        generation: 1,
-        hostSessionId: 'conv-evil',
-      }, 'ssrf check'), /本机环回地址/)
-
-      saveAgyAppEndpointInfo(paths.agyAppEndpointPath, {
-        address: mockAddress,
-        csrfToken: 'mock-csrf-token',
-        workspaceDir: mainRepo,
-        projectId: 'proj-main-123',
-      })
-
-      const agyAppAdapter = new AgyAppAdapter({
-        paths,
-        quiescencePollMs: 30,
-        quiescenceTimeoutMs: 5_000,
-      })
-
-      const legacyHandle: WorkerHandle = {
-        adapter: 'agy-app',
-        assignmentId: 'a-legacy',
-        generation: 1,
-        hostSessionId: 'conv-legacy-1',
-        hostTurnId: null,
-        pgid: null,
-      }
-      runStates.set('conv-legacy-1', 'RUN_STATE_RUNNING')
-      const deliverAck = await agyAppAdapter.deliverInput(legacyHandle, [{
-        id: 'in-1',
-        attemptId: 'att-1',
-        kind: 'follow',
-        text: '追加要求',
-        ref: 'event:e1',
-      }])
-      assert.equal(deliverAck.accepted, false)
-      assert.equal(deliverAck.unavailable, true)
-      assert.match(deliverAck.reason ?? '', /退出后台执行池/)
-
-      await agyAppAdapter.requestStop(legacyHandle, 'user pause')
-      const stopUpdateReq = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).at(-1)!
-      assert.deepEqual(stopUpdateReq.body, {
-        conversationId: legacyHandle.hostSessionId,
-        annotations: { tags: ['super-agent', 'stop-requested'], archived: true },
-      })
-      assert.equal(capturedRequests.some(r => r.path.endsWith('/DeleteConversation')), false)
-
-      setTimeout(() => {
-        runStates.set('conv-legacy-1', 'RUN_STATE_IDLE')
-      }, 60)
-      const quiesced = await agyAppAdapter.confirmQuiescence(legacyHandle)
-      assert.equal(quiesced.quiescent, true)
-
-      const noArchiveAdapter = new AgyAppAdapter({
-        paths,
-        autoArchive: false,
-        quiescencePollMs: 30,
-        quiescenceTimeoutMs: 5_000,
-      })
-      await noArchiveAdapter.requestStop({
-        ...legacyHandle,
-        assignmentId: 'a-noarc',
-        hostSessionId: 'conv-noarc',
-      }, 'stop no-archive')
-      const noArchiveStopReq = capturedRequests.filter(r => r.path.endsWith('/UpdateConversation')).at(-1)!
-      assert.deepEqual(noArchiveStopReq.body, {
-        conversationId: 'conv-noarc',
-        annotations: { tags: ['super-agent', 'stop-requested'] },
-      })
-
-      const missingQuiescence = await agyAppAdapter.probeQuiescenceOnce({
-        adapter: 'agy-app',
-        assignmentId: 'a-404',
-        generation: 1,
-        hostSessionId: 'conv-missing-404',
-        hostTurnId: null,
-        pgid: null,
-      })
-      assert.equal(missingQuiescence.quiescent, false)
-      assert.match(missingQuiescence.reason ?? '', /404/)
-    } finally {
-      await new Promise<void>(resolveClose => mockServer.close(() => resolveClose()))
     }
   })
 })
@@ -1271,55 +1108,19 @@ rl.on('line', line => {
   }
 })
 
-test('T05-7. AgyAppAdapter 与 AgyCliAdapter 本地 transcript.jsonl 只读 Token 采集与口径归一', async () => {
+test('T05-7. AgyCliAdapter 本地 transcript.jsonl 只读 Token 采集与口径归一', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'super-agent-agy-transcript-'))
   try {
-    const appBrainDir = join(dir, 'app-brain')
     const cliBrainDir = join(dir, 'cli-brain')
-    const appConvId = 'conv-app-tr-1'
     const cliConvId = 'conv-cli-tr-1'
 
-    mkdirSync(join(appBrainDir, appConvId, '.system_generated', 'logs'), { recursive: true })
     mkdirSync(join(cliBrainDir, cliConvId, '.system_generated', 'logs'), { recursive: true })
-
-    writeFileSync(join(appBrainDir, appConvId, '.system_generated', 'logs', 'transcript.jsonl'), [
-      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'start' }),
-      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 1000, cache_read_tokens: 0, output_tokens: 100, created_at: '2026-12-11T07:00:01Z' }),
-      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 2000, cache_read_tokens: 500, output_tokens: 300, created_at: '2026-12-11T07:00:02Z' }),
-      JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', input_tokens: 1500, cache_read_tokens: 4000, output_tokens: 200, reasoning_tokens: 50, created_at: '2026-12-11T07:00:03Z' }),
-    ].join('\n') + '\n')
-
     writeFileSync(join(cliBrainDir, cliConvId, '.system_generated', 'logs', 'transcript.jsonl'), [
       JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', input_tokens: 1200, cache_read_tokens: 800, output_tokens: 150, created_at: '2026-12-11T07:01:01Z' }),
     ].join('\n') + '\n')
 
-    assert.equal(readAgyTranscriptUsage({ brainDir: appBrainDir, conversationId: '../escape', source: 'agy-app' }), null)
-    assert.equal(readAgyTranscriptUsage({ brainDir: appBrainDir, conversationId: 'conv-missing', source: 'agy-app' }), null)
-
-    const appReported: Array<{ assignmentId: string; generation: number; usage: TokenUsageSummary }> = []
-    const appAdapter = new AgyAppAdapter({
-      endpoint: { address: '127.0.0.1:41234', csrfToken: 'tok' },
-      transcriptBrainDir: appBrainDir,
-      onTokenUsage: (assignmentId, generation, usage) => appReported.push({ assignmentId, generation, usage }),
-      fetchImpl: async () => new Response(JSON.stringify({ state: { runState: 'RUN_STATE_IDLE' } }), { status: 200 }),
-    })
-
-    const quiescence = await appAdapter.probeQuiescenceOnce({
-      adapter: 'agy-app',
-      assignmentId: 'asgn-app-tr',
-      generation: 1,
-      hostSessionId: appConvId,
-      hostTurnId: null,
-      pgid: null,
-    })
-    assert.equal(quiescence.quiescent, true)
-    assert.equal(appReported.length, 1)
-    assert.equal(appReported[0]?.usage.source, 'agy-app')
-    assert.equal(appReported[0]?.usage.cachedInputTokens, 4500)
-    assert.equal(appReported[0]?.usage.inputTokens, 8000)
-    assert.equal(appReported[0]?.usage.outputTokens, 500)
-    assert.equal(appReported[0]?.usage.reasoningOutputTokens, 50)
-    assert.equal(appReported[0]?.usage.totalTokens, 8500)
+    assert.equal(readAgyTranscriptUsage({ brainDir: cliBrainDir, conversationId: '../escape', source: 'agy-cli' }), null)
+    assert.equal(readAgyTranscriptUsage({ brainDir: cliBrainDir, conversationId: 'conv-missing', source: 'agy-cli' }), null)
 
     const homeDir = join(dir, 'sa-home')
     const paths = resolvePaths({ homeDir })
@@ -1379,93 +1180,7 @@ rl.on('line', line => {
   }
 })
 
-test('T05-8. AgyAppAdapter transcript.jsonl 未完成后台任务静默防护与 mtime 读取', async () => {
-  await withTempDir(async dir => {
-    const brainDir = join(dir, 'app-brain')
-    const convId = 'conv-bg-task-1'
-    const logDir = join(brainDir, convId, '.system_generated', 'logs')
-    const transcriptPath = join(logDir, 'transcript.jsonl')
-    mkdirSync(logDir, { recursive: true })
-
-    writeFileSync(transcriptPath, [
-      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'run tests' }),
-      JSON.stringify({
-        step_index: 1,
-        type: 'TOOL_RESULT',
-        content: 'Tool is running as a background task with task id: bg-cmd-42\nWaiting for completion.',
-      }),
-    ].join('\n') + '\n')
-
-    const appAdapter = new AgyAppAdapter({
-      endpoint: { address: '127.0.0.1:41234', csrfToken: 'tok' },
-      transcriptBrainDir: brainDir,
-      fetchImpl: async () => new Response(JSON.stringify({ state: { runState: 'RUN_STATE_IDLE' } }), { status: 200 }),
-    })
-    const handle: WorkerHandle = {
-      adapter: 'agy-app',
-      assignmentId: 'asgn-bg-1',
-      generation: 1,
-      hostSessionId: convId,
-      hostTurnId: null,
-      pgid: null,
-    }
-
-    assert.equal(appAdapter.hasPendingBackgroundTask(convId), 'bg-cmd-42')
-    assert.equal(appAdapter.hasPendingBackgroundTask('../escape'), null)
-    assert.equal(appAdapter.hasPendingBackgroundTask('conv-missing'), null)
-    const mtimeMs = appAdapter.getTranscriptMtimeMs(convId)
-    assert.ok(typeof mtimeMs === 'number' && mtimeMs > 0)
-    assert.equal(appAdapter.getTranscriptMtimeMs('../escape'), null)
-    assert.equal(appAdapter.getTranscriptMtimeMs('conv-missing'), null)
-
-    const whilePending = await appAdapter.probeQuiescenceOnce(handle)
-    assert.equal(whilePending.quiescent, false)
-    assert.equal(whilePending.reason, 'Antigravity 桌面对话正在等待后台任务完成 (bg-cmd-42)')
-
-    writeFileSync(transcriptPath, [
-      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'run tests' }),
-      JSON.stringify({
-        step_index: 1,
-        type: 'TOOL_RESULT',
-        content: 'Tool is running as a background task with task id: bg-cmd-42\nWaiting for completion.',
-      }),
-      JSON.stringify({
-        step_index: 2,
-        type: 'SYSTEM',
-        content: 'Task id "bg-cmd-42" finished with result: exit code 0',
-      }),
-    ].join('\n') + '\n')
-
-    assert.equal(appAdapter.hasPendingBackgroundTask(convId), null)
-    const afterFinished = await appAdapter.probeQuiescenceOnce(handle)
-    assert.equal(afterFinished.quiescent, true)
-  })
-})
-
-test('T05-9. buildAgyAppWorkerPrompt 包含一键 CLI 汇报模板与强制收尾要求', () => {
-  const context: LaunchContext = {
-    ticketId: 'T-99',
-    requirementsVersion: 8,
-    assignmentId: 'asgn-99',
-    generation: 1,
-    launchAttemptId: 'launch-99',
-    role: 'worker',
-    accessMode: 'write',
-    repoCommonDir: '/tmp/repo',
-    workspaceDir: '/tmp/repo',
-    instructions: '完成修复',
-    workerMcpUrl: 'http://127.0.0.1:43123/mcp/worker',
-    workerTokenPath: '/tmp/tokens/T-99.token',
-  }
-  const prompt = buildAgyAppWorkerPrompt(context)
-  assert.match(prompt, /--requirements-version 8/)
-  assert.match(buildAgyCliWorkerPrompt(context), /requirementsVersion[:=] 8/)
-  assert.ok(prompt.includes('super-agent worker-progress --token-file "/tmp/tokens/T-99.token"'))
-  assert.ok(prompt.includes('super-agent worker-report --token-file "/tmp/tokens/T-99.token"'))
-  assert.ok(prompt.includes('退出前必须执行') && prompt.includes('孤儿'))
-})
-
-test('AGY 缺进程组、错误会话或会话不可达时保留待核对状态', async () => {
+test('AGY 缺进程组时保留待核对状态', async () => {
   await withTempDir(async dir => {
     const cli = new AgyCliAdapter({paths: resolvePaths({homeDir: dir})})
     const handle: WorkerHandle = {adapter:'agy-cli', assignmentId:'unknown', generation:1, hostSessionId:'s', pgid:null}
@@ -1475,36 +1190,7 @@ test('AGY 缺进程组、错误会话或会话不可达时保留待核对状态'
         assert.equal(q.unknown, true)
       }
     }
-    const app = new AgyAppAdapter({
-      endpoint:{address:'127.0.0.1:41234',csrfToken:'fixture'},
-      fetchImpl:async () => new Response(JSON.stringify({id:'not-s',state:{runState:'RUN_STATE_IDLE'}})),
-    })
-    assert.equal((await app.probeQuiescenceOnce({...handle,adapter:'agy-app'})).unknown,true)
-    const offline = new AgyAppAdapter({
-      endpoint:{address:'127.0.0.1:41234',csrfToken:'fixture'},
-      fetchImpl:async () => {throw new Error('disconnected')},
-    })
-    assert.equal((await offline.confirmQuiescence({...handle,adapter:'agy-app'})).unknown,true)
   })
-})
-
-test('W3 agy-app：退出后台执行池后拒绝启动和追加输入', async () => {
-  const adapter = new AgyAppAdapter({
-    endpoint: { address: '127.0.0.1:9', csrfToken: 'csrf' },
-    followMethod: 'SendUserMessage',
-  })
-  const base: WorkerHandle = {
-    adapter: 'agy-app', assignmentId: 'asgn-follow', generation: 2,
-    hostSessionId: 'conv-ok', hostTurnId: null, pgid: null,
-  }
-  const batch = [{
-    id: 'in-w3', attemptId: 'att-w3', kind: 'follow' as const, text: '继续', ref: 'event:e2',
-    requirementsVersion: 2,
-  }]
-  const rejected = await adapter.deliverInput(base, batch)
-  assert.equal(rejected.accepted, false)
-  assert.equal(rejected.unavailable, true)
-  assert.match(rejected.reason ?? '', /退出后台执行池/)
 })
 
 test('worker-report 在环回端点保留上报版本，拒绝零版本', () => withTempDir(async dir => {
