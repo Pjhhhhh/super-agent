@@ -85,6 +85,7 @@ import {
   type SuperAgentPaths,
 } from './paths.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
+import { probeAgyHostCompatibility, type HostCompatibilityReport } from './host-version.ts'
 import { ingestLocalSource } from './local-source.ts'
 import { decisionMemoryTool, callDecisionMemory } from './decision-memory.ts'
 import { outboxWorkspace } from './store.ts'
@@ -865,6 +866,7 @@ export class CoordinatorServer {
   private boundPort = 0
   private ownsDaemonInfo = false
   private readonly buildInfo: DaemonBuildInfo
+  private readonly hostCompatibility: HostCompatibilityReport
   private readonly clockFn: () => string
 
   constructor(options: CoordinatorServerOptions = {}) {
@@ -875,6 +877,7 @@ export class CoordinatorServer {
     this.buildInfo = options.gitShaOverride?.trim()
       ? { ...computedBuildInfo, gitSha: options.gitShaOverride.trim() }
       : computedBuildInfo
+    this.hostCompatibility = probeAgyHostCompatibility()
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
     this.adminToken = loadOrCreateAdminToken(this.paths.adminTokenPath, this.authToken)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath(this.paths.homeDir))
@@ -884,7 +887,13 @@ export class CoordinatorServer {
     } else {
       const recordUsage = (assignmentId: string, generation: number, usage: TokenUsageSummary) => {
         const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
-        if (updated) this.notifyChange('worker.usage', updated)
+        if (updated) {
+          this.notifyChange('worker.usage', updated)
+          if (updated.status === 'pause_requested') {
+            this.drainOutbox()
+            void this.supervisor.scheduleControls().catch(() => {})
+          }
+        }
       }
       this.ownedCodexAdapter = new CodexAppServerAdapter({
         superAgentHome: this.paths.homeDir,
@@ -1133,6 +1142,8 @@ export class CoordinatorServer {
         updatedAt: this.clockFn(),
       })
     }
+    this.domain.store.expireStaleOutbox((settings.outboxRetentionDays ?? 7) * 86_400_000)
+    this.domain.store.archiveStaleRouterSessions((settings.routerSessionArchiveDays ?? 7) * 86_400_000)
     this.supervisor = new AssignmentSupervisor({
       domain: this.domain,
       paths: this.paths,
@@ -1484,6 +1495,7 @@ export class CoordinatorServer {
       startedAt: this.buildInfo.startedAt,
       socketDir: this.paths.socketDir,
       buildInfo: this.buildInfo,
+      hostCompatibility: this.hostCompatibility,
     }, null, 2), { mode: 0o600 })
     chmodSync(tmpPath, 0o600)
     renameSync(tmpPath, this.paths.daemonInfoPath)
@@ -1877,7 +1889,7 @@ export class CoordinatorServer {
       return
     }
     if (urlPath === '/healthz' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, port: this.boundPort, pid: process.pid, buildInfo: this.buildInfo })
+      sendJson(res, 200, { ok: true, port: this.boundPort, pid: process.pid, buildInfo: this.buildInfo, hostCompatibility: this.hostCompatibility })
       return
     }
     sendJson(res, 404, { error: 'Not found' })

@@ -158,7 +158,12 @@ function parseArgs(argv) {
 }
 
 function resolveHomeDir(override) {
-  return resolve(override || process.env.SUPER_AGENT_HOME?.trim() || join(homedir(), '.local', 'state', 'super-agent'))
+  const officialHome = resolve(join(homedir(), '.local', 'state', 'super-agent'))
+  const target = resolve(override || process.env.SUPER_AGENT_HOME?.trim() || officialHome)
+  if (process.env.SA_ISOLATED_TEST === '1' && target === officialHome) {
+    throw new Error('隔离测试禁止访问正式 SUPER_AGENT_HOME')
+  }
+  return target
 }
 
 function resolveSocketDir(homeDir) {
@@ -2192,6 +2197,35 @@ async function runHook() {
     'cost', 'usage', 'fork', 'resume', 'sessions', 'copy', 'vim', 'theme',
     'feedback', 'release-notes',
   ])
+  if (isPromptTurn && (surface === 'agy-app' || surface === 'agy-cli') && process.env.SA_ENFORCE_AGY_VERSION_GUARD !== '0') {
+    const versionOverride = process.env.SA_AGY_VERSION_OVERRIDE?.trim() || ''
+    let compatSupported = true
+    let compatReason = ''
+    if (versionOverride) {
+      const m = /(\d+)\.(\d+)\.(\d+)/.exec(versionOverride)
+      if (!m) {
+        compatSupported = false
+        compatReason = `unparseable version ${versionOverride}`
+      } else {
+        const major = Number(m[1]); const minor = Number(m[2]); const patch = Number(m[3])
+        compatSupported = major === 1 && ((minor === 5 && patch >= 29) || minor === 6)
+        if (!compatSupported) compatReason = `unsupported AGY version ${major}.${minor}.${patch}`
+      }
+    } else {
+      try {
+        const info = JSON.parse(readFileSync(join(homeDir, 'daemon.json'), 'utf8'))
+        if (info?.hostCompatibility && info.hostCompatibility.supported === false) {
+          compatSupported = false
+          compatReason = String(info.hostCompatibility.reason ?? 'unsupported host version')
+        }
+      } catch {}
+    }
+    if (!compatSupported) {
+      process.stderr.write(`[super-agent] host compatibility fallback to passthrough: ${compatReason}\n`)
+      return formatHostOutput(host, event, {})
+    }
+  }
+
   if (isPromptTurn) {
     const leadingSlash = /^\/([a-z][a-z0-9:_-]*)(?:\s|$)/i.exec(effectivePromptText)
     if (leadingSlash) {
@@ -2342,16 +2376,11 @@ async function runHook() {
       turnError = err
     }
     if (!turn) {
-      const errCode = turnError?.cause?.code ?? turnError?.code ?? ''
-      const offlineNow = inspectDaemonState(homeDir).state === 'confirmed_offline' || errCode === 'ECONNREFUSED'
-      if (offlineNow && turnHttpStatus === 0) {
-        return formatHostOutput(host, event, {})
-      }
-      return finishTurn(
-        turnHttpStatus > 0
-          ? `[Super Agent] Router 服务异常（HTTP ${turnHttpStatus}），已拦截前台重模型以防重复执行，请稍后重试或用 /sa status 核实。`
-          : '[Super Agent] Router 响应超时或暂不可用，已拦截前台重模型以防重复执行，请稍后重试或用 /sa status 核实。',
-      )
+      const errDetail = turnHttpStatus > 0
+        ? `HTTP ${turnHttpStatus}`
+        : String(turnError?.message ?? 'timeout')
+      process.stderr.write(`[super-agent] router unavailable (${errDetail}), falling back to passthrough\n`)
+      return formatHostOutput(host, event, {})
     }
     if (Array.isArray(turn.deliveredOutbox)) {
       const acksByWorkspace = new Map()

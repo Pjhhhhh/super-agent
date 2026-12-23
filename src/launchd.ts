@@ -9,6 +9,8 @@ export interface LaunchdInstallOptions {
   readonly paths: SuperAgentPaths
   readonly nodeBin?: string
   readonly cliEntry: string
+  readonly releaseDir?: string
+  readonly sourceRepoDir?: string
   readonly plistDir?: string
   readonly load?: boolean
   readonly envPath?: string
@@ -28,6 +30,17 @@ function escapeXml(value: string): string {
     .replaceAll('"', '&quot;')
 }
 
+function buildOptionalReleaseEnvXml(releaseDir?: string, sourceRepoDir?: string): string {
+  const lines: string[] = []
+  if (releaseDir?.trim()) {
+    lines.push("    <key>SUPER_AGENT_RELEASE_DIR</key>\n    <string>" + escapeXml(releaseDir.trim()) + "</string>")
+  }
+  if (sourceRepoDir?.trim()) {
+    lines.push("    <key>SUPER_AGENT_SOURCE_REPO</key>\n    <string>" + escapeXml(sourceRepoDir.trim()) + "</string>")
+  }
+  return lines.length > 0 ? "\n" + lines.join("\n") : ""
+}
+
 function resolveLaunchdEnv(nodeBin: string, envPath?: string): { readonly workDir: string; readonly path: string; readonly home: string } | null {
   return {
     workDir: '',
@@ -42,11 +55,14 @@ export function buildCoordinatorPlistXml({
   cliEntry,
   paths,
   envPath,
-}: { nodeBin: string; cliEntry: string; paths: SuperAgentPaths; envPath?: string }): string {
+  releaseDir,
+  sourceRepoDir,
+}: { nodeBin: string; cliEntry: string; paths: SuperAgentPaths; envPath?: string; releaseDir?: string; sourceRepoDir?: string }): string {
   const stdoutPath = join(paths.logDir, 'coordinator.out.log')
   const stderrPath = join(paths.logDir, 'coordinator.err.log')
-  const workDir = resolve(dirname(cliEntry), '..')
+  const workDir = releaseDir?.trim() || resolve(dirname(cliEntry), '..')
   const env = resolveLaunchdEnv(nodeBin, envPath)!
+  const extraEnv = buildOptionalReleaseEnvXml(releaseDir, sourceRepoDir)
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -70,7 +86,7 @@ export function buildCoordinatorPlistXml({
     <key>PATH</key>
     <string>${escapeXml(env.path)}</string>
     <key>SUPER_AGENT_HOME</key>
-    <string>${escapeXml(paths.homeDir)}</string>
+    <string>${escapeXml(paths.homeDir)}</string>${extraEnv}
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -91,11 +107,14 @@ export function buildWatchdogPlistXml({
   paths,
   intervalSec = 60,
   envPath,
-}: { nodeBin: string; cliEntry: string; paths: SuperAgentPaths; intervalSec?: number; envPath?: string }): string {
+  releaseDir,
+  sourceRepoDir,
+}: { nodeBin: string; cliEntry: string; paths: SuperAgentPaths; intervalSec?: number; envPath?: string; releaseDir?: string; sourceRepoDir?: string }): string {
   const stdoutPath = join(paths.logDir, 'watchdog.out.log')
   const stderrPath = join(paths.logDir, 'watchdog.err.log')
-  const workDir = resolve(dirname(cliEntry), '..')
+  const workDir = releaseDir?.trim() || resolve(dirname(cliEntry), '..')
   const env = resolveLaunchdEnv(nodeBin, envPath)!
+  const extraEnv = buildOptionalReleaseEnvXml(releaseDir, sourceRepoDir)
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -120,7 +139,7 @@ export function buildWatchdogPlistXml({
     <key>PATH</key>
     <string>${escapeXml(env.path)}</string>
     <key>SUPER_AGENT_HOME</key>
-    <string>${escapeXml(paths.homeDir)}</string>
+    <string>${escapeXml(paths.homeDir)}</string>${extraEnv}
   </dict>
   <key>StartInterval</key>
   <integer>${intervalSec}</integer>
@@ -142,9 +161,9 @@ export function installLaunchdAgents(options: LaunchdInstallOptions): LaunchdIns
   const daemonPlistPath = join(plistDir, 'io.super-agent.coordinator.plist')
   const watchdogPlistPath = join(plistDir, 'io.super-agent.watchdog.plist')
 
-  writeFileSync(daemonPlistPath, buildCoordinatorPlistXml({ nodeBin, cliEntry: options.cliEntry, paths: options.paths, envPath: options.envPath }), { mode: 0o644 })
+  writeFileSync(daemonPlistPath, buildCoordinatorPlistXml({ nodeBin, cliEntry: options.cliEntry, paths: options.paths, envPath: options.envPath, releaseDir: options.releaseDir, sourceRepoDir: options.sourceRepoDir }), { mode: 0o644 })
   chmodSync(daemonPlistPath, 0o644)
-  writeFileSync(watchdogPlistPath, buildWatchdogPlistXml({ nodeBin, cliEntry: options.cliEntry, paths: options.paths, envPath: options.envPath }), { mode: 0o644 })
+  writeFileSync(watchdogPlistPath, buildWatchdogPlistXml({ nodeBin, cliEntry: options.cliEntry, paths: options.paths, envPath: options.envPath, releaseDir: options.releaseDir, sourceRepoDir: options.sourceRepoDir }), { mode: 0o644 })
   chmodSync(watchdogPlistPath, 0o644)
 
   const shouldLoad = options.load === true && process.platform === 'darwin'

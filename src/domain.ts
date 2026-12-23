@@ -108,7 +108,10 @@ import {
   resolveModelAndEffort,
 } from './model-evidence.ts'
 import { evaluateCompletionModelProof, type AssignmentModelRecord } from './model-proof.ts'
+import type { ModelProofStatus } from './contracts.ts'
 import { selectRoleModel } from './model-router.ts'
+import { fileURLToPath } from 'node:url'
+import { readReleaseMeta } from './paths.ts'
 import { extractLatestReportDraftFromTranscript, type ExtractedReportDraft } from './adapters/agy-cli.ts'
 import { resolveOrchestratorSnapshot } from './settings.ts'
 import { classifyApprovalOptionIntent } from './workspace-guard.ts'
@@ -353,6 +356,7 @@ export interface DomainOptions {
   readonly agyAppConfigPath?: string
   readonly agyCliSettingsPath?: string
   readonly agyBrainDirs?: readonly string[]
+  readonly selfRepoDirs?: readonly string[]
   readonly rateLimitEvidence?: RateLimitEvidenceProvider
   readonly onLaunchPrepared?: (ctx: LaunchContext) => void
   readonly onWorkerHandleSaved?: (handle: WorkerHandle) => void
@@ -454,6 +458,7 @@ export class Domain {
   private readonly agyAppConfigPath?: string
   private readonly agyCliSettingsPath?: string
   private readonly agyBrainDirs?: readonly string[]
+  private readonly selfRepoDirs: readonly string[]
   private onLaunchPrepared?: (ctx: LaunchContext) => void
   private onWorkerHandleSaved?: (handle: WorkerHandle) => void
   private onGenerationEnded?: (assignmentId: string, generation: number) => void
@@ -518,6 +523,7 @@ export class Domain {
     this.agyAppConfigPath = options.agyAppConfigPath
     this.agyCliSettingsPath = options.agyCliSettingsPath
     this.agyBrainDirs = options.agyBrainDirs
+    this.selfRepoDirs = options.selfRepoDirs ?? []
     this.rateLimitEvidence = options.rateLimitEvidence
     this.onLaunchPrepared = options.onLaunchPrepared
     this.onWorkerHandleSaved = options.onWorkerHandleSaved
@@ -1193,6 +1199,7 @@ export class Domain {
       ...(assignmentView?.modelConfirmed !== undefined ? { modelConfirmed: assignmentView.modelConfirmed } : {}),
       ...(assignmentView?.modelMismatch !== undefined ? { modelMismatch: assignmentView.modelMismatch } : {}),
       ...(assignmentView?.modelUnconfirmed !== undefined ? { modelUnconfirmed: assignmentView.modelUnconfirmed } : {}),
+      ...(assignmentView?.modelProof !== undefined ? { modelProof: assignmentView.modelProof } : (assignmentView?.runtimeModelConfirmed === true ? { modelProof: 'confirmed' as const } : assignmentView?.modelMismatch === true ? { modelProof: 'mismatch' as const } : assignmentView?.modelUnconfirmed === true ? { modelProof: 'unconfirmed' as const } : {})),
       ...(assignmentView?.modelEvidenceSource !== undefined ? { modelEvidenceSource: assignmentView.modelEvidenceSource } : {}),
       ...(assignmentView?.modelEvidenceAt !== undefined ? { modelEvidenceAt: assignmentView.modelEvidenceAt } : {}),
       ...(assignmentView?.acpVersion !== undefined ? { acpVersion: assignmentView.acpVersion } : {}),
@@ -1279,6 +1286,7 @@ export class Domain {
       modelConfirmed?: boolean
       modelMismatch?: boolean
       modelUnconfirmed?: boolean
+      modelProof?: ModelProofStatus
       modelEvidenceSource?: TicketSummaryView['modelEvidenceSource']
       modelEvidenceAt?: string | null
       acpVersion?: string | null
@@ -1326,6 +1334,7 @@ export class Domain {
         ...(modelMeta.modelConfirmed !== undefined ? { modelConfirmed: modelMeta.modelConfirmed } : {}),
         ...(modelMeta.modelMismatch !== undefined ? { modelMismatch: modelMeta.modelMismatch } : {}),
         ...(modelMeta.modelUnconfirmed !== undefined ? { modelUnconfirmed: modelMeta.modelUnconfirmed } : {}),
+        ...(modelMeta.modelProof !== undefined ? { modelProof: modelMeta.modelProof } : {}),
         ...(modelMeta.modelEvidenceSource !== undefined ? { modelEvidenceSource: modelMeta.modelEvidenceSource } : {}),
         ...(modelMeta.modelEvidenceAt !== undefined ? { modelEvidenceAt: modelMeta.modelEvidenceAt } : {}),
         ...(modelMeta.acpVersion !== undefined ? { acpVersion: modelMeta.acpVersion } : {}),
@@ -1661,8 +1670,17 @@ export class Domain {
       } else {
         gitDeliveryMode = task.gitDeliveryMode === undefined ? 'local_only' : parseGitDeliveryMode(task.gitDeliveryMode)
         if (gitDeliveryMode !== 'local_only' && accessMode !== 'write') throw new Error('远端交付需要 write 权限')
-        isolateWorktreeMode = task.isolateWorktree === true ? 'always' : task.isolateWorktree === false ? 'never' : 'auto'
-        isolateWorktree = task.isolateWorktree === true
+        if (accessMode === 'write' && task.isolateWorktree === false && this.isSelfCoordinatorRepo(workspaceDir)) {
+          throw new Error('禁止对 Super Agent 自身仓库设置 isolateWorktree: false，写工单必须在隔离 worktree 中执行')
+        }
+        const isGitWorkspace = Boolean(this.workspaces?.inspectWorkspace(workspaceDir).isGitRepo)
+        if (accessMode === 'write' && isGitWorkspace) {
+          isolateWorktreeMode = 'always'
+          isolateWorktree = true
+        } else {
+          isolateWorktreeMode = task.isolateWorktree === true ? 'always' : task.isolateWorktree === false ? 'never' : 'auto'
+          isolateWorktree = task.isolateWorktree === true
+        }
       }
       if (task.key !== undefined) {
         requiredText(task.key, '批内工单标识')
@@ -1805,6 +1823,8 @@ export class Domain {
         originSurface: surface,
         ...(entry.task.priority !== undefined ? { priority: entry.task.priority } : {}),
         ...(entry.task.budgetTokens !== undefined ? { budgetTokens: entry.task.budgetTokens } : {}),
+        ...(entry.task.maxDurationMs !== undefined ? { maxDurationMs: entry.task.maxDurationMs } : {}),
+        ...(entry.task.maxSteps !== undefined ? { maxSteps: entry.task.maxSteps } : {}),
         ...(entry.task.complexity !== undefined ? { complexity: entry.task.complexity } : {}),
         ...(specifiedModel !== null ? { specifiedModel } : {}),
         ...(specifiedProvider !== null ? { specifiedProvider } : {}),
@@ -1903,13 +1923,31 @@ export class Domain {
     return occupations
   }
 
+  private isSelfCoordinatorRepo(workspaceDir: string): boolean {
+    if (!this.workspaces || isNoWorkspace(workspaceDir)) return false
+    const target = this.workspaces.inspectWorkspace(workspaceDir)
+    if (!target.isGitRepo) return false
+    const meta = readReleaseMeta()
+    const candidates = [
+      ...this.selfRepoDirs,
+      ...(process.env.SUPER_AGENT_SOURCE_REPO?.trim() ? [process.env.SUPER_AGENT_SOURCE_REPO.trim()] : []),
+      ...(meta?.sourceRepoDir ? [meta.sourceRepoDir] : []),
+      resolve(dirname(fileURLToPath(import.meta.url)), '..'),
+    ]
+    for (const candidate of candidates) {
+      const info = this.workspaces.inspectWorkspace(candidate)
+      if (info.isGitRepo && info.repoCommonDir === target.repoCommonDir) return true
+    }
+    return false
+  }
+
   private shouldUseIsolatedWorktree(row: TicketIndexRow): boolean {
     if (isNoWorkspace(row.workspaceDir) || row.accessMode !== 'write' || !this.workspaces) return false
     if (this.store.getDoc<AllocatedWorktree>('worktree', row.id)) return true
+    if (this.workspaces.inspectWorkspace(row.workspaceDir).isGitRepo) return true
     const mode = this.resolveIsolateWorktreeMode(row)
     if (mode === 'always') return true
     if (mode === 'never') return false
-    if (!this.workspaces.inspectWorkspace(row.workspaceDir).isGitRepo) return false
     return this.findRepoOccupations(row).length > 0
   }
 
@@ -2533,6 +2571,88 @@ export class Domain {
     this.onWorkerHandleSaved?.(handle)
   }
 
+  resolveEffectiveBudget(ticketId: string): { readonly budgetTokens: number; readonly maxDurationMs: number; readonly maxSteps: number } {
+    const meta = getTicketMeta(this.store, ticketId)
+    const g = this.settings.guardrails
+    const budgetTokens = typeof meta.budgetTokens === 'number' && meta.budgetTokens > 0
+      ? meta.budgetTokens
+      : (g.defaultBudgetTokens ?? 5_000_000)
+    const maxDurationMs = typeof meta.maxDurationMs === 'number' && meta.maxDurationMs > 0
+      ? meta.maxDurationMs
+      : (g.defaultMaxDurationMs ?? 1_800_000)
+    const maxSteps = typeof meta.maxSteps === 'number' && meta.maxSteps > 0
+      ? meta.maxSteps
+      : (g.defaultMaxSteps ?? 150)
+    return { budgetTokens, maxDurationMs, maxSteps }
+  }
+
+  tripBudgetBreaker(
+    ticketId: string,
+    assignmentId: string,
+    generation: number,
+    breach: { readonly kind: 'tokens' | 'duration' | 'steps'; readonly actual: number; readonly limit: number },
+  ): TicketView | null {
+    return this.store.atomic(() => {
+      const row = this.store.getTicketIndex(ticketId)
+      if (!row || row.stopTarget !== null || !['running', 'waiting'].includes(row.status)) return row ? this.view(row) : null
+      if (row.activeAssignmentId !== assignmentId || row.activeGeneration !== generation) return this.view(row)
+      const at = this.now()
+      const kindLabel = breach.kind === 'tokens' ? 'Token' : breach.kind === 'duration' ? '运行时长(ms)' : '步数'
+      const reason = `[预算熔断] ${kindLabel} 超限 (${breach.actual}/${breach.limit})，已自动请求暂停`
+      this.store.saveDoc('budget_breach', row.id, {
+        ticketId: row.id,
+        assignmentId,
+        generation,
+        kind: breach.kind,
+        actual: breach.actual,
+        limit: breach.limit,
+        at,
+      })
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'pause_requested',
+        stopTarget: 'paused',
+        waitReason: reason,
+        updatedAt: at,
+      })
+      const core = this.coreTicket(row)
+      if (core.channels[0]) {
+        this.store.enqueueOutbox({
+          id: key('budget-breaker', row.id, assignmentId, String(generation)),
+          channel: core.channels[0],
+          kind: 'notice',
+          ticketId: row.id,
+          text: `[预算熔断自动暂停] ${row.id}: ${kindLabel} 已达 ${breach.actual}（上限 ${breach.limit}），已触发硬熔断暂停。`,
+        }, true)
+      }
+      return this.view(this.requireTicket(row.id))
+    })
+  }
+
+  checkAndTripHardBudget(ticketId: string, assignmentId: string, generation: number, observedSteps?: number): TicketView | null {
+    const row = this.store.getTicketIndex(ticketId)
+    const handle = this.store.getWorkerHandle(assignmentId)
+    if (!row || !handle || handle.generation !== generation || row.activeAssignmentId !== assignmentId) return null
+    if (row.stopTarget !== null || !['running', 'waiting'].includes(row.status)) return null
+    const budget = this.resolveEffectiveBudget(ticketId)
+    const totalUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(ticketId).map(item => item.tokenUsage))
+    const totalTokens = totalUsage?.totalTokens ?? 0
+    if (totalTokens > budget.budgetTokens) {
+      return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'tokens', actual: totalTokens, limit: budget.budgetTokens })
+    }
+    const startedMs = Date.parse(handle.startedAt)
+    const elapsedMs = !Number.isNaN(startedMs) ? Math.max(0, this.clockMs() - startedMs) : 0
+    if (elapsedMs > budget.maxDurationMs) {
+      return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'duration', actual: elapsedMs, limit: budget.maxDurationMs })
+    }
+    const stepsDoc = this.store.getDoc<{ count: number }>('assignment_steps', `${assignmentId}:${generation}`)
+    const steps = Math.max(stepsDoc?.count ?? 0, observedSteps ?? 0)
+    if (steps > budget.maxSteps) {
+      return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'steps', actual: steps, limit: budget.maxSteps })
+    }
+    return null
+  }
+
   recordTokenUsage(assignmentId: string, generation: number, usage: TokenUsageSummary): TicketView | null {
     return this.store.atomic(() => {
       const handle = this.store.getWorkerHandle(assignmentId)
@@ -2540,6 +2660,11 @@ export class Domain {
       if (handle.tokenUsage && usage.totalTokens < handle.tokenUsage.totalTokens) return null
       if (isSameTokenUsage(handle.tokenUsage, usage)) return null
       if (!this.store.updateWorkerUsage(assignmentId, generation, usage)) return null
+      const stepKey = `${assignmentId}:${generation}`
+      const prevSteps = this.store.getDoc<{ count: number }>('assignment_steps', stepKey)?.count ?? 0
+      this.store.saveDoc('assignment_steps', stepKey, { count: prevSteps + 1 })
+      const tripped = this.checkAndTripHardBudget(handle.ticketId, assignmentId, generation, prevSteps + 1)
+      if (tripped) return tripped
       const row = this.store.getTicketIndex(handle.ticketId)
       return row ? this.view(row) : null
     })
@@ -2593,6 +2718,18 @@ export class Domain {
         endedAt: null,
       }
       this.store.saveWorkerHandle(savedHandle)
+      if (row.accessMode === 'live_read' && this.workspaces && !isNoWorkspace(savedHandle.workspaceDir)) {
+        const wsInfo = this.workspaces.inspectWorkspace(savedHandle.workspaceDir)
+        if (wsInfo.isGitRepo) {
+          const status = this.workspaces.inspectWorktreeStatus(savedHandle.workspaceDir)
+          const headCommit = this.workspaces.currentCommit(savedHandle.workspaceDir)
+          this.store.saveDoc('readonly_baseline', `${assignmentId}:${generation}`, {
+            dirtyPaths: [...status.files].sort(),
+            headCommit: headCommit ?? null,
+            capturedAt: savedHandle.startedAt,
+          })
+        }
+      }
       if (
         handle.requestedModel !== undefined
         || handle.resolvedModelId !== undefined
@@ -4581,6 +4718,9 @@ export class Domain {
       let checkpointAt = row.checkpointAt
       if (input.checkpoint !== undefined || input.evidence !== undefined) {
         checkpointAt = this.now()
+        const stepKey = `${handle.assignmentId}:${handle.generation}`
+        const prevSteps = this.store.getDoc<{ count: number }>('assignment_steps', stepKey)?.count ?? 0
+        this.store.saveDoc('assignment_steps', stepKey, { count: prevSteps + 1 })
         const fullSummary = input.checkpoint ?? row.summary ?? '执行检查点'
         const reportId = randomUUID()
         this.saveReport({
@@ -4610,6 +4750,8 @@ export class Domain {
         checkpointAt,
         updatedAt: this.now(),
       })
+      const tripped = this.checkAndTripHardBudget(row.id, handle.assignmentId, handle.generation)
+      if (tripped) return tripped
       return this.view(this.requireTicket(row.id))
     })
   }
@@ -5641,6 +5783,34 @@ export class Domain {
     if (!this.dependenciesCurrent(stillVerifying.id)) {
       return this.needsReconcile(stillVerifying.id, '上游报告已失效，需重新验收', handle.assignmentId, handle.generation)
     }
+    if (report.accepted && stillVerifying.accessMode === 'live_read' && this.workspaces && !isNoWorkspace(handle.workspaceDir)) {
+      const baseline = this.store.getDoc<{ dirtyPaths?: string[]; headCommit?: string | null }>('readonly_baseline', `${handle.assignmentId}:${handle.generation}`)
+      const wsInfo = this.workspaces.inspectWorkspace(handle.workspaceDir)
+      if (baseline && wsInfo.isGitRepo) {
+        const otherWriterOnMain = this.store.listLeases(handle.workspaceDir).some(l => l.ticketId !== stillVerifying.id && l.mode === 'write')
+        if (!otherWriterOnMain) {
+          const currentStatus = this.workspaces.inspectWorktreeStatus(handle.workspaceDir)
+          const currentHead = this.workspaces.currentCommit(handle.workspaceDir) ?? null
+          const baselineSet = new Set(baseline.dirtyPaths ?? [])
+          const newlyDirty = currentStatus.files.filter(file => !baselineSet.has(file))
+          const headChanged = Boolean(baseline.headCommit && currentHead && baseline.headCommit !== currentHead)
+          if (newlyDirty.length > 0 || headChanged) {
+            const detailParts: string[] = []
+            if (newlyDirty.length > 0) detailParts.push(`新增改动文件: ${newlyDirty.slice(0, 8).join(', ')}`)
+            if (headChanged) detailParts.push(`HEAD 变化: ${baseline.headCommit?.slice(0, 7)} -> ${currentHead?.slice(0, 7)}`)
+            const reason = `只读工单期间检测到主目录变更 (${detailParts.join('；')})`
+            this.saveVerificationFinding(stillVerifying.id, {
+              passed: false,
+              source: 'report',
+              satisfied: [],
+              missing: [reason],
+              at: this.now(),
+            })
+            return this.needsReconcile(stillVerifying.id, reason, handle.assignmentId, handle.generation)
+          }
+        }
+      }
+    }
     if (report.accepted) {
       const modelKey = `${handle.assignmentId}:${handle.generation}`
       const modelMeta = this.store.getDoc<AssignmentModelRecord>('assignment_model', modelKey)
@@ -5683,18 +5853,35 @@ export class Domain {
         this.store.saveDoc('assignment_model', modelKey, proof.nextModelMeta)
       }
       if (!proof.ok) {
-        const baseFailureReason = proof.failReason ?? `model_unconfirmed: 缺少本次执行的实际推理证据`
-        const draft = this.captureReportDraftOnFailure(stillVerifying, handle)
-        const failureReason = draft
-          ? this.appendDraftHintToReason(stillVerifying.id, baseFailureReason, draft)
-          : baseFailureReason
-        return this.fail(
-          stillVerifying.id,
-          failureReason,
-          handle.assignmentId,
-          handle.generation,
-          { confirmedQuiescent: true },
-        )
+        const baseFailureReason = proof.failReason ?? 'model_unconfirmed: 缺少本次执行的实际推理证据'
+        const isPureReadOnly = stillVerifying.accessMode === 'live_read' && stillVerifying.gitDeliveryMode === 'local_only'
+        const isUnconfirmedOnly = proof.nextModelMeta?.modelMismatch !== true
+          && proof.nextModelMeta?.reasoningMismatch !== true
+          && !proof.failReason?.includes('mismatch')
+          && !proof.failReason?.includes('不一致')
+          && !proof.failReason?.includes('不符')
+        if (isPureReadOnly && isUnconfirmedOnly) {
+          const existingMeta = this.store.getDoc<AssignmentModelRecord>('assignment_model', modelKey) ?? {}
+          this.store.saveDoc('assignment_model', modelKey, {
+            ...existingMeta,
+            modelProof: 'unconfirmed' as const,
+            modelUnconfirmed: true,
+            runtimeModelConfirmed: false,
+            modelProofReason: baseFailureReason,
+          })
+        } else {
+          const draft = this.captureReportDraftOnFailure(stillVerifying, handle)
+          const failureReason = draft
+            ? this.appendDraftHintToReason(stillVerifying.id, baseFailureReason, draft)
+            : baseFailureReason
+          return this.fail(
+            stillVerifying.id,
+            failureReason,
+            handle.assignmentId,
+            handle.generation,
+            { confirmedQuiescent: true },
+          )
+        }
       }
     }
     const reportSource = this.store.getDoc<'report' | 'missed_recovery' | 'resume_verification'>('report_source', handle.assignmentId) ?? 'report'
@@ -5922,6 +6109,7 @@ export class Domain {
         runtimeModelConfirmed?: boolean
         modelMismatch?: boolean
         modelUnconfirmed?: boolean
+        modelProof?: ModelProofStatus
         requestedReasoningEffort?: ReasoningEffort | null
         confirmedReasoningEffort?: ReasoningEffort | null
         reasoningConfirmed?: boolean
@@ -5942,7 +6130,10 @@ export class Domain {
             tokenUsage: totalUsage,
           })
         : ''
-      const replyText = evidenceLine ? `${finalSummary}\n${evidenceLine}` : finalSummary
+      const baseReply = evidenceLine ? `${finalSummary}\n${evidenceLine}` : finalSummary
+      const replyText = modelMeta?.modelProof === 'unconfirmed'
+        ? `[模型未证实] ${baseReply}`
+        : baseReply
       this.engine.reply({ purpose: 'result', ticketId: core.id, text: replyText })
     }
     this.store.saveWorkerHandle({ ...currentHandle, status: 'completed', endedAt: at })

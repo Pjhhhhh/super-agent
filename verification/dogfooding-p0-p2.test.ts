@@ -35,7 +35,7 @@ function initGitRepo(repoDir: string, gitignore?: string): string {
   return realpathSync(repoDir)
 }
 
-test('P0-1: 默认 write 工单强制隔离工作树并软链已忽略 node_modules，显式 false 保留直写', async () => {
+test('P0-1: Git 仓库 write 工单强制隔离工作树并软链已忽略 node_modules，含显式 false 亦隔离', async () => {
   await withTempDir(async dir => {
     const repoDir = initGitRepo(join(dir, 'repo'), 'node_modules/\n')
     mkdirSync(join(repoDir, 'node_modules', 'pkg'), { recursive: true })
@@ -44,7 +44,7 @@ test('P0-1: 默认 write 工单强制隔离工作树并软链已忽略 node_modu
     ensurePaths(paths)
     const manager = new WorkspaceManager({ paths })
     assert.equal(manager.shouldIsolateWorktree({ workspaceDir: repoDir, accessMode: 'write' }), true)
-    assert.equal(manager.shouldIsolateWorktree({ workspaceDir: repoDir, accessMode: 'write', isolateWorktree: false }), false)
+    assert.equal(manager.shouldIsolateWorktree({ workspaceDir: repoDir, accessMode: 'write', isolateWorktree: false }), true)
     const wt = manager.allocateWorktree(repoDir, { ticketId: 'T-10', generation: 1 })
     assert.equal(lstatSync(join(wt.worktreePath, 'node_modules')).isSymbolicLink(), true)
     assert.equal(realpathSync(join(wt.worktreePath, 'node_modules')), realpathSync(join(repoDir, 'node_modules')))

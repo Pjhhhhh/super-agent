@@ -271,7 +271,7 @@ test('3. 同仓并发写自动分配多 worktree、LandingGate 核验与干净�
         ticketId: 'T-01',
         activeTickets: [{ id: 'T-01', repoCommonDir: repoInspection.repoCommonDir, accessMode: 'write', status: 'queued' }],
       }),
-      false,
+      true,
     )
     assert.equal(
       manager.shouldIsolateWorktree({
@@ -292,7 +292,7 @@ test('3. 同仓并发写自动分配多 worktree、LandingGate 核验与干净�
           { id: 'T-02', repoCommonDir: repoInspection.repoCommonDir, accessMode: 'write', status: 'queued' },
         ],
       }),
-      false,
+      true,
     )
     assert.equal(
       manager.shouldIsolateWorktree({

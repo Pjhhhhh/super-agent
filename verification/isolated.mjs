@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -29,6 +29,9 @@ const env = {
   XDG_CONFIG_HOME: join(home, '.config'),
   XDG_STATE_HOME: join(home, 'state'),
   XDG_CACHE_HOME: join(home, 'cache'),
+  SUPER_AGENT_HOME: join(home, 'state', 'super-agent'),
+  SA_ISOLATED_TEST: '1',
+  SA_FORBID_OFFICIAL_PORT: '43123',
   GIT_CEILING_DIRECTORIES: root,
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_CONFIG_GLOBAL: '/dev/null',
@@ -39,6 +42,12 @@ const env = {
   LANG: 'en_US.UTF-8',
 }
 try {
+  const officialHome = join(homedir(), '.local', 'state', 'super-agent')
+  const officialDb = join(officialHome, 'state.sqlite')
+  const officialDbMtimeBefore = existsSync(officialDb) ? statSync(officialDb).mtimeMs : null
+  if (realpathSync(home) === officialHome || env.SUPER_AGENT_HOME === officialHome || !env.SUPER_AGENT_HOME.startsWith(root)) {
+    throw new Error('隔离测试环境指向了正式 SUPER_AGENT_HOME，停止测试')
+  }
   const git = spawnSync('git', ['rev-parse', '--show-toplevel'], {cwd:home, env})
   if (git.error || git.status !== 128) throw new Error('临时目录仍能访问外层 Git 仓库，停止测试')
   for (const target of ['typecheck', 'verify']) {
@@ -47,6 +56,12 @@ try {
     if (result.status !== 0) {
       process.exitCode = result.status ?? 1
       break
+    }
+  }
+  if (officialDbMtimeBefore !== null && existsSync(officialDb)) {
+    const afterMtime = statSync(officialDb).mtimeMs
+    if (afterMtime !== officialDbMtimeBefore) {
+      throw new Error('检测到正式 state.sqlite 在隔离测试期间被修改')
     }
   }
 } finally {

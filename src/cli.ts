@@ -37,6 +37,11 @@ import { createConsistencyBackup, inspectExistingSqliteStartupSha, listBackups }
 import { installHostHooks } from './hooks-config.ts'
 import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents } from './launchd.ts'
+import { deployRelease, rollbackRelease } from './deploy.ts'
+import { formatReportText, generateLedgerReport } from './report.ts'
+import { runCanarySuite } from './canary.ts'
+import { probeAgyHostCompatibility } from './host-version.ts'
+import { readReleaseMeta, resolveDefaultReleasesRoot } from './paths.ts'
 import {
   isLoopbackLsAddress,
   loadAutoRoutePolicyFile,
@@ -71,6 +76,11 @@ interface ParsedCliArgs {
 
 const BOOLEAN_FLAGS = new Set([
   '--no-load',
+  '--skip-checks',
+  '--skip-install',
+  '--canary',
+  '--no-canary',
+  '--rollback-release',
   '--no-workspace',
   '--all',
   '--include-archived',
@@ -106,6 +116,12 @@ const VALUE_FLAGS = new Set([
   '--settings',
   '--port',
   '--plist-dir',
+  '--ref',
+  '--releases-dir',
+  '--since',
+  '--format',
+  '--health-timeout-ms',
+  '--timeout-ms',
   '--agy-hooks',
   '--codex-hooks',
   '--workspace',
@@ -300,6 +316,12 @@ function parseIntFlag(
 }
 
 function loadDaemonConnection(homeOverride?: string): DaemonConnection | null {
+  const forbiddenPort = Number(process.env.SA_FORBID_OFFICIAL_PORT ?? 0)
+  const assertAllowedPort = (port: number) => {
+    if (process.env.SA_ISOLATED_TEST === '1' && forbiddenPort > 0 && port === forbiddenPort) {
+      throw new Error(`隔离测试禁止连接正式端口 ${forbiddenPort}`)
+    }
+  }
   const paths = resolvePaths({ homeDir: homeOverride })
   if (!existsSync(paths.daemonInfoPath) || !existsSync(paths.authTokenPath)) return null
   let rawInfo: unknown
@@ -652,6 +674,10 @@ function usage(): string {
   '  takeover T-01 --surface S --session S --workspace D --revision N  仅转交前台与未确认回执',
     '  event --input <JSON文件或->  提交一条本机来源记录',
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
+    '  deploy [--ref REF] [--releases-dir D] [--home D] [--no-load] [--skip-checks] [--skip-install] [--canary] [--rollback-release | rollback]  发布到独立目录并支持失败自动回滚',
+    '  doctor [--home D]               只读诊断守护进程、发布目录、launchd 与宿主版本兼容性',
+    '  report [--since 24h|7d|all] [--surface S] [--format json|text] [--home D]  只读统计正式账本真实指标',
+    '  canary [--surface S] [--home D] [--timeout-ms N]  在隔离沙箱跑 3 单金丝雀验收',
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
     '  install-hooks [--uninstall] [--dry-run] [--home D] [--agy-hooks P] [--codex-hooks P]  安装或卸载三端自动路由 Hook',
     '  backup [--reason R] [--list] [--home D]  主动创建或列出一致性备份（在线走 Coordinator，离线本地执行）',
@@ -986,6 +1012,150 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       },
       signal: controller.signal,
     })
+    return
+  }
+
+  if (command === 'report') {
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const since = parsed.flags.get('--since') ?? '24h'
+    const surfaceRaw = parsed.flags.get('--surface')
+    const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : null
+    const format = (parsed.flags.get('--format') ?? 'json').toLowerCase()
+    const report = generateLedgerReport({ dbPath: paths.dbPath, since, surface })
+    if (format === 'text') {
+      process.stdout.write(`${formatReportText(report)}\n`)
+    } else {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
+    }
+    return
+  }
+
+  if (command === 'doctor') {
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const hostCompatibility = probeAgyHostCompatibility()
+    const plistDir = parsed.flags.get('--plist-dir') ?? join(homedir(), 'Library', 'LaunchAgents')
+    const daemonPlist = join(plistDir, 'io.super-agent.coordinator.plist')
+    let launchdPointsToRelease = false
+    let launchdWorkingDir: string | null = null
+    if (existsSync(daemonPlist)) {
+      const xml = readFileSync(daemonPlist, 'utf8')
+      const m = /<key>WorkingDirectory<\/key>\s*<string>([^<]+)<\/string>/.exec(xml)
+      launchdWorkingDir = m ? m[1]!.trim() : null
+      launchdPointsToRelease = Boolean(launchdWorkingDir && launchdWorkingDir.includes('/releases/'))
+    }
+    const localMeta = readReleaseMeta()
+    const localGitSha = resolveRepoGitSha()
+    const conn = (() => { try { return loadDaemonConnection(homeOverride) } catch { return null } })()
+    let daemon: Record<string, unknown> = { online: false }
+    if (conn) {
+      try {
+        const hz = await fetch(`http://127.0.0.1:${conn.port}/healthz`, { signal: AbortSignal.timeout(2_000) })
+        if (hz.ok) {
+          const body = await hz.json() as { pid?: number; port?: number; buildInfo?: DaemonBuildInfo }
+          const runningSha = body.buildInfo?.gitSha ?? null
+          daemon = {
+            online: true,
+            pid: body.pid ?? null,
+            port: body.port ?? conn.port,
+            buildInfo: body.buildInfo ?? null,
+            localGitSha,
+            versionSkew: Boolean(runningSha && localGitSha && runningSha !== localGitSha),
+          }
+        }
+      } catch (err) {
+        daemon = { online: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+    const out = {
+      checkedAt: new Date().toISOString(),
+      homeDir: paths.homeDir,
+      daemon,
+      release: {
+        releasesRoot: resolveDefaultReleasesRoot(parsed.flags.get('--releases-dir')),
+        localReleaseMeta: localMeta,
+        launchdPlistPath: daemonPlist,
+        launchdWorkingDir,
+        launchdPointsToRelease,
+      },
+      hostCompatibility,
+    }
+    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`)
+    return
+  }
+
+  if (command === 'canary') {
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const conn = loadDaemonConnection(homeOverride)
+    if (!conn) throw new Error('Coordinator 守护进程未在线，无法执行 canary')
+    const surfaceRaw = parsed.flags.get('--surface')
+    const surface: PoolKey = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : 'agy-cli'
+    const timeoutRaw = parsed.flags.get('--timeout-ms')
+    const timeoutMs = timeoutRaw ? parseIntFlag(timeoutRaw, '--timeout-ms', { min: 1_000, max: 600_000 }) : 90_000
+    const res = await runCanarySuite({
+      homeDir: paths.homeDir,
+      surface,
+      timeoutMs,
+      caller: {
+        callTool: (toolName, args, s, sid, ws) =>
+          callRouterMcpTool(conn, toolName, args, s, sid, ws) as Promise<Record<string, unknown>>,
+      },
+    })
+    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`)
+    if (!res.ok) process.exitCode = 1
+    return
+  }
+
+  if (command === 'deploy') {
+    const paths = resolvePaths({ homeDir: homeOverride })
+    const sourceRepoDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+    const releasesRoot = parsed.flags.get('--releases-dir')
+    const plistDir = parsed.flags.get('--plist-dir')
+    const loadLaunchd = !parsed.booleans.has('--no-load')
+    const healthTimeoutRaw = parsed.flags.get('--health-timeout-ms')
+    const healthTimeoutMs = healthTimeoutRaw ? parseIntFlag(healthTimeoutRaw, '--health-timeout-ms', { min: 200, max: 120_000 }) : 10_000
+    if (parsed.booleans.has('--rollback-release') || parsed.positionals[0] === 'rollback') {
+      const rolled = await rollbackRelease({
+        releasesRoot,
+        paths,
+        plistDir,
+        loadLaunchd,
+        sourceRepoDir,
+        healthTimeoutMs,
+      })
+      process.stdout.write(`${JSON.stringify(rolled, null, 2)}\n`)
+      if (!rolled.ok) process.exitCode = 1
+      return
+    }
+    const wantCanary = parsed.booleans.has('--canary') && !parsed.booleans.has('--no-canary')
+    const result = await deployRelease({
+      sourceRepoDir,
+      ref: parsed.flags.get('--ref'),
+      releasesRoot,
+      paths,
+      plistDir,
+      loadLaunchd,
+      skipChecks: parsed.booleans.has('--skip-checks'),
+      skipInstall: parsed.booleans.has('--skip-install'),
+      healthTimeoutMs,
+      ...(wantCanary
+        ? {
+            canaryFn: async () => {
+              const conn = loadDaemonConnection(homeOverride)
+              if (!conn) return { ok: false, error: '金丝雀阶段守护进程不可达' }
+              const c = await runCanarySuite({
+                homeDir: paths.homeDir,
+                caller: {
+                  callTool: (toolName, args, s, sid, ws) =>
+                    callRouterMcpTool(conn, toolName, args, s, sid, ws) as Promise<Record<string, unknown>>,
+                },
+              })
+              return { ok: c.ok, ...(c.ok ? {} : { error: c.checks.filter(x => !x.ok).map(x => x.error ?? x.id).join('；') }) }
+            },
+          }
+        : {}),
+    })
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    if (!result.ok) process.exitCode = 1
     return
   }
 

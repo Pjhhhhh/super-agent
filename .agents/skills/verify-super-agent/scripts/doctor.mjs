@@ -24,34 +24,51 @@ const appCfg = readJsonSafe(appCfgPath)
 const cliCfg = readJsonSafe(cliCfgPath)
 const saCfg = readJsonSafe(saCfgPath)
 
-let daemonStatus = null
-let daemonError = null
+let cliDoctor = null
+let cliDoctorError = null
 try {
-  const out = execFileSync(process.execPath, [join(repoRoot, 'bin/super-agent.mjs'), 'status', '--all'], {
+  const out = execFileSync(process.execPath, [join(repoRoot, 'bin/super-agent.mjs'), 'doctor'], {
     cwd: repoRoot,
     encoding: 'utf8',
     timeout: 8000,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  const parsed = JSON.parse(out)
-  daemonStatus = {
-    online: true,
-    buildInfo: parsed.buildInfo ?? null,
-    versionSkew: parsed.versionSkew ?? null,
-    routerSessionsCount: Array.isArray(parsed.routerSessions) ? parsed.routerSessions.length : null,
-    activeSlots: Array.isArray(parsed.pools) ? parsed.pools.map(p => [p.poolKey, p.activeSlots]) : [],
-    totalTokenUsage: parsed.totalTokenUsage?.totalTokens ?? null,
-    routerSelfTokenUsage: parsed.routerSelfTokenUsage?.totalTokens ?? null,
-    workerPoolTokenUsage: parsed.workerPoolTokenUsage?.totalTokens ?? null,
-    watchdogTokenUsage: parsed.watchdogTokenUsage?.totalTokens ?? null,
-  }
+  cliDoctor = JSON.parse(out)
 } catch (err) {
-  daemonError = err instanceof Error ? err.message : String(err)
+  cliDoctorError = err instanceof Error ? err.message : String(err)
+}
+
+let ledgerReport = null
+let ledgerReportError = null
+try {
+  const out = execFileSync(process.execPath, [join(repoRoot, 'bin/super-agent.mjs'), 'report', '--since', '24h'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    timeout: 8000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  ledgerReport = JSON.parse(out)
+} catch (err) {
+  ledgerReportError = err instanceof Error ? err.message : String(err)
+}
+
+const launchdPointsToRelease = cliDoctor?.release?.launchdPointsToRelease === true
+const hostSupported = cliDoctor?.hostCompatibility?.supported === true
+const warnings = []
+if (!launchdPointsToRelease) {
+  warnings.push('launchd 当前未指向独立 releases/<sha> 目录，仍在运行开发目录源码')
+}
+if (!hostSupported) {
+  warnings.push(cliDoctor?.hostCompatibility?.reason ?? 'AGY 宿主版本未通过兼容性检查')
 }
 
 const report = {
   checkedAt: new Date().toISOString(),
-  daemon: daemonStatus ?? { online: false, error: daemonError },
+  daemon: cliDoctor?.daemon ?? { online: false, error: cliDoctorError },
+  release: cliDoctor?.release ?? null,
+  hostCompatibility: cliDoctor?.hostCompatibility ?? null,
+  ledger24h: ledgerReport ?? { error: ledgerReportError },
+  warnings,
   configs: {
     agyApp: {
       path: appCfgPath,

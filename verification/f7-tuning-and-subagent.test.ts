@@ -632,11 +632,13 @@ test('P0-2: 三级模型证明区分配置与实际推理且 minTimestamp 过滤
           summary: 'done without runtime proof',
           accepted: true,
         }, { 'agy-cli': mockCfgOnlyAdapter })
-        assert.equal(blocked.status, 'failed')
+        assert.equal(blocked.status, 'completed')
         assert.equal(blocked.generation, 1)
         assert.equal(blocked.runtimeModelConfirmed, false)
         assert.equal(blocked.modelUnconfirmed, true)
-        assert.match(blocked.waitReason ?? '', /model_unconfirmed/)
+        assert.equal(blocked.modelProof, 'unconfirmed')
+        const outboxItems = unconfDomain.store.listOutbox()
+        assert.ok(outboxItems.some(item => item.text.includes('[模型未证实]') && item.text.includes('done without runtime proof')))
       } finally {
         unconfDomain.close()
       }

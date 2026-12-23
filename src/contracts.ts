@@ -139,10 +139,14 @@ export interface OrchestratorModelProof {
   readonly executor: OrchestratorRoleProof
 }
 
+export type ModelProofStatus = 'confirmed' | 'unconfirmed' | 'mismatch' | 'not_required'
+export type OutboxStatus = ReplyStatus | 'expired'
+
 export interface ModelEvidenceFields {
   readonly resolvedModelId?: string | null
   readonly hostModelName?: string | null
   readonly modelUnconfirmed?: boolean
+  readonly modelProof?: ModelProofStatus
   readonly modelEvidenceSource?: ModelEvidenceSource | null
   readonly modelEvidenceAt?: string | null
   readonly acpVersion?: string | null
@@ -242,8 +246,13 @@ export interface HostRoutingSettings {
   readonly routing: 'same-surface'
   readonly guardrails: {
     readonly maxExclusiveExec: number
+    readonly defaultBudgetTokens?: number
+    readonly defaultMaxDurationMs?: number
+    readonly defaultMaxSteps?: number
   }
   readonly archiveRetentionDays?: number
+  readonly outboxRetentionDays?: number
+  readonly routerSessionArchiveDays?: number
   readonly gitea?: {
     readonly baseUrl?: string
   }
@@ -262,8 +271,15 @@ export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {
   defaultSurface: 'codex-cli',
   routerHost: 'agy-cli',
   routing: 'same-surface',
-  guardrails: { maxExclusiveExec: 4 },
+  guardrails: {
+    maxExclusiveExec: 4,
+    defaultBudgetTokens: 5_000_000,
+    defaultMaxDurationMs: 1_800_000,
+    defaultMaxSteps: 150,
+  },
   archiveRetentionDays: 14,
+  outboxRetentionDays: 7,
+  routerSessionArchiveDays: 7,
   pools: {
     'agy-app': {
       maxWorkers: 8,
@@ -301,6 +317,8 @@ export interface TaskInput {
   readonly threads?: readonly string[]
   readonly priority?: number
   readonly budgetTokens?: number
+  readonly maxDurationMs?: number
+  readonly maxSteps?: number
   readonly complexity?: 'simple' | 'standard' | 'complex'
   readonly model?: string | null
   readonly provider?: string
@@ -744,7 +762,7 @@ export interface OutboxRecord {
   readonly ticketId?: string
   readonly text: string
   readonly immediate: boolean
-  readonly status: ReplyStatus
+  readonly status: OutboxStatus
   readonly createdAt: string
   readonly updatedAt: string
 }

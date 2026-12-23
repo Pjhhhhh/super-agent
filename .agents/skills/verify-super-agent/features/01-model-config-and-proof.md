@@ -24,3 +24,5 @@ node --import tsx .agents/skills/verify-super-agent/scripts/verify-feature.ts \
 ## Gotchas
 - AGY App 当前将 Orchestrator 字段保存为 `"MODEL_UNSPECIFIED"`，不可把它伪造成默认 High 模型或静默回退读取 AGY CLI 配置。
 - AGY CLI 1.6.2 真实转录只记录 `gemini-pro-orchestrator-neon` 与 `gemini-flash-worker-agy` 别名；因此锁定具体子模型会诚实报 `model_unconfirmed`，如需严格单模型实证应直接指定具体单模型。
+
+- 备注：纯 `live_read + local_only` 单缺少运行时子模型实证时按 `07-readonly-unconfirmed-and-budget-breaker` 保留结论并标 `modelProof: "unconfirmed"`；写单继续阻断。

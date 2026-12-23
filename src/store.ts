@@ -13,7 +13,7 @@ import {
   isNoWorkspace,
   type AccessMode, type AdapterKind, type AgentRole, type AssignmentStatus, type AttentionKind, type AttentionRecord,
   type AttentionStatus, type ExecutionPoolKey, type GitDeliveryMode, type LeaseRecord, type OutboxRecord, type PoolKey,
-  type TicketStatus, type TokenUsageSummary,
+  type OutboxStatus, type TicketStatus, type TokenUsageSummary,
 } from './contracts.ts'
 
 export interface TicketIndexRow {
@@ -76,6 +76,7 @@ export interface RouterSessionRow {
   readonly title: string | null
   readonly baselineUsage: TokenUsageSummary | null
   readonly tokenUsage: TokenUsageSummary | null
+  readonly archivedAt?: string | null
   readonly createdAt: string
   readonly updatedAt: string
 }
@@ -162,6 +163,7 @@ function toRouterSessionRow(row: SqlRow): RouterSessionRow {
     title: nullableTextCol(row, 'title'),
     baselineUsage: rawBaseline === null ? null : parseJson<TokenUsageSummary>(rawBaseline),
     tokenUsage: rawUsage === null ? null : parseJson<TokenUsageSummary>(rawUsage),
+    archivedAt: nullableTextCol(row, 'archived_at'),
     createdAt: textCol(row, 'created_at'),
     updatedAt: textCol(row, 'updated_at'),
   }
@@ -231,7 +233,7 @@ function toOutboxRecord(row: SqlRow): OutboxRecord {
     ...(ticketId !== null ? { ticketId } : {}),
     text: textCol(row, 'text'),
     immediate: numCol(row, 'immediate') === 1,
-    status: textCol(row, 'status') as ReplyStatus,
+    status: textCol(row, 'status') as OutboxStatus,
     createdAt: textCol(row, 'created_at'),
     updatedAt: textCol(row, 'updated_at'),
   }
@@ -399,6 +401,10 @@ export class Store implements Repositories {
         this.db.exec('ALTER TABLE sa_worker_handle ADD COLUMN usage_json TEXT')
       }
       this.db.exec('CREATE INDEX IF NOT EXISTS sa_worker_handle_host_session ON sa_worker_handle(host_session_id)')
+      const routerCols = this.db.prepare('PRAGMA table_info(sa_router_session)').all() as Array<{ name?: string }>
+      if (!routerCols.some(col => col.name === 'archived_at')) {
+        this.db.exec('ALTER TABLE sa_router_session ADD COLUMN archived_at TEXT')
+      }
     } catch (error) {
       this.db.close()
       throw error
@@ -761,7 +767,31 @@ export class Store implements Repositories {
     return row ? toOutboxRecord(row) : undefined
   }
 
-  listOutbox(status?: ReplyStatus): OutboxRecord[] {
+  expireStaleOutbox(ttlMs: number): number {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return 0
+    const nowIso = this.now()
+    const nowMs = Date.parse(nowIso)
+    if (Number.isNaN(nowMs)) return 0
+    const cutoffIso = new Date(nowMs - ttlMs).toISOString()
+    const result = this.db.prepare(
+      "UPDATE sa_outbox SET status='expired', updated_at=? WHERE status='pending' AND created_at < ?",
+    ).run(nowIso, cutoffIso)
+    return Number(result.changes ?? 0)
+  }
+
+  archiveStaleRouterSessions(ttlMs: number): number {
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return 0
+    const nowIso = this.now()
+    const nowMs = Date.parse(nowIso)
+    if (Number.isNaN(nowMs)) return 0
+    const cutoffIso = new Date(nowMs - ttlMs).toISOString()
+    const result = this.db.prepare(
+      "UPDATE sa_router_session SET archived_at=?, status='idle' WHERE archived_at IS NULL AND updated_at < ?",
+    ).run(nowIso, cutoffIso)
+    return Number(result.changes ?? 0)
+  }
+
+  listOutbox(status?: OutboxStatus): OutboxRecord[] {
     const rows = status
       ? this.db.prepare('SELECT * FROM sa_outbox WHERE status=? ORDER BY rowid').all(status)
       : this.db.prepare('SELECT * FROM sa_outbox ORDER BY rowid').all()
@@ -1026,8 +1056,11 @@ export class Store implements Repositories {
     )
   }
 
-  listRouterSessions(filter?: { workspaceDir?: string; surface?: PoolKey }): RouterSessionRow[] {
+  listRouterSessions(filter?: { workspaceDir?: string; surface?: PoolKey; includeArchived?: boolean }): RouterSessionRow[] {
     const clauses: string[] = []
+    if (filter?.includeArchived !== true) {
+      clauses.push('archived_at IS NULL')
+    }
     const args: SQLInputValue[] = []
     if (filter?.workspaceDir !== undefined) {
       clauses.push('workspace_dir=?')

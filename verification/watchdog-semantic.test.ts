@@ -51,6 +51,7 @@ function setupRunningTicket(dir: string, clock: ReturnType<typeof makeClock>, se
   const settings: HostRoutingSettings = {
     ...DEFAULT_HOST_ROUTING_SETTINGS,
     diagnoseStalls: true,
+    guardrails: { ...DEFAULT_HOST_ROUTING_SETTINGS.guardrails, defaultMaxDurationMs: 4 * 60 * 60 * 1000 },
     ...settingsOverride,
   }
   const adapter = new InMemoryExecutorAdapter()
