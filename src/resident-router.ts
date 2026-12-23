@@ -971,6 +971,10 @@ export class ResidentRouter {
       || sessionId === this.hostSlots['codex-cli'].hostSessionId
   }
 
+  hasActiveWindowTurn(surface: PoolKey, clientSessionId: string): boolean {
+    return (this.activeWindowTurnCounts.get(`${surface}\0${clientSessionId}`) ?? 0) > 0
+  }
+
   recordTokenUsage(usage: TokenUsageSummary): void {
     this.archivedTokenUsage = aggregateTokenUsage([this.archivedTokenUsage, usage])
     this.persistState()

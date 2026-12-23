@@ -944,7 +944,7 @@ test('11. 面板渲染包含 needs_reconcile 提醒与标题优先展示', () =>
   assert.ok(html.includes('需人工核对原因: '))
 })
 
-test('12. 面板排序置顶活跃单、隐藏终态 Watchdog 提醒、回执倒序去前缀、动态 Pools 与折叠空闲会话', async () => {
+test('12. 面板排序置顶活跃单、隐藏终态 Watchdog 提醒、回执倒序去前缀、动态 Pools 与仅显示在用 Router 会话', async () => {
   await withTempDir(async dir => {
     const { coordinator } = await startCoordinator(dir)
     try {
@@ -972,6 +972,8 @@ test('12. 面板排序置顶活跃单、隐藏终态 Watchdog 提醒、回执倒
         watchdogTokenUsage: { totalTokens: 1200, inputTokens: 1000, cachedInputTokens: 0, outputTokens: 200 },
         routerSessions: [
           { clientSessionId: 'active-s1', surface: 'agy-app', workspace: NO_WORKSPACE, status: 'active', title: '当前主会话\n补充', ticketIds: ['T-03'], selfTokenUsage: { totalTokens: 300, inputTokens: 200, cachedInputTokens: 0, outputTokens: 100 } },
+          { clientSessionId: 'polluted-1', surface: 'agy-cli', workspace: '/tmp/sa-isolated/state', status: 'active', title: '你是 Super Agent 全局常驻轻量只读 Router。\n内部提示', ticketIds: [], selfTokenUsage: null },
+          { clientSessionId: 'polluted-cwd', surface: 'agy-cli', workspace: '/tmp/sa-isolated/state/router-empty-cwd', status: 'active', title: '内部目录', ticketIds: [], selfTokenUsage: null },
           { clientSessionId: 'idle-1', surface: 'agy-cli', workspace: NO_WORKSPACE, status: 'idle', title: null, ticketIds: [], selfTokenUsage: null },
           { clientSessionId: 'idle-2', surface: 'agy-cli', workspace: NO_WORKSPACE, status: 'idle', title: null, ticketIds: [], selfTokenUsage: null },
           { clientSessionId: 'idle-3', surface: 'agy-cli', workspace: NO_WORKSPACE, status: 'idle', title: null, ticketIds: [], selfTokenUsage: null },
@@ -997,12 +999,12 @@ test('12. 面板排序置顶活跃单、隐藏终态 Watchdog 提醒、回执倒
       assert.ok(receipts[0]!.textContent.includes('待回投'))
       assert.ok(receipts[1]!.textContent.includes('旧已完成任务'))
 
-      assert.equal(panel.root.find(el => 'data-router-session' in el.attrs).length, 3, '超过 5 条且含空闲空会话时应默认折叠')
-      const expandBtn = panel.root.byAttr('data-action', 'toggle-idle-sessions')[0]!
-      assert.ok(expandBtn.textContent.includes('展开其余 3 条历史空闲会话'))
-      expandBtn.fire('click')
-      assert.equal(panel.root.find(el => 'data-router-session' in el.attrs).length, 6, '点击展开后应显示全部会话')
-      assert.ok(panel.root.byAttr('data-action', 'toggle-idle-sessions')[0]!.textContent.includes('收起历史空闲会话'))
+      const sessionCards = panel.root.find(el => 'data-router-session' in el.attrs)
+      assert.equal(sessionCards.length, 1, '面板仅应展示正在使用的真实 Router 会话')
+      assert.equal(sessionCards[0]!.attrs['data-router-session'], 'active-s1')
+      assert.equal(panel.root.byAttr('data-tab', 'sessions')[0]!.textContent, '会话1')
+      assert.ok(panel.root.byAttr('data-node', 'router')[0]!.textContent.includes('1 在用'))
+      assert.equal(panel.root.byAttr('data-action', 'toggle-idle-sessions').length, 0, '不得渲染历史空闲折叠按钮')
     } finally {
       await coordinator.stop()
     }

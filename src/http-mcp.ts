@@ -137,6 +137,17 @@ interface RouterSession {
 
 type WaitWakeReason = 'settled' | 'attention' | 'blocked' | 'timeout' | 'empty' | 'cancelled' | 'daemon_stopping'
 
+const ACTIVE_ROUTER_SESSION_TTL_MS = 5 * 60 * 1000
+const INTERNAL_ROUTER_PROMPT_PREFIX = '你是 Super Agent 全局常驻轻量只读 Router。'
+
+function isPollutedInternalRouterSessionRow(row: {
+  readonly workspaceDir: string
+  readonly title: string | null
+}): boolean {
+  if (row.workspaceDir.endsWith('/router-empty-cwd')) return true
+  return typeof row.title === 'string' && row.title.trimStart().startsWith(INTERNAL_ROUTER_PROMPT_PREFIX)
+}
+
 interface WaitRegistration {
   readonly workspace?: string | undefined
   readonly ticketIds: readonly string[] | null
@@ -1950,6 +1961,7 @@ export class CoordinatorServer {
       this.syncLegacyAgyAppDrainAdapter()
       await this.domain.reconcileStartup(this.adapters)
       this.residentRouter.reconcileStartup()
+      this.reconcileStaleActiveRouterSessions({ startup: true })
       this.syncLegacyAgyAppDrainAdapter()
       if (this.domain.store.listTicketIndices({status:'queued'}).length || this.domain.hasPendingReconcileWork()) this.scheduleDispatch()
       for (const item of this.domain.store.listPendingAttentions()) {
@@ -3078,10 +3090,34 @@ export class CoordinatorServer {
     })
   }
 
+  private reconcileStaleActiveRouterSessions(options?: {
+    readonly startup?: boolean
+    readonly nowMs?: number
+  }): void {
+    const startup = options?.startup === true
+    const parsedClock = Date.parse(this.clockFn())
+    const nowMs = options?.nowMs ?? (Number.isFinite(parsedClock) ? parsedClock : Date.now())
+    for (const row of this.domain.store.listRouterSessions()) {
+      if (row.status !== 'active') continue
+      if (!startup && this.residentRouter.hasActiveWindowTurn(row.surface, row.clientSessionId)) continue
+      const updatedMs = Date.parse(row.updatedAt)
+      if (startup || !Number.isFinite(updatedMs) || (nowMs - updatedMs) > ACTIVE_ROUTER_SESSION_TTL_MS) {
+        this.domain.store.upsertRouterSession({
+          ...row,
+          status: 'idle',
+          updatedAt: row.updatedAt,
+        })
+      }
+    }
+  }
+
   private refreshTranscriptUsagesThrottled(): void {
-    const nowMs = Date.now()
+    const parsedClock = Date.parse(this.clockFn())
+    const nowMs = Number.isFinite(parsedClock) ? parsedClock : Date.now()
+    this.reconcileStaleActiveRouterSessions({ nowMs })
     const policy = this.domain.getAutoRoutePolicy()
     for (const row of this.domain.store.listRouterSessions()) {
+      if (isPollutedInternalRouterSessionRow(row)) continue
       if (resolveSurfaceAutoRoute(policy, row.surface).effective === 'passthrough') continue
       if (this.directTurnSessions.has(`${row.surface}\0${row.clientSessionId}`)) continue
       if (row.status !== 'active' && !row.transcriptPath) continue
@@ -3162,7 +3198,7 @@ export class CoordinatorServer {
     readonly watchdogTokenUsage: TokenUsageSummary | null
     readonly totalTokenUsage: TokenUsageSummary | null
   } {
-    const rawRows = this.domain.store.listRouterSessions()
+    this.reconcileStaleActiveRouterSessions()
     const workerHostSessions = new Set(this.domain.store.listAllWorkerHostSessionIds(5000))
     const ticketsBySessionKey = new Map<string, TicketSummaryView[]>()
     for (const t of allTickets) {
@@ -3172,19 +3208,25 @@ export class CoordinatorServer {
       else ticketsBySessionKey.set(k, [t])
     }
     const allRouterSessions: RouterSessionView[] = []
-    for (const row of rawRows) {
+    const ledgerSelfUsages: Array<TokenUsageSummary | null> = []
+    for (const row of this.domain.store.listRouterSessions()) {
       if (
         !row.clientSessionId
         || row.clientSessionId.startsWith('cli-')
         || row.clientSessionId.startsWith('bridge-')
         || workerHostSessions.has(row.clientSessionId)
+        || this.residentRouter.isActiveResidentSession(row.clientSessionId)
+        || isPollutedInternalRouterSessionRow(row)
       ) {
         continue
       }
+      ledgerSelfUsages.push(row.tokenUsage)
       const ownedTickets = ticketsBySessionKey.get(`${row.surface}\0${row.clientSessionId}`) ?? []
       const activeTicketCount = ownedTickets.filter(
         t => !['completed', 'cancelled', 'failed', 'paused'].includes(t.status),
       ).length
+      const inUse = row.status === 'active' || activeTicketCount > 0
+      if (!inUse) continue
       const spawnedWorkerTokenUsage = aggregateTokenUsage(ownedTickets.map(t => t.tokenUsage))
       const attributedTokenUsage = aggregateTokenUsage([row.tokenUsage, spawnedWorkerTokenUsage])
       const isPartial = row.tokenUsage === null && spawnedWorkerTokenUsage !== null
@@ -3213,7 +3255,7 @@ export class CoordinatorServer {
     const residentUsage = this.residentRouter.getTokenUsage()
     const routerSelfTokenUsage = this.residentRouter.hasHandledTurn()
       ? residentUsage
-      : aggregateTokenUsage(allRouterSessions.map(s => s.selfTokenUsage))
+      : aggregateTokenUsage(ledgerSelfUsages)
     const workerPoolTokenUsage = aggregateTokenUsage(allTickets.map(t => t.tokenUsage))
     const watchdogTokenUsage = aggregateWatchdogTokenUsage(this.domain.store)
     const totalTokenUsage = aggregateTokenUsage([routerSelfTokenUsage, workerPoolTokenUsage, watchdogTokenUsage])
@@ -4085,6 +4127,7 @@ export class CoordinatorServer {
       clientSessionId.startsWith('cli-')
       || clientSessionId.startsWith('bridge-')
       || this.domain.store.isKnownWorkerHostSessionId(clientSessionId)
+      || this.residentRouter.isActiveResidentSession(clientSessionId)
     ) {
       sendJson(res, 200, {
         isWorker: true,
