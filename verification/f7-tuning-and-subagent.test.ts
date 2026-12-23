@@ -13,7 +13,7 @@ import { readCodexRolloutModelEvidence } from '../src/adapters/codex-transcript.
 import { aggregateTokenUsage, DEFAULT_HOST_ROUTING_SETTINGS, parseTokenUsage, type HostRoutingSettings, type HostWorkerAdapter, type WorkerHandle } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { formatModelEvidenceLine } from '../src/model-evidence.ts'
 import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'

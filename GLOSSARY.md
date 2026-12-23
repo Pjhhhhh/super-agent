@@ -61,7 +61,7 @@ _Avoid_: 作业轮次、Run
 _Avoid_: 进度回执、结果包
 
 **Attention**:
-当 **Worker** 提出需要人类拍板的问题、原生安全审批请求，或跨体系接管触发旧体系显式复核冲突（`takeover_review_conflict`：`reassign` / `keep_original` / `keep_paused`）时，挂载在 **Ticket** 上等待答复的阻塞项。
+当 **Worker** 提出需要人类拍板的问题或原生安全审批请求时，挂载在 **Ticket** 上等待答复的阻塞项。
 _Avoid_: 人工干预项、弹窗审批
 
 **Outbox**:
@@ -79,7 +79,7 @@ _Avoid_: 前台助手、ControlSurface
 _Avoid_: OrchestratorLedger、总控网关
 
 **Executor**:
-遵循内核抽象端口（`start` / `deliver` / `stop` / `checkInputInHistory`）、具体拉起并管理后台运行实例的执行端口实现，当前由 `agy-cli` 与 `codex-cli` 双后台执行池（`ExecutionPoolKey`）承接新任务与主动接管迁移（`agy-app` 仅保留存量在途单退场只读查停与静默确认）。
+遵循内核抽象端口（`start` / `deliver` / `stop` / `checkInputInHistory`）、具体拉起并管理后台运行实例的执行端口实现，当前由 `agy-cli` 与 `codex-cli` 双后台执行池（`ExecutionPoolKey`）承接全部后台执行与主动接管迁移。
 _Avoid_: WorkerRuntime、执行驱动
 
 **Worker**:
@@ -87,7 +87,7 @@ _Avoid_: WorkerRuntime、执行驱动
 _Avoid_: 子代理容器、执行器
 
 **Watchdog**:
-独立运行的只读巡检角色，在正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，自动识别长任务 `checkpoint` 活跃、`pending_review` 豁免与 `host_unreachable`，仅在真实停滞或连续失败时发起有限安全恢复（`maxSafeRecoveries`）或诊断。
+独立运行的只读巡检角色，在正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，自动识别长任务 `checkpoint` 活跃、`parent_join` 豁免与 `host_unreachable`，仅在真实停滞或连续失败时发起有限安全恢复（`maxSafeRecoveries`）或诊断。
 _Avoid_: HealthWatchdog、心跳定时器
 
 **Access Mode**:

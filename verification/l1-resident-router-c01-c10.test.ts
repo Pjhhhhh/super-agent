@@ -12,7 +12,7 @@ import {
 } from '../src/contracts.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { installHostHooks } from '../src/hooks-config.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import {
   RESIDENT_ROUTER_TOKEN_HEADER,

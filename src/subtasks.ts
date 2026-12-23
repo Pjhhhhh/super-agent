@@ -24,8 +24,6 @@ export interface TicketSchedulingMeta {
   readonly humanPriority?: number
   readonly originSurface?: SurfaceKey | null
   readonly allowSubagents?: boolean
-  readonly reviewRequired?: boolean
-  readonly reviewTargetTicketId?: string | null
   readonly isolateWorktreeMode?: 'auto' | 'always' | 'never' | null
   readonly explicitPool?: ExecutionPoolKey | null
   readonly explicitOldPoolReauthorizedAt?: string | null
@@ -155,8 +153,6 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
     allowSubagents: raw?.allowSubagents === true,
     humanPriority: typeof raw?.humanPriority === 'number' && Number.isFinite(raw.humanPriority) ? Math.max(0, Math.trunc(raw.humanPriority)) : 0,
     originSurface: isSurfaceKey(raw?.originSurface) ? raw.originSurface : null,
-    reviewRequired: raw?.reviewRequired === true,
-    reviewTargetTicketId: parseOptionalText(raw?.reviewTargetTicketId)?.toUpperCase() ?? null,
     isolateWorktreeMode,
     explicitPool: raw?.explicitPool === 'agy-cli' || raw?.explicitPool === 'codex-cli' ? raw.explicitPool : null,
     explicitOldPoolReauthorizedAt: parseOptionalText(raw?.explicitOldPoolReauthorizedAt),
@@ -185,8 +181,6 @@ export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<Tic
     allowSubagents: meta.allowSubagents !== undefined ? meta.allowSubagents === true : current.allowSubagents === true,
     humanPriority: meta.humanPriority !== undefined ? meta.humanPriority : current.humanPriority,
     originSurface: meta.originSurface !== undefined ? meta.originSurface : current.originSurface,
-    reviewRequired: meta.reviewRequired !== undefined ? meta.reviewRequired : current.reviewRequired,
-    reviewTargetTicketId: meta.reviewTargetTicketId !== undefined ? meta.reviewTargetTicketId : current.reviewTargetTicketId,
     isolateWorktreeMode: meta.isolateWorktreeMode !== undefined ? meta.isolateWorktreeMode : current.isolateWorktreeMode,
     explicitPool: meta.explicitPool !== undefined ? meta.explicitPool : current.explicitPool,
     explicitOldPoolReauthorizedAt: meta.explicitOldPoolReauthorizedAt !== undefined

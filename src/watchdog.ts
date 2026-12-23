@@ -22,7 +22,6 @@ export const DEFAULT_SLEEP_JUMP_THRESHOLD_MS = 15 * 1000
 export const DEFAULT_TICKET_COOLDOWN_MS = 15 * 60 * 1000
 export const DEFAULT_MAX_CONCURRENT_DIAGNOSTICS = 1
 export const DEFAULT_MAX_PER_FINGERPRINT = 2
-export const DEFAULT_AGY_APP_ORPHAN_GRACE_MS = 60 * 1000
 export const DEFAULT_MAX_SAFE_RECOVERIES = 2
 
 const WATCHDOG_STATE_KIND = 'watchdog_state'
@@ -203,7 +202,6 @@ export interface WatchdogOptions {
   readonly maxConcurrentDiagnostics?: number
   readonly ticketCooldownMs?: number
   readonly maxPerFingerprint?: number
-  readonly agyAppOrphanGraceMs?: number
   readonly maxSafeRecoveries?: number
   readonly diagnose?: WatchdogDiagnoseHook
   readonly semanticProbe?: (
@@ -330,7 +328,6 @@ export class Watchdog {
   private readonly maxConcurrentDiagnostics: number
   private readonly ticketCooldownMs: number
   private readonly maxPerFingerprint: number
-  private readonly agyAppOrphanGraceMs: number
   private readonly maxSafeRecoveries: number
   private readonly diagnose?: WatchdogDiagnoseHook
   private readonly semanticProbe?: WatchdogOptions['semanticProbe']
@@ -351,7 +348,6 @@ export class Watchdog {
     this.maxConcurrentDiagnostics = options.maxConcurrentDiagnostics ?? DEFAULT_MAX_CONCURRENT_DIAGNOSTICS
     this.ticketCooldownMs = options.ticketCooldownMs ?? DEFAULT_TICKET_COOLDOWN_MS
     this.maxPerFingerprint = options.maxPerFingerprint ?? DEFAULT_MAX_PER_FINGERPRINT
-    this.agyAppOrphanGraceMs = options.agyAppOrphanGraceMs ?? DEFAULT_AGY_APP_ORPHAN_GRACE_MS
     this.maxSafeRecoveries = options.maxSafeRecoveries ?? DEFAULT_MAX_SAFE_RECOVERIES
     this.diagnose = options.diagnose
     this.semanticProbe = options.semanticProbe
@@ -579,10 +575,7 @@ export class Watchdog {
 
   private isNormalWaitExempt(row: TicketIndexRow): boolean {
     if (this.domain.store.getDoc<{ frozen?: boolean }>('takeover_migration', row.id)?.frozen === true) return true
-    if (row.status === 'verifying' && (
-      Boolean(this.domain.store.getDoc('parent_join', row.id))
-      || Boolean(this.domain.store.getDoc('pending_review', row.id))
-    )) {
+    if (row.status === 'verifying' && Boolean(this.domain.store.getDoc('parent_join', row.id))) {
       return true
     }
     return false
@@ -621,17 +614,6 @@ export class Watchdog {
           }
         }
         if (quiescence.quiescent) {
-          if (handle.adapter === 'agy-app') {
-            const mtimeAdapter = adapter as TranscriptMtimeProvider
-            const rawMtime = typeof mtimeAdapter.getTranscriptMtimeMs === 'function'
-              ? mtimeAdapter.getTranscriptMtimeMs(handle.hostSessionId)
-              : null
-            const transcriptMtimeMs = typeof rawMtime === 'number' && Number.isFinite(rawMtime) ? rawMtime : null
-            const lastActivity = Math.max(latestActivityMs(row, handle) ?? 0, transcriptMtimeMs ?? 0)
-            if (this.agyAppOrphanGraceMs > 0 && lastActivity > 0 && (wallMs - lastActivity) < this.agyAppOrphanGraceMs) {
-              return null
-            }
-          }
           return {
             anomaly: 'orphan_quiescent',
             reason: 'Watchdog 检测到孤儿工单: Worker 已静默退出但未汇报结果',

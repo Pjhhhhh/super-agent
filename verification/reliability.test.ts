@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import test from 'node:test'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type TaskInput } from '../src/contracts.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { readCodexFinal } from '../src/codex-result.ts'
 

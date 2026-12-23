@@ -9,7 +9,7 @@ import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS } from '../src/contracts.ts'
 import { callDecisionMemory } from '../src/decision-memory.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { ingestLocalSource } from '../src/local-source.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
@@ -103,69 +103,9 @@ test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取�
   assert.ok(['queued', 'running'].includes(c.domain.get(parent!.id)!.status))
 })
 
-test('真实入口验收 2：CLI preauth + trial --preauth + 撤回拒绝', async t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-acc-2-')))
-  const repo = join(root, 'repo')
-  mkdirSync(repo)
-  const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: 'pipe' }).trim()
-  git('init', '-b', 'main')
-  git('config', 'user.name', 'Test')
-  git('config', 'user.email', 'test@example.invalid')
-  writeFileSync(join(repo, 'file'), 'broken')
-  git('add', 'file')
-  git('commit', '-m', 'base')
-
-  const command = [process.execPath, '-e', 'process.exit(0)']
-  const paths = resolvePaths({ homeDir: join(root, 'home') })
-  const adapter = new InMemoryExecutorAdapter()
-  const c = new CoordinatorServer({
-    paths, port: 0, watchdogIntervalMs: null, adapters: { memory: adapter },
-    settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, verification: { [repo]: [command] } },
-  })
-  await c.start()
-  t.after(() => c.stop())
-
-  const { eventRef } = c.domain.ingestEvent({
-    opId: 'ev-pre', source: 'ci', workspace: repo, thread: 'ci:repo#1', text: 'fail',
-  })
-  const [review] = c.domain.submit({
-    opId: 'rev-pre', eventRef, workspace: repo,
-    channel: { surface: 'codex-cli', clientSessionId: 'pf1' },
-    message: 'precheck', tasks: [{ title: 'review', instructions: 'read', role: 'reviewer', mode: 'live_read' }],
-  })
-  await c.runDispatchTick()
-  const revRunning = c.domain.get(review!.id)!
-  adapter.markExited(revRunning.assignmentId!)
-  const revDone = await c.domain.complete(revRunning.id, {
-    assignmentId: revRunning.assignmentId!, generation: revRunning.generation,
-    requirementsVersion: revRunning.requirementsVersion, accepted: true, summary: 'reproduced',
-  }, adapter)
-
-  const granted = await runCli([
-    'preauth', 'grant', '--id', 'acc-rule', '--workspace', repo, '--sources', 'ci',
-    '--max-trials', '1', '--expires', '2027-06-01T00:00:00Z', '--home', paths.homeDir,
-  ])
-  assert.equal(granted.id, 'acc-rule')
-  const list = await runCli(['preauth', 'list', '--home', paths.homeDir])
-  assert.equal((list as any).length, 1)
-
-  const trial = await runCli([
-    'trial', revDone.id, '--preauth', 'acc-rule', '--report', revDone.refs.report!,
-    '--text', 'fix only file', '--revision', '0',
-    '--surface', 'codex-cli', '--session', 'pf1', '--workspace', repo, '--home', paths.homeDir,
-  ])
-  assert.equal(trial.mode, 'write')
-  assert.equal(trial.gitDeliveryMode, 'local_only')
-
-  await runCli(['preauth', 'revoke', 'acc-rule', '--home', paths.homeDir])
-  const revokedList = await runCli(['preauth', 'list', '--home', paths.homeDir])
-  assert.ok((revokedList as any)[0].revokedAt)
-})
-
-test('真实入口验收 3：CLI a2a 双实例完整闭环 + inbox 投递阶段审计 + 隐私防泄漏 + 预算阻断', async t => {
+test('真实入口验收 2：inbox 投递阶段审计 + 隐私防泄漏 + 预算阻断', async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-acc-3-')))
   const homeA = join(root, 'homeA')
-  const homeB = join(root, 'homeB')
   const ws = join(root, 'ws')
   mkdirSync(ws)
   const settingsPath = join(root, 'settings.json')
@@ -177,25 +117,8 @@ test('真实入口验收 3：CLI a2a 双实例完整闭环 + inbox 投递阶段�
     paths: resolvePaths({ homeDir: homeA }), port: 0, adapters: { memory: adapterA },
     settings: loadHostRoutingSettings(settingsPath), watchdogIntervalMs: null, coalesceMs: 10,
   })
-  const cB = new CoordinatorServer({
-    paths: resolvePaths({ homeDir: homeB }), port: 0, adapters: {},
-    settings: DEFAULT_HOST_ROUTING_SETTINGS, watchdogIntervalMs: null,
-  })
   await cA.start()
-  await cB.start()
-  t.after(async () => { await cA.stop(); await cB.stop() })
-
-  const dlg = await runCli([
-    'a2a', 'delegate', '--home', homeA, '--to-home', homeB,
-    '--id', 'acc-a2a-1', '--scope', '核对隔离测试报告', '--expires', '2027-06-01T00:00:00Z',
-  ])
-  assert.equal(dlg.status, 'offered')
-  assert.equal((await runCli(['a2a', 'accept', '--home', homeB, '--to-home', homeA, '--id', dlg.id])).status, 'accepted')
-  assert.equal((await runCli(['a2a', 'progress', '--home', homeB, '--to-home', homeA, '--id', dlg.id, '--progress', 'checking'])).status, 'running')
-  assert.equal((await runCli(['a2a', 'attention', '--home', homeB, '--to-home', homeA, '--id', dlg.id, '--prompt', 'ok?'])).status, 'waiting')
-  assert.equal((await runCli(['a2a', 'answer', '--home', homeA, '--to-home', homeB, '--id', dlg.id, '--answer', 'yes'])).status, 'running')
-  assert.equal((await runCli(['a2a', 'complete', '--home', homeB, '--to-home', homeA, '--id', dlg.id, '--summary', 'done', '--report', 'report:1'])).status, 'completed')
-  assert.ok(((await runCli(['a2a', 'audit', '--home', homeA])) as any).length >= 6)
+  t.after(async () => { await cA.stop() })
 
   const ev = ingestLocalSource(cA.domain, {
     source: 'email', instance: 'm.test', account: 'u', workspace: ws,

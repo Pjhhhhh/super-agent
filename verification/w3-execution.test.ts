@@ -15,7 +15,7 @@ import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { classifyCodexError, CodexAppServerAdapter } from '../src/adapters/codex-app-server.ts'
 import { classifyCodexMessages, readCodexAnswer } from '../src/codex-result.ts'
 import { Domain } from '../src/domain.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 

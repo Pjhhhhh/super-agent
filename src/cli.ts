@@ -22,7 +22,6 @@ import {
   parseExecutionPoolKey,
   parsePoolKey,
   parseOptionalReasoningEffort,
-  parseTakeoverReviewConflictDecision,
   poolSupportsNoWorkspace,
   resolveDefaultExecutionPool,
   resolveSurfaceAutoRoute,
@@ -52,25 +51,12 @@ import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { SourcePoller } from './source-poller.ts'
 import { socketDisplay } from './codex-inbox.ts'
 import { formatInboxReceiptLines, listenInbox } from './inbox.ts'
-import { runLocalExchange } from './local-exchange.ts'
 import {
   IndependentWatchdog,
   applyWatchdogPolicyAdjustment,
   listWatchdogPolicyHistory,
   rollbackWatchdogPolicy,
 } from './independent-watchdog.ts'
-import {
-  acceptA2A,
-  answerA2AAttention,
-  cancelA2A,
-  completeA2A,
-  delegateA2A,
-  raiseA2AAttention,
-  readA2AAudit,
-  reportA2AProgress,
-  revokeA2A,
-} from './a2a-delegation.ts'
-import { grantTrialPreauth, listTrialPreauths, revokeTrialPreauth } from './trial-preauth.ts'
 
 interface DaemonConnection {
   readonly port: number
@@ -108,7 +94,6 @@ const BOOLEAN_FLAGS = new Set([
   '--allow-all-workspaces',
   '--confirm-no-active-execution',
   '--ack-dirty-lease',
-  '--review-required',
   '--isolate-worktree',
   '--allow-model-turn',
   '--list',
@@ -158,7 +143,6 @@ const VALUE_FLAGS = new Set([
   '--priority',
   '--budget',
   '--complexity',
-  '--preauth',
   '--reason',
   '--hard-timeout',
   '--rollback',
@@ -173,14 +157,11 @@ const VALUE_FLAGS = new Set([
   '--new-model',
   '--new-effort',
   '--expires',
-  '--max-trials',
   '--sources',
   '--id',
   '--answer',
   '--progress',
-  '--decision',
   '--assignment',
-  '--review-verdict',
   '--generation',
 ])
 
@@ -664,13 +645,11 @@ function usage(): string {
     '用法: super-agent <command> [options]',
     '',
     '命令:',
-    '  exchange offer|accept|read|revoke|audit ... --home D  本机双实例报告引用授权',
     '  inbox --surface S --session S --workspace D [--once] [--codex-socket P] [--allow-model-turn]  空闲时接收后台回执，完整写出后确认',
     '  agy [--workspace D | --no-workspace] [--session ID] [--home D]  交互式 AGY CLI 薄包装器，空闲时实时回投后台回执',
     '  codex [--workspace D | --no-workspace] [--session ID] [--home D] [--codex-home D]  交互式 Codex CLI 薄包装器，空闲时实时回投后台回执',
     '  takeover <ticketId|sessionId> [--dry-run] [--home D]  本机接管 AGY/Codex 隔离会话',
   '  takeover T-01 --surface S --session S --workspace D --revision N  仅转交前台与未确认回执',
-    '  trial T-01 --surface S --session S --workspace D --revision N --report R --text 要求 --allow  本地独立工作树试修',
     '  event --input <JSON文件或->  提交一条本机来源记录',
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
     '  install-launchd                 生成（或注册）launchd 用户级 plist',
@@ -711,99 +690,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   const parsed = parseCliArgs(rest)
   const homeOverride = parsed.flags.get('--home')
-  if (command === 'exchange') {
-    process.stdout.write(JSON.stringify(runLocalExchange(homeOverride, parsed.positionals)) + '\n')
-    return
-  }
-  if (command === 'preauth') {
-    const sub = parsed.positionals[0]
-    const paths = resolvePaths({ homeDir: homeOverride })
-    const domain = new Domain({ dbPath: paths.dbPath })
-    try {
-      if (sub === 'list') {
-        process.stdout.write(JSON.stringify(listTrialPreauths(domain.store), null, 2) + '\n')
-        return
-      }
-      if (sub === 'grant') {
-        const workspace = parsed.flags.get('--workspace') ?? ''
-        const allowedSources = (parsed.flags.get('--sources') ?? '').split(',').map(s => s.trim()).filter(Boolean)
-        const maxTrials = parseIntFlag(parsed.flags.get('--max-trials') ?? '1', '--max-trials', { min: 1, max: 50 })
-        const expiresAt = parsed.flags.get('--expires') ?? ''
-        const rule = grantTrialPreauth(domain.store, {
-          ...(parsed.flags.get('--id') ? { id: parsed.flags.get('--id')! } : {}),
-          workspace,
-          allowedSources,
-          maxTrials,
-          expiresAt,
-          ...(parsed.flags.get('--reason') ? { note: parsed.flags.get('--reason')! } : {}),
-        })
-        process.stdout.write(JSON.stringify(rule, null, 2) + '\n')
-        return
-      }
-      if (sub === 'revoke') {
-        const id = parsed.positionals[1] ?? parsed.flags.get('--id') ?? ''
-        if (!id) throw new Error('preauth revoke 需要规则编号')
-        process.stdout.write(JSON.stringify(revokeTrialPreauth(domain.store, id), null, 2) + '\n')
-        return
-      }
-      throw new Error('preauth 仅支持 grant | list | revoke')
-    } finally {
-      domain.close()
-    }
-  }
-  if (command === 'a2a') {
-    const sub = parsed.positionals[0]
-    const home = resolvePaths({ homeDir: homeOverride }).homeDir
-    const peer = parsed.flags.get('--to-home') ?? parsed.positionals[1] ?? ''
-    if (sub === 'audit') {
-      process.stdout.write(JSON.stringify(readA2AAudit(home), null, 2) + '\n')
-      return
-    }
-    if (sub === 'delegate') {
-      const rec = delegateA2A({
-        fromHome: home,
-        toHome: peer,
-        opId: parsed.flags.get('--id') ?? randomUUID(),
-        scope: parsed.flags.get('--scope') ?? '',
-        maxMode: parsed.flags.get('--mode') === 'isolated_local_trial' ? 'isolated_local_trial' : 'live_read',
-        ...(parsed.flags.get('--budget') ? { budgetTokens: parseIntFlag(parsed.flags.get('--budget')!, '--budget', { min: 1 }) } : {}),
-        expiresAt: parsed.flags.get('--expires') ?? '',
-      })
-      process.stdout.write(JSON.stringify(rec, null, 2) + '\n')
-      return
-    }
-    const id = parsed.flags.get('--id') ?? parsed.positionals[2] ?? ''
-    if (!id || !peer) throw new Error(`a2a ${sub} 需要 --to-home 和 --id`)
-    if (sub === 'accept') {
-      process.stdout.write(JSON.stringify(acceptA2A(home, peer, id), null, 2) + '\n')
-      return
-    }
-    if (sub === 'progress') {
-      process.stdout.write(JSON.stringify(reportA2AProgress(home, peer, id, parsed.flags.get('--progress') ?? parsed.flags.get('--text') ?? ''), null, 2) + '\n')
-      return
-    }
-    if (sub === 'attention') {
-      process.stdout.write(JSON.stringify(raiseA2AAttention(home, peer, id, parsed.flags.get('--prompt') ?? ''), null, 2) + '\n')
-      return
-    }
-    if (sub === 'answer') {
-      process.stdout.write(JSON.stringify(answerA2AAttention(home, peer, id, parsed.flags.get('--answer') ?? ''), null, 2) + '\n')
-      return
-    }
-    if (sub === 'complete') {
-      process.stdout.write(JSON.stringify(completeA2A(home, peer, id, parsed.flags.get('--summary') ?? '', parsed.flags.get('--report') ?? ''), null, 2) + '\n')
-      return
-    }
-    if (sub === 'cancel') {
-      process.stdout.write(JSON.stringify(cancelA2A(home, peer, id), null, 2) + '\n')
-      return
-    }
-    if (sub === 'revoke') {
-      process.stdout.write(JSON.stringify(revokeA2A(home, peer, id), null, 2) + '\n')
-      return
-    }
-    throw new Error('a2a 仅支持 delegate | accept | progress | attention | answer | complete | cancel | revoke | audit')
-  }
   if (
     command === 'takeover'
     && parsed.positionals[0]?.trim()
@@ -965,18 +851,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const summary = parsed.flags.get('--summary') ?? parsed.flags.get('--text') ?? ''
     if (!summary.trim()) throw new Error('worker-report 需要提供 --summary <text>')
     const version = parsed.flags.get('--requirements-version')
-    const rawReviewVerdict = parsed.flags.get('--review-verdict')
-    let reviewVerdict: unknown
-    if (rawReviewVerdict !== undefined) {
-      try {
-        reviewVerdict = JSON.parse(rawReviewVerdict)
-      } catch (err) {
-        throw new Error(`--review-verdict 必须为合法 JSON: ${err instanceof Error ? err.message : String(err)}`)
-      }
-      if (!reviewVerdict || typeof reviewVerdict !== 'object' || Array.isArray(reviewVerdict)) {
-        throw new Error('--review-verdict 必须为 JSON 对象')
-      }
-    }
     const result = await callWorkerMcpTool({
       tokenFile,
       url,
@@ -987,7 +861,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         accepted: !hasRejected,
         ...(version !== undefined ? {requirementsVersion:parseIntFlag(version, '--requirements-version', {min:1})} : {}),
         ...(evidence !== undefined ? { evidence } : {}),
-        ...(reviewVerdict !== undefined ? { reviewVerdict } : {}),
       },
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
@@ -1931,7 +1804,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   const conn = loadDaemonConnection(homeOverride)
   if (!conn) throw new Error('Coordinator 守护进程未运行，请先执行 super-agent daemon')
 
-  if (command === 'takeover' || command === 'trial') {
+  if (command === 'takeover') {
     const surface = parsePoolKey(parsed.flags.get('--surface'), 'surface')
     const clientSessionId = parsed.flags.get('--session')?.trim()
     const explicitWorkspaceFlag = parsed.flags.get('--workspace')
@@ -1950,13 +1823,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     if (rawTicketsFlag !== undefined) {
       ticketIds = rawTicketsFlag.trim() === '' ? [] : rawTicketsFlag.split(',').map(v => v.trim())
     }
-    if (command === 'trial') {
-      if (!id || !clientSessionId) throw new Error('请指定工单和 --session')
-    } else {
-      if (!clientSessionId) throw new Error('请指定 --session')
-      if (scope !== 'project' && scope !== 'pool' && !id && ticketIds === undefined) {
-        throw new Error('请指定工单或 --tickets')
-      }
+    if (!clientSessionId) throw new Error('请指定 --session')
+    if (scope !== 'project' && scope !== 'pool' && !id && ticketIds === undefined) {
+      throw new Error('请指定工单或 --tickets')
     }
     const foregroundRevision = parsed.flags.get('--revision') !== undefined
       ? parseIntFlag(parsed.flags.get('--revision') ?? '', '--revision', { min: 0 })
@@ -1972,15 +1841,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const crossSystem = parsed.booleans.has('--cross-system')
       || Boolean(scope || sourcePool || newModel || newReasoningEffort || ticketIds !== undefined || allowAllWorkspaces)
     const authorized = parsed.booleans.has('--allow') && !parsed.booleans.has('--deny')
-    const preauthId = parsed.flags.get('--preauth')?.trim()
     const reportRef = parsed.flags.get('--report')
     const instructions = parsed.flags.get('--text')
-    if (command === 'trial' && ((!authorized && !preauthId) || !instructions?.trim() || !reportRef)) {
-      throw new Error('试修需要明确指定 --allow 或 --preauth，并附带 --report 与 --text')
-    }
-    const takeoverWorkspaceField = command === 'takeover'
-      ? (explicitWorkspace !== undefined ? { workspace: explicitWorkspace } : (!allowAllWorkspaces && scope !== 'ticket') ? { workspace: callerWorkspace } : {})
-      : { workspace: callerWorkspace }
+    const takeoverWorkspaceField = explicitWorkspace !== undefined ? { workspace: explicitWorkspace } : (!allowAllWorkspaces && scope !== 'ticket') ? { workspace: callerWorkspace } : {}
     const result = await fetch(`http://127.0.0.1:${conn.port}/router/foreground`, {
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + conn.authToken },
@@ -1993,7 +1856,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         clientSessionId,
         ...(foregroundRevision !== undefined ? { foregroundRevision } : {}),
         action: command, authorized,
-        ...(preauthId ? { preauthId } : {}),
         ...(crossSystem ? { crossSystem: true } : {}),
         ...(scope ? { scope } : {}),
         ...(sourcePool ? { sourcePool } : {}),
@@ -2073,7 +1935,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ...(targetPool !== undefined ? { targetPool } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-      ...(parsed.booleans.has('--review-required') ? { reviewRequired: true } : {}),
       ...(parsed.booleans.has('--isolate-worktree') ? { isolateWorktree: true } : {}),
     }
     const result = await callRouterMcpTool(
@@ -2200,7 +2061,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       ...(priorityRaw !== undefined ? { priority: parseIntFlag(priorityRaw, '--priority', { min: -10, max: 100 }) } : {}),
       ...(budgetRaw !== undefined ? { budgetTokens: parseIntFlag(budgetRaw, '--budget', { min: 1 }) } : {}),
       ...(complexity ? { complexity } : {}),
-      ...(parsed.booleans.has('--review-required') ? { reviewRequired: true } : {}),
       ...(parsed.booleans.has('--isolate-worktree') ? { isolateWorktree: true } : {}),
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
@@ -2259,8 +2119,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const targetTicketId = targetTrim ? targetTrim.toUpperCase() : undefined
     const reply = parsed.flags.get('--reply')
-    const decisionRaw = parsed.flags.get('--decision')
-    const decision = decisionRaw !== undefined ? parseTakeoverReviewConflictDecision(decisionRaw) : undefined
     const fg = foreground()
     const approveWorkspace = parsed.flags.get('--workspace')?.trim() || undefined
     const result = await callRouterMcpTool(
@@ -2274,7 +2132,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         ...(defer ? { defer: true } : {}),
         ...(targetTicketId !== undefined ? { targetTicketId } : {}),
         ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
-        ...(decision !== undefined ? { decision } : {}),
         ...(reply !== undefined ? { reply } : {}),
       },
       fg.surface,
@@ -2341,7 +2198,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       const id = String(t.id ?? '')
       const status = String(t.status ?? '')
       const stage = typeof t.deliveryStage === 'string'
-        && (t.deliveryStage === 'pending_review' || t.deliveryStage === 'pending_delivery' || t.deliveryStage === 'needs_reconcile')
+        && (t.deliveryStage === 'pending_delivery' || t.deliveryStage === 'needs_reconcile')
         ? `/${t.deliveryStage}`
         : ''
       const ws = String(t.workspace ?? '')

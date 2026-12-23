@@ -76,14 +76,6 @@ export interface AllocateWorktreeOptions {
   readonly baseRef?: string
 }
 
-export interface TrialBase {
-  readonly workspaceDir: string
-  readonly repoCommonDir: string
-  readonly topLevelDir: string
-  readonly commit: string
-  readonly commands: readonly (readonly string[])[]
-}
-
 export interface PrepareWriteRequest {
   workspaceDir: string
   ticketId: string
@@ -846,62 +838,6 @@ export class WorkspaceManager {
       cwd, timeout: this.gitTimeoutMs, encoding: 'utf8',
     })
     return result.stdout
-  }
-
-  async trialBase(workspaceDir: string, verification: HostRoutingSettings['verification']): Promise<TrialBase> {
-    const [identity, status] = await Promise.all([
-      this.readGit(workspaceDir, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel', 'HEAD']),
-      this.readGit(workspaceDir, ['status', '--porcelain', '--untracked-files=normal']),
-    ])
-    const [common, root, commit] = identity.trimEnd().split('\n')
-    if (!common || !root || !commit || status) throw new Error('预查基线必须是干净的 Git 工作树')
-    const repoCommonDir = realpathSync(common)
-    const topLevelDir = realpathSync(root)
-    const scope = { workspaceDir, repoCommonDir, topLevelDir, isNoWorkspace: false, isGitRepo: true }
-    const commands = verificationCommands(verification ? { verification } : {}, scope, scope)
-    return { workspaceDir, repoCommonDir, topLevelDir, commit, commands }
-  }
-
-  async checkTrialTree(tree: AllocatedWorktree, workspaceDir: string, base: TrialBase, fresh = false) {
-    const identity = await this.readGit(workspaceDir,
-      ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel', '--abbrev-ref', 'HEAD'])
-    const [common, root, branch] = identity.trimEnd().split('\n')
-    if (!common || !root || realpathSync(common) !== base.repoCommonDir ||
-        realpathSync(root) !== tree.worktreePath || tree.worktreePath === base.topLevelDir ||
-        realpathSync(workspaceDir) !== workspaceDir ||
-        relative(tree.worktreePath, workspaceDir) !== relative(base.topLevelDir, base.workspaceDir) ||
-        branch !== tree.branchName) throw new Error('试修工作树或分支与授权不符')
-    if (fresh) {
-      const commit = await this.readGit(workspaceDir, ['rev-parse', 'HEAD'])
-      if (commit.trim() !== base.commit) throw new Error('试修工作树与预查基线不符')
-    } else {
-      await this.readGit(workspaceDir, ['merge-base', '--is-ancestor', base.commit, 'HEAD'])
-    }
-  }
-
-  async trialChanges(tree: AllocatedWorktree, workspaceDir: string, base: TrialBase) {
-    await this.checkTrialTree(tree, workspaceDir, base)
-    const [tracked, added] = await Promise.all([
-      this.readGit(tree.worktreePath, ['diff', '--no-renames', '--name-only', '-z', base.commit, '--']),
-      this.readGit(tree.worktreePath, ['ls-files', '--others', '--exclude-standard', '-z']),
-    ])
-    const files = [...new Set((tracked + added).split('\0').filter(Boolean))].sort()
-    if (!files.length) throw new Error('试修缺少可核验的文件改动')
-    return files.map(file => {
-      const path = join(tree.worktreePath, file)
-      if (!isPathStrictlyInsideDir(path, workspaceDir)) throw new Error('试修改动超出预查目录授权范围')
-      const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false })
-      if (stat?.isSymbolicLink()) {
-        let target: string
-        try {
-          target = realpathSync(path)
-        } catch {
-          throw new Error('试修改动超出预查目录授权范围')
-        }
-        if (!isPathStrictlyInsideDir(target, workspaceDir)) throw new Error('试修改动超出预查目录授权范围')
-      }
-      return { file, version: stat ? `${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}` : 'deleted' }
-    })
   }
 
   currentCommit(workspaceDir: string): string | undefined {

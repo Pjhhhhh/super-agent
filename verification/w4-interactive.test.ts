@@ -10,7 +10,7 @@ import {
 import { assertNoStageEscalation } from '../src/delivery-ledger.ts'
 import { getDeliveryAudit, recordDeliveryConfirmed } from '../src/delivery-audit.ts'
 import { Domain } from '../src/domain.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { OutboxRelay } from '../src/outbox-relay.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 
@@ -340,10 +340,9 @@ test('W4-15 三入口六向接管、任务树递归迁移、冻结防旧代派�
       assert.equal(gcCross.outcome, 'taken_over')
       assert.equal(gcCross.toPool, 'codex-cli')
       assert.equal(doneCross.outcome, 'skipped')
-      assert.equal(revCross.outcome, 'blocked')
-      assert.ok(revCross.attentionId)
-      assert.equal(domain.get(explicitReviewer.id)!.status, 'paused')
-      assert.equal(domain.get(explicitReviewer.id)!.poolKey, 'agy-cli')
+      assert.equal(revCross.outcome, 'taken_over')
+      assert.equal(revCross.toPool, 'codex-cli')
+      assert.equal(domain.get(explicitReviewer.id)!.poolKey, 'codex-cli')
       assert.equal(domain.get(parent.id)!.specifiedModel, 'gpt-5-codex')
 
       const replay = await domain.takeOverExecution({

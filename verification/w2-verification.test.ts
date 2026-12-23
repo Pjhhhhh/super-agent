@@ -12,7 +12,7 @@ import {
 } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { ForgeChannel } from '../src/forge-channel.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 
 function withTempDir<T>(run: (dir: string) => Promise<T> | T): Promise<T> {
@@ -637,28 +637,9 @@ process.exit(0);
           gitDeliveryMode: 'local_only',
         }],
       })
-      const [reviewTicket] = domain.submit({
-        opId: 'w2-08-rv1',
-        workspace: reviewRepo,
-        channel: { surface: 'agy-cli', clientSessionId: 'sess-08' },
-        message: '需要最终版本复核的交付',
-        tasks: [{
-          key: 'rv1',
-          title: '需要最终版本复核的交付',
-          instructions: '修改代码并经复核后交付',
-          mode: 'write',
-          role: 'worker',
-          isolateWorktree: false,
-          gitDeliveryMode: 'push_pr',
-          reviewRequired: true,
-        }],
-      })
-
       await domain.dispatchLaunches(adapters)
       const lView = domain.get(localTicket.id)!
-      const rvView = domain.get(reviewTicket.id)!
       adapter.markExited(lView.assignmentId!)
-      adapter.markExited(rvView.assignmentId!)
 
       const lReport = {
         assignmentId: lView.assignmentId!,
@@ -674,54 +655,6 @@ process.exit(0);
       assert.equal(lDone.deliveryStage, 'delivered')
       assert.equal(remoteCalledForLocalOnly, 0)
       assert.equal(remoteDeliverCalled, 0)
-
-      const digestV1 = workspaces.currentCommit(reviewRepo)
-      const rvReport = {
-        assignmentId: rvView.assignmentId!,
-        generation: rvView.generation,
-        requirementsVersion: rvView.requirementsVersion,
-        threadId: rvView.threadId!,
-        summary: 'v1 本地修改完成，等待复核',
-        accepted: true,
-        evidence: [{ commit: digestV1 }],
-      }
-      const rvPending = await domain.finishVerification(domain.prepareVerification(reviewTicket.id, rvReport), rvReport, adapters)
-      assert.equal(rvPending.status, 'verifying')
-      assert.equal(rvPending.deliveryStage, 'pending_review')
-      assert.equal(rvPending.reviewStatus, 'pending_review')
-      assert.equal(remoteDeliverCalled, 0)
-
-      domain.recordReviewVerdict({
-        opId: 'w2-08-approve-v1',
-        targetTicketId: reviewTicket.id,
-        requirementsVersion: rvView.requirementsVersion,
-        artifactDigest: digestV1,
-        approved: true,
-        summary: 'v1 复核通过',
-      })
-
-      const digestV2 = commitFile(reviewRepo, 'next.txt', 'v2\n', 'v2 change')
-      const rvStaleView = domain.get(reviewTicket.id)!
-      assert.equal(rvStaleView.reviewStatus, 'stale')
-      assert.equal(rvStaleView.deliveryStage, 'pending_review')
-      assert.equal(domain.listReadyWaitingParents().includes(reviewTicket.id), false)
-
-      domain.recordReviewVerdict({
-        opId: 'w2-08-approve-v2',
-        targetTicketId: reviewTicket.id,
-        requirementsVersion: rvView.requirementsVersion,
-        artifactDigest: digestV2,
-        approved: true,
-        summary: 'v2 最终版本复核通过',
-      })
-      assert.equal(domain.listReadyWaitingParents().includes(reviewTicket.id), true)
-
-      await domain.resumeVerification(reviewTicket.id, adapters)
-      const rvFinal = domain.get(reviewTicket.id)!
-      assert.equal(rvFinal.status, 'completed')
-      assert.equal(rvFinal.deliveryStage, 'delivered')
-      assert.equal(rvFinal.reviewStatus, 'approved')
-      assert.equal(remoteDeliverCalled, 1)
     } finally {
       domain.close()
     }

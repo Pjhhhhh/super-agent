@@ -7,7 +7,7 @@ import { extractLatestReportDraftFromTranscript } from '../../../../src/adapters
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../../../../src/contracts.ts'
 import { Domain } from '../../../../src/domain.ts'
 import { CoordinatorServer } from '../../../../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../../../../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from '../../../../verification/in-memory-adapter.ts'
 import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof } from '../../../../src/model-proof.ts'
 import { resolvePaths } from '../../../../src/paths.ts'
 import { buildResidentRouterPrompt } from '../../../../src/resident-router.ts'

@@ -12,7 +12,7 @@ import test, { type TestContext } from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type PoolKey } from '../src/contracts.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { ForegroundBusyError, listenInbox } from '../src/inbox.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 
 const exec = promisify(execFile)

@@ -90,7 +90,7 @@ export type TicketStatus =
   | 'needs_reconcile'
 
 export type AssignmentStatus = 'launching' | 'running' | 'waiting' | 'stopped' | 'completed' | 'failed' | 'interrupted'
-export type AttentionKind = 'question' | 'approval' | 'takeover_review_conflict'
+export type AttentionKind = 'question' | 'approval'
 export type AttentionStatus = 'pending' | 'resolved' | 'expired' | 'withdrawn'
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
@@ -308,8 +308,6 @@ export interface TaskInput {
   readonly modelLocked?: boolean
   readonly account?: string
   readonly allowSubagents?: boolean
-  readonly reviewRequired?: boolean
-  readonly reviewTargetTicketId?: string
 }
 
 export interface LaunchContext {
@@ -467,12 +465,6 @@ export type TakeoverMigrationState =
   | 'needs_reconcile'
   | 'preserved_state'
   | 'skipped'
-export type TakeoverReviewConflictDecision = 'reassign' | 'keep_original' | 'keep_paused'
-
-export function parseTakeoverReviewConflictDecision(value: unknown): TakeoverReviewConflictDecision {
-  if (value === 'reassign' || value === 'keep_original' || value === 'keep_paused') return value
-  throw new Error(`复核冲突审批决定无效：${String(value)}`)
-}
 
 export interface TakeoverItemResult {
   readonly ticketId: string
@@ -586,31 +578,7 @@ export interface HostWorkerAdapter {
   setAsyncEventCallback?(cb: (event: WorkerAsyncEvent) => void): void
 }
 
-export type DeliveryStage = 'working' | 'verified' | 'pending_review' | 'pending_delivery' | 'delivered' | 'needs_reconcile'
-export type ReviewVerdict = 'approved' | 'changes_requested' | 'rejected' | 'inconclusive'
-export type ReviewStatus =
-  | 'not_required'
-  | 'pending_review'
-  | 'approved'
-  | 'changes_requested'
-  | 'rejected'
-  | 'inconclusive'
-  | 'stale'
-
-export interface ReviewReportPayload {
-  readonly verdict: ReviewVerdict
-  readonly targetTicketId: string
-  readonly targetRequirementsVersion?: number
-  readonly targetArtifactDigest?: string | null
-  readonly summary?: string
-}
-
-export function parseReviewVerdict(value: unknown): ReviewVerdict {
-  if (value === 'approved' || value === 'changes_requested' || value === 'rejected' || value === 'inconclusive') {
-    return value
-  }
-  throw new Error('复核结论 verdict 无效：仅支持 approved | changes_requested | rejected | inconclusive')
-}
+export type DeliveryStage = 'working' | 'verified' | 'pending_delivery' | 'delivered' | 'needs_reconcile'
 
 export function parseOptionalReasoningEffort(value: unknown, field = 'reasoningEffort'): ReasoningEffort | undefined {
   if (value === undefined || value === null) return undefined
@@ -830,12 +798,6 @@ export interface TicketSummaryView extends ModelEvidenceFields {
   readonly childTicketIds?: readonly string[]
   readonly childBlockers?: readonly ChildBlockerView[]
   readonly verification?: VerificationFinding | null
-  readonly reviewRequired?: boolean
-  readonly reviewStatus?: ReviewStatus
-  readonly reviewVerdict?: ReviewVerdict | null
-  readonly reviewerTicketId?: string | null
-  readonly reviewedRequirementsVersion?: number | null
-  readonly reviewedArtifactDigest?: string | null
   readonly deliveryStage?: DeliveryStage
   readonly dependencies: readonly string[]
   readonly checkpointAt: string | null

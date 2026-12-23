@@ -6,14 +6,13 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
-import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
 import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings, type RoleModel } from '../src/contracts.ts'
 import { getDeliveryAudit } from '../src/delivery-audit.ts'
 import { ackOutboxBatchWithIsolation } from '../src/delivery-ledger.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { ingestLocalSource } from '../src/local-source.ts'
 import { selectRoleModel } from '../src/model-router.ts'
 import { resolvePaths } from '../src/paths.ts'
@@ -399,23 +398,6 @@ rl.on('line', async line => {
     { ticketId: 'T-M', accessMode: 'write', gitDeliveryMode: 'local_only', workspaceDir: work },
   )
   assert.equal(recoveredWrite?.summary, 'recovered read-only answer')
-
-  const agyApp = new AgyAppAdapter({
-    paths,
-    endpoint: { address: 'http://127.0.0.1:59999', csrfToken: 'csrf' },
-    fetchImpl: (async () => new Response(JSON.stringify({ conversation: { id: 'conv-w3-1' } }), { status: 200 })) as typeof fetch,
-  })
-  assert.equal(agyApp.capabilities.canStopHard, false)
-  const domain = new Domain({ dbPath: ':memory:', settings: makeSettings() })
-  t.after(() => domain.close())
-  const [wt] = domain.submit({
-    opId: 'w3-app-w', workspace: work, channel: { surface: 'agy-app', clientSessionId: 's-app' },
-    message: 'write task', tasks: [{ title: 'w', instructions: 'w', mode: 'write', role: 'worker' }],
-  })
-  domain.start(wt!.id, { hostSessionId: 'conv-w3-1', adapter: 'agy-app' })
-  domain.follow({ opId: 'w3-app-f', id: wt!.id, text: '追加写入要求' })
-  await domain.dispatchTick({ 'agy-app': agyApp })
-  assert.equal(domain.get(wt!.id)?.status, 'needs_reconcile')
 })
 
 test('W4 第四批：DeliveryLedger 分级禁越级、幂等 ack、跨作用域拒绝与逐条 SAVEPOINT 审计隔离', async t => {

@@ -22,7 +22,7 @@ import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type LeaseRecord } from '../src/contracts.ts'
 import { extractLatestReportDraftFromTranscript } from '../src/adapters/agy-cli.ts'
 import { Domain } from '../src/domain.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { ForgeChannel, parseTeaConfigYaml, resolveDefaultTeaConfigPath } from '../src/forge-channel.ts'
 import { ensurePaths, resolvePaths } from '../src/paths.ts'
 import {

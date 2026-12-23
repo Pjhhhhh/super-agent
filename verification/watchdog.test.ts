@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 import type { HostWorkerAdapter, QuiescenceState, WorkerHandle } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import {
   Watchdog,
@@ -692,88 +692,6 @@ test('11. CoordinatorServer 定时确定性 Watchdog 巡检、停机清理与真
       assert.ok(server.domain.store.listOutbox('pending').some(item => item.immediate && item.ticketId === 'T-01'))
     } finally {
       await server.stop()
-    }
-  })
-})
-
-test('12. Watchdog agy-app 60s 静默宽限期防误杀，超时后准确判定 orphan_quiescent 且不影响其他适配器', async () => {
-  await withTempDir(async dir => {
-    const clock = makeDualClock()
-    const domain = new Domain({ dbPath: join(dir, 'agy-grace.sqlite'), clock: clock.now, clockMs: clock.wallMs })
-    let transcriptMtimeMs: number | null = null
-
-    const mockAgyAppAdapter: HostWorkerAdapter & { getTranscriptMtimeMs(id: string): number | null } = {
-      adapter: 'agy-app',
-      startAssignment: async ctx => ({
-        adapter: 'agy-app',
-        assignmentId: ctx.assignmentId,
-        generation: ctx.generation,
-        hostSessionId: `conv-${ctx.ticketId}`,
-        hostTurnId: null,
-        pgid: null,
-      }),
-      deliverInput: async (_h, batch) => ({ attemptId: batch[0]?.attemptId ?? 'noop', accepted: false }),
-      requestStop: async () => {},
-      confirmQuiescence: async () => ({ quiescent: true }),
-      getTranscriptMtimeMs: () => transcriptMtimeMs,
-    }
-    const memAdapter = new InMemoryExecutorAdapter()
-
-    try {
-      domain.submit({
-        opId: 'agy-grace-1',
-        workspace: join(dir, 'repo-agy'),
-        message: '验证 agy-app 瞬时 IDLE 60s 宽限期',
-        channel: { surface: 'agy-app', clientSessionId: 'tab-grace' },
-        tasks: [{ title: 'Agy-Grace', instructions: '后台命令执行期', mode: 'live_read', role: 'worker' }],
-      })
-      domain.submit({
-        opId: 'codex-no-grace-1',
-        workspace: join(dir, 'repo-codex'),
-        message: '验证非 agy-app 适配器不受宽限期延迟',
-        channel: { surface: 'codex-cli', clientSessionId: 'thr-no-grace' },
-        tasks: [{ title: 'Mem-Orphan', instructions: '立即孤儿判定', mode: 'live_read', role: 'worker' }],
-      })
-      domain.start('T-01', { hostSessionId: 'conv-T-01', adapter: 'agy-app' })
-      await domain.dispatchTick({ memory: memAdapter })
-      assert.equal(domain.get('T-01')?.status, 'running')
-      assert.equal(domain.get('T-02')?.status, 'running')
-
-      const t2 = domain.get('T-02')!
-      memAdapter.markExited(t2.assignmentId!)
-
-      const watchdog = new Watchdog({
-        domain,
-        adapters: { 'agy-app': mockAgyAppAdapter, memory: memAdapter },
-        clock: clock.now,
-        clockMs: clock.wallMs,
-        monotonicMs: clock.monoMs,
-        wakeTimeProvider: () => null,
-        maxSafeRecoveries: 0,
-      })
-
-      clock.advanceAwake(30_000)
-      const withinGrace = await watchdog.inspectOnce()
-      assert.equal(domain.get('T-01')?.status, 'running', 'agy-app 60s 宽限期内瞬时 quiescent 不得误杀')
-      assert.equal(domain.get('T-02')?.status, 'needs_reconcile', 'memory 适配器应照常立即判定 orphan_quiescent')
-      assert.equal(withinGrace.reconciled.length, 1)
-      assert.equal(withinGrace.reconciled[0]?.ticketId, 'T-02')
-
-      clock.advanceAwake(40_000)
-      transcriptMtimeMs = clock.wallMs() - 10_000
-      const refreshedByTranscript = await watchdog.inspectOnce()
-      assert.equal(refreshedByTranscript.reconciled.length, 0, 'transcript mtime 在 60s 内时应延续活跃豁免')
-      assert.equal(domain.get('T-01')?.status, 'running')
-
-      clock.advanceAwake(55_000)
-      const expired = await watchdog.inspectOnce()
-      assert.equal(expired.reconciled.length, 1)
-      assert.equal(expired.reconciled[0]?.ticketId, 'T-01')
-      assert.equal(expired.reconciled[0]?.anomaly, 'orphan_quiescent')
-      assert.equal(expired.reconciled[0]?.applied, true)
-      assert.equal(domain.get('T-01')?.status, 'needs_reconcile')
-    } finally {
-      domain.close()
     }
   })
 })

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings, type RoleModel } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import type { AgyObservedModelConfig } from '../src/model-evidence.ts'
 import {
   applyAgySessionModel,

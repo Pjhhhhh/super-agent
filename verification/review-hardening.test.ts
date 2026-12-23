@@ -5,22 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS } from '../src/contracts.ts'
-import {
-  acceptA2A,
-  answerA2AAttention,
-  cancelA2A,
-  completeA2A,
-  delegateA2A,
-  raiseA2AAttention,
-  reportA2AProgress,
-} from '../src/a2a-delegation.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { applyWatchdogPolicyAdjustment, IndependentWatchdog } from '../src/independent-watchdog.ts'
 import { ingestLocalSource } from '../src/local-source.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
-import { grantTrialPreauth } from '../src/trial-preauth.ts'
 
 test('审查修复 P0-1：预算超限暂停自身，不击穿 dispatchLaunches 且不阻塞同池其他工单', async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-rv-budget-')))
@@ -116,18 +106,11 @@ test('审查修复 P0-2：/watchdog/explain 与 /router/delivery-audit 拒绝跨
     body: JSON.stringify({
       id: tA!.id, surface: 'codex-cli', workspace: wsA, clientSessionId: 'sess-A2',
       action: 'takeover', foregroundRevision: 0,
-      projectMappings: [{ accountId: 'acct-1', executionLocation: 'vps-1', hostRoot: wsA }],
-      workbenchIdentity: {
-        accountId: 'acct-1', executionLocation: 'vps-1', hostWorkspace: wsA,
-        entry: 'web-workbench', surface: 'codex-cli', clientSessionId: 'sess-A2',
-      },
     }),
   })
   assert.equal(mappedRes.status, 200)
   const mapped = await mappedRes.json() as Record<string, any>
   assert.equal(mapped.foregroundRevision, 1)
-  assert.equal(mapped.systemTurn.human, false)
-  assert.equal(mapped.systemTurn.authorizesNewWork, false)
 
   const initRes = await fetch(`http://127.0.0.1:${c.port}/mcp`, {
     method: 'POST',
@@ -177,34 +160,15 @@ test('审查修复 P0-2：/watchdog/explain 与 /router/delivery-audit 拒绝跨
   assert.equal(statusJson.result?.structuredContent?.subtaskTree?.childIds?.length, 1)
 })
 
-test('审查修复 P1：A2A 角色防伪造/过期/取消、preauth 防覆盖、Watchdog 策略生效与 worktree 精准匹配', async t => {
+test('审查修复 P1：Watchdog 策略生效与 worktree 精准匹配', async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-rv-p1-')))
   const homeA = join(root, 'homeA')
-  const homeB = join(root, 'homeB')
   const ws = join(root, 'repo')
   mkdirSync(ws)
   const pathsA = resolvePaths({ homeDir: homeA })
-  const pathsB = resolvePaths({ homeDir: homeB })
   const cA = new CoordinatorServer({ paths: pathsA, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS, adapters: { memory: new InMemoryExecutorAdapter() }, watchdogIntervalMs: null })
-  const cB = new CoordinatorServer({ paths: pathsB, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS, adapters: {}, watchdogIntervalMs: null })
   await cA.start()
-  await cB.start()
-  t.after(async () => { await cA.stop(); await cB.stop() })
-
-  const future = '2027-06-01T00:00:00Z'
-  const dlg = delegateA2A({ fromHome: homeA, toHome: homeB, opId: 'rv-a2a', scope: 'check', expiresAt: future })
-  assert.throws(() => acceptA2A(homeA, homeB, dlg.id), /角色方向不匹配/)
-  acceptA2A(homeB, homeA, dlg.id)
-  reportA2AProgress(homeB, homeA, dlg.id, 'working')
-  raiseA2AAttention(homeB, homeA, dlg.id, 'confirm?')
-  assert.throws(() => answerA2AAttention(homeB, homeA, dlg.id, 'self-yes'), /角色方向不匹配/)
-  assert.throws(() => answerA2AAttention(homeA, homeB, dlg.id, 'late', '2028-01-01T00:00:00Z'), /已过期/)
-  answerA2AAttention(homeA, homeB, dlg.id, 'ok')
-  assert.throws(() => completeA2A(homeA, homeB, dlg.id, 'fake', 'report:1'), /角色方向不匹配/)
-  assert.equal(cancelA2A(homeA, homeB, dlg.id).status, 'cancelled')
-
-  grantTrialPreauth(cA.domain.store, { id: 'no-overwrite', workspace: ws, allowedSources: ['ci'], maxTrials: 1, expiresAt: future })
-  assert.throws(() => grantTrialPreauth(cA.domain.store, { id: 'no-overwrite', workspace: ws, allowedSources: ['ci'], maxTrials: 5, expiresAt: future }), /已存在/)
+  t.after(async () => { await cA.stop() })
 
   const [t1] = cA.domain.submit({ opId: 'rv-t1', workspace: ws, channel: { surface: 'codex-cli', clientSessionId: 's1' }, message: 'm', tasks: [{ title: 't1', instructions: 'do', mode: 'live_read', role: 'reviewer' }] })
   assert.equal(t1!.id, 'T-01')

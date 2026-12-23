@@ -8,7 +8,6 @@ import test from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { WebSocketServer } from 'ws'
-import { AgyAppAdapter } from '../src/adapters/agy-app.ts'
 import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { CodexAppServerAdapter } from '../src/adapters/codex-app-server.ts'
 import { buildCodexHostGuardProfile, buildSeatbeltProfile, execWithSeatbelt, SANDBOX_EXEC_PATH } from '../src/adapters/seatbelt.ts'
@@ -24,7 +23,7 @@ import {
 import { Domain } from '../src/domain.ts'
 import { installHostHooks } from '../src/hooks-config.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { linkChildTicket } from '../src/subtasks.ts'
 import { evaluateAgyWorkerPermission } from '../src/workspace-guard.ts'
@@ -947,12 +946,10 @@ test('P0.1-3 人工权限隔离: 独立管理凭证、Seatbelt 内核阻断、Wo
     mkdirSync(homeDir, { recursive: true })
     mkdirSync(workA, { recursive: true })
     const paths = resolvePaths({ homeDir })
-    const agyStub = await startMockAgyAppServer({ notFound: true })
-    const agyAppAdapter = new AgyAppAdapter({ endpoint: agyStub.endpoint, quiescenceTimeoutMs: 0 })
     const server = new CoordinatorServer({
       paths,
       port: 0,
-      adapters: { 'agy-app': agyAppAdapter },
+      adapters: { memory: new InMemoryExecutorAdapter() },
     })
     await server.start()
     try {
@@ -1415,7 +1412,6 @@ test('P0.1-3 人工权限隔离: 独立管理凭证、Seatbelt 内核阻断、Wo
       assert.equal(checkGuard(join(workA, 'src', 'admin', 'index.ts')).decision, 'allow')
     } finally {
       await server.stop()
-      await agyStub.close()
     }
   })
 })
@@ -1514,7 +1510,6 @@ test('P0.1-5 历史工单模拟: T-12 离线完结证据与 T-16/T-17 孤儿目�
     ])
 
     const sockDir = mkdtempSync('/tmp/sa-p01-h-')
-    const agyStub = await startMockAgyAppServer({ notFound: true })
     const paths = resolvePaths({ homeDir })
     const codexOfflineAdapter = new CodexAppServerAdapter({
       superAgentHome: homeDir,
@@ -1523,11 +1518,10 @@ test('P0.1-5 历史工单模拟: T-12 离线完结证据与 T-16/T-17 孤儿目�
       autoSpawn: false,
       processScanner: () => [],
     })
-    const agyAppAdapter = new AgyAppAdapter({ endpoint: agyStub.endpoint, quiescenceTimeoutMs: 0 })
     const server = new CoordinatorServer({
       paths,
       port: 0,
-      adapters: { 'codex-app-server': codexOfflineAdapter, 'agy-app': agyAppAdapter },
+      adapters: { 'codex-app-server': codexOfflineAdapter, memory: new InMemoryExecutorAdapter() },
     })
     await server.start()
     try {
@@ -1773,7 +1767,6 @@ test('P0.1-5 历史工单模拟: T-12 离线完结证据与 T-16/T-17 孤儿目�
       assert.equal(server.domain.get(r17.id)?.status, 'cancelled')
       assert.equal(server.domain.store.getWorkerHandle('asgn-t17')?.status, 'interrupted')
       assert.equal(server.domain.store.listLeases().length, 0)
-      assert.equal(server.domain.hasInFlightLegacyAgyAppExecutions(), false)
 
       const readAudit = await runCliSubprocess(['read', `reconcile-audit:${r17.id}`], homeDir)
       assert.equal(readAudit.code, 0, readAudit.stderr)
@@ -1783,7 +1776,6 @@ test('P0.1-5 历史工单模拟: T-12 离线完结证据与 T-16/T-17 孤儿目�
     } finally {
       await server.stop()
       await codexOfflineAdapter.close()
-      await agyStub.close()
       rmSync(sockDir, { recursive: true, force: true })
     }
   })
@@ -2491,13 +2483,12 @@ test('P0.1-R2-5 管理通道: Origin 403 拒放、Worker 环境标记拒载管�
     mkdirSync(homeDir, { recursive: true })
     mkdirSync(workspace, { recursive: true })
     const paths = resolvePaths({ homeDir })
-    const agyStub = await startMockAgyAppServer({ notFound: true })
     const allowedPanelOrigin = 'http://127.0.0.1:49999'
     const server = new CoordinatorServer({
       paths,
       port: 0,
       allowOrigins: [allowedPanelOrigin],
-      adapters: { 'agy-app': new AgyAppAdapter({ endpoint: agyStub.endpoint, quiescenceTimeoutMs: 0 }) },
+      adapters: { memory: new InMemoryExecutorAdapter() },
       watchdogIntervalMs: null,
     })
     await server.start()
@@ -2623,7 +2614,6 @@ test('P0.1-R2-5 管理通道: Origin 403 拒放、Worker 环境标记拒载管�
       assert.equal(server.domain.get(row.id)?.status, 'cancelled')
     } finally {
       await server.stop()
-      await agyStub.close()
     }
   })
 })

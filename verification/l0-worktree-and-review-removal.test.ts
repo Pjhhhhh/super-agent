@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type LaunchContext, type TaskInput } from '../src/contracts.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../src/in-memory-adapter.ts'
+import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { getTicketMeta } from '../src/subtasks.ts'
 
@@ -254,6 +254,8 @@ test('L0-4: MCP sa_submit 与 CLI submit 明确拒绝已移除的双审参数', 
       { autoReview: false },
       { reviewerCount: 2 },
       { maxReworkRounds: 3 },
+      { reviewRequired: true },
+      { reviewTargetTicketId: 'T-01' },
     ]) {
       const rejectRes = await callMcp(server.port, server.authToken, 'tools/call', {
         name: 'sa_submit',
@@ -295,6 +297,8 @@ test('L0-4: MCP sa_submit 与 CLI submit 明确拒绝已移除的双审参数', 
       { autoReview: true },
       { reviewerCount: 2 },
       { maxReworkRounds: 3 },
+      { reviewRequired: true },
+      { reviewTargetTicketId: 'T-01' },
     ]) {
       const spawnReject = await callMcp(server.port, server.authToken, 'tools/call', {
         name: 'sa_spawn_subtask',
@@ -323,8 +327,8 @@ test('L0-4: MCP sa_submit 与 CLI submit 明确拒绝已移除的双审参数', 
     })
     const legacyMeta = getTicketMeta(server.domain.store, 'T-LEGACY')
     assert.equal(legacyMeta.priority, 5)
-    assert.equal(legacyMeta.reviewRequired, true)
-    assert.equal(legacyMeta.reviewTargetTicketId, 'T-01')
+    assert.equal('reviewRequired' in (legacyMeta as unknown as Record<string, unknown>), false)
+    assert.equal('reviewTargetTicketId' in (legacyMeta as unknown as Record<string, unknown>), false)
     assert.equal('autoReview' in (legacyMeta as unknown as Record<string, unknown>), false)
     assert.equal('reviewerCount' in (legacyMeta as unknown as Record<string, unknown>), false)
     assert.equal('maxReworkRounds' in (legacyMeta as unknown as Record<string, unknown>), false)

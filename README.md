@@ -10,11 +10,11 @@
 
 ## 核心能力
 
-- **三入口双执行池与主动接管迁移**：`agy app`、`agy cli` 与 `codex cli` 三个前台入口默认直通（`passthrough`），后台执行收敛为 `agy-cli` 与 `codex-cli` 双执行池（`agy-app → agy-cli`、`agy-cli → agy-cli`、`codex-cli → codex-cli`，`agy-app` 与 `agy-cli` 共享 `agy-cli` 池配额，限流不跨体系自动转移）。支持 `sa_takeover` / `takeover` / `/router/foreground` 主动接管（`scope: 'ticket' | 'project' | 'pool'`）：同池换窗保留健康执行，跨体系迁移经统一停止屏障与静默确认后在新体系重派；若旧体系存在显式独立复核，触发 `takeover_review_conflict` 三选一审批（`reassign` / `keep_original` / `keep_paused`）。
-- **统一完成验收、结构化复核与父子汇聚**：支持 `reviewRequired` 与独立 Reviewer 结构化裁决（`reviewVerdict`: `approved | changes_requested | rejected | inconclusive`），绑定 `requirementsVersion` 与包含 `worktree` 提交在内的 `verifiedCommit`；`follow` 返修后旧复核自动标为 `stale`，防重复 PR 交付。父子工单（`sa_spawn_subtask`）强制权限单调收敛与级联暂停/取消，子工单全完后自动重入父单验收。
+- **三入口双执行池与主动接管迁移**：`agy app`、`agy cli` 与 `codex cli` 三个前台入口默认直通（`passthrough`），后台执行收敛为 `agy-cli` 与 `codex-cli` 双执行池（`agy-app → agy-cli`、`agy-cli → agy-cli`、`codex-cli → codex-cli`，`agy-app` 与 `agy-cli` 共享 `agy-cli` 池配额，限流不跨体系自动转移）。支持 `sa_takeover` / `takeover` / `/router/foreground` 主动接管（`scope: 'ticket' | 'project' | 'pool'`）：同池换窗保留健康执行，跨体系迁移经统一停止屏障与静默确认后在新体系重派。
+- **统一完成验收与父子汇聚**：交付绑定 `requirementsVersion` 与包含 `worktree` 提交在内的 `verifiedCommit`，防重复 PR 交付；用户需要独立审查时直接派发普通只读 `role: 'reviewer'` 工单。父子工单（`sa_spawn_subtask`）强制权限单调收敛与级联暂停/取消，子工单全完后自动重入父单验收。
 - **统一停止屏障、`[sa-input]` 信封去重与分级投递**：双 CLI 统一停止屏障与 `[sa-input]` 结构化输入信封（`queued | host_accepted | in_history | unknown`）防止乱序与重复投递，崩溃重启由 `reconcileStartup` 核对真实日志。`DeliveryLedger` 强制 6 级 `DeliveryProof` 禁越级校验与逐条 `SAVEPOINT` 审计；超过 6 条合并消息时支持经 `sa_read`（`outbox:pending`、`outbox:<id>`、`checkpoint:<id>`、`delivery:<id>`）按需召回全文。
 - **分层决策记忆与离线事件驱动 Router**：`sa_memory` 区分 `project`（同工作区跨入口共享，更正保留 `conflictDiff`）与 `session`（当前会话私有）作用域，支持 `propose`/`confirm`/`forget` 与密文强拦截。`SourcePoller`、五类本机来源与离线事件驱动在无事件时零模型调用，命中订阅走 Fast Path 并加锁 `event_handled`，外部写事件默认触发 `needsApproval` 审批与运行中写单暂停守卫，Slow Path 强制入双执行池。
-- **持久准入冷却、精准 Watchdog 与安全隔离**：`ExecutionAdmission` 按 `(adapter, account, model)` 键持久化冷却与单次受控降级；`ModelRouter` 执行四角色分层与预算阻断。`Watchdog` 结合异步 `kern.waketime`、`checkpoint` 活跃识别、`pending_review` 豁免与 `host_unreachable` 有限安全恢复（`maxSafeRecoveries`）防误杀；支持 `a2a` / `exchange` 双实例协作、`trial` 预授权试修与 `git worktree` + `gh` / `tea` 交付。
+- **持久准入冷却、精准 Watchdog 与安全隔离**：`ExecutionAdmission` 按 `(adapter, account, model)` 键持久化冷却与单次受控降级；`ModelRouter` 执行四角色分层与预算阻断。`Watchdog` 结合异步 `kern.waketime`、`checkpoint` 活跃识别、`parent_join` 豁免与 `host_unreachable` 有限安全恢复（`maxSafeRecoveries`）防误杀；支持 `git worktree` + `gh` / `tea` 交付。
 
 ---
 
@@ -45,8 +45,7 @@ super-agent/
 │   ├── assets/                      # 架构图 (architecture.svg / architecture.html)
 │   └── references/                  # DeepSeek 原设计稿与工程对照笔记
 ├── src/
-│   ├── adapters/                    # agy-cli / codex-app-server、历史 agy-app 退场查停、Seatbelt 与转录采集
-│   ├── a2a-delegation.ts            # 本机双实例 A2A 任务委派与撤权审计
+│   ├── adapters/                    # agy-cli / codex-app-server、Seatbelt 与转录采集
 │   ├── cli.ts                       # super-agent 主命令与 Worker 回调 CLI
 │   ├── codex-inbox.ts               # 受控 Codex 前台 Unix Socket 回报轮
 │   ├── codex-result.ts              # 只读与结构化漏报补收核验
@@ -57,15 +56,12 @@ super-agent/
 │   ├── domain.ts                    # 工单编排、统一完成验收、跨体系迁移与有序门禁
 │   ├── event-stream.ts              # events.sock 只读 JSONL 事件流
 │   ├── execution-admission.ts       # 持久化冷却准入控制与受控单次降级
-│   ├── foreground-workbench.ts      # 工作台/SSH 身份映射与非人工系统回执
 │   ├── forge-channel.ts             # GitHub (gh) / Gitea (tea + REST) PR 交付通道
 │   ├── hooks-config.ts              # 双宿主 hooks.json 幂等安装与卸载
 │   ├── http-mcp.ts                  # Coordinator HTTP MCP、心跳、前后台路由与守卫
-│   ├── in-memory-adapter.ts         # 内存执行器替身（回归测试用）
 │   ├── inbox.ts                     # 统一 SSE/Codex 前台回执收取客户端
 │   ├── independent-watchdog.ts      # 独立只读诊断、卡顿问因与策略版本回滚
 │   ├── launchd.ts                   # macOS 用户级 launchd 常驻配置生成
-│   ├── local-exchange.ts            # 双实例报告引用双向确认交换
 │   ├── local-source.ts              # 五类本机来源导入与去重归档
 │   ├── model-router.ts              # 四角色多模型路由、预算阻断与降级决策
 │   ├── outbox-relay.ts              # 统一 Outbox 中继：SSE、合并、去重与桌面提示
@@ -79,7 +75,6 @@ super-agent/
 │   ├── source-poller.ts             # GitHub / Gitea 评论增量轮询
 │   ├── store.ts                     # node:sqlite WAL 事务仓储、Outbox 与保存点
 │   ├── subtasks.ts                  # 父子工单权限收敛与调度元数据
-│   ├── trial-preauth.ts             # 隔离试修显式预授权与额度核销
 │   ├── watchdog.ts                  # 异步 kern.waketime、并发探活、精准豁免与有限恢复
 │   └── workspace-manager.ts         # git worktree 隔离与 sa-lease.json 只读镜像
 ├── verification/                    # 类型检查、不变量门禁与端到端回归测试 (npm run verify)
@@ -111,8 +106,7 @@ super-agent watchdog --observe --once --home "$SA_HOME" --ticket T-01
 1. **收取回执**：`inbox` 监听本机 SSE，空闲时向终端输出，`--once` 收取一批后退出。只有已经持有专用只读 Codex 前台的调用方，才可用 `--codex-socket` 指向当前用户的前台 Unix socket，并把 `--session` 设为该线程编号；默认不连接任何宿主 socket，也不接管独立 TUI。
 2. **换窗与跨体系迁移**：在同目录、同入口的目标窗口输入 `/sa takeover T-01 0`，或使用 `super-agent takeover T-01 --revision 0 --scope ticket`（支持 `ticket | project | pool`）与 MCP 工具 `sa_takeover`。同池换窗保留健康执行，跨体系接管在安全停机后迁移至目标执行池。启用路由时，明确的 `暂停 T-01`、`取消 T-01`、`恢复 T-01` 可经 Hook 直达；已接管的工单追加版本（如 `暂停 T-01 v1`）。审批必须明确 `--allow` 或 `--deny`（支持 `--once-approval`），普通问题用 `--reply`。
 3. **只读巡检**：`watchdog --observe` 独立读取健康响应与账本，可用 `--ticket` 定位一单；`watchdog --explain` 输出卡顿原因与基础设施诊断。普通 `watchdog --once` 在线时由 Coordinator 对账，离线时只读。
-4. **明确授权的试修**：对有可信验收命令、干净 Git 基线及有效只读预查报告的项目，通过 `preauth grant` 授予预授权后运行 `super-agent trial T-01 --report "$REPORT" --text "$SCOPE" --allow --revision 0` 申请独立工作树中的本地试修；未授权时不启动，试修不推送。
-5. **长期决定与协作**：已绑定的前台可按用户要求用 `sa_memory` 记录、更正、撤回、查询或晋升（`propose`/`confirm`/`forget`）决定，并区分 `project` 与 `session` 作用域。本机双实例可通过 `a2a`（完整任务委派闭环）或 `exchange`（报告引用双向确认交换）协作。参数与边界见[系统架构设计说明书](docs/ARCHITECTURE.md)。
+4. **长期决定**：已绑定的前台可按用户要求用 `sa_memory` 记录、更正、撤回、查询或晋升（`propose`/`confirm`/`forget`）决定，并区分 `project` 与 `session` 作用域。参数与边界见[系统架构设计说明书](docs/ARCHITECTURE.md)。
 
 ## 文档导航
 
