@@ -929,3 +929,143 @@ test('auto-route-hook: auto-route 模式下宿主原生斜杠命令直接透传�
     }
   })
 })
+
+test('routerSessions: 启动与 TTL 复位陈旧 active（保留 updatedAt），过滤自污染且保留历史 Token 账本', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const workspace = join(dir, 'repo')
+    mkdirSync(workspace, { recursive: true })
+    const paths = resolvePaths({ homeDir })
+    let nowMs = Date.parse('2026-12-23T00:00:00.000Z')
+    const clock = () => new Date(nowMs).toISOString()
+
+    const c1 = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      clock,
+      clockMs: () => nowMs,
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+    })
+    await c1.start()
+    const oldAt = '2026-12-21T04:12:05.000Z'
+    c1.domain.store.upsertRouterSession({
+      surface: 'agy-app',
+      clientSessionId: 'stale-real-1',
+      workspaceDir: workspace,
+      status: 'active',
+      transcriptPath: null,
+      title: '旧窗口测试',
+      baselineUsage: null,
+      tokenUsage: {
+        totalTokens: 1500,
+        inputTokens: 1200,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 300,
+        reasoningOutputTokens: 0,
+        source: 'agy-app',
+        updatedAt: oldAt,
+      },
+      createdAt: oldAt,
+      updatedAt: oldAt,
+    })
+    c1.domain.store.upsertRouterSession({
+      surface: 'agy-cli',
+      clientSessionId: 'polluted-prompt-1',
+      workspaceDir: workspace,
+      status: 'active',
+      transcriptPath: null,
+      title: '你是 Super Agent 全局常驻轻量只读 Router。\n内部提示词',
+      baselineUsage: null,
+      tokenUsage: {
+        totalTokens: 9999,
+        inputTokens: 9000,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 999,
+        reasoningOutputTokens: 0,
+        source: 'agy-cli',
+        updatedAt: oldAt,
+      },
+      createdAt: oldAt,
+      updatedAt: oldAt,
+    })
+    c1.domain.store.upsertRouterSession({
+      surface: 'agy-cli',
+      clientSessionId: 'polluted-cwd-1',
+      workspaceDir: join(dir, 'tmp', 'router-empty-cwd'),
+      status: 'active',
+      transcriptPath: null,
+      title: '空目录自污染',
+      baselineUsage: null,
+      tokenUsage: null,
+      createdAt: oldAt,
+      updatedAt: oldAt,
+    })
+    await c1.stop()
+
+    const c2 = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      clock,
+      clockMs: () => nowMs,
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+    })
+    await c2.start()
+    try {
+      const staleRow = c2.domain.store.getRouterSession('agy-app', 'stale-real-1')
+      assert.equal(staleRow?.status, 'idle', '启动复位应将陈旧 active 改为 idle')
+      assert.equal(staleRow?.updatedAt, oldAt, '启动复位必须保留原 updatedAt')
+
+      const callStatus = async () => {
+        const initRes = await fetch(`http://127.0.0.1:${c2.port}/mcp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${c2.authToken}`, 'x-super-agent-multiplexed': '1' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+        })
+        const sid = initRes.headers.get('mcp-session-id')!
+        const res = await fetch(`http://127.0.0.1:${c2.port}/mcp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${c2.authToken}`, 'Mcp-Session-Id': sid },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'sa_status', arguments: { all: true } } }),
+        })
+        return (await res.json() as any).result.structuredContent
+      }
+
+      const afterStartup = await callStatus()
+      assert.equal(afterStartup.routerSessions.length, 0, '无在途回合且无活跃工单时 routerSessions 必须为空')
+      assert.equal(afterStartup.routerSelfTokenUsage?.totalTokens, 1500, '历史真实会话 Token 必须保留且排除自污染记录')
+      assert.equal(afterStartup.totalTokenUsage?.totalTokens, 1500)
+
+      const freshActiveAt = new Date(nowMs).toISOString()
+      c2.domain.store.upsertRouterSession({
+        surface: 'agy-app',
+        clientSessionId: 'ttl-real-1',
+        workspaceDir: workspace,
+        status: 'active',
+        transcriptPath: null,
+        title: '短时会话',
+        baselineUsage: null,
+        tokenUsage: null,
+        createdAt: freshActiveAt,
+        updatedAt: freshActiveAt,
+      })
+      const withinTtl = await callStatus()
+      assert.equal(withinTtl.routerSessions.length, 1)
+      assert.equal(withinTtl.routerSessions[0].clientSessionId, 'ttl-real-1')
+
+      nowMs += 5 * 60 * 1000 + 1000
+      const afterTtl = await callStatus()
+      assert.equal(afterTtl.routerSessions.length, 0, '超过 5 分钟无在途回合的 active 必须自动复位退出视图')
+      const ttlRow = c2.domain.store.getRouterSession('agy-app', 'ttl-real-1')
+      assert.equal(ttlRow?.status, 'idle')
+      assert.equal(ttlRow?.updatedAt, freshActiveAt, 'TTL 复位必须保留原 updatedAt')
+    } finally {
+      await c2.stop()
+    }
+  })
+})

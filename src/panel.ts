@@ -829,7 +829,6 @@ const PANEL_SCRIPT = String.raw`
     tab: 'overview',
     kpiCollapsed: true,
     spotlightCollapsed: false,
-    showIdleSessions: false,
     seenAttentionIds: {},
     focusAttentionId: '',
     resolvingIds: {},
@@ -1259,9 +1258,25 @@ const PANEL_SCRIPT = String.raw`
   function computeMetrics(data, receipts) {
     const tickets = data.tickets || [];
     const pools = data.pools || [];
-    const routers = data.routerSessions || [];
+    const rawRouters = data.routerSessions || [];
     const SLOT_HOLDING = { launching: 1, running: 1, verifying: 1, pause_requested: 1, cancel_requested: 1 };
-    const activeRouters = routers.filter(function (s) { return s.status === 'active'; });
+    const activeTicketMap = {};
+    tickets.forEach(function (t) {
+      if (t && t.id && !INACTIVE[t.status]) activeTicketMap[t.id] = true;
+    });
+    const routers = rawRouters.filter(function (s) {
+      if (!s) return false;
+      const titleText = String(s.title || '').trim();
+      const wsText = String(s.workspace || '');
+      if (titleText.indexOf('你是 Super Agent 全局常驻轻量只读 Router。') === 0) return false;
+      if (wsText.slice(-17) === '/router-empty-cwd') return false;
+      if (s.status === 'active') return true;
+      if (Number(s.activeTicketCount || 0) > 0) return true;
+      if (Array.isArray(s.ticketIds) && s.ticketIds.some(function (id) { return Boolean(activeTicketMap[id]); })) return true;
+      return false;
+    });
+    const activeRouters = routers;
+    const turningRouters = routers.filter(function (s) { return s.status === 'active'; });
     const doneCount = tickets.filter(function (t) { return t.status === 'completed'; }).length;
     const activeCount = tickets.filter(function (t) { return !INACTIVE[t.status]; }).length;
     const heldSlots = tickets.filter(function (t) {
@@ -1277,6 +1292,7 @@ const PANEL_SCRIPT = String.raw`
       pools: pools,
       routers: routers,
       activeRouters: activeRouters,
+      turningRouters: turningRouters,
       doneCount: doneCount,
       activeCount: activeCount,
       heldSlots: heldSlots,
@@ -1478,7 +1494,7 @@ const PANEL_SCRIPT = String.raw`
     h('div', { className: 'kpi-card' },
       h('span', { className: 'kpi-label', text: '活跃会话与工单' }),
       h('div', { className: 'kpi-value', text: m.activeCount + ' / ' + m.tickets.length }),
-      h('span', { className: 'kpi-sub', text: '活跃 Router: ' + m.activeRouters.length + ' · 待审批 Attention: ' + attentions.length })),
+      h('span', { className: 'kpi-sub', text: '在用 Router: ' + m.routers.length + ' · 待审批 Attention: ' + attentions.length })),
     h('div', { className: 'kpi-card' },
       h('span', { className: 'kpi-label', text: '并发槽位' }),
       h('div', { className: 'kpi-value', text: m.usedSlots + ' / ' + m.totalSlots }),
@@ -1615,7 +1631,7 @@ const PANEL_SCRIPT = String.raw`
     const coordStatus = state.error ? '连接异常' : 'Coordinator 运行中';
     const coordSub = state.error
       ? '守护进程响应异常，可点击右上角刷新重试'
-      : ('活跃 Worker ' + m.usedSlots + ' · 接入 Router ' + m.routers.length + ' · 协调与账本常驻在线');
+      : ('活跃 Worker ' + m.usedSlots + ' · 在用 Router ' + m.routers.length + ' · 协调与账本常驻在线');
 
     const coordCard = h('div', { className: 'team-card', 'data-role': 'coordinator-card' },
       h('div', { className: 'pixel-frame' },
@@ -1636,7 +1652,7 @@ const PANEL_SCRIPT = String.raw`
           h('div', { className: 'team-card-body' },
             h('div', { className: 'team-title-row' },
               h('span', { className: 'pulse-dot', 'data-tone': 'ok', 'data-pulse': 'true' }),
-              h('span', { className: 'team-name', text: '活跃 Router 会话 (' + m.activeRouters.length + ')' })),
+              h('span', { className: 'team-name', text: '正在使用 Router 会话 (' + m.routers.length + ')' })),
             h('span', {
               className: 'team-sub',
               text: lead.surface + ' · ' + formatWorkspaceLabel(lead.workspace) + ' · ' + (lead.title || '只读 Router 主会话')
@@ -2094,36 +2110,17 @@ const PANEL_SCRIPT = String.raw`
     const routers = m.routers;
     const box = h('section', { className: 'section', 'data-role': 'router-sessions' },
       h('div', { className: 'section-head' },
-        h('h2', { text: '接入主会话 (Router)' }, h('span', { className: 'count-pill', text: String(routers.length) })),
+        h('h2', { text: '正在使用主会话 (Router)' }, h('span', { className: 'count-pill', text: String(routers.length) })),
         h('span', { className: 'ticket-meta', title: formatTokenUsageText(data.routerSelfTokenUsage), text: 'Router 协调开销: ' + formatPoolCompactTokens(data.routerSelfTokenUsage) })));
     if (routers.length === 0) {
-      box.append(h('div', { className: 'inline-hint', text: '当前无已接入的自动路由 Router 主会话（开启自动路由后下一轮新发话自动挂载）' }));
+      box.append(h('div', { className: 'inline-hint', text: '当前无正在使用的 Router 会话（发话路由中或持有在途工单时自动显示）' }));
       return box;
     }
-    const isMeaningfulSession = function (s) {
-      if (s.status === 'active') return true;
-      if (Array.isArray(s.ticketIds) && s.ticketIds.length > 0) return true;
-      if (s.selfTokenUsage && Number(s.selfTokenUsage.totalTokens || 0) > 0) return true;
-      if (s.spawnedWorkerTokenUsage && Number(s.spawnedWorkerTokenUsage.totalTokens || 0) > 0) return true;
-      return false;
-    };
-    const meaningful = routers.filter(isMeaningfulSession);
-    const idleEmpty = routers.filter(function (s) { return !isMeaningfulSession(s); });
-    const shouldFold = routers.length > 5 && idleEmpty.length > 0;
-    let visibleRouters = routers;
-    let hiddenCount = 0;
-    if (shouldFold && !state.showIdleSessions) {
-      visibleRouters = meaningful.slice();
-      if (visibleRouters.length < 3) {
-        visibleRouters = visibleRouters.concat(idleEmpty.slice(0, 3 - visibleRouters.length));
-      }
-      hiddenCount = Math.max(0, routers.length - visibleRouters.length);
-    }
-    visibleRouters.forEach(function (session) {
+    routers.forEach(function (session) {
       const noWs = session.workspace === NO_WORKSPACE;
       const shortId = String(session.clientSessionId || '').slice(0, 8);
       const prefix = session.isPartial ? '≥ ' : '';
-      const isActive = session.status === 'active';
+      const isTurning = session.status === 'active';
       const selfText = '自身: ' + formatPoolCompactTokens(session.selfTokenUsage);
       const spawnedText = '派生 Ticket (' + ((session.ticketIds && session.ticketIds.length) || 0) + '): ' + formatCompactTokens(session.spawnedWorkerTokenUsage);
       const attrText = '归因小计: ' + prefix + formatCompactTokens(session.attributedTokenUsage);
@@ -2139,9 +2136,9 @@ const PANEL_SCRIPT = String.raw`
           h('div', { className: 'pixel-sprite sm' }, h('div', { className: 'pixel-art pixel-router' }))),
         h('div', { className: 'router-body' },
           h('div', { className: 'row' },
-            h('span', { className: 'pulse-dot', 'data-tone': isActive ? 'ok' : 'idle', 'data-pulse': isActive ? 'true' : 'false' }),
+            h('span', { className: 'pulse-dot', 'data-tone': 'ok', 'data-pulse': isTurning ? 'true' : 'false' }),
             h('strong', { text: shortId || '-' }),
-            h('span', { className: 'badge', 'data-status': isActive ? 'running' : 'paused', text: isActive ? '活跃' : '空闲' }),
+            h('span', { className: 'badge', 'data-status': 'running', text: isTurning ? '路由中' : '使用中' }),
             h('span', { className: 'badge', text: session.surface }),
             h('span', {
               className: noWs ? 'badge nows' : 'badge',
@@ -2155,28 +2152,17 @@ const PANEL_SCRIPT = String.raw`
         h('span', { className: 'ledger-cell', text: attrText })));
       box.append(card);
     });
-    if (shouldFold) {
-      if (!state.showIdleSessions && hiddenCount > 0) {
-        box.append(button('展开其余 ' + hiddenCount + ' 条历史空闲会话', 'toggle-idle-sessions', function () {
-          state.showIdleSessions = true;
-          render();
-        }, { className: 'compact ghost', 'data-action': 'toggle-idle-sessions' }));
-      } else if (state.showIdleSessions) {
-        box.append(button('收起历史空闲会话', 'toggle-idle-sessions', function () {
-          state.showIdleSessions = false;
-          render();
-        }, { className: 'compact ghost', 'data-action': 'toggle-idle-sessions' }));
-      }
-    }
     return box;
   }
 
   function renderTopologyBar(m, receipts) {
-    const triggerActive = m.tickets.length > 0 || m.activeRouters.length > 0;
+    const triggerActive = m.routers.length > 0 || m.activeCount > 0;
     const link0Active = triggerActive;
-    const link1Active = m.activeRouters.length > 0 || m.activeCount > 0;
+    const link1Active = m.routers.length > 0 || m.activeCount > 0;
     const link2Active = m.usedSlots > 0 || m.queuedSlots > 0;
-    const link3Active = receipts.length > 0 || m.activeCount > 0;
+    const pendingReceipts = Math.max(0, receipts.length - m.sentCount);
+    const outboxActive = pendingReceipts > 0 || m.activeCount > 0;
+    const link3Active = outboxActive;
 
     return h('section', { className: 'topology-card', 'data-role': 'topology' },
       h('span', { className: 'eyebrow', text: 'LIVE PIPELINE · TRIGGER → OUTBOX' }),
@@ -2185,9 +2171,9 @@ const PANEL_SCRIPT = String.raw`
           h('span', { className: 'topo-node-name', text: 'Trigger' }),
           h('span', { className: 'topo-node-sub', text: 'source:local · ' + m.tickets.length + ' 条触发' })),
         h('div', { className: 'topo-link', 'data-flowing': link0Active ? 'true' : 'false' }),
-        h('div', { className: 'topo-node', 'data-node': 'router', 'data-active': m.activeRouters.length > 0 ? 'true' : 'false' },
+        h('div', { className: 'topo-node', 'data-node': 'router', 'data-active': m.routers.length > 0 ? 'true' : 'false' },
           h('span', { className: 'topo-node-name', text: 'Router' }),
-          h('span', { className: 'topo-node-sub', text: m.activeRouters.length + '/' + m.routers.length + ' 活跃' })),
+          h('span', { className: 'topo-node-sub', text: m.routers.length + ' 在用' })),
         h('div', { className: 'topo-link', 'data-flowing': link1Active ? 'true' : 'false' }),
         h('div', { className: 'topo-node', 'data-node': 'coordinator', 'data-active': !state.error ? 'true' : 'false' },
           h('span', { className: 'topo-node-name', text: 'Coordinator' }),
@@ -2197,7 +2183,7 @@ const PANEL_SCRIPT = String.raw`
           h('span', { className: 'topo-node-name', text: m.pools.length + ' Pools' }),
           h('span', { className: 'topo-node-sub', text: m.usedSlots + '/' + m.totalSlots + ' 槽位' })),
         h('div', { className: 'topo-link', 'data-flowing': link3Active ? 'true' : 'false' }),
-        h('div', { className: 'topo-node', 'data-node': 'outbox', 'data-active': receipts.length > 0 ? 'true' : 'false' },
+        h('div', { className: 'topo-node', 'data-node': 'outbox', 'data-active': outboxActive ? 'true' : 'false' },
           h('span', { className: 'topo-node-name', text: 'Outbox' }),
           h('span', { className: 'topo-node-sub', text: m.sentCount + '/' + receipts.length + ' 已回投' }))));
   }
