@@ -195,9 +195,9 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       }, surface, sessionId, repoDir)
       const ticketId = extractFirstTicketId(submitRes)
       if (!ticketId) throw new Error('未返回控制金丝雀工单 ID')
-      await options.caller.callTool('sa_pause', { id: ticketId }, surface, sessionId, repoDir)
+      await options.caller.callTool('sa_control', { id: ticketId, action: 'pause', surface, clientSessionId: sessionId }, surface, sessionId, repoDir)
       const pausedStatus = await pollTicketStatus(options.caller, surface, sessionId, repoDir, ticketId, new Set(['paused', 'cancelled', 'completed', 'failed']), timeoutMs, pollIntervalMs)
-      await options.caller.callTool('sa_cancel', { id: ticketId }, surface, sessionId, repoDir)
+      await options.caller.callTool('sa_control', { id: ticketId, action: 'cancel', surface, clientSessionId: sessionId }, surface, sessionId, repoDir)
       const finalStatus = await pollTicketStatus(options.caller, surface, sessionId, repoDir, ticketId, new Set(['cancelled', 'completed', 'failed']), timeoutMs, pollIntervalMs)
       const ok = (pausedStatus === 'paused' || pausedStatus === 'cancelled') && finalStatus === 'cancelled'
       checks.push({

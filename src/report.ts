@@ -408,7 +408,12 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
 
     let testSessionPollutionCount = 0
     if (hasRouterSessions) {
-      const rsRows = db.prepare('SELECT workspace_dir FROM sa_router_session').all() as Array<{ workspace_dir: string }>
+      const rsCols = db.prepare('PRAGMA table_info(sa_router_session)').all() as Array<{ name?: string }>
+      const hasArchivedAt = rsCols.some(col => col.name === 'archived_at')
+      const rsSql = hasArchivedAt
+        ? 'SELECT workspace_dir FROM sa_router_session WHERE archived_at IS NULL'
+        : 'SELECT workspace_dir FROM sa_router_session'
+      const rsRows = db.prepare(rsSql).all() as Array<{ workspace_dir: string }>
       for (const r of rsRows) {
         if (isTempTestWorkspace(String(r.workspace_dir ?? ''))) testSessionPollutionCount++
       }

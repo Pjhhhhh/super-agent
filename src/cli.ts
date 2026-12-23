@@ -1142,8 +1142,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
             canaryFn: async () => {
               const conn = loadDaemonConnection(homeOverride)
               if (!conn) return { ok: false, error: '金丝雀阶段守护进程不可达' }
+              const canaryTimeoutRaw = parsed.flags.get('--timeout-ms')
+              const canaryTimeoutMs = canaryTimeoutRaw ? parseIntFlag(canaryTimeoutRaw, '--timeout-ms', { min: 1_000, max: 600_000 }) : 180_000
               const c = await runCanarySuite({
                 homeDir: paths.homeDir,
+                timeoutMs: canaryTimeoutMs,
                 caller: {
                   callTool: (toolName, args, s, sid, ws) =>
                     callRouterMcpTool(conn, toolName, args, s, sid, ws) as Promise<Record<string, unknown>>,

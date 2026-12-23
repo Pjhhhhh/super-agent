@@ -479,7 +479,7 @@ test('P1-1 + P1-3: 只读指标报告、Outbox 过期、Router 会话归档与�
     const report = generateLedgerReport({ dbPath, since: '24h', now: () => new Date(baseMs).toISOString() })
     assert.equal(report.outbox.pendingCount, 1)
     assert.equal(report.outbox.expiredCount, 1)
-    assert.equal(report.hygiene.testSessionPollutionCount, 1)
+    assert.equal(report.hygiene.testSessionPollutionCount, 0)
     assert.equal(report.readinessGate.status, 'insufficient_data')
     assert.ok(formatReportText(report).includes('Super Agent 账本报告'))
 
@@ -558,11 +558,9 @@ test('P1-2: runCanarySuite 对隔离 Coordinator 完成只读、隔离写与暂�
               if (toolName === 'sa_status') {
                 return { tickets: server.domain.list({ workspace, surface, includeArchived: true }) }
               }
-              if (toolName === 'sa_pause') {
-                return server.domain.control({ opId: `p-${Date.now()}`, id: String(args.id), action: 'pause' }) as unknown as Record<string, unknown>
-              }
-              if (toolName === 'sa_cancel') {
-                return server.domain.control({ opId: `x-${Date.now()}`, id: String(args.id), action: 'cancel' }) as unknown as Record<string, unknown>
+              if (toolName === 'sa_control') {
+                const action = String(args.action) as 'pause' | 'cancel' | 'resume'
+                return server.domain.control({ opId: `${action}-${Date.now()}`, id: String(args.id), action }) as unknown as Record<string, unknown>
               }
               throw new Error(`unexpected tool: ${toolName}`)
             },

@@ -650,8 +650,10 @@ async function verify08RealMetricsCanaryAndHygiene(): Promise<Record<string, unk
                 return { ticketIds: submitted.map(x => x.id), tickets: submitted }
               }
               if (toolName === 'sa_status') return { tickets: server.domain.list({ workspace, surface, includeArchived: true }) }
-              if (toolName === 'sa_pause') return server.domain.control({ opId: `p-${Date.now()}`, id: String(args.id), action: 'pause' }) as unknown as Record<string, unknown>
-              if (toolName === 'sa_cancel') return server.domain.control({ opId: `c-${Date.now()}`, id: String(args.id), action: 'cancel' }) as unknown as Record<string, unknown>
+              if (toolName === 'sa_control') {
+                const action = String(args.action) as 'pause' | 'cancel' | 'resume'
+                return server.domain.control({ opId: `${action}-${Date.now()}`, id: String(args.id), action }) as unknown as Record<string, unknown>
+              }
               throw new Error(`unexpected ${toolName}`)
             },
           },

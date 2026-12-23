@@ -1,6 +1,6 @@
 /** @author Pjh */
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { SuperAgentPaths } from './paths.ts'
@@ -161,9 +161,23 @@ export function installLaunchdAgents(options: LaunchdInstallOptions): LaunchdIns
   const daemonPlistPath = join(plistDir, 'io.super-agent.coordinator.plist')
   const watchdogPlistPath = join(plistDir, 'io.super-agent.watchdog.plist')
 
-  writeFileSync(daemonPlistPath, buildCoordinatorPlistXml({ nodeBin, cliEntry: options.cliEntry, paths: options.paths, envPath: options.envPath, releaseDir: options.releaseDir, sourceRepoDir: options.sourceRepoDir }), { mode: 0o644 })
+  let mergedEnvPath = options.envPath
+  if (!mergedEnvPath && existsSync(daemonPlistPath)) {
+    try {
+      const existingXml = readFileSync(daemonPlistPath, 'utf8')
+      const pathMatch = /<key>PATH<\/key>\s*<string>([^<]+)<\/string>/.exec(existingXml)
+      if (pathMatch?.[1]) {
+        const priorParts = pathMatch[1].trim().split(':').filter(Boolean)
+        const currentParts = (process.env.PATH ?? '').trim().split(':').filter(Boolean)
+        const merged = [...new Set([...priorParts, ...currentParts])]
+        if (merged.length > 0) mergedEnvPath = merged.join(':')
+      }
+    } catch {}
+  }
+
+  writeFileSync(daemonPlistPath, buildCoordinatorPlistXml({ nodeBin, cliEntry: options.cliEntry, paths: options.paths, envPath: mergedEnvPath, releaseDir: options.releaseDir, sourceRepoDir: options.sourceRepoDir }), { mode: 0o644 })
   chmodSync(daemonPlistPath, 0o644)
-  writeFileSync(watchdogPlistPath, buildWatchdogPlistXml({ nodeBin, cliEntry: options.cliEntry, paths: options.paths, envPath: options.envPath, releaseDir: options.releaseDir, sourceRepoDir: options.sourceRepoDir }), { mode: 0o644 })
+  writeFileSync(watchdogPlistPath, buildWatchdogPlistXml({ nodeBin, cliEntry: options.cliEntry, paths: options.paths, envPath: mergedEnvPath, releaseDir: options.releaseDir, sourceRepoDir: options.sourceRepoDir }), { mode: 0o644 })
   chmodSync(watchdogPlistPath, 0o644)
 
   const shouldLoad = options.load === true && process.platform === 'darwin'
