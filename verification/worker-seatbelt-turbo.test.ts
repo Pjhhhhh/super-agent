@@ -11,7 +11,7 @@ import {
   buildSeatbeltProfile,
   execWithSeatbelt,
 } from '../src/adapters/seatbelt.ts'
-import { ensurePaths, resolvePaths } from '../src/paths.ts'
+import { ensureIsolatedAgyWorkerGeminiDir, ensurePaths, resolvePaths } from '../src/paths.ts'
 import { evaluateAgyWorkerPermission } from '../src/workspace-guard.ts'
 
 function withTempFixture<T>(run: (fx: {
@@ -211,4 +211,50 @@ test('AGY Turbo 默认参数、提示词解除禁令及 sandboxedTurbo 结构护
     assert.equal(evalTurbo('', { name: 'invoke_subagent', allowSubagents: false }).decision, 'deny')
     assert.equal(evalTurbo('', { name: 'invoke_subagent', allowSubagents: true }).decision, 'allow')
   })
+})
+
+test('Seatbelt 允许隔离 Orchestrator Worker 经 brain 软链写入共享转录目录，同时阻断 auth.token 与越界写', () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-sb-brain-')))
+  try {
+    const paths = resolvePaths({ homeDir: join(dir, 'sa') })
+    ensurePaths(paths)
+    const ws = join(dir, 'ws')
+    mkdirSync(ws, { recursive: true })
+    writeFileSync(paths.authTokenPath, 'secret-auth-token\n', { mode: 0o600 })
+    const workerGeminiDir = ensureIsolatedAgyWorkerGeminiDir(paths.homeDir, 'asgn-brain-1', 1, {
+      source: 'agy-cli',
+      planner: 'Gemini 4 Neon (High)',
+      executor: 'Gemini Helium (High)',
+      plannerSource: 'agy-cli-setting',
+      executorSource: 'agy-cli-setting',
+    })
+    const brainLink = join(workerGeminiDir, 'antigravity-cli', 'brain')
+    const brainTarget = realpathSync(brainLink)
+    const profile = buildSeatbeltProfile({
+      accessMode: 'live_read',
+      workspaceDir: ws,
+      superAgentHome: paths.homeDir,
+      extraWritableDirs: [workerGeminiDir, brainTarget],
+    })
+    const transcriptDir = join(brainLink, 'conv-brain-1')
+    const resOk = execFileSync(
+      SANDBOX_EXEC_PATH,
+      ['-p', profile.profileText, 'sh', '-c', 'mkdir -p "$1" && echo ok > "$1/transcript.jsonl"', '--', transcriptDir],
+      { encoding: 'utf8' },
+    )
+    assert.equal(resOk, '')
+    assert.equal(readFileSync(join(transcriptDir, 'transcript.jsonl'), 'utf8').trim(), 'ok')
+    assert.throws(() => execFileSync(
+      SANDBOX_EXEC_PATH,
+      ['-p', profile.profileText, 'sh', '-c', 'cat "$1"', '--', paths.authTokenPath],
+      { stdio: 'pipe' },
+    ))
+    assert.throws(() => execFileSync(
+      SANDBOX_EXEC_PATH,
+      ['-p', profile.profileText, 'sh', '-c', 'echo bad > "$1/nope.txt"', '--', ws],
+      { stdio: 'pipe' },
+    ))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

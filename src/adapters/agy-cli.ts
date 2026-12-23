@@ -42,7 +42,7 @@ import {
 } from '../model-proof.ts'
 import {
   ensureIsolatedAgyGeminiDir,
-  ensureIsolatedAgyWorkerGeminiDir,
+  ensureIsolatedAgyWorkerGeminiDir, resolveWorkerBrainTarget,
   type SuperAgentPaths,
 } from '../paths.ts'
 import {
@@ -1252,7 +1252,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       let seatbeltProfile: SeatbeltProfile | null = null
       let child: ChildProcess
       if (this.usesDefaultBaseArgs && this.useSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
-        const extraWritableDirs = effectiveGeminiDir ? [effectiveGeminiDir, assignmentTmpDir] : [assignmentTmpDir]
+        const extraWritableDirs = effectiveGeminiDir ? [effectiveGeminiDir, resolveWorkerBrainTarget(effectiveGeminiDir, this.options.paths.homeDir), assignmentTmpDir] : [assignmentTmpDir]
         seatbeltProfile = buildSeatbeltProfile({
           accessMode: ctx.accessMode,
           workspaceDir: effectiveCwd,

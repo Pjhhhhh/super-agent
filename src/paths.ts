@@ -593,3 +593,8 @@ export function computeDaemonBuildInfo(
     sourceRepoDir,
   }
 }
+
+export function resolveWorkerBrainTarget(workerGeminiDir: string, homeDir: string): string {
+  const brainLink = join(workerGeminiDir, 'antigravity-cli', 'brain')
+  try { return realpathSync(brainLink) } catch { return join(homeDir, 'agy-gemini', 'antigravity-cli', 'brain') }
+}
