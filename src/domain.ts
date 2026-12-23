@@ -116,7 +116,7 @@ import {
 } from './model-evidence.ts'
 import { evaluateCompletionModelProof, type AssignmentModelRecord } from './model-proof.ts'
 import { selectRoleModel } from './model-router.ts'
-import { extractLatestReportDraftFromTranscript } from './adapters/agy-cli.ts'
+import { extractLatestReportDraftFromTranscript, type ExtractedReportDraft } from './adapters/agy-cli.ts'
 import { resolveOrchestratorSnapshot } from './settings.ts'
 import { classifyApprovalOptionIntent } from './workspace-guard.ts'
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
@@ -2927,8 +2927,13 @@ export class Domain {
             agyCliSettingsPath: this.agyCliSettingsPath,
           })
         : null
-      if (orchestratorSnapshot?.failed) {
-        const failReason = `Orchestrator 模型配置读取失败，已阻止静默启动: ${orchestratorSnapshot.warning ?? '未知配置错误'}`
+      if (
+        orchestratorSnapshot?.failed
+        || (meta.modelLocked === true && orchestratorSnapshot && !orchestratorSnapshot.planner && !orchestratorSnapshot.executor)
+      ) {
+        const failReason = orchestratorSnapshot.failed
+          ? `Orchestrator 模型配置读取失败，已阻止静默启动: ${orchestratorSnapshot.warning ?? '未知配置错误'}`
+          : `已锁定精确模型，但 Orchestrator 子模型配置为空（${orchestratorSnapshot.source}），已阻止静默启动: ${orchestratorSnapshot.warning ?? '未指定 planner/executor'}`
         const atBlocked = this.now()
         this.store.updateTicketIndex({
           ...row,
@@ -6409,32 +6414,11 @@ export class Domain {
         this.store.saveDoc('assignment_model', modelKey, proof.nextModelMeta)
       }
       if (!proof.ok) {
-        let failureReason = proof.failReason ?? `model_unconfirmed: 缺少本次执行的实际推理证据`
-        if (handle.adapter === 'agy-cli') {
-          const brainDirs = this.agyBrainDirs && this.agyBrainDirs.length > 0
-            ? this.agyBrainDirs
-            : [
-                join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
-                join(homedir(), '.gemini', 'antigravity', 'brain'),
-              ]
-          const draft = extractLatestReportDraftFromTranscript(brainDirs, handle.hostSessionId)
-          if (draft) {
-            this.store.saveDoc('report_draft', stillVerifying.id, {
-              ...draft,
-              assignmentId: handle.assignmentId,
-              generation: handle.generation,
-              hostSessionId: handle.hostSessionId,
-              savedAt: this.now(),
-            })
-            const parts: string[] = []
-            if (draft.deniedReason) {
-              parts.push(`报告草稿提交曾被拒(${bounded(draft.deniedReason, 180)})`)
-            }
-            parts.push(failureReason)
-            parts.push(`已保留报告草稿，可通过 sa_read ticket:${stillVerifying.id} 查阅`)
-            failureReason = parts.join('；')
-          }
-        }
+        const baseFailureReason = proof.failReason ?? `model_unconfirmed: 缺少本次执行的实际推理证据`
+        const draft = this.captureReportDraftOnFailure(stillVerifying, handle)
+        const failureReason = draft
+          ? this.appendDraftHintToReason(stillVerifying.id, baseFailureReason, draft)
+          : baseFailureReason
         return this.fail(
           stillVerifying.id,
           failureReason,
@@ -7185,6 +7169,52 @@ export class Domain {
     return this.verifyAndComplete(id, report, adapters)
   }
 
+  private captureReportDraftOnFailure(row: TicketIndexRow, handle: WorkerHandleRow): ExtractedReportDraft | null {
+    if (handle.adapter !== 'agy-cli' || row.latestReportId) return null
+    const existing = this.store.getDoc<{
+      summary?: string
+      accepted?: boolean
+      deniedReason?: string | null
+      assignmentId?: string
+      generation?: number
+    }>('report_draft', row.id)
+    if (existing?.summary && existing.assignmentId === handle.assignmentId && existing.generation === handle.generation) {
+      return {
+        accepted: existing.accepted !== false,
+        summary: existing.summary,
+        ...(existing.deniedReason ? { deniedReason: existing.deniedReason } : {}),
+      }
+    }
+    const brainDirs = this.agyBrainDirs && this.agyBrainDirs.length > 0
+      ? this.agyBrainDirs
+      : [
+          join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
+          join(homedir(), '.gemini', 'antigravity', 'brain'),
+        ]
+    const draft = extractLatestReportDraftFromTranscript(brainDirs, handle.hostSessionId)
+    if (!draft) return null
+    this.store.saveDoc('report_draft', row.id, {
+      ...draft,
+      assignmentId: handle.assignmentId,
+      generation: handle.generation,
+      hostSessionId: handle.hostSessionId,
+      savedAt: this.now(),
+    })
+    return draft
+  }
+
+  private appendDraftHintToReason(ticketId: string, baseReason: string, draft: ExtractedReportDraft): string {
+    const refHint = `report-draft:${ticketId}`
+    if (baseReason.includes(refHint)) return baseReason
+    const parts: string[] = []
+    if (draft.deniedReason && !baseReason.includes('报告草稿提交曾被拒')) {
+      parts.push(`报告草稿提交曾被拒(${bounded(draft.deniedReason, 180)})`)
+    }
+    parts.push(baseReason)
+    parts.push(`已保留未验收报告草稿，可通过 sa_read ${refHint} 分页查看全文`)
+    return parts.join('；')
+  }
+
   fail(
     id: string,
     reason: string,
@@ -7199,7 +7229,9 @@ export class Domain {
       if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
       if (row.stopTarget || row.status === 'needs_reconcile' || this.isMigrationFrozen(row.id)) return this.view(row)
       if (row.accessMode !== 'live_read') return this.needsReconcile(row.id, reason, assignmentId, generation, opts)
-      this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', reason)
+      const draft = this.captureReportDraftOnFailure(row, handle)
+      const finalReason = draft ? this.appendDraftHintToReason(row.id, reason, draft) : reason
+      this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', finalReason)
       this.finishAssessment(row, '')
       this.store.releaseLease(row.id, assignmentId)
       this.onGenerationEnded?.(assignmentId, generation)
@@ -7211,13 +7243,13 @@ export class Domain {
           channel: core.channels[0],
           kind: 'notice',
           ticketId: row.id,
-          text: `${label} 执行失败: ${reason}`,
+          text: `${label} 执行失败: ${finalReason}`,
         }, true)
       }
       this.store.updateTicketIndex({
         ...row,
         status: 'failed',
-        waitReason: reason,
+        waitReason: finalReason,
         updatedAt: this.now(),
       })
       return this.view(this.requireTicket(row.id))
@@ -7236,6 +7268,8 @@ export class Domain {
       const handle = this.store.getWorkerHandle(row.activeAssignmentId)
       if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused') return this.view(row)
       if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
+      const draft = this.captureReportDraftOnFailure(row, handle)
+      const finalReason = draft ? this.appendDraftHintToReason(row.id, reason, draft) : reason
       this.withdrawAttention(row)
       if (row.accessMode === 'write') {
         let treatAsDirty = true
@@ -7265,7 +7299,7 @@ export class Domain {
       this.store.updateTicketIndex({
         ...row,
         status: 'needs_reconcile',
-        waitReason: reason,
+        waitReason: finalReason,
         updatedAt: this.now(),
       })
       const reconcileLabel = row.title ? `「${row.title}」` : `工单 ${row.id}`
@@ -7274,7 +7308,7 @@ export class Domain {
         channel: buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir),
         kind: 'notice',
         ticketId: row.id,
-        text: `${reconcileLabel} 需人工核对 (${reason})`,
+        text: `${reconcileLabel} 需人工核对 (${finalReason})`,
       }, true)
       return this.view(this.requireTicket(row.id))
     })
@@ -8561,6 +8595,7 @@ export class Domain {
       case 'trigger': return trigger(id)
       case 'assignment': return ticket(this.store.getWorkerHandle(id)?.ticketId)
       case 'report': return ticket(this.getReport(id)?.ticketId)
+      case 'report-draft': return ticket(id.toUpperCase())
       case 'evidence': return ticket(this.getReport(id.split(':')[0]!)?.ticketId)
       case 'input': return ticket(id.split(':')[0])
       case 'attention': return ticket(this.store.getAttention(id)?.ticketId)
@@ -8660,11 +8695,15 @@ export class Domain {
       ...(reportDraft?.summary ? [{
         kind: 'report_draft',
         ref: `report-draft:${row.id}`,
+        status: 'unverified_draft',
+        verified: false,
         assignmentId: reportDraft.assignmentId ?? null,
         generation: reportDraft.generation ?? null,
         hostSessionId: reportDraft.hostSessionId ?? null,
         accepted: reportDraft.accepted !== false,
         deniedReason: reportDraft.deniedReason ?? null,
+        totalChars: reportDraft.summary.length,
+        truncated: reportDraft.summary.length > 4000,
         summary: bounded(reportDraft.summary, 4000),
         savedAt: reportDraft.savedAt ?? null,
       }] : []),
@@ -8693,6 +8732,41 @@ export class Domain {
         ref: `reconcile-audit:${row.id}`,
         ...audit,
       })),
+    ]
+  }
+
+  private describeReportDraft(id: string): unknown[] | undefined {
+    const row = this.store.getTicketIndex(id)
+    if (!row) return undefined
+    const reportDraft = this.store.getDoc<{
+      summary?: string
+      accepted?: boolean
+      deniedReason?: string | null
+      assignmentId?: string
+      generation?: number
+      hostSessionId?: string
+      requirementsVersion?: number
+      evidence?: readonly unknown[]
+      savedAt?: string
+    }>('report_draft', row.id)
+    if (!reportDraft?.summary) return undefined
+    return [
+      {
+        kind: 'report_draft',
+        ref: `report-draft:${row.id}`,
+        ticketId: row.id,
+        status: 'unverified_draft',
+        verified: false,
+        assignmentId: reportDraft.assignmentId ?? null,
+        generation: reportDraft.generation ?? null,
+        hostSessionId: reportDraft.hostSessionId ?? null,
+        requirementsVersion: reportDraft.requirementsVersion ?? null,
+        accepted: reportDraft.accepted !== false,
+        deniedReason: reportDraft.deniedReason ?? null,
+        totalChars: reportDraft.summary.length,
+        savedAt: reportDraft.savedAt ?? null,
+      },
+      ...this.chunks('text', reportDraft.summary),
     ]
   }
 
@@ -8825,6 +8899,7 @@ export class Domain {
       case 'ticket': items = this.describeTicket(id); break
       case 'assignment': items = this.describeAssignment(id); break
       case 'report': items = this.describeReport(id); break
+      case 'report-draft': items = this.describeReportDraft(id.toUpperCase()); break
       case 'evidence': items = this.describeEvidence(id); break
       case 'trigger': items = this.describeTrigger(id); break
       case 'input': items = this.describeInput(id); break

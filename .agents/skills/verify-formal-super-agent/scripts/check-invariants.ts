@@ -1,0 +1,214 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { DEFAULT_HOST_ROUTING_SETTINGS } from '../../../../src/contracts.ts'
+import { Domain } from '../../../../src/domain.ts'
+import { CoordinatorServer } from '../../../../src/http-mcp.ts'
+import { InMemoryExecutorAdapter } from '../../../../src/in-memory-adapter.ts'
+import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof } from '../../../../src/model-proof.ts'
+import { ensurePaths, resolvePaths } from '../../../../src/paths.ts'
+import { buildResidentRouterPrompt } from '../../../../src/resident-router.ts'
+import { classifyApprovalOptionIntent } from '../../../../src/workspace-guard.ts'
+import { WorkspaceManager } from '../../../../src/workspace-manager.ts'
+
+const repoRoot = resolve(import.meta.dirname, '../../../..')
+
+function checkSubmodelLockInvariant(): number {
+  let cases = 0
+  const modelsObj = {
+    availableModels: [
+      { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+      { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
+      { modelId: 'gemini-helium-low', name: 'Gemini Helium (Low)' },
+    ],
+  }
+  const t36Models = ['gemini-pro-orchestrator-neon', 'gemini-flash-worker-agy']
+  for (const modelLocked of [true, false]) {
+    for (const executor of ['gemini-helium-high', 'gemini-helium-low']) {
+      for (const planner of ['gemini-4-neon-high', null]) {
+        cases += 1
+        const cfg = {
+          source: 'explicit' as const,
+          planner,
+          executor,
+          plannerSource: planner ? ('explicit' as const) : ('unset' as const),
+          executorSource: 'explicit' as const,
+        }
+        const runtimeCheck = evaluateAgyRuntimeEvidence({
+          transcript: {
+            transcriptPath: join(repoRoot, 'verification/fixtures/t36-real-transcript-full.jsonl'),
+            plannerStepCount: 2,
+            models: t36Models,
+            latestModel: 'gemini-flash-worker-agy',
+            latestAt: '2026-12-22T09:15:44Z',
+          },
+          requestedModel: 'gemini-pro-orchestrator-neon',
+          orchestratorConfig: cfg,
+          modelsObj,
+        })
+        const proof = evaluateCompletionModelProof({
+          adapterName: 'agy-cli',
+          modelMeta: {
+            specifiedModel: 'gemini-pro-orchestrator-neon',
+            modelLocked,
+            orchestratorConfig: cfg,
+          },
+          specifiedModel: 'gemini-pro-orchestrator-neon',
+          specifiedReasoningEffort: null,
+          modelLocked,
+          runtimeCheck,
+        })
+        if (modelLocked && proof.ok) {
+          throw new Error(`Invariant 1 violated: modelLocked=true planner=${planner} executor=${executor} returned ok=true on alias_only/outer_only T-36 transcript`)
+        }
+        if (!modelLocked && !proof.ok) {
+          throw new Error(`Invariant 1 violated: unlocked planner=${planner} executor=${executor} unexpectedly failed: ${proof.failReason}`)
+        }
+      }
+    }
+  }
+  return cases
+}
+
+async function checkWriteLeaseQuiescenceInvariant(): Promise<number> {
+  let cases = 0
+  const statuses = ['launching', 'running', 'waiting', 'stopped', 'failed'] as const
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-lease-')))
+  try {
+    for (const handleStatus of statuses) {
+      for (const confirmedQuiescent of [false, true]) {
+        cases += 1
+        const caseDir = join(dir, `${handleStatus}-${confirmedQuiescent}`)
+        const repoDir = join(caseDir, 'repo')
+        mkdirSync(repoDir, { recursive: true })
+        writeFileSync(join(repoDir, 'a.txt'), 'init\n')
+        execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+        execFileSync('git', ['config', 'user.email', 't@local'], { cwd: repoDir, stdio: 'ignore' })
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: repoDir, stdio: 'ignore' })
+        execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
+        execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
+        const paths = resolvePaths({ homeDir: join(caseDir, 'home') })
+        ensurePaths(paths)
+        const domain = new Domain({
+          dbPath: paths.dbPath,
+          workspaces: new WorkspaceManager({ paths }),
+          settings: DEFAULT_HOST_ROUTING_SETTINGS,
+        })
+        try {
+          const [ticket] = domain.submit({
+            opId: `inv2-${cases}`,
+            workspace: repoDir,
+            message: 'lease invariant',
+            channel: { surface: 'agy-cli', clientSessionId: 'inv2-win' },
+            tasks: [{ title: 'w', instructions: 'run', mode: 'write', role: 'worker', targetPool: 'agy-cli', gitDeliveryMode: 'local_only' }],
+          })
+          await domain.dispatchLaunches({ 'agy-cli': new InMemoryExecutorAdapter() })
+          const launched = domain.get(ticket!.id)!
+          const h = domain.store.getWorkerHandle(launched.assignmentId!)!
+          domain.store.saveWorkerHandle({ ...h, status: handleStatus, endedAt: handleStatus === 'stopped' || handleStatus === 'failed' ? new Date().toISOString() : null })
+          domain.needsReconcile(launched.id, 'probe', launched.assignmentId!, launched.generation, confirmedQuiescent ? { confirmedQuiescent: true } : undefined)
+          const stillHeld = domain.store.listLeases().some(l => l.ticketId === launched.id)
+          const mustHold = !confirmedQuiescent && (handleStatus === 'launching' || handleStatus === 'running' || handleStatus === 'waiting')
+          if (mustHold && !stillHeld) {
+            throw new Error(`Invariant 2 violated: status=${handleStatus} confirmedQuiescent=false released write lease`)
+          }
+          if (!mustHold && stillHeld) {
+            throw new Error(`Invariant 2 violated: clean quiescent status=${handleStatus} confirmedQuiescent=${confirmedQuiescent} leaked write lease`)
+          }
+        } finally {
+          domain.close()
+        }
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
+async function checkApprovalAndTakeoverFastPathInvariant(): Promise<number> {
+  let cases = 0
+  const denyCorpus = ['不批准。', '不批准', '不允许', '不同意', '拒绝', 'reject_once', 'deny_once', 'do not allow', '否']
+  for (const text of denyCorpus) {
+    cases += 1
+    if (classifyApprovalOptionIntent(text) === 'allow') {
+      throw new Error(`Invariant 3 violated: negative input ${JSON.stringify(text)} classified as allow`)
+    }
+  }
+  const allowCorpus = ['批准。', '允许', 'allow_once']
+  for (const text of allowCorpus) {
+    cases += 1
+    if (classifyApprovalOptionIntent(text) !== 'allow') {
+      throw new Error(`Invariant 3 violated: positive input ${JSON.stringify(text)} not classified as allow`)
+    }
+  }
+
+  const prompt = buildResidentRouterPrompt({
+    envelope: { kind: 'window', surface: 'agy-app', clientSessionId: 'win-x', workspace: '/tmp/x', workspaces: ['/tmp/x'] },
+    items: [{ triggerId: 't-1', text: '恢复重试' }],
+    snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
+    routerHost: 'agy-cli',
+    previousClientSessionId: 'win-x',
+  })
+  assert.ok(prompt.includes('跨窗归属与接管约束'), 'Invariant 3 violated: cross-window rule missing on same-window turn')
+
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-fp-')))
+  try {
+    const paths = resolvePaths({ homeDir: join(dir, 'home') })
+    const mem = new InMemoryExecutorAdapter()
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: mem },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'inv3-fp',
+        workspace: dir,
+        message: 'rev fast path',
+        channel: { surface: 'agy-app', clientSessionId: 'win-0' },
+        tasks: [{ title: 't', instructions: 'run', mode: 'live_read', role: 'worker', targetPool: 'agy-cli' }],
+      })
+      await coord.domain.dispatchTick({ memory: mem })
+      const launched = coord.domain.get(ticket!.id)!
+      coord.domain.store.saveWorkerHandle({ ...coord.domain.store.getWorkerHandle(launched.assignmentId!)!, status: 'stopped', endedAt: new Date().toISOString() })
+      coord.domain.store.updateTicketIndex({ ...coord.domain.store.getTicketIndex(launched.id)!, status: 'paused', waitReason: 'p' })
+
+      for (const expectedRev of [0, 1, 2]) {
+        cases += 1
+        const owner = `win-${expectedRev}`
+        if (expectedRev > 0) {
+          coord.domain.store.takeOverTicket(launched.id, 'agy-app', dir, owner, expectedRev - 1)
+        }
+        const res = await coord.residentRouter.handleTurn({
+          surface: 'agy-app',
+          clientSessionId: owner,
+          workspace: dir,
+          text: '恢复重试',
+          triggerId: `inv3-rev-${expectedRev}`,
+        })
+        if (res.route !== 'fast_path') {
+          throw new Error(`Invariant 3 violated: foregroundRevision=${expectedRev} exited Fast Path (got ${res.route})`)
+        }
+        const row = coord.domain.store.getTicketIndex(launched.id)!
+        coord.domain.store.updateTicketIndex({ ...row, status: 'paused', waitReason: 'p' })
+      }
+    } finally {
+      await coord.stop()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
+const c1 = checkSubmodelLockInvariant()
+const c2 = await checkWriteLeaseQuiescenceInvariant()
+const c3 = await checkApprovalAndTakeoverFastPathInvariant()
+process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3 } })}\n`)
