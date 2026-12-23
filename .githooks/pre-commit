@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+if ! command -v node >/dev/null 2>&1 && [ -x "${HOME}/.gemini/hooks/nvm-env.sh" ]; then
+  exec /bin/sh "${HOME}/.gemini/hooks/nvm-env.sh" bash "$0" "$@"
+fi
+npm run lint:guard
+if command -v biome >/dev/null 2>&1; then
+  npm run lint
+else
+  echo "[pre-commit] 未检测到 biome，跳过静态 lint（建议 brew install biome）。" >&2
+fi

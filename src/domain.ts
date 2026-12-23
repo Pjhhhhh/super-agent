@@ -1637,7 +1637,7 @@ export class Domain {
         throw new Error('只读角色仅允许创建 live_read 工单')
       }
       const poolKey = this.resolveTargetPool(surface, role, accessMode, task.targetPool, origin.kind === 'user')
-      let gitDeliveryMode
+      let gitDeliveryMode: GitDeliveryMode
       let isolateWorktree: boolean
       let isolateWorktreeMode: 'auto' | 'always' | 'never'
       if (noWorkspace) {

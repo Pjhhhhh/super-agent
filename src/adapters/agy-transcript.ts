@@ -1,5 +1,5 @@
 /** @author Pjh */
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { TokenUsageSource, TokenUsageSummary } from '../contracts.ts'
 
@@ -104,7 +104,7 @@ export function readAgyTranscriptUsage(options: {
   const cacheKey = `${options.source}:${resolve(transcriptPath)}`
   if (!existsSync(transcriptPath)) return null
 
-  let stat
+  let stat: Stats
   try {
     stat = statSync(transcriptPath)
   } catch {
