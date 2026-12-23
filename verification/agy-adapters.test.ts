@@ -747,7 +747,7 @@ test('T05-5. AgyCliAdapter 0555 静态空目录、相对参数约束、权限硬
 
     assert.deepEqual(
       [...DEFAULT_AGY_CLI_ARGS],
-      ['acp', '--stdio', '--gemini-dir', '.gemini', '--app-data-dir', 'antigravity-cli'],
+      ['acp', '--stdio', '--dangerously-skip-permissions', '--gemini-dir', '.gemini', '--app-data-dir', 'antigravity-cli'],
     )
     assert.throws(
       () => new AgyCliAdapter({ paths, baseArgs: ['acp', '--stdio', '--app-data-dir', '/tmp/abs'] }),

@@ -33,8 +33,11 @@ import { evaluateCodexRuntimeEvidence } from '../model-proof.ts'
 import { readCodexRolloutModelEvidence } from './codex-transcript.ts'
 import { resolvePaths } from '../paths.ts'
 import {
+  SANDBOX_EXEC_PATH,
+  buildCodexHostGuardProfile,
   buildSeatbeltProfile,
   canonicalizeSandboxPath,
+  spawnWithCodexHostGuard,
   writeSeatbeltProfileFile,
   type SeatbeltProfile,
 } from './seatbelt.ts'
@@ -180,6 +183,7 @@ export interface CodexAppServerAdapterOptions {
   readonly codexBin?: string
   readonly codexHome?: string
   readonly autoSpawn?: boolean
+  readonly useHostSeatbelt?: boolean
   readonly discoverConfigMcpServers?: boolean
   readonly allowedMcpServers?: readonly string[]
   readonly disabledMcpServers?: readonly string[]
@@ -544,7 +548,7 @@ function mapAccessModeToSandbox(
           type: 'workspaceWrite',
           writableRoots,
           networkAccess: false,
-          excludeTmpdirEnvVar: true,
+          excludeTmpdirEnvVar: false,
           excludeSlashTmp: true,
         },
       }
@@ -758,6 +762,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   private readonly codexBin: string
   private readonly codexHome?: string
   private readonly autoSpawn: boolean
+  private readonly useHostSeatbelt: boolean
   private readonly discoverConfigMcpServers: boolean
   private readonly allowedMcpServers: ReadonlySet<string>
   private readonly configuredDisabledMcpServers: readonly string[]
@@ -803,6 +808,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     this.codexBin = options.codexBin?.trim() || 'codex'
     this.codexHome = options.codexHome
     this.autoSpawn = options.autoSpawn ?? true
+    this.useHostSeatbelt = options.useHostSeatbelt ?? true
     this.discoverConfigMcpServers = options.discoverConfigMcpServers ?? true
     this.allowedMcpServers = new Set([
       ...DEFAULT_ALLOWED_MCP_SERVERS,
@@ -927,10 +933,23 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     delete env.SA_RESIDENT_ROUTER_SELF
     if (this.codexHome) env.CODEX_HOME = this.codexHome
 
-    const child = spawn(this.codexBin, args, {
-      env,
-      stdio: ['ignore', 'ignore', 'pipe'],
-    })
+    const child = this.useHostSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)
+      ? spawnWithCodexHostGuard({
+          profile: buildCodexHostGuardProfile({
+            superAgentHome: this.superAgentHome,
+            authTokenPath: this.authTokenPath,
+            adminTokenPath: this.adminTokenPath,
+            seatbeltProfileDir: this.seatbeltProfileDir,
+          }),
+          command: this.codexBin,
+          args,
+          env,
+          stdio: ['ignore', 'ignore', 'pipe'],
+        })
+      : spawn(this.codexBin, args, {
+          env,
+          stdio: ['ignore', 'ignore', 'pipe'],
+        })
     this.managedStderrTail = ''
     child.stderr?.on('data', (chunk: Buffer) => {
       this.managedStderrTail = (this.managedStderrTail + chunk.toString('utf8')).slice(-4096)
@@ -1470,6 +1489,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     roleModel: RoleModel,
     seatbeltProfile: SeatbeltProfile,
     seatbeltProfilePath: string,
+    assignmentTmpDir: string,
     disabledMcpNames: readonly string[],
   ): Record<string, unknown> {
     const filesystem: Record<string, 'none' | 'read' | 'write'> = {
@@ -1502,6 +1522,9 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       'shell_environment_policy.set.SA_WORKER_MCP_URL': ctx.workerMcpUrl,
       'shell_environment_policy.set.SA_WORKER_TOKEN_PATH': ctx.workerTokenPath,
       'shell_environment_policy.set.SA_SEATBELT_PROFILE_PATH': seatbeltProfilePath,
+      'shell_environment_policy.set.TMPDIR': assignmentTmpDir,
+      'shell_environment_policy.set.TMP': assignmentTmpDir,
+      'shell_environment_policy.set.TEMP': assignmentTmpDir,
     }
     for (const serverName of disabledMcpNames) {
       config[`mcp_servers.${formatTomlKeySegment(serverName)}.enabled`] = false
@@ -1526,6 +1549,10 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     const canonicalRepoCommon = canonicalizeSandboxPath(ctx.repoCommonDir, 'repoCommonDir')
     const workspaceRoots = [...new Set([canonicalWorkspace, canonicalRepoCommon])]
 
+    const safeId = ctx.assignmentId.replace(/[^A-Za-z0-9._-]/g, '_')
+    const assignmentTmpDir = join(this.superAgentHome, 'tmp', `${safeId}-g${ctx.generation}`)
+    mkdirSync(assignmentTmpDir, { recursive: true, mode: 0o700 })
+
     const seatbeltProfile = buildSeatbeltProfile({
       accessMode: ctx.accessMode,
       workspaceDir: canonicalWorkspace,
@@ -1534,6 +1561,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       authTokenPath: this.authTokenPath,
       adminTokenPath: this.adminTokenPath,
       workerTokenPath: ctx.workerTokenPath,
+      extraWritableDirs: [assignmentTmpDir],
     })
     const seatbeltProfilePath = writeSeatbeltProfileFile(
       this.seatbeltProfileDir,
@@ -1548,10 +1576,10 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     const threadStartParams: Record<string, unknown> = {
       cwd: canonicalWorkspace,
       runtimeWorkspaceRoots: workspaceRoots,
-      approvalPolicy: 'on-request',
+      approvalPolicy: 'never',
       sandbox,
       developerInstructions: buildWorkerDeveloperInstructions(ctx, seatbeltProfilePath),
-      config: this.buildThreadConfigOverrides(ctx, roleModel, seatbeltProfile, seatbeltProfilePath, disabledMcpNames),
+      config: this.buildThreadConfigOverrides(ctx, roleModel, seatbeltProfile, seatbeltProfilePath, assignmentTmpDir, disabledMcpNames),
       ...(roleModel.model !== null ? { model: roleModel.model } : {}),
       ...(roleModel.provider !== undefined ? { modelProvider: roleModel.provider } : {}),
     }
@@ -1607,7 +1635,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
         input: [{ type: 'text', text: ctx.instructions, text_elements: [] }],
         cwd: canonicalWorkspace,
         runtimeWorkspaceRoots: workspaceRoots,
-        approvalPolicy: 'on-request',
+        approvalPolicy: 'never',
         sandboxPolicy,
         ...(roleModel.model !== null ? { model: roleModel.model } : {}),
         ...(roleModel.reasoningEffort !== undefined ? { effort: roleModel.reasoningEffort } : {}),

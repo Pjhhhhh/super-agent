@@ -370,7 +370,7 @@ rl.on('line', line => {
 `, { mode: 0o755 })
     const tokPath = join(paths.workerTokenDir, 'tok-iso.token')
     writeFileSync(tokPath, 'tok-iso', { mode: 0o600 })
-    const adapter = new AgyCliAdapter({ paths, agyBin: fakeWorker })
+    const adapter = new AgyCliAdapter({ paths, agyBin: fakeWorker, useSeatbelt: false })
     try {
       const handle = await adapter.startAssignment({
         ticketId: 'T-01',
@@ -388,6 +388,7 @@ rl.on('line', line => {
       const argv = JSON.parse(readFileSync(argvPath, 'utf8')) as string[]
       const idx = argv.indexOf('--gemini-dir')
       assert.ok(idx >= 0)
+      assert.ok(argv.includes('--dangerously-skip-permissions'))
       assert.equal(realpathSync(argv[idx + 1]!), realpathSync(geminiDir))
       await adapter.requestStop(handle, 'done')
       await adapter.confirmQuiescence(handle)
@@ -1253,7 +1254,7 @@ test('V5: handleTurn 返回后释放 idle 并主动推送非 immediate 完工回
       workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
       workerTokenPath: join(dir, 'tok'),
     })
-    assert.match(noWsPrompt, /禁止调用 run_command/)
+    assert.match(noWsPrompt, /禁止修改任何本地文件/)
 
     const canceledOnlySid = 'sess-canceled-only'
     const canceledOnlyDir = join(brainDir, canceledOnlySid, '.system_generated', 'logs')

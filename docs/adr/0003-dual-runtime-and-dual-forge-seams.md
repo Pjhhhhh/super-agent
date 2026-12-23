@@ -15,3 +15,4 @@
 - **三前台入口与双后台执行池**：保留 `agy-app`、`agy-cli`、`codex-cli` 三个平等前台入口；后台仅保留 `agy-cli` 与 `codex-cli` 两个执行池，`agy-app` 完全退出后台 Worker、Reviewer 与诊断执行职责（仅在存量在途单退场期间保留只读查停与静默确认通道）。
 - **默认执行映射**：`agy-app → agy-cli`、`agy-cli → agy-cli`、`codex-cli → codex-cli`；`agy-app` 与 `agy-cli` 共享 `agy-cli` 执行池并发上限与相应配额，限流不自动跨体系转移。
 - **保留接缝**：单 `Coordinator`、SQLite `sa_lease` 原子写锁、`git worktree` 并发写隔离与 GitHub/Gitea 双托管交付接缝保持有效。
+- **内核隔离与 Turbo 执行接缝**：`agy-cli` 与 `codex-cli` 双执行池的后台 `Worker` 统一在 macOS 内核 `Seatbelt`（`sandbox-exec`）下强制隔离 `Access Mode`、`.git/hooks` 与 `$SUPER_AGENT_HOME` 凭据（按 `Assignment` 分配私有 `TMPDIR`），并默认启用宿主原生 Turbo 免命令审批（`agy acp --dangerously-skip-permissions` / Codex `approvalPolicy: 'never'`）。仅保留敏感路径、递归删除、未授权子代理、`local_only` 远端推送等结构护栏；人工 `Attention` 回归到业务提问与显式越界请求。

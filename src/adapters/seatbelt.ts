@@ -143,7 +143,7 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
   let writableRoots: string[]
   switch (options.accessMode) {
     case 'live_read':
-      writableRoots = []
+      writableRoots = uniquePaths(extraWritable)
       break
     case 'exclusive_exec':
       writableRoots = uniquePaths(extraWritable)
@@ -171,6 +171,11 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
   for (const root of writableRoots) {
     lines.push(`(allow file-write* (subpath "${escapeSbplString(root)}"))`)
   }
+
+  if (repoCommonDir) {
+    lines.push(`(deny file-write* (subpath "${escapeSbplString(join(repoCommonDir, 'hooks'))}"))`)
+  }
+  lines.push(`(deny file-write* (subpath "${escapeSbplString(join(workspaceDir, '.git', 'hooks'))}"))`)
 
   for (const file of collectSensitiveStateFiles({ homeDir: options.superAgentHome, authTokenPath: rawAuthTokenPath, adminTokenPath: rawAdminTokenPath })) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(file)}"))`)
@@ -244,6 +249,26 @@ export function spawnWithSeatbelt(options: SeatbeltSpawnOptions): ChildProcess {
   const execArgs = buildSandboxExecArgs(options.profile.profileText, options.command, options.args ?? [])
   return spawn(sandboxBin, execArgs, {
     cwd: options.cwd ?? options.profile.workspaceDir,
+    env: options.env ?? process.env,
+    stdio: options.stdio ?? 'pipe',
+    detached: options.detached ?? false,
+  })
+}
+
+export function spawnWithCodexHostGuard(options: {
+  readonly profile: CodexHostGuardProfile
+  readonly command: string
+  readonly args?: readonly string[]
+  readonly cwd?: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly stdio?: SpawnOptions['stdio']
+  readonly detached?: boolean
+  readonly sandboxExecPath?: string
+}): ChildProcess {
+  const sandboxBin = options.sandboxExecPath ?? SANDBOX_EXEC_PATH
+  const execArgs = buildSandboxExecArgs(options.profile.profileText, options.command, options.args ?? [])
+  return spawn(sandboxBin, execArgs, {
+    cwd: options.cwd,
     env: options.env ?? process.env,
     stdio: options.stdio ?? 'pipe',
     detached: options.detached ?? false,
