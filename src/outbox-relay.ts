@@ -165,6 +165,8 @@ export class OutboxRelay {
     readonly expiresAt: number
   }>()
   private readonly pushInFlightKeys = new Set<string>()
+  private readonly agyAppPushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly agyAppPushUrgencies = new Map<string, boolean>()
   private agyAppIdleRetryTimer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
   private readonly ackTimeoutMs: number
@@ -172,6 +174,7 @@ export class OutboxRelay {
   private readonly agyAppPushTransport: AgyAppPushTransport
   private readonly idlePushRetryMs: number
   private readonly pushClaimTtlMs: number
+  private readonly agyAppPushCoalesceMs?: number
 
   constructor(private readonly options: {
     readonly store: Store
@@ -184,12 +187,14 @@ export class OutboxRelay {
     readonly agyAppPushTransport?: AgyAppPushTransport
     readonly idlePushRetryMs?: number
     readonly pushClaimTtlMs?: number
+    readonly agyAppPushCoalesceMs?: number
   }) {
     this.ackTimeoutMs = options.ackTimeoutMs ?? 30_000
     this.agyAppEndpointPath = options.agyAppEndpointPath
     this.agyAppPushTransport = options.agyAppPushTransport ?? createAgyAppConnectRpcTransport()
     this.idlePushRetryMs = options.idlePushRetryMs ?? DEFAULT_IDLE_PUSH_RETRY_MS
     this.pushClaimTtlMs = Math.min(options.pushClaimTtlMs ?? DEFAULT_PUSH_CLAIM_TTL_MS, this.ackTimeoutMs)
+    this.agyAppPushCoalesceMs = options.agyAppPushCoalesceMs
   }
 
   private readonly attempts = new Map<string, {
@@ -639,16 +644,53 @@ export class OutboxRelay {
 
   scheduleAgyAppIdlePushes(): void {
     if (this.stopped) return
-    const seen = new Set<string>()
+    const grouped = new Map<string, { readonly clientSessionId: string; readonly workspace: string; urgent: boolean }>()
     for (const item of this.options.store.listOutbox('pending')) {
       if (item.channel.source !== 'local:agy-app') continue
       const clientSessionId = item.channel.thread?.trim()
       const workspace = item.channel.address.workspace?.trim()
       if (!clientSessionId || !workspace) continue
       const key = `${clientSessionId}\0${outboxWorkspace(workspace)}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      void this.pushAgyAppOutboxIfIdle({ surface: 'agy-app', clientSessionId }, workspace).catch(() => {})
+      const isUrgent = item.kind === 'reply'
+        || item.id.startsWith('router-async:')
+        || item.text.includes('kind=approval')
+        || item.text.includes('kind=question')
+      const existing = grouped.get(key)
+      if (existing) {
+        if (isUrgent) existing.urgent = true
+      } else {
+        grouped.set(key, { clientSessionId, workspace, urgent: isUrgent })
+      }
+    }
+    for (const [key, entry] of grouped) {
+      const configured = this.agyAppPushCoalesceMs
+      const delayMs = configured !== undefined
+        ? configured
+        : (this.options.coalesceMs <= 0 ? 0 : (entry.urgent ? 500 : 2_500))
+      if (delayMs <= 0) {
+        const pendingTimer = this.agyAppPushTimers.get(key)
+        if (pendingTimer) {
+          clearTimeout(pendingTimer)
+          this.agyAppPushTimers.delete(key)
+          this.agyAppPushUrgencies.delete(key)
+        }
+        void this.pushAgyAppOutboxIfIdle({ surface: 'agy-app', clientSessionId: entry.clientSessionId }, entry.workspace).catch(() => {})
+        continue
+      }
+      const prevUrgent = this.agyAppPushUrgencies.get(key) === true
+      if (this.agyAppPushTimers.has(key) && (!entry.urgent || prevUrgent)) continue
+      const prevTimer = this.agyAppPushTimers.get(key)
+      if (prevTimer) clearTimeout(prevTimer)
+      this.agyAppPushUrgencies.set(key, entry.urgent)
+      const timer = setTimeout(() => {
+        this.agyAppPushTimers.delete(key)
+        this.agyAppPushUrgencies.delete(key)
+        if (!this.stopped) {
+          void this.pushAgyAppOutboxIfIdle({ surface: 'agy-app', clientSessionId: entry.clientSessionId }, entry.workspace).catch(() => {})
+        }
+      }, delayMs)
+      timer.unref?.()
+      this.agyAppPushTimers.set(key, timer)
     }
   }
 
@@ -701,26 +743,36 @@ export class OutboxRelay {
       if (!items.length) return
       reservedAckIds = [...new Set(items.map(item => item.ackId))]
       const acks = reservedAckIds.map(ackId => ({ workspace: normalizedWs, ackId }))
-      const lines = items.map(item => {
+      const blocks = items.map(item => {
         const ids = Array.isArray(item.ticketIds) && item.ticketIds.length > 0
           ? item.ticketIds
           : (item.ticketId ? [item.ticketId] : [])
-        const idPrefix = ids.length > 0 ? `**[${ids.join(', ')}]** ` : ''
         const rawTitle = item.title?.trim() ?? ''
-        const leadPrefix = rawTitle ? `**${rawTitle}**: ` : idPrefix
+        const leadHeading = rawTitle
+          ? `**${rawTitle}**`
+          : (ids.length > 0 ? `**[${ids.join(', ')}]**` : '')
         const rawBodyText = item.text.trim()
-        const needsInAppHint = (rawBodyText.includes('kind=approval') || rawBodyText.includes('kind=question'))
-          && !rawBodyText.includes('快捷操作：')
-        const cleanBodyText = rawBodyText.replace(
-          /^\[\s*T-\d+\s*\|\s*kind=(?:approval|question)\s*\|\s*gen=\d+\s*\|\s*ws=[^\]]+\]\s*/i,
-          '',
-        )
-        const hint = needsInAppHint
-          ? '\n  快捷操作：直接回复「批准。」或「拒绝。」，或在侧栏 Super Agent 面板一键审批。'
-          : ''
-        return `- ${leadPrefix}${cleanBodyText}${hint}`
+        const isApproval = /kind=approval\b/i.test(rawBodyText)
+        const isQuestion = /kind=question\b/i.test(rawBodyText)
+        const needsInAppHint = (isApproval || isQuestion) && !rawBodyText.includes('快捷操作：')
+        const cleanBodyText = rawBodyText
+          .replace(
+            /^\[\s*T-\d+\s*\|\s*kind=(?:approval|question)\s*\|\s*gen=\d+\s*\|\s*ws=[^\]]+\]\s*/i,
+            '',
+          )
+          .replace(/^\[Watchdog\s+偏离提醒\]\s*/i, '')
+        const hint = !needsInAppHint
+          ? ''
+          : (isApproval
+              ? '\n\n快捷操作：直接回复「批准。」或「拒绝。」，或在侧栏 Super Agent 面板一键审批。'
+              : '\n\n快捷操作：直接回复你的选择或意见，或在侧栏 Super Agent 面板作答。')
+        if (!leadHeading) return `${cleanBodyText}${hint}`
+        if (cleanBodyText.includes('\n')) return `${leadHeading}\n\n${cleanBodyText}${hint}`
+        return `${leadHeading}：${cleanBodyText}${hint}`
       })
-      const markdown = `**[后台回执]**\n${lines.join('\n')}`
+      const markdown = blocks.length === 1
+        ? `**[后台回执]**\n\n${blocks[0]}`
+        : `**[后台回执]**\n\n${blocks.join('\n\n---\n\n')}`
       const nonce = randomBytes(6).toString('hex')
       createdNonce = nonce
       this.pendingPushClaims.set(nonce, {
@@ -807,6 +859,9 @@ export class OutboxRelay {
       clearTimeout(this.agyAppIdleRetryTimer)
       this.agyAppIdleRetryTimer = null
     }
+    for (const timer of this.agyAppPushTimers.values()) clearTimeout(timer)
+    this.agyAppPushTimers.clear()
+    this.agyAppPushUrgencies.clear()
     this.pendingPushClaims.clear()
     this.pushInFlightKeys.clear()
     for (const timer of this.debounceTimers.values()) clearTimeout(timer)

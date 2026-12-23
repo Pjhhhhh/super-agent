@@ -925,7 +925,7 @@ test('7. P0-5/P0-8/P1-3: local_only 快进合入、干净写工作树释放租�
     const paths = resolvePaths({ homeDir: join(dir, 'sa-home') })
     ensurePaths(paths)
     const manager = new WorkspaceManager({ paths })
-    const wtClean = manager.allocateWorktree(repoDir, { ticketId: 'T-01', generation: 1 })
+    const wtClean = manager.allocateWorktree(repoDir, { ticketId: 'T-91', generation: 1 })
     writeFileSync(join(wtClean.worktreePath, 'added.txt'), 'ok\n', 'utf8')
     git(['add', 'added.txt'], wtClean.worktreePath)
     git(['commit', '-m', 'add file'], wtClean.worktreePath)
@@ -933,7 +933,7 @@ test('7. P0-5/P0-8/P1-3: local_only 快进合入、干净写工作树释放租�
     assert.equal(ffOk.merged, true)
     assert.equal(readFileSync(join(repoDir, 'added.txt'), 'utf8'), 'ok\n')
 
-    const wtDirtyMain = manager.allocateWorktree(repoDir, { ticketId: 'T-02', generation: 1 })
+    const wtDirtyMain = manager.allocateWorktree(repoDir, { ticketId: 'T-92', generation: 1 })
     writeFileSync(join(wtDirtyMain.worktreePath, 'branch-only.txt'), 'b\n', 'utf8')
     git(['add', 'branch-only.txt'], wtDirtyMain.worktreePath)
     git(['commit', '-m', 'branch commit'], wtDirtyMain.worktreePath)

@@ -9,12 +9,6 @@ function prepare(request: PrepareWriteRequest, manager: WorkspaceManager) {
   const inspection = manager.inspectWorkspace(workspaceDir)
   const {repoCommonDir, topLevelDir} = inspection
   if (!existing && mode === 'never') return {repoCommonDir, workspaceDir}
-  const others = request.otherOccupations ?? request.otherWrites ?? []
-  const sameRepo = Boolean(topLevelDir) && others.some(other =>
-    other.repoCommonDir === repoCommonDir || other.workspaceDir === topLevelDir ||
-    other.workspaceDir.startsWith(topLevelDir + sep) ||
-    manager.inspectWorkspace(other.workspaceDir).repoCommonDir === repoCommonDir)
-  if (!existing && mode !== 'always' && !sameRepo) return {repoCommonDir, workspaceDir}
   if (!topLevelDir) {
     if (mode === 'always') throw new Error('隔离写入需要可检出的 Git 仓库')
     return { repoCommonDir, workspaceDir }

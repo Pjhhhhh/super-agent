@@ -1,7 +1,7 @@
 /** @author Pjh */
 import { execFile as execFileCb, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { Worker } from 'node:worker_threads'
@@ -432,24 +432,7 @@ export class WorkspaceManager {
     if (!inspection.isGitRepo) return false
     if (input.isolateWorktree === true) return true
     if (input.isolateWorktree === false) return false
-    if (input.accessMode !== 'write') return false
-
-    if (input.activeWriteTicketsOnRepo !== undefined) {
-      return input.activeWriteTicketsOnRepo >= 2
-    }
-
-    if (input.activeTickets) {
-      for (const ticket of input.activeTickets) {
-        if (input.ticketId && ticket.id === input.ticketId) continue
-        if (ticket.status !== undefined && INACTIVE_TICKET_STATUSES.has(ticket.status)) continue
-        const matchesRepo = ticket.repoCommonDir === inspection.repoCommonDir
-          || (inspection.topLevelDir !== undefined && ticket.repoCommonDir === inspection.topLevelDir)
-        if (matchesRepo) return true
-      }
-      return false
-    }
-
-    return false
+    return input.accessMode === 'write'
   }
 
   allocateWorktree(workspaceDir: string, options: AllocateWorktreeOptions): AllocatedWorktree {
@@ -518,6 +501,16 @@ export class WorkspaceManager {
     }
 
     const normalizedWorktreePath = normalizeExistingOrResolved(targetPath)
+    const srcNodeModules = join(inspection.topLevelDir, 'node_modules')
+    const dstNodeModules = join(normalizedWorktreePath, 'node_modules')
+    if (existsSync(srcNodeModules) && !existsSync(dstNodeModules)) {
+      try {
+        const ignored = this.tryExecGit(['-C', inspection.topLevelDir, 'check-ignore', '-q', 'node_modules'])
+        if (ignored.ok) {
+          symlinkSync(srcNodeModules, dstNodeModules, 'dir')
+        }
+      } catch {}
+    }
     return {
       repoCommonDir: inspection.repoCommonDir,
       worktreePath: normalizedWorktreePath,

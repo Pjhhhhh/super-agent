@@ -240,7 +240,7 @@ test('R3-C04-1: 运行中追问遇暂停回退 queued，恢复新一代启动附
       const afterFailedHot = readStoredDeliveries(domain, t1.id)
       assert.equal(afterFailedHot.length, 1)
       assert.equal(afterFailedHot[0]!.state, 'queued')
-      assert.equal(afterFailedHot[0]!.attempts, 1)
+      assert.equal(afterFailedHot[0]!.attempts, 0)
       assert.equal(afterFailedHot[0]!.generation, 1)
       assert.equal(afterFailedHot[0]!.inFlightAttemptId, null)
 
@@ -266,12 +266,12 @@ test('R3-C04-1: 运行中追问遇暂停回退 queued，恢复新一代启动附
       assert.equal(gen2Stored[0]!.generation, 2)
       assert.equal(gen2Stored[0]!.assignmentId, afterGen2Launch.assignmentId)
       assert.equal(gen2Stored[0]!.hostTurnId, 'turn-gen-2')
-      assert.equal(gen2Stored[0]!.attempts, 2)
+      assert.equal(gen2Stored[0]!.attempts, 1)
       assert.equal(gen2Stored[0]!.inFlightAttemptId, null)
       assert.ok(typeof gen2Stored[0]!.sentAt === 'string' && gen2Stored[0]!.sentAt.length > 0)
       assert.ok(typeof gen2Stored[0]!.updatedAt === 'string' && gen2Stored[0]!.updatedAt.length > 0)
       assert.equal(afterGen2Launch.inputDeliveries?.[0]!.state, 'host_accepted')
-      assert.equal(afterGen2Launch.inputDeliveries?.[0]!.attempts, 2)
+      assert.equal(afterGen2Launch.inputDeliveries?.[0]!.attempts, 1)
       assert.equal(afterGen2Launch.inputDeliveries?.[0]!.hostTurnId, 'turn-gen-2')
 
       await domain.dispatchDeliveries(adapters)
@@ -291,12 +291,12 @@ test('R3-C04-1: 运行中追问遇暂停回退 queued，恢复新一代启动附
       assert.equal(completed.status, 'completed')
       assert.equal(completed.inputDeliveries?.length, 1)
       assert.equal(completed.inputDeliveries?.[0]!.state, 'in_history')
-      assert.equal(completed.inputDeliveries?.[0]!.attempts, 2)
+      assert.equal(completed.inputDeliveries?.[0]!.attempts, 1)
       const doneStored = readStoredDeliveries(domain, t1.id)
       assert.equal(doneStored[0]!.state, 'in_history')
       assert.equal(doneStored[0]!.generation, 2)
       assert.equal(doneStored[0]!.assignmentId, afterGen2Launch.assignmentId)
-      assert.equal(doneStored[0]!.attempts, 2)
+      assert.equal(doneStored[0]!.attempts, 1)
       assert.equal(doneStored[0]!.inFlightAttemptId, null)
 
       const [tNoTurn] = domain.submit({

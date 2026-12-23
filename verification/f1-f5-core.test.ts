@@ -108,7 +108,7 @@ test('F1-1: buildResidentRouterPrompt 包含前置确认立即建单与多意图
   assert.match(prompt, /sa_submit/)
   assert.match(prompt, /sa_worker_attention/)
   assert.match(prompt, /开始前先确认输出格式/)
-  assert.match(prompt, /严禁 Router 留在对话层反问而不建单/)
+  assert.match(prompt, /严禁 Router 在已明确交办时只反问不建单/)
   assert.match(prompt, /sa_resolve_attention \+ sa_follow/)
   assert.match(prompt, /sa_control \+ sa_status/)
 })

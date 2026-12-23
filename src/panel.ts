@@ -881,7 +881,8 @@ const PANEL_SCRIPT = String.raw`
     return String(text || '')
       .trim()
       .replace(/^\[\s*T-\d+\s*\|\s*kind=(?:approval|question)\s*\|\s*gen=\d+\s*\|\s*ws=[^\]]+\]\s*/i, '')
-      .replace(/^工单\s+T-\d+\s+/, '');
+      .replace(/^工单\s+T-\d+\s+/, '')
+      .replace(/^\[Watchdog\s+偏离提醒\]\s*/i, '');
   }
 
   function formatTicketStatusLabel(status) {

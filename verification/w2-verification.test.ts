@@ -648,6 +648,7 @@ process.exit(0);
           instructions: '修改代码并经复核后交付',
           mode: 'write',
           role: 'worker',
+          isolateWorktree: false,
           gitDeliveryMode: 'push_pr',
           reviewRequired: true,
         }],

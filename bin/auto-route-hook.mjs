@@ -2190,16 +2190,15 @@ async function runHook() {
     'status', 'config', 'settings', 'login', 'logout', 'mcp', 'hooks', 'skills',
     'agents', 'plugins', 'memory', 'init', 'permissions', 'doctor', 'version',
     'cost', 'usage', 'fork', 'resume', 'sessions', 'copy', 'vim', 'theme',
-    'bug', 'feedback', 'release-notes', 'review', 'plan', 'goal', 'schedule',
-    'browser', 'teamwork', 'learn', 'boost', 'grill-me', 'swarm',
+    'feedback', 'release-notes',
   ])
   if (isPromptTurn) {
     const leadingSlash = /^\/([a-z][a-z0-9:_-]*)(?:\s|$)/i.exec(effectivePromptText)
     if (leadingSlash) {
       const cmdName = leadingSlash[1].toLowerCase()
       const isSaOwn = cmdName === 'sa' || cmdName === 'sa-follow' || cmdName === 't' || cmdName === 'direct'
-      const isHostNativeOrPlugin = HOST_NATIVE_CONTROL_COMMANDS.has(cmdName) || cmdName.includes(':')
-      if (!isSaOwn && isHostNativeOrPlugin) {
+      const isHostNativeControl = HOST_NATIVE_CONTROL_COMMANDS.has(cmdName)
+      if (!isSaOwn && isHostNativeControl) {
         return formatHostOutput(host, event, {})
       }
     }
@@ -2320,7 +2319,7 @@ async function runHook() {
     try {
       const res = await fetch(`http://127.0.0.1:${daemon.port}/router/turn`, {
         method: 'POST',
-        signal: AbortSignal.timeout(25_000),
+        signal: AbortSignal.timeout(23_500),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${daemon.authToken}`,
