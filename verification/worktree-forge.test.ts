@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -16,7 +17,7 @@ import {
 } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type LeaseRecord } from '../src/contracts.ts'
 import { extractLatestReportDraftFromTranscript } from '../src/adapters/agy-cli.ts'
@@ -945,19 +946,17 @@ test('7. P0-5/P0-8/P1-3: local_only 快进合入、干净写工作树释放租�
     const brainDir = join(dir, 'brain')
     const logDir = join(brainDir, 'sess-draft-1', '.system_generated', 'logs')
     mkdirSync(logDir, { recursive: true })
-    writeFileSync(join(logDir, 'transcript.jsonl'), [
-      JSON.stringify({
-        type: 'PLANNER_RESPONSE',
-        tool_calls: [{ name: 'sa_worker_report', args: { accepted: true, summary: '已完成的分析报告草稿内容', requirementsVersion: 1 } }],
-      }),
-      JSON.stringify({
-        type: 'TOOL_RESULT',
-        content: 'sa_worker_report permission denied',
-      }),
-    ].join('\n') + '\n', 'utf8')
+    copyFileSync(
+      resolve(process.cwd(), 'verification/fixtures/t36-real-transcript-full.jsonl'),
+      join(logDir, 'transcript_full.jsonl'),
+    )
+    copyFileSync(
+      resolve(process.cwd(), 'verification/fixtures/t36-real-transcript.jsonl'),
+      join(logDir, 'transcript.jsonl'),
+    )
     const draft = extractLatestReportDraftFromTranscript([brainDir], 'sess-draft-1')
-    assert.equal(draft?.summary, '已完成的分析报告草稿内容')
-    assert.ok(draft?.deniedReason?.includes('denied'))
+    assert.equal(draft?.summary.length, 8099)
+    assert.ok(draft?.deniedReason?.includes('sa_worker_report'))
 
     const domain = new Domain({
       dbPath: paths.dbPath,
@@ -986,32 +985,58 @@ test('7. P0-5/P0-8/P1-3: local_only 快进合入、干净写工作树释放租�
         tasks: [{ title: '写任务', instructions: '运行', mode: 'write', role: 'worker', targetPool: 'agy-cli', gitDeliveryMode: 'local_only' }],
       })
       const mem = new InMemoryExecutorAdapter()
-      await domain.dispatchLaunches({ 'agy-cli': mem })
+      const fakeAgy = {
+        ...mem,
+        adapter: 'agy-cli' as const,
+        startAssignment: async (ctx: Parameters<typeof mem.startAssignment>[0], rm: Parameters<typeof mem.startAssignment>[1]) => {
+          const h = await mem.startAssignment(ctx, rm)
+          return { ...h, adapter: 'agy-cli' as const, hostSessionId: 'sess-draft-1' }
+        },
+        deliverInput: mem.deliverInput.bind(mem),
+        requestStop: mem.requestStop.bind(mem),
+        confirmQuiescence: mem.confirmQuiescence.bind(mem),
+      }
+      await domain.dispatchLaunches({ 'agy-cli': fakeAgy })
       const launched = domain.get(tClean!.id)!
-      domain.needsReconcile(launched.id, '模拟中断', launched.assignmentId!, launched.generation, { confirmedQuiescent: true })
-      assert.equal(domain.store.listLeases(repoDir).length, 0)
-
-      domain.store.saveDoc('report_draft', launched.id, {
-        summary: '上一代草稿摘要',
-        deniedReason: '报告权限被拒',
+      domain.observeWorkerEvent({
+        kind: 'error',
+        ticketId: launched.id,
         assignmentId: launched.assignmentId!,
         generation: launched.generation,
-        hostSessionId: 'sess-draft-1',
-        savedAt: new Date().toISOString(),
+        message: 'permission denied on sa_worker_report',
       })
+      assert.equal(domain.get(launched.id)!.status, 'needs_reconcile')
       const desc = domain.read(launched.ref)
       assert.ok(desc)
-      const draftItem = (desc.items as Array<{ kind?: string; summary?: string }>).find(i => i.kind === 'report_draft')
-      assert.equal(draftItem?.summary, '上一代草稿摘要')
-      const freshHandle = domain.store.getWorkerHandle(launched.assignmentId!)!
-      domain.store.saveWorkerHandle({ ...freshHandle, status: 'stopped', endedAt: new Date().toISOString() })
-      const freshRow = domain.store.getTicketIndex(launched.id)!
-      domain.store.updateTicketIndex({ ...freshRow, status: 'paused', waitReason: '报告权限被拒' })
-      const resumed = domain.control({ opId: 'resume-handoff-1', id: launched.id, action: 'resume' })
-      assert.equal(resumed.status, 'queued')
+      const draftItem = (desc.items as Array<{ kind?: string; ref?: string; totalChars?: number; truncated?: boolean; status?: string; verified?: boolean }>).find(i => i.kind === 'report_draft')
+      assert.equal(draftItem?.ref, `report-draft:${launched.id}`)
+      assert.equal(draftItem?.status, 'unverified_draft')
+      assert.equal(draftItem?.verified, false)
+      assert.equal(draftItem?.totalChars, 8099)
+      assert.equal(draftItem?.truncated, true)
+      const fullChunks: string[] = []
+      let offset: number | null = 0
+      while (offset !== null) {
+        const page = domain.read(`report-draft:${launched.id}`, { offset, limit: 50 })
+        assert.ok(page)
+        for (const item of page.items as Array<{ kind?: string; text?: string }>) {
+          if (item.kind === 'text' && typeof item.text === 'string') fullChunks.push(item.text)
+        }
+        offset = page.nextOffset
+      }
+      assert.equal(fullChunks.join(''), draft!.summary)
+      const activeHandle = domain.store.getWorkerHandle(launched.assignmentId!)!
+      await fakeAgy.requestStop(activeHandle, 'permission_denied')
+      const retried = await domain.reconcile({
+        opId: 'reconcile-handoff-1',
+        id: launched.id,
+        action: 'retry',
+        adapters: { 'agy-cli': fakeAgy },
+      })
+      assert.equal(retried.status, 'queued')
       const nextHandle = domain.beginLaunch(launched.id)
       assert.ok(nextHandle?.ctx.instructions.includes('[前代交接摘要]'))
-      assert.ok(nextHandle?.ctx.instructions.includes('上一代草稿摘要'))
+      assert.ok(nextHandle?.ctx.instructions.includes(draft!.summary.slice(0, 60)))
     } finally {
       domain.close()
     }

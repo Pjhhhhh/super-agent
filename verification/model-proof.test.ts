@@ -710,6 +710,60 @@ test('P0-1/P0-2/P0-3: 隔离 Worker 目录防覆盖、failed 配置阻断启动�
     })
     assert.equal(outerOnly.ok, true)
     assert.equal(outerOnly.orchestratorProof?.planner.status, 'outer_only')
+
+    const lockedHighProof = evaluateCompletionModelProof({
+      adapterName: 'agy-cli',
+      modelMeta: {
+        specifiedModel: 'gemini-pro-orchestrator-neon',
+        modelLocked: true,
+        orchestratorConfig: {
+          source: 'explicit',
+          planner: 'gemini-4-neon-high',
+          executor: 'gemini-helium-high',
+          plannerSource: 'explicit',
+          executorSource: 'explicit',
+        },
+      },
+      specifiedModel: 'gemini-pro-orchestrator-neon',
+      specifiedReasoningEffort: null,
+      modelLocked: true,
+      runtimeCheck: outerOnly,
+    })
+    assert.equal(lockedHighProof.ok, false)
+    assert.equal(lockedHighProof.nextModelMeta?.runtimeModelConfirmed, false)
+    assert.equal(lockedHighProof.nextModelMeta?.modelUnconfirmed, true)
+
+    const emptyAppCfg = join(dir, 'empty-app-config.json')
+    writeFileSync(emptyAppCfg, JSON.stringify({
+      userSettings: {
+        orchestratorModel: 'MODEL_UNSPECIFIED',
+        orchestratorExecutorModel: 'MODEL_UNSPECIFIED',
+      },
+    }), 'utf8')
+    const emptySnap = readAgyAppOrchestratorSettings({ configPath: emptyAppCfg, model: 'gemini-pro-orchestrator-neon' })
+    assert.ok(emptySnap.warning && emptySnap.warning.includes('MODEL_UNSPECIFIED'))
+    const lockDomain = new Domain({ dbPath: resolvePaths({ homeDir: join(dir, 'lock-empty-home') }).dbPath, settings, agyAppConfigPath: emptyAppCfg })
+    try {
+      const [tLockedEmpty] = lockDomain.submit({
+        opId: 'orch-lock-empty-1',
+        workspace: dir,
+        message: '空子模型锁定阻断',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-lock-empty' },
+        tasks: [{
+          title: '锁定空配置',
+          instructions: 'run',
+          mode: 'live_read',
+          role: 'worker',
+          targetPool: 'agy-cli',
+          model: 'gemini-pro-orchestrator-neon',
+          modelLocked: true,
+        }],
+      })
+      assert.equal(lockDomain.beginLaunch(tLockedEmpty!.id), null)
+      assert.equal(lockDomain.get(tLockedEmpty!.id)!.status, 'paused')
+    } finally {
+      lockDomain.close()
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

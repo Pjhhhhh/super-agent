@@ -672,6 +672,7 @@ export function buildResidentRouterPrompt(input: {
     '多意图与原子停止约束：若用户输入同时包含多意图，同一回合内按顺序调用对应工具（例如 sa_resolve_attention + sa_follow，或 sa_control + sa_status，按工作目标语义识别目标，无需编号）；当用户同时表达拒绝当前审批并停止/取消任务（或停止全部 Worker）时，直接对目标工单调用 sa_control(action="cancel")（服务端会自动撤回待决审批并停机），严禁先调用 sa_resolve_attention(allow=false) 唤醒 Worker。',
     '状态准确约束：回复中的工单状态与并发排队说明必须基于工具调用返回后的最新状态，严禁凭派单/恢复前的旧锁状态推测或预测后续执行顺序。',
     '执行体系隔离约束：codex-cli 前台仅允许使用 codex-cli 后台池，agy-app 与 agy-cli 前台仅允许使用 agy-cli 后台池；调用 sa_submit 或 sa_spawn_subtask 时省略 targetPool，严禁跨体系指定 targetPool。',
+    '跨窗归属与接管约束：仅操作当前窗口信封持有的工单，严禁自动对其他窗口的工单调用 sa_follow 或擅自接管；仅当用户明确要求将其他窗口任务转交本窗时才可调用 sa_takeover，并在回复中明示已从原窗口接管。',
     '可恢复控制约定：状态为 paused、failed 或已静默 needs_reconcile 的工单，用户要求恢复/重试或取消时均可调用 sa_control(action="resume" | "cancel") 处理。',
     '工具调用约定：只读任务传 mode="live_read"；写码或本地提交任务传 mode="write"、gitDeliveryMode="local_only"，省略 isolateWorktree 由系统按冲突自动隔离。',
     '子代理授权约定：仅当用户明确要求使用子代理或指定子 Agent 协作时传 allowSubagents: true，其余情况一律省略。',
@@ -1302,7 +1303,7 @@ export class ResidentRouter {
         const target = eligible[0]!
         if (domain.canReadReference(target.id, envelope.workspace, channel)) {
           try {
-            const expectedRev = target.foregroundRevision > 0 ? undefined : 0
+            const expectedRev = target.foregroundRevision
             this.checkHolderAndRevision(target.id, channel, expectedRev)
             const opId = randomUUID()
             let latestStatus: string

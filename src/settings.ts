@@ -226,6 +226,9 @@ export function readAgyAppOrchestratorSettings(options?: {
   if (mappedExecutor.unmappedEnum) {
     warnings.push(`AGY App orchestratorExecutorModel 枚举 ${mappedExecutor.unmappedEnum} 暂未映射为已知 modelId`)
   }
+  if (!mappedPlanner.model && !mappedExecutor.model && warnings.length === 0) {
+    warnings.push('AGY App 当前未指定 orchestratorModel / orchestratorExecutorModel（MODEL_UNSPECIFIED），独立 Worker 未写入子模型覆盖；AGY App 与 AGY CLI 配置独立，如需沿用 AGY CLI 设置请在 settings.json 将 source 设为 "agy-cli"')
+  }
   return {
     source: 'agy-app',
     configFile,

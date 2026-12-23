@@ -906,6 +906,44 @@ export function evaluateCompletionModelProof(input: {
       failReason: `实证模型或推理档位与锁定要求不符（要求 ${lockedModel ?? 'default'}，实证 ${actualConfirmed ?? '未知'}），禁止按原要求报成功`,
     }
   }
+  if (input.modelLocked && latestModelMeta?.orchestratorProof) {
+    const oCfg = latestModelMeta.orchestratorConfig
+    const oProof = latestModelMeta.orchestratorProof
+    if (oCfg?.planner?.trim() && oProof.planner.status !== 'confirmed') {
+      const isMismatch = oProof.planner.status === 'mismatch'
+      return {
+        nextModelMeta: {
+          ...latestModelMeta,
+          modelConfirmed: isMismatch ? false : latestModelMeta.modelConfirmed,
+          modelMismatch: isMismatch ? true : latestModelMeta.modelMismatch === true,
+          modelUnconfirmed: isMismatch ? false : true,
+          runtimeModelConfirmed: false,
+          runtimeConfirmedModel: null,
+        },
+        ok: false,
+        failReason: `${isMismatch ? 'orchestrator_planner_mismatch' : 'model_unconfirmed'}: 已锁定 Orchestrator Planner ${oCfg.planner}，但宿主转录仅记录 ${oProof.planner.actual ?? '无'}（状态=${oProof.planner.status}），无法实证具体子模型`,
+      }
+    }
+    if (
+      oCfg?.executor?.trim()
+      && oProof.executor.status !== 'not_invoked'
+      && oProof.executor.status !== 'confirmed'
+    ) {
+      const isMismatch = oProof.executor.status === 'mismatch'
+      return {
+        nextModelMeta: {
+          ...latestModelMeta,
+          modelConfirmed: isMismatch ? false : latestModelMeta.modelConfirmed,
+          modelMismatch: isMismatch ? true : latestModelMeta.modelMismatch === true,
+          modelUnconfirmed: isMismatch ? false : true,
+          runtimeModelConfirmed: false,
+          runtimeConfirmedModel: null,
+        },
+        ok: false,
+        failReason: `${isMismatch ? 'orchestrator_executor_mismatch' : 'model_unconfirmed'}: 已锁定 Orchestrator Executor ${oCfg.executor}，但宿主转录仅记录 ${oProof.executor.hostRecorded ?? '无'}（状态=${oProof.executor.status}），无法实证具体子模型`,
+      }
+    }
+  }
   return {
     nextModelMeta: latestModelMeta,
     ok: true,

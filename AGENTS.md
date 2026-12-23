@@ -16,6 +16,13 @@
 - **并发与交付**：同仓并发写必须隔离 `git worktree`；按 `origin` 自动路由 `gh` 或 `tea` 创建 PR。
 - **校验门禁**：改动后必须通过 `npm run typecheck && npm run verify`。
 
+## 验证纪律
+
+1. **真样本优先**：宿主转录（`transcript.jsonl` / `transcript_full.jsonl`）、配置与 Hook 载荷解析必须使用脱敏真实宿主产物夹具（`verification/fixtures/`），禁止仅凭手写理想 JSON 结案。
+2. **全链路不插桩**：修复业务链路缺陷时，回归测试必须从外部真实入口触发完整状态迁移，禁止在测试中手工 `store.saveDoc(...)` 跳过故障发生段。
+3. **成对写对抗反例**：模型证明、权限审批、跨窗隔离与并发租约改动必须附带必败反例（同转录换错子模型必拒、否定词必拒、接管后 `v1/v2` 必覆盖、跨窗多轮仍受限）。
+4. **先红后绿 + 项目验证门禁**：真实故障先写复现用例确认失败，修复变绿后再执行 `.agents/skills/verify-super-agent/` 对应 Feature 验收并留存证据。
+
 ## 领域与跟踪索引
 
 - 词汇与架构决策：[GLOSSARY.md](GLOSSARY.md)、[docs/adr/](docs/adr/)（约定见 [docs/agents/domain.md](docs/agents/domain.md)）

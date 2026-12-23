@@ -297,6 +297,43 @@ export interface ExtractedReportDraft {
   readonly deniedReason?: string | null
 }
 
+function unwrapTranscriptString(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed === 'string') return parsed.trim()
+    } catch {}
+  }
+  return trimmed
+}
+
+function unwrapTranscriptObject(raw: unknown): Record<string, unknown> {
+  if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>
+        }
+        if (typeof parsed === 'string') {
+          const nested = JSON.parse(parsed)
+          if (typeof nested === 'object' && nested !== null && !Array.isArray(nested)) {
+            return nested as Record<string, unknown>
+          }
+        }
+      } catch {}
+    }
+  }
+  return {}
+}
+
 export function extractLatestReportDraftFromTranscript(
   brainDirs: readonly string[],
   hostSessionId: string,
@@ -306,55 +343,62 @@ export function extractLatestReportDraftFromTranscript(
     return null
   }
   for (const brainDir of brainDirs) {
-    const transcriptPath = join(brainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
-    if (!existsSync(transcriptPath)) continue
-    let raw: string
-    try {
-      raw = readFileSync(transcriptPath, 'utf8')
-    } catch {
-      continue
-    }
-    let lastDraft: ExtractedReportDraft | null = null
-    let lastDenied: string | null = null
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trim()
-      if (!trimmed || !trimmed.includes('sa_worker_report')) continue
-      let row: Record<string, unknown>
+    const logsDir = join(brainDir, sid, '.system_generated', 'logs')
+    for (const fileName of ['transcript_full.jsonl', 'transcript.jsonl']) {
+      const transcriptPath = join(logsDir, fileName)
+      if (!existsSync(transcriptPath)) continue
+      let raw: string
       try {
-        row = asRecord(JSON.parse(trimmed))
+        raw = readFileSync(transcriptPath, 'utf8')
       } catch {
         continue
       }
-      const toolCalls = Array.isArray(row.tool_calls) ? row.tool_calls : []
-      for (const tc of toolCalls) {
-        const call = asRecord(tc)
-        const name = firstNonEmptyString(call.name, call.tool_name)
-        const args = asRecord(call.args ?? call.arguments ?? call.input)
-        const innerTool = firstNonEmptyString(args.ToolName, args.toolName, args.tool_name)
-        const isReportCall = name.includes('sa_worker_report') || innerTool === 'sa_worker_report'
-        if (!isReportCall) continue
-        const payload = innerTool === 'sa_worker_report' ? asRecord(args.Arguments ?? args.arguments) : args
-        const summary = typeof payload.summary === 'string' ? payload.summary.trim() : ''
-        if (!summary) continue
-        const accepted = payload.accepted !== false
-        const evidence = Array.isArray(payload.evidence) ? payload.evidence : undefined
-        const reqVer = typeof payload.requirementsVersion === 'number' && Number.isSafeInteger(payload.requirementsVersion) && payload.requirementsVersion > 0
-          ? payload.requirementsVersion
-          : undefined
-        lastDraft = {
-          accepted,
-          summary,
-          ...(evidence ? { evidence } : {}),
-          ...(reqVer !== undefined ? { requirementsVersion: reqVer } : {}),
+      let lastDraft: ExtractedReportDraft | null = null
+      let lastDenied: string | null = null
+      for (const line of raw.split('\n')) {
+        const trimmed = line.trim()
+        if (!trimmed || !trimmed.includes('sa_worker_report')) continue
+        let row: Record<string, unknown>
+        try {
+          row = asRecord(JSON.parse(trimmed))
+        } catch {
+          continue
+        }
+        const toolCalls = Array.isArray(row.tool_calls) ? row.tool_calls : []
+        for (const tc of toolCalls) {
+          const call = asRecord(tc)
+          const name = unwrapTranscriptString(firstNonEmptyString(call.name, call.tool_name))
+          const args = unwrapTranscriptObject(call.args ?? call.arguments ?? call.input)
+          const innerTool = unwrapTranscriptString(firstNonEmptyString(args.ToolName, args.toolName, args.tool_name))
+          const isReportCall = name.includes('sa_worker_report') || innerTool === 'sa_worker_report'
+          if (!isReportCall) continue
+          const payload = innerTool === 'sa_worker_report'
+            ? unwrapTranscriptObject(args.Arguments ?? args.arguments)
+            : args
+          const summary = typeof payload.summary === 'string' ? payload.summary.trim() : ''
+          if (!summary) continue
+          const accepted = payload.accepted !== false
+          const evidence = Array.isArray(payload.evidence) ? payload.evidence : undefined
+          const reqVer = typeof payload.requirementsVersion === 'number' && Number.isSafeInteger(payload.requirementsVersion) && payload.requirementsVersion > 0
+            ? payload.requirementsVersion
+            : undefined
+          lastDraft = {
+            accepted,
+            summary,
+            ...(evidence ? { evidence } : {}),
+            ...(reqVer !== undefined ? { requirementsVersion: reqVer } : {}),
+          }
+        }
+        const content = typeof row.content === 'string' ? row.content : ''
+        const statusUpper = typeof row.status === 'string' ? row.status.toUpperCase() : ''
+        const hasErrorFlag = statusUpper === 'ERROR' || statusUpper === 'FAILED' || Boolean(row.error)
+        if (content && content.includes('sa_worker_report') && (hasErrorFlag || /denied|rejected|禁止/i.test(content))) {
+          lastDenied = content.slice(0, 400)
         }
       }
-      const content = typeof row.content === 'string' ? row.content : ''
-      if (content && /denied|rejected|禁止/i.test(content) && content.includes('sa_worker_report')) {
-        lastDenied = content.slice(0, 400)
+      if (lastDraft) {
+        return lastDenied ? { ...lastDraft, deniedReason: lastDenied } : lastDraft
       }
-    }
-    if (lastDraft) {
-      return lastDenied ? { ...lastDraft, deniedReason: lastDenied } : lastDraft
     }
   }
   return null
