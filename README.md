@@ -45,7 +45,8 @@ super-agent/
 │   ├── assets/                      # 架构图 (architecture.svg / architecture.html)
 │   └── references/                  # DeepSeek 原设计稿与工程对照笔记
 ├── src/
-│   ├── adapters/                    # agy-cli / codex-app-server、Seatbelt 与转录采集
+│   ├── adapters/                    # agy-cli / codex-app-server、process-group 扫描、Seatbelt 与转录采集
+│   ├── assignment-supervisor.ts     # Worker 执行生命周期、Token、原生审批串行化与分泳道派单
 │   ├── cli.ts                       # super-agent 主命令与 Worker 回调 CLI
 │   ├── codex-inbox.ts               # 受控 Codex 前台 Unix Socket 回报轮
 │   ├── codex-result.ts              # 只读与结构化漏报补收核验

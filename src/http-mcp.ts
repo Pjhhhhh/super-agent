@@ -1,12 +1,13 @@
 /** @author Pjh */
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, realpathSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { chmodSync, realpathSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve as resolvePath } from 'node:path'
-import { AgyCliAdapter, type AgyCliAsyncError } from './adapters/agy-cli.ts'
+import { join, resolve as resolvePath } from 'node:path'
+import { AgyCliAdapter } from './adapters/agy-cli.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
-import { CodexAppServerAdapter, type CodexApprovalBridgeRequest, type CodexApprovalBridgeDecision } from './adapters/codex-app-server.ts'
+import { CodexAppServerAdapter, type CodexApprovalBridgeRequest } from './adapters/codex-app-server.ts'
+import { AssignmentSupervisor } from './assignment-supervisor.ts'
 import { WorkspaceManager, createWorkspaceLandingGate } from './workspace-manager.ts'
 import { ForgeChannel, type DeliverResult, type ForgeStepRecord } from './forge-channel.ts'
 import { collectCodexResult } from './codex-result.ts'
@@ -43,7 +44,6 @@ import {
   type ExecutionPoolKey,
   type HostRoutingSettings,
   type HostWorkerAdapter,
-  type LaunchContext,
   type OutboxRecord,
   type PoolKey,
   type RateLimitEvidenceProvider,
@@ -151,14 +151,6 @@ interface WaitRegistration {
   readonly resolve: (result: Record<string, unknown>) => void
   readonly timer: ReturnType<typeof setTimeout>
   settled: boolean
-}
-
-interface WorkerTokenRecord {
-  readonly tokenHash: string
-  readonly tokenPath: string
-  readonly ticketId: string
-  readonly assignmentId: string
-  readonly generation: number
 }
 
 export type CoordinatorWatchdogOptions = Omit<
@@ -846,9 +838,9 @@ export class CoordinatorServer {
   readonly domain: Domain
   readonly watchdog: Watchdog
   readonly residentRouter: ResidentRouter
+  readonly supervisor: AssignmentSupervisor
   readonly authToken: string
   readonly adminToken: string
-  private readonly adapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
   private readonly coalesceMs: number
   private readonly allowOrigins: ReadonlySet<string>
   private readonly panelHtmlProvider: () => string
@@ -856,8 +848,6 @@ export class CoordinatorServer {
   private readonly eventStream: EventStreamServer
   private readonly ownedCodexAdapter?: CodexAppServerAdapter
   private readonly sessions = new Map<string, RouterSession>()
-  private readonly workerTokens = new Map<string, WorkerTokenRecord>()
-  private readonly assignmentTokenIndex = new Map<string, string>()
   private readonly outboxRelay: OutboxRelay
   private readonly waitQueue = new Set<WaitRegistration>()
   private readonly transcriptPollAt = new Map<string, number>()
@@ -869,11 +859,6 @@ export class CoordinatorServer {
   private readonly sourcePoller: SourcePoller
   private sourcePollerTimer: ReturnType<typeof setInterval> | null = null
   private sourcePollerInFlight: Promise<SourcePollerReport> | null = null
-  private readonly poolActiveDispatch = new Map<HostWorkerAdapter | PoolKey, Promise<DispatchSummary>>()
-  private readonly poolQueuedDispatch = new Map<HostWorkerAdapter | PoolKey, Promise<DispatchSummary>>()
-  private readonly deliveryDispatches = new Set<Promise<DispatchSummary>>()
-  private readonly pendingVerifications = new Map<string, Promise<TicketView | undefined>>()
-  private readonly controlDispatches = new Set<Promise<DispatchSummary>>()
   private readonly notifiedDesktopKeys = new Set<string>()
   private stopped = false
   private server: Server | null = null
@@ -893,8 +878,9 @@ export class CoordinatorServer {
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
     this.adminToken = loadOrCreateAdminToken(this.paths.adminTokenPath, this.authToken)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath(this.paths.homeDir))
+    let initialAdapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
     if (options.adapters !== undefined) {
-      this.adapters = { ...options.adapters }
+      initialAdapters = { ...options.adapters }
     } else {
       const recordUsage = (assignmentId: string, generation: number, usage: TokenUsageSummary) => {
         const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
@@ -907,7 +893,7 @@ export class CoordinatorServer {
         adminTokenPath: this.paths.adminTokenPath,
         onTokenUsage: recordUsage,
       })
-      this.adapters = {
+      initialAdapters = {
         'agy-cli': new AgyCliAdapter({ paths: this.paths, onTokenUsage: recordUsage }),
         'codex-app-server': this.ownedCodexAdapter,
       }
@@ -1135,10 +1121,10 @@ export class CoordinatorServer {
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       workerMcpUrl: `http://127.0.0.1:${initialPort}/mcp/worker`,
       tokenDir: this.paths.workerTokenDir,
-      onLaunchPrepared: ctx => this.issueWorkerToken(ctx),
+      onLaunchPrepared: ctx => this.supervisor?.issueWorkerToken(ctx),
       onWorkerHandleSaved: handle => this.syncWorkerSessionsMirror(handle),
       onGenerationEnded: (assignmentId, generation) => {
-        this.domain.store.onAfterCommit(() => this.revokeWorkerToken(assignmentId, generation))
+        this.domain.store.onAfterCommit(() => this.supervisor?.revokeWorkerToken(assignmentId, generation))
       },
     })
     if (this.paths.dbPath !== ':memory:') {
@@ -1147,12 +1133,18 @@ export class CoordinatorServer {
         updatedAt: this.clockFn(),
       })
     }
-    for (const adapter of Object.values(this.adapters)) {
-      if (adapter) this.bindAgyCliVerifyingCheck(adapter)
-    }
+    this.supervisor = new AssignmentSupervisor({
+      domain: this.domain,
+      paths: this.paths,
+      adapters: initialAdapters,
+      onDrainOutbox: () => this.drainOutbox(),
+      onNotifyChange: (type, data) => this.notifyChange(type, data),
+      onNotifyTerminalDesktop: view => this.notifyTerminalDesktop(view),
+      onNotifyAttentionDesktop: (record, ticket) => this.notifyAttentionDesktop(record, ticket),
+    })
     this.watchdog = new Watchdog({
       domain: this.domain,
-      adapters: this.adapters,
+      adapters: this.supervisor.getAdapters(),
       policyResolver: () => getActiveWatchdogPolicy(this.paths),
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
@@ -1212,8 +1204,8 @@ export class CoordinatorServer {
       registerWindow: req => this.registerWindowForRouterTurn(req),
       onWindowTurnSettled: (surface, clientSessionId) => this.markWindowRouterSessionIdle(surface, clientSessionId),
       onAfterFastPath: async info => {
-        if (info.kind === 'control') await this.scheduleControls()
-        else await this.scheduleDispatch()
+        if (info.kind === 'control') await this.supervisor.scheduleControls()
+        else await this.supervisor.scheduleDispatch()
         this.notifyChange('ticket.controlled', { kind: info.kind, ...(info.ticketId ? { ticketId: info.ticketId } : {}) })
       },
       onControlTicket: async req => {
@@ -1227,7 +1219,7 @@ export class CoordinatorServer {
               opId: req.opId,
               id: req.id,
               action: 'retry',
-              adapters: this.adapters,
+              adapters: this.supervisor.getAdapters(),
               confirmNoActiveExecution: false,
               adminAuthorized: false,
               ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
@@ -1240,7 +1232,7 @@ export class CoordinatorServer {
                 opId: req.opId,
                 id: req.id,
                 action: 'cancel',
-                adapters: this.adapters,
+                adapters: this.supervisor.getAdapters(),
                 confirmNoActiveExecution: false,
                 adminAuthorized: false,
                 ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
@@ -1270,7 +1262,7 @@ export class CoordinatorServer {
                     status: 'needs_reconcile',
                   },
                 })
-                await this.scheduleControls()
+                await this.supervisor.scheduleControls()
                 controlled = this.domain.get(req.id)!
               } else {
                 throw error
@@ -1280,7 +1272,7 @@ export class CoordinatorServer {
         } else {
           controlled = this.domain.control({ opId: req.opId, id: req.id, action: req.action })
         }
-        const dispatch = req.action === 'resume' ? await this.scheduleDispatch() : await this.scheduleControls()
+        const dispatch = req.action === 'resume' ? await this.supervisor.scheduleDispatch() : await this.supervisor.scheduleControls()
         this.notifyChange('ticket.controlled', { ticket: controlled, dispatch })
         return { status: controlled.status }
       },
@@ -1293,7 +1285,7 @@ export class CoordinatorServer {
           targetSessionId: req.clientSessionId,
           workspace: req.workspace,
           expectedRevision: req.expectedRevision,
-        }, this.adapters)
+        }, this.supervisor.getAdapters())
         this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
         this.drainOutbox()
         const first = batch.items[0]
@@ -1304,14 +1296,14 @@ export class CoordinatorServer {
         }
       },
       onResolveAttention: async req => {
-        const respond = this.nativeRequests.get(req.attentionId)
-        if (!respond && this.domain.store.getDoc('native_request', req.attentionId)
+        const hasNative = this.supervisor.hasPendingNativeRequest(req.attentionId)
+        if (!hasNative && this.domain.store.getDoc('native_request', req.attentionId)
             && this.domain.store.getAttention(req.attentionId)?.status === 'pending') {
           this.domain.expireAttention(req.attentionId)
           throw new Error('原生审批请求已失效')
         }
         const resolved = this.domain.resolveAttention({
-          native: !!respond,
+          native: hasNative,
           opId: req.opId,
           attentionId: req.attentionId,
           ...(req.allow !== undefined ? { allow: req.allow } : {}),
@@ -1320,8 +1312,11 @@ export class CoordinatorServer {
           callerWorkspace: req.callerWorkspace,
           ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
         })
-        respond?.({ allow: req.allow === true, ...(req.reply !== undefined ? { reply: req.reply } : {}) })
-        const dispatch = await this.scheduleDispatch()
+        this.supervisor.resolveNativeRequest(req.attentionId, {
+          allow: req.allow === true,
+          ...(req.reply !== undefined ? { reply: req.reply } : {}),
+        })
+        const dispatch = await this.supervisor.scheduleDispatch()
         this.notifyChange('attention.resolved', { ticket: this.domain.get(resolved.id) ?? resolved, dispatch })
         return { id: resolved.id }
       },
@@ -1356,84 +1351,9 @@ export class CoordinatorServer {
   get port(): number { return this.boundPort }
   get mcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp` }
   get workerMcpUrl(): string { return `http://127.0.0.1:${this.boundPort}/mcp/worker` }
-
-  private readonly nativeRequests = new Map<string, (decision: CodexApprovalBridgeDecision) => void>()
-  private readonly attentionQueues = new Map<string, Promise<void>>()
-
-  private requestCodexAttention(request: CodexApprovalBridgeRequest): Promise<CodexApprovalBridgeDecision> {
-    const { ticketId, signal } = request
-    const prior = this.attentionQueues.get(ticketId)
-    let releaseQueue!: () => void
-    const current = new Promise<void>(resolve => { releaseQueue = resolve })
-    const chained = (prior ?? Promise.resolve()).then(() => current)
-    this.attentionQueues.set(ticketId, chained)
-    const run = async (): Promise<CodexApprovalBridgeDecision> => {
-      if (prior) {
-        await new Promise<void>(resolve => {
-          const onAbort = () => resolve()
-          signal?.addEventListener('abort', onAbort, { once: true })
-          prior.then(() => {
-            signal?.removeEventListener('abort', onAbort)
-            resolve()
-          })
-        })
-      }
-      try {
-        return await this.requestCodexAttentionSerial(request)
-      } finally {
-        releaseQueue()
-        if (this.attentionQueues.get(ticketId) === chained) {
-          this.attentionQueues.delete(ticketId)
-        }
-      }
-    }
-    return run()
-  }
-
-  private requestCodexAttentionSerial(request: CodexApprovalBridgeRequest): Promise<CodexApprovalBridgeDecision> {
-    const {ticketId, assignmentId, generation, threadId, turnId, kind, prompt, options, signal} = request
-    const handle = this.domain.store.getWorkerHandle(assignmentId)
-    if (this.stopped || signal?.aborted || !handle || handle.ticketId !== ticketId ||
-        handle.hostSessionId !== threadId || handle.generation !== generation ||
-        (handle.hostTurnId && turnId && handle.hostTurnId !== turnId) ||
-        this.domain.store.getPendingAttentionForTicket(ticketId)) return Promise.resolve({allow:false})
-    const record = this.domain.store.atomic(() => {
-      const item = this.domain.raiseAttention({id:ticketId, assignmentId, generation, kind, prompt, options})
-      this.domain.store.saveDoc('native_request', item.id, {threadId, turnId, requestId:request.requestId})
-      return item
-    })
-    const response = new Promise<CodexApprovalBridgeDecision>(resolve => {
-      const expire = () => {
-        if (!this.nativeRequests.has(record.id)) return
-        this.nativeRequests.delete(record.id)
-        this.domain.expireAttention(record.id)
-        resolve({allow:false})
-        if (!this.stopped) this.notifyChange('attention.resolved', {ticket:this.domain.get(ticketId)})
-      }
-      signal?.addEventListener('abort', expire, {once:true})
-      this.nativeRequests.set(record.id, decision => {
-        signal?.removeEventListener('abort', expire)
-        this.nativeRequests.delete(record.id)
-        resolve(decision)
-      })
-    })
-    this.drainOutbox()
-    const attentionTicket = this.domain.get(ticketId)
-    this.notifyChange('worker.attention', {...record, ticket:attentionTicket})
-    this.notifyAttentionDesktop(record, attentionTicket)
-    return response
-  }
-
-  private cancelPendingNativeRequestsForTicket(ticketId: string, knownIds?: readonly string[]): void {
-    const ids = knownIds
-      ?? this.domain.store.listAttentions(ticketId).filter(a => a.status === 'pending').map(a => a.id)
-    for (const id of ids) {
-      const resolver = this.nativeRequests.get(id)
-      if (resolver) {
-        resolver({ allow: false })
-      }
-    }
-  }
+  get adapters() { return this.supervisor.getAdapters() }
+  get nativeRequests() { return this.supervisor.nativeRequests }
+  private requestCodexAttention(request: CodexApprovalBridgeRequest) { return this.supervisor.requestNativeAttention(request) }
 
   private notifyOnce(dedupeKey: string, title: string, subtitle: string, message: string): void {
     if (this.notifiedDesktopKeys.has(dedupeKey)) return
@@ -1482,284 +1402,12 @@ export class CoordinatorServer {
     }
   }
 
-  private bindAgyCliVerifyingCheck(adapter: HostWorkerAdapter): void {
-    if (adapter instanceof CodexAppServerAdapter && !adapter.hasExplicitAttentionBridge()) {
-      adapter.setAttentionBridge(request => this.requestCodexAttention(request))
-    }
-    if (adapter instanceof AgyCliAdapter && !adapter.hasExplicitAttentionBridge()) {
-      adapter.setAttentionBridge(request => {
-        const handle = this.domain.store.getWorkerHandle(request.assignmentId)
-        return this.requestCodexAttention({
-          method: 'item/commandExecution/requestApproval',
-          requestId: `agy-${request.assignmentId}-${request.generation}-${Date.now()}`,
-          ticketId: request.ticketId,
-          assignmentId: request.assignmentId,
-          generation: request.generation,
-          threadId: handle?.hostSessionId ?? '',
-          turnId: handle?.hostTurnId ?? '',
-          itemId: '',
-          rawParams: {},
-          kind: request.kind,
-          prompt: request.prompt,
-          options: request.options ?? [],
-        })
-      })
-    }
-    const check = (assignmentId: string) => {
-      const h = this.domain.store.getWorkerHandle(assignmentId)
-      const t = h ? this.domain.store.getTicketIndex(h.ticketId) : undefined
-      return t?.status === 'verifying' && t.activeAssignmentId === assignmentId
-    }
-    if ((adapter instanceof AgyCliAdapter || adapter instanceof CodexAppServerAdapter) && !adapter.hasExplicitVerifyingCheck()) {
-      adapter.setVerifyingCheck(check)
-    }
-    if (adapter instanceof AgyCliAdapter && !adapter.hasExplicitAsyncErrorCallback()) {
-      adapter.setAsyncErrorCallback(info => {
-        void this.handleAdapterAsyncError(adapter, info)
-      })
-    }
-    if (typeof adapter.setAsyncEventCallback === 'function') {
-      adapter.setAsyncEventCallback(event => {
-        void this.handleWorkerAsyncEvent(adapter, event).catch(error => {
-          if (!this.stopped) this.notifyChange('ticket.controlled', { error: String(error) })
-        })
-      })
-    }
-    if (
-      (adapter instanceof AgyCliAdapter || adapter instanceof CodexAppServerAdapter)
-      && !adapter.hasExplicitTokenUsageCallback()
-    ) {
-      adapter.setTokenUsageCallback((assignmentId, generation, usage) => {
-        if (this.stopped) return
-        try {
-          const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
-          if (updated && !this.stopped) this.notifyChange('worker.usage', updated)
-        } catch (error) {
-          if (!this.stopped) throw error
-        }
-      })
-    }
-  }
-
-  private matchesAsyncIdentity(
-    adapter: HostWorkerAdapter,
-    info: { ticketId: string; assignmentId: string; generation: number },
-    opts?: { readonly allowWaiting?: boolean },
-  ): boolean {
-    const row = this.domain.store.getTicketIndex(info.ticketId)
-    const handle = this.domain.store.getWorkerHandle(info.assignmentId)
-    const statusOk = row?.status === 'running' || (opts?.allowWaiting === true && row?.status === 'waiting')
-    return !!row
-      && statusOk
-      && row.activeAssignmentId === info.assignmentId
-      && row.activeGeneration === info.generation
-      && !!handle
-      && handle.generation === info.generation
-      && handle.ticketId === info.ticketId
-      && handle.adapter === adapter.adapter
-  }
-
-  private async handleWorkerAsyncEvent(adapter: HostWorkerAdapter, event: WorkerAsyncEvent): Promise<void> {
-    const allowWaiting = event.kind !== 'idle'
-    if (this.stopped || !this.matchesAsyncIdentity(adapter, event, { allowWaiting })) return
-    if (event.kind === 'idle') {
-      const dispatch = await this.domain.dispatchDeliveries(this.adapters)
-      if (!this.stopped) {
-        this.drainOutbox()
-        if (dispatch.delivered.length || dispatch.stopped.length || dispatch.errors.length) {
-          this.notifyChange('dispatch.tick', dispatch)
-        }
-      }
-      if (dispatch.delivered.includes(event.ticketId) || !this.matchesAsyncIdentity(adapter, event)) {
-        void this.scheduleDispatch()
-        return
-      }
-      await this.checkPendingResults()
-      if (!this.matchesAsyncIdentity(adapter, event)) {
-        return
-      }
-      const idleHandle = this.domain.store.getWorkerHandle(event.assignmentId)
-      if (!idleHandle || typeof adapter.tryRecoverPrematureIdle !== 'function') {
-        return
-      }
-      const recovery = adapter.tryRecoverPrematureIdle(idleHandle)
-      if (recovery.recovered) {
-        return
-      }
-      await adapter.requestStop(idleHandle, 'premature_idle_unreported').catch(() => {})
-      const idleQuiescence = await (adapter.confirmQuiescence(idleHandle))
-        .catch(error => ({ quiescent: false, unknown: true, reason: String(error) }))
-      if (this.stopped || !this.matchesAsyncIdentity(adapter, event)) return
-      const observedIdleFailure: WorkerAsyncEvent = idleQuiescence.quiescent
-        ? {
-            ticketId: event.ticketId,
-            assignmentId: event.assignmentId,
-            generation: event.generation,
-            kind: 'error',
-            message: recovery.reason,
-            ...(event.stopReason ? { stopReason: event.stopReason } : {}),
-          }
-        : {
-            ticketId: event.ticketId,
-            assignmentId: event.assignmentId,
-            generation: event.generation,
-            kind: 'timeout',
-            message: recovery.reason + '；无法确认整个执行进程组已静默：' + (idleQuiescence.reason ?? '状态未知'),
-            ...(event.stopReason ? { stopReason: event.stopReason } : {}),
-          }
-      const idleUpdated = this.domain.observeWorkerEvent(observedIdleFailure)
-      if (idleUpdated) {
-        this.drainOutbox()
-        this.notifyChange('ticket.controlled', { ticket: idleUpdated })
-        this.notifyTerminalDesktop(idleUpdated)
-      }
-      return
-    }
-    if (event.kind === 'rate_limit') {
-      await this.finishObservedRateLimit(adapter, event)
-      return
-    }
-    const handle = this.domain.store.getWorkerHandle(event.assignmentId)
-    if (!handle) return
-    if (event.kind !== 'exit') {
-      await adapter.requestStop(handle, 'worker_async_' + event.kind).catch(() => {})
-    }
-    const quiescence = await (adapter.probeQuiescenceOnce?.(handle) ?? adapter.confirmQuiescence(handle))
-      .catch(error => ({ quiescent: false, unknown: true, reason: String(error) }))
-    if (this.stopped) return
-    const observed = quiescence.quiescent
-      ? event
-      : {
-          ...event,
-          kind: 'timeout' as const,
-          message: event.message + '；无法确认整个执行进程组已静默：' + (quiescence.reason ?? '状态未知'),
-        }
-    const prePendingAttIds = this.domain.store.listAttentions(event.ticketId)
-      .filter(a => a.status === 'pending')
-      .map(a => a.id)
-    const updated = this.domain.observeWorkerEvent(observed)
-    if (updated) {
-      this.cancelPendingNativeRequestsForTicket(event.ticketId, prePendingAttIds)
-      this.drainOutbox()
-      this.notifyChange('ticket.controlled', { ticket: updated })
-      this.notifyTerminalDesktop(updated)
-    }
-  }
-
-  private async finishObservedRateLimit(
-    adapter: HostWorkerAdapter,
-    info: {
-      ticketId: string
-      assignmentId: string
-      generation: number
-      message: string
-      retryAfterMs?: number | null
-      model?: string | null
-      account?: string | null
-    },
-  ): Promise<void> {
-    if (!this.matchesAsyncIdentity(adapter, info)) return
-    const handle = this.domain.store.getWorkerHandle(info.assignmentId)
-    if (!handle) return
-    const limit = this.domain.recordRateLimit(info.ticketId, info.assignmentId, info.generation, {
-      retryAfterMs: info.retryAfterMs,
-      model: info.model,
-      account: info.account,
-      message: info.message,
-    })
-    if (!limit) return
-    await adapter.requestStop(handle, 'rate_limited_429').catch(() => {})
-    const q = await adapter.confirmQuiescence(handle).catch(error => ({
-      quiescent: false, unknown: true, reason: String(error),
-    }))
-    if (this.stopped) return
-    this.domain.finishRateLimit(limit, q, info.message)
-    const afterRateLimit = this.domain.get(info.ticketId)
-    this.drainOutbox()
-    this.notifyChange('ticket.controlled', { ticket: afterRateLimit })
-    if (afterRateLimit) this.notifyTerminalDesktop(afterRateLimit)
-  }
-
-  private async handleAdapterAsyncError(adapter: HostWorkerAdapter, info: AgyCliAsyncError): Promise<void> {
-    if (this.stopped) return
-    if (info.isRateLimit429 === true) {
-      await this.finishObservedRateLimit(adapter, info)
-      return
-    }
-    if (!this.matchesAsyncIdentity(adapter, info)) return
-    const updated = this.domain.observeWorkerEvent({
-      ticketId: info.ticketId,
-      assignmentId: info.assignmentId,
-      generation: info.generation,
-      kind: 'error',
-      message: info.message,
-    })
-    if (updated) {
-      this.drainOutbox()
-      this.notifyChange('ticket.controlled', { ticket: updated })
-      this.notifyTerminalDesktop(updated)
-    }
-  }
-
   registerAdapter(kind: AdapterKind, adapter: HostWorkerAdapter): void {
-    this.bindAgyCliVerifyingCheck(adapter)
-    this.adapters[kind] = adapter
+    this.supervisor.registerAdapter(kind, adapter)
   }
 
   async waitForPendingVerifications(): Promise<void> {
-    while (this.pendingVerifications.size > 0) {
-      await Promise.allSettled(this.pendingVerifications.values())
-    }
-  }
-
-  private restoreActiveWorkerTokens(): void {
-    const keepFiles = new Set<string>()
-    const activeStatuses = new Set(['launching', 'running', 'waiting', 'verifying'])
-    for (const row of this.domain.store.listTicketIndices()) {
-      if (!activeStatuses.has(row.status) || !row.activeAssignmentId || row.activeGeneration <= 0) {
-        continue
-      }
-      const expectedPath = this.domain.workerTokenPathFor(row.id, row.activeAssignmentId, row.activeGeneration)
-      if (!existsSync(expectedPath)) continue
-      const rawToken = readFileSync(expectedPath, 'utf8').trim()
-      if (!rawToken) continue
-      const tokenHash = sha256Hex(rawToken)
-      this.workerTokens.set(tokenHash, {
-        tokenHash,
-        tokenPath: expectedPath,
-        ticketId: row.id,
-        assignmentId: row.activeAssignmentId,
-        generation: row.activeGeneration,
-      })
-      this.assignmentTokenIndex.set(this.assignmentKey(row.activeAssignmentId, row.activeGeneration), tokenHash)
-      keepFiles.add(basename(expectedPath))
-    }
-    for (const entry of readdirSync(this.paths.workerTokenDir)) {
-      if (!entry.endsWith('.token') || keepFiles.has(entry)) continue
-      try { unlinkSync(join(this.paths.workerTokenDir, entry)) } catch {}
-    }
-  }
-
-  private assignmentKey(assignmentId: string, generation: number): string {
-    return `${assignmentId}:${generation}`
-  }
-
-  private issueWorkerToken(ctx: LaunchContext): void {
-    this.revokeWorkerToken(ctx.assignmentId, ctx.generation)
-    const rawToken = randomBytes(24).toString('hex')
-    const tokenHash = sha256Hex(rawToken)
-    mkdirSync(dirname(ctx.workerTokenPath), { recursive: true, mode: 0o700 })
-    writeFileSync(ctx.workerTokenPath, `${rawToken}\n`, { mode: 0o600 })
-    chmodSync(ctx.workerTokenPath, 0o600)
-    const record: WorkerTokenRecord = {
-      tokenHash,
-      tokenPath: ctx.workerTokenPath,
-      ticketId: ctx.ticketId,
-      assignmentId: ctx.assignmentId,
-      generation: ctx.generation,
-    }
-    this.workerTokens.set(tokenHash, record)
-    this.assignmentTokenIndex.set(this.assignmentKey(ctx.assignmentId, ctx.generation), tokenHash)
+    await this.supervisor.waitForPendingVerifications()
   }
 
   private collectStateBackupConfigFiles(): BackupConfigFileInput[] {
@@ -1792,45 +1440,6 @@ export class CoordinatorServer {
     this.syncAutoRoutePolicyMirror()
     this.notifyChange('policy.updated', { policy: next })
     return { policy: next, backup }
-  }
-
-  private revokeWorkerToken(assignmentId: string, generation: number): void {
-    const keyStr = this.assignmentKey(assignmentId, generation)
-    const tokenHash = this.assignmentTokenIndex.get(keyStr)
-    const record = tokenHash ? this.workerTokens.get(tokenHash) : undefined
-    if (tokenHash) {
-      this.workerTokens.delete(tokenHash)
-      this.assignmentTokenIndex.delete(keyStr)
-    }
-    if (record) {
-      try { unlinkSync(record.tokenPath) } catch {}
-    }
-    const suffix = `-${assignmentId}-g${generation}.token`
-    if (existsSync(this.paths.workerTokenDir)) {
-      for (const entry of readdirSync(this.paths.workerTokenDir)) {
-        if (!entry.endsWith(suffix)) continue
-        const ticketPart = entry.slice(0, entry.length - suffix.length)
-        if (!/^T-\d+$/.test(ticketPart)) continue
-        try { unlinkSync(join(this.paths.workerTokenDir, entry)) } catch {}
-      }
-    }
-  }
-
-  private resolveActiveWorkerToken(rawToken: string | null): WorkerTokenRecord | null {
-    if (!rawToken) return null
-    const tokenHash = sha256Hex(rawToken)
-    const record = this.workerTokens.get(tokenHash)
-    if (!record) return null
-    const ticket = this.domain.store.getTicketIndex(record.ticketId)
-    const active = ticket !== undefined
-      && ticket.activeAssignmentId === record.assignmentId
-      && ticket.activeGeneration === record.generation
-      && ['launching', 'running', 'waiting', 'verifying'].includes(ticket.status)
-    if (!active) {
-      this.revokeWorkerToken(record.assignmentId, record.generation)
-      return null
-    }
-    return record
   }
 
   private acquireDaemonLock(): void {
@@ -1950,14 +1559,15 @@ export class CoordinatorServer {
       this.syncWorkerSessionsMirror()
       await this.eventStream.start()
       this.stopped = false
-      await this.domain.reconcileStartup(this.adapters)
+      this.supervisor.markRunning()
+      await this.domain.reconcileStartup(this.supervisor.getAdapters())
       this.residentRouter.reconcileStartup()
       this.reconcileStaleActiveRouterSessions({ startup: true })
-      if (this.domain.store.listTicketIndices({status:'queued'}).length || this.domain.hasPendingReconcileWork()) this.scheduleDispatch()
+      if (this.domain.store.listTicketIndices({status:'queued'}).length || this.domain.hasPendingReconcileWork()) this.supervisor.scheduleDispatch()
       for (const item of this.domain.store.listPendingAttentions()) {
         if (this.domain.store.getDoc('native_request',item.id)) this.domain.expireAttention(item.id)
       }
-      this.restoreActiveWorkerTokens()
+      this.supervisor.restoreActiveWorkerTokens()
       this.syncWorkerSessionsMirror()
       if (this.watchdogIntervalMs !== null && this.watchdogIntervalMs > 0) {
         this.watchdogTimer = setInterval(() => {
@@ -1995,10 +1605,7 @@ export class CoordinatorServer {
 
   async stop(): Promise<void> {
     this.stopped = true
-    for (const [id, finish] of this.nativeRequests) {
-      finish({allow:false})
-      this.domain.expireAttention(id)
-    }
+    this.supervisor.beginStop()
     this.wakeAllWaiters('daemon_stopping')
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer)
@@ -2008,19 +1615,7 @@ export class CoordinatorServer {
       clearInterval(this.sourcePollerTimer)
       this.sourcePollerTimer = null
     }
-    await this.waitForPendingVerifications()
-    const drainTasks = [
-      ...this.controlDispatches,
-      ...this.deliveryDispatches,
-      ...this.poolActiveDispatch.values(),
-      ...this.poolQueuedDispatch.values(),
-    ]
-    if (drainTasks.length) {
-      await Promise.race([
-        Promise.allSettled(drainTasks),
-        new Promise<void>(resolve => setTimeout(resolve, 2_000).unref()),
-      ])
-    }
+    await this.supervisor.drainAndCloseAdapters()
     if (this.watchdogInFlight) {
       try { await this.watchdogInFlight } catch {}
     }
@@ -2029,9 +1624,6 @@ export class CoordinatorServer {
     }
     await this.residentRouter.close()
     this.outboxRelay.stop()
-    for (const adapter of Object.values(this.adapters)) {
-      if (adapter instanceof AgyCliAdapter) adapter.close()
-    }
     for (const session of this.sessions.values()) {
       for (const sse of session.sseClients) {
         try { sse.end() } catch {}
@@ -2039,8 +1631,6 @@ export class CoordinatorServer {
       session.sseClients.clear()
     }
     this.sessions.clear()
-    this.workerTokens.clear()
-    this.assignmentTokenIndex.clear()
     await this.eventStream.stop()
     if (this.server) {
       const s = this.server
@@ -2091,263 +1681,20 @@ export class CoordinatorServer {
     this.onTicketChanged?.({ type, data })
   }
 
-  private dispatchLaneKey(poolKey: PoolKey): HostWorkerAdapter | PoolKey {
-    const adapterKind = this.domain.getSettings().pools[poolKey].adapter
-    return this.adapters[adapterKind] ?? this.adapters.memory ?? poolKey
-  }
-
-  private async executePoolDispatch(poolKey?: PoolKey): Promise<DispatchSummary> {
-    const summary = await this.domain.dispatchLaunches(this.adapters, poolKey)
-    if (!this.stopped) {
-      if (summary.launched.length && this.domain.runnable().some(ticket => !poolKey || ticket.poolKey === poolKey)) {
-        if (poolKey) void this.schedulePoolDispatch(poolKey)
-      }
-      if (this.domain.store.listTicketIndices().some(t => t.status === 'pause_requested' || t.status === 'cancel_requested')) {
-        void this.scheduleControls()
-      }
-      this.drainOutbox()
-      if (summary.launched.length || summary.errors.length) {
-        this.notifyChange('dispatch.tick', summary)
-      }
-    }
-    return summary
-  }
-
-  private runPoolDispatch(poolKey: PoolKey): Promise<DispatchSummary> {
-    const laneKey = this.dispatchLaneKey(poolKey)
-    const active = this.poolActiveDispatch.get(laneKey)
-    const sharedLane = typeof laneKey !== 'string'
-      && POOL_KEYS.filter(p => this.dispatchLaneKey(p) === laneKey).length > 1
-    const scopedPool = sharedLane ? undefined : poolKey
-    if (!active) {
-      const next = this.executePoolDispatch(scopedPool).finally(() => {
-        if (this.poolActiveDispatch.get(laneKey) === next) this.poolActiveDispatch.delete(laneKey)
-      })
-      this.poolActiveDispatch.set(laneKey, next)
-      return next
-    }
-    const queued = this.poolQueuedDispatch.get(laneKey)
-    if (queued) return queued
-    const nextQueued = active
-      .catch(() => {})
-      .then(() => {
-        if (this.poolQueuedDispatch.get(laneKey) === nextQueued) this.poolQueuedDispatch.delete(laneKey)
-        return this.runPoolDispatch(poolKey)
-      })
-    this.poolQueuedDispatch.set(laneKey, nextQueued)
-    return nextQueued
-  }
-
-  private schedulePoolDispatch(poolKey: PoolKey): Promise<DispatchSummary | { scheduled: true }> {
-    const dispatched = this.runPoolDispatch(poolKey).catch(error => {
-      if (!this.stopped) this.notifyChange('dispatch.tick', { errors: [String(error)] })
-      return { scheduled: true as const }
-    })
-    return Promise.race([dispatched, new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true })))])
-  }
-
-  private async scheduleDeliveries() {
-    const dispatched = this.domain.dispatchDeliveries(this.adapters).then(summary => {
-      if (!this.stopped) {
-        this.drainOutbox()
-        if (summary.delivered.length || summary.stopped.length || summary.errors.length) {
-          this.notifyChange('dispatch.tick', summary)
-        }
-        if (this.domain.store.listTicketIndices().some(t => t.status === 'pause_requested' || t.status === 'cancel_requested')) {
-          void this.scheduleControls()
-        }
-        if (summary.stopped.some(id => this.domain.get(id)?.status === 'queued')) {
-          void this.scheduleDispatch()
-        }
-      }
-      return summary
-    }).finally(() => this.deliveryDispatches.delete(dispatched))
-    this.deliveryDispatches.add(dispatched)
-    return Promise.race([dispatched, new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true })))])
-  }
-
-  private async scheduleControls() {
-    const dispatched = this.domain.dispatchStops(this.adapters).then(summary => {
-      if (!this.stopped) {
-          if (summary.stopped.length || summary.errors.length) this.notifyChange('dispatch.tick', summary)
-        if (summary.stopped.some(id => this.domain.get(id)?.status === 'queued')) {
-          void this.scheduleDispatch()
-        }
-      }
-      return summary
-    }).finally(() => this.controlDispatches.delete(dispatched))
-    this.controlDispatches.add(dispatched)
-    return Promise.race([dispatched, new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true })))])
-  }
-
-  private async scheduleDispatch() {
-    this.domain.evaluateDue()
-    const runs: Array<Promise<unknown>> = []
-    const queuedPools = new Set(
-      this.domain.store.listTicketIndices({ status: 'queued' }).map(row => resolveEffectiveExecutionPool(row.poolKey)),
-    )
-    for (const pool of EXECUTION_POOL_KEYS) {
-      if (queuedPools.has(pool)) {
-        runs.push(this.runPoolDispatch(pool).catch(error => {
-          if (!this.stopped) this.notifyChange('dispatch.tick', { errors: [String(error)] })
-          return { launched: [], delivered: [], stopped: [], errors: [] }
-        }))
-      }
-    }
-    if (this.domain.store.listEffects('delivery').length) {
-      runs.push(this.scheduleDeliveries())
-    }
-    if (this.domain.store.listTicketIndices().some(t =>
-      t.status === 'pause_requested' || t.status === 'cancel_requested' || (t.status === 'needs_reconcile' && t.stopTarget === 'cancelled'))) {
-      runs.push(this.scheduleControls())
-    }
-    for (const runPromise of this.collectReadyParentVerifications()) {
-      runs.push(runPromise)
-    }
-    if (!runs.length) return { scheduled: true as const }
-    return Promise.race([
-      Promise.allSettled(runs).then(() => ({ scheduled: true as const })),
-      new Promise<{ scheduled: true }>(done => setImmediate(() => done({ scheduled: true }))),
-    ])
-  }
-
-  private collectReadyParentVerifications(): Array<Promise<TicketView | undefined>> {
-    const verifications: Array<Promise<TicketView | undefined>> = []
-    for (const parentId of this.domain.listReadyWaitingParents()) {
-      const parentRow = this.domain.store.getTicketIndex(parentId)
-      const parentHandle = parentRow ? this.domain.store.getWorkerHandle(parentRow.activeAssignmentId) : undefined
-      if (!parentRow || parentRow.status !== 'verifying' || !parentHandle || parentHandle.generation !== parentRow.activeGeneration) {
-        continue
-      }
-      verifications.push(this.verifyResult(
-        parentRow.id,
-        parentHandle.assignmentId,
-        parentHandle.generation,
-        'verifying',
-        () => this.domain.resumeVerification(parentRow.id, this.adapters),
-      ))
-    }
-    return verifications
-  }
-
   async runDispatchTick(): Promise<DispatchSummary> {
-    this.domain.evaluateDue()
-    const seenLanes = new Set<HostWorkerAdapter | PoolKey>()
-    const launchRuns: Array<Promise<DispatchSummary>> = []
-    for (const pool of EXECUTION_POOL_KEYS) {
-      const laneKey = this.dispatchLaneKey(pool)
-      if (seenLanes.has(laneKey)) continue
-      seenLanes.add(laneKey)
-      launchRuns.push(this.runPoolDispatch(pool))
-    }
-    const [poolResults, deliveries] = await Promise.all([
-      Promise.all(launchRuns),
-      this.domain.dispatchDeliveries(this.adapters),
-    ])
-    const controls = await this.domain.dispatchStops(this.adapters)
-    await Promise.all(this.collectReadyParentVerifications())
-    const summary: DispatchSummary = {
-      launched: poolResults.flatMap(r => r.launched),
-      delivered: deliveries.delivered,
-      stopped: [...deliveries.stopped, ...controls.stopped],
-      errors: [...poolResults.flatMap(r => r.errors), ...deliveries.errors, ...controls.errors],
-    }
-    if (!this.stopped) {
-      this.drainOutbox()
-      if (summary.delivered.length || summary.stopped.length || summary.errors.length) {
-        this.notifyChange('dispatch.tick', summary)
-      }
-    }
-    return summary
-  }
-
-  private verificationPhaseKey(phase: 'running' | 'verifying', assignmentId: string, generation: number): string {
-    return `${phase}:${this.assignmentKey(assignmentId, generation)}`
-  }
-
-  private verifyResult(id: string, assignmentId: string, generation: number,
-    status: 'running' | 'verifying', work: () => Promise<TicketView | undefined>): Promise<TicketView | undefined> {
-    const key = this.verificationPhaseKey(status, assignmentId, generation)
-    const active = this.pendingVerifications.get(key)
-    if (active) return active
-    const pending = Promise.resolve().then(work).catch(error => {
-      const current = this.domain.get(id)
-      if (current?.assignmentId !== assignmentId || current.generation !== generation ||
-          current.status !== status) return undefined
-      return this.domain.needsReconcile(id, '执行轮验收异常 ' + String(error), assignmentId, generation)
-    }).then(view => {
-      if (!this.stopped && view) {
-          this.drainOutbox()
-        this.notifyChange('worker.report', view)
-        this.notifyTerminalDesktop(view)
-        if (view.status !== 'verifying' || this.domain.listReadyWaitingParents().length > 0 || this.domain.hasPendingReconcileWork()) void this.scheduleDispatch()
-      }
-      return view
-    }).finally(()=>this.pendingVerifications.delete(key))
-    this.pendingVerifications.set(key,pending)
-    return pending
-  }
-
-  private async checkPendingResults(): Promise<void> {
-    const checks: Promise<unknown>[] = []
-    for (const row of this.domain.store.listTicketIndices()) {
-      if (row.status !== 'running' && row.status !== 'verifying') continue
-      const handle = this.domain.store.getWorkerHandle(row.activeAssignmentId)
-      if (!handle || this.stopped || handle.generation !== row.activeGeneration) continue
-      const {assignmentId,generation} = handle
-      if (this.pendingVerifications.has(this.verificationPhaseKey(row.status, assignmentId, generation))) continue
-      const adapter = this.adapters[handle.adapter]
-      if (row.status === 'running' && (!adapter?.capabilities?.canCollectMissedResult || !adapter.collectMissedResult)) continue
-      checks.push(this.verifyResult(row.id, assignmentId, generation, row.status, async () => {
-        const candidate = row.status === 'running' && adapter?.collectMissedResult
-          ? await adapter.collectMissedResult(handle, {
-              ticketId: row.id,
-              accessMode: row.accessMode,
-              gitDeliveryMode: row.gitDeliveryMode,
-              workspaceDir: row.workspaceDir,
-            })
-          : null
-        const report = candidate
-          ? {
-              assignmentId: candidate.assignmentId,
-              generation: candidate.generation,
-              requirementsVersion: candidate.requirementsVersion,
-              threadId: candidate.threadId,
-              turnId: candidate.turnId ?? null,
-              summary: candidate.summary,
-              accepted: candidate.accepted,
-              evidence: candidate.evidence,
-            }
-          : null
-        if (!report && row.status === 'running') return
-        if (!adapter) throw new Error('执行端缺失')
-        if (adapter.probeQuiescenceOnce) {
-          const observed = await adapter.probeQuiescenceOnce(handle)
-          if (observed.unknown) throw new Error(observed.reason ?? '执行状态未知')
-          if (!observed.quiescent) return
-        } else if (report) return
-        const current = this.domain.store.getTicketIndex(row.id)
-        if (current?.status !== row.status || current.activeAssignmentId !== assignmentId ||
-            current.activeGeneration !== generation || current.requirementsVersion !== row.requirementsVersion) return
-        if (report) return this.domain.verifyMissedResult(row.id, report, this.adapters)
-        return this.domain.resumeVerification(row.id,this.adapters)
-      }))
-    }
-    if (checks.length) await Promise.race([
-      Promise.allSettled(checks), new Promise<void>(resolve=>setTimeout(resolve,50).unref()),
-    ])
+    return this.supervisor.runDispatchTick()
   }
 
   async runWatchdogTick(): Promise<WatchdogReport> {
     if (this.watchdogInFlight) return this.watchdogInFlight
     const run = (async () => {
-      if (this.domain.hasPendingReconcileWork()) void this.scheduleDispatch()
-      await this.checkPendingResults()
+      if (this.domain.hasPendingReconcileWork()) void this.supervisor.scheduleDispatch()
+      await this.supervisor.checkPendingResults()
       const report = await this.watchdog.inspectOnce()
       if (!this.stopped) {
           this.drainOutbox()
         if (report.autoRecovered?.length) {
-          void this.scheduleDispatch()
+          void this.supervisor.scheduleDispatch()
         }
         const applied = report.reconciled.some(entry => entry.applied)
         const hasAutoRecovered = Boolean(report.autoRecovered?.length)
@@ -2647,7 +1994,7 @@ export class CoordinatorServer {
         opId,
         id: ticketId,
         action: 'cancel',
-        adapters: this.adapters,
+        adapters: this.supervisor.getAdapters(),
         confirmNoActiveExecution: true,
         adminAuthorized: true,
         ...(expectedAssignmentId !== undefined ? { expectedAssignmentId } : {}),
@@ -2667,7 +2014,7 @@ export class CoordinatorServer {
           }
         },
       })
-      const dispatch = await this.scheduleControls()
+      const dispatch = await this.supervisor.scheduleControls()
       const ticket = this.domain.get(controlled.id) ?? controlled
       this.notifyChange('ticket.controlled', { ticket, dispatch })
       const audit = this.domain.getReconcileAudit(ticket.id).at(-1) ?? null
@@ -3733,11 +3080,11 @@ export class CoordinatorServer {
             ...(newModel !== undefined ? { newModel } : {}),
             ...(newReasoningEffort !== undefined ? { newReasoningEffort } : {}),
             ...(lockNewModel !== undefined ? { lockNewModel } : {}),
-          }, this.adapters)
+          }, this.supervisor.getAdapters())
           this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
           this.drainOutbox()
           this.notifyPendingAttentions(batch.items.map(item => item.ticketId))
-          void this.scheduleDispatch()
+          void this.supervisor.scheduleDispatch()
           this.notifyChange('ticket.controlled', { takeover: batch })
           return sendJson(res, 200, batch)
         }
@@ -3775,8 +3122,8 @@ export class CoordinatorServer {
       if (body.action !== 'pause' && body.action !== 'cancel' && body.action !== 'resume') throw new Error('无效前台操作')
       const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId : randomUUID()
       const result = this.domain.control({ opId, id, action: body.action })
-      if (body.action === 'resume') await this.scheduleDispatch()
-      else await this.scheduleControls()
+      if (body.action === 'resume') await this.supervisor.scheduleDispatch()
+      else await this.supervisor.scheduleControls()
       this.notifyChange('ticket.controlled', { ticket: this.domain.get(id) })
       sendJson(res, 200, { id, opId, status: this.domain.get(id)?.status ?? result.status })
     } catch (error) {
@@ -4422,7 +3769,7 @@ export class CoordinatorServer {
         }
       }
       if (result.route === 'fast_path_direct' || this.domain.hasPendingReconcileWork()) {
-        await this.scheduleDispatch()
+        await this.supervisor.scheduleDispatch()
       } else if (result.route === 'slow_path_router') {
         const policy = this.domain.getAutoRoutePolicy()
         const autoRouteEnabled = policy.defaultMode === 'auto-route'
@@ -4472,7 +3819,7 @@ export class CoordinatorServer {
       if (action === 'closed' || action === 'merged') {
         this.domain.threadClosed({ opId, thread, outcome: action, at })
         this.drainOutbox()
-        await this.scheduleDispatch()
+        await this.supervisor.scheduleDispatch()
         this.notifyChange('thread.lifecycle', { thread, action, at })
         sendJson(res, 200, { ok: true, thread, action, at })
         return
@@ -4778,7 +4125,7 @@ export class CoordinatorServer {
         session.defaultWorkspace ??= submitted[0]!.workspace
         this.outboxRelay.flushPendingForSession(session)
       }
-      const dispatch = await this.scheduleDispatch()
+      const dispatch = await this.supervisor.scheduleDispatch()
       const tickets = submitted.map(t => this.domain.get(t.id) ?? t)
       this.notifyChange('ticket.submitted', { tickets, dispatch })
       const compactTickets = tickets.map(compactTicketForRouter)
@@ -4802,7 +4149,7 @@ export class CoordinatorServer {
       if (args.reauthorize === true) {
         if (mode === undefined) throw new Error('reauthorize 需要明确指定目标 mode')
         const escalated = this.domain.escalateFollow({ opId, id, text, mode, channel })
-        const dispatch = await this.scheduleDispatch()
+        const dispatch = await this.supervisor.scheduleDispatch()
         const ticket = this.domain.get(escalated.ticket.id) ?? escalated.ticket
         this.notifyChange('ticket.submitted', { tickets: [ticket], escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch })
         const compactTicket = compactTicketForRouter(ticket)
@@ -4817,7 +4164,7 @@ export class CoordinatorServer {
         text,
         ...(mode !== undefined ? { mode } : {}),
       })
-      const dispatch = await this.scheduleDispatch()
+      const dispatch = await this.supervisor.scheduleDispatch()
       const ticket = this.domain.get(followed.id) ?? followed
       this.notifyChange('ticket.followed', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)
@@ -5085,11 +4432,11 @@ export class CoordinatorServer {
         ...(newModel !== undefined ? { newModel } : {}),
         ...(newReasoningEffort !== undefined ? { newReasoningEffort } : {}),
         ...(typeof args.lockNewModel === 'boolean' ? { lockNewModel: args.lockNewModel } : {}),
-      }, this.adapters)
+      }, this.supervisor.getAdapters())
       this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
       this.drainOutbox()
       this.notifyPendingAttentions(batch.items.map(item => item.ticketId))
-      void this.scheduleDispatch()
+      void this.supervisor.scheduleDispatch()
       this.notifyChange('ticket.controlled', { takeover: batch })
       return {
         content: [{ type: 'text', text: JSON.stringify(batch) }],
@@ -5123,7 +4470,7 @@ export class CoordinatorServer {
         ...(typeof args.modelLocked === 'boolean' ? { modelLocked: args.modelLocked } : {}),
         ...(args.targetPool !== undefined ? { targetPool: parseExecutionPoolKey(args.targetPool, 'targetPool') } : {}),
       })
-      void this.scheduleDispatch()
+      void this.supervisor.scheduleDispatch()
       this.notifyChange('ticket.submitted', { tickets: [child] })
       const payload = compactTicketForRouter(child)
       return {
@@ -5189,7 +4536,7 @@ export class CoordinatorServer {
             opId,
             id: ticketId,
             action: 'retry',
-            adapters: this.adapters,
+            adapters: this.supervisor.getAdapters(),
             confirmNoActiveExecution,
             adminAuthorized: false,
             ...(expectedRevision !== undefined ? { expectedRevision } : {}),
@@ -5203,7 +4550,7 @@ export class CoordinatorServer {
             opId,
             id: ticketId,
             action: 'cancel',
-            adapters: this.adapters,
+            adapters: this.supervisor.getAdapters(),
             confirmNoActiveExecution: true,
             adminAuthorized: false,
             ...(expectedRevision !== undefined ? { expectedRevision } : {}),
@@ -5221,7 +4568,7 @@ export class CoordinatorServer {
               opId,
               id: ticketId,
               action: 'cancel',
-              adapters: this.adapters,
+              adapters: this.supervisor.getAdapters(),
               confirmNoActiveExecution: false,
               adminAuthorized: false,
               ...(expectedRevision !== undefined ? { expectedRevision } : {}),
@@ -5252,7 +4599,7 @@ export class CoordinatorServer {
                   status: 'needs_reconcile',
                 },
               })
-              await this.scheduleControls()
+              await this.supervisor.scheduleControls()
               controlled = this.domain.get(ticketId)!
             } else {
               throw error
@@ -5262,7 +4609,7 @@ export class CoordinatorServer {
       } else {
         controlled = this.domain.control({ opId, id: ticketId, action })
       }
-      const dispatch = action === 'resume' ? await this.scheduleDispatch() : await this.scheduleControls()
+      const dispatch = action === 'resume' ? await this.supervisor.scheduleDispatch() : await this.supervisor.scheduleControls()
       const ticket = this.domain.get(controlled.id) ?? controlled
       this.notifyChange('ticket.controlled', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)
@@ -5293,8 +4640,8 @@ export class CoordinatorServer {
       const ambigCaller = isAmbiguous ? this.resolveAmbiguousCallerIdentity(session, args) : undefined
       const ch = isAmbiguous ? ambigCaller!.channel : this.resolveSessionChannel(session, args)
       const holder = isAmbiguous ? ambigCaller!.channel : this.resolveBoundForegroundHolder(session, ch)
-      const respond = this.nativeRequests.get(attentionId)
-      if (!respond && this.domain.store.getDoc('native_request',attentionId)
+      const hasNative = this.supervisor.hasPendingNativeRequest(attentionId)
+      if (!hasNative && this.domain.store.getDoc('native_request',attentionId)
           && this.domain.store.getAttention(attentionId)?.status === 'pending') {
         this.domain.expireAttention(attentionId)
         throw new Error('原生审批请求已失效')
@@ -5307,7 +4654,7 @@ export class CoordinatorServer {
         ? args.targetTicketId.trim().toUpperCase()
         : undefined
       const resolved = this.domain.resolveAttention({
-        native: !!respond,
+        native: hasNative,
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         attentionId,
         ...(typeof args.allow === 'boolean' ? { allow: args.allow } : {}),
@@ -5321,8 +4668,11 @@ export class CoordinatorServer {
           : (session.workspaceBound && session.defaultWorkspace ? { callerWorkspace: session.defaultWorkspace } : {})),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       })
-      respond?.({allow:args.allow === true, ...(typeof args.reply === 'string' ? {reply:args.reply} : {})})
-      const dispatch = await this.scheduleDispatch()
+      this.supervisor.resolveNativeRequest(attentionId, {
+        allow: args.allow === true,
+        ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
+      })
+      const dispatch = await this.supervisor.scheduleDispatch()
       const ticket = this.domain.get(resolved.id) ?? resolved
       this.notifyChange('attention.resolved', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)
@@ -5356,7 +4706,7 @@ export class CoordinatorServer {
       sendJson(res, 405, { error: 'Worker 回调端点仅接受 POST' })
       return
     }
-    const tokenRecord = this.resolveActiveWorkerToken(readBearerToken(req))
+    const tokenRecord = this.supervisor.resolveActiveWorkerToken(readBearerToken(req))
     if (!tokenRecord) {
       sendJson(res, 401, { error: 'Worker Token 无效、已过期或对应工单代次已终止' })
       return
@@ -5433,7 +4783,7 @@ export class CoordinatorServer {
           ? args.options.filter((opt): opt is string => typeof opt === 'string')
           : undefined
         const pending = this.domain.store.getPendingAttentionForTicket(tokenRecord.ticketId)
-        if (pending && this.nativeRequests.has(pending.id)) throw new Error('原生审批尚未结束')
+        if (pending && this.supervisor.hasPendingNativeRequest(pending.id)) throw new Error('原生审批尚未结束')
         const record = this.domain.raiseAttention({
           id: tokenRecord.ticketId,
           assignmentId: tokenRecord.assignmentId,
@@ -5473,17 +4823,11 @@ export class CoordinatorServer {
           accepted: args.accepted === true,
           ...(args.evidence !== undefined ? { evidence: args.evidence } : {}),
         }
-        const prepared = this.domain.prepareVerification(tokenRecord.ticketId, reportInput)
-        let view = prepared.view
-        if (prepared.proceed && prepared.handle) {
-          const verifying = this.verifyResult(tokenRecord.ticketId, tokenRecord.assignmentId, tokenRecord.generation, 'verifying',
-            () => this.domain.finishVerification(prepared, reportInput, this.adapters))
-          if (prepared.handle.adapter === 'codex-app-server') {
-            const payload = {id:tokenRecord.ticketId,status:'verifying'}
-            sendJson(res,200,rpcOk(id,{content:[{type:'text',text:JSON.stringify(payload)}],structuredContent:payload}))
-            return
-          }
-          view = await verifying ?? view
+        const { view, asyncVerifying } = await this.supervisor.submitWorkerReport(tokenRecord, reportInput)
+        if (asyncVerifying) {
+          const payload = { id: tokenRecord.ticketId, status: 'verifying' }
+          sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }))
+          return
         }
         const compactView = compactTicketForRouter(view)
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(compactView) }], structuredContent: compactView }))

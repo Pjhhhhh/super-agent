@@ -130,8 +130,8 @@ export interface HostWorkerAdapter {
   startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle>;
   deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck>;
   requestStop(handle: WorkerHandle, reason: string): Promise<void>;
-  probeQuiescenceOnce?(handle: WorkerHandle): Promise<QuiescenceState>;
-  confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState>;
+  probeQuiescenceOnce?(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState>;
+  confirmQuiescence(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState>;
   checkInputInHistory?(handle: WorkerHandle, input: WorkerInput): Promise<"found" | "missing" | "unknown"> | "found" | "missing" | "unknown";
   collectMissedResult?(handle: WorkerHandle, context: {
     readonly ticketId: string; readonly accessMode: AccessMode;
@@ -146,6 +146,7 @@ export interface HostWorkerAdapter {
 - **无目录会话（`sa:no-workspace`）边界**：仅对 `agy-cli` 执行池开放（覆盖 `agy-app` 与 `agy-cli` 前台入口，`codex-cli` 禁止创建及跨池接管无目录单），恒锁定 `live_read` 与 `local_only`，免写 `sa_lease` 真并发执行，双向禁止与物理目录工单跨作用域依赖。
 - **`CodexAppServerAdapter`（`codex-cli` 执行池）**：托管私有 `codex app-server`（短路径 `codex.sock`），禁用外部可写 MCP 并通过 `mcpServerStatus/list` 断言；装配 per-assignment Seatbelt 沙箱（阻断读取 `auth.token` 与写入 `direct-turns` 等守护状态目录）并注入 `SA_ASSIGNMENT_ID`；采用异步 `/bin/ps` 扫描（100ms 共享快照）与 `codex-transcript` 15s TTL 负缓存，支持 `[sa-input]` 信封日志核对（含 `>1 MiB` 尾部截断保护）、只读/结构化 `collectMissedResult` 补收与 `codex resume <threadId>` 接管。
 - **双后台执行池（`agy-cli` / `codex-cli`）**：`AgyAppAdapter` 已彻底退役，后台统一由 `AgyCliAdapter` 与 `CodexAppServerAdapter` 在 macOS 内核 `Seatbelt` 与 Turbo 模式下隔离执行。
+- **执行监督深模块与共享进程组扫描**：[AssignmentSupervisor](../src/assignment-supervisor.ts) 在 `Executor` 接缝处统一收口适配器回调绑定、Worker Token 签发与吊销、`nativeRequests` 串行审批桥接、按池分泳道派单、异步事件/429 退避、单通道完工验证（`submitWorkerReport` / `verifyResult` / `checkPendingResults`）及停机排空，使 `CoordinatorServer`（[http-mcp.ts](../src/http-mcp.ts)）回归纯净的 HTTP/MCP 传输与会话层。跨适配器复用的进程组存活探测与 `SA_ASSIGNMENT_ID` 扫描收敛至 [process-group.ts](../src/adapters/process-group.ts)（消除 `agy-cli.ts -> codex-app-server.ts` 反向依赖），并通过显式 `QuiescenceProbeOptions.forVerification` 取代原有的 `verifyingCheck` 反向回调环。
 - **`InMemoryExecutorAdapter`**：用于内存 SQLite 回归测试验证两阶段派单、双执行池隔离、跨体系接管与崩溃恢复不变量。
 
 ### 3.5 `Watchdog`（休眠鲁棒、非阻塞并发巡检与精准防护）

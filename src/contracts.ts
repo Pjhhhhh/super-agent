@@ -394,6 +394,7 @@ export interface QuiescenceState {
 
 export interface QuiescenceProbeOptions {
   readonly allowOfflineHistory?: boolean
+  readonly forVerification?: boolean
 }
 
 export type ReconcileProbeState =
