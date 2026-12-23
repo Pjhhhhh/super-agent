@@ -17,7 +17,11 @@
     "typecheck": "tsc --noEmit",
     "verify": "node --import tsx verification/e2e.ts",
     "verify:isolated": "node verification/isolated.mjs",
-    "benchmark:local": "node --import tsx verification/local-benchmark.ts"
+    "benchmark:local": "node --import tsx verification/local-benchmark.ts",
+    "lint": "biome lint --diagnostic-level=error src bin scripts verification",
+    "lint:guard": "node scripts/lint-guard.mjs",
+    "check": "npm run lint:guard && npm run lint && npm run typecheck",
+    "hooks:install": "git config core.hooksPath .githooks"
   },
   "dependencies": {
     "ws": "8.23.0"

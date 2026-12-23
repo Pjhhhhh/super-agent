@@ -1,5 +1,5 @@
 /** @author Pjh */
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent, type Stats } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { ReasoningEffort, TokenUsageSummary } from '../contracts.ts'
@@ -30,7 +30,7 @@ function isSafeThreadId(threadId: string): boolean {
 
 function findRolloutPathRecursive(dir: string, suffix: string, depth: number): string | null {
   if (depth > 4 || !existsSync(dir)) return null
-  let entries
+  let entries: Dirent[]
   try {
     entries = readdirSync(dir, { withFileTypes: true })
   } catch {
@@ -153,7 +153,7 @@ export function readCodexRolloutUsage(options: {
   const rolloutPath = resolveCodexRolloutPath(options)
   if (!rolloutPath) return null
 
-  let stat
+  let stat: Stats
   try {
     stat = statSync(rolloutPath)
   } catch {

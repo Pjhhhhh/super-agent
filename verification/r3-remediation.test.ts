@@ -270,9 +270,9 @@ test('R3-C04-1: 运行中追问遇暂停回退 queued，恢复新一代启动附
       assert.equal(gen2Stored[0]!.inFlightAttemptId, null)
       assert.ok(typeof gen2Stored[0]!.sentAt === 'string' && gen2Stored[0]!.sentAt.length > 0)
       assert.ok(typeof gen2Stored[0]!.updatedAt === 'string' && gen2Stored[0]!.updatedAt.length > 0)
-      assert.equal(afterGen2Launch.inputDeliveries?.[0]!.state, 'host_accepted')
-      assert.equal(afterGen2Launch.inputDeliveries?.[0]!.attempts, 1)
-      assert.equal(afterGen2Launch.inputDeliveries?.[0]!.hostTurnId, 'turn-gen-2')
+      assert.equal(afterGen2Launch.inputDeliveries?.[0]?.state, 'host_accepted')
+      assert.equal(afterGen2Launch.inputDeliveries?.[0]?.attempts, 1)
+      assert.equal(afterGen2Launch.inputDeliveries?.[0]?.hostTurnId, 'turn-gen-2')
 
       await domain.dispatchDeliveries(adapters)
       assert.equal(adapter.deliverCount, 1, '已随启动附带的输入不得被热投递重复发送')
@@ -290,8 +290,8 @@ test('R3-C04-1: 运行中追问遇暂停回退 queued，恢复新一代启动附
       const completed = domain.get(t1.id)!
       assert.equal(completed.status, 'completed')
       assert.equal(completed.inputDeliveries?.length, 1)
-      assert.equal(completed.inputDeliveries?.[0]!.state, 'in_history')
-      assert.equal(completed.inputDeliveries?.[0]!.attempts, 1)
+      assert.equal(completed.inputDeliveries?.[0]?.state, 'in_history')
+      assert.equal(completed.inputDeliveries?.[0]?.attempts, 1)
       const doneStored = readStoredDeliveries(domain, t1.id)
       assert.equal(doneStored[0]!.state, 'in_history')
       assert.equal(doneStored[0]!.generation, 2)

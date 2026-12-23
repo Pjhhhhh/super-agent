@@ -36,7 +36,7 @@ export function socketDisplay(
     ws.once('close', fail)
     ws.once('open', () => opened.resolve())
     ws.on('message', raw => {
-      let event
+      let event: { method?: unknown; id?: unknown; error?: unknown; result?: unknown }
       try { event = JSON.parse(raw.toString()) } catch { close(); return }
       if (!active || event?.method || event?.id !== active.id) return
       if (event.error) active.reject(new Error('前台拒绝请求，回执保留供核对'))

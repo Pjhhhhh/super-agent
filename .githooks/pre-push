@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+if ! command -v node >/dev/null 2>&1 && [ -x "${HOME}/.gemini/hooks/nvm-env.sh" ]; then
+  exec /bin/sh "${HOME}/.gemini/hooks/nvm-env.sh" bash "$0" "$@"
+fi
+npm run typecheck
+node --import tsx --test verification/repo-invariants.test.ts verification/lint-guard.test.ts

@@ -137,7 +137,9 @@ test('T05-1. 控制面防会话锁死、无目录入口边界校验与 CLI --no-
         tasks: [{ title: 'App-NoWs', instructions: '调研分析', mode: 'live_read', role: 'worker' }],
       })
       assert.equal(okApp.json.error, undefined)
-      const appTickets = (okApp.json.result?.structuredContent as {
+      const appResult = okApp.json.result
+      assert.ok(appResult)
+      const appTickets = (appResult.structuredContent as {
         tickets: { id: string; workspace: string; repoCommonDir: string; mode: string; gitDeliveryMode: string }[]
       }).tickets
       assert.equal(appTickets[0]?.workspace, NO_WORKSPACE_SCOPE)

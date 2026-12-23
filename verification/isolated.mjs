@@ -62,8 +62,11 @@ try {
         try { renameSync(join(tmpSockRoot, name), join(leakedRoot, name)) } catch {}
       }
     }
-    if (dirname(realpathSync(root)) !== temp || realpathSync(root) !== root) throw new Error('临时目录已变化')
-    renameSync(root, join(homedir(), '.Trash', 'super-agent-' + root.slice(temp.length + 1)))
+    if (dirname(realpathSync(root)) !== temp || realpathSync(root) !== root) {
+      console.warn('测试临时目录已变化，跳过清理:', root)
+    } else {
+      renameSync(root, join(homedir(), '.Trash', 'super-agent-' + root.slice(temp.length + 1)))
+    }
   } catch {
     console.warn('测试临时目录保留在', root)
   }
