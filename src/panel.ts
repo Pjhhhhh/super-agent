@@ -161,9 +161,12 @@ button.ghost:hover:not(:disabled) { color: var(--sa-fg); border-color: var(--sa-
   display: flex;
   align-items: center;
   gap: 2px;
-  border-bottom: 1px solid var(--sa-border);
+  box-shadow: inset 0 -1px 0 var(--sa-border);
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
+.tab-bar::-webkit-scrollbar { display: none; }
 .tab-btn {
   position: relative;
   display: inline-flex;
@@ -174,7 +177,6 @@ button.ghost:hover:not(:disabled) { color: var(--sa-fg); border-color: var(--sa-
   border: none;
   border-bottom: 2px solid transparent;
   border-radius: 0;
-  margin-bottom: -1px;
   color: var(--sa-fg-2);
   font-size: 12px;
   font-weight: 550;
@@ -692,6 +694,7 @@ button.ghost:hover:not(:disabled) { color: var(--sa-fg); border-color: var(--sa-
   background: var(--sa-muted-bg);
   font-size: 11.5px;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 code { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); user-select: all; font-size: 11.5px; }
 pre {
@@ -2160,7 +2163,7 @@ const PANEL_SCRIPT = String.raw`
     const link0Active = triggerActive;
     const link1Active = m.routers.length > 0 || m.activeCount > 0;
     const link2Active = m.usedSlots > 0 || m.queuedSlots > 0;
-    const pendingReceipts = Math.max(0, receipts.length - m.sentCount);
+    const pendingReceipts = receipts.filter(function (r) { return r.status === 'pending'; }).length;
     const outboxActive = pendingReceipts > 0 || m.activeCount > 0;
     const link3Active = outboxActive;
 

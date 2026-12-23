@@ -1166,3 +1166,74 @@ test('14. 跨工作区运行中任务计数按 holdsSlot 排除 queued，且 Orc
     }
   })
 })
+
+test('15. 页签栏隐藏垂直滚动条且 Outbox 拓扑节点仅对 pending 置为活跃', async () => {
+  const html = renderPanelHtml()
+  const tabBarCss = html.match(/\.tab-bar\s*\{[^}]*\}/)?.[0] ?? ''
+  const tabBtnCss = html.match(/\.tab-btn\s*\{[^}]*\}/)?.[0] ?? ''
+  const takeoverBoxCss = html.match(/\.takeover-box\s*\{[^}]*\}/)?.[0] ?? ''
+  assert.ok(tabBarCss.includes('overflow-y: hidden;'))
+  assert.ok(tabBarCss.includes('scrollbar-width: none;'))
+  assert.ok(html.includes('.tab-bar::-webkit-scrollbar'))
+  assert.ok(!tabBtnCss.includes('margin-bottom: -1px'))
+  assert.ok(takeoverBoxCss.includes('overflow-y: hidden;'))
+
+  await withTempDir(async dir => {
+    const paths = resolvePaths({ homeDir: join(dir, 'home') })
+    ensurePaths(paths)
+    const coordinator = new CoordinatorServer({
+      paths,
+      port: 0,
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      adapters: { 'agy-cli': new InMemoryExecutorAdapter() },
+    })
+    await coordinator.start()
+    try {
+      const hostClient = await openMcpClient(coordinator)
+      const panel = await mountPanel(coordinator, hostClient)
+      const basePayload = {
+        policy: coordinator.domain.getAutoRoutePolicy(),
+        pools: [{ poolKey: 'agy-cli', maxWorkers: 8, activeSlots: 0, queuedCount: 0, rateLimited: false, tokenUsage: null }],
+        tickets: [],
+        attentions: [],
+        routerSessions: [],
+        workspaces: [],
+      }
+      panel.deliver({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            ...basePayload,
+            outbox: [
+              { id: 'o-sent', status: 'sent', kind: 'reply', text: '已完成' },
+              { id: 'o-dropped', status: 'dropped', kind: 'notice', text: '已丢弃' },
+            ],
+          },
+        },
+      })
+      const outboxIdle = panel.root.byAttr('data-node', 'outbox')[0]!
+      assert.equal(outboxIdle.attrs['data-active'], 'false')
+
+      panel.deliver({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            ...basePayload,
+            outbox: [
+              { id: 'o-sent', status: 'sent', kind: 'reply', text: '已完成' },
+              { id: 'o-dropped', status: 'dropped', kind: 'notice', text: '已丢弃' },
+              { id: 'o-pending', status: 'pending', kind: 'notice', text: '待回投' },
+            ],
+          },
+        },
+      })
+      const outboxPending = panel.root.byAttr('data-node', 'outbox')[0]!
+      assert.equal(outboxPending.attrs['data-active'], 'true')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
