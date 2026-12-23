@@ -53,9 +53,19 @@ export function isPathInsideOrSame(childDir: string, parentDir: string): boolean
 }
 
 export function resolveSuperAgentHome(override?: string): string {
+  const officialHome = resolve(join(homedir(), '.local', 'state', 'super-agent'))
   const raw = override?.trim() || process.env.SUPER_AGENT_HOME?.trim()
+  const resolved = raw ? resolve(raw) : officialHome
+  if (process.env.SA_ISOLATED_TEST === '1' && resolved === officialHome) {
+    throw new Error('隔离测试禁止访问正式 SUPER_AGENT_HOME')
+  }
+  return resolved
+}
+
+export function resolveDefaultReleasesRoot(override?: string): string {
+  const raw = override?.trim() || process.env.SUPER_AGENT_RELEASES_DIR?.trim()
   if (raw) return resolve(raw)
-  return join(homedir(), '.local', 'state', 'super-agent')
+  return join(homedir(), '.local', 'share', 'super-agent')
 }
 
 const MAX_UNIX_SOCKET_BYTES = 80
@@ -513,11 +523,41 @@ export function saveWorkerSessionsFile(filePath: string, hostSessionIds: readonl
   })
 }
 
+export interface ReleaseMeta {
+  readonly gitSha: string
+  readonly fullSha?: string
+  readonly deployedAt?: string
+  readonly sourceRepoDir?: string
+  readonly releaseDir?: string
+}
+
+export function readReleaseMeta(releaseDir?: string): ReleaseMeta | null {
+  const cwd = releaseDir?.trim() || resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const metaPath = join(cwd, '.release-meta.json')
+  try {
+    if (!existsSync(metaPath)) return null
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as Record<string, unknown>
+    const gitSha = typeof parsed.gitSha === 'string' && parsed.gitSha.trim() ? parsed.gitSha.trim() : ''
+    if (!gitSha) return null
+    return {
+      gitSha,
+      ...(typeof parsed.fullSha === 'string' && parsed.fullSha.trim() ? { fullSha: parsed.fullSha.trim() } : {}),
+      ...(typeof parsed.deployedAt === 'string' && parsed.deployedAt.trim() ? { deployedAt: parsed.deployedAt.trim() } : {}),
+      ...(typeof parsed.sourceRepoDir === 'string' && parsed.sourceRepoDir.trim() ? { sourceRepoDir: parsed.sourceRepoDir.trim() } : {}),
+      ...(typeof parsed.releaseDir === 'string' && parsed.releaseDir.trim() ? { releaseDir: parsed.releaseDir.trim() } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
 export interface DaemonBuildInfo {
   readonly gitSha: string | null
   readonly startedAt: string
   readonly toolCount: number
   readonly toolNamesDigest: string
+  readonly releaseDir?: string | null
+  readonly sourceRepoDir?: string | null
 }
 
 export function resolveRepoGitSha(repoDir?: string): string | null {
@@ -529,10 +569,9 @@ export function resolveRepoGitSha(repoDir?: string): string | null {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 1500,
     }).trim()
-    return out || null
-  } catch {
-    return null
-  }
+    if (out) return out
+  } catch {}
+  return readReleaseMeta(cwd)?.gitSha ?? null
 }
 
 export function computeDaemonBuildInfo(
@@ -542,10 +581,15 @@ export function computeDaemonBuildInfo(
 ): DaemonBuildInfo {
   const sorted = [...toolNames].sort()
   const toolNamesDigest = createHash('sha256').update(sorted.join('\n')).digest('hex').slice(0, 12)
+  const meta = readReleaseMeta(repoDir)
+  const releaseDir = process.env.SUPER_AGENT_RELEASE_DIR?.trim() || meta?.releaseDir || null
+  const sourceRepoDir = process.env.SUPER_AGENT_SOURCE_REPO?.trim() || meta?.sourceRepoDir || null
   return {
     gitSha: resolveRepoGitSha(repoDir),
     startedAt,
     toolCount: sorted.length,
     toolNamesDigest,
+    releaseDir,
+    sourceRepoDir,
   }
 }

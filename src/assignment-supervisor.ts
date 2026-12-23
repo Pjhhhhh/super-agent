@@ -138,7 +138,13 @@ export class AssignmentSupervisor {
         if (this.stopped) return
         try {
           const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
-          if (updated && !this.stopped) this.onNotifyChange('worker.usage', updated)
+          if (updated && !this.stopped) {
+            this.onNotifyChange('worker.usage', updated)
+            if (updated.status === 'pause_requested') {
+              this.onDrainOutbox()
+              void this.scheduleControls().catch(() => {})
+            }
+          }
         } catch (error) {
           if (!this.stopped) throw error
         }

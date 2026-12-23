@@ -69,6 +69,8 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
   'routing',
   'guardrails',
   'archiveRetentionDays',
+  'outboxRetentionDays',
+  'routerSessionArchiveDays',
   'gitea',
   'verification',
   'diagnoseStalls',
@@ -411,11 +413,12 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
     : (DEFAULT_HOST_ROUTING_SETTINGS.routerHost ?? 'agy-cli')
 
   const rawGuardrails = asRecord(parsed.guardrails)
-  const maxExclusiveExec = typeof rawGuardrails?.maxExclusiveExec === 'number'
-    && Number.isSafeInteger(rawGuardrails.maxExclusiveExec)
-    && rawGuardrails.maxExclusiveExec > 0
-    ? rawGuardrails.maxExclusiveExec
-    : DEFAULT_HOST_ROUTING_SETTINGS.guardrails.maxExclusiveExec
+  const parsePositiveInt = (value: unknown, fallback: number | undefined): number | undefined =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback
+  const maxExclusiveExec = parsePositiveInt(rawGuardrails?.maxExclusiveExec, DEFAULT_HOST_ROUTING_SETTINGS.guardrails.maxExclusiveExec)!
+  const defaultBudgetTokens = parsePositiveInt(rawGuardrails?.defaultBudgetTokens, DEFAULT_HOST_ROUTING_SETTINGS.guardrails.defaultBudgetTokens)
+  const defaultMaxDurationMs = parsePositiveInt(rawGuardrails?.defaultMaxDurationMs, DEFAULT_HOST_ROUTING_SETTINGS.guardrails.defaultMaxDurationMs)
+  const defaultMaxSteps = parsePositiveInt(rawGuardrails?.defaultMaxSteps, DEFAULT_HOST_ROUTING_SETTINGS.guardrails.defaultMaxSteps)
 
   const rawGitea = asRecord(parsed.gitea)
   const giteaBaseUrl = typeof rawGitea?.baseUrl === 'string' && rawGitea.baseUrl.trim()
@@ -427,6 +430,18 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
     && parsed.archiveRetentionDays >= 0
     ? parsed.archiveRetentionDays
     : (DEFAULT_HOST_ROUTING_SETTINGS.archiveRetentionDays ?? 14)
+
+  const outboxRetentionDays = typeof parsed.outboxRetentionDays === 'number'
+    && Number.isSafeInteger(parsed.outboxRetentionDays)
+    && parsed.outboxRetentionDays >= 0
+    ? parsed.outboxRetentionDays
+    : (DEFAULT_HOST_ROUTING_SETTINGS.outboxRetentionDays ?? 7)
+
+  const routerSessionArchiveDays = typeof parsed.routerSessionArchiveDays === 'number'
+    && Number.isSafeInteger(parsed.routerSessionArchiveDays)
+    && parsed.routerSessionArchiveDays >= 0
+    ? parsed.routerSessionArchiveDays
+    : (DEFAULT_HOST_ROUTING_SETTINGS.routerSessionArchiveDays ?? 7)
 
   const rawSources = asRecord(parsed.sources)
   const sources = rawSources
@@ -495,8 +510,15 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
     defaultSurface,
     routerHost,
     routing: 'same-surface',
-    guardrails: { maxExclusiveExec },
+    guardrails: {
+      maxExclusiveExec,
+      ...(defaultBudgetTokens !== undefined ? { defaultBudgetTokens } : {}),
+      ...(defaultMaxDurationMs !== undefined ? { defaultMaxDurationMs } : {}),
+      ...(defaultMaxSteps !== undefined ? { defaultMaxSteps } : {}),
+    },
     archiveRetentionDays,
+    outboxRetentionDays,
+    routerSessionArchiveDays,
     ...(giteaBaseUrl !== undefined ? { gitea: { baseUrl: giteaBaseUrl } } : {}),
     verification,
     diagnoseStalls: parsed.diagnoseStalls === true,

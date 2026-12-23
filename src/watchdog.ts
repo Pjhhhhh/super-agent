@@ -654,6 +654,10 @@ export class Watchdog {
     const pendingDiagnoses: WatchdogDiagnosisRequest[] = []
     let inspectedCount = 0
 
+    const outboxRetentionMs = (this.domain.getSettings?.().outboxRetentionDays ?? 7) * 86_400_000
+    const routerArchiveMs = (this.domain.getSettings?.().routerSessionArchiveDays ?? 7) * 86_400_000
+    this.domain.store.expireStaleOutbox(outboxRetentionMs)
+    this.domain.store.archiveStaleRouterSessions(routerArchiveMs)
     const rows = this.domain.store.listTicketIndices()
     const alertMap = this.getAlertMap()
     let alertsChanged = false
@@ -760,6 +764,19 @@ export class Watchdog {
     for (let idx = 0; idx < candidates.length; idx++) {
       const detected = detections[idx]
       if (!detected) {
+        const { row, handle } = candidates[idx]!
+        if (!heartbeat.inWakeGrace && row.status === 'running' && row.stopTarget === null) {
+          const tripped = this.domain.checkAndTripHardBudget(row.id, handle.assignmentId, handle.generation)
+          if (tripped && tripped.status === 'pause_requested') {
+            const ad = this.adapters[handle.adapter]
+            if (ad) {
+              try { await ad.requestStop(toWorkerHandle(handle), tripped.waitReason ?? 'budget_exceeded') } catch {}
+              this.domain.confirmStopped(row.id, handle.assignmentId, handle.generation)
+            }
+            recovered.push(row.id)
+            continue
+          }
+        }
         if (!heartbeat.inWakeGrace && this.diagnose && this.semanticProbe) {
           const { row, handle } = candidates[idx]!
           if (row.status === 'running' && row.role !== 'watchdog') {

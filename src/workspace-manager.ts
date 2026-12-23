@@ -422,9 +422,8 @@ export class WorkspaceManager {
     if (isNoWorkspace(input.workspaceDir)) return false
     const inspection = this.inspectWorkspace(input.workspaceDir)
     if (!inspection.isGitRepo) return false
-    if (input.isolateWorktree === true) return true
-    if (input.isolateWorktree === false) return false
-    return input.accessMode === 'write'
+    if (input.accessMode === 'write') return true
+    return input.isolateWorktree === true
   }
 
   allocateWorktree(workspaceDir: string, options: AllocateWorktreeOptions): AllocatedWorktree {

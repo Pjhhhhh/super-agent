@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -7,6 +8,13 @@ import { extractLatestReportDraftFromTranscript } from '../../../../src/adapters
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../../../../src/contracts.ts'
 import { Domain } from '../../../../src/domain.ts'
 import { CoordinatorServer } from '../../../../src/http-mcp.ts'
+import { deployRelease } from '../../../../src/deploy.ts'
+import { generateLedgerReport } from '../../../../src/report.ts'
+import { runCanarySuite } from '../../../../src/canary.ts'
+import { isAgyVersionSupported, probeAgyHostCompatibility } from '../../../../src/host-version.ts'
+import { ensurePaths, readReleaseMeta, resolveSuperAgentHome } from '../../../../src/paths.ts'
+import { Watchdog } from '../../../../src/watchdog.ts'
+import { WorkspaceManager } from '../../../../src/workspace-manager.ts'
 import { InMemoryExecutorAdapter } from '../../../../verification/in-memory-adapter.ts'
 import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof } from '../../../../src/model-proof.ts'
 import { resolvePaths } from '../../../../src/paths.ts'
@@ -379,6 +387,314 @@ async function verify04PanelAndRouterSessions(): Promise<Record<string, unknown>
   return out
 }
 
+
+async function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-vf-')))
+  return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
+}
+
+async function verify05DeployAndRollback(): Promise<Record<string, unknown>> {
+  let out: Record<string, unknown> = {}
+  await withTempDir(async dir => {
+    const srcRepo = join(dir, 'src-repo')
+    mkdirSync(srcRepo, { recursive: true })
+    const git = (...args: string[]) => execFileSync('git', ['-C', srcRepo, ...args], { stdio: 'pipe', encoding: 'utf8' })
+    git('init', '-b', 'main')
+    writeFileSync(join(srcRepo, 'README.md'), 'rel-1\n', 'utf8')
+    git('add', 'README.md')
+    git('-c', 'user.email=t@e.i', '-c', 'user.name=T', 'commit', '-m', 'r1')
+    const sha1 = git('rev-parse', '--short', 'HEAD').trim()
+    const paths = resolvePaths({ homeDir: join(dir, 'sa-home') })
+    ensurePaths(paths)
+    const releasesRoot = join(dir, 'releases-root')
+    const plistDir = join(dir, 'plists')
+    let srv: CoordinatorServer | null = null
+    let port = 0
+    const startFor = async (gitSha: string | null) => {
+      if (srv) { await srv.stop(); srv = null }
+      srv = new CoordinatorServer({
+        paths, port: 0, gitShaOverride: gitSha ?? undefined,
+        watchdogIntervalMs: null, notificationsEnabled: false,
+        adapters: { memory: new InMemoryExecutorAdapter() },
+      })
+      port = await srv.start()
+    }
+    try {
+      const r1 = await deployRelease({
+        sourceRepoDir: srcRepo, releasesRoot, paths, plistDir,
+        skipChecks: true, skipInstall: true, healthTimeoutMs: 5000,
+        healthPort: () => port || null,
+        restartFn: async ctx => { await startFor(ctx.gitSha) },
+      })
+      rmSync(join(srcRepo, 'README.md'))
+      const releaseFileIntact = readFileSync(join(r1.currentLink, 'README.md'), 'utf8') === 'rel-1\n'
+      writeFileSync(join(srcRepo, 'README.md'), 'rel-2-bad\n', 'utf8')
+      git('add', 'README.md')
+      git('-c', 'user.email=t@e.i', '-c', 'user.name=T', 'commit', '-m', 'r2')
+      const r2 = await deployRelease({
+        sourceRepoDir: srcRepo, releasesRoot, paths, plistDir,
+        skipChecks: true, skipInstall: true, healthTimeoutMs: 600,
+        healthPort: () => port || null,
+        restartFn: async ctx => { await startFor(ctx.isRollback ? ctx.gitSha : 'bad-sha') },
+      })
+      const plistXml = readFileSync(join(plistDir, 'io.super-agent.coordinator.plist'), 'utf8')
+      assert.equal(r1.ok, true)
+      assert.equal(r1.gitSha, sha1)
+      assert.equal(releaseFileIntact, true)
+      assert.equal(r2.ok, false)
+      assert.equal(r2.rolledBack, true)
+      assert.equal(r2.activeReleaseDir, r1.releaseDir)
+      assert.ok(plistXml.includes('SUPER_AGENT_RELEASE_DIR'))
+      out = {
+        passed: true,
+        releaseMetaSha: readReleaseMeta(r1.releaseDir)?.gitSha ?? null,
+        releaseIsolatedFromDevDelete: releaseFileIntact,
+        badReleaseAutoRolledBack: r2.rolledBack,
+        activeReleaseMatchesR1: r2.activeReleaseDir === r1.releaseDir,
+        plistPointsToRelease: plistXml.includes(r1.releaseDir),
+      }
+    } finally {
+      if (srv) await srv.stop()
+    }
+  })
+  return out
+}
+
+async function verify06WriteIsolationAndReadonlyGuard(): Promise<Record<string, unknown>> {
+  let out: Record<string, unknown> = {}
+  await withTempDir(async dir => {
+    const initRepo = (p: string) => {
+      mkdirSync(p, { recursive: true })
+      const g = (...a: string[]) => execFileSync('git', ['-C', p, ...a], { stdio: 'pipe' })
+      g('init', '-b', 'main')
+      writeFileSync(join(p, 'README.md'), 'init\n', 'utf8')
+      g('add', 'README.md')
+      g('-c', 'user.email=t@e.i', '-c', 'user.name=T', 'commit', '-m', 'init')
+      return p
+    }
+    const targetRepo = initRepo(join(dir, 'target-repo'))
+    const selfRepo = initRepo(join(dir, 'self-repo'))
+    const paths = resolvePaths({ homeDir: join(dir, 'sa-home') })
+    ensurePaths(paths)
+    const domain = new Domain({ dbPath: paths.dbPath, workspaces: new WorkspaceManager({ paths }), selfRepoDirs: [selfRepo] })
+    const adapter = new InMemoryExecutorAdapter()
+    try {
+      let selfDirectDenied = false
+      try {
+        domain.submit({
+          opId: 'vs-06-self', workspace: selfRepo, message: 'bad',
+          channel: { surface: 'agy-app', clientSessionId: 'vs-06' },
+          tasks: [{ title: 'bad', instructions: 'edit', mode: 'write', role: 'worker', isolateWorktree: false }],
+        })
+      } catch { selfDirectDenied = true }
+      const [wt] = domain.submit({
+        opId: 'vs-06-wt', workspace: targetRepo, message: 'wt',
+        channel: { surface: 'agy-app', clientSessionId: 'vs-06' },
+        tasks: [{ title: 'wt', instructions: 'edit', mode: 'write', role: 'worker', isolateWorktree: false }],
+      })
+      await domain.dispatchLaunches({ memory: adapter })
+      const wtHandle = domain.store.getWorkerHandle(domain.get(wt!.id)!.assignmentId!)!
+      adapter.markExited(wtHandle.assignmentId)
+      const wtDone = await domain.verifyAndComplete(wt!.id, {
+        assignmentId: wtHandle.assignmentId, generation: wtHandle.generation, requirementsVersion: 1, summary: 'ok', accepted: true,
+      }, { memory: adapter })
+
+      const [ro] = domain.submit({
+        opId: 'vs-06-ro', workspace: targetRepo, message: 'ro',
+        channel: { surface: 'agy-app', clientSessionId: 'vs-06' },
+        tasks: [{ title: 'ro', instructions: 'read', mode: 'live_read', role: 'worker' }],
+      })
+      await domain.dispatchLaunches({ memory: adapter })
+      const roHandle = domain.store.getWorkerHandle(domain.get(ro!.id)!.assignmentId!)!
+      writeFileSync(join(targetRepo, 'mutated.txt'), 'dirty\n', 'utf8')
+      adapter.markExited(roHandle.assignmentId)
+      const roRes = await domain.verifyAndComplete(ro!.id, {
+        assignmentId: roHandle.assignmentId, generation: roHandle.generation, requirementsVersion: 1, summary: 'ok', accepted: true,
+      }, { memory: adapter })
+
+      assert.equal(selfDirectDenied, true)
+      assert.ok(wtHandle.workspaceDir.includes('/worktrees/'))
+      assert.equal(wtDone.status, 'completed')
+      assert.equal(roRes.status, 'needs_reconcile')
+      out = {
+        passed: true,
+        selfRepoDirectWriteDenied: selfDirectDenied,
+        forcedWorktreeIsolation: wtHandle.workspaceDir.includes('/worktrees/'),
+        readonlyMainMutationStatus: roRes.status,
+      }
+    } finally {
+      domain.close()
+    }
+  })
+  return out
+}
+
+async function verify07ReadonlyUnconfirmedAndBudgetBreaker(): Promise<Record<string, unknown>> {
+  let out: Record<string, unknown> = {}
+  await withTempDir(async dir => {
+    const repo = join(dir, 'repo')
+    mkdirSync(repo, { recursive: true })
+    let nowMs = Date.parse('2026-12-23T00:00:00.000Z')
+    const clock = () => new Date(nowMs).toISOString()
+    const domain = new Domain({
+      dbPath: join(dir, 'state.sqlite'),
+      clock, clockMs: () => nowMs,
+      settings: {
+        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        guardrails: { ...DEFAULT_HOST_ROUTING_SETTINGS.guardrails, defaultBudgetTokens: 1000, defaultMaxDurationMs: 5000, defaultMaxSteps: 2 },
+      },
+    })
+    const unconfAdapter = {
+      adapter: 'agy-cli' as const,
+      async startAssignment(ctx: any) {
+        return {
+          adapter: 'agy-cli' as const, assignmentId: ctx.assignmentId, generation: ctx.generation,
+          hostSessionId: 's-vs07', hostTurnId: 't-vs07', pgid: 1,
+          requestedModel: 'gemini-helium-low', confirmedModel: 'gemini-flash-worker-agy',
+          modelConfirmed: false, modelUnconfirmed: true, modelEvidenceSource: 'acp_config_options' as const,
+        }
+      },
+      async deliverInput(_h: any, b: any) { return { attemptId: b[0]?.attemptId ?? 'a', accepted: true, hostTurnId: 't' } },
+      async requestStop() {},
+      async confirmQuiescence() { return { quiescent: true, unknown: false, reason: 'done' } },
+      verifyRuntimeModelEvidence: () => ({
+        ok: false, mismatch: false, unconfirmed: true, hasRuntimeRecords: true,
+        confirmedModel: 'gemini-flash-worker-agy', evidenceSource: 'agy_transcript' as const,
+        evidenceAt: clock(), runtimeVerified: false, reason: 'model_unconfirmed: alias only',
+      }),
+    }
+    const mem = new InMemoryExecutorAdapter()
+    const wd = new Watchdog({ domain, adapters: { memory: mem }, clock, clockMs: () => nowMs })
+    try {
+      const [ro] = domain.submit({
+        opId: 'vs-07-ro', workspace: repo, message: 'ro',
+        channel: { surface: 'agy-app', clientSessionId: 'vs-07' },
+        tasks: [{ title: 'ro', instructions: 'analyze', mode: 'live_read', role: 'worker', model: 'gemini-helium-low', modelLocked: true }],
+      })
+      await domain.dispatchLaunches({ 'agy-cli': unconfAdapter })
+      const roL = domain.get(ro!.id)!
+      const roDone = await domain.verifyAndComplete(ro!.id, {
+        assignmentId: roL.assignmentId!, generation: roL.generation, requirementsVersion: 1, summary: 'VS07完整结论', accepted: true,
+      }, { 'agy-cli': unconfAdapter })
+      const roOutbox = domain.store.listOutbox().find(o => o.text.includes('[模型未证实]') && o.text.includes('VS07完整结论'))
+
+      const [tok] = domain.submit({
+        opId: 'vs-07-tok', workspace: repo, message: 'tok',
+        channel: { surface: 'agy-app', clientSessionId: 'vs-07' },
+        tasks: [{ title: 'tok', instructions: 'work', mode: 'live_read', role: 'worker' }],
+      })
+      await domain.dispatchLaunches({ memory: mem })
+      const tokL = domain.get(tok!.id)!
+      const tripped = domain.recordTokenUsage(tokL.assignmentId!, tokL.generation, { inputTokens: 1500, cachedInputTokens: 0, outputTokens: 100, totalTokens: 1600 })
+      await wd.inspectOnce()
+      await domain.dispatchStops({ memory: mem })
+      const tokFinal = domain.get(tok!.id)!
+
+      assert.equal(roDone.status, 'completed')
+      assert.equal(roDone.modelProof, 'unconfirmed')
+      assert.ok(roOutbox)
+      assert.equal(tripped?.status, 'pause_requested')
+      assert.equal(tokFinal.status, 'paused')
+      out = {
+        passed: true,
+        readonlyUnconfirmedStatus: roDone.status,
+        readonlyUnconfirmedLabelInOutbox: Boolean(roOutbox),
+        budgetTrippedStatus: tripped?.status ?? null,
+        budgetFinalStatus: tokFinal.status,
+      }
+    } finally {
+      domain.close()
+    }
+  })
+  return out
+}
+
+async function verify08RealMetricsCanaryAndHygiene(): Promise<Record<string, unknown>> {
+  let out: Record<string, unknown> = {}
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'vs-08-home')
+    const paths = resolvePaths({ homeDir })
+    const adapter = new InMemoryExecutorAdapter()
+    const server = new CoordinatorServer({
+      paths, port: 0, watchdogIntervalMs: null, notificationsEnabled: false, adapters: { memory: adapter },
+    })
+    await server.start()
+    try {
+      const done = new Set<string>()
+      const pump = setInterval(() => {
+        void (async () => {
+          await server.runDispatchTick()
+          for (const t of server.domain.list({ all: true })) {
+            if (t.status === 'running' && t.assignmentId && !done.has(t.id) && !t.title.includes('control')) {
+              done.add(t.id)
+              adapter.markExited(t.assignmentId)
+              await server.domain.verifyAndComplete(t.id, {
+                assignmentId: t.assignmentId, generation: t.generation, requirementsVersion: 1, summary: 'ok', accepted: true,
+              }, { memory: adapter })
+            }
+          }
+        })()
+      }, 25)
+      let canaryOk = false
+      try {
+        const canary = await runCanarySuite({
+          homeDir, surface: 'agy-cli', sandboxRoot: dir, timeoutMs: 10000, pollIntervalMs: 25,
+          caller: {
+            async callTool(toolName, args, surface, sessionId, workspace) {
+              if (toolName === 'sa_submit') {
+                const tasks = args.tasks as Array<{ title: string; instructions: string; mode: 'live_read' | 'write'; role: 'worker' }>
+                const submitted = server.domain.submit({
+                  opId: `vs08-${Date.now()}-${Math.random()}`, workspace, message: String(args.message ?? ''),
+                  channel: { surface, clientSessionId: sessionId }, tasks,
+                })
+                return { ticketIds: submitted.map(x => x.id), tickets: submitted }
+              }
+              if (toolName === 'sa_status') return { tickets: server.domain.list({ workspace, surface, includeArchived: true }) }
+              if (toolName === 'sa_control') {
+                const action = String(args.action) as 'pause' | 'cancel' | 'resume'
+                return server.domain.control({ opId: `${action}-${Date.now()}`, id: String(args.id), action }) as unknown as Record<string, unknown>
+              }
+              throw new Error(`unexpected ${toolName}`)
+            },
+          },
+        })
+        canaryOk = canary.ok
+      } finally {
+        clearInterval(pump)
+      }
+      const report = generateLedgerReport({ dbPath: paths.dbPath, since: '24h' })
+      const compatOk = isAgyVersionSupported('1.6.3') && !isAgyVersionSupported('1.8.0') && probeAgyHostCompatibility({ versionOverride: '1.8.0' }).degradationMode === 'passthrough'
+      let isolatedGuardActive = false
+      const prevIso = process.env.SA_ISOLATED_TEST
+      const prevHome = process.env.SUPER_AGENT_HOME
+      try {
+        process.env.SA_ISOLATED_TEST = '1'
+        delete process.env.SUPER_AGENT_HOME
+        resolveSuperAgentHome()
+      } catch { isolatedGuardActive = true } finally {
+        if (prevIso === undefined) delete process.env.SA_ISOLATED_TEST; else process.env.SA_ISOLATED_TEST = prevIso
+        if (prevHome === undefined) delete process.env.SUPER_AGENT_HOME; else process.env.SUPER_AGENT_HOME = prevHome
+      }
+      assert.equal(canaryOk, true)
+      assert.equal(report.mainDirWrites, 0)
+      assert.equal(compatOk, true)
+      assert.equal(isolatedGuardActive, true)
+      out = {
+        passed: true,
+        canaryOk,
+        reportTotalTickets: report.window.totalTickets,
+        reportMainDirWrites: report.mainDirWrites,
+        reportReadinessStatus: report.readinessGate.status,
+        hostCompatGuardOk: compatOk,
+        isolatedGuardActive,
+      }
+    } finally {
+      await server.stop()
+    }
+  })
+  return out
+}
+
 const { feature, evidenceDir } = parseFlags(process.argv.slice(2))
 mkdirSync(evidenceDir, { recursive: true })
 const map: Record<string, () => Promise<Record<string, unknown>>> = {
@@ -386,6 +702,10 @@ const map: Record<string, () => Promise<Record<string, unknown>>> = {
   '02-report-draft-and-recovery': verify02ReportDraftAndRecovery,
   '03-approval-and-fast-path': verify03ApprovalAndFastPath,
   '04-panel-and-router-sessions': verify04PanelAndRouterSessions,
+  '05-deploy-and-rollback': verify05DeployAndRollback,
+  '06-write-isolation-and-readonly-guard': verify06WriteIsolationAndReadonlyGuard,
+  '07-readonly-unconfirmed-and-budget-breaker': verify07ReadonlyUnconfirmedAndBudgetBreaker,
+  '08-real-metrics-canary-and-hygiene': verify08RealMetricsCanaryAndHygiene,
 }
 const selected = feature === 'all' ? Object.keys(map) : [feature]
 const summary: Record<string, unknown> = {}

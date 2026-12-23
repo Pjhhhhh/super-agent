@@ -15,6 +15,8 @@ import type { Store, TicketIndexRow } from './store.ts'
 export interface TicketSchedulingMeta {
   readonly priority: number
   readonly budgetTokens?: number | null
+  readonly maxDurationMs?: number | null
+  readonly maxSteps?: number | null
   readonly complexity?: 'simple' | 'standard' | 'complex' | null
   readonly specifiedModel?: string | null
   readonly specifiedProvider?: string | null
@@ -143,6 +145,8 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
   return {
     priority: normalizePriority(raw?.priority),
     budgetTokens: typeof raw?.budgetTokens === 'number' && Number.isFinite(raw.budgetTokens) ? Math.trunc(raw.budgetTokens) : null,
+    maxDurationMs: typeof raw?.maxDurationMs === 'number' && Number.isFinite(raw.maxDurationMs) ? Math.trunc(raw.maxDurationMs) : null,
+    maxSteps: typeof raw?.maxSteps === 'number' && Number.isFinite(raw.maxSteps) ? Math.trunc(raw.maxSteps) : null,
     complexity: raw?.complexity === 'simple' || raw?.complexity === 'standard' || raw?.complexity === 'complex'
       ? raw.complexity : null,
     specifiedModel: parseOptionalText(raw?.specifiedModel),
@@ -172,6 +176,8 @@ export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<Tic
   store.saveDoc('ticket_meta', ticketId, {
     priority: meta.priority !== undefined ? normalizePriority(meta.priority) : current.priority,
     budgetTokens: meta.budgetTokens !== undefined ? meta.budgetTokens : current.budgetTokens,
+    maxDurationMs: meta.maxDurationMs !== undefined ? meta.maxDurationMs : current.maxDurationMs,
+    maxSteps: meta.maxSteps !== undefined ? meta.maxSteps : current.maxSteps,
     complexity: meta.complexity !== undefined ? meta.complexity : current.complexity,
     specifiedModel: meta.specifiedModel !== undefined ? meta.specifiedModel : current.specifiedModel,
     specifiedProvider: meta.specifiedProvider !== undefined ? meta.specifiedProvider : current.specifiedProvider,

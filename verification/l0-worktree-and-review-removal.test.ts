@@ -130,8 +130,10 @@ test('L0-1: 同仓普通只读与默认写工单无需审核参数即可并发�
   })
 })
 
-test('L0-2: 显式 isolateWorktree=false 遇同仓读租约占用时排队且释放后在原目录启动', async () => {
-  await withIsolatedServer(async (server, adapter, repoDir, homeDir) => {
+test('L0-2: 非 Git 目录写单遇读租约占用时排队且释放后在原目录启动', async () => {
+  await withIsolatedServer(async (server, adapter, _repoDir, homeDir) => {
+    const repoDir = join(homeDir, 'plain-dir')
+    mkdirSync(repoDir, { recursive: true })
     const [readTicket] = server.domain.submit({
       opId: 'l0-read-holder',
       workspace: repoDir,
