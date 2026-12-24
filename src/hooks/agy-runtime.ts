@@ -167,7 +167,10 @@ export function readHookInjectedState(homeDir: string, sessionId: string): HookI
     const repeatCount = typeof raw.repeatCount === 'number' && Number.isSafeInteger(raw.repeatCount) && raw.repeatCount >= 0
       ? raw.repeatCount
       : 0
-    return { handledTriggerIds, lastInjectedQueued, repeatCount }
+    const pendingForegroundContext = typeof raw.pendingForegroundContext === 'string' && raw.pendingForegroundContext.trim()
+      ? raw.pendingForegroundContext.slice(0, 2000)
+      : null
+    return { handledTriggerIds, lastInjectedQueued, repeatCount, pendingForegroundContext }
   } catch {
     return { handledTriggerIds: [], lastInjectedQueued: null, repeatCount: 0 }
   }
@@ -184,6 +187,9 @@ export function writeHookInjectedState(homeDir: string, sessionId: string, state
       handledTriggerIds,
       lastInjectedQueued: state.lastInjectedQueued ?? null,
       repeatCount: Number.isSafeInteger(state.repeatCount) && state.repeatCount >= 0 ? state.repeatCount : 0,
+      pendingForegroundContext: typeof state.pendingForegroundContext === 'string' && state.pendingForegroundContext.trim()
+        ? state.pendingForegroundContext.slice(0, 2000)
+        : null,
       updatedAt: new Date().toISOString(),
     })
   } catch {}
@@ -390,7 +396,8 @@ export function inspectTranscriptUserTail(transcriptPath: string | undefined): T
         }
       }
       if (contentRaw.includes('<ADDITIONAL_METADATA>')) {
-        for (const m of contentRaw.matchAll(/(?:file:\/\/)?(\/[^\s"'<>]+\.(?:png|jpe?g|webp|gif|pdf|txt|md|csv|json))/gi)) {
+        const cleanedMeta = contentRaw.replace(/<SKILL>[\s\S]*?<\/SKILL>/gi, ' ')
+        for (const m of cleanedMeta.matchAll(/(?:file:\/\/)?(\/[^\s"'<>]+\.(?:png|jpe?g|webp|gif|pdf|txt|md|csv|json))/gi)) {
           if (m[1]) pushCandidate(m[1])
         }
       }

@@ -658,7 +658,7 @@ export function buildResidentRouterPrompt(input: {
     '服务端已通过单轮请求信封锁死当前窗口身份与工作目录，调用工具时无需也禁止试图切换到其他窗口或目录。',
     `临时目录与安全清理规范：临时产物放 ${hostTmpDir}，隔离目录为 ${hostQuarantineDir}；派单涉及临时文件时要求 Worker 完工前关闭临时进程并安全清理本工单新建产物（严禁递归永久删除；失败或待排障现场保留）。`,
     `删除授权与凭据隔离：既有文件、历史数据与备份默认保护；若用户明确指名删除特定目标则在该范围内直接执行（优先移入废纸篓或 ${hostQuarantineDir}），无需重复发起 sa_worker_attention 反问；严格遵守 admin/ 与 backups/ 隔离，严禁读取或泄露管理凭证。`,
-    '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。向用户汇报进展或结果时一律使用任务标题概括，不要以 T-编号 开头暴露内部编号。',
+    '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。向用户汇报进展、接单或结果时一律使用任务标题概括，禁止在面向用户的回复中暴露内部 T-编号。',
     '完整保留用户约束：用户指定的每一个 /skill、模型、推理档位、工具与交付限制必须原样写入 sa_submit / sa_follow 的 instructions，严禁擅自删减。',
     '建单分流约束：纯问答、原设计求证或方案未拍板的探索性讨论直接回答，或仅建轻量的 mode="live_read" 只读调研单；明确改法或用户已明确交办具体开发、修改任务（含要求开始前先确认方案的任务）时立即调用 sa_submit 创建后台工单并将确认要求写入 instructions，严禁 Router 在已明确交办时只反问不建单。',
     '多意图与原子停止约束：若用户输入同时包含多意图，同一回合内按顺序调用对应工具（例如 sa_resolve_attention + sa_follow，或 sa_control + sa_status，按工作目标语义识别目标，无需编号）；当用户同时表达拒绝当前审批并停止/取消任务（或停止全部 Worker）时，直接对目标工单调用 sa_control(action="cancel")（服务端会自动撤回待决审批并停机），严禁先调用 sa_resolve_attention(allow=false) 唤醒 Worker。',
@@ -1225,7 +1225,7 @@ export class ResidentRouter {
           return {
             kind: 'thread_direct',
             ticketId: id,
-            reply: `已通过 Fast Path 直通将补充指令送达工单 ${id}。`,
+            reply: `已通过 Fast Path 直通将补充指令送达${domain.get(id)?.title ? `「${domain.get(id)?.title}」` : id}。`,
           }
         }
         return null
@@ -1269,7 +1269,7 @@ export class ResidentRouter {
           kind: 'attention_reply',
           ticketId: resolved.id,
           attentionId: att.id,
-          reply: `已答复 ${att.id} 并推进工单 ${resolved.id}。`,
+          reply: `已答复并推进${domain.get(resolved.id)?.title ? `「${domain.get(resolved.id)?.title}」` : resolved.id}。`,
         }
       } catch (error) {
         return {

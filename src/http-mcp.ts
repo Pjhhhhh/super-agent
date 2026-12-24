@@ -1379,20 +1379,24 @@ export class CoordinatorServer {
   }
 
   private notifyTerminalDesktop(view: TicketView): void {
-    if (view.status !== 'completed' && view.status !== 'failed' && view.status !== 'needs_reconcile') return
+    const isAutoPaused = view.status === 'paused'
+      && Boolean(view.waitReason && /^(?:\[Watchdog|\[预算熔断)/.test(view.waitReason))
+    if (!isAutoPaused && view.status !== 'completed' && view.status !== 'failed' && view.status !== 'needs_reconcile') return
     if (view.status === 'completed') {
       if (view.role === 'watchdog' || view.role === 'router') return
       if (view.parentTicketId && view.role === 'reviewer') return
     }
     const dedupeKey = `terminal:${view.id}:${view.status}:${view.assignmentId ?? ''}:${view.generation}:${view.refs.report ?? ''}`
-    const headline = view.status === 'completed'
-      ? 'Super Agent 工作已完成'
-      : view.status === 'failed'
-        ? 'Super Agent 工作失败需关注'
-        : 'Super Agent 工作需人工核对'
+    const headline = isAutoPaused
+      ? 'Super Agent 工作已自动暂停'
+      : view.status === 'completed'
+        ? 'Super Agent 工作已完成'
+        : view.status === 'failed'
+          ? 'Super Agent 工作失败需关注'
+          : 'Super Agent 工作需人工核对'
     const subtitle = truncateText(view.title || view.id, 60)
-    const fallback = view.status === 'completed' ? '已完成验收' : view.status === 'failed' ? '执行失败' : '需要人工核对'
-    const body = sanitizeCompactSummary(view.summary ?? view.waitReason ?? fallback, 120) || fallback
+    const fallback = isAutoPaused ? '已自动暂停并保留现场' : view.status === 'completed' ? '已完成验收' : view.status === 'failed' ? '执行失败' : '需要人工核对'
+    const body = sanitizeCompactSummary(isAutoPaused ? (view.waitReason ?? fallback) : (view.summary ?? view.waitReason ?? fallback), 120) || fallback
     this.notifyOnce(dedupeKey, headline, subtitle, body)
   }
 
@@ -3352,6 +3356,7 @@ export class CoordinatorServer {
           allowedTicketIds: heldIdsByWorkspace.get(ws) ?? new Set<string>(),
           requireOwnedTicket: ws !== workspace,
           titleByTicketId,
+          untruncated: 'inline_only',
         },
       )
       deliveredOutbox.push(...batch)

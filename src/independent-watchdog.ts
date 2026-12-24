@@ -68,6 +68,7 @@ interface Observation {
   rateLimited: number
   version: number
   workerVersion: number | null
+  waitReason?: string | null
   waitingChildren?: number
 }
 
@@ -78,7 +79,13 @@ function explain(row: Observation, ageMs: number | null, repeated: boolean, inWa
       ? { signal: 'rate_limited', reason: '上次启动遇到 429，工单已退回队列' }
       : { signal: 'queued', reason: '等待调度，请核对依赖、运行槽与工作区租约' }
     case 'needs_reconcile': return { signal: 'needs_reconcile', reason: '执行状态待核对，请先确认原执行和现场' }
-    case 'paused': return { signal: 'paused', reason: '工单已暂停' }
+    case 'paused': {
+      const waitReason = typeof row.waitReason === 'string' ? row.waitReason.trim() : ''
+      if (waitReason && /^(?:\[Watchdog|\[预算熔断)/.test(waitReason)) {
+        return { signal: 'paused', reason: waitReason }
+      }
+      return { signal: 'paused', reason: '工单已暂停' }
+    }
     case 'completed':
     case 'cancelled':
     case 'failed': return { signal: 'ended', reason: '工单已结束' }
@@ -147,6 +154,7 @@ function readSnapshot(
       SELECT t.id AS ticketId, t.active_assignment_id AS assignmentId, t.active_generation AS generation,
         t.status, t.updated_at AS updatedAt, t.checkpoint_at AS checkpointAt, h.started_at AS startedAt,
         t.requirements_version AS version, h.requirements_version AS workerVersion,
+        t.wait_reason AS waitReason,
         t.wait_reason LIKE '宿主限流退避:%' AS rateLimited,
         EXISTS (SELECT 1 FROM sa_aggregate p WHERE p.kind='parent_join' AND p.id=t.id) AS waitingChildren
       FROM sa_ticket_index t
@@ -315,7 +323,7 @@ export class IndependentWatchdog {
     const recommendation =
       entry.signal === 'repeated' ? 'switch_model' :
       entry.signal === 'requirements_changed' ? 'replan' :
-      entry.signal === 'stalled' || entry.signal === 'needs_reconcile' ? 'request_reconcile' :
+      entry.signal === 'stalled' || entry.signal === 'needs_reconcile' || (entry.signal === 'paused' && entry.reason !== '工单已暂停') ? 'request_reconcile' :
       entry.signal === 'waiting' ? 'notify_user' : 'continue_observe'
     return {
       ticketId: entry.ticketId,

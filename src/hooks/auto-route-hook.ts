@@ -154,7 +154,7 @@ async function runHook(): Promise<Record<string, unknown>> {
     }
   }
 
-  const recordAgyTerminated = (): void => {
+  const recordAgyTerminated = (pendingContext?: string | null): void => {
     if (host !== 'agy' || event !== 'PreInvocation' || !isPromptTurn || !sessionId || !agyBaseTriggerId) return
     const prevIds = agyInjectedState?.handledTriggerIds ?? []
     const nextIds = queuedTriggerOverride
@@ -166,12 +166,22 @@ async function runHook(): Promise<Record<string, unknown>> {
         ? { expectedUserCount: (agyTailInfo?.userCount ?? 0) + 1, text: queuedUserMessage }
         : null,
       repeatCount: 0,
+      pendingForegroundContext: pendingContext ?? agyInjectedState?.pendingForegroundContext ?? null,
     })
   }
 
   const finishTurn = (text: string, finishOpts: { persistInjected?: boolean } = {}): Record<string, unknown> => {
-    if (finishOpts.persistInjected !== false) recordAgyTerminated()
+    if (finishOpts.persistInjected !== false) recordAgyTerminated(surface === 'agy-app' ? text : null)
     return formatTurnTerminationOutput(host, surface, text, queuedUserMessage)
+  }
+
+  const consumePendingForegroundContext = (): string => {
+    if (host !== 'agy' || surface !== 'agy-app' || !isPromptTurn || !sessionId) return ''
+    const state = agyInjectedState ?? readHookInjectedState(homeDir, sessionId)
+    const pending = state.pendingForegroundContext?.trim() ?? ''
+    if (!pending) return ''
+    writeHookInjectedState(homeDir, sessionId, { ...state, pendingForegroundContext: null })
+    return `[Super Agent 最近后台回执上下文（仅供参考，非新指令）]\n${pending}`
   }
 
   const slashMatch = /^\/sa(?:\s+(on|off|status|passthrough|auto-route)(?:\s+(agy-app|agy-cli|codex-cli|inherit))?)?$/i.exec(effectivePromptText)
@@ -181,12 +191,14 @@ async function runHook(): Promise<Record<string, unknown>> {
 
   const directMatch = isPromptTurn ? effectivePromptText.match(/^\/direct(?:\s+([\s\S]*))?$/i) : null
   if (directMatch) {
+    const pendingCtx = consumePendingForegroundContext()
     if (sessionId) {
       grantDirectTurn(homeDir, sessionId)
       clearHookInjectedState(homeDir, sessionId)
     }
+    const baseCtx = '[Super Agent Direct Turn] 本回合已通过 /direct 授权直通执行（免除 Auto-Route Gate 只读拦截，不派发 Worker，仅本回合有效）。请直接完成用户请求，不要调用 sa_submit。'
     return formatHostOutput(host, event, {
-      context: '[Super Agent Direct Turn] 本回合已通过 /direct 授权直通执行（免除 Auto-Route Gate 只读拦截，不派发 Worker，仅本回合有效）。请直接完成用户请求，不要调用 sa_submit。',
+      context: pendingCtx ? `${baseCtx}\n\n${pendingCtx}` : baseCtx,
     })
   }
   if (isPromptTurn && sessionId) {
@@ -346,7 +358,8 @@ async function runHook(): Promise<Record<string, unknown>> {
   }
 
   if (effectiveMode !== 'auto-route') {
-    return formatHostOutput(host, event, {})
+    const pendingCtx = consumePendingForegroundContext()
+    return formatHostOutput(host, event, pendingCtx ? { context: pendingCtx } : {})
   }
 
   const daemon = readLiveDaemon(homeDir)

@@ -10,6 +10,7 @@ import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings, type WorkerHan
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { RECOMMENDED_AGY_TASK_MODELS, resolvePoolRoleModel } from '../src/model-router.ts'
+import { IndependentWatchdog } from '../src/independent-watchdog.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { buildResidentRouterPrompt } from '../src/resident-router.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
@@ -212,7 +213,7 @@ rl.on('line', line => {
 })
 `, 'utf8')
     chmodSync(mockAgy, 0o755)
-    const adapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400 })
+    const adapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400, useSeatbelt: true })
     try {
       const handle: WorkerHandle = {
         adapter: 'agy-cli',
@@ -427,5 +428,163 @@ test('audit P1-3/P2-1/P2-2: settings 校验并继承 agy-app、taskModels 继承
     })
     assert.ok(prompt.includes('sa_follow({id, text, mode?})'))
     assert.equal(prompt.includes('sa_follow({id, message})'), false)
+  })
+})
+
+const T51_FIXTURE_PATH = resolve(import.meta.dirname, 'fixtures', 'agy-t51-chrome-exit0-watchdog.jsonl')
+
+test('T-51 真样本: exit_code=0 读取失败报告不计致命环境错误，错误签名聚焦真实报错且不包含 Created At 乱码', async () => {
+  await withTempRoot(async root => {
+    const rawLines = readFileSync(T51_FIXTURE_PATH, 'utf8').trim().split('\n')
+    const partialPath = join(root, 't51-up-to-103.jsonl')
+    writeFileSync(partialPath, `${rawLines.slice(0, 4).join('\n')}\n`, 'utf8')
+    const partial = inspectTranscriptForAnomalies(partialPath)
+    assert.equal(partial.fatalEnvErrors.length, 1)
+
+    const full = inspectTranscriptForAnomalies(T51_FIXTURE_PATH)
+    assert.equal(full.fatalEnvErrors.length, 2)
+    assert.doesNotMatch(full.fatalEnvErrors[0]!, /Created At:/i)
+    assert.match(full.fatalEnvErrors[0]!, /Operation not permitted|Failed to create socket directory/i)
+
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    const brainDir = join(paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
+    const sessDir = join(brainDir, 't51-partial', '.system_generated', 'logs')
+    mkdirSync(sessDir, { recursive: true })
+    writeFileSync(join(sessDir, 'transcript.jsonl'), `${rawLines.slice(0, 4).join('\n')}\n`, 'utf8')
+    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false } })
+    try {
+      const ws = join(root, 'repo')
+      mkdirSync(ws, { recursive: true })
+      const [ticket] = domain.submit({
+        opId: 't51-partial-op',
+        workspace: ws,
+        channel: { surface: 'agy-cli', clientSessionId: 't51-s1' },
+        message: '更新文档与架构图',
+        tasks: [{ title: '更新文档与架构图', instructions: '运行 archify', mode: 'write', role: 'worker', isolateWorktree: false }],
+      })
+      const plan = domain.beginLaunch(ticket!.id)!
+      const adapter = new InMemoryExecutorAdapter()
+      const handle = await adapter.startAssignment(plan.ctx, plan.roleModel)
+      domain.confirmLaunch({
+        ticketId: ticket!.id,
+        assignmentId: plan.ctx.assignmentId,
+        generation: plan.ctx.generation,
+        launchAttemptId: plan.ctx.launchAttemptId,
+        handle: { ...handle, adapter: 'agy-cli', hostSessionId: 't51-partial' },
+      })
+      const row = domain.store.getTicketIndex(ticket!.id)!
+      const h = domain.store.getWorkerHandle(plan.ctx.assignmentId)!
+      const suspect = detectWatchdogAnomaly({ store: domain.store, paths, hardTimeoutMs: 30 * 60 * 1000, brainDirs: [brainDir] }, row, h, Date.now())
+      assert.equal(suspect, null)
+    } finally {
+      domain.close()
+    }
+  })
+})
+
+test('Codex rollout: Exit code 0 读源码字面量不误判致命环境错误，custom_tool_call apply_patch 计入写工具', async () => {
+  await withTempRoot(async root => {
+    const file = join(root, 'codex-rollout.jsonl')
+    const lines = [
+      JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: '{"cmd":"sed -n 1,80p src/watchdog-anomaly.ts"}' } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: 'Exit code: 0\nOutput:\nconst FATAL = /failed to create PTY|operation not permitted/i\n' } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch' } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', output: JSON.stringify({ metadata: { exit_code: 0 }, output: 'operation not permitted' }) } }),
+    ]
+    writeFileSync(file, `${lines.join('\n')}\n`, 'utf8')
+    const inspection = inspectTranscriptForAnomalies(file)
+    assert.equal(inspection.fatalEnvErrors.length, 0)
+    assert.equal(inspection.writeToolCount, 1)
+  })
+})
+
+test('confirmStopped 保留自动暂停与预算熔断原因并向 IndependentWatchdog 与桌面通知透出，人工暂停清零', async () => {
+  await withTempRoot(async root => {
+    const prevDisableNotif = process.env.SA_DISABLE_NOTIFICATIONS
+    delete process.env.SA_DISABLE_NOTIFICATIONS
+    const ws = join(root, 'repo')
+    mkdirSync(ws, { recursive: true })
+    assert.equal(spawnSync('git', ['-C', ws, 'init', '-b', 'main']).status, 0)
+    writeFileSync(join(ws, 'README.md'), 'init\n', 'utf8')
+    spawnSync('git', ['-C', ws, 'add', 'README.md'])
+    spawnSync('git', ['-C', ws, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'])
+    writeFileSync(join(ws, 'README.md'), 'dirty\n', 'utf8')
+
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    const brainDir = join(paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
+    const fatalDir = join(brainDir, 'auto-pause-sess', '.system_generated', 'logs')
+    mkdirSync(fatalDir, { recursive: true })
+    copyFileSync(T51_FIXTURE_PATH, join(fatalDir, 'transcript.jsonl'))
+
+    const adapter = new InMemoryExecutorAdapter()
+    const notifications: Array<{ title: string; subtitle: string; message: string }> = []
+    const coord = new CoordinatorServer({
+      paths,
+      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false },
+      adapters: { memory: adapter, 'agy-cli': adapter },
+      watchdogIntervalMs: null,
+      notificationsEnabled: true,
+      desktopNotifier: ev => notifications.push(ev),
+    })
+    await coord.start()
+    try {
+      const [autoTicket] = coord.domain.submit({
+        opId: 'auto-pause-reason',
+        workspace: ws,
+        channel: { surface: 'agy-cli', clientSessionId: 'ap-s1' },
+        message: '自动暂停保留原因',
+        tasks: [{ title: '自动暂停保留原因任务', instructions: '运行', mode: 'write', role: 'worker', isolateWorktree: false }],
+      })
+      const plan = coord.domain.beginLaunch(autoTicket!.id)!
+      const handle = await adapter.startAssignment(plan.ctx, plan.roleModel)
+      coord.domain.confirmLaunch({
+        ticketId: autoTicket!.id,
+        assignmentId: plan.ctx.assignmentId,
+        generation: plan.ctx.generation,
+        launchAttemptId: plan.ctx.launchAttemptId,
+        handle: { ...handle, adapter: 'agy-cli', hostSessionId: 'auto-pause-sess' },
+      })
+      await coord.runWatchdogTick()
+      await coord.domain.dispatchStops({ memory: adapter, 'agy-cli': adapter })
+      const paused = coord.domain.get(autoTicket!.id)!
+      assert.equal(paused.status, 'paused')
+      assert.match(paused.waitReason ?? '', /\[Watchdog 异常自动暂停\]/)
+      assert.match(paused.waitReason ?? '', /未提交改动/)
+      assert.equal(notifications.length >= 1, true)
+      assert.match(notifications[0]!.title, /自动暂停/)
+
+      const indep = new IndependentWatchdog(paths, { timeoutMs: 200 })
+      const explained = await indep.explainTicket(autoTicket!.id)
+      assert.equal(explained.status, 'paused')
+      assert.match(explained.reason, /\[Watchdog 异常自动暂停\]/)
+      assert.equal(explained.recommendation, 'request_reconcile')
+
+      const [manualTicket] = coord.domain.submit({
+        opId: 'manual-pause-clear',
+        workspace: ws,
+        channel: { surface: 'agy-cli', clientSessionId: 'mp-s1' },
+        message: '人工暂停对照',
+        tasks: [{ title: '人工暂停对照任务', instructions: '运行', mode: 'live_read', role: 'worker' }],
+      })
+      const mPlan = coord.domain.beginLaunch(manualTicket!.id)!
+      const mHandle = await adapter.startAssignment(mPlan.ctx, mPlan.roleModel)
+      coord.domain.confirmLaunch({
+        ticketId: manualTicket!.id,
+        assignmentId: mPlan.ctx.assignmentId,
+        generation: mPlan.ctx.generation,
+        launchAttemptId: mPlan.ctx.launchAttemptId,
+        handle: mHandle,
+      })
+      const countBeforeManual = notifications.length
+      coord.domain.control({ opId: 'mp-ctrl', id: manualTicket!.id, action: 'pause' })
+      await coord.domain.dispatchStops({ memory: adapter, 'agy-cli': adapter })
+      assert.equal(coord.domain.get(manualTicket!.id)?.status, 'paused')
+      assert.equal(coord.domain.get(manualTicket!.id)?.waitReason, null)
+      assert.equal(notifications.length, countBeforeManual)
+    } finally {
+      await coord.stop()
+      if (prevDisableNotif !== undefined) process.env.SA_DISABLE_NOTIFICATIONS = prevDisableNotif
+      else delete process.env.SA_DISABLE_NOTIFICATIONS
+    }
   })
 })

@@ -1867,7 +1867,6 @@ const PANEL_SCRIPT = String.raw`
     const box = h('div', { className: 'attention', 'data-attention-id': item.id },
       h('div', { className: 'row' },
         h('strong', { text: attentionTitle || item.ticketId }),
-        attentionTitle ? h('span', { className: 'badge muted', 'data-role': 'ticket-id', text: item.ticketId }) : null,
         h('span', { className: 'badge', 'data-status': 'waiting', text: attentionKindLabel(item, isAmbiguous) })),
       h('div', { className: 'spotlight-prompt', text: stripMachinePrefix(item.prompt) }));
     box.append(buildAttentionActions(item, isAmbiguous, busy));
@@ -1906,7 +1905,6 @@ const PANEL_SCRIPT = String.raw`
         h('div', { className: 'row between' },
           h('div', { className: 'row' },
             h('strong', { text: attentionTitle || item.ticketId }),
-            attentionTitle ? h('span', { className: 'badge muted', text: item.ticketId }) : null,
             h('span', { className: 'badge', 'data-status': 'waiting', text: attentionKindLabel(item, isAmbiguous) }))),
         h('div', { className: 'spotlight-prompt', text: stripMachinePrefix(item.prompt) }),
         buildAttentionActions(item, isAmbiguous, busy));
@@ -1959,8 +1957,7 @@ const PANEL_SCRIPT = String.raw`
         h('strong', { className: 'ticket-title', text: ticket.title || ticket.id }),
         h('span', { className: 'badge', 'data-role': 'status', 'data-status': ticket.status, text: formatTicketStatusLabel(ticket.status) }),
         h('span', { className: 'badge', text: ticket.surface }),
-        workspaceBadge),
-      h('span', { className: 'badge muted', 'data-role': 'ticket-id', text: ticket.id }));
+        workspaceBadge));
 
     const box = h('div', { className: 'ticket', 'data-ticket-id': ticket.id, 'data-ticket-status': ticket.status }, head);
     if (ticket.refs && ticket.refs.event) {

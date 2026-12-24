@@ -758,7 +758,7 @@ export class Watchdog {
             },
             kind: 'notice',
             ticketId: row.id,
-            text: `[Watchdog 恢复更新] ${row.id} 已恢复至 ${row.status}，原异常已解除。`,
+            text: `[Watchdog 恢复更新] ${row.title ? `「${row.title}」` : row.id} 已恢复至 ${row.status}，原异常已解除。`,
           }, true)
           delete alertMap[row.id]
           alertsChanged = true
@@ -913,7 +913,7 @@ export class Watchdog {
               },
               kind: 'notice',
               ticketId: row.id,
-              text: `[Watchdog 安全自动恢复 (${nextCount}/${this.maxSafeRecoveries})] ${row.id} 异常 ${detected.anomaly}: ${detected.reason}，原执行已静默，已安全重新入队等待第 ${handle.generation + 1} 代执行`,
+              text: `[Watchdog 安全自动恢复 (${nextCount}/${this.maxSafeRecoveries})] ${latestRow.title ? `「${latestRow.title}」` : row.id} 异常 ${detected.anomaly}: ${detected.reason}，原执行已静默，已安全重新入队等待第 ${handle.generation + 1} 代执行`,
             }, true)
           },
         })
@@ -961,7 +961,7 @@ export class Watchdog {
               },
               kind: 'notice',
               ticketId: row.id,
-              text: `[Watchdog 安全恢复已达上限 (${prevAuto}/${this.maxSafeRecoveries})] ${row.id} 异常 ${detected.anomaly}: ${detected.reason}，请人工核查现场后通过 reconcile 或 sa_control 重试或取消`,
+              text: `[Watchdog 安全恢复已达上限 (${prevAuto}/${this.maxSafeRecoveries})] ${latestRow.title ? `「${latestRow.title}」` : row.id} 异常 ${detected.anomaly}: ${detected.reason}，请人工核查现场后通过 reconcile 或 sa_control 重试或取消`,
             }, true)
           }
           alerts[row.id] = {
