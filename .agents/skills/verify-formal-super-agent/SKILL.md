@@ -13,10 +13,10 @@ description: "Exhaustive property-based invariant checks for Super Agent's highe
 
 ## Coverage & Sync Record
 
-- `sync_commit`: `3e9c308`（合入本 PR 后随下次复核推进）
+- `sync_commit`: `8131f5e`
 - 覆盖文件与函数：
   - `src/model-proof.ts`：`evaluateAgyRuntimeEvidence`、`evaluateCompletionModelProof`
-  - `src/domain.ts`：`needsReconcile`
+  - `src/domain.ts`：`needsReconcile`、`checkAndTripHardBudget`、`tripAnomalyPause`、`dispatchStops`
   - `src/workspace-guard.ts`：`classifyApprovalOptionIntent`
   - `src/resident-router.ts`：`ResidentRouter.handleTurn`、`buildResidentRouterPrompt`
 
@@ -31,6 +31,6 @@ node --import tsx .agents/skills/verify-formal-super-agent/scripts/check-invaria
 ## Bounds & Scope
 
 - 不变量 1 覆盖 `modelLocked ∈ {true, false}` × `executor ∈ {gemini-helium-high, gemini-helium-low}` × T-36 真实双模型与具体执行模型转录矩阵。
-- 不变量 2 覆盖 `handle.status ∈ {launching, running, waiting, stopped, failed}` × `confirmedQuiescent ∈ {false, true}` × 干净基线写工作树。
+- 不变量 2 覆盖 `handle.status ∈ {launching, running, waiting, stopped, failed}` × `confirmedQuiescent ∈ {false, true}` × 干净基线写工作树，以及 `checkAndTripHardBudget` / `tripAnomalyPause` → `dispatchStops` × `quiescent ∈ {false, true}` 的停机与写租约静默守卫。
 - 不变量 3 覆盖 12 条肯定/否定/疑问/引用语料与 `foregroundRevision ∈ {0, 1, 2}`。
 - 不覆盖外部真实 AGY/Codex 远端服务行为、跨进程崩溃与网络分叉；改动上述覆盖文件后必须重新运行本检查，并用 `maintain-formal-verification-skill` 推进 `sync_commit`。

@@ -123,6 +123,80 @@ async function checkWriteLeaseQuiescenceInvariant(): Promise<number> {
         }
       }
     }
+    for (const trigger of ['hard_budget', 'anomaly_pause'] as const) {
+      for (const quiescent of [false, true]) {
+        cases += 1
+        const caseDir = join(dir, `${trigger}-${quiescent}`)
+        const repoDir = join(caseDir, 'repo')
+        mkdirSync(repoDir, { recursive: true })
+        writeFileSync(join(repoDir, 'a.txt'), 'init\n')
+        execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+        execFileSync('git', ['config', 'user.email', 't@local'], { cwd: repoDir, stdio: 'ignore' })
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: repoDir, stdio: 'ignore' })
+        execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' })
+        execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
+        const paths = resolvePaths({ homeDir: join(caseDir, 'home') })
+        ensurePaths(paths)
+        const domain = new Domain({
+          dbPath: paths.dbPath,
+          workspaces: new WorkspaceManager({ paths }),
+          settings: {
+            ...DEFAULT_HOST_ROUTING_SETTINGS,
+            ...(trigger === 'hard_budget'
+              ? { guardrails: { ...DEFAULT_HOST_ROUTING_SETTINGS.guardrails, defaultBudgetTokens: 100 } }
+              : {}),
+          },
+        })
+        try {
+          const adapter = new InMemoryExecutorAdapter()
+          const [ticket] = domain.submit({
+            opId: `inv2-${trigger}-${cases}`,
+            workspace: repoDir,
+            message: 'stop lease invariant',
+            channel: { surface: 'agy-cli', clientSessionId: 'inv2-stop-win' },
+            tasks: [{ title: 'w', instructions: 'run', mode: 'write', role: 'worker', targetPool: 'agy-cli', gitDeliveryMode: 'local_only' }],
+          })
+          await domain.dispatchLaunches({ 'agy-cli': adapter })
+          const launched = domain.get(ticket!.id)!
+          const assignmentId = launched.assignmentId!
+          const tripped = trigger === 'hard_budget'
+            ? domain.recordTokenUsage(assignmentId, launched.generation, {
+                totalTokens: 500,
+                inputTokens: 400,
+                cachedInputTokens: 0,
+                cacheWriteInputTokens: 0,
+                outputTokens: 100,
+                reasoningOutputTokens: 0,
+                source: 'agy-cli',
+                updatedAt: new Date().toISOString(),
+              })
+            : domain.tripAnomalyPause(launched.id, assignmentId, launched.generation, {
+                kind: 'fatal_env_error',
+                reason: 'probe',
+                fingerprint: 'fp-formal',
+              })
+          if (tripped?.status !== 'pause_requested') {
+            throw new Error(`Invariant 2 setup failed: trigger=${trigger} expected pause_requested got ${tripped?.status}`)
+          }
+          if (quiescent) {
+            adapter.markExited(assignmentId)
+          } else {
+            adapter.setQuiescence(assignmentId, { quiescent: false, remainingPids: [99999] })
+          }
+          await domain.dispatchStops({ memory: adapter })
+          const after = domain.get(launched.id)!
+          const stillHeld = domain.store.listLeases().some(l => l.ticketId === launched.id)
+          if (!quiescent && (after.status !== 'needs_reconcile' || !stillHeld)) {
+            throw new Error(`Invariant 2 violated: trigger=${trigger} quiescent=false got status=${after.status} leaseHeld=${stillHeld}`)
+          }
+          if (quiescent && (after.status !== 'paused' || stillHeld)) {
+            throw new Error(`Invariant 2 violated: trigger=${trigger} quiescent=true got status=${after.status} leaseHeld=${stillHeld}`)
+          }
+        } finally {
+          domain.close()
+        }
+      }
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
