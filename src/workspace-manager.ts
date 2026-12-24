@@ -232,19 +232,53 @@ function extractStderrText(stderr: Buffer | string | undefined): string {
 }
 
 function parsePorcelainStatus(stdout: string): { readonly dirty: boolean; readonly files: readonly string[]; readonly conflicts: readonly string[] } {
-  const lines = stdout
-    .split('\n')
-    .map(line => line.replace(/\r$/, ''))
-    .filter(line => line.length > 0)
-  const conflicts: string[] = []
-  for (const line of lines) {
-    const code = line.slice(0, 2)
-    if (CONFLICT_PORCELAIN_CODES.has(code)) conflicts.push(line)
+  const lines = stdout.split('\n').map(line => line.replace(/\r$/, '')).filter(line => line.length > 0)
+  const conflicts = lines.filter(line => CONFLICT_PORCELAIN_CODES.has(line.slice(0, 2)))
+  return { dirty: lines.length > 0, files: lines, conflicts }
+}
+
+function parsePorcelainPath(line: string): { readonly code: string; readonly path: string } {
+  const code = line.slice(0, 2)
+  let path = line.slice(3).trim()
+  if (path.length >= 2 && path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1)
+  return { code, path: path.replace(/\/+$/, '') }
+}
+
+function isManagedWorktreeNodeModulesSymlink(workspaceDir: string, mainTopLevelDir?: string): boolean {
+  const nmPath = join(workspaceDir, 'node_modules')
+  try {
+    if (!lstatSync(nmPath).isSymbolicLink()) return false
+    let mainDir = mainTopLevelDir
+    if (!mainDir) {
+      const lines = execFileSync('git', ['-C', workspaceDir, 'rev-parse', '--git-common-dir', '--git-dir'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2_000 }).split('\n').map(l => l.trim()).filter(Boolean)
+      if (lines.length < 2) return false
+      const commonDir = normalizeExistingOrResolved(resolve(workspaceDir, lines[0]!))
+      const gitDir = normalizeExistingOrResolved(resolve(workspaceDir, lines[1]!))
+      if (gitDir === commonDir || basename(commonDir) !== '.git') return false
+      mainDir = dirname(commonDir)
+    }
+    return realpathSync(nmPath) === realpathSync(join(mainDir, 'node_modules'))
+  } catch {
+    return false
   }
-  return {
-    dirty: lines.length > 0,
-    files: lines,
-    conflicts,
+}
+
+function filterManagedPorcelainFiles(workspaceDir: string, files: readonly string[], mainTopLevelDir?: string): string[] {
+  if (!files.some(f => parsePorcelainPath(f).path === 'node_modules')) return [...files]
+  if (!isManagedWorktreeNodeModulesSymlink(workspaceDir, mainTopLevelDir)) return [...files]
+  return files.filter(line => {
+    const parsed = parsePorcelainPath(line)
+    return !((parsed.code === '??' || parsed.code === '!!') && parsed.path === 'node_modules')
+  })
+}
+
+export function countUserDirtyWorktreeFiles(workspaceDir: string): number {
+  if (!workspaceDir || isNoWorkspace(workspaceDir) || !existsSync(workspaceDir)) return 0
+  try {
+    const out = execFileSync('git', ['-C', workspaceDir, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2_000 })
+    return filterManagedPorcelainFiles(workspaceDir, parsePorcelainStatus(out).files).length
+  } catch {
+    return 0
   }
 }
 
@@ -553,43 +587,25 @@ export class WorkspaceManager {
       }
     }
 
-    const status = parsePorcelainStatus(statusProbe.stdout)
+    const rawStatus = parsePorcelainStatus(statusProbe.stdout)
+    const mainTop = inspection.isLinkedWorktree && basename(inspection.repoCommonDir) === '.git' ? dirname(inspection.repoCommonDir) : undefined
+    const filteredFiles = filterManagedPorcelainFiles(normalizedPath, rawStatus.files, mainTop)
+    const status = { dirty: filteredFiles.length > 0, files: filteredFiles, conflicts: rawStatus.conflicts }
     const outcome = options.outcome ?? 'completed'
     if (outcome === 'needs_reconcile' || outcome === 'failed') {
-      return {
-        removed: false,
-        preserved: true,
-        dirty: status.dirty,
-        reason: `工单处于 ${outcome} 状态，保留 worktree 现场供核对`,
-        worktreePath: normalizedPath,
-        ...(inspection.isGitRepo ? { repoCommonDir: inspection.repoCommonDir } : {}),
-      }
+      return { removed: false, preserved: true, dirty: status.dirty, reason: `工单处于 ${outcome} 状态，保留 worktree 现场供核对`, worktreePath: normalizedPath, ...(inspection.isGitRepo ? { repoCommonDir: inspection.repoCommonDir } : {}) }
     }
-
     if (status.dirty) {
-      return {
-        removed: false,
-        preserved: true,
-        dirty: true,
-        reason: `worktree 存在 ${status.files.length} 项未提交或未跟踪改动，保留现场避免丢失数据`,
-        worktreePath: normalizedPath,
-        ...(inspection.isGitRepo ? { repoCommonDir: inspection.repoCommonDir } : {}),
-      }
+      return { removed: false, preserved: true, dirty: true, reason: `worktree 存在 ${status.files.length} 项未提交或未跟踪改动，保留现场避免丢失数据`, worktreePath: normalizedPath, ...(inspection.isGitRepo ? { repoCommonDir: inspection.repoCommonDir } : {}) }
     }
-
     if (!inspection.isGitRepo) {
-      return {
-        removed: false,
-        preserved: true,
-        dirty: false,
-        reason: '目录非有效 Git worktree，拒绝自动删除',
-        worktreePath: normalizedPath,
-      }
+      return { removed: false, preserved: true, dirty: false, reason: '目录非有效 Git worktree，拒绝自动删除', worktreePath: normalizedPath }
     }
-
     const branchProbe = this.tryExecGit(['-C', normalizedPath, 'symbolic-ref', '--short', '-q', 'HEAD'])
     const detectedBranch = options.branchName ?? (branchProbe.ok ? branchProbe.stdout.trim() : undefined)
-
+    if (mainTop && isManagedWorktreeNodeModulesSymlink(normalizedPath, mainTop)) {
+      try { unlinkSync(join(normalizedPath, 'node_modules')) } catch {}
+    }
     const removeResult = this.tryExecGit(['--git-dir', inspection.repoCommonDir, 'worktree', 'remove', normalizedPath])
     if (!removeResult.ok) {
       return {
@@ -770,31 +786,20 @@ export class WorkspaceManager {
         repoCommonDir: expectedRepoCommonDir,
       }
     }
-    const status = parsePorcelainStatus(statusProbe.stdout)
-    if (status.dirty) {
-      return {
-        removed: false,
-        preserved: true,
-        dirty: true,
-        reason: `worktree 存在 ${status.files.length} 项未提交、未跟踪或被忽略文件，已保留现场`,
-        worktreePath: normalizedPath,
-        repoCommonDir: expectedRepoCommonDir,
-      }
+    const rawStatus = parsePorcelainStatus(statusProbe.stdout)
+    const mainTop = basename(expectedRepoCommonDir) === '.git' ? dirname(expectedRepoCommonDir) : undefined
+    const filteredFiles = filterManagedPorcelainFiles(normalizedPath, rawStatus.files, mainTop)
+    if (filteredFiles.length > 0) {
+      return { removed: false, preserved: true, dirty: true, reason: `worktree 存在 ${filteredFiles.length} 项未提交、未跟踪或被忽略文件，已保留现场`, worktreePath: normalizedPath, repoCommonDir: expectedRepoCommonDir }
     }
-
     const headProbe = this.tryExecGit(['-C', normalizedPath, 'rev-parse', '--verify', 'HEAD^{commit}'])
     const headCommit = headProbe.ok ? headProbe.stdout.trim() : ''
     if (!headProbe.ok || headCommit !== baseCommit) {
-      return {
-        removed: false,
-        preserved: true,
-        dirty: false,
-        reason: `worktree 当前 HEAD（${headCommit || 'unknown'}）与基线提交（${baseCommit}）不一致，存在新提交或基线变化，已保留现场`,
-        worktreePath: normalizedPath,
-        repoCommonDir: expectedRepoCommonDir,
-      }
+      return { removed: false, preserved: true, dirty: false, reason: `worktree 当前 HEAD（${headCommit || 'unknown'}）与基线提交（${baseCommit}）不一致，存在新提交或基线变化，已保留现场`, worktreePath: normalizedPath, repoCommonDir: expectedRepoCommonDir }
     }
-
+    if (mainTop && isManagedWorktreeNodeModulesSymlink(normalizedPath, mainTop)) {
+      try { unlinkSync(join(normalizedPath, 'node_modules')) } catch {}
+    }
     const removeResult = this.tryExecGit(['--git-dir', expectedRepoCommonDir, 'worktree', 'remove', normalizedPath])
     if (!removeResult.ok) {
       return {
@@ -845,11 +850,10 @@ export class WorkspaceManager {
   }
 
   inspectWorktreeStatus(workspaceDir: string): { readonly dirty: boolean; readonly files: readonly string[]; readonly conflicts: readonly string[] } {
-    if (isNoWorkspace(workspaceDir)) {
-      return { dirty: false, files: [], conflicts: [] }
-    }
-    const output = this.execGit(['-C', workspaceDir, 'status', '--porcelain', '--untracked-files=all'])
-    return parsePorcelainStatus(output)
+    if (isNoWorkspace(workspaceDir)) return { dirty: false, files: [], conflicts: [] }
+    const raw = parsePorcelainStatus(this.execGit(['-C', workspaceDir, 'status', '--porcelain', '--untracked-files=all']))
+    const files = filterManagedPorcelainFiles(workspaceDir, raw.files)
+    return { dirty: files.length > 0, files, conflicts: raw.conflicts }
   }
 
   diffFilesBetween(workspaceDir: string, baseCommit: string, headCommit: string): readonly string[] {

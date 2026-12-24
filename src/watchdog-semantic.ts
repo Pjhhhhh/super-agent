@@ -271,6 +271,7 @@ export function buildSemanticDiagnosisPrompt(pack: SemanticEvidencePack): string
     '你是 Super Agent 独立只读 Watchdog 语义诊断器。',
     '不要调用任何工具，不要修改任何文件。',
     '请仅基于以下证据包判断工单是否在正常推进、原地打转、偏离目标或已停滞，并只输出一个合法 JSON 对象（不要输出多余解释）：',
+    '多文件仓库排查或审计阶段在 0 报错且持续阅读不同文件时属于正常推进（on_track），仅当存在重复错误、重复读取同一范围或长时间无新工具动作时才判 looping/stalled。',
     '{"verdict":"on_track|looping|drifting|stalled","confidence":"low|medium|high","evidence":"简洁中文依据","suggestedAction":"none|follow_up|pause|cancel","userMessage":"给用户的一句话中文建议"}',
     'userMessage 必须直接用任务概括指代，禁止输出内部工单编号（如 T-37）。',
     '证据包：',

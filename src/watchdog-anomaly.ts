@@ -9,6 +9,7 @@ import type { SuperAgentPaths } from './paths.ts'
 import { normalizeErrorSignature } from './receipt-format.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 import type { WatchdogAnomalyKind, WatchdogReconcileEntry } from './watchdog.ts'
+import { countUserDirtyWorktreeFiles } from './workspace-manager.ts'
 
 export { normalizeErrorSignature }
 
@@ -23,6 +24,7 @@ export interface TranscriptAnomalyInspection {
   readonly maxSingleFileReads: number
   readonly topRepeatedReadFile: string | null
   readonly tokenTotal: number
+  readonly nonCachedTokenTotal: number
 }
 
 export interface WatchdogAnomalySuspect {
@@ -181,21 +183,6 @@ export function resolveTranscriptPathForHandle(
   return null
 }
 
-function readGitDiffStatSafe(workspaceDir: string): string {
-  if (!workspaceDir || workspaceDir === 'sa:no-workspace' || !existsSync(workspaceDir)) return ''
-  try {
-    const out = execFileSync('git', ['diff', '--stat'], {
-      cwd: workspaceDir,
-      encoding: 'utf8',
-      timeout: 2_000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
-    return truncateText(out, 600)
-  } catch {
-    return ''
-  }
-}
-
 export function extractTranscriptStepInfo(row: Record<string, unknown>): {
   readonly isStep: boolean
   readonly summary: string | null
@@ -204,6 +191,7 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
   readonly writeToolCount: number
   readonly readTargets: readonly { readonly file: string; readonly sig: string }[]
   readonly tokens: number
+  readonly nonCachedTokens: number
 } {
   const rowType = typeof row.type === 'string' ? row.type : ''
   const upperType = rowType.toUpperCase()
@@ -211,6 +199,7 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
   const cached = typeof row.cache_read_tokens === 'number' && Number.isFinite(row.cache_read_tokens) ? Math.max(0, row.cache_read_tokens) : 0
   const output = typeof row.output_tokens === 'number' && Number.isFinite(row.output_tokens) ? Math.max(0, row.output_tokens) : 0
   const agyTokens = rawInput + cached + output
+  const agyNonCached = rawInput + output
 
   if (upperType === 'PLANNER_RESPONSE') {
     const toolCalls = Array.isArray(row.tool_calls) ? row.tool_calls : []
@@ -236,7 +225,7 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
     const toolName = names.length > 0 ? names.slice(0, 3).join(',') : (typeof row.tool_name === 'string' ? row.tool_name : '')
     const content = typeof row.content === 'string' ? row.content : ''
     const label = toolName ? `planner:${toolName}` : `planner:${truncateText(content || 'step', 100)}`
-    return { isStep: true, summary: truncateText(label, MAX_STEP_CHARS), errorText: null, fatalEnv: false, writeToolCount, readTargets, tokens: agyTokens }
+    return { isStep: true, summary: truncateText(label, MAX_STEP_CHARS), errorText: null, fatalEnv: false, writeToolCount, readTargets, tokens: agyTokens, nonCachedTokens: agyNonCached }
   }
 
   if (upperType === 'TOOL_RESULT' || upperType === 'ERROR_MESSAGE' || upperType === 'GENERIC') {
@@ -268,33 +257,35 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
       writeToolCount: 0,
       readTargets: [],
       tokens: agyTokens,
+      nonCachedTokens: agyNonCached,
     }
   }
 
   if (rowType === 'event_msg') {
     const payload = asRecord(row.payload)
-    if (!payload) return { isStep: false, summary: null, errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: 0 }
+    if (!payload) return { isStep: false, summary: null, errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: 0, nonCachedTokens: 0 }
     if (payload.type === 'token_count') {
       const info = asRecord(payload.info)
       const total = asRecord(info?.total_token_usage)
       const totIn = typeof total?.input_tokens === 'number' && Number.isFinite(total.input_tokens) ? Math.max(0, total.input_tokens) : 0
+      const totCached = typeof total?.cached_input_tokens === 'number' && Number.isFinite(total.cached_input_tokens) ? Math.max(0, total.cached_input_tokens) : 0
       const totOut = typeof total?.output_tokens === 'number' && Number.isFinite(total.output_tokens) ? Math.max(0, total.output_tokens) : 0
-      return { isStep: false, summary: null, errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: totIn + totOut }
+      return { isStep: false, summary: null, errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: totIn + totOut, nonCachedTokens: Math.max(0, totIn - totCached) + totOut }
     }
     if (payload.type === 'agent_message') {
       const msg = typeof payload.message === 'string' ? payload.message : ''
-      return { isStep: true, summary: truncateText(`agent:${msg}`, MAX_STEP_CHARS), errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: 0 }
+      return { isStep: true, summary: truncateText(`agent:${msg}`, MAX_STEP_CHARS), errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: 0, nonCachedTokens: 0 }
     }
   }
 
   if (rowType === 'response_item') {
     const payload = asRecord(row.payload)
-    if (!payload) return { isStep: false, summary: null, errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: 0 }
+    if (!payload) return { isStep: false, summary: null, errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: 0, nonCachedTokens: 0 }
     const pType = typeof payload.type === 'string' ? payload.type : ''
     if (pType === 'function_call' || pType === 'custom_tool_call') {
       const name = typeof payload.name === 'string' ? payload.name : 'tool'
       const writeToolCount = WRITE_TOOLS.has(name) ? 1 : 0
-      return { isStep: true, summary: truncateText(`call:${name}`, MAX_STEP_CHARS), errorText: null, fatalEnv: false, writeToolCount, readTargets: [], tokens: 0 }
+      return { isStep: true, summary: truncateText(`call:${name}`, MAX_STEP_CHARS), errorText: null, fatalEnv: false, writeToolCount, readTargets: [], tokens: 0, nonCachedTokens: 0 }
     }
     if (pType === 'function_call_output' || pType === 'custom_tool_call_output') {
       const out = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '')
@@ -313,17 +304,18 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
         writeToolCount: 0,
         readTargets: [],
         tokens: 0,
+        nonCachedTokens: 0,
       }
     }
   }
 
-  return { isStep: false, summary: null, errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: agyTokens }
+  return { isStep: false, summary: null, errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: agyTokens, nonCachedTokens: agyNonCached }
 }
 
 export function inspectTranscriptForAnomalies(transcriptPath: string | null): TranscriptAnomalyInspection {
   const empty: TranscriptAnomalyInspection = {
     stepCount: 0, writeToolCount: 0, recentSteps: [], repeatedErrors: [], fatalEnvErrors: [],
-    maxRepeatedReadSig: 0, topRepeatedReadSig: null, maxSingleFileReads: 0, topRepeatedReadFile: null, tokenTotal: 0,
+    maxRepeatedReadSig: 0, topRepeatedReadSig: null, maxSingleFileReads: 0, topRepeatedReadFile: null, tokenTotal: 0, nonCachedTokenTotal: 0,
   }
   if (!transcriptPath || !existsSync(transcriptPath)) return empty
   let raw = ''
@@ -335,7 +327,9 @@ export function inspectTranscriptForAnomalies(transcriptPath: string | null): Tr
   let stepCount = 0
   let writeToolCount = 0
   let tokenTotal = 0
+  let nonCachedTokenTotal = 0
   let maxCodexTotal = 0
+  let maxCodexNonCached = 0
   const recentSteps: string[] = []
   const errorCounts = new Map<string, number>()
   const fatalEnvErrors: string[] = []
@@ -362,8 +356,10 @@ export function inspectTranscriptForAnomalies(transcriptPath: string | null): Tr
     }
     if (row.type === 'event_msg') {
       if (item.tokens > maxCodexTotal) maxCodexTotal = item.tokens
+      if (item.nonCachedTokens > maxCodexNonCached) maxCodexNonCached = item.nonCachedTokens
     } else {
       tokenTotal += item.tokens
+      nonCachedTokenTotal += item.nonCachedTokens
     }
     if (item.summary) {
       recentSteps.push(item.summary)
@@ -412,6 +408,7 @@ export function inspectTranscriptForAnomalies(transcriptPath: string | null): Tr
     maxSingleFileReads,
     topRepeatedReadFile,
     tokenTotal: Math.max(tokenTotal, maxCodexTotal),
+    nonCachedTokenTotal: Math.max(nonCachedTokenTotal, maxCodexNonCached),
   }
 }
 
@@ -490,18 +487,25 @@ export function detectWatchdogAnomaly(
   }
 
   const tokenObserved = Math.max(inspection.tokenTotal, handle.tokenUsage?.totalTokens ?? 0)
+  const handleNonCached = handle.tokenUsage
+    ? Math.max(0, handle.tokenUsage.inputTokens - handle.tokenUsage.cachedInputTokens) + handle.tokenUsage.outputTokens
+    : 0
+  const nonCachedObserved = Math.max(inspection.nonCachedTokenTotal, handleNonCached)
   if (
     row.accessMode === 'write'
-    && inspection.stepCount >= 18
-    && tokenObserved >= 1_500_000
+    && inspection.stepCount >= 30
+    && (nonCachedObserved >= 500_000 || tokenObserved >= 4_000_000)
     && inspection.writeToolCount === 0
-    && checkpointAgeMs >= 180_000
-    && readGitDiffStatSafe(handle.workspaceDir || row.workspaceDir) === ''
+    && checkpointAgeMs >= 300_000
+    && countUserDirtyWorktreeFiles(handle.workspaceDir || row.workspaceDir) === 0
   ) {
+    const autoStop = options.hasDiagnoseHook === false && (
+      maxRepeatedError >= 2 || inspection.maxRepeatedReadSig >= 3 || (inspection.stepCount >= 40 && checkpointAgeMs >= 600_000)
+    )
     return {
       kind: 'read_loop_spin',
-      reason: `写工单推理 ${inspection.stepCount} 步、消耗 ${tokenObserved} Token 且超过 ${Math.round(checkpointAgeMs / 1000)}s 零编辑零检查点`,
-      autoStop: true,
+      reason: `写工单推理 ${inspection.stepCount} 步、非缓存消耗 ${nonCachedObserved} Token（总 ${tokenObserved}）且超过 ${Math.round(checkpointAgeMs / 1000)}s 零编辑零检查点`,
+      autoStop,
     }
   }
 
@@ -557,13 +561,8 @@ export async function handleAutoStopSuspect(input: {
   const handle = input.domain.store.getWorkerHandle(input.assignmentId)
   if (row?.accessMode === 'write') {
     const dir = handle?.workspaceDir || row.workspaceDir
-    if (dir && dir !== 'sa:no-workspace' && existsSync(dir)) {
-      try {
-        const count = execFileSync('git', ['status', '--porcelain'], { cwd: dir, encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'] })
-          .split(/\r?\n/).filter(l => l.trim().length > 0).length
-        if (count > 0) reason = `${reason}（工作树已保留 ${count} 处未提交改动）`
-      } catch {}
-    }
+    const count = countUserDirtyWorktreeFiles(dir)
+    if (count > 0) reason = `${reason}（工作树已保留 ${count} 处未提交改动）`
   }
   const paused = input.domain.tripAnomalyPause(input.ticketId, input.assignmentId, input.generation, {
     kind: input.kind,

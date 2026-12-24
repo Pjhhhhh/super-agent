@@ -186,7 +186,24 @@ test('AGY Turbo 默认参数、提示词解除禁令及 sandboxedTurbo 结构护
       workerTokenPath: fx.ownToken,
     })
     assert.ok(prompt.includes('Turbo 全自动权限'))
+    assert.ok(prompt.includes('sa_worker_progress'))
+    assert.equal(prompt.includes('OS 内核沙箱'), false)
     assert.ok(!prompt.includes('禁止使用管道'))
+    const sbPrompt = buildAgyCliWorkerPrompt({
+      ticketId: 'T-01',
+      assignmentId: 'a-1',
+      generation: 1,
+      launchAttemptId: 'l-1',
+      role: 'worker',
+      accessMode: 'write',
+      repoCommonDir: fx.repoCommonDir,
+      workspaceDir: fx.repo,
+      instructions: 'fix bug',
+      workerMcpUrl: 'http://127.0.0.1:1/mcp/worker',
+      workerTokenPath: fx.ownToken,
+    }, { useSeatbelt: true })
+    assert.ok(sbPrompt.includes('OS 内核沙箱'))
+    assert.ok(sbPrompt.includes('sa_worker_progress'))
 
     const paths = resolvePaths({ homeDir: fx.home })
     const evalTurbo = (cmd: string, extra?: { allowSubagents?: boolean; gitDeliveryMode?: 'local_only' | 'push_pr'; name?: string }) =>
@@ -285,6 +302,7 @@ rl.on('line', line => {
     chmodSync(mockAgy, 0o755)
     process.env.CAPTURE_ENV_FILE = captureDefault
     const defaultAdapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400 })
+    assert.equal(defaultAdapter.capabilities.isolation, 'process_group')
     try {
       const h = await defaultAdapter.startAssignment({
         ticketId: 'T-01', assignmentId: 'asg-default-no-sb', generation: 1, launchAttemptId: 'la-1',
@@ -305,6 +323,7 @@ rl.on('line', line => {
 
     process.env.CAPTURE_ENV_FILE = captureOptIn
     const optInAdapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400, useSeatbelt: true })
+    assert.equal(optInAdapter.capabilities.isolation, 'seatbelt')
     try {
       const h = await optInAdapter.startAssignment({
         ticketId: 'T-02', assignmentId: 'asg-optin-sb', generation: 1, launchAttemptId: 'la-2',

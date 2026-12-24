@@ -14,7 +14,8 @@ import { IndependentWatchdog } from '../src/independent-watchdog.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { buildResidentRouterPrompt } from '../src/resident-router.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
-import { detectWatchdogAnomaly, inspectTranscriptForAnomalies } from '../src/watchdog-anomaly.ts'
+import { detectWatchdogAnomaly, handleAutoStopSuspect, inspectTranscriptForAnomalies } from '../src/watchdog-anomaly.ts'
+import { WorkspaceManager } from '../src/workspace-manager.ts'
 import { Watchdog } from '../src/watchdog.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 
@@ -585,6 +586,187 @@ test('confirmStopped 保留自动暂停与预算熔断原因并向 IndependentWa
       await coord.stop()
       if (prevDisableNotif !== undefined) process.env.SA_DISABLE_NOTIFICATIONS = prevDisableNotif
       else delete process.env.SA_DISABLE_NOTIFICATIONS
+    }
+  })
+})
+
+const T52_FIXTURE_PATH = resolve(import.meta.dirname, 'fixtures', 'agy-t52-healthy-audit-18steps.jsonl')
+
+test('T-52 真样本: 18 步健康多文件审计零错零重复读不误暂停，高步数交语义诊断且识别未跟踪文件', async () => {
+  await withTempRoot(async root => {
+    const ws = join(root, 'repo')
+    mkdirSync(ws, { recursive: true })
+    assert.equal(spawnSync('git', ['-C', ws, 'init', '-b', 'main']).status, 0)
+    writeFileSync(join(ws, 'README.md'), 'init\n', 'utf8')
+    spawnSync('git', ['-C', ws, 'add', 'README.md'])
+    spawnSync('git', ['-C', ws, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'])
+
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    const brainDir = join(paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
+    const healthyDir = join(brainDir, 't52-healthy', '.system_generated', 'logs')
+    mkdirSync(healthyDir, { recursive: true })
+    copyFileSync(T52_FIXTURE_PATH, join(healthyDir, 'transcript.jsonl'))
+
+    const raw18 = readFileSync(T52_FIXTURE_PATH, 'utf8').trim().split('\n')
+    const thirtyLines: string[] = []
+    for (let i = 0; i < 30; i++) {
+      thirtyLines.push(JSON.stringify({
+        step_index: i * 2 + 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 18_000,
+        cache_read_tokens: 120_000,
+        output_tokens: 1_000,
+        tool_calls: [{ name: 'read_file', args: { Path: `"/repo/src/f-${i}.ts"` } }],
+      }))
+      thirtyLines.push(JSON.stringify({ step_index: i * 2 + 2, type: 'GENERIC', status: 'DONE', exit_code: 0, content: 'Command exited with code 0.\nok' }))
+    }
+    writeTranscript(brainDir, 't52-30steps', thirtyLines)
+
+    const dupLines = [
+      ...Array.from({ length: 4 }, (_, i) => JSON.stringify({
+        step_index: i + 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [{ name: 'read_file', args: { Path: '"/repo/src/dup.ts"', StartLine: 1, EndLine: 50 } }],
+      })),
+    ]
+    writeTranscript(brainDir, 't52-dup4', dupLines)
+
+    const errLines = [
+      ...Array.from({ length: 6 }, (_, i) => JSON.stringify({ step_index: i * 2 + 1, type: 'PLANNER_RESPONSE', content: `try ${i}` })),
+      ...Array.from({ length: 4 }, (_, i) => JSON.stringify({ step_index: 20 + i, type: 'TOOL_RESULT', status: 'ERROR', content: 'Error: ENOENT missing file' })),
+    ]
+    writeTranscript(brainDir, 't52-err4', errLines)
+
+    const nowMs = Date.parse('2026-12-24T08:24:00.000Z')
+    const startIso = new Date(nowMs - 600_000).toISOString()
+    const domain = new Domain({
+      dbPath: join(root, 'state.sqlite'),
+      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: true },
+      clock: () => startIso,
+      clockMs: () => nowMs - 600_000,
+    })
+    try {
+      const adapter = new InMemoryExecutorAdapter()
+      const submitAndLaunch = async (opId: string, hostSessionId: string, ageMs: number, tokens: { total: number; input: number; cached: number; out: number }) => {
+        const caseWs = join(root, `repo-${opId}`)
+        mkdirSync(caseWs, { recursive: true })
+        assert.equal(spawnSync('git', ['-C', caseWs, 'init', '-b', 'main']).status, 0)
+        writeFileSync(join(caseWs, 'README.md'), 'init\n', 'utf8')
+        spawnSync('git', ['-C', caseWs, 'add', 'README.md'])
+        spawnSync('git', ['-C', caseWs, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'])
+        const [ticket] = domain.submit({
+          opId,
+          workspace: caseWs,
+          channel: { surface: 'agy-cli', clientSessionId: `s-${opId}` },
+          message: opId,
+          tasks: [{ title: opId, instructions: '审计并修改', mode: 'write', role: 'worker', isolateWorktree: false }],
+        })
+        const plan = domain.beginLaunch(ticket!.id)!
+        const handle = await adapter.startAssignment(plan.ctx, plan.roleModel)
+        domain.confirmLaunch({
+          ticketId: ticket!.id,
+          assignmentId: plan.ctx.assignmentId,
+          generation: plan.ctx.generation,
+          launchAttemptId: plan.ctx.launchAttemptId,
+          handle: { ...handle, adapter: 'agy-cli', hostSessionId },
+        })
+        domain.recordTokenUsage(plan.ctx.assignmentId, plan.ctx.generation, {
+          totalTokens: tokens.total,
+          inputTokens: tokens.input,
+          cachedInputTokens: tokens.cached,
+          cacheWriteInputTokens: 0,
+          outputTokens: tokens.out,
+          reasoningOutputTokens: 0,
+          modelContextWindow: null,
+          costUsd: null,
+          source: 'agy-cli',
+          updatedAt: new Date(nowMs).toISOString(),
+        })
+        const row = { ...domain.store.getTicketIndex(ticket!.id)!, checkpointAt: new Date(nowMs - ageMs).toISOString() }
+        const h = domain.store.getWorkerHandle(plan.ctx.assignmentId)!
+        return { row, h, caseWs }
+      }
+
+      assert.ok(raw18.length >= 18)
+      const c1 = await submitAndLaunch('c1-healthy18', 't52-healthy', 201_000, { total: 2_673_714, input: 2_655_000, cached: 2_400_000, out: 18_714 })
+      assert.equal(detectWatchdogAnomaly({ store: domain.store, paths, hardTimeoutMs: 30 * 60 * 1000, brainDirs: [brainDir], hasDiagnoseHook: true }, c1.row, c1.h, nowMs), null)
+
+      const c2 = await submitAndLaunch('c2-30steps', 't52-30steps', 310_000, { total: 4_170_000, input: 4_140_000, cached: 3_600_000, out: 30_000 })
+      const s2 = detectWatchdogAnomaly({ store: domain.store, paths, hardTimeoutMs: 30 * 60 * 1000, brainDirs: [brainDir], hasDiagnoseHook: true }, c2.row, c2.h, nowMs)
+      assert.equal(s2?.kind, 'read_loop_spin')
+      assert.equal(s2?.autoStop, false)
+
+      const c3 = await submitAndLaunch('c3-dup4', 't52-dup4', 60_000, { total: 100_000, input: 95_000, cached: 0, out: 5_000 })
+      assert.equal(detectWatchdogAnomaly({ store: domain.store, paths, hardTimeoutMs: 30 * 60 * 1000, brainDirs: [brainDir], hasDiagnoseHook: true }, c3.row, c3.h, nowMs)?.autoStop, true)
+
+      const c4 = await submitAndLaunch('c4-err4', 't52-err4', 60_000, { total: 100_000, input: 95_000, cached: 0, out: 5_000 })
+      assert.equal(detectWatchdogAnomaly({ store: domain.store, paths, hardTimeoutMs: 30 * 60 * 1000, brainDirs: [brainDir], hasDiagnoseHook: true }, c4.row, c4.h, nowMs)?.autoStop, true)
+
+      writeFileSync(join(c2.caseWs, 'draft.md'), 'new file\n', 'utf8')
+      const afterDraft = detectWatchdogAnomaly({ store: domain.store, paths, hardTimeoutMs: 30 * 60 * 1000, brainDirs: [brainDir], hasDiagnoseHook: true }, c2.row, c2.h, nowMs)
+      assert.notEqual(afterDraft?.kind, 'read_loop_spin')
+      assert.equal(afterDraft?.autoStop, false)
+    } finally {
+      domain.close()
+    }
+  })
+})
+
+test('handleAutoStopSuspect 过滤受管 node_modules 软链，仅对真实未提交用户文件报改动数', async () => {
+  await withTempRoot(async root => {
+    const repoDir = join(root, 'repo')
+    mkdirSync(repoDir, { recursive: true })
+    assert.equal(spawnSync('git', ['-C', repoDir, 'init', '-b', 'main']).status, 0)
+    writeFileSync(join(repoDir, '.gitignore'), 'node_modules/\n', 'utf8')
+    writeFileSync(join(repoDir, 'README.md'), 'init\n', 'utf8')
+    spawnSync('git', ['-C', repoDir, 'add', '.gitignore', 'README.md'])
+    spawnSync('git', ['-C', repoDir, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'])
+    mkdirSync(join(repoDir, 'node_modules', 'pkg'), { recursive: true })
+    writeFileSync(join(repoDir, 'node_modules', 'pkg', 'index.js'), 'export {}\n', 'utf8')
+
+    const paths = resolvePaths({ homeDir: join(root, 'sa') })
+    const manager = new WorkspaceManager({ paths })
+    const wt = manager.allocateWorktree(repoDir, { ticketId: 'T-77', generation: 1 })
+    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: DEFAULT_HOST_ROUTING_SETTINGS })
+    const adapter = new InMemoryExecutorAdapter()
+    try {
+      const [tClean] = domain.submit({
+        opId: 'wt-clean-stop',
+        workspace: wt.worktreePath,
+        repoCommonDir: wt.repoCommonDir,
+        channel: { surface: 'agy-cli', clientSessionId: 's-clean' },
+        message: 'clean wt stop',
+        tasks: [{ title: '干净工作树暂停', instructions: 'run', mode: 'write', role: 'worker', isolateWorktree: false }],
+      })
+      const p1 = domain.beginLaunch(tClean!.id)!
+      const h1 = await adapter.startAssignment(p1.ctx, p1.roleModel)
+      domain.confirmLaunch({ ticketId: tClean!.id, assignmentId: p1.ctx.assignmentId, generation: p1.ctx.generation, launchAttemptId: p1.ctx.launchAttemptId, handle: h1 })
+      const r1 = await handleAutoStopSuspect({
+        domain, adapters: { memory: adapter }, ticketId: tClean!.id, assignmentId: p1.ctx.assignmentId, generation: 1,
+        kind: 'read_loop_spin', reason: 'test reason', fingerprint: 'fp-1',
+      })
+      assert.equal(r1.reason.includes('未提交改动'), false)
+
+      writeFileSync(join(wt.worktreePath, 'draft.md'), 'user draft\n', 'utf8')
+      const [tDirty] = domain.submit({
+        opId: 'wt-dirty-stop',
+        workspace: wt.worktreePath,
+        repoCommonDir: wt.repoCommonDir,
+        channel: { surface: 'agy-cli', clientSessionId: 's-dirty' },
+        message: 'dirty wt stop',
+        tasks: [{ title: '脏工作树暂停', instructions: 'run', mode: 'write', role: 'worker', isolateWorktree: false }],
+      })
+      const p2 = domain.beginLaunch(tDirty!.id)!
+      const h2 = await adapter.startAssignment(p2.ctx, p2.roleModel)
+      domain.confirmLaunch({ ticketId: tDirty!.id, assignmentId: p2.ctx.assignmentId, generation: p2.ctx.generation, launchAttemptId: p2.ctx.launchAttemptId, handle: h2 })
+      const r2 = await handleAutoStopSuspect({
+        domain, adapters: { memory: adapter }, ticketId: tDirty!.id, assignmentId: p2.ctx.assignmentId, generation: 1,
+        kind: 'read_loop_spin', reason: 'test reason', fingerprint: 'fp-2',
+      })
+      assert.match(r2.reason, /工作树已保留 1 处未提交改动/)
+    } finally {
+      domain.close()
     }
   })
 })
