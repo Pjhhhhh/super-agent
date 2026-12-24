@@ -516,9 +516,29 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
   if (rawPools) {
     assertAllowedKeys(rawPools, new Set(POOL_KEYS), `${settingsPath}.pools`, `允许池键: ${POOL_KEYS.join(', ')}`)
   }
-  const agyPoolScope = rawPools?.[POOL_KEYS[1]] !== undefined ? 'pools.agy-cli' : 'pools.agy-app'
-  const rawAgyCliPool = rawPools?.[POOL_KEYS[1]] ?? rawPools?.[POOL_KEYS[0]]
-  const agyCliPool = mergePool(rawAgyCliPool, DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], agyPoolScope)
+  const rawAgyApp = rawPools?.[POOL_KEYS[0]]
+  const rawAgyCli = rawPools?.[POOL_KEYS[1]]
+  const parsedAgyApp = rawAgyApp !== undefined
+    ? mergePool(rawAgyApp, DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], 'pools.agy-app')
+    : null
+  const parsedAgyCli = rawAgyCli !== undefined
+    ? mergePool(rawAgyCli, DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], 'pools.agy-cli')
+    : null
+  let agyCliPool: SurfacePoolConfig
+  if (parsedAgyCli && parsedAgyApp) {
+    const mergedTaskModels = parsedAgyCli.taskModels ?? parsedAgyApp.taskModels
+    const mergedReviewer = parsedAgyCli.roles.reviewer ?? parsedAgyApp.roles.reviewer
+    agyCliPool = {
+      ...parsedAgyCli,
+      roles: {
+        ...parsedAgyCli.roles,
+        ...(mergedReviewer ? { reviewer: mergedReviewer } : {}),
+      },
+      ...(mergedTaskModels ? { taskModels: mergedTaskModels } : {}),
+    }
+  } else {
+    agyCliPool = parsedAgyCli ?? parsedAgyApp ?? DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli']
+  }
   const pools: Record<PoolKey, SurfacePoolConfig> = {
     'agy-app': agyCliPool,
     'agy-cli': agyCliPool,

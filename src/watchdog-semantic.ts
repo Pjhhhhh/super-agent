@@ -19,6 +19,13 @@ import type { Domain } from './domain.ts'
 import { agyModelsMatch, extractEffortFromModelName } from './model-evidence.ts'
 import { ensureIsolatedAgyWatchdogHome, type SuperAgentPaths } from './paths.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
+import {
+  detectWatchdogAnomaly,
+  inspectTranscriptForAnomalies,
+  isSafeSessionId,
+  readRecentProgressReports,
+  resolveTranscriptPathForHandle,
+} from './watchdog-anomaly.ts'
 import type { WatchdogDiagnoseHook, WatchdogDiagnosisContext, WatchdogDiagnosisResult } from './watchdog.ts'
 
 export type SemanticVerdict = 'on_track' | 'looping' | 'drifting' | 'stalled'
@@ -98,8 +105,10 @@ export interface SemanticModelInvokeOutput {
 export type SemanticModelInvoker = (input: SemanticModelInvokeInput) => Promise<SemanticModelInvokeOutput>
 
 export interface SemanticSuspectDetection {
-  readonly kind: SemanticAnomalyKind
+  readonly kind: SemanticAnomalyKind | 'fatal_env_error' | 'read_loop_spin'
   readonly reason: string
+  readonly autoStop?: boolean
+  readonly evidence?: readonly string[]
 }
 
 export interface SemanticProbeOptions {
@@ -113,6 +122,7 @@ export interface SemanticProbeOptions {
   readonly spinIdleMs?: number
   readonly brainDirs?: readonly string[]
   readonly codexHomeDir?: string
+  readonly hasDiagnoseHook?: boolean
 }
 
 export interface SemanticTranscriptInspection {
@@ -132,21 +142,10 @@ export const DEFAULT_SEMANTIC_TIMEOUT_MS = 40_000
 
 const MAX_INSTRUCTIONS_CHARS = 600
 const MAX_DIFF_STAT_CHARS = 600
-const MAX_PROGRESS_ITEMS = 5
-const MAX_RECENT_STEPS = 8
-const MAX_STEP_CHARS = 180
 const MAX_PROMPT_BYTES = 3_600
 const VALID_VERDICTS = new Set<SemanticVerdict>(['on_track', 'looping', 'drifting', 'stalled'])
 const VALID_CONFIDENCES = new Set<SemanticConfidence>(['low', 'medium', 'high'])
 const VALID_ACTIONS = new Set<SemanticSuggestedAction>(['none', 'follow_up', 'pause', 'cancel'])
-
-interface StoredReportDoc {
-  readonly assignmentId?: string
-  readonly generation?: number
-  readonly requirementsVersion?: number
-  readonly state?: string
-  readonly summary?: string
-}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -160,244 +159,27 @@ function truncate(text: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(0, maxChars - 1))}…`
 }
 
-function isSafeSessionId(sessionId: string): boolean {
-  const trimmed = sessionId.trim()
-  if (!trimmed) return false
-  return !trimmed.includes('/') && !trimmed.includes('\\') && !trimmed.includes('\0') && !trimmed.includes('..')
-}
-
-function normalizeErrorSignature(raw: string): string {
-  return raw
-    .replace(/\b[0-9a-f]{8,}\b/gi, '<hex>')
-    .replace(/\b\d+(?:\.\d+)?(ms|s|m|h|k|tokens?|tok|%)?\b/gi, (_m, unit?: string) => (unit ? `<n>${unit}` : '<n>'))
-    .replace(/\/[^\s"')]+/g, '<path>')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 140)
-}
-
 function parseTimestampMs(raw?: string | null): number | null {
   if (!raw) return null
   const ms = Date.parse(raw)
   return Number.isFinite(ms) ? ms : null
 }
 
-function lastActivityMs(
-  row: TicketIndexRow,
-  handle: WorkerHandleRow | undefined,
-  transcriptMtimeMs?: number | null,
-): number | null {
+function lastActivityMs(row: TicketIndexRow, handle: WorkerHandleRow | undefined): number | null {
   const candidates = [
     parseTimestampMs(row.checkpointAt),
     parseTimestampMs(handle?.startedAt ?? null),
-    parseTimestampMs(row.updatedAt),
-    typeof transcriptMtimeMs === 'number' && Number.isFinite(transcriptMtimeMs) ? transcriptMtimeMs : null,
   ].filter((value): value is number => value !== null)
   return candidates.length > 0 ? Math.max(...candidates) : null
 }
 
-function getTranscriptMtimeMs(transcriptPath: string | null): number | null {
-  if (!transcriptPath || !existsSync(transcriptPath)) return null
-  try {
-    const ms = statSync(transcriptPath).mtimeMs
-    return Number.isFinite(ms) ? ms : null
-  } catch {
-    return null
-  }
-}
-
-function readRecentProgressReports(
-  store: Domain['store'],
-  assignmentId: string,
-  generation: number,
-  requirementsVersion: number,
-): Array<{ readonly summary: string; readonly evidenceJson: string }> {
-  const ids = store.getDoc<string[]>(`reports:${assignmentId}`, assignmentId) ?? []
-  const items: Array<{ readonly summary: string; readonly evidenceJson: string }> = []
-  for (let i = ids.length - 1; i >= 0 && items.length < MAX_PROGRESS_ITEMS; i--) {
-    const id = ids[i]
-    if (!id) continue
-    const report = store.getDoc<StoredReportDoc>('report', id)
-    if (!report) continue
-    if (report.assignmentId !== assignmentId) continue
-    if (report.generation !== generation) continue
-    if (report.requirementsVersion !== requirementsVersion) continue
-    if (report.state !== 'progress') continue
-    const ev = store.getDoc<unknown>('evidence', id)
-    items.unshift({
-      summary: typeof report.summary === 'string' ? report.summary.trim() : '',
-      evidenceJson: JSON.stringify(ev ?? null),
-    })
-  }
-  return items
-}
-
-function resolveTranscriptPathForHandle(
-  paths: SuperAgentPaths,
-  handle: WorkerHandleRow,
-  brainDirs?: readonly string[],
-  codexHomeDir?: string,
-): string | null {
-  if (!isSafeSessionId(handle.hostSessionId)) return null
-  if (handle.adapter === 'codex-app-server') {
-    return resolveCodexRolloutPath({
-      threadId: handle.hostSessionId,
-      codexHomeDir,
-      skipNegativeCache: true,
-    })
-  }
-  if (handle.adapter === 'agy-cli' || handle.adapter === 'agy-app') {
-    const candidates = brainDirs && brainDirs.length > 0
-      ? brainDirs
-      : [
-          join(paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain'),
-          join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
-          join(homedir(), '.gemini', 'antigravity', 'brain'),
-        ]
-    for (const dir of candidates) {
-      const candidate = join(dir, handle.hostSessionId, '.system_generated', 'logs', 'transcript.jsonl')
-      if (existsSync(candidate)) return candidate
-    }
-  }
-  return null
-}
-
-function extractStepSummaryAndError(row: Record<string, unknown>): {
-  readonly isStep: boolean
-  readonly summary: string | null
-  readonly errorText: string | null
-  readonly tokens: number
-} {
-  const rowType = typeof row.type === 'string' ? row.type : ''
-  const upperType = rowType.toUpperCase()
-  const rawInput = typeof row.input_tokens === 'number' && Number.isFinite(row.input_tokens) ? Math.max(0, row.input_tokens) : 0
-  const cached = typeof row.cache_read_tokens === 'number' && Number.isFinite(row.cache_read_tokens) ? Math.max(0, row.cache_read_tokens) : 0
-  const output = typeof row.output_tokens === 'number' && Number.isFinite(row.output_tokens) ? Math.max(0, row.output_tokens) : 0
-  const agyTokens = rawInput + cached + output
-
-  if (upperType === 'PLANNER_RESPONSE') {
-    const toolName = typeof row.tool_name === 'string' ? row.tool_name : ''
-    const content = typeof row.content === 'string' ? row.content : ''
-    const label = toolName ? `planner:${toolName}` : `planner:${truncate(content || 'step', 100)}`
-    return { isStep: true, summary: truncate(label, MAX_STEP_CHARS), errorText: null, tokens: agyTokens }
-  }
-
-  if (upperType === 'TOOL_RESULT' || upperType === 'ERROR_MESSAGE' || upperType === 'GENERIC') {
-    const content = typeof row.content === 'string' ? row.content : ''
-    const status = typeof row.status === 'string' ? row.status : ''
-    const toolName = typeof row.tool_name === 'string' ? row.tool_name : (typeof row.name === 'string' ? row.name : rowType)
-    const lowerTool = toolName.toLowerCase()
-    const isReadBody = upperType === 'GENERIC' && status.toUpperCase() === 'DONE'
-      || ((lowerTool === 'read_file' || lowerTool === 'view_file' || lowerTool === 'grep_search' || lowerTool === 'find_by_name') && status.toUpperCase() !== 'ERROR' && status.toUpperCase() !== 'FAILED')
-    const isSearchNoMatch = (lowerTool.includes('rg') || lowerTool.includes('grep') || /(?:^|\s)(?:rg|grep)\b/.test(content))
-      && /Command exited with code 1\b/i.test(content)
-      && !/stderr|error:|ENOENT|EACCES/i.test(content)
-    const isErr = upperType === 'ERROR_MESSAGE'
-      || /error|failed|denied|rejected/i.test(status)
-      || (!isReadBody && !isSearchNoMatch && /(?:^|\s)(?:Error:|ERR_|FAIL\b|ENOENT|EACCES|permission denied|rejected|Command exited with code [1-9])/i.test(content))
-    const label = isErr ? `error:${toolName}:${truncate(content, 110)}` : `tool:${toolName}:${truncate(content, 80)}`
-    return {
-      isStep: false,
-      summary: content || isErr ? truncate(label, MAX_STEP_CHARS) : null,
-      errorText: isErr ? content : null,
-      tokens: agyTokens,
-    }
-  }
-
-  if (rowType === 'event_msg') {
-    const payload = asRecord(row.payload)
-    if (!payload) return { isStep: false, summary: null, errorText: null, tokens: 0 }
-    if (payload.type === 'token_count') {
-      const info = asRecord(payload.info)
-      const total = asRecord(info?.total_token_usage)
-      const totIn = typeof total?.input_tokens === 'number' && Number.isFinite(total.input_tokens) ? Math.max(0, total.input_tokens) : 0
-      const totOut = typeof total?.output_tokens === 'number' && Number.isFinite(total.output_tokens) ? Math.max(0, total.output_tokens) : 0
-      return { isStep: false, summary: null, errorText: null, tokens: totIn + totOut }
-    }
-    if (payload.type === 'agent_message') {
-      const msg = typeof payload.message === 'string' ? payload.message : ''
-      return { isStep: true, summary: truncate(`agent:${msg}`, MAX_STEP_CHARS), errorText: null, tokens: 0 }
-    }
-  }
-
-  if (rowType === 'response_item') {
-    const payload = asRecord(row.payload)
-    if (!payload) return { isStep: false, summary: null, errorText: null, tokens: 0 }
-    const pType = typeof payload.type === 'string' ? payload.type : ''
-    if (pType === 'function_call') {
-      const name = typeof payload.name === 'string' ? payload.name : 'tool'
-      return { isStep: true, summary: truncate(`call:${name}`, MAX_STEP_CHARS), errorText: null, tokens: 0 }
-    }
-    if (pType === 'function_call_output') {
-      const out = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '')
-      const isErr = /(?:Error:|exit code [1-9]|failed|denied|rejected|FAIL\b)/i.test(out)
-      return {
-        isStep: false,
-        summary: truncate(`${isErr ? 'error' : 'result'}:${out}`, MAX_STEP_CHARS),
-        errorText: isErr ? out : null,
-        tokens: 0,
-      }
-    }
-  }
-
-  return { isStep: false, summary: null, errorText: null, tokens: agyTokens }
-}
-
 export function inspectTranscriptForSpin(transcriptPath: string | null): SemanticTranscriptInspection {
-  if (!transcriptPath || !existsSync(transcriptPath)) {
-    return { stepCount: 0, recentSteps: [], repeatedErrors: [], tokenTotal: 0 }
-  }
-  let raw = ''
-  try {
-    raw = readFileSync(transcriptPath, 'utf8')
-  } catch {
-    return { stepCount: 0, recentSteps: [], repeatedErrors: [], tokenTotal: 0 }
-  }
-  let stepCount = 0
-  let tokenTotal = 0
-  let maxCodexTotal = 0
-  const recentSteps: string[] = []
-  const errorCounts = new Map<string, number>()
-
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(trimmed)
-    } catch {
-      continue
-    }
-    const row = asRecord(parsed)
-    if (!row) continue
-    const item = extractStepSummaryAndError(row)
-    if (item.isStep) stepCount += 1
-    if (row.type === 'event_msg') {
-      if (item.tokens > maxCodexTotal) maxCodexTotal = item.tokens
-    } else {
-      tokenTotal += item.tokens
-    }
-    if (item.summary) {
-      recentSteps.push(item.summary)
-      if (recentSteps.length > MAX_RECENT_STEPS) recentSteps.shift()
-    }
-    if (item.errorText) {
-      const sig = normalizeErrorSignature(item.errorText)
-      if (sig) errorCounts.set(sig, (errorCounts.get(sig) ?? 0) + 1)
-    }
-  }
-
-  const repeatedErrors = [...errorCounts.entries()]
-    .filter(([, count]) => count >= 2)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5)
-    .map(([sig, count]) => `${count}x ${sig}`)
-
+  const res = inspectTranscriptForAnomalies(transcriptPath)
   return {
-    stepCount,
-    recentSteps,
-    repeatedErrors,
-    tokenTotal: Math.max(tokenTotal, maxCodexTotal),
+    stepCount: res.stepCount,
+    recentSteps: res.recentSteps,
+    repeatedErrors: res.repeatedErrors,
+    tokenTotal: res.tokenTotal,
   }
 }
 
@@ -407,69 +189,14 @@ export function detectSemanticSuspect(
   handle: WorkerHandleRow,
   wallMs: number,
 ): SemanticSuspectDetection | null {
-  if (row.status !== 'running' || row.role === 'watchdog') return null
-  const recent = readRecentProgressReports(options.store, handle.assignmentId, handle.generation, row.requirementsVersion)
-  if (recent.length >= 3) {
-    const tail = recent.slice(-3)
-    const first = tail[0]!
-    if (tail.every(item => item.summary === first.summary && item.evidenceJson === first.evidenceJson)) {
-      return {
-        kind: 'semantic_repeated_progress',
-        reason: `同一代次最近 3 份进展与证据完全相同（${truncate(first.summary || '空摘要', 60)}）`,
-      }
-    }
+  const suspect = detectWatchdogAnomaly(options, row, handle, wallMs)
+  if (!suspect) return null
+  return {
+    kind: suspect.kind as SemanticSuspectDetection['kind'],
+    reason: suspect.reason,
+    autoStop: suspect.autoStop,
+    ...(suspect.evidence ? { evidence: suspect.evidence } : {}),
   }
-
-  const transcriptPath = resolveTranscriptPathForHandle(options.paths, handle, options.brainDirs, options.codexHomeDir)
-  const inspection = inspectTranscriptForSpin(transcriptPath)
-  const spinMinSteps = options.spinMinSteps ?? DEFAULT_SPIN_MIN_STEPS
-  const spinRepeatedErrors = options.spinRepeatedErrors ?? DEFAULT_SPIN_REPEATED_ERRORS
-  const spinTokenThreshold = options.spinTokenThreshold ?? DEFAULT_SPIN_TOKEN_THRESHOLD
-  const spinIdleMs = options.spinIdleMs ?? DEFAULT_SPIN_IDLE_MS
-  const softNoCheckpointMs = Math.min(
-    options.softNoCheckpointMs ?? DEFAULT_SOFT_NO_CHECKPOINT_MS,
-    Math.max(1_000, options.hardTimeoutMs - 1_000),
-  )
-
-  const transcriptMtimeMs = getTranscriptMtimeMs(transcriptPath)
-  const checkpointLastMs = lastActivityMs(row, handle)
-  const checkpointAgeMs = checkpointLastMs !== null && checkpointLastMs <= wallMs ? wallMs - checkpointLastMs : 0
-  const maxRepeatedError = inspection.repeatedErrors.reduce((max, line) => {
-    const match = /^(\d+)x\s/.exec(line)
-    const n = match?.[1] ? Number(match[1]) : 0
-    return Math.max(max, n)
-  }, 0)
-
-  if (inspection.stepCount >= spinMinSteps && maxRepeatedError >= spinRepeatedErrors) {
-    return {
-      kind: 'semantic_transcript_spin',
-      reason: `活跃推理已达 ${inspection.stepCount} 步且同类错误/拒绝重复 ${maxRepeatedError} 次`,
-    }
-  }
-
-  const tokenObserved = Math.max(inspection.tokenTotal, handle.tokenUsage?.totalTokens ?? 0)
-  if (inspection.stepCount >= 10 && tokenObserved >= spinTokenThreshold && checkpointAgeMs >= spinIdleMs) {
-    return {
-      kind: 'semantic_transcript_spin',
-      reason: `推理 ${inspection.stepCount} 步、消耗 ${tokenObserved} Token 且超过 ${Math.round(checkpointAgeMs / 1000)}s 无新进展`,
-    }
-  }
-
-  if (inspection.stepCount < 3 && transcriptMtimeMs !== null && transcriptMtimeMs <= wallMs && (wallMs - transcriptMtimeMs) >= 180_000 && checkpointAgeMs < options.hardTimeoutMs) {
-    return {
-      kind: 'semantic_long_no_checkpoint',
-      reason: `启动后超过 ${Math.round((wallMs - transcriptMtimeMs) / 1000)}s 仍停留在早期静默状态（仅 ${inspection.stepCount} 步推理）`,
-    }
-  }
-
-  if (inspection.stepCount >= 3 && checkpointAgeMs >= softNoCheckpointMs && checkpointAgeMs < options.hardTimeoutMs) {
-    return {
-      kind: 'semantic_long_no_checkpoint',
-      reason: `已连续活跃 ${Math.round(checkpointAgeMs / 1000)}s（${inspection.stepCount} 步推理）未记录阶段检查点`,
-    }
-  }
-
-  return null
 }
 
 function readGitDiffStatSafe(workspaceDir: string): string {
@@ -1018,7 +745,10 @@ export function createWatchdogSemanticDiagnoseHook(options: {
       advisorySent: shouldNotify,
     }
     options.domain.store.saveDoc(WATCHDOG_DIAGNOSIS_DOC_KIND, recordId, record)
-    if (shouldNotify) {
+    const autoStopRecommended = verdict.confidence === 'high'
+      && (verdict.verdict === 'looping' || verdict.verdict === 'stalled')
+      && (verdict.suggestedAction === 'pause' || verdict.suggestedAction === 'cancel')
+    if (shouldNotify && !autoStopRecommended) {
       const taskLabel = row.title ? `「${row.title}」` : ctx.ticketId
       const actionHint = verdict.suggestedAction === 'cancel'
         ? '取消该任务'
@@ -1044,7 +774,8 @@ export function createWatchdogSemanticDiagnoseHook(options: {
     return {
       summary: `${verdictLabel(verdict.verdict)}（置信度=${verdict.confidence}）：${verdict.evidence}`,
       recommendation: verdict.userMessage,
-      evidence: [{ verdict: verdict.verdict, confidence: verdict.confidence, suggestedAction: verdict.suggestedAction, advisorySent: shouldNotify }],
+      evidence: [{ verdict: verdict.verdict, confidence: verdict.confidence, suggestedAction: verdict.suggestedAction, advisorySent: shouldNotify, autoStopRecommended }],
+      ...(autoStopRecommended ? { autoStopRecommended: true } : {}),
     }
   }
 }

@@ -2575,6 +2575,55 @@ export class Domain {
     this.onWorkerHandleSaved?.(handle)
   }
 
+  tripAnomalyPause(
+    ticketId: string,
+    assignmentId: string,
+    generation: number,
+    anomaly: {
+      readonly kind: string
+      readonly reason: string
+      readonly fingerprint: string
+      readonly evidence?: readonly string[]
+    },
+  ): TicketView | null {
+    return this.store.atomic(() => {
+      const row = this.store.getTicketIndex(ticketId)
+      if (!row || row.stopTarget !== null || !['running', 'waiting'].includes(row.status)) return row ? this.view(row) : null
+      if (row.activeAssignmentId !== assignmentId || row.activeGeneration !== generation) return this.view(row)
+      const at = this.now()
+      const displayTitle = row.title || row.id
+      const waitReason = `[Watchdog 异常自动暂停] ${anomaly.reason}`
+      this.store.saveDoc('watchdog_anomaly', `${row.id}:${assignmentId}:${generation}`, {
+        ticketId: row.id,
+        assignmentId,
+        generation,
+        kind: anomaly.kind,
+        reason: anomaly.reason,
+        fingerprint: anomaly.fingerprint,
+        ...(anomaly.evidence ? { evidence: anomaly.evidence } : {}),
+        at,
+      })
+      this.store.updateTicketIndex({
+        ...row,
+        status: 'pause_requested',
+        stopTarget: 'paused',
+        waitReason,
+        updatedAt: at,
+      })
+      const core = this.coreTicket(row)
+      if (core.channels[0]) {
+        this.store.enqueueOutbox({
+          id: key('watchdog-autopause', row.id, assignmentId, String(generation), anomaly.fingerprint),
+          channel: core.channels[0],
+          kind: 'notice',
+          ticketId: row.id,
+          text: `[Watchdog 异常自动暂停] ${displayTitle}: ${anomaly.reason}，已自动请求安全停止并保留现场供核查或恢复。`,
+        }, true)
+      }
+      return this.view(this.requireTicket(row.id))
+    })
+  }
+
   resolveEffectiveBudget(ticketId: string): { readonly budgetTokens: number; readonly maxDurationMs: number; readonly maxSteps: number } {
     const meta = getTicketMeta(this.store, ticketId)
     const g = this.settings.guardrails

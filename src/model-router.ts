@@ -30,11 +30,16 @@ export function resolvePoolRoleModel(input: {
     return roles.worker
   }
   if (!taskModels) return roles.worker
+  const inheritWorkerDefaults = (candidate: RoleModel): RoleModel => ({
+    ...candidate,
+    ...(candidate.provider === undefined && roles.worker.provider !== undefined ? { provider: roles.worker.provider } : {}),
+    ...(candidate.fallbacks === undefined && roles.worker.fallbacks ? { fallbacks: roles.worker.fallbacks } : {}),
+  })
   if (accessMode === 'live_read' && complexity !== 'simple' && taskModels.analysis?.model?.trim()) {
-    return taskModels.analysis
+    return inheritWorkerDefaults(taskModels.analysis)
   }
   const byComplexity = taskModels[complexity]
-  if (byComplexity?.model?.trim()) return byComplexity
+  if (byComplexity?.model?.trim()) return inheritWorkerDefaults(byComplexity)
   return roles.worker
 }
 

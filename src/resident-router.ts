@@ -670,7 +670,7 @@ export function buildResidentRouterPrompt(input: {
     '子代理授权约定：仅当用户明确要求使用子代理或指定子 Agent 协作时传 allowSubagents: true，其余情况一律省略。',
     ...(isCodexTarget
       ? ['Codex 直达工具约定：可直接调用 mcp__super_agent_router__sa_submit、mcp__super_agent_router__sa_status、mcp__super_agent_router__sa_follow、mcp__super_agent_router__sa_control、mcp__super_agent_router__sa_resolve_attention，无需先执行 ALL_TOOLS.filter 搜索工具。']
-      : ['核心工具参数速查（可直接调用无需先读 schema）：sa_submit({message, tasks:[{title, instructions, mode:"live_read"|"write", gitDeliveryMode?:"local_only", isolateWorktree?:boolean}]})；sa_follow({id, message})；sa_status({id?})；sa_control({id, action:"pause"|"resume"|"cancel"})；sa_resolve_attention({attentionId, allow?:boolean, reply?})。']),
+      : ['核心工具参数速查（可直接调用无需先读 schema）：sa_submit({message, tasks:[{title, instructions, mode:"live_read"|"write", gitDeliveryMode?:"local_only", isolateWorktree?:boolean}]})；sa_follow({id, text, mode?})；sa_status({id?})；sa_control({id, action:"pause"|"resume"|"cancel"})；sa_resolve_attention({attentionId, allow?:boolean, reply?})。']),
     '追问活跃工单调 sa_follow；答复挂起 Attention 调 sa_resolve_attention；暂停/恢复/取消调 sa_control；除非用户明确要求同步等待，否则绝不调 sa_wait。',
   ]
   if (input.envelope.kind === 'window') {

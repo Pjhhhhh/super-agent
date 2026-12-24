@@ -176,6 +176,7 @@ interface ManagedAgyCliSession {
   lastExitCode: number | null
   lastSignal: NodeJS.Signals | null
   lastPermissionDenial: string | null
+  consecutivePermissionDenials: number
   recoveryNudgesUsed: number
   closingIntentionally: boolean
   idleTimer?: ReturnType<typeof setTimeout>
@@ -626,6 +627,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     let allow = false
     if (verdict.decision === 'allow') {
       allow = true
+      session.consecutivePermissionDenials = 0
     } else if (verdict.decision === 'ask_attention' && this.attentionBridge) {
       try {
         const decision = await this.attentionBridge({
@@ -640,17 +642,18 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       } catch {
         allow = false
       }
-      if (!allow) {
-        session.lastPermissionDenial = verdict.denialSummary
-      }
+      if (allow) session.consecutivePermissionDenials = 0
+      else session.lastPermissionDenial = verdict.denialSummary
     } else if (verdict.decision === 'deny') {
       session.lastPermissionDenial = verdict.denialSummary
+      session.consecutivePermissionDenials += 1
     }
-
     const result = selectPermissionOutcome(options, allow)
-    try {
-      this.writeJsonRpc(session, { jsonrpc: '2.0', id: rpcId, result })
-    } catch {}
+    try { this.writeJsonRpc(session, { jsonrpc: '2.0', id: rpcId, result }) } catch {}
+    if (!allow && verdict.decision === 'deny' && session.consecutivePermissionDenials >= 3 && !session.closingIntentionally) {
+      this.sendNotification(session, 'session/cancel', { sessionId: session.sessionId })
+      this.publishAsync(session, 'error', `连续 ${session.consecutivePermissionDenials} 次权限硬拒绝（${verdict.denialSummary}），已实时中止执行`, { stopReason: session.lastStopReason })
+    }
   }
 
   private attachProtocolReader(session: ManagedAgyCliSession): void {
@@ -1077,6 +1080,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     session.quotaWarning = null
     session.quotaReported = false
     session.lastPermissionDenial = null
+    session.consecutivePermissionDenials = 0
     session.activeTurnUsage = null
     const turnToken = ++session.turnSeq
     const timeoutMs = this.promptTimeoutMs > 0 ? this.promptTimeoutMs : undefined
@@ -1238,46 +1242,18 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.closed) throw new Error('AgyCliAdapter 已关闭')
-      let workerGeminiDir: string | null = null
-      if (this.usesDefaultBaseArgs && isAgyOrchestratorModel(roleModel.model)) {
-        workerGeminiDir = ensureIsolatedAgyWorkerGeminiDir(
-          this.options.paths.homeDir,
-          ctx.assignmentId,
-          ctx.generation,
-          roleModel.resolvedOrchestrator ?? null,
-        )
-      }
-      const spawnArgs = this.resolveSpawnArgs(workerGeminiDir)
-      const effectiveGeminiDir = workerGeminiDir || (this.usesDefaultBaseArgs ? ensureIsolatedAgyGeminiDir(this.options.paths.homeDir) : null)
-      let seatbeltProfile: SeatbeltProfile | null = null
-      let child: ChildProcess
-      if (this.usesDefaultBaseArgs && this.useSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
-        const extraWritableDirs = effectiveGeminiDir ? [effectiveGeminiDir, resolveWorkerBrainTarget(effectiveGeminiDir, this.options.paths.homeDir), assignmentTmpDir] : [assignmentTmpDir]
-        seatbeltProfile = buildSeatbeltProfile({
-          accessMode: ctx.accessMode,
-          workspaceDir: effectiveCwd,
-          repoCommonDir: noWorkspace ? undefined : ctx.repoCommonDir,
-          superAgentHome: this.options.paths.homeDir,
-          workerTokenPath: ctx.workerTokenPath,
-          extraWritableDirs,
-        })
-        child = spawnWithSeatbelt({
-          profile: seatbeltProfile,
-          command: this.agyBin,
-          args: spawnArgs,
-          cwd: effectiveCwd,
-          env,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          detached: true,
-        })
-      } else {
-        child = spawn(this.agyBin, spawnArgs, {
-          cwd: effectiveCwd,
-          detached: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          env,
-        })
-      }
+      const { child, workerGeminiDir, seatbeltProfile } = this.spawnManagedChild({
+        assignmentId: ctx.assignmentId,
+        generation: ctx.generation,
+        accessMode: ctx.accessMode,
+        workspaceDir: effectiveCwd,
+        repoCommonDir: noWorkspace ? undefined : ctx.repoCommonDir,
+        workerTokenPath: ctx.workerTokenPath,
+        model: roleModel.model,
+        resolvedOrchestrator: roleModel.resolvedOrchestrator ?? null,
+        env,
+        noWorkspace,
+      })
 
       let resolveExit!: () => void
       const exitPromise = new Promise<void>(resolve => { resolveExit = resolve })
@@ -1323,6 +1299,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         lastExitCode: null,
         lastSignal: null,
         lastPermissionDenial: null,
+        consecutivePermissionDenials: 0,
         recoveryNudgesUsed: 0,
         closingIntentionally: false,
       }
@@ -1845,34 +1822,65 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
   }
 
+  private spawnManagedChild(p: {
+    readonly assignmentId: string
+    readonly generation: number
+    readonly accessMode: AccessMode
+    readonly workspaceDir: string
+    readonly repoCommonDir?: string
+    readonly workerTokenPath: string
+    readonly model?: string | null
+    readonly resolvedOrchestrator: ResolvedOrchestratorSnapshot | null
+    readonly env: NodeJS.ProcessEnv
+    readonly noWorkspace: boolean
+  }): { child: ChildProcess; workerGeminiDir: string | null; seatbeltProfile: SeatbeltProfile | null } {
+    const safeId = p.assignmentId.replace(/[^A-Za-z0-9._-]/g, '_')
+    const assignmentTmpDir = join(this.options.paths.homeDir, 'tmp', `${safeId}-g${p.generation}`)
+    mkdirSync(assignmentTmpDir, { recursive: true, mode: 0o700 })
+    p.env.TMPDIR = assignmentTmpDir
+    p.env.TMP = assignmentTmpDir
+    p.env.TEMP = assignmentTmpDir
+    const workerGeminiDir = this.usesDefaultBaseArgs && isAgyOrchestratorModel(p.model)
+      ? ensureIsolatedAgyWorkerGeminiDir(this.options.paths.homeDir, p.assignmentId, p.generation, p.resolvedOrchestrator)
+      : null
+    const spawnArgs = this.resolveSpawnArgs(workerGeminiDir)
+    const effectiveGeminiDir = workerGeminiDir || (this.usesDefaultBaseArgs ? ensureIsolatedAgyGeminiDir(this.options.paths.homeDir) : null)
+    if (this.usesDefaultBaseArgs && this.useSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
+      const extraWritableDirs = effectiveGeminiDir
+        ? [effectiveGeminiDir, resolveWorkerBrainTarget(effectiveGeminiDir, this.options.paths.homeDir), assignmentTmpDir]
+        : [assignmentTmpDir]
+      const seatbeltProfile = buildSeatbeltProfile({
+        accessMode: p.accessMode,
+        workspaceDir: p.workspaceDir,
+        repoCommonDir: p.noWorkspace ? undefined : p.repoCommonDir,
+        superAgentHome: this.options.paths.homeDir,
+        workerTokenPath: p.workerTokenPath,
+        extraWritableDirs,
+      })
+      return {
+        child: spawnWithSeatbelt({ profile: seatbeltProfile, command: this.agyBin, args: spawnArgs, cwd: p.workspaceDir, env: p.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true }),
+        workerGeminiDir,
+        seatbeltProfile,
+      }
+    }
+    return { child: spawn(this.agyBin, spawnArgs, { cwd: p.workspaceDir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: p.env }), workerGeminiDir, seatbeltProfile: null }
+  }
+
   async resumeSession(
     handle: WorkerHandle,
     context?: Partial<Pick<LaunchContext, 'ticketId' | 'workspaceDir' | 'repoCommonDir' | 'accessMode' | 'workerMcpUrl' | 'workerTokenPath' | 'role' | 'launchAttemptId'>>,
     roleModel?: RoleModel,
   ): Promise<{ readonly resumed: boolean; readonly reason?: string }> {
     const existing = this.sessions.get(handle.assignmentId)
-    if (existing && !existing.exited && existing.sessionId === handle.hostSessionId) {
-      return { resumed: true }
-    }
+    if (existing && !existing.exited && existing.sessionId === handle.hostSessionId) return { resumed: true }
     const sid = handle.hostSessionId.trim()
-    if (!sid) {
-      return { resumed: false, reason: '缺少 hostSessionId，无法恢复 AGY CLI 会话' }
-    }
+    if (!sid) return { resumed: false, reason: '缺少 hostSessionId，无法恢复 AGY CLI 会话' }
     const workspaceDir = context?.workspaceDir?.trim() || process.cwd()
     const repoCommonDir = context?.repoCommonDir?.trim() || workspaceDir
     const accessMode = context?.accessMode ?? 'live_read'
-    const effCwd = isNoWorkspace(workspaceDir) ? this.options.paths.emptyWorkspaceDir : workspaceDir
+    const noWs = isNoWorkspace(workspaceDir)
+    const effCwd = noWs ? this.options.paths.emptyWorkspaceDir : workspaceDir
     const effOrch = roleModel?.resolvedOrchestrator ?? handle.orchestratorConfig ?? null
-    const effModel = roleModel?.model ?? handle.requestedModel ?? null
-    let workerGeminiDir: string | null = null
-    if (this.usesDefaultBaseArgs && isAgyOrchestratorModel(effModel)) {
-      workerGeminiDir = ensureIsolatedAgyWorkerGeminiDir(
-        this.options.paths.homeDir,
-        handle.assignmentId,
-        handle.generation,
-        effOrch,
-      )
-    }
     const env: NodeJS.ProcessEnv = { ...process.env }
     stripInheritedHostEnv(env)
     env.HOME = this.effectiveHome
@@ -1880,70 +1888,40 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     env.SA_ASSIGNMENT_ID = handle.assignmentId
     env.SA_GENERATION = String(handle.generation)
     env.SA_WORKER_HOST = '1'
-    const child = spawn(this.agyBin, this.resolveSpawnArgs(workerGeminiDir), {
-      cwd: effCwd,
-      detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+    const { child, workerGeminiDir, seatbeltProfile } = this.spawnManagedChild({
+      assignmentId: handle.assignmentId,
+      generation: handle.generation,
+      accessMode,
+      workspaceDir: effCwd,
+      repoCommonDir: noWs ? undefined : repoCommonDir,
+      workerTokenPath: context?.workerTokenPath ?? '',
+      model: roleModel?.model ?? handle.requestedModel ?? null,
+      resolvedOrchestrator: effOrch,
       env,
+      noWorkspace: noWs,
     })
     let resolveExit!: () => void
     const exitPromise = new Promise<void>(resolve => { resolveExit = resolve })
     const session: ManagedAgyCliSession = {
-      child,
-      pgid: child.pid ?? null,
+      child, pgid: child.pid ?? null,
       ctx: {
-        ticketId: context?.ticketId ?? '',
-        assignmentId: handle.assignmentId,
-        generation: handle.generation,
-        launchAttemptId: context?.launchAttemptId ?? '',
-        role: context?.role ?? 'worker',
-        accessMode,
-        repoCommonDir,
-        workspaceDir,
-        instructions: '',
-        workerMcpUrl: context?.workerMcpUrl ?? '',
-        workerTokenPath: context?.workerTokenPath ?? '',
+        ticketId: context?.ticketId ?? '', assignmentId: handle.assignmentId, generation: handle.generation,
+        launchAttemptId: context?.launchAttemptId ?? '', role: context?.role ?? 'worker', accessMode,
+        repoCommonDir, workspaceDir, instructions: '', workerMcpUrl: context?.workerMcpUrl ?? '', workerTokenPath: context?.workerTokenPath ?? '',
       },
-      sessionId: sid,
-      turnSeq: 0,
-      promptInFlight: false,
-      steerCancelRequested: false,
-      exited: false,
-      exitPromise,
-      pendingRequests: new Map(),
-      nextRpcId: 0,
-      stderrTail: '',
-      chunkTail: '',
-      protocolUsageReported: false,
-      quotaWarning: null,
-      quotaReported: false,
-      requestedModel: handle.requestedModel ?? null,
-      resolvedModelId: handle.resolvedModelId ?? null,
-      confirmedModel: handle.confirmedModel ?? null,
-      hostModelName: handle.hostModelName ?? null,
-      modelApplied: handle.modelConfirmed ?? false,
-      modelConfirmed: handle.modelConfirmed ?? false,
-      modelMismatch: handle.modelMismatch ?? false,
-      modelUnconfirmed: handle.modelUnconfirmed ?? false,
-      modelEvidenceSource: handle.modelEvidenceSource ?? null,
-      modelEvidenceAt: handle.modelEvidenceAt ?? null,
-      acpVersion: handle.acpVersion ?? null,
-      modelEvidenceLogPath: handle.modelEvidenceLogPath ?? null,
-      isolatedGeminiDir: workerGeminiDir,
-      seatbeltProfile: null,
-      orchestratorConfig: effOrch,
-      observedModelConfig: null,
-      archivedTurnUsage: null,
-      activeTurnUsage: null,
-      reasoningApplied: true,
-      expectedModelName: handle.hostModelName ?? null,
-      modelsObj: {},
-      lastStopReason: null,
-      lastExitCode: null,
-      lastSignal: null,
-      lastPermissionDenial: null,
-      recoveryNudgesUsed: 0,
-      closingIntentionally: false,
+      sessionId: sid, turnSeq: 0, promptInFlight: false, steerCancelRequested: false, exited: false, exitPromise,
+      pendingRequests: new Map(), nextRpcId: 0, stderrTail: '', chunkTail: '', protocolUsageReported: false,
+      quotaWarning: null, quotaReported: false, requestedModel: handle.requestedModel ?? null,
+      resolvedModelId: handle.resolvedModelId ?? null, confirmedModel: handle.confirmedModel ?? null,
+      hostModelName: handle.hostModelName ?? null, modelApplied: handle.modelConfirmed ?? false,
+      modelConfirmed: handle.modelConfirmed ?? false, modelMismatch: handle.modelMismatch ?? false,
+      modelUnconfirmed: handle.modelUnconfirmed ?? false, modelEvidenceSource: handle.modelEvidenceSource ?? null,
+      modelEvidenceAt: handle.modelEvidenceAt ?? null, acpVersion: handle.acpVersion ?? null,
+      modelEvidenceLogPath: handle.modelEvidenceLogPath ?? null, isolatedGeminiDir: workerGeminiDir,
+      seatbeltProfile, orchestratorConfig: effOrch, observedModelConfig: null, archivedTurnUsage: null,
+      activeTurnUsage: null, reasoningApplied: true, expectedModelName: handle.hostModelName ?? null,
+      modelsObj: {}, lastStopReason: null, lastExitCode: null, lastSignal: null,
+      lastPermissionDenial: null, consecutivePermissionDenials: 0, recoveryNudgesUsed: 0, closingIntentionally: false,
     }
     const cleanup = () => {
       try { child.stdin?.end() } catch {}

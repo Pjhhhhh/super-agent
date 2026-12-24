@@ -149,16 +149,15 @@ test('watchdog-semantic: L1 门禁对正常推进零调用，精准命中重复�
       assert.equal(rep1.diagnoses.length, 1)
       assert.equal(rep1.diagnoses[0]?.status, 'executed')
       assert.equal(calls.length, 1)
-      assert.equal(domain.get(ticketId)?.status, 'running')
+      assert.equal(domain.get(ticketId)?.status, 'paused')
       assert.equal(domain.list().length, 1)
 
       const outboxAfterFirst = domain.store.listOutbox()
       assert.equal(outboxAfterFirst.length, 1)
-      assert.match(outboxAfterFirst[0]!.text, /\[Watchdog 偏离提醒\]/)
-      assert.match(outboxAfterFirst[0]!.text, /仅建议，未修改代码或自动停止/)
+      assert.match(outboxAfterFirst[0]!.text, /\[Watchdog 异常自动暂停\]/)
 
       const repCooldown = await watchdog.inspectOnce()
-      assert.equal(repCooldown.diagnoses[0]?.status, 'blocked')
+      assert.equal(repCooldown.diagnoses.length, 0)
       assert.equal(calls.length, 1)
 
       const spinRows: Record<string, unknown>[] = []
@@ -175,7 +174,7 @@ test('watchdog-semantic: L1 门禁对正常推进零调用，精准命中重复�
         paths,
         hardTimeoutMs: 30 * 60 * 1000,
         brainDirs: [brainDir],
-      }, { ...domain.store.getTicketIndex(ticketId)!, requirementsVersion: 9 }, fakeHandle, clock.nowMs())
+      }, { ...domain.store.getTicketIndex(ticketId)!, status: 'running', requirementsVersion: 9 }, fakeHandle, clock.nowMs())
       assert.equal(spinSuspect?.kind, 'semantic_transcript_spin')
 
       const quietRows = [
@@ -190,22 +189,19 @@ test('watchdog-semantic: L1 门禁对正常推进零调用，精准命中重复�
         hardTimeoutMs: 30 * 60 * 1000,
         softNoCheckpointMs: 8 * 60 * 1000,
         brainDirs: [brainDir],
-      }, { ...domain.store.getTicketIndex(ticketId)!, requirementsVersion: 9 }, { ...fakeHandle, hostSessionId: 'slow-session-1' }, clock.nowMs() + 9 * 60 * 1000)
+      }, { ...domain.store.getTicketIndex(ticketId)!, status: 'running', requirementsVersion: 9 }, { ...fakeHandle, hostSessionId: 'slow-session-1' }, clock.nowMs() + 9 * 60 * 1000)
       assert.equal(slowSuspect?.kind, 'semantic_long_no_checkpoint')
 
       clock.advanceMs(16 * 60 * 1000)
       const rep2 = await watchdog.inspectOnce()
-      assert.equal(rep2.diagnoses[0]?.status, 'executed')
-      assert.equal(calls.length, 2)
+      assert.equal(rep2.diagnoses.length, 0)
+      assert.equal(calls.length, 1)
       assert.equal(domain.store.listOutbox().length, 1)
 
       clock.advanceMs(16 * 60 * 1000)
       const repFpCap = await watchdog.inspectOnce()
-      assert.equal(repFpCap.diagnoses[0]?.status, 'blocked')
-      assert.equal(calls.length, 2)
-      if (repFpCap.diagnoses[0]?.status === 'blocked') {
-        assert.equal(repFpCap.diagnoses[0].blockReason, 'fingerprint_limit')
-      }
+      assert.equal(repFpCap.diagnoses.length, 0)
+      assert.equal(calls.length, 1)
 
       const wakeReport = await new Watchdog({
         domain,
@@ -405,7 +401,7 @@ test('watchdog-semantic: 多协议裁决解析、证据包截断与 CoordinatorS
       assert.equal(report.diagnoses.length, 1)
       assert.equal(report.diagnoses[0]?.status, 'executed')
       assert.equal(coord.domain.list().length, 1)
-      assert.equal(coord.domain.get(ticket.id)?.status, 'running')
+      assert.equal(coord.domain.get(ticket.id)?.status, 'paused')
       const recent = listRecentWatchdogDiagnoses(coord.domain.store, 5)
       assert.equal(recent.length, 1)
       assert.equal(recent[0]?.advisorySent, true)
@@ -598,7 +594,7 @@ test('watchdog-semantic: 冷却期后重复诊断保持提醒去重且独立累�
             verdict: 'looping',
             confidence: 'high',
             evidence: `第 ${callIdx} 次确认原地重复`,
-            suggestedAction: 'pause',
+            suggestedAction: 'follow_up',
             userMessage: '任务疑似循环',
           }),
           modelUsed: 'gemini-helium-low',
@@ -727,7 +723,7 @@ test('watchdog-semantic: 过滤 PLANNER_RESPONSE/read_file/rg 无匹配误判，
             verdict: 'looping',
             confidence: 'high',
             evidence: '重复操作',
-            suggestedAction: 'pause',
+            suggestedAction: 'follow_up',
             userMessage: '任务疑似停滞。',
           }),
           requestedModel: 'gemini-helium-low',
