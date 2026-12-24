@@ -1,83 +1,101 @@
 ---
 name: verify-super-agent
-description: "Verify Super Agent end-to-end across isolated CoordinatorServer, release deploy/rollback, forced worktree isolation, readonly unconfirmed retention, hard budget breakers, real ledger reports, canary suites, and AGY host compatibility. Use when proving a bug fix, gating a release, or checking daily reliability regressions on /Users/pjh/code/super-agent."
+description: "Verify Super Agent end-to-end from a real user perspective using an isolated daemon, real CLI/Hook/Seatbelt/MCP/Panel entrypoints, and optional live agy-cli/codex-cli Workers. Strictly protects production state and port 43123 while catching version skew, hook target skew, Seatbelt PTY denials, and canary ledger pollution."
 ---
 
 # Verify Super Agent
 
-面向 Super Agent（macOS 本机异步多代理协调器）的可复现端到端验证技能。严格区分两层验收：
-1. **离线隔离防回归层**（`scripts/verify-feature.ts`）：在临时 `homeDir`（`SA_ISOLATED_TEST=1`）启动真实 `CoordinatorServer` 并走真实外部入口，不碰正式 `~/.local/state/super-agent/` 与端口 `43123`。
-2. **真实环境发布验收层**（`super-agent report` + `super-agent canary` + AGY App C-01～C-10 清单）：只认正式账本真实工单结果。定量“正常使用”门槛：完成率 ≥ 80%、主目录写入 = 0、平均每单审批 ≤ 1、只读结果丢失 = 0（默认最小样本 10 单）。
+End-to-end, user-POV verification for Super Agent (`/Users/pjh/code/super-agent`). Replaces mocked internal state calls with a clean isolated daemon controller (`scripts/control-super-agent.mjs`) and scenario runner (`scripts/run-scenario.mjs`) covering 6 real-world flows — including real `agy-cli` and `codex-cli` Workers executing Shell commands in isolated git worktrees.
 
 ## Launch
 
-短生命周期验证由 `scripts/verify-feature.ts` 自动完成：
-1. 在临时目录创建独立 `homeDir`（`resolvePaths({ homeDir })`）与测试 Git 仓库，确保不访问正式 `SUPER_AGENT_HOME`。
-2. 启动真实 `CoordinatorServer({ port: 0, watchdogIntervalMs: null, notificationsEnabled: false })`，就绪判据为 `await coord.start()` 返回有效环回端口且 `events.sock` 可连接。
-3. 每次驱动在 `finally` 中停止本次启动的实例并清理临时目录，保留 `--evidence-dir` 下全部证据 JSON。
+Always isolate non-production verification with:
+- Temporary `SUPER_AGENT_HOME` inside `sa-verify-iso-*`
+- Ephemeral non-`43123` loopback port
+- `SA_ISOLATED_TEST=1`
+- `SA_FORBID_OFFICIAL_PORT=43123`
+- `SA_DISABLE_NOTIFICATIONS=1`
 
-对已部署的正式守护进程直接执行只读 Doctor 与 Report 检查，不重启也不修改正式账本。
+```bash
+node .agents/skills/verify-super-agent/scripts/control-super-agent.mjs launch \
+  --state-file .gemini/tmp/verify-evidence/state-manual.json \
+  --evidence-dir .gemini/tmp/verify-evidence \
+  --policy passthrough \
+  --settings-mode single-model
+```
+
+Production red line: never touch `~/.local/state/super-agent/`, port `43123`, `~/.config/super-agent/settings.json`, `~/.gemini/config/hooks.json`, `~/.codex/hooks.json`, or `~/Library/LaunchAgents/` during verification.
 
 ## Doctor
 
-运行零副作用只读体检脚本：
+Zero-side-effect read-only inspection (defaults to production read-only, or pass `--home <dir>`):
 
 ```bash
-node .agents/skills/verify-super-agent/scripts/doctor.mjs
+node .agents/skills/verify-super-agent/scripts/doctor.mjs > .gemini/tmp/verify-evidence/prod-doctor-readonly.json
 ```
 
-输出检查项：
-- `daemon`：在线状态、`pid`、`port`、`buildInfo`（含 `gitSha` 与 `releaseDir`）与 `versionSkew`
-- `release`：`launchd` plist 是否指向独立 `releases/<sha>` 目录（若仍指向开发目录会写入 `warnings`）
-- `hostCompatibility`：`agy --version` 是否在支持范围 `>=1.5.29 <1.7.0` 内，越界时自动降级 `passthrough`
-- `ledger24h`：过去 24 小时 `super-agent report` 真实指标摘要与 `readinessGate`
-- `configs`：AGY App、AGY CLI、Super Agent 三份独立配置文件的解析状态
+Checks:
+- `daemon`: online status, `pid`, `port`, `buildInfo.gitSha`, `localGitSha`, `versionSkew`
+- `release`: `launchdPointsToRelease`
+- `hooks`: `hookTargetSkew` across AGY and Codex `hooks.json`
+- `settingsHealth`: warnings for `MODEL_UNSPECIFIED` or Orchestrator worker defaults
+- `hostCompatibility`: supported AGY CLI version window
+- `ledger24hReal` vs `ledger24hIncludeCanary`: proves canary tickets are excluded from real user metrics by default
 
 ## Drive
 
-按 [features/README.md](features/README.md) 中的 Feature 索引驱动对应回归面：
+Run all 6 scenarios (add `--live-hosts` to execute real `agy-cli` and `codex-cli` Workers):
 
 ```bash
-node --import tsx .agents/skills/verify-super-agent/scripts/verify-feature.ts \
-  --feature all \
+node .agents/skills/verify-super-agent/scripts/run-scenario.mjs \
+  --scenario all \
+  --live-hosts \
   --evidence-dir .gemini/tmp/verify-evidence
 ```
 
-支持 `--feature` 取值：
-- `01-model-config-and-proof`
-- `02-report-draft-and-recovery`
-- `03-approval-and-fast-path`
-- `04-panel-and-router-sessions`
-- `05-deploy-and-rollback`
-- `06-write-isolation-and-readonly-guard`
-- `07-readonly-unconfirmed-and-budget-breaker`
-- `08-real-metrics-canary-and-hygiene`
-- `all`
+Individual scenarios (`--scenario 01`..`06`) map 1:1 to [features/README.md](features/README.md):
+1. `01-daemon-cli-and-doctor`
+2. `02-auto-route-hooks-and-takeover`
+3. `03-seatbelt-pty-and-worktree-isolation`
+4. `04-live-worker-e2e-agy-and-codex`
+5. `05-panel-outbox-and-budget-guardrails`
+6. `06-deploy-rollback-canary-and-report`
 
-发布后真实环境金丝雀与报告联合检查（需守护进程在线）：
+Isolated release canary check (uses an ephemeral isolated daemon by default; pass `--home <dir>` or `--production` only when explicitly authorized):
 
 ```bash
-node .agents/skills/verify-super-agent/scripts/verify-release-canary.mjs --surface agy-cli --since 24h
+node .agents/skills/verify-super-agent/scripts/verify-release-canary.mjs \
+  --surface agy-cli --since 24h \
+  --evidence-dir .gemini/tmp/verify-evidence
 ```
 
 ## Evidence
 
-证据写入 `--evidence-dir` 指定目录（默认 `.gemini/tmp/verify-evidence`），每项 Feature 输出独立 `<feature>.json`，包含验证时间、输入动作、关键响应与断言终态。
+All verification artifacts are written under `.gemini/tmp/verify-evidence/`:
+- `01-daemon-cli-and-doctor.json`
+- `02-auto-route-hooks-and-takeover.json`
+- `03-seatbelt-pty-and-worktree-isolation.json`
+- `04-live-hosts.json`
+- `05-panel-outbox-and-budget-guardrails.json` and `panel-snapshot.html`
+- `06-deploy-rollback-canary-and-report.json`
+- `prod-doctor-readonly.json` (read-only snapshot)
 
-证明标准：
-- 涉及宿主转录解析时必须加载 `verification/fixtures/` 下的脱敏真实产物夹具。
-- 业务缺陷回归必须经真实外部入口触发状态迁移，禁止手工 `store.saveDoc` 跳过故障段。
-- 变更必须同时验证终态字段与副作用（worktree 隔离路径、主目录脏状态、Outbox 回执正文、自动回滚后的软链目标）。
-- 隔离测试必须启用 `SA_ISOLATED_TEST=1` 并确认正式 `state.sqlite` 未被触碰。
+Proof standards:
+- Drive real CLI, Hook, Seatbelt, MCP, and Panel entrypoints — never `store.saveDoc` or internal stubs.
+- Treat any `failed to create PTY`, `operation not permitted`, or `sandbox-exec:.*deny` match in a real Worker transcript as a failure even if ticket status says `completed`.
+- Verify both state and filesystem side effects (worktree file exists, main repo stays clean, outbox drains).
 
 ## Cleanup
 
-`verify-feature.ts` 仅停止自己启动的 `CoordinatorServer` 实例并删除本次创建的临时 `homeDir`；**绝不**按进程名强杀宿主进程，也**绝不**删除 `--evidence-dir` 下的证据文件。清理完成后脚本会校验对应 `<feature>.json` 仍存在且非空。
-
-复核完成后可将 `.gemini/tmp/verify-evidence` 移入废纸篓。
+`run-scenario.mjs` and `verify-release-canary.mjs` call `control-super-agent.mjs teardown` in `finally`:
+- Stops only the PID recorded in the scenario's `state-*.json`
+- Deletes only the temp `sa-verify-iso-*` directory
+- Preserves `.gemini/tmp/verify-evidence/`
+- Verifies production `~/.local/state/super-agent/state.sqlite` `mtimeMs` and `size` match the pre-launch baseline
 
 ## Helpers
 
-- `scripts/doctor.mjs`：`chmod +x`，只读体检（守护进程 + 发布目录 + AGY 兼容性 + 24h 指标 + 三份配置）。调用：`node .agents/skills/verify-super-agent/scripts/doctor.mjs`
-- `scripts/verify-feature.ts`：`chmod +x`，隔离端到端 Feature 驱动与证据采集。调用：`node --import tsx .agents/skills/verify-super-agent/scripts/verify-feature.ts --feature <name> --evidence-dir <dir>`
-- `scripts/verify-release-canary.mjs`：`chmod +x`，联合执行 `doctor`、`canary`（只读/隔离写/暂停后取消三单）与 `report`。调用：`node .agents/skills/verify-super-agent/scripts/verify-release-canary.mjs --surface agy-cli --since 24h`
+- `scripts/control-super-agent.mjs`: Isolated daemon controller (`launch`, `doctor`, `cli`, `hook`, `mcp`, `panel`, `seatbelt-probe`, `teardown`).
+- `scripts/run-scenario.mjs`: Orchestrates scenarios `01`–`06` or `all` with `--live-hosts` and `--evidence-dir`.
+- `scripts/doctor.mjs`: Read-only health check wrapping `control-super-agent.mjs doctor`.
+- `scripts/verify-release-canary.mjs`: Runs `doctor` + strict `canary` + `report` (isolated by default unless `--home` or `--production` is passed).

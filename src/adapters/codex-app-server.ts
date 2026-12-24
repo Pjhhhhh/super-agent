@@ -677,7 +677,7 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     this.codexBin = options.codexBin?.trim() || 'codex'
     this.codexHome = options.codexHome
     this.autoSpawn = options.autoSpawn ?? true
-    this.useHostSeatbelt = options.useHostSeatbelt ?? true
+    this.useHostSeatbelt = options.useHostSeatbelt ?? false
     this.discoverConfigMcpServers = options.discoverConfigMcpServers ?? true
     this.allowedMcpServers = new Set([
       ...DEFAULT_ALLOWED_MCP_SERVERS,

@@ -14,6 +14,7 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { createConsistencyBackup, inspectExistingSqliteStartupSha } from './backup.ts'
+import { installHostHooks } from './hooks-config.ts'
 import { installLaunchdAgents } from './launchd.ts'
 import { resolveDefaultReleasesRoot, type SuperAgentPaths } from './paths.ts'
 
@@ -24,6 +25,9 @@ export interface DeployReleaseOptions {
   readonly paths: SuperAgentPaths
   readonly plistDir?: string
   readonly loadLaunchd?: boolean
+  readonly syncHooks?: boolean
+  readonly agyHooksPath?: string
+  readonly codexHooksPath?: string
   readonly skipChecks?: boolean
   readonly skipInstall?: boolean
   readonly healthTimeoutMs?: number
@@ -57,6 +61,7 @@ export interface DeployReleaseResult {
   readonly backupCreated: boolean
   readonly healthOk: boolean
   readonly canaryOk: boolean | null
+  readonly hooksSynced?: boolean
   readonly error?: string
 }
 
@@ -65,6 +70,9 @@ export interface RollbackReleaseOptions {
   readonly paths: SuperAgentPaths
   readonly plistDir?: string
   readonly loadLaunchd?: boolean
+  readonly syncHooks?: boolean
+  readonly agyHooksPath?: string
+  readonly codexHooksPath?: string
   readonly sourceRepoDir?: string
   readonly restartFn?: DeployReleaseOptions['restartFn']
   readonly healthTimeoutMs?: number
@@ -76,6 +84,7 @@ export interface RollbackReleaseResult {
   readonly currentLink: string
   readonly previousReleaseDir: string | null
   readonly activeReleaseDir: string | null
+  readonly hooksSynced?: boolean
   readonly error?: string
 }
 
@@ -256,6 +265,7 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
   atomicSwitchSymlink(currentLink, targetReleaseDir)
 
   const cliEntry = join(currentLink, 'src', 'cli.ts')
+  let hooksSynced = false
   const applyRuntime = async (releaseDir: string, gitSha: string | null, isRollback: boolean) => {
     installLaunchdAgents({
       paths: options.paths,
@@ -265,6 +275,16 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
       plistDir: options.plistDir,
       load: options.loadLaunchd === true && !options.restartFn,
     })
+    if (options.syncHooks === true) {
+      installHostHooks({
+        homeDir: options.paths.homeDir,
+        agyHooksPath: options.agyHooksPath,
+        codexHooksPath: options.codexHooksPath,
+        hookScriptPath: join(currentLink, 'bin', 'auto-route-hook.mjs'),
+        gitSha: gitSha ?? undefined,
+      })
+      hooksSynced = true
+    }
     if (options.restartFn) {
       await options.restartFn({ currentLink, releaseDir, cliEntry, sourceRepoDir, gitSha, isRollback })
     }
@@ -284,6 +304,7 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
         backupCreated,
         healthOk: false,
         canaryOk: null,
+        hooksSynced,
         error: reason,
       }
     }
@@ -306,6 +327,7 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
       backupCreated,
       healthOk: false,
       canaryOk: null,
+      hooksSynced,
       error: reason,
     }
   }
@@ -347,6 +369,7 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
     backupCreated,
     healthOk,
     canaryOk,
+    hooksSynced,
   }
 }
 
@@ -388,6 +411,17 @@ export async function rollbackRelease(options: RollbackReleaseOptions): Promise<
     plistDir: options.plistDir,
     load: options.loadLaunchd === true && !options.restartFn,
   })
+  let hooksSynced = false
+  if (options.syncHooks === true) {
+    installHostHooks({
+      homeDir: options.paths.homeDir,
+      agyHooksPath: options.agyHooksPath,
+      codexHooksPath: options.codexHooksPath,
+      hookScriptPath: join(currentLink, 'bin', 'auto-route-hook.mjs'),
+      gitSha: targetSha ?? undefined,
+    })
+    hooksSynced = true
+  }
   if (options.restartFn) {
     await options.restartFn({
       currentLink,
@@ -411,6 +445,7 @@ export async function rollbackRelease(options: RollbackReleaseOptions): Promise<
         currentLink,
         previousReleaseDir,
         activeReleaseDir: previousReleaseDir,
+        hooksSynced,
         error: health.error,
       }
     }
@@ -420,6 +455,7 @@ export async function rollbackRelease(options: RollbackReleaseOptions): Promise<
     currentLink,
     previousReleaseDir: priorCurrent,
     activeReleaseDir: previousReleaseDir,
+    hooksSynced,
   }
 }
 

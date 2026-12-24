@@ -39,7 +39,7 @@ import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents } from './launchd.ts'
 import { deployRelease, rollbackRelease } from './deploy.ts'
 import { formatReportText, generateLedgerReport } from './report.ts'
-import { runCanarySuite } from './canary.ts'
+import { drainCanaryOutboxViaInbox, inspectDoctorDiagnostics, runCanarySuite } from './canary.ts'
 import { probeAgyHostCompatibility } from './host-version.ts'
 import { readReleaseMeta, resolveDefaultReleasesRoot } from './paths.ts'
 import {
@@ -80,6 +80,9 @@ const BOOLEAN_FLAGS = new Set([
   '--skip-install',
   '--canary',
   '--no-canary',
+  '--include-canary',
+  '--sync-hooks',
+  '--no-sync-hooks',
   '--rollback-release',
   '--no-workspace',
   '--all',
@@ -336,6 +339,7 @@ function loadDaemonConnection(homeOverride?: string): DaemonConnection | null {
   if (!isPidAlive(pid)) return null
   const port = parseStrictInt(info.port)
   if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) return null
+  assertAllowedPort(port)
   const authToken = readFileSync(paths.authTokenPath, 'utf8').trim()
   return authToken ? { port, authToken } : null
 }
@@ -1021,7 +1025,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const surfaceRaw = parsed.flags.get('--surface')
     const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : null
     const format = (parsed.flags.get('--format') ?? 'json').toLowerCase()
-    const report = generateLedgerReport({ dbPath: paths.dbPath, since, surface })
+    const report = generateLedgerReport({
+      dbPath: paths.dbPath,
+      since,
+      surface,
+      includeCanary: parsed.booleans.has('--include-canary'),
+    })
     if (format === 'text') {
       process.stdout.write(`${formatReportText(report)}\n`)
     } else {
@@ -1045,6 +1054,12 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const localMeta = readReleaseMeta()
     const localGitSha = resolveRepoGitSha()
+    const diag = inspectDoctorDiagnostics({
+      agyHooksPath: parsed.flags.get('--agy-hooks') ?? join(homedir(), '.gemini', 'config', 'hooks.json'),
+      codexHooksPath: parsed.flags.get('--codex-hooks') ?? join(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'), 'hooks.json'),
+      settingsFile: parsed.flags.get('--settings') ?? defaultSettingsPath(),
+      launchdPointsToRelease,
+    })
     const conn = (() => { try { return loadDaemonConnection(homeOverride) } catch { return null } })()
     let daemon: Record<string, unknown> = { online: false }
     if (conn) {
@@ -1066,7 +1081,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         daemon = { online: false, error: err instanceof Error ? err.message : String(err) }
       }
     }
-    const out = {
+    process.stdout.write(`${JSON.stringify({
       checkedAt: new Date().toISOString(),
       homeDir: paths.homeDir,
       daemon,
@@ -1077,9 +1092,10 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         launchdWorkingDir,
         launchdPointsToRelease,
       },
+      hooks: diag.hooks,
+      settingsHealth: diag.settingsHealth,
       hostCompatibility,
-    }
-    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`)
+    }, null, 2)}\n`)
     return
   }
 
@@ -1095,6 +1111,8 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       homeDir: paths.homeDir,
       surface,
       timeoutMs,
+      verifyRealExecution: true,
+      drainOutbox: args => drainCanaryOutboxViaInbox(conn, args),
       caller: {
         callTool: (toolName, args, s, sid, ws) =>
           callRouterMcpTool(conn, toolName, args, s, sid, ws) as Promise<Record<string, unknown>>,
@@ -1111,6 +1129,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const releasesRoot = parsed.flags.get('--releases-dir')
     const plistDir = parsed.flags.get('--plist-dir')
     const loadLaunchd = !parsed.booleans.has('--no-load')
+    const explicitSyncHooks = parsed.booleans.has('--sync-hooks')
+    const noSyncHooks = parsed.booleans.has('--no-sync-hooks')
+    const syncHooks = noSyncHooks ? false : (explicitSyncHooks || (loadLaunchd && !releasesRoot && !plistDir))
+    const agyHooksPath = parsed.flags.get('--agy-hooks')
+    const codexHooksPath = parsed.flags.get('--codex-hooks')
     const healthTimeoutRaw = parsed.flags.get('--health-timeout-ms')
     const healthTimeoutMs = healthTimeoutRaw ? parseIntFlag(healthTimeoutRaw, '--health-timeout-ms', { min: 200, max: 120_000 }) : 10_000
     if (parsed.booleans.has('--rollback-release') || parsed.positionals[0] === 'rollback') {
@@ -1119,6 +1142,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         paths,
         plistDir,
         loadLaunchd,
+        syncHooks,
+        agyHooksPath,
+        codexHooksPath,
         sourceRepoDir,
         healthTimeoutMs,
       })
@@ -1134,6 +1160,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       paths,
       plistDir,
       loadLaunchd,
+      syncHooks,
+      agyHooksPath,
+      codexHooksPath,
       skipChecks: parsed.booleans.has('--skip-checks'),
       skipInstall: parsed.booleans.has('--skip-install'),
       healthTimeoutMs,
@@ -1147,6 +1176,8 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
               const c = await runCanarySuite({
                 homeDir: paths.homeDir,
                 timeoutMs: canaryTimeoutMs,
+                verifyRealExecution: true,
+                drainOutbox: args => drainCanaryOutboxViaInbox(conn, args),
                 caller: {
                   callTool: (toolName, args, s, sid, ws) =>
                     callRouterMcpTool(conn, toolName, args, s, sid, ws) as Promise<Record<string, unknown>>,

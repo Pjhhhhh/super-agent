@@ -59,6 +59,7 @@ export interface LedgerReport {
   }
   readonly hygiene: {
     readonly testSessionPollutionCount: number
+    readonly excludedCanaryTickets: number
   }
   readonly readinessGate: {
     readonly status: 'pass' | 'fail' | 'insufficient_data'
@@ -71,6 +72,7 @@ export interface GenerateLedgerReportOptions {
   readonly dbPath: string
   readonly since?: string
   readonly surface?: PoolKey | null
+  readonly includeCanary?: boolean
   readonly now?: () => string
   readonly minSamples?: number
   readonly minCompletionRate?: number
@@ -142,6 +144,12 @@ function classifyFailureReason(raw: string): string {
   return 'other'
 }
 
+function isCanaryTicket(row: Record<string, unknown>): boolean {
+  const sid = String(row.client_session_id ?? '')
+  const ws = String(row.workspace_dir ?? '').replaceAll('\\', '/')
+  return sid.startsWith('canary-') || ws.includes('/sa-canary-')
+}
+
 function isTempTestWorkspace(workspaceDir: string): boolean {
   const norm = workspaceDir.replaceAll('\\', '/')
   return norm.startsWith('/tmp/')
@@ -210,7 +218,7 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
       budgetBreaches: 0,
       lostResults: 0,
       outbox: { pendingCount: 0, expiredCount: 0, oldestPendingAgeMs: null, medianFirstReceiptLatencyMs: null, p95FirstReceiptLatencyMs: null },
-      hygiene: { testSessionPollutionCount: 0 },
+      hygiene: { testSessionPollutionCount: 0, excludedCanaryTickets: 0 },
       readinessGate: { status: 'insufficient_data', minSamples, checks: [] },
     }
   }
@@ -236,11 +244,40 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
       ticketParams.push(surfaceFilter)
     }
     const ticketWhere = ticketClauses.length ? `WHERE ${ticketClauses.join(' AND ')}` : ''
-    const tickets = hasTickets
-      ? (db.prepare(`SELECT id, surface, access_mode, workspace_dir, status, wait_reason, summary, created_at, updated_at, active_assignment_id, active_generation FROM sa_ticket_index ${ticketWhere}`).all(...ticketParams) as Array<Record<string, unknown>>)
+    const ticketCols = hasTickets ? (db.prepare('PRAGMA table_info(sa_ticket_index)').all() as Array<{ name?: string }>) : []
+    const hasClientSessionCol = ticketCols.some(c => c.name === 'client_session_id')
+    const hasCoreIdCol = ticketCols.some(c => c.name === 'core_id')
+    const extraClient = hasClientSessionCol ? ', client_session_id' : ''
+    const extraCore = hasCoreIdCol ? ', core_id' : ''
+    const rawTickets = hasTickets
+      ? (db.prepare(`SELECT id, surface, access_mode, workspace_dir, status, wait_reason, summary, created_at, updated_at, active_assignment_id, active_generation${extraClient}${extraCore} FROM sa_ticket_index ${ticketWhere}`).all(...ticketParams) as Array<Record<string, unknown>>)
       : []
+    const excludedCanaryTickets = new Set<string>()
+    const canaryOutboxRefs = new Set<string>()
+    const recordCanaryRef = (row: Record<string, unknown>): void => {
+      canaryOutboxRefs.add(String(row.id))
+      if (hasCoreIdCol && typeof row.core_id === 'string' && row.core_id.trim()) canaryOutboxRefs.add(row.core_id.trim())
+    }
+    if (!options.includeCanary && hasTickets) {
+      const allRows = db.prepare(`SELECT id, workspace_dir, summary, wait_reason${extraClient}${extraCore} FROM sa_ticket_index`).all() as Array<Record<string, unknown>>
+      for (const row of allRows) {
+        if (isCanaryTicket(row)) recordCanaryRef(row)
+      }
+    }
+    const tickets = options.includeCanary ? rawTickets : rawTickets.filter(t => {
+      if (!isCanaryTicket(t)) return true
+      excludedCanaryTickets.add(String(t.id))
+      recordCanaryRef(t)
+      return false
+    })
 
     const ticketIds = new Set(tickets.map(t => String(t.id)))
+    const coreIdToTicketId = new Map<string, string>()
+    if (hasCoreIdCol) {
+      for (const t of tickets) {
+        if (typeof t.core_id === 'string' && t.core_id.trim()) coreIdToTicketId.set(t.core_id.trim(), String(t.id))
+      }
+    }
     const ticketMap = new Map(tickets.map(t => [String(t.id), t]))
 
     const modelProofByKey = new Map<string, Record<string, unknown>>()
@@ -382,6 +419,7 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
       for (const o of outboxRows) {
         const oid = String(o.id)
         const tid = typeof o.ticket_id === 'string' ? o.ticket_id : null
+        if (!options.includeCanary && tid && canaryOutboxRefs.has(tid)) continue
         const status = String(o.status)
         const createdMs = Date.parse(String(o.created_at))
         if (status === 'pending') {
@@ -393,13 +431,14 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
         } else if (status === 'expired') {
           expiredCount++
         }
-        if (tid && ticketIds.has(tid) && !Number.isNaN(createdMs)) {
+        const mappedTid = tid ? (ticketIds.has(tid) ? tid : coreIdToTicketId.get(tid) ?? null) : null
+        if (mappedTid && !Number.isNaN(createdMs)) {
           const audit = deliveryAuditByOutbox.get(oid)
           const deliveredAt = typeof audit?.hostAcceptedAt === 'string' ? Date.parse(audit.hostAcceptedAt) : NaN
           if (!Number.isNaN(deliveredAt) && deliveredAt >= createdMs) {
             const latency = deliveredAt - createdMs
-            const prev = firstReceiptByTicket.get(tid)
-            if (prev === undefined || latency < prev) firstReceiptByTicket.set(tid, latency)
+            const prev = firstReceiptByTicket.get(mappedTid)
+            if (prev === undefined || latency < prev) firstReceiptByTicket.set(mappedTid, latency)
           }
         }
       }
@@ -503,6 +542,7 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
       },
       hygiene: {
         testSessionPollutionCount,
+        excludedCanaryTickets: excludedCanaryTickets.size,
       },
       readinessGate: {
         status: readinessStatus,
@@ -516,6 +556,7 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
 }
 
 export function formatReportText(report: LedgerReport): string {
+  const canaryNote = report.hygiene.excludedCanaryTickets > 0 ? ` | 已排除金丝雀 ${report.hygiene.excludedCanaryTickets} 单` : ''
   const lines = [
     `Super Agent 账本报告（窗口: ${report.window.since}, 工单总数: ${report.window.totalTickets}）`,
     `就绪门禁: ${report.readinessGate.status}`,
@@ -523,7 +564,7 @@ export function formatReportText(report: LedgerReport): string {
     `审批: 总计 ${report.approvals.approvalCount} 次（拒/过期 ${report.approvals.deniedOrExpiredCount}，均单 ${report.approvals.avgApprovalsPerTicket}）`,
     `消耗: 总 Token ${report.usage.totalTokens}（均单 ${report.usage.avgTokensPerTicket}，峰值 ${report.usage.maxTokensPerTicket}）`,
     `Outbox: pending ${report.outbox.pendingCount} | expired ${report.outbox.expiredCount} | 最老滞留 ${report.outbox.oldestPendingAgeMs ?? 0}ms`,
-    `账本卫生: 临时目录 Router 会话 ${report.hygiene.testSessionPollutionCount} 条`,
+    `账本卫生: 临时目录 Router 会话 ${report.hygiene.testSessionPollutionCount} 条${canaryNote}`,
   ]
   for (const [surface, stats] of Object.entries(report.bySurface)) {
     const rate = stats.completionRate === null ? 'n/a' : `${(stats.completionRate * 100).toFixed(1)}%`

@@ -136,12 +136,26 @@ export function ensurePaths(paths: SuperAgentPaths): void {
   }
 }
 
+function linkHostAgyOauthToken(cliDir: string): void {
+  const hostToken = join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  if (!existsSync(hostToken)) return
+  const targetToken = join(cliDir, 'antigravity-oauth-token')
+  try {
+    const stat = lstatSync(targetToken)
+    if (stat.isSymbolicLink() && canonicalPath(targetToken) === canonicalPath(hostToken)) return
+    unlinkSync(targetToken)
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+  symlinkSync(hostToken, targetToken)
+}
+
 export function ensureIsolatedAgyGeminiDir(homeDir: string): string {
   const geminiDir = join(resolve(homeDir), 'agy-gemini')
   const configDir = join(geminiDir, 'config')
+  const cliDir = join(geminiDir, 'antigravity-cli')
   const mcpConfigPath = join(configDir, 'mcp_config.json')
-  mkdirSync(geminiDir, { recursive: true, mode: 0o700 })
   mkdirSync(configDir, { recursive: true, mode: 0o700 })
+  mkdirSync(cliDir, { recursive: true, mode: 0o700 })
+  linkHostAgyOauthToken(cliDir)
   const expected = '{"mcpServers":{}}\n'
   let needsWrite = true
   try {
@@ -197,6 +211,7 @@ export function ensureIsolatedAgyWorkerGeminiDir(
   const workerCliDir = join(workerGeminiDir, 'antigravity-cli')
   mkdirSync(workerConfigDir, { recursive: true, mode: 0o700 })
   mkdirSync(workerCliDir, { recursive: true, mode: 0o700 })
+  linkHostAgyOauthToken(workerCliDir)
   const mcpConfigPath = join(workerConfigDir, 'mcp_config.json')
   const expectedMcp = '{"mcpServers":{}}\n'
   let needsMcpWrite = true
@@ -246,24 +261,7 @@ export function ensureIsolatedAgyWatchdogHome(homeDir: string): {
   mkdirSync(brainDir, { recursive: true, mode: 0o700 })
   writeJsonAtomic600(join(configDir, 'mcp_config.json'), { mcpServers: {} })
   writeJsonAtomic600(join(configDir, 'hooks.json'), {})
-  const hostToken = join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
-  const targetToken = join(cliDir, 'antigravity-oauth-token')
-  if (existsSync(hostToken)) {
-    let tokenReady = false
-    try {
-      const stat = lstatSync(targetToken)
-      if (stat.isSymbolicLink() && canonicalPath(targetToken) === canonicalPath(hostToken)) {
-        tokenReady = true
-      } else {
-        unlinkSync(targetToken)
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
-    if (!tokenReady) {
-      symlinkSync(hostToken, targetToken)
-    }
-  }
+  linkHostAgyOauthToken(cliDir)
   return { isolatedHome, brainDir }
 }
 

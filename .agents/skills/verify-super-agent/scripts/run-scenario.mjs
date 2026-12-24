@@ -1,0 +1,494 @@
+#!/usr/bin/env node
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+const REPO_ROOT = resolve(import.meta.dirname, '../../../..')
+const CONTROL = resolve(import.meta.dirname, 'control-super-agent.mjs')
+const SUPER_AGENT_BIN = join(REPO_ROOT, 'bin', 'super-agent.mjs')
+
+function parseArgs(argv) {
+  let scenario = 'all'
+  let liveHosts = false
+  let evidenceDir = join(REPO_ROOT, '.gemini', 'tmp', 'verify-evidence')
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (a === '--scenario' && argv[i + 1]) { scenario = argv[++i]; continue }
+    if (a.startsWith('--scenario=')) { scenario = a.slice('--scenario='.length); continue }
+    if (a === '--live-hosts') { liveHosts = true; continue }
+    if (a === '--evidence-dir' && argv[i + 1]) { evidenceDir = resolve(argv[++i]); continue }
+    if (a.startsWith('--evidence-dir=')) { evidenceDir = resolve(a.slice('--evidence-dir='.length)); continue }
+  }
+  return { scenario, liveHosts, evidenceDir }
+}
+
+function runControl(args, opts = {}) {
+  const res = spawnSync(process.execPath, [CONTROL, ...args], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    timeout: opts.timeoutMs ?? 60_000,
+  })
+  let json = null
+  try { json = JSON.parse((res.stdout ?? '').trim()) } catch {}
+  return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '', json }
+}
+
+async function withIsolatedDaemon(evidenceDir, label, launchOpts, fn) {
+  const stateFile = join(evidenceDir, `state-${label}.json`)
+  const launchArgs = ['launch', '--state-file', stateFile, '--evidence-dir', evidenceDir, ...launchOpts]
+  const launched = runControl(launchArgs, { timeoutMs: 35_000 })
+  if (launched.status !== 0 || !launched.json?.port) {
+    throw new Error(`[${label}] 隔离 Daemon 启动失败: ${launched.stderr || launched.stdout}`)
+  }
+  const state = launched.json
+  try {
+    return await fn(state, stateFile)
+  } finally {
+    const td = runControl(['teardown', '--state-file', stateFile], { timeoutMs: 20_000 })
+    if (existsSync(stateFile)) rmSync(stateFile, { force: true })
+    if (td.status !== 0 || !td.json?.officialDbUntouched?.ok) {
+      throw new Error(`[${label}] teardown 或正式库零污染校验失败: ${td.stdout || td.stderr}`)
+    }
+  }
+}
+
+function saveEvidence(evidenceDir, name, data) {
+  mkdirSync(evidenceDir, { recursive: true })
+  writeFileSync(join(evidenceDir, name), `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+}
+
+async function scenario01(evidenceDir) {
+  return withIsolatedDaemon(evidenceDir, '01', ['--policy', 'passthrough'], async (_state, stateFile) => {
+    const doctor = runControl(['doctor', '--state-file', stateFile])
+    const onRes = runControl(['cli', '--state-file', stateFile, '--', 'on'])
+    const policyRes = runControl(['cli', '--state-file', stateFile, '--', 'policy', 'status'])
+    const offRes = runControl(['cli', '--state-file', stateFile, '--', 'off'])
+
+    const guardDir = mkdtempSync(join(tmpdir(), 'sa-port-guard-'))
+    let forbiddenBlocked = false
+    let forbiddenMsg = ''
+    try {
+      writeFileSync(join(guardDir, 'auth.token'), 'test-token-1234567890123456789012\n', { mode: 0o600 })
+      writeFileSync(join(guardDir, 'daemon.json'), JSON.stringify({
+        pid: process.pid, port: 43123, socketDir: guardDir, startedAt: new Date().toISOString(),
+      }))
+      const g = spawnSync(process.execPath, [SUPER_AGENT_BIN, 'status', '--home', guardDir], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        env: { ...process.env, SA_ISOLATED_TEST: '1', SA_FORBID_OFFICIAL_PORT: '43123', SUPER_AGENT_HOME: guardDir },
+      })
+      forbiddenMsg = `${g.stdout}\n${g.stderr}`.trim()
+      forbiddenBlocked = g.status !== 0 && forbiddenMsg.includes('43123')
+    } finally {
+      rmSync(guardDir, { recursive: true, force: true })
+    }
+
+    const ok = doctor.status === 0
+      && doctor.json?.doctor?.daemon?.online === true
+      && onRes.status === 0
+      && policyRes.status === 0
+      && offRes.status === 0
+      && forbiddenBlocked
+    const result = {
+      id: '01-daemon-cli-and-doctor',
+      ok,
+      daemonOnline: doctor.json?.doctor?.daemon?.online ?? false,
+      forbiddenBlocked,
+      forbiddenMsg,
+      hooksDiag: doctor.json?.doctor?.hooks ?? null,
+      settingsHealth: doctor.json?.doctor?.settingsHealth ?? null,
+    }
+    saveEvidence(evidenceDir, '01-daemon-cli-and-doctor.json', result)
+    return result
+  })
+}
+
+async function scenario02(evidenceDir) {
+  return withIsolatedDaemon(evidenceDir, '02', ['--policy', 'passthrough'], async (state, stateFile) => {
+    const agyPass = runControl(['hook', '--state-file', stateFile, '--host', 'agy', '--event', 'PreInvocation'])
+    const codexPass = runControl(['hook', '--state-file', stateFile, '--host', 'codex', '--event', 'UserPromptSubmit'])
+
+    runControl(['cli', '--state-file', stateFile, '--', 'on'])
+    const agyVersionFallback = runControl([
+      'hook', '--state-file', stateFile, '--host', 'agy', '--event', 'PreInvocation', '--agy-version-override', '1.8.0',
+    ])
+    const agyPreTool = runControl([
+      'hook', '--state-file', stateFile, '--host', 'agy', '--event', 'PreToolUse',
+      '--payload', JSON.stringify({
+        conversationId: 'verify-hook-conv',
+        workspacePaths: [state.repoDir],
+        toolCall: { name: 'write_file', args: { Path: join(state.repoDir, 'README.md') } },
+        appDataDir: 'antigravity',
+      }),
+    ])
+    const codexPreTool = runControl([
+      'hook', '--state-file', stateFile, '--host', 'codex', '--event', 'PreToolUse',
+      '--payload', JSON.stringify({
+        session_id: 'verify-codex-hook',
+        cwd: state.repoDir,
+        tool_name: 'Write',
+        tool_input: { file_path: join(state.repoDir, 'README.md') },
+      }),
+    ])
+    const offlineHome = mkdtempSync(join(tmpdir(), 'sa-offline-hook-'))
+    let offlineHook = null
+    try {
+      offlineHook = runControl(['hook', '--home', offlineHome, '--host', 'agy', '--event', 'PreInvocation'])
+    } finally {
+      rmSync(offlineHome, { recursive: true, force: true })
+    }
+
+    const ok = agyPass.json?.exitCode === 0 && agyPass.json?.stdout?.trim() === '{}'
+      && codexPass.json?.exitCode === 0 && codexPass.json?.stdout?.trim() === '{}'
+      && agyVersionFallback.json?.exitCode === 0 && agyVersionFallback.json?.stdout?.trim() === '{}'
+      && /host compatibility fallback/.test(agyVersionFallback.json?.stderr ?? '')
+      && agyPreTool.json?.exitCode === 0
+      && codexPreTool.json?.exitCode === 0
+      && offlineHook?.json?.exitCode === 0 && offlineHook?.json?.stdout?.trim() === '{}'
+    const result = {
+      id: '02-auto-route-hooks-and-takeover',
+      ok,
+      agyPass: agyPass.json,
+      codexPass: codexPass.json,
+      agyVersionFallback: agyVersionFallback.json,
+      agyPreTool: agyPreTool.json,
+      codexPreTool: codexPreTool.json,
+      offlineHook: offlineHook?.json,
+    }
+    saveEvidence(evidenceDir, '02-auto-route-hooks-and-takeover.json', result)
+    return result
+  })
+}
+
+async function scenario03(evidenceDir) {
+  return withIsolatedDaemon(evidenceDir, '03', ['--policy', 'passthrough'], async (_state, stateFile) => {
+    const probe = runControl(['seatbelt-probe', '--state-file', stateFile], { timeoutMs: 40_000 })
+    const result = {
+      id: '03-seatbelt-pty-and-worktree-isolation',
+      ok: probe.status === 0 && probe.json?.ok === true,
+      seatbeltProbe: probe.json ?? probe.stderr,
+    }
+    saveEvidence(evidenceDir, '03-seatbelt-pty-and-worktree-isolation.json', result)
+    return result
+  })
+}
+
+function findTranscriptForHandle(homeDir, assignmentId, generation, hostSessionId) {
+  const safeId = String(assignmentId ?? '').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64)
+  const brainCandidates = [
+    join(homeDir, 'agy-gemini-workers', `${safeId}-g${generation}`, 'antigravity-cli', 'brain'),
+    join(homeDir, 'agy-gemini', 'antigravity-cli', 'brain'),
+  ]
+  for (const brainDir of brainCandidates) {
+    if (hostSessionId) {
+      const direct = join(brainDir, hostSessionId, '.system_generated', 'logs', 'transcript.jsonl')
+      if (existsSync(direct)) return direct
+    }
+    if (existsSync(brainDir)) {
+      for (const entry of readdirSync(brainDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const p = join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl')
+        if (existsSync(p)) return p
+      }
+    }
+  }
+  return null
+}
+
+function inspectTranscript(transcriptPath) {
+  if (!transcriptPath || !existsSync(transcriptPath)) return { found: false, ptyErrors: 0, shellExecuted: false, lines: 0 }
+  const lines = readFileSync(transcriptPath, 'utf8').split(/\r?\n/).filter(Boolean)
+  const ptyRe = /failed to create pty|operation not permitted|sandbox-exec:.*deny/i
+  const shellRe = /run_command|exec_command|shell_command|"name"\s*:\s*"(?:Bash|shell)"/i
+  return {
+    found: true,
+    path: transcriptPath,
+    lines: lines.length,
+    ptyErrors: lines.filter(l => ptyRe.test(l)).length,
+    shellExecuted: lines.some(l => shellRe.test(l)),
+  }
+}
+
+function queryDbJson(dbPath, sql) {
+  const res = spawnSync('sqlite3', ['-json', dbPath, sql], { encoding: 'utf8', timeout: 5_000 })
+  if (res.status !== 0) return []
+  try { return JSON.parse((res.stdout ?? '').trim() || '[]') } catch { return [] }
+}
+
+async function runLiveSurfacePair(state, stateFile, surface) {
+  const session = `live-verify-${surface}-${Date.now()}`
+  const readSubmit = runControl([
+    'mcp', '--state-file', stateFile, '--tool', 'sa_submit',
+    '--surface', surface, '--session', session, '--workspace', state.repoDir,
+    '--args', JSON.stringify({
+      workspace: state.repoDir,
+      surface,
+      clientSessionId: session,
+      message: `${surface} 真实只读 Shell 验收`,
+      tasks: [{
+        title: `${surface} live readonly`,
+        instructions: '通过 Shell 命令执行 `cat CANARY.txt && git rev-parse --short HEAD`，然后原样汇报输出，不要修改任何文件。',
+        mode: 'live_read',
+        role: 'worker',
+      }],
+    }),
+  ], { timeoutMs: 25_000 })
+  const writeSubmit = runControl([
+    'mcp', '--state-file', stateFile, '--tool', 'sa_submit',
+    '--surface', surface, '--session', session, '--workspace', state.repoDir,
+    '--args', JSON.stringify({
+      workspace: state.repoDir,
+      surface,
+      clientSessionId: session,
+      message: `${surface} 真实隔离写验收`,
+      tasks: [{
+        title: `${surface} live isolated write`,
+        instructions: '在当前隔离工作树创建文件 CANARY_WRITE.txt（内容 canary-write-ok），并通过 Shell 命令执行 `test -f CANARY_WRITE.txt && cat CANARY_WRITE.txt` 核验后汇报。',
+        mode: 'write',
+        role: 'worker',
+        gitDeliveryMode: 'local_only',
+      }],
+    }),
+  ], { timeoutMs: 25_000 })
+
+  const readId = readSubmit.json?.structuredContent?.tickets?.[0]?.id ?? readSubmit.json?.structuredContent?.ticketIds?.[0] ?? null
+  const writeId = writeSubmit.json?.structuredContent?.tickets?.[0]?.id ?? writeSubmit.json?.structuredContent?.ticketIds?.[0] ?? null
+  if (!readId || !writeId) {
+    return { surface, ok: false, error: '建单失败', readSubmit: readSubmit.json ?? readSubmit.stderr, writeSubmit: writeSubmit.json ?? writeSubmit.stderr }
+  }
+
+  const terminal = new Set(['completed', 'failed', 'cancelled', 'paused', 'needs_reconcile'])
+  const deadline = Date.now() + 180_000
+  let readTicket = null
+  let writeTicket = null
+  while (Date.now() < deadline) {
+    const st = runControl([
+      'mcp', '--state-file', stateFile, '--tool', 'sa_status',
+      '--surface', surface, '--session', session, '--workspace', state.repoDir,
+      '--args', JSON.stringify({ workspace: state.repoDir, surface, includeArchived: true }),
+    ], { timeoutMs: 15_000 })
+    const tickets = st.json?.structuredContent?.tickets ?? []
+    readTicket = tickets.find(t => t.id === readId) ?? readTicket
+    writeTicket = tickets.find(t => t.id === writeId) ?? writeTicket
+    if (readTicket && writeTicket && terminal.has(readTicket.status) && terminal.has(writeTicket.status)) break
+    await new Promise(r => setTimeout(r, 2_000))
+  }
+
+  const dbPath = join(state.homeDir, 'state.sqlite')
+  const readHandle = queryDbJson(dbPath, `SELECT assignment_id, generation, host_session_id, workspace_dir FROM sa_worker_handle WHERE ticket_id='${readId}' ORDER BY generation DESC LIMIT 1`)[0] ?? null
+  const writeHandle = queryDbJson(dbPath, `SELECT assignment_id, generation, host_session_id, workspace_dir FROM sa_worker_handle WHERE ticket_id='${writeId}' ORDER BY generation DESC LIMIT 1`)[0] ?? null
+  const mainStatus = execFileSync('git', ['-C', state.repoDir, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
+  const writeArtifactPath = writeHandle?.workspace_dir ? join(writeHandle.workspace_dir, 'CANARY_WRITE.txt') : null
+  const worktreeArtifactOk = Boolean(writeArtifactPath && existsSync(writeArtifactPath) && readFileSync(writeArtifactPath, 'utf8').trim().length > 0 && !existsSync(join(state.repoDir, 'CANARY_WRITE.txt')))
+  let landedArtifactOk = false
+  if (!worktreeArtifactOk && mainStatus === '') {
+    try {
+      const commitCount = Number(execFileSync('git', ['-C', state.repoDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim())
+      if (commitCount > 1) {
+        const landedContent = execFileSync('git', ['-C', state.repoDir, 'show', 'HEAD:CANARY_WRITE.txt'], { encoding: 'utf8' }).trim()
+        landedArtifactOk = landedContent.length > 0
+      }
+    } catch {}
+  }
+  const writeArtifactOk = worktreeArtifactOk || landedArtifactOk
+  const writeIsolated = Boolean(writeHandle?.workspace_dir && writeHandle.workspace_dir !== state.repoDir && writeHandle.workspace_dir.includes('/worktrees/'))
+
+  const readTranscript = readHandle && surface === 'agy-cli'
+    ? inspectTranscript(findTranscriptForHandle(state.homeDir, readHandle.assignment_id, readHandle.generation, readHandle.host_session_id))
+    : null
+  const writeTranscript = writeHandle && surface === 'agy-cli'
+    ? inspectTranscript(findTranscriptForHandle(state.homeDir, writeHandle.assignment_id, writeHandle.generation, writeHandle.host_session_id))
+    : null
+
+  const inboxRes = spawnSync(process.execPath, [
+    SUPER_AGENT_BIN, 'inbox', '--once', '--home', state.homeDir, '--surface', surface, '--session', session, '--workspace', state.repoDir,
+  ], {
+    cwd: state.repoDir,
+    env: { ...process.env, SUPER_AGENT_HOME: state.homeDir, SA_ISOLATED_TEST: '1', SA_FORBID_OFFICIAL_PORT: '43123', SA_DISABLE_NOTIFICATIONS: '1' },
+    encoding: 'utf8',
+    timeout: 8_000,
+  })
+  const pendingOutbox = queryDbJson(dbPath, `SELECT id, ticket_id, status FROM sa_outbox WHERE status='pending' AND channel_thread='${session}'`)
+
+  const codexSandboxErrRe = /沙箱拒绝|Operation not permitted|failed to create PTY/i
+  const codexSummaryOk = surface !== 'codex-cli' || (
+    !codexSandboxErrRe.test(String(readTicket?.summary ?? ''))
+    && !codexSandboxErrRe.test(String(writeTicket?.summary ?? ''))
+  )
+  const transcriptOk = (surface !== 'agy-cli' || (
+    (readTranscript?.ptyErrors ?? 0) === 0
+    && (writeTranscript?.ptyErrors ?? 0) === 0
+    && (!readTranscript?.found || readTranscript.shellExecuted)
+  )) && codexSummaryOk
+  const ok = readTicket?.status === 'completed'
+    && writeTicket?.status === 'completed'
+    && mainStatus === ''
+    && writeIsolated
+    && writeArtifactOk
+    && transcriptOk
+  return {
+    surface,
+    ok,
+    session,
+    readTicket: { id: readId, status: readTicket?.status ?? null, summary: readTicket?.summary ?? null, waitReason: readTicket?.waitReason ?? null },
+    writeTicket: { id: writeId, status: writeTicket?.status ?? null, summary: writeTicket?.summary ?? null, waitReason: writeTicket?.waitReason ?? null },
+    mainRepoClean: mainStatus === '',
+    writeIsolated,
+    writeArtifactOk,
+    writeWorkspaceDir: writeHandle?.workspace_dir ?? null,
+    readTranscript,
+    writeTranscript,
+    inboxExitCode: inboxRes.status,
+    inboxOutput: (inboxRes.stdout ?? '').slice(0, 1500),
+    pendingOutboxCount: pendingOutbox.length,
+  }
+}
+
+async function scenario04(evidenceDir, liveHosts) {
+  if (!liveHosts) {
+    const skipped = { id: '04-live-worker-e2e-agy-and-codex', ok: true, skipped: true, reason: '未传 --live-hosts，跳过真实宿主 Worker 实跑' }
+    saveEvidence(evidenceDir, '04-live-hosts.json', skipped)
+    return skipped
+  }
+  return withIsolatedDaemon(evidenceDir, '04', ['--policy', 'passthrough', '--settings-mode', 'single-model'], async (state, stateFile) => {
+    const agy = await runLiveSurfacePair(state, stateFile, 'agy-cli')
+    const codex = await runLiveSurfacePair(state, stateFile, 'codex-cli')
+    const result = {
+      id: '04-live-worker-e2e-agy-and-codex',
+      ok: Boolean(agy.ok && codex.ok),
+      agy,
+      codex,
+    }
+    saveEvidence(evidenceDir, '04-live-hosts.json', result)
+    return result
+  })
+}
+
+async function scenario05(evidenceDir) {
+  return withIsolatedDaemon(evidenceDir, '05', ['--policy', 'passthrough'], async (_state, stateFile) => {
+    const panelHtml = join(evidenceDir, 'panel-snapshot.html')
+    const panel = runControl(['panel', '--state-file', stateFile, '--out', panelHtml], { timeoutMs: 25_000 })
+    const watchdog = runControl(['cli', '--state-file', stateFile, '--', 'watchdog', '--once'], { timeoutMs: 20_000 })
+    const report = runControl(['cli', '--state-file', stateFile, '--', 'report', '--since', '24h'], { timeoutMs: 15_000 })
+    const ok = panel.status === 0 && panel.json?.ok === true && watchdog.status === 0 && report.status === 0
+    const result = {
+      id: '05-panel-outbox-and-budget-guardrails',
+      ok,
+      panel: panel.json ?? panel.stderr,
+      watchdogOk: watchdog.status === 0,
+      reportOk: report.status === 0,
+    }
+    saveEvidence(evidenceDir, '05-panel-outbox-and-budget-guardrails.json', result)
+    return result
+  })
+}
+
+async function scenario06(evidenceDir) {
+  const workDir = mkdtempSync(join(tmpdir(), 'sa-deploy-iso-'))
+  try {
+    const script = `
+      import assert from 'node:assert/strict';
+      import { execFileSync } from 'node:child_process';
+      import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      import { deployRelease, rollbackRelease } from './src/deploy.ts';
+      import { resolvePaths } from './src/paths.ts';
+      import { generateLedgerReport } from './src/report.ts';
+      import { Domain } from './src/domain.ts';
+
+      const dir = ${JSON.stringify(workDir)};
+      const repoDir = join(dir, 'repo');
+      mkdirSync(repoDir, { recursive: true });
+      const git = (...a) => execFileSync('git', ['-C', repoDir, ...a], { stdio: 'pipe' });
+      git('init', '-b', 'main');
+      writeFileSync(join(repoDir, 'a.txt'), 'v1\\n');
+      git('add', 'a.txt');
+      git('-c', 'user.email=v@e.invalid', '-c', 'user.name=V', 'commit', '-m', 'v1');
+      writeFileSync(join(repoDir, 'a.txt'), 'v2\\n');
+      git('add', 'a.txt');
+      git('-c', 'user.email=v@e.invalid', '-c', 'user.name=V', 'commit', '-m', 'v2');
+
+      const releasesRoot = join(dir, 'releases');
+      const plistDir = join(dir, 'plists');
+      const agyHooksPath = join(dir, 'agy', 'hooks.json');
+      const codexHooksPath = join(dir, 'codex', 'hooks.json');
+      const paths = resolvePaths({ homeDir: join(dir, 'home') });
+      const expectedHook = join(releasesRoot, 'current', 'bin', 'auto-route-hook.mjs');
+
+      const r1 = await deployRelease({
+        sourceRepoDir: repoDir, ref: 'HEAD~1', releasesRoot, paths, plistDir,
+        loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath, skipChecks: true, skipInstall: true,
+      });
+      assert.equal(r1.ok, true);
+      assert.ok(readFileSync(agyHooksPath, 'utf8').includes(expectedHook));
+      assert.ok(readFileSync(codexHooksPath, 'utf8').includes(expectedHook));
+
+      const r2 = await deployRelease({
+        sourceRepoDir: repoDir, ref: 'HEAD', releasesRoot, paths, plistDir,
+        loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath, skipChecks: true, skipInstall: true,
+        canaryFn: async () => ({ ok: false, error: 'simulated pty failure' }),
+      });
+      assert.equal(r2.ok, false);
+      assert.equal(r2.rolledBack, true);
+
+      const rb = await rollbackRelease({
+        releasesRoot, paths, plistDir, loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath,
+      });
+      assert.equal(rb.ok, true);
+
+      const domain = new Domain({ dbPath: paths.dbPath });
+      domain.submit({ opId: 'real-1', workspace: repoDir, message: 'real', channel: { surface: 'agy-cli', clientSessionId: 'u-1' }, tasks: [{ title: 'R', instructions: 'r', mode: 'live_read', role: 'worker' }] });
+      domain.submit({ opId: 'canary-1', workspace: repoDir, message: 'canary', channel: { surface: 'agy-cli', clientSessionId: 'canary-999' }, tasks: [{ title: 'C', instructions: 'c', mode: 'live_read', role: 'worker' }] });
+      domain.close();
+
+      const realOnly = generateLedgerReport({ dbPath: paths.dbPath, since: 'all' });
+      const withCanary = generateLedgerReport({ dbPath: paths.dbPath, since: 'all', includeCanary: true });
+      assert.equal(realOnly.window.totalTickets, 1);
+      assert.equal(realOnly.hygiene.excludedCanaryTickets, 1);
+      assert.equal(withCanary.window.totalTickets, 2);
+
+      console.log(JSON.stringify({ ok: true, r1Ok: r1.ok, r2RolledBack: r2.rolledBack, rbOk: rb.ok, realTickets: realOnly.window.totalTickets, excludedCanary: realOnly.hygiene.excludedCanaryTickets, allTickets: withCanary.window.totalTickets }));
+    `
+    const res = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      timeout: 30_000,
+    })
+    const parsed = res.status === 0 ? JSON.parse(res.stdout.trim()) : { ok: false, error: res.stderr || res.stdout }
+    const result = { id: '06-deploy-rollback-canary-and-report', ...parsed }
+    saveEvidence(evidenceDir, '06-deploy-rollback-canary-and-report.json', result)
+    return result
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+}
+
+const { scenario, liveHosts, evidenceDir } = parseArgs(process.argv.slice(2))
+mkdirSync(evidenceDir, { recursive: true })
+const runners = {
+  '01': () => scenario01(evidenceDir),
+  '02': () => scenario02(evidenceDir),
+  '03': () => scenario03(evidenceDir),
+  '04': () => scenario04(evidenceDir, liveHosts),
+  '05': () => scenario05(evidenceDir),
+  '06': () => scenario06(evidenceDir),
+}
+const keys = scenario === 'all' ? Object.keys(runners) : [scenario]
+const results = []
+for (const k of keys) {
+  if (!runners[k]) throw new Error(`未知场景: ${k}`)
+  const r = await runners[k]()
+  results.push(r)
+}
+const summary = {
+  ranAt: new Date().toISOString(),
+  scenario,
+  liveHosts,
+  evidenceDir,
+  ok: results.every(r => r.ok),
+  results,
+}
+saveEvidence(evidenceDir, 'summary.json', summary)
+process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
+if (!summary.ok) process.exitCode = 1
