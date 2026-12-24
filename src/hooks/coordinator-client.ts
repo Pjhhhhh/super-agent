@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { formatReceiptBody } from '../receipt-format.ts'
 import { TRUSTED_CLI_SCRIPT, TRUSTED_NODE_BIN } from './shell-parser.ts'
 import { inspectDaemonState, loadPolicy, resolveEffectiveMode, safeWriteAtomic } from './state.ts'
 import {
@@ -17,8 +18,6 @@ import {
   type SurfaceName,
   toOverrideMode,
 } from './types.ts'
-
-const MACHINE_ATTENTION_PREFIX_RE = /^\[\s*T-\d+\s*\|\s*kind=(?:approval|question)\s*\|\s*gen=\d+\s*\|\s*ws=[^\]]+\]\s*/i
 
 function parsePolicyResponse(raw: unknown): AutoRoutePolicy | null {
   if (!isRecord(raw)) return null
@@ -181,7 +180,7 @@ export function hasRichMediaAttachment(input: HookInput, promptText: string): bo
   for (const field of ['attachments', 'images', 'media', 'files', 'inlineData']) {
     if (hasNonEmptyMediaValue(input[field])) return true
   }
-  if (/data:(?:image|audio|video|application\/octet-stream|application\/pdf);base64,/i.test(promptText)) {
+  if (/data:(?:image|audio|video|application\/octet-stream|application\/pdf)(?:\/[a-z0-9.+-]+)?;base64,/i.test(promptText)) {
     return true
   }
   if (
@@ -197,10 +196,6 @@ export function hasRichMediaAttachment(input: HookInput, promptText: string): bo
   return false
 }
 
-function stripMachineAttentionPrefix(text: unknown): string {
-  return String(text ?? '').trim().replace(MACHINE_ATTENTION_PREFIX_RE, '')
-}
-
 export function formatOutboxReceipts(deliveredOutbox: unknown, replyText: unknown, markdown: boolean): string {
   const items: DeliveredOutboxItem[] = Array.isArray(deliveredOutbox)
     ? deliveredOutbox.filter((item): item is DeliveredOutboxItem => isRecord(item))
@@ -213,8 +208,9 @@ export function formatOutboxReceipts(deliveredOutbox: unknown, replyText: unknow
       ? item.ticketIds.map(id => String(id))
       : (item.ticketId ? [String(item.ticketId)] : [])
     const rawTitle = item.title ? String(item.title).trim().slice(0, 48) : ''
+    const formatted = formatReceiptBody(item.text, rawTitle)
     const prefix = rawTitle ? `${rawTitle}: ` : (ids.length > 0 ? `[${ids.join(', ')}] ` : '')
-    return `- ${prefix}${stripMachineAttentionPrefix(item.text)}`
+    return `- ${prefix}${formatted.text}${formatted.hint}`
   })
   const receiptBlock = [header, ...lines].join('\n')
   return body ? `${receiptBlock}\n\n${body}` : receiptBlock

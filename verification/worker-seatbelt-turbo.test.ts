@@ -4,14 +4,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { DEFAULT_AGY_CLI_ARGS, buildAgyCliWorkerPrompt } from '../src/adapters/agy-cli.ts'
+import { chmodSync } from 'node:fs'
+import { AgyCliAdapter, DEFAULT_AGY_CLI_ARGS, buildAgyCliWorkerPrompt } from '../src/adapters/agy-cli.ts'
 import {
   SANDBOX_EXEC_PATH,
   buildCodexHostGuardProfile,
   buildSeatbeltProfile,
   execWithSeatbelt,
 } from '../src/adapters/seatbelt.ts'
-import { ensureIsolatedAgyWorkerGeminiDir, ensurePaths, resolvePaths } from '../src/paths.ts'
+import { ensureIsolatedAgyWorkerGeminiDir, ensurePaths, resolvePaths, resolveShortSocketDir } from '../src/paths.ts'
 import { evaluateAgyWorkerPermission } from '../src/workspace-guard.ts'
 
 function withTempFixture<T>(run: (fx: {
@@ -257,4 +258,94 @@ test('Seatbelt 允许隔离 Orchestrator Worker 经 brain 软链写入共享转�
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('路线 B: AgyCliAdapter 默认关闭 Seatbelt 并保持 Turbo，显式开启时注入 ARCHIFY_CHROME_NO_SANDBOX 且封禁 socketDir', { skip: process.platform !== 'darwin' || !existsSync(SANDBOX_EXEC_PATH) }, async () => {
+  await withTempFixture(async fx => {
+    const paths = resolvePaths({ homeDir: fx.home })
+    const fakeHome = join(fx.root, 'fake-home')
+    const captureDefault = join(fx.repo, '.sa-env-default.json')
+    const captureOptIn = join(fx.repo, '.sa-env-optin.json')
+    mkdirSync(fakeHome, { recursive: true })
+    const mockAgy = join(fx.root, 'mock-agy-env.mjs')
+    writeFileSync(mockAgy, `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const out = process.env.CAPTURE_ENV_FILE
+if (out) writeFileSync(out, JSON.stringify({ archifyNoSandbox: process.env.ARCHIFY_CHROME_NO_SANDBOX ?? null }), 'utf8')
+const rl = createInterface({ input: process.stdin })
+rl.on('line', line => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n')
+  else if (msg.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-env' } }) + '\\n')
+  else if (msg.method === 'session/prompt') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n')
+})
+`, 'utf8')
+    chmodSync(mockAgy, 0o755)
+    process.env.CAPTURE_ENV_FILE = captureDefault
+    const defaultAdapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400 })
+    try {
+      const h = await defaultAdapter.startAssignment({
+        ticketId: 'T-01', assignmentId: 'asg-default-no-sb', generation: 1, launchAttemptId: 'la-1',
+        role: 'worker', accessMode: 'write', repoCommonDir: fx.repoCommonDir, workspaceDir: fx.repo,
+        instructions: 'ok', workerMcpUrl: 'http://127.0.0.1:1/mcp/worker', workerTokenPath: fx.ownToken,
+      }, { model: null })
+      assert.equal(defaultAdapter.getSeatbeltProfile(h.assignmentId), undefined)
+      const evalNoSb = evaluateAgyWorkerPermission({
+        params: { toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: 'echo ok | cat > out.txt' } } },
+        workspaceDir: fx.repo, accessMode: 'write', gitDeliveryMode: 'local_only', allowSubagents: false,
+        workerTokenPath: fx.ownToken, paths, effectiveHome: fx.home, hasAttentionBridge: true, sandboxedTurbo: true,
+      })
+      assert.equal(evalNoSb.decision, 'allow')
+      await defaultAdapter.requestStop(h, 'done')
+    } finally {
+      defaultAdapter.close()
+    }
+
+    process.env.CAPTURE_ENV_FILE = captureOptIn
+    const optInAdapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400, useSeatbelt: true })
+    try {
+      const h = await optInAdapter.startAssignment({
+        ticketId: 'T-02', assignmentId: 'asg-optin-sb', generation: 1, launchAttemptId: 'la-2',
+        role: 'worker', accessMode: 'write', repoCommonDir: fx.repoCommonDir, workspaceDir: fx.repo,
+        instructions: 'ok', workerMcpUrl: 'http://127.0.0.1:1/mcp/worker', workerTokenPath: fx.ownToken,
+      }, { model: null })
+      const profile = optInAdapter.getSeatbeltProfile(h.assignmentId)
+      assert.ok(profile)
+      const captured = JSON.parse(readFileSync(captureOptIn, 'utf8')) as { archifyNoSandbox: string | null }
+      assert.equal(captured.archifyNoSandbox, '1')
+
+      const sockDir = resolveShortSocketDir(fx.home)
+      mkdirSync(sockDir, { recursive: true })
+      const sockProbeFile = join(sockDir, 'codex.sock')
+      writeFileSync(sockProbeFile, 'secret-sock\n', 'utf8')
+      const denySockRead = await execWithSeatbelt({
+        profile,
+        command: '/bin/cat',
+        args: [sockProbeFile],
+      })
+      assert.notEqual(denySockRead.code, 0)
+      const denySockWrite = await execWithSeatbelt({
+        profile,
+        command: '/bin/sh',
+        args: ['-c', `echo x > "${join(sockDir, 'evil.sock')}"`],
+      })
+      assert.notEqual(denySockWrite.code, 0)
+      const darwinTmp = realpathSync(tmpdir())
+      if (darwinTmp.startsWith('/private/var/folders/')) {
+        const chromeTmp = join(darwinTmp, `.org.chromium.Chromium.saProbe${process.pid}`)
+        const okChrome = await execWithSeatbelt({
+          profile,
+          command: '/bin/sh',
+          args: ['-c', `mkdir -p "${chromeTmp}" && rmdir "${chromeTmp}"`],
+        })
+        assert.equal(okChrome.code, 0, okChrome.stderr)
+      }
+      await optInAdapter.requestStop(h, 'done')
+    } finally {
+      delete process.env.CAPTURE_ENV_FILE
+      optInAdapter.close()
+    }
+  })
 })

@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import { isNoWorkspace, type ChannelContext, type OutboxRecord, type PoolKey } from './contracts.ts'
 import { isLoopbackLsAddress, loadAgyAppEndpointInfo, normalizeLoopbackLsBaseUrl } from './paths.ts'
+import { formatReceiptBody } from './receipt-format.ts'
 import { outboxWorkspace, type OutboxScope, type Store } from './store.ts'
 import { recordDeliveryAttempt, recordDeliveryAttemptFailure } from './delivery-audit.ts'
 import {
@@ -133,21 +134,21 @@ const MAX_INLINE_HEARTBEAT_ITEMS = 6
 export function formatCoalescedOutboxText(
   messages: readonly OutboxRecord[],
   idByCoreId?: ReadonlyMap<string, string>,
+  titleByTicketId?: ReadonlyMap<string, string>,
 ): string {
   if (!messages.length) return ''
-  const resolveTicketId = (rawId?: string): string | null => {
+  const labelOf = (rawId?: string): string | null => {
     if (!rawId) return null
-    return idByCoreId?.get(rawId) ?? rawId
+    const tid = idByCoreId?.get(rawId) ?? rawId
+    const title = titleByTicketId?.get(tid)?.trim()
+    return title || `[${tid}]`
   }
   if (messages.length === 1) {
     const m = messages[0]!
-    const tid = resolveTicketId(m.ticketId)
-    return tid ? `[${tid}] ${m.text}` : m.text
+    const label = labelOf(m.ticketId)
+    return label ? `${label} ${m.text}` : m.text
   }
-  const lines = messages.map(m => {
-    const tid = resolveTicketId(m.ticketId)
-    return `- ${tid ? `[${tid}] ` : ''}${truncateText(m.text, 180)}`
-  })
+  const lines = messages.map(m => `- ${labelOf(m.ticketId) ? `${labelOf(m.ticketId)} ` : ''}${truncateText(m.text, 180)}`)
   return `[批次汇总 ${messages.length} 条回执]\n${lines.join('\n')}`
 }
 
@@ -497,7 +498,7 @@ export class OutboxRelay {
       readonly allowedTicketIds?: ReadonlySet<string>
       readonly requireOwnedTicket?: boolean
       readonly titleByTicketId?: ReadonlyMap<string, string>
-      readonly untruncated?: boolean
+      readonly untruncated?: boolean | 'inline_only'
     },
   ): HeartbeatOutboxItem[] {
     if (!workspace) return []
@@ -556,13 +557,13 @@ export class OutboxRelay {
       itemRefs,
       kind: 'reply',
       ticketId: null,
-      text: options?.untruncated
+      text: options?.untruncated === true
         ? items.map(m => {
             const ticketId = m.ticketId ? (idByCoreId.get(m.ticketId) ?? m.ticketId) : null
             const title = ticketId ? (options?.titleByTicketId?.get(ticketId) ?? this.options.store.getTicketIndex(ticketId)?.title ?? null) : null
-            return `- ${ticketId ? `[${ticketId}] ` : ''}${title ? `${title}: ` : ''}${m.text}`
+            return `- ${title ? `${title}: ` : (ticketId ? `[${ticketId}] ` : '')}${m.text}`
           }).join('\n')
-        : truncateText(formatCoalescedOutboxText(items, idByCoreId), 360) + ' (可用 sa_read outbox:<id> 逐项找回原文)',
+        : truncateText(formatCoalescedOutboxText(items, idByCoreId, options?.titleByTicketId), 360) + ' (可用 sa_read outbox:<id> 逐项找回原文)',
     }]
   }
 
@@ -651,10 +652,8 @@ export class OutboxRelay {
       const workspace = item.channel.address.workspace?.trim()
       if (!clientSessionId || !workspace) continue
       const key = `${clientSessionId}\0${outboxWorkspace(workspace)}`
-      const isUrgent = item.kind === 'reply'
-        || item.id.startsWith('router-async:')
-        || item.text.includes('kind=approval')
-        || item.text.includes('kind=question')
+      const isUrgent = item.immediate === true || item.kind === 'reply' || item.id.startsWith('router-async:')
+        || item.text.includes('kind=approval') || item.text.includes('kind=question')
       const existing = grouped.get(key)
       if (existing) {
         if (isUrgent) existing.urgent = true
@@ -751,24 +750,10 @@ export class OutboxRelay {
         const leadHeading = rawTitle
           ? `**${rawTitle}**`
           : (ids.length > 0 ? `**[${ids.join(', ')}]**` : '')
-        const rawBodyText = item.text.trim()
-        const isApproval = /kind=approval\b/i.test(rawBodyText)
-        const isQuestion = /kind=question\b/i.test(rawBodyText)
-        const needsInAppHint = (isApproval || isQuestion) && !rawBodyText.includes('快捷操作：')
-        const cleanBodyText = rawBodyText
-          .replace(
-            /^\[\s*T-\d+\s*\|\s*kind=(?:approval|question)\s*\|\s*gen=\d+\s*\|\s*ws=[^\]]+\]\s*/i,
-            '',
-          )
-          .replace(/^\[Watchdog\s+偏离提醒\]\s*/i, '')
-        const hint = !needsInAppHint
-          ? ''
-          : (isApproval
-              ? '\n\n快捷操作：直接回复「批准。」或「拒绝。」，或在侧栏 Super Agent 面板一键审批。'
-              : '\n\n快捷操作：直接回复你的选择或意见，或在侧栏 Super Agent 面板作答。')
-        if (!leadHeading) return `${cleanBodyText}${hint}`
-        if (cleanBodyText.includes('\n')) return `${leadHeading}\n\n${cleanBodyText}${hint}`
-        return `${leadHeading}：${cleanBodyText}${hint}`
+        const formatted = formatReceiptBody(item.text, rawTitle)
+        if (!leadHeading) return `${formatted.text}${formatted.hint}`
+        if (formatted.text.includes('\n')) return `${leadHeading}\n\n${formatted.text}${formatted.hint}`
+        return `${leadHeading}：${formatted.text}${formatted.hint}`
       })
       const markdown = blocks.length === 1
         ? `**[后台回执]**\n\n${blocks[0]}`

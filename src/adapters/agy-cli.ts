@@ -488,7 +488,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   constructor(private readonly options: AgyCliAdapterOptions) {
     this.agyBin = options.agyBin ?? 'agy'
     this.usesDefaultBaseArgs = !options.baseArgs
-    this.useSeatbelt = options.useSeatbelt ?? true
+    this.useSeatbelt = options.useSeatbelt ?? false
     this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_AGY_CLI_ARGS]
     validateRelativeDirFlags(this.baseArgs)
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
@@ -1846,6 +1846,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const spawnArgs = this.resolveSpawnArgs(workerGeminiDir)
     const effectiveGeminiDir = workerGeminiDir || (this.usesDefaultBaseArgs ? ensureIsolatedAgyGeminiDir(this.options.paths.homeDir) : null)
     if (this.usesDefaultBaseArgs && this.useSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
+      p.env.ARCHIFY_CHROME_NO_SANDBOX = '1'
       const extraWritableDirs = effectiveGeminiDir
         ? [effectiveGeminiDir, resolveWorkerBrainTarget(effectiveGeminiDir, this.options.paths.homeDir), assignmentTmpDir]
         : [assignmentTmpDir]

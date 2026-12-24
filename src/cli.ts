@@ -1662,7 +1662,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           rejectWrite(error)
           return
         }
-        if (!closing) rl.prompt(true)
+        if (!closing) { try { rl.prompt(true) } catch {} }
         resolveWrite()
       })
     })

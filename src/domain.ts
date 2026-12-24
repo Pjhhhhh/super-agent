@@ -2617,7 +2617,7 @@ export class Domain {
           channel: core.channels[0],
           kind: 'notice',
           ticketId: row.id,
-          text: `[Watchdog 异常自动暂停] ${displayTitle}: ${anomaly.reason}，已自动请求安全停止并保留现场供核查或恢复。`,
+          text: `[Watchdog 异常自动暂停] ${displayTitle}: ${anomaly.reason}，已自动暂停并保留现场供核查或恢复。`,
         }, true)
       }
       return this.view(this.requireTicket(row.id))
@@ -4554,7 +4554,11 @@ export class Domain {
         }
         const target = action === 'cancel' ? 'cancelled' : 'paused'
         if (row.stopTarget === 'cancelled') return ticketId
-        if (target === 'cancelled') {
+        const preserveWaitReason = target === 'paused'
+        && Boolean(row.waitReason)
+        && !row.waitReason!.startsWith('等待执行轮中断')
+        && !row.waitReason!.startsWith('正在启动，收到执行句柄后')
+      if (target === 'cancelled') {
           this.setManualPause(row.id, false)
           this.withdrawAllAttentions(row, 'withdrawn', false)
           const extItems = this.getPendingExternalInputs(row.id)
@@ -4639,6 +4643,10 @@ export class Domain {
           handle.assignmentId !== assignmentId || handle.generation !== generation || !target) {
         return this.view(row)
       }
+      const preserveWaitReason = target === 'paused'
+        && Boolean(row.waitReason)
+        && !row.waitReason!.startsWith('等待执行轮中断')
+        && !row.waitReason!.startsWith('正在启动，收到执行句柄后')
       if (target === 'cancelled') {
         this.store.saveWorkerHandle({ ...handle, status: 'stopped', endedAt: this.now() })
         this.finishAssessment(row, '')
@@ -4659,7 +4667,7 @@ export class Domain {
           row.coreId,
           handle,
           'stopped',
-          target === 'paused' ? '用户暂停' : '访问模式变更重启',
+          preserveWaitReason ? row.waitReason! : (target === 'paused' ? '用户暂停' : '访问模式变更重启'),
         )
       }
       this.store.releaseLease(row.id, assignmentId)
@@ -4670,7 +4678,7 @@ export class Domain {
         activeAssignmentId: target === 'queued' ? null : row.activeAssignmentId,
         launchAttemptId: null,
         stopTarget: null,
-        waitReason: null,
+        waitReason: preserveWaitReason ? row.waitReason : null,
         updatedAt: this.now(),
       })
       if (target !== 'cancelled') {
@@ -5035,7 +5043,7 @@ export class Domain {
       channel: targetChannel,
       kind: 'notice',
       ticketId: row.id,
-      text: `[事件需重评授权] ${row.id} 收到外部线程输入 (${normalizedThreadKey})，已暂停等待人工确认后恢复`,
+      text: `[事件需重评授权] ${row.title ? `「${row.title}」` : row.id} 收到外部线程输入 (${normalizedThreadKey})，已暂停等待人工确认后恢复`,
     }, true)
     const attId = key('evt-att', row.id, eventId)
     if (!this.store.getAttention(attId)) {
@@ -6056,10 +6064,12 @@ export class Domain {
       const mergedEvidence = [...evidence, ...(gate.evidence ?? [])]
       const tree = this.store.getDoc<AllocatedWorktree>('worktree', fresh.id)
       let localDeliveryLine = ''
+      let fastForwardedLocal = false
       if (tree && this.workspaces && fresh.gitDeliveryMode === 'local_only' && fresh.accessMode === 'write' && report.accepted && gate.passed) {
         const hasOtherMainLease = this.store.listLeases().some(l => l.ticketId !== fresh.id && l.workspaceDir === fresh.workspaceDir)
         if (!hasOtherMainLease) {
           const ff = this.workspaces.tryFastForwardLocalOnly(fresh.workspaceDir, tree)
+          fastForwardedLocal = ff.merged
           localDeliveryLine = ff.merged
             ? ff.reason
             : `${ff.reason}${ff.hintCommand ? `（可手动执行: ${ff.hintCommand}）` : ''}`
@@ -6071,7 +6081,7 @@ export class Domain {
       const finalSummary = [
         report.summary,
         gate.summary,
-        tree ? '工作树 ' + tree.worktreePath + ' 分支 ' + tree.branchName : '',
+        tree && !fastForwardedLocal ? '工作树 ' + tree.worktreePath + ' 分支 ' + tree.branchName : '',
         localDeliveryLine,
       ].filter(Boolean).join('\n')
       const reportId = key(
@@ -6127,7 +6137,7 @@ export class Domain {
             channel: core.channels[0],
             kind: 'notice',
             ticketId: fresh.id,
-            text: `[验收未通过] ${fresh.id}: ${missing.join('；')}`,
+            text: `[验收未通过] ${fresh.title ? `「${fresh.title}」` : fresh.id}: ${missing.join('；')}`,
           }, true)
         }
         this.store.updateTicketIndex({

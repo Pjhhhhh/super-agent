@@ -1996,7 +1996,7 @@ test('T27 (P1): Watchdog 安全恢复上限真实计数生效、禁恢复门禁�
       assert.equal(domain.get(tCap.id)!.status, 'running')
       assert.ok(
         domain.store.pendingOutbox({ source: 'local:codex-cli', thread: 'cap-win-new', workspace: wsCap })
-          .some(m => m.text.includes('[Watchdog 恢复更新]') && m.text.includes(tCap.id)),
+          .some(m => m.ticketId === tCap.id && m.text.includes('[Watchdog 恢复更新]')),
         '人工介入后产出新进度并恢复健康时应发出恢复更新并重置预算',
       )
       baseCodex.markExited(genHealthy.assignmentId!)

@@ -6,8 +6,11 @@ import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 import type { AdapterKind, HostWorkerAdapter } from './contracts.ts'
 import type { Domain } from './domain.ts'
 import type { SuperAgentPaths } from './paths.ts'
+import { normalizeErrorSignature } from './receipt-format.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 import type { WatchdogAnomalyKind, WatchdogReconcileEntry } from './watchdog.ts'
+
+export { normalizeErrorSignature }
 
 export interface TranscriptAnomalyInspection {
   readonly stepCount: number
@@ -81,16 +84,6 @@ export function isSafeSessionId(sessionId: string): boolean {
   const trimmed = sessionId.trim()
   if (!trimmed) return false
   return !trimmed.includes('/') && !trimmed.includes('\\') && !trimmed.includes('\0') && !trimmed.includes('..')
-}
-
-export function normalizeErrorSignature(raw: string): string {
-  return raw
-    .replace(/\b[0-9a-f]{8,}\b/gi, '<hex>')
-    .replace(/\b\d+(?:\.\d+)?(ms|s|m|h|k|tokens?|tok|%)?\b/gi, (_m, unit?: string) => (unit ? `<n>${unit}` : '<n>'))
-    .replace(/\/[^\s"')]+/g, '<path>')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 140)
 }
 
 function parseTimestampMs(raw?: string | null): number | null {
@@ -252,17 +245,20 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
     const toolName = typeof row.tool_name === 'string' ? row.tool_name : (typeof row.name === 'string' ? row.name : rowType)
     const lowerTool = toolName.toLowerCase()
     const isReadPrefix = READ_BODY_PREFIX_RE.test(content)
-    const isFatalEnv = !isReadPrefix && FATAL_ENV_ERROR_RE.test(content)
+    const isHostStepError = /^(?:Created At:[^\n]*\n(?:Completed At:[^\n]*\n)?)?(?:Command failed to run:|Encountered error in step execution:)/i.test(content)
+    const hasZeroExit = row.exit_code === 0 || /\bCommand exited with code 0\b/i.test(content)
+    const ignoreErrByZeroExit = hasZeroExit && !/^(?:ERROR|FAILED)$/i.test(status) && !isHostStepError
+    const isFatalEnv = !isReadPrefix && !ignoreErrByZeroExit && FATAL_ENV_ERROR_RE.test(content)
     const isReadBody = isReadPrefix
       || ((lowerTool === 'read_file' || lowerTool === 'view_file' || lowerTool === 'grep_search' || lowerTool === 'find_by_name')
         && status.toUpperCase() !== 'ERROR' && status.toUpperCase() !== 'FAILED' && !isFatalEnv)
     const isSearchNoMatch = (lowerTool.includes('rg') || lowerTool.includes('grep') || /(?:^|\s)(?:rg|grep)\b/.test(content))
       && /Command exited with code 1\b/i.test(content)
       && !/stderr|error:|ENOENT|EACCES/i.test(content)
-    const isErr = isFatalEnv
+    const isErr = !ignoreErrByZeroExit && (isFatalEnv
       || upperType === 'ERROR_MESSAGE'
       || /error|failed|denied|rejected/i.test(status)
-      || (!isReadBody && !isSearchNoMatch && /(?:^|\s)(?:Error:|ERR_|FAIL\b|ENOENT|EACCES|permission denied|rejected|Command exited with code [1-9])/i.test(content))
+      || (!isReadBody && !isSearchNoMatch && /(?:^|\s)(?:Error:|ERR_|FAIL\b|ENOENT|EACCES|permission denied|rejected|Command exited with code [1-9])/i.test(content)))
     const label = isErr ? `error:${toolName}:${truncateText(content, 110)}` : `tool:${toolName}:${truncateText(content, 80)}`
     return {
       isStep: false,
@@ -295,15 +291,20 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
     const payload = asRecord(row.payload)
     if (!payload) return { isStep: false, summary: null, errorText: null, fatalEnv: false, writeToolCount: 0, readTargets: [], tokens: 0 }
     const pType = typeof payload.type === 'string' ? payload.type : ''
-    if (pType === 'function_call') {
+    if (pType === 'function_call' || pType === 'custom_tool_call') {
       const name = typeof payload.name === 'string' ? payload.name : 'tool'
       const writeToolCount = WRITE_TOOLS.has(name) ? 1 : 0
       return { isStep: true, summary: truncateText(`call:${name}`, MAX_STEP_CHARS), errorText: null, fatalEnv: false, writeToolCount, readTargets: [], tokens: 0 }
     }
-    if (pType === 'function_call_output') {
+    if (pType === 'function_call_output' || pType === 'custom_tool_call_output') {
       const out = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '')
-      const isFatalEnv = FATAL_ENV_ERROR_RE.test(out)
-      const isErr = isFatalEnv || /(?:Error:|exit code [1-9]|failed|denied|rejected|FAIL\b)/i.test(out)
+      let jsonZeroExit = false
+      if (out.trimStart().startsWith('{')) {
+        try { jsonZeroExit = asRecord(asRecord(JSON.parse(out))?.metadata)?.exit_code === 0 } catch {}
+      }
+      const zeroExit = jsonZeroExit || /(?:^|\n)(?:Exit code|Process exited with code):\s*0\b/i.test(out)
+      const isFatalEnv = !zeroExit && FATAL_ENV_ERROR_RE.test(out)
+      const isErr = !zeroExit && (isFatalEnv || /(?:Error:|exit code [1-9]|failed|denied|rejected|FAIL\b)/i.test(out))
       return {
         isStep: false,
         summary: truncateText(`${isErr ? 'error' : 'result'}:${out}`, MAX_STEP_CHARS),
@@ -320,36 +321,16 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
 }
 
 export function inspectTranscriptForAnomalies(transcriptPath: string | null): TranscriptAnomalyInspection {
-  if (!transcriptPath || !existsSync(transcriptPath)) {
-    return {
-      stepCount: 0,
-      writeToolCount: 0,
-      recentSteps: [],
-      repeatedErrors: [],
-      fatalEnvErrors: [],
-      maxRepeatedReadSig: 0,
-      topRepeatedReadSig: null,
-      maxSingleFileReads: 0,
-      topRepeatedReadFile: null,
-      tokenTotal: 0,
-    }
+  const empty: TranscriptAnomalyInspection = {
+    stepCount: 0, writeToolCount: 0, recentSteps: [], repeatedErrors: [], fatalEnvErrors: [],
+    maxRepeatedReadSig: 0, topRepeatedReadSig: null, maxSingleFileReads: 0, topRepeatedReadFile: null, tokenTotal: 0,
   }
+  if (!transcriptPath || !existsSync(transcriptPath)) return empty
   let raw = ''
   try {
     raw = readFileSync(transcriptPath, 'utf8')
   } catch {
-    return {
-      stepCount: 0,
-      writeToolCount: 0,
-      recentSteps: [],
-      repeatedErrors: [],
-      fatalEnvErrors: [],
-      maxRepeatedReadSig: 0,
-      topRepeatedReadSig: null,
-      maxSingleFileReads: 0,
-      topRepeatedReadFile: null,
-      tokenTotal: 0,
-    }
+    return empty
   }
   let stepCount = 0
   let writeToolCount = 0
@@ -459,7 +440,7 @@ export function detectWatchdogAnomaly(
   if (inspection.fatalEnvErrors.length >= 2) {
     return {
       kind: 'fatal_env_error',
-      reason: `连续检测到 ${inspection.fatalEnvErrors.length} 次致命环境/沙箱阻断错误：${inspection.fatalEnvErrors[0]}`,
+      reason: `检测到 ${inspection.fatalEnvErrors.length} 次致命环境/沙箱阻断错误：${inspection.fatalEnvErrors[0]}`,
       autoStop: true,
       evidence: inspection.fatalEnvErrors,
     }
@@ -571,9 +552,22 @@ export async function handleAutoStopSuspect(input: {
   readonly fingerprint: string
   readonly evidence?: readonly string[]
 }): Promise<WatchdogReconcileEntry> {
+  let reason = input.reason
+  const row = input.domain.store.getTicketIndex(input.ticketId)
+  const handle = input.domain.store.getWorkerHandle(input.assignmentId)
+  if (row?.accessMode === 'write') {
+    const dir = handle?.workspaceDir || row.workspaceDir
+    if (dir && dir !== 'sa:no-workspace' && existsSync(dir)) {
+      try {
+        const count = execFileSync('git', ['status', '--porcelain'], { cwd: dir, encoding: 'utf8', timeout: 2_000, stdio: ['ignore', 'pipe', 'ignore'] })
+          .split(/\r?\n/).filter(l => l.trim().length > 0).length
+        if (count > 0) reason = `${reason}（工作树已保留 ${count} 处未提交改动）`
+      } catch {}
+    }
+  }
   const paused = input.domain.tripAnomalyPause(input.ticketId, input.assignmentId, input.generation, {
     kind: input.kind,
-    reason: input.reason,
+    reason,
     fingerprint: input.fingerprint,
     ...(input.evidence ? { evidence: input.evidence } : {}),
   })
@@ -583,7 +577,7 @@ export async function handleAutoStopSuspect(input: {
     assignmentId: input.assignmentId,
     generation: input.generation,
     anomaly: input.kind,
-    reason: input.reason,
+    reason,
     fingerprint: input.fingerprint,
     applied: true,
     statusAfter: input.domain.get(input.ticketId)?.status ?? null,

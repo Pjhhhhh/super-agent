@@ -3,6 +3,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { AccessMode } from '../contracts.ts'
+import { resolveShortSocketDir } from '../paths.ts'
 import {
   assertSafePathInput,
   canonicalizePath,
@@ -113,6 +114,11 @@ export function buildCodexHostGuardProfile(options: CodexHostGuardOptions): Code
   for (const dir of protectedWriteDirs) {
     lines.push(`(deny file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
+  for (const variant of expandPathVariants(resolveShortSocketDir(options.superAgentHome), 'socketDir')) {
+    lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(variant)}"))`)
+  }
+  lines.push('(deny file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/sa-[0-9]+-"))')
+  lines.push('(deny file-read* file-write* (regex #"^/private/tmp/sa-[0-9]+-"))')
 
   return {
     superAgentHome,
@@ -171,6 +177,7 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
   for (const root of writableRoots) {
     lines.push(`(allow file-write* (subpath "${escapeSbplString(root)}"))`)
   }
+  lines.push('(allow file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/\\.org\\.chromium\\.Chromium\\.[^/]+"))')
 
   if (repoCommonDir) {
     lines.push(`(deny file-write* (subpath "${escapeSbplString(join(repoCommonDir, 'hooks'))}"))`)
@@ -206,6 +213,11 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
   for (const dir of collectSensitiveHardDenyDirs(options.superAgentHome)) {
     lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(dir)}"))`)
   }
+  for (const variant of expandPathVariants(resolveShortSocketDir(options.superAgentHome), 'socketDir')) {
+    lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(variant)}"))`)
+  }
+  lines.push('(deny file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/T/sa-[0-9]+-"))')
+  lines.push('(deny file-read* file-write* (regex #"^/private/tmp/sa-[0-9]+-"))')
 
   return {
     accessMode: options.accessMode,

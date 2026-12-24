@@ -563,7 +563,8 @@ test('R2-1 (T28): 完整表达链路按工作目标沟通、安全标题归一�
       assert.ok(card)
       const firstStrong = card.find(el => el.tagName === 'strong')[0]!
       assert.equal(firstStrong.textContent, t1!.title, '面板工单卡片主标题应优先展示工作目标标题')
-      assert.equal(card.byAttr('data-role', 'ticket-id')[0]!.textContent, t1!.id, '面板次级标签保留精确 ID')
+      assert.equal(card.attrs['data-ticket-id'], t1!.id, '面板 DOM 属性保留精确 ID 供内部交互')
+      assert.equal(card.byAttr('data-role', 'ticket-id').length, 0, '面板有标题卡片不再显示可见 T- 徽章')
     } finally {
       await coord.stop()
     }

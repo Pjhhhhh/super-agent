@@ -62,6 +62,7 @@ export interface HookInjectedState {
   readonly handledTriggerIds: string[]
   readonly lastInjectedQueued: LastInjectedQueued | null
   readonly repeatCount: number
+  readonly pendingForegroundContext?: string | null
 }
 
 export interface TranscriptTailInfo {

@@ -1382,9 +1382,9 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       'shell_environment_policy.set.SA_WORKER_MCP_URL': ctx.workerMcpUrl,
       'shell_environment_policy.set.SA_WORKER_TOKEN_PATH': ctx.workerTokenPath,
       'shell_environment_policy.set.SA_SEATBELT_PROFILE_PATH': seatbeltProfilePath,
+      'shell_environment_policy.set.ARCHIFY_CHROME_NO_SANDBOX': '1',
       'shell_environment_policy.set.TMPDIR': assignmentTmpDir,
-      'shell_environment_policy.set.TMP': assignmentTmpDir,
-      'shell_environment_policy.set.TEMP': assignmentTmpDir,
+      'shell_environment_policy.set.TMP': assignmentTmpDir, 'shell_environment_policy.set.TEMP': assignmentTmpDir,
     }
     for (const serverName of disabledMcpNames) {
       config[`mcp_servers.${formatTomlKeySegment(serverName)}.enabled`] = false

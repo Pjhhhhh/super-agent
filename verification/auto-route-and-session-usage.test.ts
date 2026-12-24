@@ -146,7 +146,20 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
         },
       )
       assert.equal(passPrompt.code, 0)
-      assert.deepEqual(JSON.parse(passPrompt.stdout), {})
+      const passParsed = JSON.parse(passPrompt.stdout)
+      assert.ok(passParsed.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('最近后台回执上下文'))
+      const passPrompt2 = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'conv-native-1',
+          invocationNum: 0,
+          lastUserInput: '再改一下 README',
+          workspacePaths: [workspace],
+          transcriptPath: join(dir, '.gemini', 'antigravity', 'brain', 'conv-native-1', 'transcript.jsonl'),
+        },
+      )
+      assert.equal(passPrompt2.code, 0)
+      assert.deepEqual(JSON.parse(passPrompt2.stdout), {})
 
       await execFile(CLI_BIN, ['on', '--home', homeDir], { encoding: 'utf8' })
       const { stdout: policyOut } = await execFile(CLI_BIN, ['policy', '--home', homeDir], { encoding: 'utf8' })
