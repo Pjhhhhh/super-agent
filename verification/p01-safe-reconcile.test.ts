@@ -1416,6 +1416,134 @@ test('P0.1-3 人工权限隔离: 独立管理凭证、Seatbelt 内核阻断、Wo
   })
 })
 
+test('P0.1-3b 非 Worker 定向放行受管 worktree remove 及对抗反例隔离', async () => {
+  await withTempDir('sa-p01-wt-rm-', async dir => {
+    const homeDir = join(dir, 'home')
+    const repoDir = join(dir, 'repo')
+    const adminDir = join(homeDir, 'admin')
+    const backupsDir = join(homeDir, 'backups')
+    const paths = resolvePaths({ homeDir })
+    const wtTarget = join(paths.worktreeDir, 'e4af53b4', 'T-46-g1')
+    const symlinkToAdmin = join(paths.worktreeDir, 'evil-admin-link')
+    const symlinkToBackup = join(paths.worktreeDir, 'evil-backup-link')
+    mkdirSync(repoDir, { recursive: true })
+    mkdirSync(adminDir, { recursive: true })
+    mkdirSync(backupsDir, { recursive: true })
+    mkdirSync(wtTarget, { recursive: true })
+    writeFileSync(join(adminDir, 'admin.token'), 'secret-admin\n', 'utf8')
+    writeFileSync(join(wtTarget, 'file.txt'), 'wt\n', 'utf8')
+    symlinkSync(adminDir, symlinkToAdmin)
+    symlinkSync(backupsDir, symlinkToBackup)
+    const server = new CoordinatorServer({ paths, port: 0 })
+    await server.start()
+    try {
+      const setPolicy = (defaultMode: 'passthrough' | 'auto-route') => {
+        server.domain.setAutoRoutePolicy({ defaultMode, resetSurfaces: true })
+        writeFileSync(join(homeDir, 'auto-route-policy.json'), JSON.stringify(server.domain.getAutoRoutePolicy()), 'utf8')
+      }
+      const runAgy = async (cmdLine: string, opts: { cwd?: string; convId?: string; env?: Record<string, string> } = {}) => {
+        const res = await runHookSubprocess(
+          ['--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            conversationId: opts.convId ?? 'router-wt-1',
+            workspacePaths: [repoDir],
+            toolCall: { name: 'run_command', args: { CommandLine: cmdLine, ...(opts.cwd ? { Cwd: opts.cwd } : {}) } },
+          },
+          opts.env,
+        )
+        assert.equal(res.code, 0)
+        return JSON.parse(res.stdout) as { decision?: string; reason?: string }
+      }
+      const runCodex = async (cmdLine: string, cwd = repoDir) => {
+        const res = await runHookSubprocess(
+          ['--host', 'codex', '--event', 'PreToolUse', '--home', homeDir],
+          {
+            session_id: 'codex-wt-1',
+            cwd,
+            tool_name: 'Bash',
+            tool_input: { command: cmdLine },
+          },
+          { SUPER_AGENT_HOME: homeDir },
+        )
+        assert.equal(res.code, 0)
+        return JSON.parse(res.stdout) as { decision?: string; reason?: string }
+      }
+
+      setPolicy('passthrough')
+      const qRepo = shellQuote(repoDir)
+      const qWt = shellQuote(wtTarget)
+      const qWtRoot = shellQuote(paths.worktreeDir)
+      const qAdmin = shellQuote(adminDir)
+
+      const positiveAgy: Array<{ cmd: string; cwd?: string }> = [
+        { cmd: `git -C ${qRepo} worktree remove --force ${qWt} && git -C ${qRepo} branch -d feat/t-46-g1` },
+        { cmd: `git worktree remove ${qWt}`, cwd: repoDir },
+        { cmd: `/usr/bin/git -C ${qRepo} worktree remove -f -- ${qWt}` },
+      ]
+      for (const item of positiveAgy) {
+        const out = await runAgy(item.cmd, { cwd: item.cwd })
+        assert.equal(out.decision, 'allow', `passthrough 非 Worker 合法清理应放行: ${item.cmd} (got: ${out.reason ?? ''})`)
+      }
+      const codexAllow = await runCodex(`git -C ${qRepo} worktree remove --force ${qWt} && git -C ${qRepo} branch -d feat/t-46-g1`)
+      assert.notEqual(codexAllow.decision, 'block', `Codex passthrough 非 Worker 合法清理应放行 (got: ${codexAllow.reason ?? ''})`)
+
+      const negativeCases: Array<{ label: string; cmd: string; cwd?: string }> = [
+        { label: 'worktrees-root', cmd: `git -C ${qRepo} worktree remove --force ${qWtRoot}` },
+        { label: 'dotdot-to-admin', cmd: `git -C ${qRepo} worktree remove --force ${shellQuote(`${paths.worktreeDir}/../admin`)}` },
+        { label: 'symlink-admin', cmd: `git -C ${qRepo} worktree remove --force ${shellQuote(symlinkToAdmin)}` },
+        { label: 'symlink-backup', cmd: `git -C ${qRepo} worktree remove --force ${shellQuote(symlinkToBackup)}` },
+        { label: 'global-flag-c', cmd: `git -c core.fsmonitor=id -C ${qRepo} worktree remove --force ${qWt}` },
+        { label: 'dash-C-admin', cmd: `git -C ${qAdmin} worktree remove --force ${qWt}` },
+        { label: 'chained-dash-C-admin', cmd: `git -C ${shellQuote(dir)} -C home/admin worktree remove --force ${qWt}` },
+        { label: 'env-prefix-git-dir', cmd: `GIT_DIR=${qAdmin} git worktree remove --force ${qWt}` },
+        { label: 'untrusted-git-bin', cmd: `/tmp/evil-git -C ${qRepo} worktree remove --force ${qWt}` },
+        { label: 'wildcard-target', cmd: `git -C ${qRepo} worktree remove --force ${qWtRoot}/*` },
+        { label: 'var-target', cmd: 'git -C ' + qRepo + ' worktree remove --force $SUPER_AGENT_HOME/worktrees/e4af53b4/T-46-g1' },
+        { label: 'wrong-subcommand-add', cmd: `git -C ${qRepo} worktree add ${qWt}` },
+        { label: 'piggyback-sqlite', cmd: `git -C ${qRepo} worktree remove --force ${qWt} && cat ${shellQuote(join(homeDir, 'state.sqlite'))}` },
+        { label: 'cwd-homeDir', cmd: `git -C ${qRepo} worktree remove --force ${qWt}`, cwd: homeDir },
+        { label: 'non-git-cat-wt', cmd: `cat ${shellQuote(join(wtTarget, 'file.txt'))}` },
+      ]
+      for (const neg of negativeCases) {
+        const agyOut = await runAgy(neg.cmd, { cwd: neg.cwd, env: { SUPER_AGENT_HOME: homeDir } })
+        assert.equal(agyOut.decision, 'deny', `AGY 必须拦截对抗反例 ${neg.label}: ${neg.cmd}`)
+        const codexOut = await runCodex(neg.cmd, neg.cwd ?? repoDir)
+        assert.equal(codexOut.decision, 'block', `Codex 必须拦截对抗反例 ${neg.label}: ${neg.cmd}`)
+      }
+
+      const validCmd = `git -C ${qRepo} worktree remove --force ${qWt}`
+      const workerOut = await runAgy(validCmd, { env: { SA_WORKER_HOST: '1' } })
+      assert.equal(workerOut.decision, 'deny', 'Worker 必须继续被禁止执行受管 worktree remove')
+      const residentOut = await runAgy(validCmd, { env: { SA_RESIDENT_ROUTER_SELF: '1' } })
+      assert.equal(residentOut.decision, 'deny', '常驻 Router 必须继续被禁止执行受管 worktree remove')
+
+      setPolicy('auto-route')
+      const gatedOut = await runAgy(validCmd, { convId: 'normal-auto-route-1' })
+      assert.equal(gatedOut.decision, 'deny', 'auto-route 无 /direct 时应由 Auto-Route Gate 拦截')
+      assert.match(gatedOut.reason ?? '', /Auto-Route Gate|\/direct/)
+      assert.doesNotMatch(gatedOut.reason ?? '', /状态目录/)
+
+      const directGrant = await runHookSubprocess(
+        ['--host', 'agy', '--event', 'PreInvocation', '--home', homeDir],
+        {
+          conversationId: 'direct-wt-1',
+          workspacePaths: [repoDir],
+          invocationNum: 0,
+          lastUserInput: '/direct 清理 worktree',
+        },
+      )
+      assert.equal(directGrant.code, 0)
+      const directOut = await runAgy(
+        `git -C ${qRepo} worktree remove --force ${qWt} && git -C ${qRepo} branch -d feat/t-46-g1`,
+        { convId: 'direct-wt-1' },
+      )
+      assert.equal(directOut.decision, 'allow', `/direct 回合应允许清理受管 worktree (got: ${directOut.reason ?? ''})`)
+    } finally {
+      await server.stop()
+    }
+  })
+})
+
 test('P0.1-4 Shell 权限正向白名单: 拒绝变更与消费回执类命令，可信 await-outbox 与合法只读命令不回退', async () => {
   await withTempDir('sa-p01-shell-', async dir => {
     const homeDir = join(dir, 'home')
