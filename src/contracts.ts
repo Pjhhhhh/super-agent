@@ -281,9 +281,6 @@ export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {
   routing: 'same-surface',
   guardrails: {
     maxExclusiveExec: 4,
-    defaultBudgetTokens: 5_000_000,
-    defaultMaxDurationMs: 1_800_000,
-    defaultMaxSteps: 150,
   },
   archiveRetentionDays: 14,
   outboxRetentionDays: 7,
@@ -1282,6 +1279,12 @@ export function computeEffectiveTokens(usage: TokenUsageSummary | null | undefin
     totalTokens: usage.totalTokens,
     cacheHitRate,
   }
+}
+
+export function nonCachedTokenCount(usage: TokenUsageSummary | null | undefined): number {
+  if (!usage) return 0
+  if (usage.inputTokens === 0 && usage.outputTokens === 0) return Math.max(0, usage.totalTokens)
+  return Math.max(0, usage.inputTokens - usage.cachedInputTokens) + Math.max(0, usage.outputTokens)
 }
 
 export type AmbiguousAttentionAction =

@@ -15,6 +15,7 @@ import type { Store, TicketIndexRow } from './store.ts'
 export interface TicketSchedulingMeta {
   readonly priority: number
   readonly budgetTokens?: number | null
+  readonly budgetBaseGeneration?: number
   readonly maxDurationMs?: number | null
   readonly maxSteps?: number | null
   readonly complexity?: 'simple' | 'standard' | 'complex' | null
@@ -145,6 +146,7 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
   return {
     priority: normalizePriority(raw?.priority),
     budgetTokens: typeof raw?.budgetTokens === 'number' && Number.isFinite(raw.budgetTokens) ? Math.trunc(raw.budgetTokens) : null,
+    budgetBaseGeneration: typeof raw?.budgetBaseGeneration === 'number' && Number.isSafeInteger(raw.budgetBaseGeneration) && raw.budgetBaseGeneration > 0 ? raw.budgetBaseGeneration : 0,
     maxDurationMs: typeof raw?.maxDurationMs === 'number' && Number.isFinite(raw.maxDurationMs) ? Math.trunc(raw.maxDurationMs) : null,
     maxSteps: typeof raw?.maxSteps === 'number' && Number.isFinite(raw.maxSteps) ? Math.trunc(raw.maxSteps) : null,
     complexity: raw?.complexity === 'simple' || raw?.complexity === 'standard' || raw?.complexity === 'complex'
@@ -176,6 +178,7 @@ export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<Tic
   store.saveDoc('ticket_meta', ticketId, {
     priority: meta.priority !== undefined ? normalizePriority(meta.priority) : current.priority,
     budgetTokens: meta.budgetTokens !== undefined ? meta.budgetTokens : current.budgetTokens,
+    budgetBaseGeneration: meta.budgetBaseGeneration !== undefined ? Math.max(0, Math.trunc(meta.budgetBaseGeneration)) : (current.budgetBaseGeneration ?? 0),
     maxDurationMs: meta.maxDurationMs !== undefined ? meta.maxDurationMs : current.maxDurationMs,
     maxSteps: meta.maxSteps !== undefined ? meta.maxSteps : current.maxSteps,
     complexity: meta.complexity !== undefined ? meta.complexity : current.complexity,
