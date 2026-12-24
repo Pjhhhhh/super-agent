@@ -9,6 +9,7 @@ import {
   isTrustedAwaitOutboxSegment,
   isTrustedSuperAgentBackupSegment,
   isTrustedSuperAgentReadOnlySegment,
+  isTrustedWorktreeRemoveSegment,
   parseShellSegments,
   stripShellQuotesAndEscapes,
 } from './shell-parser.ts'
@@ -29,6 +30,7 @@ export function checkAdminIsolationBlock(
   workspace: string,
   isWorker: boolean,
   allowBroadParentScan = false,
+  allowWorktreeCleanup = false,
 ): string | null {
   const toolCall = isRecord(input.toolCall) ? input.toolCall : null
   const toolName = String(toolCall?.name ?? input.tool_name ?? input.toolName ?? '').trim()
@@ -231,6 +233,10 @@ export function checkAdminIsolationBlock(
       if (!isSafeSaCli && (isSensitiveCanon(currentBaseCanon) || currentBaseCanon === homeDirCanon)) {
         return '禁止 Router 或 Worker 在 Super Agent 状态/管理/备份目录中执行 Shell 命令。'
       }
+      const isSafeWorktreeRemove = (
+        allowWorktreeCleanup
+        && isTrustedWorktreeRemoveSegment(tokens, idx, homeDir, currentBaseDir)
+      )
       const isRecursiveSeg = RECURSIVE_SHELL_COMMANDS.has(segCmd)
         || (segCmd === 'ls' && tokens.slice(idx + 1).some(t => /^-[A-Za-z]*R/.test(t) || t === '--recursive'))
       const isSearchCmd = SEARCH_PATTERN_COMMANDS.has(segCmd)
@@ -247,7 +253,7 @@ export function checkAdminIsolationBlock(
         if (/(?:--confirm-no-active-execution|--ack-dirty-lease|\/admin\/reconcile-cancel|SUPER_AGENT_ADMIN_TOKEN|admin\.token)/i.test(expandedTok)) {
           return '禁止 Router 或 Worker 读取独立管理凭证或发起人工核销。'
         }
-        if (!isSafeSaCli) {
+        if (!isSafeSaCli && !isSafeWorktreeRemove) {
           if (expandedTok.includes('$')) {
             if (expandedTok.includes(homeDirCanon) || expandedTok.includes(homeDir)) {
               return '禁止 Router 或 Worker 通过变量拼接访问 Super Agent 状态目录。'
@@ -376,7 +382,7 @@ export function checkAdminIsolationBlock(
           }
         }
       }
-      if (!isSafeSaCli && !allowBroadParentScan && isRecursiveSeg && !sawPathArgForRecursive && enclosesProtectedDir(currentBaseCanon)) {
+      if (!isSafeSaCli && !isSafeWorktreeRemove && !allowBroadParentScan && isRecursiveSeg && !sawPathArgForRecursive && enclosesProtectedDir(currentBaseCanon)) {
         return '禁止 Router 或 Worker 在包含独立管理凭证（admin/）或备份目录（backups/）的目录中执行递归搜索。'
       }
       if (!isSafeSaCli && segCmd === 'cd') {

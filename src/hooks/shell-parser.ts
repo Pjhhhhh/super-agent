@@ -33,6 +33,12 @@ export const TRUSTED_NODE_BIN = (() => {
   try { return realpathSync(TRUSTED_NODE_PATH) } catch { return TRUSTED_NODE_PATH }
 })()
 
+const TRUSTED_GIT_BINS = new Set(
+  ['/usr/bin/git', '/opt/homebrew/bin/git', '/usr/local/bin/git'].flatMap(p => {
+    try { return [p, realpathSync(p)] } catch { return [p] }
+  }),
+)
+
 interface ParsedTrustedCliArgs {
   readonly positionals: string[]
   readonly seenValues: Map<string, string>
@@ -367,6 +373,57 @@ export function isTrustedSuperAgentBackupSegment(tokens: readonly string[], idx:
   }
   if (seenList && seenReason) return false
   return true
+}
+
+export function isTrustedWorktreeRemoveSegment(
+  tokens: readonly string[],
+  idx: number,
+  homeDir: string,
+  currentBaseDir: string,
+): boolean {
+  if (idx !== 0 || !homeDir || tokens.length < 4) return false
+  const cmdRaw = tokens[0]
+  if (cmdRaw !== 'git') {
+    const resolvedGit = resolveTrustedAbsolutePath(cmdRaw)
+    if (!resolvedGit || !TRUSTED_GIT_BINS.has(resolvedGit)) return false
+  }
+  const homeDirCanon = canonicalizePath(homeDir, homeDir)
+  const worktreesDirCanon = canonicalizePath(join(homeDir, 'worktrees'), homeDir)
+  let repoBase = currentBaseDir
+  let pos = 1
+  while (pos < tokens.length && tokens[pos] === '-C') {
+    const repoArg = tokens[pos + 1]
+    if (!repoArg || /[$*?[\]{}\r\n]/.test(repoArg)) return false
+    const repoExpanded = expandHomeVars(repoArg, homeDir)
+    if (!repoExpanded || repoExpanded.includes('$') || repoExpanded.includes('~')) return false
+    const repoCanon = canonicalizePath(repoExpanded, repoBase)
+    if (isPathInsideOrEqual(repoCanon, homeDirCanon)) return false
+    repoBase = repoCanon
+    pos += 2
+  }
+  if (tokens[pos] !== 'worktree' || tokens[pos + 1] !== 'remove') return false
+  const rest = tokens.slice(pos + 2)
+  let targetRaw = ''
+  let afterDoubleDash = false
+  for (const arg of rest) {
+    if (!afterDoubleDash && arg === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (!afterDoubleDash && (arg === '-f' || arg === '--force')) {
+      continue
+    }
+    if (!afterDoubleDash && arg.startsWith('-')) return false
+    if (targetRaw) return false
+    targetRaw = arg
+  }
+  if (!targetRaw || targetRaw.includes('..') || /[$*?[\]{}\r\n]/.test(targetRaw)) return false
+  const targetExpanded = expandHomeVars(targetRaw, homeDir)
+  if (!targetExpanded || targetExpanded.includes('$') || targetExpanded.includes('~') || targetExpanded.includes('..')) {
+    return false
+  }
+  const targetCanon = canonicalizePath(targetExpanded, repoBase)
+  return targetCanon !== worktreesDirCanon && targetCanon.startsWith(`${worktreesDirCanon}/`)
 }
 
 export function isPathInsideOrEqual(targetPath: string, protectedPath: string): boolean {

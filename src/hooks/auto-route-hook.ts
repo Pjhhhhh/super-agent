@@ -84,8 +84,17 @@ async function runHook(): Promise<Record<string, unknown>> {
   if (event === 'PreToolUse') {
     const prePolicy = loadPolicy(homeDir)
     const preEffectiveMode = resolveEffectiveMode(prePolicy, surface)
-    const isUnmanagedPassthrough = !isWorker && process.env.SA_RESIDENT_ROUTER_SELF !== '1' && preEffectiveMode !== 'auto-route'
-    const adminBlockReason = checkAdminIsolationBlock(input, homeDir, workspace, isWorker, isUnmanagedPassthrough)
+    const isResidentRouterSelf = process.env.SA_RESIDENT_ROUTER_SELF === '1'
+    const isUnmanagedPassthrough = !isWorker && !isResidentRouterSelf && preEffectiveMode !== 'auto-route'
+    const allowWorktreeCleanup = !isWorker && !isResidentRouterSelf
+    const adminBlockReason = checkAdminIsolationBlock(
+      input,
+      homeDir,
+      workspace,
+      isWorker,
+      isUnmanagedPassthrough,
+      allowWorktreeCleanup,
+    )
     if (adminBlockReason) {
       return formatHostOutput(host, event, { deny: true, reason: adminBlockReason })
     }
