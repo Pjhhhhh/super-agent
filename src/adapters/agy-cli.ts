@@ -400,8 +400,9 @@ export function buildAgyCliResumeCommand(hostSessionId: string): string {
   return `agy --conversation ${hostSessionId}`
 }
 
-export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
+export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly useSeatbelt?: boolean }): string {
   const noWs = isNoWorkspace(ctx.workspaceDir)
+  const seatbeltActive = options?.useSeatbelt === true
   const workspaceSection = noWs
     ? '无目录只读会话（sa:no-workspace，accessMode=live_read），严禁创建、修改或删除任何本地文件，严禁执行写命令。'
     : [
@@ -414,10 +415,14 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
     ? [
         noWs
           ? '- 当前为无目录只读模式（sa:no-workspace，accessMode=live_read），禁止修改任何本地文件，完成后调用 sa_worker_report 提交结果。'
-          : '- 当前为只读模式（accessMode=live_read），工作区写入与凭据访问已由 OS 内核沙箱强制隔离；当前在授权范围内以 Turbo 全自动权限自由运行只读检查命令，仅在需求歧义或需人工决策时调用 sa_worker_attention，完成后调用 sa_worker_report 提交完整结果。',
+          : seatbeltActive
+            ? '- 当前为只读模式（accessMode=live_read），工作区写入与凭据访问已由 OS 内核沙箱强制隔离；当前在授权范围内以 Turbo 全自动权限自由运行只读检查命令，仅在需求歧义或需人工决策时调用 sa_worker_attention，完成后调用 sa_worker_report 提交完整结果。'
+            : '- 当前为只读模式（accessMode=live_read），受工作区隔离与凭据护栏约束；当前在授权范围内以 Turbo 全自动权限自由运行只读检查命令，仅在需求歧义或需人工决策时调用 sa_worker_attention，完成后调用 sa_worker_report 提交完整结果。',
       ]
     : [
-        '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令），仅在需求歧义或需人工决策时调用 sa_worker_attention，建议运行测试验证后调用 sa_worker_report。',
+        seatbeltActive
+          ? '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令），仅在需求歧义或需人工决策时调用 sa_worker_attention，建议运行测试验证后调用 sa_worker_report。'
+          : '- 当前为写模式（accessMode=write），受独立 worktree 工作区隔离与凭据护栏约束；当前在授权目录内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令），仅在需求歧义或需人工决策时调用 sa_worker_attention，建议运行测试验证后调用 sa_worker_report。',
       ]
 
   return [
@@ -430,6 +435,7 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext): string {
     '',
     '[执行纪律]',
     '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
+    '- 长任务或多文件审计在阶段完成或每 2–3 分钟调用 sa_worker_progress 上报检查点。',
     ctx.allowSubagents === true
       ? '- 本工单已按用户要求显式授权子代理（allowSubagents=true）：可按需调用 invoke_subagent / define_subagent / manage_subagents 协作，但必须等待所有子代理结束并清理后再调用 sa_worker_report；严禁越权触碰敏感路径。'
       : '- 禁止调用 invoke_subagent、define_subagent、run_workflow 或 swarm 委派子代理（会导致当前执行轮在子代理返回前提前结束）；所有目录检查、文件读写、测试与 sa_worker_report 必须在当前会话内直接完成。',
@@ -456,21 +462,13 @@ function firstNonEmptyString(...candidates: readonly unknown[]): string {
 
 export class AgyCliAdapter implements HostWorkerAdapter {
   readonly adapter = 'agy-cli' as const
-  readonly capabilities: ExecutorCapabilities = {
-    canSteerInFlight: false,
-    canDeliverWhenIdle: true,
-    canStopHard: true,
-    canResume: true,
-    canCollectMissedResult: true,
-    supportsAttentionBridge: true,
-    isolation: process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH) ? 'seatbelt' : 'process_group',
-    canEnforceReadOnly: true,
-  }
+  readonly capabilities: ExecutorCapabilities
   private readonly sessions = new Map<string, ManagedAgyCliSession>()
   private readonly agyBin: string
   private readonly baseArgs: readonly string[]
   private readonly usesDefaultBaseArgs: boolean
   private readonly useSeatbelt: boolean
+  private readonly seatbeltActive: boolean
   private readonly explicitTranscriptBrainDir: boolean
   private readonly handshakeTimeoutMs: number
   private readonly cancelGraceMs: number
@@ -489,6 +487,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.agyBin = options.agyBin ?? 'agy'
     this.usesDefaultBaseArgs = !options.baseArgs
     this.useSeatbelt = options.useSeatbelt ?? false
+    this.seatbeltActive = this.usesDefaultBaseArgs && this.useSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)
+    this.capabilities = { canSteerInFlight: false, canDeliverWhenIdle: true, canStopHard: true, canResume: true, canCollectMissedResult: true, supportsAttentionBridge: true, isolation: this.seatbeltActive ? 'seatbelt' : 'process_group', canEnforceReadOnly: true }
     this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_AGY_CLI_ARGS]
     validateRelativeDirFlags(this.baseArgs)
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 15_000
@@ -1408,7 +1408,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           )
         }
         this.sessions.set(ctx.assignmentId, session)
-        this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx))
+        this.startAsyncPrompt(session, buildAgyCliWorkerPrompt(ctx, { useSeatbelt: this.seatbeltActive }))
 
         return {
           adapter: this.adapter,

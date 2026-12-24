@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -14,7 +14,7 @@ import { buildResidentRouterPrompt } from '../src/resident-router.ts'
 import { Store } from '../src/store.ts'
 import { buildSemanticDiagnosisPrompt } from '../src/watchdog-semantic.ts'
 import { isScopedLocalWorktreeCommandAllowed, isScopedReadOnlyWorkspaceCommandAllowed } from '../src/workspace-guard.ts'
-import { WorkspaceManager } from '../src/workspace-manager.ts'
+import { WorkspaceManager, createWorkspaceLandingGate } from '../src/workspace-manager.ts'
 
 function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-dogfood-')))
@@ -48,8 +48,49 @@ test('P0-1: Git 仓库 write 工单强制隔离工作树并软链已忽略 node_
     const wt = manager.allocateWorktree(repoDir, { ticketId: 'T-10', generation: 1 })
     assert.equal(lstatSync(join(wt.worktreePath, 'node_modules')).isSymbolicLink(), true)
     assert.equal(realpathSync(join(wt.worktreePath, 'node_modules')), realpathSync(join(repoDir, 'node_modules')))
+    assert.equal(manager.inspectWorktreeStatus(wt.worktreePath).dirty, false)
     const cleanMain = execFileSync('git', ['-C', repoDir, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
     assert.equal(cleanMain, '')
+
+    const wtCancel = manager.allocateWorktree(repoDir, { ticketId: 'T-11', generation: 1 })
+    assert.equal(manager.reclaimCancelledWorktree({ tree: wtCancel, ticketId: 'T-11', repoCommonDir: wtCancel.repoCommonDir, expectedGeneration: 1 }).removed, true)
+    assert.equal(existsSync(wtCancel.worktreePath), false)
+
+    writeFileSync(join(wt.worktreePath, 'extra.txt'), 'untracked\n', 'utf8')
+    assert.equal(manager.inspectWorktreeStatus(wt.worktreePath).dirty, true)
+    unlinkSync(join(wt.worktreePath, 'extra.txt'))
+
+    const wtExt = manager.allocateWorktree(repoDir, { ticketId: 'T-12', generation: 1 })
+    const extDir = join(dir, 'outside-nm')
+    mkdirSync(extDir, { recursive: true })
+    unlinkSync(join(wtExt.worktreePath, 'node_modules'))
+    symlinkSync(extDir, join(wtExt.worktreePath, 'node_modules'), 'dir')
+    assert.equal(manager.inspectWorktreeStatus(wtExt.worktreePath).dirty, true)
+
+    const wtStaged = manager.allocateWorktree(repoDir, { ticketId: 'T-13', generation: 1 })
+    execFileSync('git', ['-C', wtStaged.worktreePath, 'add', '-f', 'node_modules'], { stdio: 'pipe' })
+    assert.equal(manager.inspectWorktreeStatus(wtStaged.worktreePath).dirty, true)
+
+    writeFileSync(join(wt.worktreePath, 'feature.txt'), 'ok\n', 'utf8')
+    execFileSync('git', ['-C', wt.worktreePath, 'add', 'feature.txt'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', wt.worktreePath, '-c', 'user.email=test@example.invalid', '-c', 'user.name=Test', 'commit', '-m', 'feat'], { stdio: 'pipe' })
+    const gate = createWorkspaceLandingGate({ workspaceManager: manager, originalWorkspaceDir: repoDir })
+    const gateRes = await gate({
+      ticketId: 'T-10',
+      assignmentId: 'asg-10',
+      generation: 1,
+      accessMode: 'write',
+      gitDeliveryMode: 'local_only',
+      repoCommonDir: wt.repoCommonDir,
+      workspaceDir: wt.worktreePath,
+      baseCommit: wt.baseCommit,
+      summary: 'ok',
+      evidence: [],
+    })
+    assert.equal(gateRes.passed, true, gateRes.summary ?? '')
+    assert.equal(manager.tryFastForwardLocalOnly(repoDir, wt).merged, true)
+    assert.equal(manager.cleanupWorktree(wt.worktreePath, { outcome: 'completed', deleteBranch: true }).removed, true)
+    assert.equal(existsSync(wt.worktreePath), false)
   })
 })
 

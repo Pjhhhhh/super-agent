@@ -1,6 +1,6 @@
 /** @author Pjh */
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -56,7 +56,7 @@ import { Domain } from '../src/domain.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 
 function withTempWorkspace<T>(run: (dir: string) => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), 'super-agent-e2e-'))
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'super-agent-e2e-')))
   return run(dir).finally(() => rmSync(dir, { recursive: true, force: true }))
 }
 
