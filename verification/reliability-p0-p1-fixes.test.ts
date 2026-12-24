@@ -661,3 +661,156 @@ test('故障直通与 AGY 版本兼容门控：/router/turn 500 及不支持版�
     }
   })
 })
+
+test('默认配置取消硬 Token/时长/步数熔断（复现高缓存 5.09M 真实任务）', async () => {
+  await withTempDir(async dir => {
+    const repo = initGitRepo(join(dir, 'repo'))
+    let nowMs = Date.parse('2026-12-24T08:51:00.000Z')
+    const clock = () => new Date(nowMs).toISOString()
+    const domain = new Domain({
+      dbPath: join(dir, 'state.sqlite'),
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      clock,
+      clockMs: () => nowMs,
+    })
+    const adapter = new InMemoryExecutorAdapter()
+    const watchdog = new Watchdog({ domain, adapters: { memory: adapter }, clock, clockMs: () => nowMs })
+    try {
+      const [ticket] = domain.submit({
+        opId: 'default-no-breaker',
+        workspace: repo.dir,
+        message: '高缓存长任务',
+        channel: { surface: 'agy-app', clientSessionId: 'win-default-1' },
+        tasks: [{ title: '文档与架构图同步', instructions: 'work', mode: 'write', role: 'worker', isolateWorktree: false }],
+      })
+      await domain.dispatchLaunches({ memory: adapter })
+      const run = domain.get(ticket!.id)!
+      const updated = domain.recordTokenUsage(run.assignmentId!, run.generation, {
+        totalTokens: 5_093_254,
+        inputTokens: 5_023_899,
+        cachedInputTokens: 4_783_648,
+        cacheWriteInputTokens: 0,
+        outputTokens: 69_355,
+        reasoningOutputTokens: 0,
+        source: 'agy-cli',
+        updatedAt: clock(),
+      })
+      assert.equal(updated?.status, 'running')
+      nowMs += 20 * 60 * 1000
+      domain.progress(ticket!.id, { assignmentId: run.assignmentId!, generation: run.generation, checkpoint: 'midway' })
+      nowMs += 20 * 60 * 1000
+      await watchdog.inspectOnce()
+      assert.equal(domain.get(ticket!.id)?.status, 'running')
+      const notices = domain.store.listOutbox().filter(o => o.ticketId === ticket!.id)
+      assert.equal(notices.some(o => o.text.includes('[预算熔断自动暂停]')), false)
+      assert.equal(notices.some(o => o.text.includes('[预算提醒]')), false)
+    } finally {
+      domain.close()
+    }
+  })
+})
+
+test('显式预算按非缓存 Token 核算且人工恢复按新代次重计', async () => {
+  await withTempDir(async dir => {
+    const repo = initGitRepo(join(dir, 'repo'))
+    let nowMs = Date.parse('2026-12-24T09:00:00.000Z')
+    const clock = () => new Date(nowMs).toISOString()
+    const domain = new Domain({
+      dbPath: join(dir, 'state.sqlite'),
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      clock,
+      clockMs: () => nowMs,
+    })
+    const adapter = new InMemoryExecutorAdapter()
+    try {
+      const [ticket] = domain.submit({
+        opId: 'explicit-noncached-budget',
+        workspace: repo.dir,
+        message: '显式非缓存预算',
+        channel: { surface: 'agy-app', clientSessionId: 'win-exp-1' },
+        tasks: [{ title: '显式预算任务', instructions: 'work', mode: 'live_read', role: 'worker', budgetTokens: 500_000 }],
+      })
+      await domain.dispatchLaunches({ memory: adapter })
+      const gen1 = domain.get(ticket!.id)!
+      assert.equal(gen1.generation, 1)
+
+      const highCache = domain.recordTokenUsage(gen1.assignmentId!, gen1.generation, {
+        totalTokens: 5_093_254,
+        inputTokens: 5_023_899,
+        cachedInputTokens: 4_783_648,
+        cacheWriteInputTokens: 0,
+        outputTokens: 69_355,
+        reasoningOutputTokens: 0,
+        source: 'agy-cli',
+        updatedAt: clock(),
+      })
+      assert.equal(highCache?.status, 'running')
+      assert.equal(domain.store.listOutbox().filter(o => o.text.includes('[预算提醒]')).length, 0)
+      assert.equal(domain.store.listOutbox().filter(o => o.text.includes('[预算熔断自动暂停]')).length, 0)
+
+      nowMs += 1_000
+      const warn80 = domain.recordTokenUsage(gen1.assignmentId!, gen1.generation, {
+        totalTokens: 5_170_000,
+        inputTokens: 5_100_000,
+        cachedInputTokens: 4_750_000,
+        cacheWriteInputTokens: 0,
+        outputTokens: 70_000,
+        reasoningOutputTokens: 0,
+        source: 'agy-cli',
+        updatedAt: clock(),
+      })
+      assert.equal(warn80?.status, 'running')
+      assert.equal(domain.store.listOutbox().filter(o => o.text.includes('[预算提醒]')).length, 1)
+
+      nowMs += 1_000
+      const breach1 = domain.recordTokenUsage(gen1.assignmentId!, gen1.generation, {
+        totalTokens: 5_270_000,
+        inputTokens: 5_200_000,
+        cachedInputTokens: 4_750_000,
+        cacheWriteInputTokens: 0,
+        outputTokens: 70_000,
+        reasoningOutputTokens: 0,
+        source: 'agy-cli',
+        updatedAt: clock(),
+      })
+      assert.equal(breach1?.status, 'pause_requested')
+      await domain.dispatchStops({ memory: adapter })
+      assert.equal(domain.get(ticket!.id)?.status, 'paused')
+      assert.equal(domain.store.listOutbox().filter(o => o.text.includes('[预算熔断自动暂停]')).length, 1)
+
+      domain.control({ opId: 'resume-budget-1', id: ticket!.id, action: 'resume' })
+      await domain.dispatchLaunches({ memory: adapter })
+      const gen2 = domain.get(ticket!.id)!
+      assert.equal(gen2.generation, 2)
+      assert.equal(gen2.status, 'running')
+
+      nowMs += 1_000
+      const gen2Ok = domain.recordTokenUsage(gen2.assignmentId!, gen2.generation, {
+        totalTokens: 1_000_000,
+        inputTokens: 980_000,
+        cachedInputTokens: 900_000,
+        cacheWriteInputTokens: 0,
+        outputTokens: 20_000,
+        reasoningOutputTokens: 0,
+        source: 'agy-cli',
+        updatedAt: clock(),
+      })
+      assert.equal(gen2Ok?.status, 'running')
+
+      nowMs += 1_000
+      const gen2Breach = domain.recordTokenUsage(gen2.assignmentId!, gen2.generation, {
+        totalTokens: 1_420_000,
+        inputTokens: 1_400_000,
+        cachedInputTokens: 900_000,
+        cacheWriteInputTokens: 0,
+        outputTokens: 20_000,
+        reasoningOutputTokens: 0,
+        source: 'agy-cli',
+        updatedAt: clock(),
+      })
+      assert.equal(gen2Breach?.status, 'pause_requested')
+    } finally {
+      domain.close()
+    }
+  })
+})

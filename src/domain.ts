@@ -21,6 +21,7 @@ import {
   isSameTokenUsage,
   isSurfaceKey,
   NO_WORKSPACE_SCOPE,
+  nonCachedTokenCount,
   parseAccessMode,
   parseAgentRole,
   parseAmbiguousAttentionAction,
@@ -2286,7 +2287,7 @@ export class Domain {
       ...(keepOrchestrator ? { orchestrator: poolBase.orchestrator } : {}),
       ...(!locked && poolBase.fallbacks ? { fallbacks: poolBase.fallbacks } : {}),
     }
-    const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
+    const tokenUsage = this.budgetUsageSinceReset(row.id)
     return {
       role,
       complexity,
@@ -2294,7 +2295,7 @@ export class Domain {
       locked,
       ...(!locked && baseModel.fallbacks ? { fallbackModels: baseModel.fallbacks } : {}),
       failedAttempts: row.gateRetries,
-      spentTokens: tokenUsage?.totalTokens ?? null,
+      spentTokens: tokenUsage ? nonCachedTokenCount(tokenUsage) : null,
       budgetTokens: meta.budgetTokens ?? null,
     }
   }
@@ -2624,19 +2625,17 @@ export class Domain {
     })
   }
 
-  resolveEffectiveBudget(ticketId: string): { readonly budgetTokens: number; readonly maxDurationMs: number; readonly maxSteps: number } {
+  private budgetUsageSinceReset(ticketId: string): TokenUsageSummary | null {
+    const baseGen = getTicketMeta(this.store, ticketId).budgetBaseGeneration ?? 0
+    return aggregateTokenUsage(this.store.listWorkerHandlesByTicket(ticketId).filter(h => h.generation > baseGen).map(h => h.tokenUsage))
+  }
+
+  resolveEffectiveBudget(ticketId: string): { readonly budgetTokens: number | null; readonly maxDurationMs: number | null; readonly maxSteps: number | null } {
     const meta = getTicketMeta(this.store, ticketId)
     const g = this.settings.guardrails
-    const budgetTokens = typeof meta.budgetTokens === 'number' && meta.budgetTokens > 0
-      ? meta.budgetTokens
-      : (g.defaultBudgetTokens ?? 5_000_000)
-    const maxDurationMs = typeof meta.maxDurationMs === 'number' && meta.maxDurationMs > 0
-      ? meta.maxDurationMs
-      : (g.defaultMaxDurationMs ?? 1_800_000)
-    const maxSteps = typeof meta.maxSteps === 'number' && meta.maxSteps > 0
-      ? meta.maxSteps
-      : (g.defaultMaxSteps ?? 150)
-    return { budgetTokens, maxDurationMs, maxSteps }
+    const pick = (a: number | null | undefined, b: number | undefined): number | null =>
+      typeof a === 'number' && a > 0 ? a : (typeof b === 'number' && b > 0 ? b : null)
+    return { budgetTokens: pick(meta.budgetTokens, g.defaultBudgetTokens), maxDurationMs: pick(meta.maxDurationMs, g.defaultMaxDurationMs), maxSteps: pick(meta.maxSteps, g.defaultMaxSteps) }
   }
 
   tripBudgetBreaker(
@@ -2650,7 +2649,7 @@ export class Domain {
       if (!row || row.stopTarget !== null || !['running', 'waiting'].includes(row.status)) return row ? this.view(row) : null
       if (row.activeAssignmentId !== assignmentId || row.activeGeneration !== generation) return this.view(row)
       const at = this.now()
-      const kindLabel = breach.kind === 'tokens' ? 'Token' : breach.kind === 'duration' ? '运行时长(ms)' : '步数'
+      const kindLabel = breach.kind === 'tokens' ? '非缓存 Token' : breach.kind === 'duration' ? '运行时长(ms)' : '步数'
       const reason = `[预算熔断] ${kindLabel} 超限 (${breach.actual}/${breach.limit})，已自动请求暂停`
       this.store.saveDoc('budget_breach', row.id, {
         ticketId: row.id,
@@ -2693,7 +2692,7 @@ export class Domain {
     if (warning.limit <= 0 || warning.actual < threshold) return
     const warnKey = `${row.id}:${assignmentId}:${generation}:${warning.kind}`
     if (this.store.getDoc('budget_warning', warnKey)) return
-    const kindLabel = warning.kind === 'tokens' ? 'Token' : warning.kind === 'duration' ? '运行时长(ms)' : '步数'
+    const kindLabel = warning.kind === 'tokens' ? '非缓存 Token' : warning.kind === 'duration' ? '运行时长(ms)' : '步数'
     const pct = Math.round((warning.actual / warning.limit) * 100)
     const displayTitle = row.title || row.id
     this.store.saveDoc('budget_warning', warnKey, { ...warning, pct, at: this.now() })
@@ -2715,24 +2714,24 @@ export class Domain {
     if (!row || !handle || handle.generation !== generation || row.activeAssignmentId !== assignmentId) return null
     if (row.stopTarget !== null || !['running', 'waiting'].includes(row.status)) return null
     const budget = this.resolveEffectiveBudget(ticketId)
-    const totalUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(ticketId).map(item => item.tokenUsage))
-    const totalTokens = totalUsage?.totalTokens ?? 0
-    if (totalTokens > budget.budgetTokens) {
-      return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'tokens', actual: totalTokens, limit: budget.budgetTokens })
+    if (budget.budgetTokens === null && budget.maxDurationMs === null && budget.maxSteps === null) return null
+    const spentTokens = budget.budgetTokens !== null ? nonCachedTokenCount(this.budgetUsageSinceReset(ticketId)) : 0
+    if (budget.budgetTokens !== null && spentTokens > budget.budgetTokens) {
+      return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'tokens', actual: spentTokens, limit: budget.budgetTokens })
     }
     const startedMs = Date.parse(handle.startedAt)
     const elapsedMs = !Number.isNaN(startedMs) ? Math.max(0, this.clockMs() - startedMs) : 0
-    if (elapsedMs > budget.maxDurationMs) {
+    if (budget.maxDurationMs !== null && elapsedMs > budget.maxDurationMs) {
       return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'duration', actual: elapsedMs, limit: budget.maxDurationMs })
     }
     const stepsDoc = this.store.getDoc<{ count: number }>('assignment_steps', `${assignmentId}:${generation}`)
     const steps = Math.max(stepsDoc?.count ?? 0, observedSteps ?? 0)
-    if (steps > budget.maxSteps) {
+    if (budget.maxSteps !== null && steps > budget.maxSteps) {
       return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'steps', actual: steps, limit: budget.maxSteps })
     }
-    this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'tokens', actual: totalTokens, limit: budget.budgetTokens })
-    this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'duration', actual: elapsedMs, limit: budget.maxDurationMs })
-    this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'steps', actual: steps, limit: budget.maxSteps })
+    if (budget.budgetTokens !== null) this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'tokens', actual: spentTokens, limit: budget.budgetTokens })
+    if (budget.maxDurationMs !== null) this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'duration', actual: elapsedMs, limit: budget.maxDurationMs })
+    if (budget.maxSteps !== null) this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'steps', actual: steps, limit: budget.maxSteps })
     return null
   }
 
@@ -4535,7 +4534,8 @@ export class Domain {
           return ticketId
         }
         this.ensurePendingAssignmentForResume(this.coreTicket(advanced), '人工恢复工单')
-        saveTicketMeta(this.store, advanced.id, { humanPriority: 1 })
+        const maxGen = Math.max(advanced.activeGeneration, ...this.store.listWorkerHandlesByTicket(advanced.id).map(h => h.generation))
+        saveTicketMeta(this.store, advanced.id, { humanPriority: 1, budgetBaseGeneration: maxGen })
         this.store.updateTicketIndex({
           ...advanced,
           status: 'queued',
