@@ -233,6 +233,7 @@ async function cmdLaunch(parsed) {
   const stateFile = parsed.flags.get('--state-file') ?? join(evidenceDir ?? tmpdir(), `sa-iso-state-${Date.now()}.json`)
   const policyMode = parsed.flags.get('--policy') ?? 'passthrough'
   const settingsMode = parsed.flags.get('--settings-mode') ?? 'single-model'
+  const settingsFileArg = parsed.flags.get('--settings-file')
   mkdirSync(dirname(resolve(stateFile)), { recursive: true })
   if (evidenceDir) mkdirSync(resolve(evidenceDir), { recursive: true })
 
@@ -243,7 +244,15 @@ async function cmdLaunch(parsed) {
   const settingsPath = join(rootDir, 'settings.json')
   const daemonLogPath = join(rootDir, 'daemon.log')
   mkdirSync(homeDir, { recursive: true, mode: 0o700 })
-  writeFileSync(settingsPath, `${JSON.stringify(buildIsolatedSettings(settingsMode), null, 2)}\n`, { mode: 0o600 })
+  let settingsPayload
+  if (settingsFileArg) {
+    const rawSettings = JSON.parse(readFileSync(resolve(settingsFileArg), 'utf8'))
+    delete rawSettings.listenPort
+    settingsPayload = rawSettings
+  } else {
+    settingsPayload = buildIsolatedSettings(settingsMode)
+  }
+  writeFileSync(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, { mode: 0o600 })
   writeFileSync(join(homeDir, 'auto-route-policy.json'), `${JSON.stringify({
     version: 1,
     defaultMode: policyMode,

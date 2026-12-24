@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 import type { PoolKey } from './contracts.ts'
 import { listenInbox } from './inbox.ts'
 import { resolvePaths } from './paths.ts'
@@ -45,6 +46,7 @@ export interface RunCanarySuiteOptions {
   readonly caller: CanaryMcpCaller
   readonly skipPauseCancelWait?: boolean
   readonly verifyRealExecution?: boolean
+  readonly codexHomeDir?: string
   readonly drainOutbox?: (args: {
     readonly surface: PoolKey
     readonly clientSessionId: string
@@ -61,7 +63,7 @@ interface WorkerHandleRow {
 }
 
 const PTY_ERROR_PATTERN = /failed to create pty|operation not permitted|sandbox-exec:.*deny/i
-const SHELL_TOOL_PATTERN = /"name"\s*:\s*"(?:run_command|exec_command|shell_command|shell|Bash)"|"(?:run_command|exec_command|shell_command)"/i
+const SHELL_TOOL_PATTERN = /"name"\s*:\s*"(?:run_command|exec_command|shell_command|shell|Bash)"|"(?:run_command|exec_command|shell_command)"|"type"\s*:\s*"local_shell_call"|tools\.(?:exec_command|shell_command|shell)\s*\(/i
 
 function initCanaryRepo(repoDir: string): string {
   mkdirSync(repoDir, { recursive: true })
@@ -118,9 +120,17 @@ function safeSegment(raw: string): string {
   return raw.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'worker'
 }
 
-function findWorkerTranscriptPath(homeDir: string, handle: WorkerHandleRow): string | null {
-  const candidates: string[] = []
+function findWorkerTranscriptPath(homeDir: string, handle: WorkerHandleRow, codexHomeDir?: string): string | null {
   const sessionId = handle.hostSessionId?.trim() ?? ''
+  if (handle.adapter === 'codex-app-server') {
+    if (!sessionId) return null
+    return resolveCodexRolloutPath({
+      threadId: sessionId,
+      ...(codexHomeDir ? { codexHomeDir } : {}),
+      skipNegativeCache: true,
+    })
+  }
+  const candidates: string[] = []
   const workerBrainDirs: string[] = []
   if (handle.assignmentId && handle.generation !== null) {
     workerBrainDirs.push(join(homeDir, 'agy-gemini-workers', `${safeSegment(handle.assignmentId)}-g${handle.generation}`, 'antigravity-cli', 'brain'))
@@ -246,7 +256,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const status = await pollTicketStatus(options.caller, surface, sessionId, repoDir, ticketId, new Set(['completed', 'failed', 'cancelled']), timeoutMs, pollIntervalMs)
       const mainClean = isRepoClean(repoDir)
       const handle = readWorkerHandleFromDb(paths.dbPath, ticketId)
-      const transcriptPath = findWorkerTranscriptPath(paths.homeDir, handle)
+      const transcriptPath = findWorkerTranscriptPath(paths.homeDir, handle, options.codexHomeDir)
       const health = inspectTranscriptHealth(transcriptPath)
       const approvalCount = countTicketApprovalsFromDb(paths.dbPath, ticketId)
       const strictReal = options.verifyRealExecution === true
@@ -291,7 +301,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const workerWs = handle.workspaceDir
       const isolated = Boolean(workerWs && workerWs !== repoDir && workerWs.includes('/worktrees/'))
       const mainClean = isRepoClean(repoDir)
-      const transcriptPath = findWorkerTranscriptPath(paths.homeDir, handle)
+      const transcriptPath = findWorkerTranscriptPath(paths.homeDir, handle, options.codexHomeDir)
       const health = inspectTranscriptHealth(transcriptPath)
       const approvalCount = countTicketApprovalsFromDb(paths.dbPath, ticketId)
       const writeArtifactVerified = verifyWriteArtifact(repoDir, workerWs)
@@ -449,6 +459,7 @@ export function inspectDoctorDiagnostics(options: {
   readonly codexHooksPath: string
   readonly settingsFile: string
   readonly launchdPointsToRelease: boolean
+  readonly agyAppConfigPath?: string
 }): {
   readonly hooks: Record<string, unknown>
   readonly settingsHealth: Record<string, unknown>
@@ -465,6 +476,7 @@ export function inspectDoctorDiagnostics(options: {
   let agyCliWorkerRole: string | null = null
   let agyAppWorkerRole: string | null = null
   let hasTaskModels = false
+  let usesAgyAppOrchestrator = false
   const readModelName = (role: unknown): string | null => {
     if (typeof role === 'string') return role
     if (role && typeof role === 'object' && 'model' in role) {
@@ -473,13 +485,29 @@ export function inspectDoctorDiagnostics(options: {
     }
     return null
   }
+  const roleUsesAgyAppOrchestrator = (role: unknown, isAgyAppPool: boolean): boolean => {
+    const model = readModelName(role)
+    if (!model?.includes('orchestrator')) return false
+    const orch = role && typeof role === 'object' && 'orchestrator' in role
+      ? (role as { orchestrator?: { source?: unknown } }).orchestrator
+      : undefined
+    const source = typeof orch?.source === 'string' ? orch.source : null
+    if (source === 'agy-app') return true
+    return isAgyAppPool && source !== 'agy-cli' && source !== 'explicit'
+  }
   if (existsSync(options.settingsFile)) {
     try {
       const s = JSON.parse(readFileSync(options.settingsFile, 'utf8')) as {
-        pools?: Record<string, { roles?: { worker?: unknown }; taskModels?: Record<string, unknown> }>
+        pools?: Record<string, { roles?: { worker?: unknown; reviewer?: unknown }; taskModels?: Record<string, unknown> }>
       }
-      agyCliWorkerRole = readModelName(s.pools?.['agy-cli']?.roles?.worker)
-      agyAppWorkerRole = readModelName(s.pools?.['agy-app']?.roles?.worker)
+      const agyCliRoles = s.pools?.['agy-cli']?.roles
+      const agyAppRoles = s.pools?.['agy-app']?.roles
+      agyCliWorkerRole = readModelName(agyCliRoles?.worker)
+      agyAppWorkerRole = readModelName(agyAppRoles?.worker)
+      usesAgyAppOrchestrator = roleUsesAgyAppOrchestrator(agyAppRoles?.worker, true)
+        || roleUsesAgyAppOrchestrator(agyAppRoles?.reviewer, true)
+        || roleUsesAgyAppOrchestrator(agyCliRoles?.worker, false)
+        || roleUsesAgyAppOrchestrator(agyCliRoles?.reviewer, false)
       hasTaskModels = Boolean(
         (s.pools?.['agy-cli']?.taskModels && Object.keys(s.pools['agy-cli'].taskModels).length > 0)
         || (s.pools?.['agy-app']?.taskModels && Object.keys(s.pools['agy-app'].taskModels).length > 0),
@@ -492,12 +520,14 @@ export function inspectDoctorDiagnostics(options: {
     }
   }
   let agyAppModelUnspecified = false
-  const agyAppCfgPath = join(homedir(), '.gemini', 'config', 'config.json')
+  const agyAppCfgPath = options.agyAppConfigPath ?? join(homedir(), '.gemini', 'config', 'config.json')
   if (existsSync(agyAppCfgPath)) {
     try {
       if (readFileSync(agyAppCfgPath, 'utf8').includes('MODEL_UNSPECIFIED')) {
         agyAppModelUnspecified = true
-        settingsIssues.push('~/.gemini/config/config.json 存在 MODEL_UNSPECIFIED')
+        if (usesAgyAppOrchestrator) {
+          settingsIssues.push('~/.gemini/config/config.json 存在 MODEL_UNSPECIFIED')
+        }
       }
     } catch {}
   }

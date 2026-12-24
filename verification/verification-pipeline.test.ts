@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { CodexAppServerAdapter } from '../src/adapters/codex-app-server.ts'
-import { runCanarySuite } from '../src/canary.ts'
+import { inspectDoctorDiagnostics, runCanarySuite } from '../src/canary.ts'
+import type { HostWorkerAdapter, LaunchContext, RoleModel, WorkerHandle } from '../src/contracts.ts'
 import { deployRelease, rollbackRelease } from '../src/deploy.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { ensureIsolatedAgyGeminiDir, ensureIsolatedAgyWorkerGeminiDir, resolvePaths } from '../src/paths.ts'
@@ -450,5 +451,181 @@ test('CodexAppServerAdapter defaults useHostSeatbelt to false while preserving s
     assert.equal(fsMap[canonicalizePath(adminTokenPath, 'adminTokenPath')], 'none')
     assert.equal(fsMap[canonicalizePath(workerTokenPath, 'workerTokenPath')], 'read')
     await adapter.close()
+  })
+})
+
+function writeFakeCodexRollout(codexHomeDir: string, threadId: string, lines: readonly string[]): string {
+  const dir = join(codexHomeDir, 'sessions', '2026', '12', '24')
+  mkdirSync(dir, { recursive: true })
+  const filePath = join(dir, `rollout-2026-12-24-${threadId}.jsonl`)
+  writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8')
+  return filePath
+}
+
+test('canary resolves Codex rollout transcripts and detects shell execution and PTY errors', async () => {
+  await withTempDir(async dir => {
+    const homeDir = join(dir, 'home')
+    const codexHomeDir = join(dir, 'codex-home')
+    const paths = resolvePaths({ homeDir })
+    const inner = new InMemoryExecutorAdapter()
+    const codexAdapter: HostWorkerAdapter = {
+      adapter: 'codex-app-server',
+      capabilities: inner.capabilities,
+      async startAssignment(ctx: LaunchContext, roleModel: RoleModel): Promise<WorkerHandle> {
+        const handle = await inner.startAssignment(ctx, roleModel)
+        return { ...handle, adapter: 'codex-app-server' }
+      },
+      deliverInput: (handle, input) => inner.deliverInput(handle, input),
+      requestStop: (handle, reason) => inner.requestStop(handle, reason),
+      confirmQuiescence: handle => inner.confirmQuiescence(handle),
+    }
+    const server = new CoordinatorServer({
+      paths,
+      port: 0,
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      adapters: { 'codex-app-server': codexAdapter, memory: inner },
+    })
+    await server.start()
+    try {
+      const runCase = async (injectPtyError: boolean) => {
+        const done = new Set<string>()
+        const pump = setInterval(() => {
+          void (async () => {
+            await server.runDispatchTick()
+            for (const t of server.domain.list({ all: true })) {
+              if (t.status === 'running' && t.assignmentId && !done.has(t.id) && !t.title.includes('control')) {
+                done.add(t.id)
+                const handle = server.domain.store.getWorkerHandle(t.assignmentId)
+                if (handle) {
+                  const lines = [
+                    JSON.stringify({
+                      type: 'response_item',
+                      payload: {
+                        type: 'custom_tool_call',
+                        name: 'exec',
+                        input: 'text(await tools.exec_command({cmd:"cat CANARY.txt"}))',
+                      },
+                    }),
+                  ]
+                  if (injectPtyError && t.title.includes('read')) {
+                    lines.push(JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: 'failed to create PTY: operation not permitted' } }))
+                  }
+                  writeFakeCodexRollout(codexHomeDir, handle.hostSessionId, lines)
+                  if (t.title.includes('write')) {
+                    mkdirSync(handle.workspaceDir, { recursive: true })
+                    writeFileSync(join(handle.workspaceDir, 'CANARY_WRITE.txt'), 'canary-write-ok\n', 'utf8')
+                  }
+                }
+                inner.markExited(t.assignmentId)
+                await server.domain.verifyAndComplete(t.id, {
+                  assignmentId: t.assignmentId,
+                  generation: t.generation,
+                  requirementsVersion: 1,
+                  summary: 'ok',
+                  accepted: true,
+                }, { 'codex-app-server': codexAdapter, memory: inner })
+              }
+            }
+          })()
+        }, 25)
+        try {
+          return await runCanarySuite({
+            homeDir,
+            surface: 'codex-cli',
+            codexHomeDir,
+            sandboxRoot: dir,
+            timeoutMs: 10_000,
+            pollIntervalMs: 25,
+            verifyRealExecution: true,
+            caller: {
+              async callTool(toolName, args, surface, sessionId, workspace) {
+                if (toolName === 'sa_submit') {
+                  const tasks = args.tasks as Array<{ title: string; instructions: string; mode: 'live_read' | 'write'; role: 'worker' }>
+                  const submitted = server.domain.submit({
+                    opId: `op-${Date.now()}-${Math.random()}`,
+                    workspace,
+                    message: String(args.message ?? ''),
+                    channel: { surface, clientSessionId: sessionId },
+                    tasks: tasks.map(t => ({ ...t, targetPool: 'codex-cli' })),
+                  })
+                  return { ticketIds: submitted.map(t => t.id), tickets: submitted }
+                }
+                if (toolName === 'sa_status') {
+                  return { tickets: server.domain.list({ workspace, surface, includeArchived: true }) }
+                }
+                if (toolName === 'sa_control') {
+                  return server.domain.control({
+                    opId: `ctrl-${Date.now()}-${Math.random()}`,
+                    id: String(args.id),
+                    action: String(args.action) as 'pause' | 'cancel' | 'resume',
+                  }) as unknown as Record<string, unknown>
+                }
+                throw new Error(`unexpected tool: ${toolName}`)
+              },
+            },
+          })
+        } finally {
+          clearInterval(pump)
+        }
+      }
+
+      const clean = await runCase(false)
+      assert.equal(clean.ok, true, JSON.stringify(clean.checks))
+      const cleanRead = clean.checks.find(c => c.id === 'readonly')
+      assert.ok(cleanRead?.transcriptPath?.includes('rollout-2026-12-24-'))
+      assert.equal(cleanRead?.shellExecuted, true)
+      assert.equal(cleanRead?.ptyErrorCount, 0)
+
+      const poisoned = await runCase(true)
+      assert.equal(poisoned.ok, false)
+      const poisonedRead = poisoned.checks.find(c => c.id === 'readonly')
+      assert.equal(poisonedRead?.ok, false)
+      assert.ok((poisonedRead?.ptyErrorCount ?? 0) >= 1)
+    } finally {
+      await server.stop()
+    }
+  })
+})
+
+test('doctor diagnostics suppresses MODEL_UNSPECIFIED warning when pools do not use AGY App orchestrator', async () => {
+  await withTempDir(async dir => {
+    const agyHooksPath = join(dir, 'agy-hooks.json')
+    const codexHooksPath = join(dir, 'codex-hooks.json')
+    const agyAppConfigPath = join(dir, 'config.json')
+    const singleSettingsPath = join(dir, 'single-settings.json')
+    const orchSettingsPath = join(dir, 'orch-settings.json')
+    writeFileSync(agyAppConfigPath, JSON.stringify({ orchestratorModel: 'MODEL_UNSPECIFIED' }), 'utf8')
+    writeFileSync(singleSettingsPath, JSON.stringify({
+      pools: {
+        'agy-app': { roles: { worker: { model: 'gemini-4-neon-high' } }, taskModels: { simple: { model: 'gemini-helium-high' } } },
+        'agy-cli': { roles: { worker: { model: 'gemini-4-neon-high' } }, taskModels: { simple: { model: 'gemini-helium-high' } } },
+      },
+    }), 'utf8')
+    writeFileSync(orchSettingsPath, JSON.stringify({
+      pools: {
+        'agy-app': { roles: { worker: { model: 'gemini-pro-orchestrator-neon', orchestrator: { source: 'agy-app' } } } },
+      },
+    }), 'utf8')
+
+    const single = inspectDoctorDiagnostics({
+      agyHooksPath,
+      codexHooksPath,
+      settingsFile: singleSettingsPath,
+      launchdPointsToRelease: false,
+      agyAppConfigPath,
+    })
+    assert.equal(single.settingsHealth.agyAppModelUnspecified, true)
+    assert.equal((single.settingsHealth.issues as string[]).some(x => x.includes('MODEL_UNSPECIFIED')), false)
+
+    const orch = inspectDoctorDiagnostics({
+      agyHooksPath,
+      codexHooksPath,
+      settingsFile: orchSettingsPath,
+      launchdPointsToRelease: false,
+      agyAppConfigPath,
+    })
+    assert.equal(orch.settingsHealth.agyAppModelUnspecified, true)
+    assert.equal((orch.settingsHealth.issues as string[]).some(x => x.includes('MODEL_UNSPECIFIED')), true)
   })
 })

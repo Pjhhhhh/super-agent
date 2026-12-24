@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..')
@@ -11,16 +11,19 @@ const SUPER_AGENT_BIN = join(REPO_ROOT, 'bin', 'super-agent.mjs')
 function parseArgs(argv) {
   let scenario = 'all'
   let liveHosts = false
+  let settingsFile = null
   let evidenceDir = join(REPO_ROOT, '.gemini', 'tmp', 'verify-evidence')
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--scenario' && argv[i + 1]) { scenario = argv[++i]; continue }
     if (a.startsWith('--scenario=')) { scenario = a.slice('--scenario='.length); continue }
     if (a === '--live-hosts') { liveHosts = true; continue }
+    if (a === '--settings-file' && argv[i + 1]) { settingsFile = resolve(argv[++i]); continue }
+    if (a.startsWith('--settings-file=')) { settingsFile = resolve(a.slice('--settings-file='.length)); continue }
     if (a === '--evidence-dir' && argv[i + 1]) { evidenceDir = resolve(argv[++i]); continue }
     if (a.startsWith('--evidence-dir=')) { evidenceDir = resolve(a.slice('--evidence-dir='.length)); continue }
   }
-  return { scenario, liveHosts, evidenceDir }
+  return { scenario, liveHosts, settingsFile, evidenceDir }
 }
 
 function runControl(args, opts = {}) {
@@ -196,11 +199,35 @@ function findTranscriptForHandle(homeDir, assignmentId, generation, hostSessionI
   return null
 }
 
+function findCodexRolloutForSession(sessionId, codexHomeDir = process.env.CODEX_HOME || join(homedir(), '.codex')) {
+  const sid = String(sessionId ?? '').trim()
+  if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..')) return null
+  const sessionsDir = join(codexHomeDir, 'sessions')
+  const suffix = `-${sid}.jsonl`
+  const walk = (dir, depth) => {
+    if (depth > 4 || !existsSync(dir)) return null
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return null }
+    entries.sort((a, b) => b.name.localeCompare(a.name))
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith(suffix)) return join(dir, entry.name)
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        const hit = walk(join(dir, entry.name), depth + 1)
+        if (hit) return hit
+      }
+    }
+    return null
+  }
+  return walk(sessionsDir, 0)
+}
+
 function inspectTranscript(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return { found: false, ptyErrors: 0, shellExecuted: false, lines: 0 }
   const lines = readFileSync(transcriptPath, 'utf8').split(/\r?\n/).filter(Boolean)
   const ptyRe = /failed to create pty|operation not permitted|sandbox-exec:.*deny/i
-  const shellRe = /run_command|exec_command|shell_command|"name"\s*:\s*"(?:Bash|shell)"/i
+  const shellRe = /run_command|exec_command|shell_command|"name"\s*:\s*"(?:Bash|shell)"|"type"\s*:\s*"local_shell_call"|tools\.(?:exec_command|shell_command|shell)\s*\(/i
   return {
     found: true,
     path: transcriptPath,
@@ -259,7 +286,7 @@ async function runLiveSurfacePair(state, stateFile, surface) {
   }
 
   const terminal = new Set(['completed', 'failed', 'cancelled', 'paused', 'needs_reconcile'])
-  const deadline = Date.now() + 180_000
+  const deadline = Date.now() + 240_000
   let readTicket = null
   let writeTicket = null
   while (Date.now() < deadline) {
@@ -294,12 +321,16 @@ async function runLiveSurfacePair(state, stateFile, surface) {
   const writeArtifactOk = worktreeArtifactOk || landedArtifactOk
   const writeIsolated = Boolean(writeHandle?.workspace_dir && writeHandle.workspace_dir !== state.repoDir && writeHandle.workspace_dir.includes('/worktrees/'))
 
-  const readTranscript = readHandle && surface === 'agy-cli'
-    ? inspectTranscript(findTranscriptForHandle(state.homeDir, readHandle.assignment_id, readHandle.generation, readHandle.host_session_id))
-    : null
-  const writeTranscript = writeHandle && surface === 'agy-cli'
-    ? inspectTranscript(findTranscriptForHandle(state.homeDir, writeHandle.assignment_id, writeHandle.generation, writeHandle.host_session_id))
-    : null
+  const readTranscript = !readHandle
+    ? null
+    : surface === 'agy-cli'
+      ? inspectTranscript(findTranscriptForHandle(state.homeDir, readHandle.assignment_id, readHandle.generation, readHandle.host_session_id))
+      : inspectTranscript(findCodexRolloutForSession(readHandle.host_session_id))
+  const writeTranscript = !writeHandle
+    ? null
+    : surface === 'agy-cli'
+      ? inspectTranscript(findTranscriptForHandle(state.homeDir, writeHandle.assignment_id, writeHandle.generation, writeHandle.host_session_id))
+      : inspectTranscript(findCodexRolloutForSession(writeHandle.host_session_id))
 
   const inboxRes = spawnSync(process.execPath, [
     SUPER_AGENT_BIN, 'inbox', '--once', '--home', state.homeDir, '--surface', surface, '--session', session, '--workspace', state.repoDir,
@@ -316,11 +347,10 @@ async function runLiveSurfacePair(state, stateFile, surface) {
     !codexSandboxErrRe.test(String(readTicket?.summary ?? ''))
     && !codexSandboxErrRe.test(String(writeTicket?.summary ?? ''))
   )
-  const transcriptOk = (surface !== 'agy-cli' || (
-    (readTranscript?.ptyErrors ?? 0) === 0
+  const transcriptOk = (readTranscript?.ptyErrors ?? 0) === 0
     && (writeTranscript?.ptyErrors ?? 0) === 0
-    && (!readTranscript?.found || readTranscript.shellExecuted)
-  )) && codexSummaryOk
+    && (surface !== 'agy-cli' || !readTranscript?.found || readTranscript.shellExecuted)
+    && codexSummaryOk
   const ok = readTicket?.status === 'completed'
     && writeTicket?.status === 'completed'
     && mainStatus === ''
@@ -345,13 +375,14 @@ async function runLiveSurfacePair(state, stateFile, surface) {
   }
 }
 
-async function scenario04(evidenceDir, liveHosts) {
+async function scenario04(evidenceDir, liveHosts, settingsFile) {
   if (!liveHosts) {
     const skipped = { id: '04-live-worker-e2e-agy-and-codex', ok: true, skipped: true, reason: '未传 --live-hosts，跳过真实宿主 Worker 实跑' }
     saveEvidence(evidenceDir, '04-live-hosts.json', skipped)
     return skipped
   }
-  return withIsolatedDaemon(evidenceDir, '04', ['--policy', 'passthrough', '--settings-mode', 'single-model'], async (state, stateFile) => {
+  const settingsOpt = settingsFile ? ['--settings-file', settingsFile] : ['--settings-mode', 'single-model']
+  return withIsolatedDaemon(evidenceDir, '04', ['--policy', 'passthrough', ...settingsOpt], async (state, stateFile) => {
     const agy = await runLiveSurfacePair(state, stateFile, 'agy-cli')
     const codex = await runLiveSurfacePair(state, stateFile, 'codex-cli')
     const result = {
@@ -464,13 +495,13 @@ async function scenario06(evidenceDir) {
   }
 }
 
-const { scenario, liveHosts, evidenceDir } = parseArgs(process.argv.slice(2))
+const { scenario, liveHosts, settingsFile, evidenceDir } = parseArgs(process.argv.slice(2))
 mkdirSync(evidenceDir, { recursive: true })
 const runners = {
   '01': () => scenario01(evidenceDir),
   '02': () => scenario02(evidenceDir),
   '03': () => scenario03(evidenceDir),
-  '04': () => scenario04(evidenceDir, liveHosts),
+  '04': () => scenario04(evidenceDir, liveHosts, settingsFile),
   '05': () => scenario05(evidenceDir),
   '06': () => scenario06(evidenceDir),
 }
