@@ -85,7 +85,9 @@ async function runHook(): Promise<Record<string, unknown>> {
     const prePolicy = loadPolicy(homeDir)
     const preEffectiveMode = resolveEffectiveMode(prePolicy, surface)
     const isResidentRouterSelf = process.env.SA_RESIDENT_ROUTER_SELF === '1'
-    const isUnmanagedPassthrough = !isWorker && !isResidentRouterSelf && preEffectiveMode !== 'auto-route'
+    const isUnmanagedPassthrough = !isWorker
+      && !isResidentRouterSelf
+      && (preEffectiveMode !== 'auto-route' || hasActiveDirectTurn(homeDir, sessionId))
     const allowWorktreeCleanup = !isWorker && !isResidentRouterSelf
     const adminBlockReason = checkAdminIsolationBlock(
       input,

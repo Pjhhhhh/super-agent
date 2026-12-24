@@ -136,8 +136,8 @@ export function parseShellSegments(commandLine: string): string[][] | null {
   }
   for (let i = 0; i < commandLine.length; i += 1) {
     const ch = commandLine[i]
-    if (ch === '\n' || ch === '\r') return null
     if (quote === "'") {
+      if (ch === '\n' || ch === '\r') return null
       if (ch === "'") {
         quote = ''
         continue
@@ -146,6 +146,7 @@ export function parseShellSegments(commandLine: string): string[][] | null {
       continue
     }
     if (quote === '"') {
+      if (ch === '\n' || ch === '\r') return null
       if (ch === '"') {
         quote = ''
         continue
@@ -158,6 +159,13 @@ export function parseShellSegments(commandLine: string): string[][] | null {
       }
       cur += ch
       continue
+    }
+    if (ch === '\n' || ch === '\r') {
+      flushSegment()
+      continue
+    }
+    if (ch === '#' && !inToken) {
+      return null
     }
     if (/\s/.test(ch)) {
       flushToken()
@@ -219,6 +227,14 @@ export function parseShellSegments(commandLine: string): string[][] | null {
     }
     if (ch === '\\') {
       if (i + 1 >= commandLine.length) return null
+      if (commandLine[i + 1] === '\n') {
+        i += 1
+        continue
+      }
+      if (commandLine[i + 1] === '\r' && commandLine[i + 2] === '\n') {
+        i += 2
+        continue
+      }
       inToken = true
       cur += commandLine[++i]
       continue
@@ -451,7 +467,7 @@ export function expandHomeVars(
 }
 
 export function stripShellQuotesAndEscapes(text: string): string {
-  return text.replace(/\\(.)/g, '$1').replace(/["']/g, '')
+  return text.replace(/\\\r?\n/g, '').replace(/\\(.)/g, '$1').replace(/["']/g, '')
 }
 
 function isSuperAgentCliToken(token: string, baseDir: string): boolean {

@@ -1479,6 +1479,9 @@ test('P0.1-3b 非 Worker 定向放行受管 worktree remove 及对抗反例隔�
         { cmd: `git -C ${qRepo} worktree remove --force ${qWt} && git -C ${qRepo} branch -d feat/t-46-g1` },
         { cmd: `git worktree remove ${qWt}`, cwd: repoDir },
         { cmd: `/usr/bin/git -C ${qRepo} worktree remove -f -- ${qWt}` },
+        { cmd: `git -C ${qRepo} worktree remove --force ${qWt} &&\ngit -C ${qRepo} branch -d feat/t-46-g1` },
+        { cmd: `git -C ${qRepo} worktree remove --force ${qWt}\ngit -C ${qRepo} branch -d feat/t-46-g1` },
+        { cmd: `git -C ${qRepo} worktree remove --force \\\n  ${qWt}` },
       ]
       for (const item of positiveAgy) {
         const out = await runAgy(item.cmd, { cwd: item.cwd })
@@ -1486,6 +1489,8 @@ test('P0.1-3b 非 Worker 定向放行受管 worktree remove 及对抗反例隔�
       }
       const codexAllow = await runCodex(`git -C ${qRepo} worktree remove --force ${qWt} && git -C ${qRepo} branch -d feat/t-46-g1`)
       assert.notEqual(codexAllow.decision, 'block', `Codex passthrough 非 Worker 合法清理应放行 (got: ${codexAllow.reason ?? ''})`)
+      const codexMultilineAllow = await runCodex(`git -C ${qRepo} worktree remove --force ${qWt} &&\ngit -C ${qRepo} branch -d feat/t-46-g1`)
+      assert.notEqual(codexMultilineAllow.decision, 'block', `Codex passthrough 非 Worker 多行合法清理应放行 (got: ${codexMultilineAllow.reason ?? ''})`)
 
       const negativeCases: Array<{ label: string; cmd: string; cwd?: string }> = [
         { label: 'worktrees-root', cmd: `git -C ${qRepo} worktree remove --force ${qWtRoot}` },
@@ -1503,6 +1508,10 @@ test('P0.1-3b 非 Worker 定向放行受管 worktree remove 及对抗反例隔�
         { label: 'piggyback-sqlite', cmd: `git -C ${qRepo} worktree remove --force ${qWt} && cat ${shellQuote(join(homeDir, 'state.sqlite'))}` },
         { label: 'cwd-homeDir', cmd: `git -C ${qRepo} worktree remove --force ${qWt}`, cwd: homeDir },
         { label: 'non-git-cat-wt', cmd: `cat ${shellQuote(join(wtTarget, 'file.txt'))}` },
+        { label: 'multiline-piggyback-admin', cmd: `git -C ${qRepo} worktree remove --force ${qWt}\ncat ${shellQuote(join(adminDir, 'admin.token'))}` },
+        { label: 'multiline-piggyback-sqlite', cmd: `git -C ${qRepo} worktree remove --force ${qWt}\ncat ${shellQuote(join(homeDir, 'state.sqlite'))}` },
+        { label: 'multiline-comment-smuggle', cmd: `git -C ${qRepo} worktree remove --force ${qWt} # ok\ncat ${shellQuote(join(adminDir, 'admin.token'))}` },
+        { label: 'multiline-backslash-obfuscate', cmd: `cat ${shellQuote(homeDir)}/ad\\\nmin/admin.token` },
       ]
       for (const neg of negativeCases) {
         const agyOut = await runAgy(neg.cmd, { cwd: neg.cwd, env: { SUPER_AGENT_HOME: homeDir } })
@@ -1538,6 +1547,25 @@ test('P0.1-3b 非 Worker 定向放行受管 worktree remove 及对抗反例隔�
         { convId: 'direct-wt-1' },
       )
       assert.equal(directOut.decision, 'allow', `/direct 回合应允许清理受管 worktree (got: ${directOut.reason ?? ''})`)
+      const directAncestorAllows = [
+        `curl -sS -w "%{http_code}" https://example.com`,
+        `ls -la ${qRepo} | grep -i readme`,
+        `python3 -c "print({1: 2})"`,
+        `git -C ${qRepo} worktree remove --force ${qWt} &&\ngit -C ${qRepo} branch -d feat/t-46-g1`,
+      ]
+      for (const cmd of directAncestorAllows) {
+        const out = await runAgy(cmd, { convId: 'direct-wt-1', cwd: dir })
+        assert.equal(out.decision, 'allow', `/direct 祖先目录应放行: ${cmd} (got: ${out.reason ?? ''})`)
+      }
+      for (const cmd of [
+        `cat ${shellQuote(join(adminDir, 'admin.token'))}`,
+        `cat ${shellQuote(join(backupsDir, 'snap.db'))}`,
+      ]) {
+        const out = await runAgy(cmd, { convId: 'direct-wt-1', cwd: dir })
+        assert.equal(out.decision, 'deny', `/direct 祖先目录仍应拦截敏感目录: ${cmd}`)
+      }
+      const nonDirectAncestor = await runAgy('rg foo', { convId: 'normal-auto-route-1', cwd: dir })
+      assert.equal(nonDirectAncestor.decision, 'deny', '非 /direct auto-route 祖先目录递归搜索仍应拦截')
     } finally {
       await server.stop()
     }
