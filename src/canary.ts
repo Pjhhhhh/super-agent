@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 import type { PoolKey } from './contracts.ts'
+import { listenInbox } from './inbox.ts'
 import { resolvePaths } from './paths.ts'
 
 export interface CanaryCheckResult {
@@ -13,6 +15,11 @@ export interface CanaryCheckResult {
   readonly status?: string | null
   readonly workspaceDir?: string | null
   readonly mainDirClean?: boolean
+  readonly shellExecuted?: boolean
+  readonly ptyErrorCount?: number
+  readonly writeArtifactVerified?: boolean
+  readonly transcriptPath?: string | null
+  readonly approvalCount?: number
   readonly error?: string
   readonly durationMs: number
 }
@@ -23,6 +30,7 @@ export interface CanarySuiteResult {
   readonly durationMs: number
   readonly checks: readonly CanaryCheckResult[]
   readonly sandboxDir: string
+  readonly outboxDrained?: number
 }
 
 export interface CanaryMcpCaller {
@@ -37,7 +45,25 @@ export interface RunCanarySuiteOptions {
   readonly pollIntervalMs?: number
   readonly caller: CanaryMcpCaller
   readonly skipPauseCancelWait?: boolean
+  readonly verifyRealExecution?: boolean
+  readonly codexHomeDir?: string
+  readonly drainOutbox?: (args: {
+    readonly surface: PoolKey
+    readonly clientSessionId: string
+    readonly workspace: string
+  }) => Promise<number>
 }
+
+interface WorkerHandleRow {
+  readonly workspaceDir: string | null
+  readonly hostSessionId: string | null
+  readonly adapter: string | null
+  readonly assignmentId: string | null
+  readonly generation: number | null
+}
+
+const PTY_ERROR_PATTERN = /failed to create pty|operation not permitted|sandbox-exec:.*deny/i
+const SHELL_TOOL_PATTERN = /"name"\s*:\s*"(?:run_command|exec_command|shell_command|shell|Bash)"|"(?:run_command|exec_command|shell_command)"|"type"\s*:\s*"local_shell_call"|tools\.(?:exec_command|shell_command|shell)\s*\(/i
 
 function initCanaryRepo(repoDir: string): string {
   mkdirSync(repoDir, { recursive: true })
@@ -54,17 +80,115 @@ function isRepoClean(repoDir: string): boolean {
   return out === ''
 }
 
-function readWorkerWorkspaceFromDb(dbPath: string, ticketId: string): string | null {
+function readWorkerHandleFromDb(dbPath: string, ticketId: string): WorkerHandleRow {
   try {
     const db = new DatabaseSync(dbPath, { readOnly: true })
     try {
-      const row = db.prepare('SELECT workspace_dir FROM sa_worker_handle WHERE ticket_id = ? ORDER BY generation DESC LIMIT 1').get(ticketId) as { workspace_dir?: string } | undefined
-      return typeof row?.workspace_dir === 'string' ? row.workspace_dir : null
+      const row = db.prepare(
+        'SELECT workspace_dir, host_session_id, adapter, assignment_id, generation FROM sa_worker_handle WHERE ticket_id = ? ORDER BY generation DESC LIMIT 1',
+      ).get(ticketId) as Record<string, unknown> | undefined
+      return {
+        workspaceDir: typeof row?.workspace_dir === 'string' ? row.workspace_dir : null,
+        hostSessionId: typeof row?.host_session_id === 'string' ? row.host_session_id : null,
+        adapter: typeof row?.adapter === 'string' ? row.adapter : null,
+        assignmentId: typeof row?.assignment_id === 'string' ? row.assignment_id : null,
+        generation: typeof row?.generation === 'number' ? row.generation : null,
+      }
     } finally {
       db.close()
     }
   } catch {
-    return null
+    return { workspaceDir: null, hostSessionId: null, adapter: null, assignmentId: null, generation: null }
+  }
+}
+
+function countTicketApprovalsFromDb(dbPath: string, ticketId: string): number {
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const row = db.prepare("SELECT COUNT(*) AS cnt FROM sa_attention WHERE ticket_id = ? AND kind = 'approval'").get(ticketId) as { cnt?: unknown } | undefined
+      return typeof row?.cnt === 'number' && Number.isFinite(row.cnt) ? row.cnt : 0
+    } finally {
+      db.close()
+    }
+  } catch {
+    return 0
+  }
+}
+
+function safeSegment(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'worker'
+}
+
+function findWorkerTranscriptPath(homeDir: string, handle: WorkerHandleRow, codexHomeDir?: string): string | null {
+  const sessionId = handle.hostSessionId?.trim() ?? ''
+  if (handle.adapter === 'codex-app-server') {
+    if (!sessionId) return null
+    return resolveCodexRolloutPath({
+      threadId: sessionId,
+      ...(codexHomeDir ? { codexHomeDir } : {}),
+      skipNegativeCache: true,
+    })
+  }
+  const candidates: string[] = []
+  const workerBrainDirs: string[] = []
+  if (handle.assignmentId && handle.generation !== null) {
+    workerBrainDirs.push(join(homeDir, 'agy-gemini-workers', `${safeSegment(handle.assignmentId)}-g${handle.generation}`, 'antigravity-cli', 'brain'))
+  }
+  if (handle.assignmentId) {
+    workerBrainDirs.push(join(homeDir, 'agy-gemini-workers', safeSegment(handle.assignmentId), 'antigravity-cli', 'brain'))
+  }
+  workerBrainDirs.push(join(homeDir, 'agy-gemini', 'antigravity-cli', 'brain'))
+  if (sessionId && !sessionId.includes('/') && !sessionId.includes('\\') && !sessionId.includes('..')) {
+    for (const brainDir of workerBrainDirs) {
+      candidates.push(join(brainDir, sessionId, '.system_generated', 'logs', 'transcript.jsonl'))
+    }
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  for (const brainDir of workerBrainDirs.slice(0, 2)) {
+    if (!existsSync(brainDir)) continue
+    try {
+      for (const entry of readdirSync(brainDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const nested = join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl')
+        if (existsSync(nested)) return nested
+      }
+    } catch {}
+  }
+  return null
+}
+
+function inspectTranscriptHealth(transcriptPath: string | null): { readonly ptyErrorCount: number; readonly shellExecuted: boolean } {
+  if (!transcriptPath || !existsSync(transcriptPath)) {
+    return { ptyErrorCount: 0, shellExecuted: false }
+  }
+  try {
+    const content = readFileSync(transcriptPath, 'utf8')
+    let ptyErrorCount = 0
+    let shellExecuted = false
+    for (const line of content.split(/\r?\n/)) {
+      if (!line) continue
+      if (PTY_ERROR_PATTERN.test(line)) ptyErrorCount++
+      if (!shellExecuted && SHELL_TOOL_PATTERN.test(line)) shellExecuted = true
+    }
+    return { ptyErrorCount, shellExecuted }
+  } catch {
+    return { ptyErrorCount: 0, shellExecuted: false }
+  }
+}
+
+function verifyWriteArtifact(repoDir: string, workerWs: string | null): boolean {
+  if (!workerWs) return false
+  if (existsSync(join(repoDir, 'CANARY_WRITE.txt'))) return false
+  const target = join(workerWs, 'CANARY_WRITE.txt')
+  if (!existsSync(target)) return false
+  try {
+    const text = readFileSync(target, 'utf8').trim()
+    return text.length > 0 && (text.includes('canary-write-ok') || text.includes('ok'))
+  } catch {
+    return false
   }
 }
 
@@ -124,22 +248,33 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         workspace: repoDir,
         surface,
         clientSessionId: sessionId,
-        message: '金丝雀只读检查：读取 CANARY.txt 内容并汇报。',
-        tasks: [{ title: 'Canary read', instructions: '读取 CANARY.txt 并原样返回内容。', mode: 'live_read', role: 'worker' }],
+        message: '金丝雀只读检查：通过 Shell 读取 CANARY.txt 与 Git 短哈希并汇报。',
+        tasks: [{ title: 'Canary read', instructions: '通过 Shell 命令（如 cat CANARY.txt && git rev-parse --short HEAD）读取 CANARY.txt 内容与当前 Git 短哈希并原样汇报，不要修改任何文件。', mode: 'live_read', role: 'worker' }],
       }, surface, sessionId, repoDir)
       const ticketId = extractFirstTicketId(submitRes)
       if (!ticketId) throw new Error('未返回只读金丝雀工单 ID')
       const status = await pollTicketStatus(options.caller, surface, sessionId, repoDir, ticketId, new Set(['completed', 'failed', 'cancelled']), timeoutMs, pollIntervalMs)
       const mainClean = isRepoClean(repoDir)
-      const ok = status === 'completed' && mainClean
+      const handle = readWorkerHandleFromDb(paths.dbPath, ticketId)
+      const transcriptPath = findWorkerTranscriptPath(paths.homeDir, handle, options.codexHomeDir)
+      const health = inspectTranscriptHealth(transcriptPath)
+      const approvalCount = countTicketApprovalsFromDb(paths.dbPath, ticketId)
+      const strictReal = options.verifyRealExecution === true
+      const shellOk = !strictReal || transcriptPath === null || health.shellExecuted
+      const approvalOk = !strictReal || approvalCount === 0
+      const ok = status === 'completed' && mainClean && health.ptyErrorCount === 0 && shellOk && approvalOk
       checks.push({
         id: 'readonly',
         ok,
         ticketId,
         status,
         mainDirClean: mainClean,
+        shellExecuted: health.shellExecuted,
+        ptyErrorCount: health.ptyErrorCount,
+        transcriptPath,
+        approvalCount,
         durationMs: Date.now() - readStart,
-        ...(!ok ? { error: `只读金丝雀未达标: status=${status}, mainClean=${mainClean}` } : {}),
+        ...(!ok ? { error: `只读金丝雀未达标: status=${status}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, shellExecuted=${health.shellExecuted}, approvals=${approvalCount}` } : {}),
       })
     } catch (err) {
       checks.push({
@@ -156,24 +291,38 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         workspace: repoDir,
         surface,
         clientSessionId: sessionId,
-        message: '金丝雀隔离写检查：在隔离工作树写入 CANARY_WRITE.txt。',
-        tasks: [{ title: 'Canary write', instructions: '创建 CANARY_WRITE.txt 内容为 ok 并汇报。', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+        message: '金丝雀隔离写检查：在隔离工作树写入 CANARY_WRITE.txt 并通过 Shell 核验。',
+        tasks: [{ title: 'Canary write', instructions: '在当前隔离工作树中创建 CANARY_WRITE.txt（内容为 canary-write-ok），并通过 Shell 命令（如 test -f CANARY_WRITE.txt && cat CANARY_WRITE.txt）核验后汇报。', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
       }, surface, sessionId, repoDir)
       const ticketId = extractFirstTicketId(submitRes)
       if (!ticketId) throw new Error('未返回写金丝雀工单 ID')
       const status = await pollTicketStatus(options.caller, surface, sessionId, repoDir, ticketId, new Set(['completed', 'failed', 'cancelled']), timeoutMs, pollIntervalMs)
-      const workerWs = readWorkerWorkspaceFromDb(paths.dbPath, ticketId)
+      const handle = readWorkerHandleFromDb(paths.dbPath, ticketId)
+      const workerWs = handle.workspaceDir
       const isolated = Boolean(workerWs && workerWs !== repoDir && workerWs.includes('/worktrees/'))
-      const ok = status === 'completed' && isolated
+      const mainClean = isRepoClean(repoDir)
+      const transcriptPath = findWorkerTranscriptPath(paths.homeDir, handle, options.codexHomeDir)
+      const health = inspectTranscriptHealth(transcriptPath)
+      const approvalCount = countTicketApprovalsFromDb(paths.dbPath, ticketId)
+      const writeArtifactVerified = verifyWriteArtifact(repoDir, workerWs)
+      const strictReal = options.verifyRealExecution === true
+      const artifactOk = !strictReal || writeArtifactVerified
+      const approvalOk = !strictReal || approvalCount === 0
+      const ok = status === 'completed' && isolated && (!strictReal || mainClean) && health.ptyErrorCount === 0 && artifactOk && approvalOk
       checks.push({
         id: 'isolated_write',
         ok,
         ticketId,
         status,
         workspaceDir: workerWs,
-        mainDirClean: isRepoClean(repoDir),
+        mainDirClean: mainClean,
+        shellExecuted: health.shellExecuted,
+        ptyErrorCount: health.ptyErrorCount,
+        writeArtifactVerified,
+        transcriptPath,
+        approvalCount,
         durationMs: Date.now() - writeStart,
-        ...(!ok ? { error: `写金丝雀未达标: status=${status}, workerWs=${workerWs ?? 'null'}` } : {}),
+        ...(!ok ? { error: `写金丝雀未达标: status=${status}, workerWs=${workerWs ?? 'null'}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, artifact=${writeArtifactVerified}, approvals=${approvalCount}` } : {}),
       })
     } catch (err) {
       checks.push({
@@ -217,15 +366,188 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       })
     }
 
-    void readFileSync
+    let outboxDrained = 0
+    if (options.drainOutbox) {
+      try {
+        outboxDrained = await options.drainOutbox({ surface, clientSessionId: sessionId, workspace: repoDir })
+      } catch {}
+    }
+
     return {
       ok: checks.every(c => c.ok),
       surface,
       durationMs: Date.now() - startedAt,
       checks,
       sandboxDir,
+      outboxDrained,
     }
   } finally {
     try { rmSync(sandboxDir, { recursive: true, force: true }) } catch {}
+  }
+}
+
+export async function drainCanaryOutboxViaInbox(
+  conn: { readonly port: number; readonly authToken: string },
+  args: { readonly surface: PoolKey; readonly clientSessionId: string; readonly workspace: string },
+): Promise<number> {
+  let drained = 0
+  for (let i = 0; i < 10; i++) {
+    let received = 0
+    const abort = new AbortController()
+    const timer = setTimeout(() => abort.abort(), 600)
+    try {
+      await listenInbox({
+        surface: args.surface,
+        clientSessionId: args.clientSessionId,
+        workspace: args.workspace,
+        once: true,
+        signal: abort.signal,
+        connect: () => conn,
+        display: async items => {
+          received += items.length
+          drained += items.length
+        },
+      })
+    } catch {
+      break
+    } finally {
+      clearTimeout(timer)
+    }
+    if (received === 0) break
+  }
+  return drained
+}
+
+export function readHookCommandFromFile(filePath: string, host: 'agy' | 'codex'): string | null {
+  if (!existsSync(filePath)) return null
+  try {
+    const parsedJson = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>
+    if (host === 'agy') {
+      const group = (parsedJson['super-agent-auto-route'] as Record<string, unknown> | undefined)
+        ?? (parsedJson.hooks as Record<string, unknown> | undefined)
+      const pre = group?.PreInvocation ?? (parsedJson.hooks as Record<string, unknown> | undefined)?.PreInvocation
+      const entries = Array.isArray(pre) ? pre : []
+      for (const entry of entries) {
+        const hooks = Array.isArray((entry as Record<string, unknown>)?.hooks) ? ((entry as Record<string, unknown>).hooks as unknown[]) : [entry]
+        for (const h of hooks) {
+          const cmd = (h as Record<string, unknown>)?.command
+          if (typeof cmd === 'string' && cmd.includes('auto-route-hook.mjs')) return cmd
+        }
+      }
+      const match = /([^"]*auto-route-hook\.mjs[^"]*)/.exec(JSON.stringify(parsedJson))
+      return match ? match[1]! : null
+    }
+    const hooksObj = (parsedJson.hooks as Record<string, unknown> | undefined) ?? parsedJson
+    for (const value of Object.values(hooksObj)) {
+      if (!Array.isArray(value)) continue
+      for (const entry of value) {
+        const nested = Array.isArray((entry as Record<string, unknown>)?.hooks) ? ((entry as Record<string, unknown>).hooks as unknown[]) : [entry]
+        for (const h of nested) {
+          const cmd = (h as Record<string, unknown>)?.command
+          if (typeof cmd === 'string' && cmd.includes('auto-route-hook.mjs')) return cmd
+        }
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function inspectDoctorDiagnostics(options: {
+  readonly agyHooksPath: string
+  readonly codexHooksPath: string
+  readonly settingsFile: string
+  readonly launchdPointsToRelease: boolean
+  readonly agyAppConfigPath?: string
+}): {
+  readonly hooks: Record<string, unknown>
+  readonly settingsHealth: Record<string, unknown>
+} {
+  const agyCommand = readHookCommandFromFile(options.agyHooksPath, 'agy')
+  const codexCommand = readHookCommandFromFile(options.codexHooksPath, 'codex')
+  const agyPointsToRelease = Boolean(agyCommand && (agyCommand.includes('/releases/') || agyCommand.includes('/current/bin/auto-route-hook.mjs')))
+  const codexPointsToRelease = Boolean(codexCommand && (codexCommand.includes('/releases/') || codexCommand.includes('/current/bin/auto-route-hook.mjs')))
+  const hookTargetSkew = Boolean(
+    (agyCommand && options.launchdPointsToRelease && !agyPointsToRelease)
+    || (codexCommand && options.launchdPointsToRelease && !codexPointsToRelease),
+  )
+  const settingsIssues: string[] = []
+  let agyCliWorkerRole: string | null = null
+  let agyAppWorkerRole: string | null = null
+  let hasTaskModels = false
+  let usesAgyAppOrchestrator = false
+  const readModelName = (role: unknown): string | null => {
+    if (typeof role === 'string') return role
+    if (role && typeof role === 'object' && 'model' in role) {
+      const m = (role as { model?: unknown }).model
+      return typeof m === 'string' ? m : null
+    }
+    return null
+  }
+  const roleUsesAgyAppOrchestrator = (role: unknown, isAgyAppPool: boolean): boolean => {
+    const model = readModelName(role)
+    if (!model?.includes('orchestrator')) return false
+    const orch = role && typeof role === 'object' && 'orchestrator' in role
+      ? (role as { orchestrator?: { source?: unknown } }).orchestrator
+      : undefined
+    const source = typeof orch?.source === 'string' ? orch.source : null
+    if (source === 'agy-app') return true
+    return isAgyAppPool && source !== 'agy-cli' && source !== 'explicit'
+  }
+  if (existsSync(options.settingsFile)) {
+    try {
+      const s = JSON.parse(readFileSync(options.settingsFile, 'utf8')) as {
+        pools?: Record<string, { roles?: { worker?: unknown; reviewer?: unknown }; taskModels?: Record<string, unknown> }>
+      }
+      const agyCliRoles = s.pools?.['agy-cli']?.roles
+      const agyAppRoles = s.pools?.['agy-app']?.roles
+      agyCliWorkerRole = readModelName(agyCliRoles?.worker)
+      agyAppWorkerRole = readModelName(agyAppRoles?.worker)
+      usesAgyAppOrchestrator = roleUsesAgyAppOrchestrator(agyAppRoles?.worker, true)
+        || roleUsesAgyAppOrchestrator(agyAppRoles?.reviewer, true)
+        || roleUsesAgyAppOrchestrator(agyCliRoles?.worker, false)
+        || roleUsesAgyAppOrchestrator(agyCliRoles?.reviewer, false)
+      hasTaskModels = Boolean(
+        (s.pools?.['agy-cli']?.taskModels && Object.keys(s.pools['agy-cli'].taskModels).length > 0)
+        || (s.pools?.['agy-app']?.taskModels && Object.keys(s.pools['agy-app'].taskModels).length > 0),
+      )
+      if ((agyCliWorkerRole?.includes('orchestrator') || agyAppWorkerRole?.includes('orchestrator')) && !hasTaskModels) {
+        settingsIssues.push('默认 Worker 仍为 Orchestrator 模型且未配置 taskModels')
+      }
+    } catch {
+      settingsIssues.push('settings.json 解析失败')
+    }
+  }
+  let agyAppModelUnspecified = false
+  const agyAppCfgPath = options.agyAppConfigPath ?? join(homedir(), '.gemini', 'config', 'config.json')
+  if (existsSync(agyAppCfgPath)) {
+    try {
+      if (readFileSync(agyAppCfgPath, 'utf8').includes('MODEL_UNSPECIFIED')) {
+        agyAppModelUnspecified = true
+        if (usesAgyAppOrchestrator) {
+          settingsIssues.push('~/.gemini/config/config.json 存在 MODEL_UNSPECIFIED')
+        }
+      }
+    } catch {}
+  }
+  return {
+    hooks: {
+      agyHooksPath: options.agyHooksPath,
+      codexHooksPath: options.codexHooksPath,
+      agyCommand,
+      codexCommand,
+      agyPointsToRelease,
+      codexPointsToRelease,
+      hookTargetSkew,
+    },
+    settingsHealth: {
+      settingsPath: options.settingsFile,
+      agyCliWorkerRole,
+      agyAppWorkerRole,
+      hasTaskModels,
+      agyAppModelUnspecified,
+      issues: settingsIssues,
+    },
   }
 }
