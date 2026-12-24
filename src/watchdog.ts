@@ -15,6 +15,7 @@ import {
 } from './contracts.ts'
 import { isProcessGroupAlive } from './adapters/process-group.ts'
 import type { Domain } from './domain.ts'
+import { handleAutoStopSuspect } from './watchdog-anomaly.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 
 export const DEFAULT_HARD_TIMEOUT_MS = 30 * 60 * 1000
@@ -51,6 +52,8 @@ export type WatchdogAnomalyKind =
   | 'orphan_process_dead'
   | 'orphan_handle_ended'
   | 'host_unreachable'
+  | 'fatal_env_error'
+  | 'read_loop_spin'
   | 'semantic_repeated_progress'
   | 'semantic_transcript_spin'
   | 'semantic_long_no_checkpoint'
@@ -101,6 +104,7 @@ export interface WatchdogDiagnosisResult {
   readonly summary: string
   readonly recommendation?: string
   readonly evidence?: readonly unknown[]
+  readonly autoStopRecommended?: boolean
 }
 
 export type WatchdogDiagnoseHook = (
@@ -210,8 +214,10 @@ export interface WatchdogOptions {
     handle: WorkerHandleRow,
     wallMs: number,
   ) => {
-    readonly kind: 'semantic_repeated_progress' | 'semantic_transcript_spin' | 'semantic_long_no_checkpoint'
+    readonly kind: WatchdogAnomalyKind
     readonly reason: string
+    readonly autoStop?: boolean
+    readonly evidence?: readonly string[]
   } | null
 }
 
@@ -765,32 +771,35 @@ export class Watchdog {
       const detected = detections[idx]
       if (!detected) {
         const { row, handle } = candidates[idx]!
+        if (!heartbeat.inWakeGrace && (row.status === 'pause_requested' || row.status === 'cancel_requested')) {
+          await this.domain.dispatchStops(this.adapters)
+          continue
+        }
         if (!heartbeat.inWakeGrace && row.status === 'running' && row.stopTarget === null) {
           const tripped = this.domain.checkAndTripHardBudget(row.id, handle.assignmentId, handle.generation)
           if (tripped && tripped.status === 'pause_requested') {
-            const ad = this.adapters[handle.adapter]
-            if (ad) {
-              try { await ad.requestStop(toWorkerHandle(handle), tripped.waitReason ?? 'budget_exceeded') } catch {}
-              this.domain.confirmStopped(row.id, handle.assignmentId, handle.generation)
-            }
+            await this.domain.dispatchStops(this.adapters)
             recovered.push(row.id)
             continue
           }
         }
-        if (!heartbeat.inWakeGrace && this.diagnose && this.semanticProbe) {
-          const { row, handle } = candidates[idx]!
-          if (row.status === 'running' && row.role !== 'watchdog') {
-            const suspect = this.semanticProbe(row, handle, wallMs)
-            if (suspect) {
-              const currentPool = this.domain.store.getTicketIndex(row.id)?.poolKey ?? row.poolKey
+        if (!heartbeat.inWakeGrace && this.semanticProbe && row.status === 'running' && row.role !== 'watchdog') {
+          const suspect = this.semanticProbe(row, handle, wallMs)
+          if (suspect) {
+            const fp = buildErrorFingerprint(suspect.kind, suspect.reason)
+            if (suspect.autoStop === true) {
+              reconciled.push(await handleAutoStopSuspect({
+                domain: this.domain, adapters: this.adapters, ticketId: row.id,
+                assignmentId: handle.assignmentId, generation: handle.generation,
+                kind: suspect.kind, reason: suspect.reason, fingerprint: fp, evidence: suspect.evidence,
+              }))
+              recovered.push(row.id)
+            } else if (this.diagnose) {
+              const pool = this.domain.store.getTicketIndex(row.id)?.poolKey ?? row.poolKey
               pendingDiagnoses.push({
-                ticketId: row.id,
-                assignmentId: handle.assignmentId,
-                generation: handle.generation,
-                poolKey: resolveEffectiveExecutionPool(currentPool),
-                workspaceDir: row.workspaceDir,
-                reason: suspect.reason,
-                fingerprint: buildErrorFingerprint(suspect.kind, suspect.reason),
+                ticketId: row.id, assignmentId: handle.assignmentId, generation: handle.generation,
+                poolKey: resolveEffectiveExecutionPool(pool), workspaceDir: handle.workspaceDir || row.workspaceDir,
+                reason: suspect.reason, fingerprint: fp,
               })
             }
           }
@@ -993,9 +1002,14 @@ export class Watchdog {
       }
     }
 
-    const diagnoses = pendingDiagnoses.length
-      ? await Promise.all(pendingDiagnoses.map(req => this.requestDiagnosis(req)))
-      : []
+    const diagnoses = pendingDiagnoses.length ? await Promise.all(pendingDiagnoses.map(req => this.requestDiagnosis(req))) : []
+    for (let i = 0; i < diagnoses.length; i++) {
+      const outcome = diagnoses[i]
+      const req = pendingDiagnoses[i]
+      if (!outcome || !req || outcome.status !== 'executed' || outcome.result.autoStopRecommended !== true) continue
+      await handleAutoStopSuspect({ domain: this.domain, adapters: this.adapters, ticketId: req.ticketId, assignmentId: req.assignmentId, generation: req.generation, kind: 'semantic_transcript_spin', reason: outcome.result.summary, fingerprint: req.fingerprint })
+      recovered.push(req.ticketId)
+    }
 
     return {
       checkedAt,

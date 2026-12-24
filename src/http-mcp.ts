@@ -890,8 +890,8 @@ export class CoordinatorServer {
         const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
         if (updated) {
           this.notifyChange('worker.usage', updated)
+          this.drainOutbox()
           if (updated.status === 'pause_requested') {
-            this.drainOutbox()
             void this.supervisor.scheduleControls().catch(() => {})
           }
         }
@@ -1161,12 +1161,13 @@ export class CoordinatorServer {
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       ...(options.monotonicMs ? { monotonicMs: options.monotonicMs } : {}),
+      semanticProbe: (row, handle, wallMs) => detectSemanticSuspect({
+        store: this.domain.store,
+        paths: this.paths,
+        hardTimeoutMs: getActiveWatchdogPolicy(this.paths).hardTimeoutMs,
+        hasDiagnoseHook: settings.diagnoseStalls === true,
+      }, row, handle, wallMs),
       ...(settings.diagnoseStalls ? {
-        semanticProbe: (row, handle, wallMs) => detectSemanticSuspect({
-          store: this.domain.store,
-          paths: this.paths,
-          hardTimeoutMs: getActiveWatchdogPolicy(this.paths).hardTimeoutMs,
-        }, row, handle, wallMs),
         diagnose: createWatchdogSemanticDiagnoseHook({
           domain: this.domain,
           paths: this.paths,
@@ -2520,7 +2521,13 @@ export class CoordinatorServer {
             source: handle.adapter,
           })
       if (usage && !isSameTokenUsage(handle.tokenUsage, usage)) {
-        this.domain.recordTokenUsage(handle.assignmentId, handle.generation, usage)
+        const updated = this.domain.recordTokenUsage(handle.assignmentId, handle.generation, usage)
+        if (updated) {
+          this.drainOutbox()
+          if (updated.status === 'pause_requested') {
+            void this.supervisor.scheduleControls().catch(() => {})
+          }
+        }
       }
     }
     if (this.transcriptPollAt.size > 500) {
@@ -4776,7 +4783,13 @@ export class CoordinatorServer {
         const parsedUsage = parseTokenUsage(args.tokenUsage, 'worker-report')
         if (parsedUsage) {
           const updatedUsage = this.domain.recordTokenUsage(tokenRecord.assignmentId, tokenRecord.generation, parsedUsage)
-          if (updatedUsage) this.notifyChange('worker.usage', updatedUsage)
+          if (updatedUsage) {
+            this.notifyChange('worker.usage', updatedUsage)
+            this.drainOutbox()
+            if (updatedUsage.status === 'pause_requested') {
+              void this.supervisor.scheduleControls().catch(() => {})
+            }
+          }
         }
         const view = this.domain.progress(tokenRecord.ticketId, {
           assignmentId: tokenRecord.assignmentId,
@@ -4819,7 +4832,13 @@ export class CoordinatorServer {
         const parsedUsage = parseTokenUsage(args.tokenUsage, 'worker-report')
         if (parsedUsage) {
           const updatedUsage = this.domain.recordTokenUsage(tokenRecord.assignmentId, tokenRecord.generation, parsedUsage)
-          if (updatedUsage) this.notifyChange('worker.usage', updatedUsage)
+          if (updatedUsage) {
+            this.notifyChange('worker.usage', updatedUsage)
+            this.drainOutbox()
+            if (updatedUsage.status === 'pause_requested') {
+              void this.supervisor.scheduleControls().catch(() => {})
+            }
+          }
         }
         const ticket = this.domain.get(tokenRecord.ticketId)
         if ((ticket?.requirementsVersion !== 1 || args.requirementsVersion !== undefined)
