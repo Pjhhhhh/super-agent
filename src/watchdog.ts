@@ -262,7 +262,7 @@ export function buildErrorFingerprint(anomaly: WatchdogAnomalyKind, detail: stri
   const normalized = detail
     .toLowerCase()
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<uuid>')
-    .replace(/\b\d+\b/g, '<n>')
+    .replace(/\b\d+(?:\.\d+)?(ms|s|m|h|k|tokens?|tok|%)?\b/gi, (_m, unit?: string) => (unit ? `<n>${unit}` : '<n>'))
     .replace(/\s+/g, ' ')
     .trim()
   return `${anomaly}:${normalized}`

@@ -823,7 +823,7 @@ const PANEL_SCRIPT = String.raw`
   const INACTIVE = { completed: true, cancelled: true, failed: true, paused: true };
   const RESUMABLE = { paused: true, failed: true, needs_reconcile: true };
   const UNSAFE_ID = /[\s"'$&|;<>\\\u0000-\u001f\u007f]/;
-  const TAB_KEYS = ['overview', 'tickets', 'sessions', 'outbox'];
+  const TAB_KEYS = ['overview', 'sessions', 'tickets', 'outbox'];
 
   const state = {
     surface: '',
@@ -1342,8 +1342,8 @@ const PANEL_SCRIPT = String.raw`
     const bar = h('nav', { className: 'tab-bar', 'data-role': 'tab-bar', role: 'tablist' });
     const defs = [
       { key: 'overview', label: '总览', count: null, alert: false, running: 0 },
-      { key: 'tickets', label: '工单', count: counts.tickets, alert: attentionCount > 0 || reconcileCount > 0, running: activeCount },
-      { key: 'sessions', label: '会话', count: counts.sessions, alert: false, running: 0 },
+      { key: 'sessions', label: 'Router', count: counts.sessions, alert: false, running: 0 },
+      { key: 'tickets', label: 'Worker', count: counts.tickets, alert: attentionCount > 0 || reconcileCount > 0, running: activeCount },
       { key: 'outbox', label: '回执', count: counts.outbox, alert: false, running: 0 }
     ];
     domRefs.tabButtons = {};
@@ -1537,7 +1537,7 @@ const PANEL_SCRIPT = String.raw`
       h('div', { className: 'row' },
         button('恢复重试', 'reconcile-resume', function () { mutate('sa_control', { id: ticket.id, action: 'resume' }); }, { className: 'compact primary' }),
         button('取消释放', 'reconcile-cancel', function () { mutate('sa_control', { id: ticket.id, action: 'cancel' }); }, { className: 'compact danger' }),
-        button('前往工单', 'jump-reconcile-tickets', function () { switchTab('tickets'); }, { className: 'compact' })));
+        button('前往 Worker', 'jump-reconcile-tickets', function () { switchTab('tickets'); }, { className: 'compact' })));
       list.append(card);
     });
     return h('section', { className: 'approval-spotlight', 'data-role': 'needs-reconcile-banner' },
@@ -2104,10 +2104,10 @@ const PANEL_SCRIPT = String.raw`
     const routers = m.routers;
     const box = h('section', { className: 'section', 'data-role': 'router-sessions' },
       h('div', { className: 'section-head' },
-        h('h2', { text: '正在使用主会话 (Router)' }, h('span', { className: 'count-pill', text: String(routers.length) })),
+        h('h2', { text: 'Router 协调会话' }, h('span', { className: 'count-pill', text: String(routers.length) })),
         h('span', { className: 'ticket-meta', title: formatTokenUsageText(data.routerSelfTokenUsage), text: 'Router 协调开销: ' + formatPoolCompactTokens(data.routerSelfTokenUsage) })));
     if (routers.length === 0) {
-      box.append(h('div', { className: 'inline-hint', text: '当前无正在使用的 Router 会话（发话路由中或持有在途工单时自动显示）' }));
+      box.append(h('div', { className: 'inline-hint', text: '当前无正在使用的 Router 会话（发话路由中或持有在途 Worker 时自动显示）' }));
       return box;
     }
     routers.forEach(function (session) {
@@ -2195,7 +2195,7 @@ const PANEL_SCRIPT = String.raw`
     const tickets = m.tickets;
     const ticketBox = h('section', { className: 'section', 'data-role': 'tickets' },
       h('div', { className: 'section-head' },
-        h('h2', { text: '工单队列' }, h('span', { className: 'count-pill', text: String(tickets.length) }))));
+        h('h2', { text: 'Worker 执行队列' }, h('span', { className: 'count-pill', text: String(tickets.length) }))));
     if (tickets.length === 0) {
       const targetSurf = state.surface || 'agy-app';
       const isTargetAuto = resolveEffectiveSurfaceMode(data.policy, targetSurf) === 'auto-route'
@@ -2320,7 +2320,7 @@ const PANEL_SCRIPT = String.raw`
       outbox: outboxPanel
     };
 
-    root.append(overviewPanel, ticketsPanel, sessionsPanel, outboxPanel);
+    root.append(overviewPanel, sessionsPanel, ticketsPanel, outboxPanel);
     notifySizeChanged();
   }
 

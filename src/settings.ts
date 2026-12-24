@@ -17,6 +17,7 @@ import {
   type RoleModel,
   type RoleOrchestratorConfig,
   type SurfacePoolConfig,
+  type TaskModelPolicy,
 } from './contracts.ts'
 import {
   assertModelAndEffortConsistent,
@@ -78,7 +79,8 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
   'pools',
 ])
 
-const ALLOWED_POOL_KEYS = new Set(['maxWorkers', 'adapter', 'account', 'roles'])
+const ALLOWED_POOL_KEYS = new Set(['maxWorkers', 'adapter', 'account', 'roles', 'taskModels'])
+const ALLOWED_TASK_MODEL_KEYS = new Set(['simple', 'standard', 'complex', 'analysis'])
 const ALLOWED_ROLE_MODEL_KEYS = new Set(['model', 'provider', 'reasoningEffort', 'fallbacks', 'orchestrator'])
 const ALLOWED_ORCHESTRATOR_KEYS = new Set(['source', 'planner', 'executor'])
 const ALLOWED_ROLES = new Set(['router', 'worker', 'reviewer', 'watchdog'])
@@ -357,11 +359,26 @@ function mergeRoleModel(raw: unknown, fallback: RoleModel, requireModel = false,
   }
 }
 
+function mergeTaskModels(raw: unknown, scope: string): TaskModelPolicy | undefined {
+  if (raw === undefined || raw === null) return undefined
+  const obj = asRecord(raw)
+  if (!obj) throw new Error(`配置文件 ${scope} 必须为对象`)
+  assertAllowedKeys(obj, ALLOWED_TASK_MODEL_KEYS, scope, '允许字段: simple, standard, complex, analysis')
+  const empty: RoleModel = { model: null }
+  const out: { simple?: RoleModel; standard?: RoleModel; complex?: RoleModel; analysis?: RoleModel } = {}
+  for (const keyName of ['simple', 'standard', 'complex', 'analysis'] as const) {
+    if (obj[keyName] !== undefined && obj[keyName] !== null) {
+      out[keyName] = mergeRoleModel(obj[keyName], empty, false, `${scope}.${keyName}`)
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 function mergePool(raw: unknown, fallback: SurfacePoolConfig, poolScope = 'pools'): SurfacePoolConfig {
   if (raw === undefined || raw === null) return fallback
   const obj = asRecord(raw)
   if (!obj) throw new Error(`配置文件 ${poolScope} 必须为对象`)
-  assertAllowedKeys(obj, ALLOWED_POOL_KEYS, poolScope, '请将模型配置在 roles.<role>.model / reasoningEffort 下')
+  assertAllowedKeys(obj, ALLOWED_POOL_KEYS, poolScope, '请将模型配置在 roles.<role>.model / reasoningEffort 或 taskModels.<kind>.model 下')
   const maxWorkers = typeof obj.maxWorkers === 'number' && Number.isSafeInteger(obj.maxWorkers) && obj.maxWorkers > 0
     ? obj.maxWorkers
     : fallback.maxWorkers
@@ -373,6 +390,9 @@ function mergePool(raw: unknown, fallback: SurfacePoolConfig, poolScope = 'pools
   if (rawRoles) {
     assertAllowedKeys(rawRoles, ALLOWED_ROLES, `${poolScope}.roles`, '允许角色: router, worker, reviewer, watchdog')
   }
+  const taskModels = obj.taskModels !== undefined
+    ? mergeTaskModels(obj.taskModels, `${poolScope}.taskModels`)
+    : fallback.taskModels
   return {
     maxWorkers,
     adapter: fallback.adapter,
@@ -385,6 +405,7 @@ function mergePool(raw: unknown, fallback: SurfacePoolConfig, poolScope = 'pools
         : {}),
       watchdog: mergeRoleModel(rawRoles?.watchdog, fallback.roles.watchdog, false, `${poolScope}.roles.watchdog`),
     },
+    ...(taskModels !== undefined ? { taskModels } : {}),
   }
 }
 

@@ -1,11 +1,42 @@
 /** @author Pjh */
 import {
-  isPoolKey, type AgentRole, type RateLimitContext, type RateLimitDecision,
-  type RateLimitEvidence, type ReasoningEffort, type RoleModel,
+  isPoolKey, type AccessMode, type AgentRole, type RateLimitContext, type RateLimitDecision,
+  type RateLimitEvidence, type ReasoningEffort, type RoleModel, type SurfacePoolConfig, type TaskModelPolicy,
 } from './contracts.ts'
 import { extractEffortFromModelName } from './model-evidence.ts'
 
 export type TaskComplexity = 'simple' | 'standard' | 'complex'
+
+export const RECOMMENDED_AGY_TASK_MODELS: Readonly<Required<TaskModelPolicy>> = {
+  simple: { model: 'gemini-helium-high' },
+  standard: { model: 'gemini-4-neon-high' },
+  complex: { model: 'gemini-4-neon-high' },
+  analysis: { model: 'gemini-4-carbon-high' },
+}
+
+export function resolvePoolRoleModel(input: {
+  readonly role: AgentRole
+  readonly accessMode: AccessMode
+  readonly complexity: TaskComplexity
+  readonly roles: SurfacePoolConfig['roles']
+  readonly taskModels?: TaskModelPolicy
+}): RoleModel {
+  const { role, accessMode, complexity, roles, taskModels } = input
+  if (role === 'router') return roles.router
+  if (role === 'watchdog') return roles.watchdog
+  if (role === 'reviewer') {
+    if (roles.reviewer?.model?.trim()) return roles.reviewer
+    if (taskModels?.analysis?.model?.trim()) return taskModels.analysis
+    return roles.worker
+  }
+  if (!taskModels) return roles.worker
+  if (accessMode === 'live_read' && complexity !== 'simple' && taskModels.analysis?.model?.trim()) {
+    return taskModels.analysis
+  }
+  const byComplexity = taskModels[complexity]
+  if (byComplexity?.model?.trim()) return byComplexity
+  return roles.worker
+}
 
 export interface ModelRoutingRequest {
   readonly role: AgentRole
