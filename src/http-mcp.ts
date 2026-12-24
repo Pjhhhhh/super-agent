@@ -238,6 +238,7 @@ const ROUTER_TOOLS = [
                 description: '默认 live_read；无目录 sa:no-workspace 仅允许 live_read，改文件必须传具体物理目录 workspace 并设 write',
               },
               role: { type: 'string', enum: ['worker', 'reviewer'], description: '默认 worker' },
+              complexity: { type: 'string', enum: ['simple', 'standard', 'complex'], description: '任务复杂度：simple(简单查询/小改)、standard(常规开发)、complex(复杂重构/架构)' },
               dependencies: {
                 type: 'array',
                 items: { type: 'string' },

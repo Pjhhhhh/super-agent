@@ -169,7 +169,7 @@ function isSafeSessionId(sessionId: string): boolean {
 function normalizeErrorSignature(raw: string): string {
   return raw
     .replace(/\b[0-9a-f]{8,}\b/gi, '<hex>')
-    .replace(/\b\d+\b/g, '<n>')
+    .replace(/\b\d+(?:\.\d+)?(ms|s|m|h|k|tokens?|tok|%)?\b/gi, (_m, unit?: string) => (unit ? `<n>${unit}` : '<n>'))
     .replace(/\/[^\s"')]+/g, '<path>')
     .replace(/\s+/g, ' ')
     .trim()

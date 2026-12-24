@@ -198,6 +198,13 @@ export type AssignmentRateLimit = RateLimitContext & RateLimitDecision & {
 // 仅由宿主提供当前 Assignment 的额度、授权及配置确认。返回值在路由入口校验。
 export type RateLimitEvidenceProvider = (context: RateLimitContext) => unknown
 
+export interface TaskModelPolicy {
+  readonly simple?: RoleModel
+  readonly standard?: RoleModel
+  readonly complex?: RoleModel
+  readonly analysis?: RoleModel
+}
+
 export interface SurfacePoolConfig {
   readonly maxWorkers: number
   readonly adapter: Exclude<AdapterKind, 'memory'>
@@ -208,6 +215,7 @@ export interface SurfacePoolConfig {
     readonly reviewer?: RoleModel
     readonly watchdog: RoleModel
   }
+  readonly taskModels?: TaskModelPolicy
 }
 
 export interface SourceTargetConfig {

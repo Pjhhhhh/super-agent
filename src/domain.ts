@@ -109,7 +109,7 @@ import {
 } from './model-evidence.ts'
 import { evaluateCompletionModelProof, type AssignmentModelRecord } from './model-proof.ts'
 import type { ModelProofStatus } from './contracts.ts'
-import { selectRoleModel } from './model-router.ts'
+import { resolvePoolRoleModel, selectRoleModel } from './model-router.ts'
 import { fileURLToPath } from 'node:url'
 import { readReleaseMeta } from './paths.ts'
 import { extractLatestReportDraftFromTranscript, type ExtractedReportDraft } from './adapters/agy-cli.ts'
@@ -2252,12 +2252,16 @@ export class Domain {
   private modelRequest(row: TicketIndexRow) {
     const execPool = resolveEffectiveExecutionPool(row.poolKey)
     const { role } = row
-    const roles = this.settings.pools[execPool].roles
-    const poolBase = role === 'router' ? roles.router
-      : role === 'reviewer' ? (roles.reviewer ?? roles.worker)
-      : role === 'watchdog' ? roles.watchdog
-      : roles.worker
+    const poolConfig = this.settings.pools[execPool]
     const meta = getTicketMeta(this.store, row.id)
+    const complexity = meta.complexity ?? 'standard'
+    const poolBase = resolvePoolRoleModel({
+      role,
+      accessMode: row.accessMode,
+      complexity,
+      roles: poolConfig.roles,
+      taskModels: poolConfig.taskModels,
+    })
     const locked = meta.modelLocked === true
     let providerField: { provider: string } | Record<string, never> = {}
     if (meta.specifiedProvider !== undefined && meta.specifiedProvider !== null) {
@@ -2285,7 +2289,7 @@ export class Domain {
     const tokenUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(row.id).map(item => item.tokenUsage))
     return {
       role,
-      complexity: meta.complexity ?? 'standard',
+      complexity,
       baseModel,
       locked,
       ...(!locked && baseModel.fallbacks ? { fallbackModels: baseModel.fallbacks } : {}),
@@ -2617,16 +2621,43 @@ export class Domain {
       })
       const core = this.coreTicket(row)
       if (core.channels[0]) {
+        const displayTitle = row.title || row.id
         this.store.enqueueOutbox({
           id: key('budget-breaker', row.id, assignmentId, String(generation)),
           channel: core.channels[0],
           kind: 'notice',
           ticketId: row.id,
-          text: `[预算熔断自动暂停] ${row.id}: ${kindLabel} 已达 ${breach.actual}（上限 ${breach.limit}），已触发硬熔断暂停。`,
+          text: `[预算熔断自动暂停] ${displayTitle}: ${kindLabel} 已达 ${breach.actual}（上限 ${breach.limit}），已触发硬熔断暂停。`,
         }, true)
       }
       return this.view(this.requireTicket(row.id))
     })
+  }
+
+  private emitBudgetWarningIfNeeded(
+    row: TicketIndexRow,
+    assignmentId: string,
+    generation: number,
+    warning: { readonly kind: 'tokens' | 'duration' | 'steps'; readonly actual: number; readonly limit: number },
+  ): void {
+    const threshold = Math.floor(warning.limit * 0.8)
+    if (warning.limit <= 0 || warning.actual < threshold) return
+    const warnKey = `${row.id}:${assignmentId}:${generation}:${warning.kind}`
+    if (this.store.getDoc('budget_warning', warnKey)) return
+    const kindLabel = warning.kind === 'tokens' ? 'Token' : warning.kind === 'duration' ? '运行时长(ms)' : '步数'
+    const pct = Math.round((warning.actual / warning.limit) * 100)
+    const displayTitle = row.title || row.id
+    this.store.saveDoc('budget_warning', warnKey, { ...warning, pct, at: this.now() })
+    const core = this.coreTicket(row)
+    if (core.channels[0]) {
+      this.store.enqueueOutbox({
+        id: key('budget-warning', row.id, assignmentId, String(generation), warning.kind),
+        channel: core.channels[0],
+        kind: 'notice',
+        ticketId: row.id,
+        text: `[预算提醒] ${displayTitle}: ${kindLabel} 已达 ${warning.actual}（上限 ${warning.limit} 的 ${pct}%），接近自动熔断阈值。`,
+      }, true)
+    }
   }
 
   checkAndTripHardBudget(ticketId: string, assignmentId: string, generation: number, observedSteps?: number): TicketView | null {
@@ -2650,6 +2681,9 @@ export class Domain {
     if (steps > budget.maxSteps) {
       return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'steps', actual: steps, limit: budget.maxSteps })
     }
+    this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'tokens', actual: totalTokens, limit: budget.budgetTokens })
+    this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'duration', actual: elapsedMs, limit: budget.maxDurationMs })
+    this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'steps', actual: steps, limit: budget.maxSteps })
     return null
   }
 

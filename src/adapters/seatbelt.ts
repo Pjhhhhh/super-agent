@@ -165,7 +165,7 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
     '(version 1)',
     '(allow default)',
     '(deny file-write*)',
-    '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper"))',
+    '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (literal "/dev/dtracehelper") (regex #"^/dev/ttys[0-9]+$"))',
   ]
 
   for (const root of writableRoots) {

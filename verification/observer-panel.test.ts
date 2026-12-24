@@ -1002,7 +1002,7 @@ test('12. 面板排序置顶活跃单、隐藏终态 Watchdog 提醒、回执倒
       const sessionCards = panel.root.find(el => 'data-router-session' in el.attrs)
       assert.equal(sessionCards.length, 1, '面板仅应展示正在使用的真实 Router 会话')
       assert.equal(sessionCards[0]!.attrs['data-router-session'], 'active-s1')
-      assert.equal(panel.root.byAttr('data-tab', 'sessions')[0]!.textContent, '会话1')
+      assert.equal(panel.root.byAttr('data-tab', 'sessions')[0]!.textContent, 'Router1')
       assert.ok(panel.root.byAttr('data-node', 'router')[0]!.textContent.includes('1 在用'))
       assert.equal(panel.root.byAttr('data-action', 'toggle-idle-sessions').length, 0, '不得渲染历史空闲折叠按钮')
     } finally {
