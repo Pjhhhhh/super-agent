@@ -1,6 +1,6 @@
 # Assignment 与 Policy 联合规格
 
-[本机方案](LOCAL-RELIABILITY-PLAN.md)定义当前范围和验收顺序。本规格约束工单授权、执行、接管与回投。术语见[领域词汇](../GLOSSARY.md)，状态与能力定义见[契约](../src/contracts.ts)。
+本页定义 Super Agent 的工单授权与执行边界；当前本机范围与验收顺序见[本机可靠性方案](LOCAL-RELIABILITY-PLAN.md)。术语见[领域词汇](../GLOSSARY.md)，状态与能力定义见[契约](../src/contracts.ts)。
 
 **上一轮仍可能写入时，任何入口都不能在同一范围启动新的写入执行。** 执行停止、产物合格、交付成功和原窗展示分别核实。证据不足时说明未知项和仍被占用的资源。
 

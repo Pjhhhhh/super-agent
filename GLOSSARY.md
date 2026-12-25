@@ -1,6 +1,6 @@
 # Super Agent
 
-遵循上游 `dsh-superagent-prototype`（MIT）核心概念的异步多代理协调领域，覆盖三端入口、工单状态机、隔离执行与双托管平台交付。
+遵循上游 `dsh-superagent-prototype`（MIT）核心概念的异步多代理协调领域，覆盖连续多任务协调、隔离执行与按需交付。
 
 ## Language
 
@@ -65,13 +65,13 @@ _Avoid_: 进度回执、结果包
 _Avoid_: 人工干预项、弹窗审批
 
 **Outbox**:
-按 **Channel** 排队并防抖合并或即时投递外部输出（`acknowledgement` / `reply` / `notice`）的待发账本，由 `OutboxRelay`、`DeliveryLedger` 与 `receipt-format` 统一负责 SSE 推流、同批合并、Heartbeat 顺风车去重、6 级投递证据校验、正文清洗与快捷操作指引及桌面提示；超过 6 条合并消息时保留 `outbox:pending` 与 `outbox:<id>` 供按需召回全文。
+按 **Channel** 排队并防抖合并或即时投递外部输出（`acknowledgement`、`reply` 或 `notice`）的待发账本。它负责投递推流、同批合并、去重、6 级投递证据校验、正文清洗与快捷操作指引。单批超过 6 条合并消息时保留 `outbox:pending` 与 `outbox:<id>` 供按需召回全文。
 _Avoid_: 消息回执、回调队列
 
 ### 角色与工作区隔离
 
 **Router**:
-由 **Coordinator** 持久托管的只读常驻轻量协调会话（`ResidentRouter`），按生态隔离维护 `agy-cli`（默认 `gemini-helium-low`，承接 `agy-app` 与 `agy-cli`）与 `codex-cli`（默认 `gpt-6.2-sol` / `low`）独立槽位，仅暴露协调工具。仅在生效 **Policy** 为 `auto-route`（或显式调用协调入口）时承担 **Eval** 研判、拆单与自然语言协调；明确归属的答复与控制优先走程序 Fast Path（零模型调用）。达到软轮转阈值（默认 35 轮或累计缓存 100 万 Token）时自动轮转会话；其协调 Token 与后台 **Worker** 执行开销分账核算。
+由 **Coordinator** 持久托管的只读常驻轻量协调会话，按生态隔离维护 `agy-cli`（承接 `agy-app` 与 `agy-cli`）与 `codex-cli` 独立槽位，仅暴露协调工具。生效 **Policy** 为 `auto-route` 或显式调用协调入口时，它承担 **Eval** 研判、拆单与自然语言协调。归属明确的答复与控制优先走零模型 Fast Path；达到软轮转阈值（默认 35 轮或累计缓存 100 万 Token）时自动轮转会话，协调开销与后台 **Worker** 分账核算。
 _Avoid_: 前台助手、ControlSurface
 
 **Coordinator**:
@@ -87,7 +87,7 @@ _Avoid_: WorkerRuntime、执行驱动
 _Avoid_: 子代理容器、执行器
 
 **Watchdog**:
-独立运行的只读巡检角色，正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，自动识别长任务 `checkpoint` 活跃、`parent_join` 豁免、健康多文件审计与 `host_unreachable`；仅对致命环境/PTY/沙箱错误与完全相同行号区间的死循环连读发起零模型安全自动暂停，对分段读大文件与高步数写单仅发软告警，对疑似偏离交由 L2 只读语义诊断（独立 `watchdogTokenUsage` 分账），仅在真实停滞或连续失败时发起有限安全恢复（`maxSafeRecoveries`）。
+独立运行的只读巡检角色，正常等待与休眠期间保持零模型开销，并识别系统唤醒、长任务检查点、`parent_join` 豁免、健康多文件审计与宿主失联。仅在命中以下条件时触发零模型自动暂停：致命环境/PTY/沙箱错误（`>=2` 次）、完全相同行号区间死循环连读（`>=4` 次）、活跃推理 `>=6` 步且同类错误/拒绝重复 `>=4` 次，或无诊断钩子时连续 3 次进展与证据完全相同。单文件无写连读（`>=20` 次）与高步数写单零编辑仅发软告警。疑似偏离交由只读语义诊断并独立分账，仅在确认停滞或连续失败时发起有限安全恢复。
 _Avoid_: HealthWatchdog、心跳定时器
 
 **Access Mode**:
