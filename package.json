@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "让 Antigravity 与 Codex 在 macOS 后台并行处理开发任务的工具",
+  "description": "面向 Antigravity 与 Codex 的 macOS 本地 Super-agent，支持连续对话与多任务并行推进",
   "author": "Pjh",
   "license": "MIT",
   "bin": {

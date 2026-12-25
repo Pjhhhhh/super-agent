@@ -1,6 +1,6 @@
 # AGENTS.md
 
-让 Antigravity（`agy app`、`agy cli`）与 Codex（`codex cli`）在 macOS 后台并行处理开发任务，通过独立 `git worktree` 完成修改与验证并创建 GitHub / Gitea PR。
+面向 Antigravity（`agy app`、`agy cli`）与 Codex（`codex cli`）的 macOS 本地 Super-agent，统一协调前台连续交互、后台多任务并行执行与代码仓按需交付。
 
 ## 方案依据（Codex 与 AGY）
 
