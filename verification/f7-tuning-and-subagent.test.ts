@@ -316,7 +316,7 @@ rl.on('line', line => {
   })
 })
 
-test('F7-05: 默认 softTimeoutMs 为 18s 且 Codex Router 提示词包含直达工具前缀', async () => {
+test('F7-05: 默认 softTimeoutMs 为 13.5s（预留 >=10s Hook 裕量）且 Codex Router 提示词包含直达工具前缀', async () => {
   await withTempDir(async dir => {
     const coord = new CoordinatorServer({
       paths: resolvePaths({ homeDir: join(dir, 'home') }),
@@ -326,7 +326,7 @@ test('F7-05: 默认 softTimeoutMs 为 18s 且 Codex Router 提示词包含直达
     })
     await coord.start()
     try {
-      assert.equal(coord.residentRouter.getSoftTimeoutMs(), 21_000)
+      assert.equal(coord.residentRouter.getSoftTimeoutMs(), 13_500)
     } finally {
       await coord.stop()
     }

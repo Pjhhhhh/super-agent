@@ -29,7 +29,7 @@
   - **AGY App**：`PreInvocation` 转发至 `agy-cli` 常驻 `Router` 并 `terminate`；空闲原窗主动回投经 `/router/push-claim` 发送 `[后台回执] 同步结果` 并由会话级一次性凭证校验替换渲染，避免展示随机 hex nonce。
   - **AGY CLI**：`PreInvocation` 转发并 `terminate`；`super-agent agy` 薄包装器支持空闲原终端主动回投。
   - **Codex CLI**：`UserPromptSubmit` `decision: "block"` 转发至 `codex-cli` 常驻 `Router`；`super-agent codex` 支持空闲原终端主动回投。
-  - **当前默认运行参数**：Hook 超时 `30s`；`Router` 软超时 `12s`；软轮转阈值 `35` 轮或累计缓存 `1,000,000` Token；停机排空期对已生效控制操作记录 `reconciled_after_restart`。
+  - **当前默认运行参数**：宿主 Hook 超时 `30s`；脚本请求超时 `23.5s`（`HOOK_ROUTER_TURN_TIMEOUT_MS`）；`Router` 软超时 `13.5s`（预留 `>=10s` 安全裕量，请求超时禁止 Fail-Open 双重执行）；软轮转阈值 `35` 轮或累计缓存 `1,000,000` Token（新会话自动恢复最近 5 轮滚动摘要与活跃 `DecisionMemory`）；停机排空期对已生效控制操作记录 `reconciled_after_restart`。
 - **防踩坑硬约束**：
   1. **Hook 软超时快返防 Fail-Open 双重执行**：软超时后先返回异步受理回执并照常 `terminate`/`block` 拦住前台重模型，后续结果经 `Outbox` 回投。
   2. **单轮请求信封锁死窗口身份（`turnEnvelope`）**：控制面工具从当前活跃信封强制继承 `(surface, clientSessionId, workspace)`，严禁模型手填。

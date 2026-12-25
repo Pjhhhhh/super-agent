@@ -377,6 +377,7 @@ export interface WorkerInput {
   readonly text: string
   readonly ref: string
   readonly requirementsVersion?: number
+  readonly interrupt?: boolean
   readonly assignmentId?: string
   readonly generation?: number
   readonly sentAt?: string

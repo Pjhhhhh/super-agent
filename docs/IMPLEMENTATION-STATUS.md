@@ -13,7 +13,7 @@
 |---|---|---|---|---|---|
 | **01 全局 Router 与连续协作** | 原文 §1、§2.1 | `resident-router.ts`, `domain.ts`, `http-mcp.ts`, `hooks/*`, `bridges/*` | 常驻路由回合边界、Fast Path、模型证明与回执卫生单测 + 三端真机交互验收 | `真实宿主验证通过` | 指定精确模型/档位结单强制校验本次真实推理记录（缺失置 `failed` + `model_unconfirmed`，不自动重跑） |
 | **02 Worker、Subagent 与 Agent Team** | 原文 §2.2 | `subtasks.ts`, `assignment-supervisor.ts`, `adapters/agy-cli.ts`, `adapters/agy-transcript.ts`, `adapters/process-group.ts` | 子工单权限收敛、父子 Token 分账与取消回收单测 + 真实 `agy acp` `invoke_subagent` 复验 | `真实宿主验证通过` | `allowSubagents` 落盘继承、父子 Token 归集与运行中取消回收已实证 |
-| **03 并发和资源调度** | 原文 §2、§7；ADR 0003 | `domain.ts`, `execution-admission.ts`, `workspace-manager.ts`, `prepare-worktree.ts`, `assignment-supervisor.ts` | 双池配额、持久化冷却、三态 worktree 与受管 `node_modules` 软链过滤测试 | `真实宿主验证通过` | 隔离写单经 `prepareIsolatedWriteReport` 与 `LandingGate` 双层拦截零提交/脏工作树 |
+| **03 并发和资源调度** | 原文 §2、§7；ADR 0003 | `domain.ts`, `execution-admission.ts`, `workspace-manager.ts`, `worktree-lifecycle.ts`, `prepare-worktree.ts`, `assignment-supervisor.ts` | 双池配额、持久化冷却、三态 worktree 自动变基合入、金丝雀/归档回收与受管 `node_modules` 软链过滤测试 | `真实宿主验证通过` | 隔离写单经 `prepareIsolatedWriteReport` 与 `LandingGate` 双层拦截零提交/脏工作树；主分支干净且无冲突时自动变基快进合入 |
 | **04 计算、状态与执行环境分离（本机）** | 原文 §5；`LOCAL-RELIABILITY-PLAN.md` | `store.ts`, `domain.ts`, `input-evidence.ts`, `deploy.ts`, `backup.ts` | 崩溃恢复矩阵、安全核销与一致性备份清理测试（`verification/crash-matrix.test.ts` 等） | `隔离验证通过` | 云端托管与跨机器常驻按边界后置 |
 | **05 两层事件过滤** | 原文 §3.1 | `source-poller.ts`, `local-source.ts`, `settings.ts` | 本机来源导入、过滤与撤回重放测试（`verification/local-source.test.ts`） | `隔离验证通过` | 真实 GitHub/Gitea/邮件/群聊/日程账号联调后置 |
 | **06 Thread 多对多订阅** | 原文 §3.2 | `domain.ts`, `local-source.ts`, `source-poller.ts` | 订阅扇出、退订与不唤醒暂停写单测试 | `隔离验证通过` | 无新增离线缺口 |
@@ -34,7 +34,7 @@
 - **全量回归**：`npm run check && npm run verify:isolated`（依次运行 `scripts/lint-guard.mjs`、Biome 静态检查、`tsc --noEmit` 与全量隔离测试）。
 - **代码与文档门禁（`scripts/lint-guard.mjs` + `verification/repo-invariants.test.ts`）**：强制校验 `vendor/deepseek/core/` 不可变、`src/`/`bin/` 与 `verification/` 零抑制注释、`verification/` 禁止无参 `new WorkspaceManager()`、正式文档相对链接与架构图资产可达、禁止 `README.md` 堆砌源码目录树符号，以及现状文档零过时分支/波次残留或已移除功能表述。
 - **形式化穷举不变量**：`node --import tsx .agents/skills/verify-formal-super-agent/scripts/check-invariants.ts`，覆盖锁定 Orchestrator 子模型证明、写租约静默安全及审批/接管后 Fast Path 授权。
-- **用户视角端到端与真实宿主门禁**：`.agents/skills/verify-super-agent/scripts/run-scenario.mjs`（6 场景：`01` 守护与 doctor、`02` Hook 路由与接管、`03` Seatbelt PTY 与工作树隔离、`04` 双池真实 Worker `--live-hosts`、`05` 面板 Outbox 与预算守卫、`06` 发布回滚金丝雀与只读报告）。
+- **用户视角端到端与真实宿主门禁**：`.agents/skills/verify-super-agent/scripts/run-scenario.mjs`（7 场景：`01` 守护与 doctor、`02` Hook 路由与接管、`03` Seatbelt PTY 与工作树隔离、`04` 双池真实 Worker `--live-hosts` 强制主树落盘与双端转录、`05` 面板 Outbox 与预算守卫、`06` 发布回滚金丝雀与只读报告、`07` `auto-route` 并发双写变基合入与 Hook 拦截）。
 
 ## 4. 关键环境与协议核验摘要
 

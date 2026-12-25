@@ -78,11 +78,36 @@ function resolveSource(
   channel: ChannelContext,
   ref: string,
   memoryScope: 'session' | 'project' = 'session',
-) {
+): {
+  readonly ref: string
+  readonly ticketRef: string | null
+  readonly threadRef: string
+  readonly triggerRef: string | null
+  readonly assignmentRef: string | null
+  readonly requirementsVersion: number
+} {
   const denied = '找不到当前会话可用的来源引用'
   if (memoryScope === 'session' && !domain.canReadReference(ref, workspace, channel)) throw new Error(denied)
   if (memoryScope === 'project' && !domain.canReadReference(ref, workspace)) throw new Error(denied)
   const { store } = domain
+  if (ref.startsWith('router-turn:')) {
+    const triggerId = ref.slice('router-turn:'.length)
+    const trigDoc = store.getDoc<{
+      triggerId?: string
+      ticketId?: string
+      envelope?: { kind?: string; surface?: string; clientSessionId?: string; workspace?: string }
+    }>('router_trigger', triggerId)
+    if (!trigDoc?.envelope || trigDoc.envelope.kind !== 'window') throw new Error(denied)
+    if (memoryScope === 'session' && trigDoc.envelope.clientSessionId !== channel.clientSessionId) throw new Error(denied)
+    return {
+      ref,
+      ticketRef: trigDoc.ticketId ? 'ticket:' + trigDoc.ticketId : null,
+      threadRef: 'thread:local:' + (trigDoc.envelope.clientSessionId ?? channel.clientSessionId),
+      triggerRef: 'trigger:' + triggerId,
+      assignmentRef: null,
+      requirementsVersion: 0,
+    }
+  }
   const report = ref.startsWith('report:')
     ? store.getDoc<{ assignmentId: string, requirementsVersion: number }>('report', ref.slice('report:'.length))
     : undefined
@@ -94,7 +119,9 @@ function resolveSource(
   const version = report?.requirementsVersion ?? handle?.requirementsVersion ?? row.requirementsVersion
   const trigger = store.getDoc<{version: number, triggerId: string}[]>('req', row.id)?.find(r => r.version === version)
   return {
-    ref, ticketRef: 'ticket:' + row.id, threadRef: 'thread:' + row.threadKey,
+    ref,
+    ticketRef: 'ticket:' + row.id,
+    threadRef: 'thread:' + row.threadKey,
     triggerRef: trigger ? 'trigger:' + trigger.triggerId : null,
     assignmentRef: handle ? 'assignment:' + handle.assignmentId : null,
     requirementsVersion: version,

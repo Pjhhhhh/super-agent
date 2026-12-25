@@ -71,7 +71,7 @@ test('跨月重启后召回修正版本，从首次失败与复验来源逐跳�
     for (const { source } of history) {
       assert.ok(page(source.triggerRef!)[0]?.threadRefs?.includes(source.threadRef))
       assert.ok(page(source.threadRef).some(item => item.ref === source.ticketRef))
-      assert.ok(page(source.ticketRef).some(item => item.ref === source.assignmentRef))
+      assert.ok(page(source.ticketRef!).some(item => item.ref === source.assignmentRef))
       assert.ok(page(source.assignmentRef!).some(item => item.ref === source.ref))
       assert.equal(page(source.ref)[0]?.kind, 'report')
     }

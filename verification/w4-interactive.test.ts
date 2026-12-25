@@ -87,7 +87,8 @@ test('W4-13 可靠回投：断连未 ACK 重取、防跨作用域/重复 ACK、�
       const batch1 = relay.consumeForHeartbeat('agy-cli', 's13', idByCore, ws)
       assert.equal(batch1.length, 1)
       assert.equal(batch1[0]!.itemRefs?.length, 8)
-      assert.ok(batch1[0]!.text.includes('outbox:'))
+      assert.ok(batch1[0]!.text.includes('面板「回执」页签'))
+      assert.equal(batch1[0]!.text.includes('sa_read outbox:'), false)
 
       assert.equal(relay.acknowledge('agy-cli', 'wrong-session', ws, [batch1[0]!.ackId]), 0)
 

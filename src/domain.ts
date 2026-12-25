@@ -114,6 +114,7 @@ import { resolvePoolRoleModel, selectRoleModel } from './model-router.ts'
 import { fileURLToPath } from 'node:url'
 import { readReleaseMeta } from './paths.ts'
 import { extractLatestReportDraftFromTranscript, type ExtractedReportDraft } from './adapters/agy-cli.ts'
+import { isCanarySessionOrWorkspace, reclaimCancelledTicketWorktree, reclaimMergedTicketWorktree } from './worktree-lifecycle.ts'
 import { resolveOrchestratorSnapshot } from './settings.ts'
 import { classifyApprovalOptionIntent } from './workspace-guard.ts'
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
@@ -3459,6 +3460,7 @@ export class Domain {
           kind,
           ref,
           ...(requirementsVersion !== undefined ? { requirementsVersion } : {}),
+          ...(trigger.meta.interrupt === false ? { interrupt: false } : {}),
         })
       } else if (input.kind === 'text' || input.kind === 'resumed') {
         const text = input.kind === 'text'
@@ -3533,11 +3535,13 @@ export class Domain {
     id,
     text,
     mode,
+    interrupt,
   }: {
     opId: string
     id: string
     text: string
     mode?: AccessMode | 'read'
+    interrupt?: boolean
   }): TicketView {
     const initial = this.requireTicket(id)
     const ticketId = initial.id
@@ -3584,6 +3588,7 @@ export class Domain {
         eventId,
         human: true,
         channel: originTrigger?.channel ?? core.channels[0],
+        ...(interrupt === false ? { meta: { interrupt: false } } : {}),
       })
       this.saveEventRecord({
         id: eventId,
@@ -6095,11 +6100,13 @@ export class Domain {
       const tree = this.store.getDoc<AllocatedWorktree>('worktree', fresh.id)
       let localDeliveryLine = ''
       let fastForwardedLocal = false
+      let landedRebasedCommit: string | undefined
       if (tree && this.workspaces && fresh.gitDeliveryMode === 'local_only' && fresh.accessMode === 'write' && report.accepted && gate.passed) {
         const hasOtherMainLease = this.store.listLeases().some(l => l.ticketId !== fresh.id && l.workspaceDir === fresh.workspaceDir)
         if (!hasOtherMainLease) {
           const ff = this.workspaces.tryFastForwardLocalOnly(fresh.workspaceDir, tree)
           fastForwardedLocal = ff.merged
+          if (ff.merged && ff.rebased && ff.commit) landedRebasedCommit = ff.commit
           localDeliveryLine = ff.merged
             ? ff.reason
             : `${ff.reason}${ff.hintCommand ? `（可手动执行: ${ff.hintCommand}）` : ''}`
@@ -6160,7 +6167,15 @@ export class Domain {
         missing: [],
         at,
       })
-      return this.commitResult(fresh, currentHandle, report, reportId, finalSummary, mergedEvidence)
+      const completedView = this.commitResult(fresh, currentHandle, report, reportId, finalSummary, mergedEvidence)
+      if (tree && this.workspaces && fastForwardedLocal) {
+        const nextTree = landedRebasedCommit ? { ...tree, landedCommit: landedRebasedCommit } : tree
+        if (landedRebasedCommit) this.store.saveDoc('worktree', fresh.id, nextTree)
+        if (isCanarySessionOrWorkspace(fresh.clientSessionId, fresh.workspaceDir)) {
+          reclaimMergedTicketWorktree({ store: this.store, manager: this.workspaces, row: this.requireTicket(fresh.id), tree: nextTree, nowIso: at, isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b) })
+        }
+      }
+      return completedView
     })
     } finally {
       this.verifyingInFlight.delete(flightKey)
@@ -7063,70 +7078,27 @@ export class Domain {
     return normCandidate === normContainer || normCandidate.startsWith(`${normContainer}${sep}`)
   }
 
+  handbackTrigger(input: { readonly ticketId: string; readonly assignmentId: string; readonly generation: number; readonly triggerRef: string; readonly reason: string }): { readonly queuedForEval: boolean; readonly triggerId: string } {
+    return this.store.atomic(() => {
+      const row = this.requireTicket(input.ticketId)
+      const handle = this.activeHandle(row)
+      if (!handle || handle.assignmentId !== input.assignmentId || handle.generation !== input.generation) throw new Error('仅当前活跃执行代次可退回误投递事件')
+      requiredText(input.triggerRef, 'triggerRef')
+      requiredText(input.reason, 'reason')
+      const rawRef = input.triggerRef.trim()
+      const matchedTrigger = rawRef.startsWith('event:')
+        ? this.coreTicket(row).inputs.find(i => i.kind === 'trigger' && this.store.triggers.get(i.triggerId)?.meta.eventId === rawRef.slice(6))
+        : undefined
+      const resolvedId = rawRef.startsWith('trigger:') ? rawRef.slice(8)
+        : rawRef.startsWith('event:') ? (matchedTrigger?.kind === 'trigger' ? matchedTrigger.triggerId : '') : rawRef
+      if (!resolvedId) throw new Error(`未找到可退回的事件引用: ${rawRef}`)
+      return { queuedForEval: this.engine.handback(row.coreId, resolvedId, input.reason.trim()), triggerId: resolvedId }
+    })
+  }
+
   private maybeAutoReclaimCancelledWorktree(ticketId: string): void {
-    if (!this.workspaces) return
-    const row = this.store.getTicketIndex(ticketId)
-    if (!row || row.status !== 'cancelled') return
-    if (this.activeHandle(row)) return
-    const leases = this.store.listLeases()
-    if (leases.some(lease => lease.ticketId === row.id)) return
-    const tree = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
-    if (!tree) return
-    const occupiedByOtherLease = leases.some(lease => this.isSameOrSubpath(lease.workspaceDir, tree.worktreePath))
-    if (occupiedByOtherLease) {
-      this.store.saveDoc('worktree_cleanup', row.id, {
-        removed: false,
-        preserved: true,
-        dirty: false,
-        reason: 'worktree 仍被其他活动租约占用，已保留现场',
-        worktreePath: tree.worktreePath,
-        repoCommonDir: tree.repoCommonDir,
-        at: this.now(),
-      })
-      return
-    }
-    const occupiedByOtherTicket = this.store.listTicketIndices().some(other => {
-      if (other.id === row.id || TERMINAL_STATUSES.has(other.status)) return false
-      if (this.isSameOrSubpath(other.workspaceDir, tree.worktreePath)) return true
-      const otherTree = this.store.getDoc<AllocatedWorktree>('worktree', other.id)
-      return Boolean(otherTree && this.isSameOrSubpath(otherTree.worktreePath, tree.worktreePath))
-    })
-    if (occupiedByOtherTicket) {
-      this.store.saveDoc('worktree_cleanup', row.id, {
-        removed: false,
-        preserved: true,
-        dirty: false,
-        reason: 'worktree 仍被其他非终态工单引用，已保留现场',
-        worktreePath: tree.worktreePath,
-        repoCommonDir: tree.repoCommonDir,
-        at: this.now(),
-      })
-      return
-    }
-    let result: WorktreeCleanupResult
-    try {
-      result = this.workspaces.reclaimCancelledWorktree({
-        tree,
-        ticketId: row.id,
-        repoCommonDir: row.repoCommonDir,
-        maxGeneration: row.activeGeneration,
-      })
-    } catch (error) {
-      result = {
-        removed: false,
-        preserved: true,
-        dirty: false,
-        reason: `自动回收 worktree 异常，已保留现场: ${error instanceof Error ? error.message : String(error)}`,
-        worktreePath: tree.worktreePath,
-        repoCommonDir: tree.repoCommonDir,
-      }
-    }
-    this.store.atomic(() => {
-      this.store.saveDoc('worktree_cleanup', row.id, { ...result, at: this.now() })
-      if (result.removed) {
-        this.store.deleteDoc('worktree', row.id)
-      }
-    })
+    const row = this.workspaces ? this.store.getTicketIndex(ticketId) : undefined
+    if (this.workspaces && row) reclaimCancelledTicketWorktree({ store: this.store, manager: this.workspaces, row, hasActiveHandle: Boolean(this.activeHandle(row)), isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b), nowIso: this.now() })
   }
 
   private canSafelyAutoRecoverRow(row: TicketIndexRow, handle: WorkerHandleRow | undefined): boolean {
@@ -7813,6 +7785,12 @@ export class Domain {
       case 'ticket': return ticket(id)
       case 'event': return event(id)
       case 'trigger': return trigger(id)
+      case 'router-turn': {
+        const doc = this.store.getDoc<{ envelope?: { kind?: string; surface?: string; clientSessionId?: string; workspace?: string } }>('router_trigger', id)
+        if (!doc?.envelope || doc.envelope.kind !== 'window') return false
+        if (this.normalizeWorkspaceScope(doc.envelope.workspace ?? '') !== scope) return false
+        return !channel || (doc.envelope.surface === channel.surface && (!isNoWorkspace(scope) || doc.envelope.clientSessionId === channel.clientSessionId))
+      }
       case 'assignment': return ticket(this.store.getWorkerHandle(id)?.ticketId)
       case 'report': return ticket(this.getReport(id)?.ticketId)
       case 'report-draft': return ticket(id.toUpperCase())

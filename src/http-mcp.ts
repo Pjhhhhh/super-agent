@@ -10,6 +10,8 @@ import { CodexAppServerAdapter, type CodexApprovalBridgeRequest } from './adapte
 import { AssignmentSupervisor } from './assignment-supervisor.ts'
 import { WorkspaceManager, createWorkspaceLandingGate, type AllocatedWorktree } from './workspace-manager.ts'
 import { ForgeChannel, type DeliverResult, type ForgeStepRecord } from './forge-channel.ts'
+import { clearMissingWorktreeDocs, runForgeDeliveryWithReconcile } from './forge-delivery-runner.ts'
+import { pruneExpiredCompletedWorktrees } from './worktree-lifecycle.ts'
 import { collectCodexResult } from './codex-result.ts'
 import { parseDeliveryProof, type DeliveryProof } from './delivery-ledger.ts'
 import { readCodexRolloutUsage } from './adapters/codex-transcript.ts'
@@ -255,7 +257,7 @@ const ROUTER_TOOLS = [
               modelLocked: { type: 'boolean', description: '是否锁定指定模型禁止降级' },
               account: { type: 'string', description: '可选：指定账号标识用于配额冷却隔离' },
               allowSubagents: { type: 'boolean', description: '可选：仅当用户明确要求子代理或指定子 Agent 协作时设为 true，默认禁止' },
-              isolateWorktree: { type: 'boolean', description: 'Git 写工单 worktree 隔离策略：省略时遇同仓并发占用自动隔离，true 强制隔离，false 禁止自动隔离并在冲突时排队' },
+        isolateWorktree: { type: 'boolean', description: 'Git 写工单始终在独立 git worktree 隔离执行并在主分支干净时自动变基/快进合入；false 仅适用于非 Git 目录' },
               gitDeliveryMode: {
                 type: 'string',
                 enum: ['local_only', 'push_pr', 'auto_merge_authorized'],
@@ -285,6 +287,7 @@ const ROUTER_TOOLS = [
         id: { type: 'string' },
         text: { type: 'string' },
         mode: { type: 'string', enum: ['live_read', 'exclusive_exec', 'write', 'read'] },
+        interrupt: { type: 'boolean', description: '为 false 时排队待当前执行轮结束后无损续跑，不发送 session/cancel 中断在途执行；默认 true' },
         reauthorize: { type: 'boolean', description: '超出原 Mandate 授权时为 true，保留原工单并重新 Eval 新建工单' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
@@ -551,6 +554,19 @@ const WORKER_TOOLS = [
         turnId: { type: 'string' },
         evidence: {},
         tokenUsage: { type: 'object' },
+      },
+    },
+  },
+  {
+    name: 'sa_worker_handback',
+    description: '将误投递给当前工单的订阅直通事件退回 Router 重新评估',
+    annotations: { destructiveHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['triggerRef', 'reason'],
+      properties: {
+        triggerRef: { type: 'string', description: '事件引用（trigger:<id> 或 event:<id>）' },
+        reason: { type: 'string', description: '退回理由' },
       },
     },
   },
@@ -987,148 +1003,16 @@ export class CoordinatorServer {
               || !this.domain.dependenciesCurrent(ctx.ticketId)) throw new Error('验收已过期或原事件已撤回，跳过远端交付')
           return row
         }
-        const resumeFromRemoteEvidence = Boolean(remote && (existingRequested || existingSteps.length > 0))
-        let checked: Awaited<ReturnType<typeof verify>>
-        if (resumeFromRemoteEvidence) {
-          const frozenCommit = existingRequested?.commit ?? existingSteps[0]?.targetCommit
-          const ticketForCheck = current()
-          if (ctx.accessMode !== 'write') return { passed: false, summary: '远端交付需要写入授权' }
-          if (!frozenCommit) return { passed: false, needsReconcile: true, summary: '既有远端交付记录缺少验收提交，请核对', missing: ['缺少验收提交'] }
-          checked = {
-            passed: true,
-            verifiedCommit: frozenCommit,
-            evidence: existingRequested?.verificationEvidence ?? [],
-          }
-          try {
-            const reconciled = await forge.reconcileExistingDelivery({
-              workspaceDir: ctx.workspaceDir,
-              gitDeliveryMode: ctx.gitDeliveryMode,
-              expectedCommit: frozenCommit,
-              ...(existingSteps.length > 0 ? { steps: existingSteps } : {}),
-            })
-            if (reconciled.found && reconciled.result) {
-              this.domain.store.saveDoc('forge_result', deliveryKey, reconciled.result)
-              return { passed: true, verifiedCommit: frozenCommit, summary: reconciled.result.summary, evidence: [...(checked.evidence ?? []), reconciled.result] }
-            }
-            if (reconciled.uncertain !== false) {
-              const reason = reconciled.reason ?? '远端交付状态未确认，需人工核对后决定'
-              return { passed: false, needsReconcile: true, summary: reason, missing: [reason] }
-            }
-            const nextSteps = [...existingSteps]
-            const upsertStep = (rec: ForgeStepRecord) => {
-              const idx = nextSteps.findIndex(s => s.step === rec.step && s.targetCommit === rec.targetCommit)
-              if (idx >= 0) nextSteps[idx] = rec
-              else nextSteps.push(rec)
-              this.domain.store.saveDoc('forge_steps', deliveryKey, nextSteps)
-            }
-            if (reconciled.stage === 'pushed' || reconciled.stage === 'pr_created') {
-              const insp = workspaces.inspectWorkspace(ctx.workspaceDir)
-              upsertStep({
-                step: 'push',
-                status: 'done',
-                repoCommonDir: insp.repoCommonDir,
-                branchName: reconciled.branchName ?? '',
-                baseBranch: reconciled.baseBranch ?? '',
-                targetCommit: frozenCommit,
-                opId: deliveryKey,
-                gitDeliveryMode: ctx.gitDeliveryMode,
-                startedAt: new Date().toISOString(),
-                completedAt: new Date().toISOString(),
-              })
-            }
-            if (reconciled.stage === 'pr_created' && reconciled.prNumber !== undefined) {
-              const insp = workspaces.inspectWorkspace(ctx.workspaceDir)
-              upsertStep({
-                step: 'create_pr',
-                status: 'done',
-                repoCommonDir: insp.repoCommonDir,
-                branchName: reconciled.branchName ?? '',
-                baseBranch: reconciled.baseBranch ?? '',
-                targetCommit: frozenCommit,
-                opId: deliveryKey,
-                gitDeliveryMode: ctx.gitDeliveryMode,
-                prNumber: reconciled.prNumber,
-                ...(reconciled.prUrl ? { prUrl: reconciled.prUrl } : {}),
-                startedAt: new Date().toISOString(),
-                completedAt: new Date().toISOString(),
-              })
-            }
-            const result = await forge.deliver({
-              workspaceDir: ctx.workspaceDir,
-              title: ticketForCheck.title,
-              gitDeliveryMode: ctx.gitDeliveryMode,
-              body: ctx.summary,
-              expectedCommit: frozenCommit,
-              opId: deliveryKey,
-              initialStepState: nextSteps,
-              onStepStart: upsertStep,
-              onStepDone: upsertStep,
-              beforeMutation: () => {
-                current()
-                this.domain.store.saveDoc('forge_requested', deliveryKey, {
-                  commit: frozenCommit,
-                  ticketId: ticketForCheck.id,
-                  verificationEvidence: checked.evidence ?? [],
-                })
-              },
-            })
-            this.domain.store.saveDoc('forge_result', deliveryKey, result)
-            if (!result.pushed || !result.prCreated || !result.prNumber ||
-                (ctx.gitDeliveryMode === 'auto_merge_authorized' && !result.merged)) {
-              return { passed: false, needsReconcile: true, summary: '远端交付结果不完整，请核对', missing: ['远端交付结果不完整'] }
-            }
-            return { passed: true, verifiedCommit: frozenCommit, summary: result.summary, evidence: [...(checked.evidence ?? []), result] }
-          } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error)
-            return { passed: false, needsReconcile: true, summary: msg, missing: [msg] }
-          }
-        }
-        checked = await verify(ctx)
-        if (!checked.passed || !remote) return checked
-        const combinedEvidence = [...ctx.evidence, ...(checked.evidence ?? [])]
-        if (ctx.accessMode !== 'write' || !combinedEvidence.length) return {passed:false,summary:'远端交付需要写入授权和验收证据'}
-        if (!checked.verifiedCommit) return {passed:false,summary:'缺少验收提交'}
-        const ticket = current()
-        try {
-          const nextSteps = [...existingSteps]
-          const upsertStep = (rec: ForgeStepRecord) => {
-            const idx = nextSteps.findIndex(s => s.step === rec.step && s.targetCommit === rec.targetCommit)
-            if (idx >= 0) nextSteps[idx] = rec
-            else nextSteps.push(rec)
-            this.domain.store.saveDoc('forge_steps', deliveryKey, nextSteps)
-          }
-          const result = await forge.deliver({
-            workspaceDir: ctx.workspaceDir,
-            title: ticket.title,
-            gitDeliveryMode: ctx.gitDeliveryMode,
-            body: ctx.summary,
-            expectedCommit: checked.verifiedCommit,
-            opId: deliveryKey,
-            initialStepState: nextSteps,
-            onStepStart: upsertStep,
-            onStepDone: upsertStep,
-            beforeMutation: () => {
-              current()
-              this.domain.store.saveDoc('forge_requested', deliveryKey, {
-                commit: checked.verifiedCommit,
-                ticketId: ticket.id,
-                verificationEvidence: checked.evidence ?? [],
-              })
-            },
-          })
-          this.domain.store.saveDoc('forge_result', deliveryKey, result)
-          if (!result.pushed || !result.prCreated || !result.prNumber ||
-              (ctx.gitDeliveryMode === 'auto_merge_authorized' && !result.merged)) {
-            return { passed: false, needsReconcile: true, summary: '远端交付结果不完整，请核对', missing: ['远端交付结果不完整'] }
-          }
-          return {passed:true, verifiedCommit: checked.verifiedCommit, summary:result.summary, evidence:[...(checked.evidence ?? []), result]}
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error)
-          if (this.domain.store.getDoc('forge_requested', deliveryKey)) {
-            return { passed: false, needsReconcile: true, summary: msg, missing: [msg] }
-          }
-          return { passed: false, summary: msg }
-        }
+        return await runForgeDeliveryWithReconcile({
+          ctx,
+          deliveryKey,
+          remote,
+          store: this.domain.store,
+          forge,
+          inspectRepoCommonDir: dir => workspaces.inspectWorkspace(dir).repoCommonDir,
+          current,
+          verify,
+        })
       },
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
@@ -1151,11 +1035,19 @@ export class CoordinatorServer {
           .map(row => row.id.toUpperCase()),
       )
       try { this.workspaces.pruneDanglingWorktrees(activeIds) } catch {}
-      for (const row of this.domain.store.listTicketIndices()) {
-        if (!['completed', 'cancelled', 'failed'].includes(row.status)) continue
-        const tree = this.domain.store.getDoc<AllocatedWorktree>('worktree', row.id)
-        if (tree && !existsSync(tree.worktreePath)) this.domain.store.deleteDoc('worktree', row.id)
-      }
+      try {
+        pruneExpiredCompletedWorktrees({
+          store: this.domain.store,
+          manager: this.workspaces,
+          retentionMs: this.domain.getArchiveRetentionDays() * 86_400_000,
+          nowMs: Date.now(),
+          nowIso: this.clockFn(),
+        })
+      } catch {}
+      clearMissingWorktreeDocs(
+        this.domain.store,
+        () => this.domain.store.listTicketIndices().filter(row => ['completed', 'cancelled', 'failed'].includes(row.status)),
+      )
     }
     this.domain.store.expireStaleOutbox((settings.outboxRetentionDays ?? 7) * 86_400_000)
     this.domain.store.archiveStaleRouterSessions((settings.routerSessionArchiveDays ?? 7) * 86_400_000)
@@ -1234,6 +1126,13 @@ export class CoordinatorServer {
         if (info.kind === 'control') await this.supervisor.scheduleControls()
         else await this.supervisor.scheduleDispatch()
         this.notifyChange('ticket.controlled', { kind: info.kind, ...(info.ticketId ? { ticketId: info.ticketId } : {}) })
+      },
+      onExternalEventDecision: (eventRefs, decision) => {
+        const at = this.clockFn()
+        for (const ref of eventRefs) {
+          this.domain.store.saveDoc('external_event_decision', ref, { ...decision, at })
+        }
+        this.notifyChange('event.evaluated', { eventRefs, ...decision, at })
       },
       onControlTicket: async req => {
         const existing = this.domain.store.getTicketIndex(req.id)
@@ -3217,7 +3116,7 @@ export class CoordinatorServer {
     }
     const name = typeof params.name === 'string' ? params.name : ''
     const rawArgs = asObj(params.arguments)
-    const enforcedArgs = applyTurnEnvelopeToToolArgs(boundTurn.envelope, name, rawArgs, boundTurn.text)
+    const enforcedArgs = applyTurnEnvelopeToToolArgs(boundTurn.envelope, name, rawArgs, boundTurn.text, boundTurn.triggerIds.at(-1))
     const session = this.buildResidentRouterSession(boundTurn.envelope)
     const res = await this.executeRouterTool(session, { ...params, name, arguments: enforcedArgs }, req)
     this.residentRouter.recordAppliedToolOp(name, enforcedArgs, res, boundTurn)
@@ -3225,7 +3124,7 @@ export class CoordinatorServer {
   }
 
   private async invokeToolForResidentRouter(name: string, args: Record<string, unknown>, envelope: TurnEnvelope) {
-    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, args, this.residentRouter.getActiveTurnText())
+    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, args, this.residentRouter.getActiveTurnText(), this.residentRouter.getActiveTurnBinding()?.triggerIds.at(-1))
     const session = this.buildResidentRouterSession(envelope)
     return await this.executeRouterTool(session, { name, arguments: enforcedArgs })
   }
@@ -4203,6 +4102,7 @@ export class CoordinatorServer {
         id,
         text,
         ...(mode !== undefined ? { mode } : {}),
+        ...(typeof args.interrupt === 'boolean' ? { interrupt: args.interrupt } : {}),
       })
       const dispatch = await this.supervisor.scheduleDispatch()
       const ticket = this.domain.get(followed.id) ?? followed
@@ -4897,6 +4797,19 @@ export class CoordinatorServer {
         }
         const compactView = compactTicketForRouter(view)
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(compactView) }], structuredContent: compactView }))
+        return
+      }
+
+      if (toolName === 'sa_worker_handback') {
+        const resPayload = this.domain.handbackTrigger({
+          ticketId: tokenRecord.ticketId,
+          assignmentId: tokenRecord.assignmentId,
+          generation: tokenRecord.generation,
+          triggerRef: String(args.triggerRef ?? ''),
+          reason: String(args.reason ?? ''),
+        })
+        this.notifyChange('worker.handback', { ticketId: tokenRecord.ticketId, ...resPayload })
+        sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(resPayload) }], structuredContent: resPayload }))
         return
       }
 
