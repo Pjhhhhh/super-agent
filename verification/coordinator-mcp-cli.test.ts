@@ -501,10 +501,47 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
     assert.ok(plistBody.includes('<key>PATH</key>'))
     assert.ok(plistBody.includes('<key>HOME</key>'))
 
+    const { stdout: uninstallOut } = await execFile(cliBin, [
+      'install-launchd',
+      '--uninstall',
+      '--plist-dir',
+      plistDir,
+      '--no-load',
+    ], { encoding: 'utf8' })
+    const uninstallJson = JSON.parse(uninstallOut) as {
+      daemonPlistPath: string
+      watchdogPlistPath: string
+      unloaded: boolean
+      removed: string[]
+    }
+    assert.equal(uninstallJson.unloaded, false)
+    assert.deepEqual(uninstallJson.removed, [installJson.daemonPlistPath, installJson.watchdogPlistPath])
+    assert.equal(existsSync(installJson.daemonPlistPath), false)
+    assert.equal(existsSync(installJson.watchdogPlistPath), false)
+
+    const { stdout: uninstallAgainOut } = await execFile(cliBin, [
+      'install-launchd',
+      '--uninstall',
+      '--plist-dir',
+      plistDir,
+      '--no-load',
+    ], { encoding: 'utf8' })
+    const uninstallAgainJson = JSON.parse(uninstallAgainOut) as { removed: string[] }
+    assert.deepEqual(uninstallAgainJson.removed, [])
+
     const symlinkBin = join(dir, 'super-agent')
     symlinkSync(cliBin, symlinkBin)
     const { stdout: symlinkHelpOut } = await execFile(symlinkBin, ['--help'], { cwd: dir, encoding: 'utf8' })
     assert.ok(symlinkHelpOut.includes('用法: super-agent'))
+    assert.ok(symlinkHelpOut.includes('spawn-subtask'))
+    assert.ok(symlinkHelpOut.includes('policy [status] | set'))
+    assert.ok(symlinkHelpOut.includes('install-launchd [--uninstall]'))
+    assert.ok(symlinkHelpOut.includes('--include-archived'))
+    assert.ok(symlinkHelpOut.includes('--once-approval'))
+    assert.ok(symlinkHelpOut.includes('--explain'))
+    assert.equal(symlinkHelpOut.includes('--reset'), false)
+
+    await assert.rejects(() => execFile(cliBin, ['on', '--reset', '--home', homeDir], { encoding: 'utf8' }))
 
     const paths = resolvePaths({ homeDir })
     loadOrCreateAuthToken(paths.authTokenPath)

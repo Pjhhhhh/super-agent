@@ -401,12 +401,10 @@ super-agent cancel T-01 \
    super-agent install-hooks --uninstall
    ```
 
-3. 停用并移除两份 `launchd` 服务定义：
+3. 停用并移除两份 `launchd` 服务定义（自动执行 `launchctl bootout` 并删除对应 plist）：
 
    ```sh
-   launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/io.super-agent.coordinator.plist
-   launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/io.super-agent.watchdog.plist
-   rm -f ~/Library/LaunchAgents/io.super-agent.coordinator.plist ~/Library/LaunchAgents/io.super-agent.watchdog.plist
+   super-agent install-launchd --uninstall
    ```
 
 4. 按需删除宿主 MCP 配置中的 `super-agent` 条目，并在确认不再需要历史账本、备份与配置后清理数据目录与全局命令链接：
