@@ -61,7 +61,7 @@ let teardown = null
 try {
   if (isolated) {
     mkdirSync(evidenceDir, { recursive: true })
-    stateFile = join(evidenceDir, 'state-release-canary.json')
+    stateFile = join(evidenceDir, `state-release-canary-${surface}-${process.pid}.json`)
     const launched = runControl([
       'launch',
       '--state-file', stateFile,

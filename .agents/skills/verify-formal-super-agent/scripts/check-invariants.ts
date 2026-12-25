@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DEFAULT_HOST_ROUTING_SETTINGS } from '../../../../src/contracts.ts'
@@ -10,7 +10,7 @@ import { CoordinatorServer } from '../../../../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from '../../../../verification/in-memory-adapter.ts'
 import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof } from '../../../../src/model-proof.ts'
 import { ensurePaths, resolvePaths } from '../../../../src/paths.ts'
-import { buildResidentRouterPrompt } from '../../../../src/resident-router.ts'
+import { DEFAULT_SOFT_TIMEOUT_MS, buildResidentRouterPrompt } from '../../../../src/resident-router.ts'
 import { getTicketMeta } from '../../../../src/subtasks.ts'
 import { classifyApprovalOptionIntent } from '../../../../src/workspace-guard.ts'
 import { WorkspaceManager } from '../../../../src/workspace-manager.ts'
@@ -388,8 +388,83 @@ async function checkGenerationBoundaryInvariant(): Promise<number> {
   return cases
 }
 
+async function checkTimeoutMarginAndConcurrentLandingInvariant(): Promise<number> {
+  const hookSource = readFileSync(resolve(import.meta.dirname, '../../../../src/hooks/auto-route-hook.ts'), 'utf8')
+  const hookMatch = /HOOK_ROUTER_TURN_TIMEOUT_MS\s*=\s*([\d_]+)/.exec(hookSource)
+  if (!hookMatch) {
+    throw new Error('Invariant 5 violated: missing HOOK_ROUTER_TURN_TIMEOUT_MS constant')
+  }
+  const hookTimeoutMs = Number(hookMatch[1]!.replaceAll('_', ''))
+  if (hookTimeoutMs - DEFAULT_SOFT_TIMEOUT_MS < 10_000) {
+    throw new Error(`Invariant 5 violated: hook(${hookTimeoutMs}) - routerSoft(${DEFAULT_SOFT_TIMEOUT_MS}) < 10000ms`)
+  }
+  if (30_000 - hookTimeoutMs < 5_000) {
+    throw new Error(`Invariant 5 violated: hostHook(30000) - hook(${hookTimeoutMs}) < 5000ms`)
+  }
+
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-land-')))
+  const repoDir = join(dir, 'repo')
+  mkdirSync(repoDir, { recursive: true })
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' })
+  git(repoDir, 'init', '-b', 'main')
+  git(repoDir, 'config', 'user.email', 't@local')
+  git(repoDir, 'config', 'user.name', 't')
+  writeFileSync(join(repoDir, 'shared.txt'), 'base\n')
+  git(repoDir, 'add', 'shared.txt')
+  git(repoDir, 'commit', '-m', 'base')
+  const paths = resolvePaths({ homeDir: join(dir, 'sa') })
+  const wm = new WorkspaceManager({ paths })
+  let cases = 1
+  try {
+    const wt1 = wm.allocateWorktree(repoDir, { ticketId: 'T-501', generation: 1 })
+    const wt2 = wm.allocateWorktree(repoDir, { ticketId: 'T-502', generation: 1 })
+    writeFileSync(join(wt1.worktreePath, 'a.txt'), 'a\n')
+    git(wt1.worktreePath, 'add', 'a.txt')
+    git(wt1.worktreePath, 'commit', '-m', 'add a')
+    writeFileSync(join(wt2.worktreePath, 'b.txt'), 'b\n')
+    git(wt2.worktreePath, 'add', 'b.txt')
+    git(wt2.worktreePath, 'commit', '-m', 'add b')
+    const r1 = wm.tryFastForwardLocalOnly(repoDir, wt1)
+    const r2 = wm.tryFastForwardLocalOnly(repoDir, wt2)
+    if (!r1.merged || !r2.merged || !r2.rebased || !existsSync(join(repoDir, 'a.txt')) || !existsSync(join(repoDir, 'b.txt'))) {
+      throw new Error(`Invariant 5 violated: disjoint concurrent landing failed r1=${JSON.stringify(r1)} r2=${JSON.stringify(r2)}`)
+    }
+    cases += 1
+
+    const wtC1 = wm.allocateWorktree(repoDir, { ticketId: 'T-503', generation: 1 })
+    const wtC2 = wm.allocateWorktree(repoDir, { ticketId: 'T-504', generation: 1 })
+    writeFileSync(join(wtC1.worktreePath, 'shared.txt'), 'from-1\n')
+    git(wtC1.worktreePath, 'add', 'shared.txt')
+    git(wtC1.worktreePath, 'commit', '-m', 'conflict 1')
+    writeFileSync(join(wtC2.worktreePath, 'shared.txt'), 'from-2\n')
+    git(wtC2.worktreePath, 'add', 'shared.txt')
+    git(wtC2.worktreePath, 'commit', '-m', 'conflict 2')
+    const rc1 = wm.tryFastForwardLocalOnly(repoDir, wtC1)
+    const rc2 = wm.tryFastForwardLocalOnly(repoDir, wtC2)
+    if (!rc1.merged || rc2.merged || !rc2.conflict || wm.inspectWorktreeStatus(wtC2.worktreePath).dirty) {
+      throw new Error(`Invariant 5 violated: conflict rebase cleanup failed rc1=${JSON.stringify(rc1)} rc2=${JSON.stringify(rc2)}`)
+    }
+    cases += 1
+
+    const wtD = wm.allocateWorktree(repoDir, { ticketId: 'T-505', generation: 1 })
+    writeFileSync(join(wtD.worktreePath, 'd.txt'), 'd\n')
+    git(wtD.worktreePath, 'add', 'd.txt')
+    git(wtD.worktreePath, 'commit', '-m', 'dirty-test')
+    writeFileSync(join(repoDir, 'untracked.txt'), 'keep\n')
+    const rd = wm.tryFastForwardLocalOnly(repoDir, wtD)
+    if (rd.merged || !existsSync(join(repoDir, 'untracked.txt'))) {
+      throw new Error(`Invariant 5 violated: dirty main checkout was mutated rd=${JSON.stringify(rd)}`)
+    }
+    cases += 1
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
 const c1 = checkSubmodelLockInvariant()
 const c2 = await checkWriteLeaseQuiescenceInvariant()
 const c3 = await checkApprovalAndTakeoverFastPathInvariant()
 const c4 = await checkGenerationBoundaryInvariant()
-process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4 } })}\n`)
+const c5 = await checkTimeoutMarginAndConcurrentLandingInvariant()
+process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5 } })}\n`)

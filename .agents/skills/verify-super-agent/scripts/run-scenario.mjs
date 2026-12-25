@@ -310,10 +310,8 @@ async function runLiveSurfacePair(state, stateFile, surface) {
   const readHandle = queryDbJson(dbPath, `SELECT assignment_id, generation, host_session_id, workspace_dir FROM sa_worker_handle WHERE ticket_id='${readId}' ORDER BY generation DESC LIMIT 1`)[0] ?? null
   const writeHandle = queryDbJson(dbPath, `SELECT assignment_id, generation, host_session_id, workspace_dir FROM sa_worker_handle WHERE ticket_id='${writeId}' ORDER BY generation DESC LIMIT 1`)[0] ?? null
   const mainStatus = execFileSync('git', ['-C', state.repoDir, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
-  const writeArtifactPath = writeHandle?.workspace_dir ? join(writeHandle.workspace_dir, writeFileName) : null
-  const worktreeArtifactOk = Boolean(writeArtifactPath && existsSync(writeArtifactPath) && readFileSync(writeArtifactPath, 'utf8').trim().length > 0 && !existsSync(join(state.repoDir, writeFileName)))
   let landedArtifactOk = false
-  if (!worktreeArtifactOk && mainStatus === '') {
+  if (mainStatus === '' && existsSync(join(state.repoDir, writeFileName))) {
     try {
       const commitCount = Number(execFileSync('git', ['-C', state.repoDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim())
       if (commitCount > 1) {
@@ -322,7 +320,7 @@ async function runLiveSurfacePair(state, stateFile, surface) {
       }
     } catch {}
   }
-  const writeArtifactOk = worktreeArtifactOk || landedArtifactOk
+  const writeArtifactOk = landedArtifactOk
   const writeIsolated = Boolean(writeHandle?.workspace_dir && writeHandle.workspace_dir !== state.repoDir && writeHandle.workspace_dir.includes('/worktrees/'))
 
   const readTranscript = !readHandle
@@ -358,7 +356,10 @@ async function runLiveSurfacePair(state, stateFile, surface) {
   const receiptHygieneOk = !/\/worktrees\/[0-9a-f]{8}\//i.test(inboxText) && !/\bT-\d+\b/i.test(inboxText)
   const transcriptOk = (readTranscript?.ptyErrors ?? 0) === 0
     && (writeTranscript?.ptyErrors ?? 0) === 0
-    && (surface !== 'agy-cli' || !readTranscript?.found || readTranscript.shellExecuted)
+    && readTranscript?.found === true
+    && readTranscript.shellExecuted === true
+    && writeTranscript?.found === true
+    && writeTranscript.shellExecuted === true
     && codexSummaryOk
   const ok = readTicket?.status === 'completed'
     && writeTicket?.status === 'completed'
@@ -508,6 +509,139 @@ async function scenario06(evidenceDir) {
   }
 }
 
+async function scenario07(evidenceDir, liveHosts, settingsFile) {
+  const settingsOpt = settingsFile ? ['--settings-file', settingsFile] : ['--settings-mode', 'single-model']
+  return withIsolatedDaemon(evidenceDir, '07', ['--policy', 'auto-route', ...settingsOpt], async (state, stateFile) => {
+    const initialCommitCount = Number(execFileSync('git', ['-C', state.repoDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim())
+    const session = `auto-route-verify-${Date.now()}`
+    let hookIntercepted = false
+    let concurrentLandedOk = false
+    let bothFilesExist = false
+    let finalCommitCount = initialCommitCount
+    let mainClean = false
+    let detail = {}
+
+    if (liveHosts) {
+      const hookRes = runControl([
+        'hook', '--state-file', stateFile, '--host', 'agy', '--event', 'PreInvocation',
+        '--payload', JSON.stringify({
+          conversationId: session,
+          invocationNum: 0,
+          workspacePaths: [state.repoDir],
+          lastUserInput: '请调用 sa_submit 在同一次提交的 tasks 数组中拆分为 2 个独立并行 write 工单（gitDeliveryMode 均为 local_only）：第 1 个工单创建 CONCURRENT_A.md（内容为 A-ok）并执行 git add CONCURRENT_A.md && git commit -m "chore: add CONCURRENT_A"；第 2 个工单创建 CONCURRENT_B.md（内容为 B-ok）并执行 git add CONCURRENT_B.md && git commit -m "chore: add CONCURRENT_B"。严禁合并为单个工单，严禁修改其他文件，严禁 git push。',
+          appDataDir: 'antigravity-cli',
+        }),
+      ], { timeoutMs: 35_000 })
+      const hookJson = (() => { try { return JSON.parse(hookRes.json?.stdout ?? '{}') } catch { return {} } })()
+      hookIntercepted = hookJson.terminationBehavior === 'terminate'
+
+      const deadline = Date.now() + 240_000
+      let tickets = []
+      while (Date.now() < deadline) {
+        const st = runControl([
+          'mcp', '--state-file', stateFile, '--tool', 'sa_status',
+          '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+          '--args', JSON.stringify({ workspace: state.repoDir, surface: 'agy-cli', includeArchived: true }),
+        ], { timeoutMs: 15_000 })
+        tickets = st.json?.structuredContent?.tickets ?? []
+        if (tickets.length >= 2 && tickets.every(t => ['completed', 'failed', 'cancelled', 'paused', 'needs_reconcile'].includes(t.status))) {
+          break
+        }
+        await new Promise(r => setTimeout(r, 2_000))
+      }
+      bothFilesExist = existsSync(join(state.repoDir, 'CONCURRENT_A.md')) && existsSync(join(state.repoDir, 'CONCURRENT_B.md'))
+      finalCommitCount = Number(execFileSync('git', ['-C', state.repoDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim())
+      mainClean = execFileSync('git', ['-C', state.repoDir, 'status', '--porcelain'], { encoding: 'utf8' }).trim() === ''
+      const followHookRes = runControl([
+        'hook', '--state-file', stateFile, '--host', 'agy', '--event', 'PreInvocation',
+        '--payload', JSON.stringify({
+          conversationId: session,
+          invocationNum: 0,
+          workspacePaths: [state.repoDir],
+          lastUserInput: '请简短确认刚才两个并行文件任务的完成状态，不要新建工单。',
+          appDataDir: 'antigravity-cli',
+        }),
+      ], { timeoutMs: 35_000 })
+      const dbPath = join(state.homeDir, 'state.sqlite')
+      const pendingOutbox = queryDbJson(dbPath, `SELECT id, kind, ticket_id, substr(text, 1, 80) AS preview FROM sa_outbox WHERE status='pending' AND channel_thread='${session}'`)
+      const outboxDrainedOk = pendingOutbox.length === 0
+      concurrentLandedOk = tickets.length >= 2 && tickets.every(t => t.status === 'completed') && bothFilesExist && finalCommitCount >= initialCommitCount + 2 && mainClean && outboxDrainedOk
+      detail = {
+        mode: 'live-hosts',
+        ticketCount: tickets.length,
+        statuses: tickets.map(t => ({ id: t.id, status: t.status })),
+        hookExitCode: hookRes.json?.exitCode ?? null,
+        followHookExitCode: followHookRes.json?.exitCode ?? null,
+        followHookStdout: followHookRes.json?.stdout ?? null,
+        pendingOutboxCount: pendingOutbox.length,
+        pendingOutbox,
+        outboxDrainedOk,
+      }
+    } else {
+      const script = `
+        import { execFileSync } from 'node:child_process';
+        import { writeFileSync } from 'node:fs';
+        import { join } from 'node:path';
+        import { WorkspaceManager } from './src/workspace-manager.ts';
+        import { resolvePaths } from './src/paths.ts';
+        const repoDir = ${JSON.stringify(state.repoDir)};
+        const paths = resolvePaths({ homeDir: ${JSON.stringify(state.homeDir)} });
+        const wm = new WorkspaceManager({ paths });
+        const wtA = wm.allocateWorktree(repoDir, { ticketId: 'T-701', generation: 1, title: 'concurrent-a' });
+        const wtB = wm.allocateWorktree(repoDir, { ticketId: 'T-702', generation: 1, title: 'concurrent-b' });
+        const commitFile = (dir, name, content) => {
+          writeFileSync(join(dir, name), content, 'utf8');
+          execFileSync('git', ['-C', dir, 'add', name], { stdio: 'pipe' });
+          execFileSync('git', ['-C', dir, '-c', 'user.email=v@e.invalid', '-c', 'user.name=V', 'commit', '-m', 'chore: ' + name], { stdio: 'pipe' });
+        };
+        commitFile(wtA.worktreePath, 'CONCURRENT_A.md', 'A-ok\\n');
+        commitFile(wtB.worktreePath, 'CONCURRENT_B.md', 'B-ok\\n');
+        const rA = wm.tryFastForwardLocalOnly(repoDir, wtA);
+        const rB = wm.tryFastForwardLocalOnly(repoDir, wtB);
+        console.log(JSON.stringify({ rA, rB }));
+      `
+      const sim = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        timeout: 30_000,
+      })
+      const parsed = sim.status === 0 ? JSON.parse(sim.stdout.trim()) : { error: sim.stderr || sim.stdout }
+      const hookRes = runControl([
+        'hook', '--state-file', stateFile, '--host', 'agy', '--event', 'PreInvocation',
+        '--payload', JSON.stringify({
+          conversationId: session,
+          invocationNum: 0,
+          workspacePaths: [state.repoDir],
+          lastUserInput: '/sa status',
+          appDataDir: 'antigravity-cli',
+        }),
+      ], { timeoutMs: 15_000 })
+      const hookJson = (() => { try { return JSON.parse(hookRes.json?.stdout ?? '{}') } catch { return {} } })()
+      hookIntercepted = hookJson.terminationBehavior === 'terminate'
+      bothFilesExist = existsSync(join(state.repoDir, 'CONCURRENT_A.md')) && existsSync(join(state.repoDir, 'CONCURRENT_B.md'))
+      finalCommitCount = Number(execFileSync('git', ['-C', state.repoDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim())
+      mainClean = execFileSync('git', ['-C', state.repoDir, 'status', '--porcelain'], { encoding: 'utf8' }).trim() === ''
+      concurrentLandedOk = Boolean(parsed.rA?.merged && parsed.rB?.merged && parsed.rB?.rebased && bothFilesExist && finalCommitCount >= initialCommitCount + 2 && mainClean)
+      detail = { mode: 'offline-git-and-hook', sim: parsed }
+    }
+
+    const ok = hookIntercepted && concurrentLandedOk
+    const result = {
+      id: '07-auto-route-concurrent-write-and-continuity',
+      ok,
+      hookIntercepted,
+      concurrentLandedOk,
+      bothFilesExist,
+      initialCommitCount,
+      finalCommitCount,
+      mainRepoClean: mainClean,
+      detail,
+    }
+    saveEvidence(evidenceDir, '07-auto-route-concurrent-write-and-continuity.json', result)
+    return result
+  })
+}
+
 const { scenario, liveHosts, settingsFile, evidenceDir } = parseArgs(process.argv.slice(2))
 mkdirSync(evidenceDir, { recursive: true })
 const runners = {
@@ -517,6 +651,7 @@ const runners = {
   '04': () => scenario04(evidenceDir, liveHosts, settingsFile),
   '05': () => scenario05(evidenceDir),
   '06': () => scenario06(evidenceDir),
+  '07': () => scenario07(evidenceDir, liveHosts, settingsFile),
 }
 const keys = scenario === 'all' ? Object.keys(runners) : [scenario]
 const results = []
