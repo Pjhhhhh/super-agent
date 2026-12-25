@@ -92,6 +92,8 @@ function initGitRepo(repoDir) {
   mkdirSync(repoDir, { recursive: true })
   const git = (...args) => execFileSync('git', ['-C', repoDir, ...args], { stdio: 'pipe' })
   git('init', '-b', 'main')
+  git('config', 'user.email', 'verify@example.invalid')
+  git('config', 'user.name', 'Verify')
   writeFileSync(join(repoDir, 'CANARY.txt'), 'canary-ok\n', 'utf8')
   writeFileSync(join(repoDir, 'README.md'), '# Super Agent Verify Repo\n', 'utf8')
   git('add', 'CANARY.txt', 'README.md')

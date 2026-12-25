@@ -10,3 +10,4 @@ User-POV verification map for Super Agent. Each document maps 1:1 to a runnable 
 | [04-live-worker-e2e-agy-and-codex.md](04-live-worker-e2e-agy-and-codex.md) | `04` | Real `agy-cli` & `codex-cli` read/write Workers, worktree isolation, transcript PTY check, inbox | `--scenario 04 --live-hosts` |
 | [05-panel-outbox-and-budget-guardrails.md](05-panel-outbox-and-budget-guardrails.md) | `05` | MCP `sa_open_panel` HTML tabs (`总览`/`Router`/`Worker`/`回执`), `watchdog --once`, `report` | `--scenario 05` |
 | [06-deploy-rollback-canary-and-report.md](06-deploy-rollback-canary-and-report.md) | `06` | `deployRelease`/`rollbackRelease` hook sync, auto-rollback on canary failure, canary report filter | `--scenario 06` |
+| [07-auto-route-concurrent-write-and-continuity.md](07-auto-route-concurrent-write-and-continuity.md) | `07` | `auto-route` Hook interception + 2 concurrent `local_only` write rebase-landing into main checkout | `--scenario 07 [--live-hosts]` |

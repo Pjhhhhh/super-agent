@@ -3,9 +3,9 @@
 ## Sub-features
 - Real `agy-cli` and `codex-cli` Worker execution through the real MCP `sa_submit` -> `sa_status` -> `super-agent inbox --once` flow inside an isolated daemon.
 - Read-only Shell task (`mode: 'live_read'`) executing `cat CANARY.txt && git rev-parse --short HEAD`.
-- Isolated write task (`mode: 'write'`, `gitDeliveryMode: 'local_only'`) creating `CANARY_WRITE.txt` inside a `/worktrees/` directory and verifying it via Shell.
-- Main repo cleanliness check (`git status --porcelain` is empty and `CANARY_WRITE.txt` does not exist in main repo).
-- Transcript health inspection for `agy-cli` (`agy-gemini-workers/<safeId>-g<gen>/antigravity-cli/brain`): `ptyErrors === 0` and shell tool execution confirmed.
+- Isolated write task (`mode: 'write'`, `gitDeliveryMode: 'local_only'`) creating `CANARY_WRITE.txt` inside a `/worktrees/` directory, verifying it via Shell, and automatically fast-forwarding/rebasing it into the clean main checkout (`repoDir`).
+- Main repo cleanliness and landed artifact check (`git status --porcelain` is empty, `CANARY_WRITE*.txt` exists on disk in `repoDir`, and `git show HEAD:<file>` is non-empty).
+- Transcript health inspection for **both** `agy-cli` and `codex-cli` (`ptyErrors === 0` and `found === true && shellExecuted === true` required on both read and write Workers).
 - Outbox delivery check via `super-agent inbox --once` and SQLite `sa_outbox` pending count.
 
 ## How to get to it (user POV)

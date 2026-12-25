@@ -5,7 +5,7 @@ description: "Verify Super Agent end-to-end from a real user perspective using a
 
 # Verify Super Agent
 
-End-to-end, user-POV verification for Super Agent (`/Users/pjh/code/super-agent`). Replaces mocked internal state calls with a clean isolated daemon controller (`scripts/control-super-agent.mjs`) and scenario runner (`scripts/run-scenario.mjs`) covering 6 real-world flows — including real `agy-cli` and `codex-cli` Workers executing Shell commands in isolated git worktrees.
+End-to-end, user-POV verification for Super Agent (`/Users/pjh/code/super-agent`). Replaces mocked internal state calls with a clean isolated daemon controller (`scripts/control-super-agent.mjs`) and scenario runner (`scripts/run-scenario.mjs`) covering 7 real-world flows — including real `agy-cli` and `codex-cli` Workers executing Shell commands in isolated git worktrees.
 
 ## Launch
 
@@ -44,7 +44,7 @@ Checks:
 
 ## Drive
 
-Run all 6 scenarios (add `--live-hosts` to execute real `agy-cli` and `codex-cli` Workers):
+Run all 7 scenarios (add `--live-hosts` to execute real `agy-cli` and `codex-cli` Workers):
 
 ```bash
 node .agents/skills/verify-super-agent/scripts/run-scenario.mjs \
@@ -53,13 +53,14 @@ node .agents/skills/verify-super-agent/scripts/run-scenario.mjs \
   --evidence-dir .gemini/tmp/verify-evidence
 ```
 
-Individual scenarios (`--scenario 01`..`06`) map 1:1 to [features/README.md](features/README.md):
+Individual scenarios (`--scenario 01`..`07`) map 1:1 to [features/README.md](features/README.md):
 1. `01-daemon-cli-and-doctor`
 2. `02-auto-route-hooks-and-takeover`
 3. `03-seatbelt-pty-and-worktree-isolation`
 4. `04-live-worker-e2e-agy-and-codex`
 5. `05-panel-outbox-and-budget-guardrails`
 6. `06-deploy-rollback-canary-and-report`
+7. `07-auto-route-concurrent-write-and-continuity`
 
 Isolated release canary check (uses an ephemeral isolated daemon by default; pass `--home <dir>` or `--production` only when explicitly authorized):
 
@@ -78,6 +79,7 @@ All verification artifacts are written under `.gemini/tmp/verify-evidence/`:
 - `04-live-hosts.json`
 - `05-panel-outbox-and-budget-guardrails.json` and `panel-snapshot.html`
 - `06-deploy-rollback-canary-and-report.json`
+- `07-auto-route-concurrent-write-and-continuity.json`
 - `prod-doctor-readonly.json` (read-only snapshot)
 
 Proof standards:
@@ -96,6 +98,6 @@ Proof standards:
 ## Helpers
 
 - `scripts/control-super-agent.mjs`: Isolated daemon controller (`launch`, `doctor`, `cli`, `hook`, `mcp`, `panel`, `seatbelt-probe`, `teardown`).
-- `scripts/run-scenario.mjs`: Orchestrates scenarios `01`–`06` or `all` with `--live-hosts` and `--evidence-dir`.
+- `scripts/run-scenario.mjs`: Orchestrates scenarios `01`–`07` or `all` with `--live-hosts` and `--evidence-dir`.
 - `scripts/doctor.mjs`: Read-only health check wrapping `control-super-agent.mjs doctor`.
 - `scripts/verify-release-canary.mjs`: Runs `doctor` + strict `canary` + `report` (isolated by default unless `--home` or `--production` is passed).
