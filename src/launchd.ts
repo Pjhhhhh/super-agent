@@ -1,6 +1,6 @@
 /** @author Pjh */
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import type { SuperAgentPaths } from './paths.ts'
@@ -20,6 +20,18 @@ export interface LaunchdInstallResult {
   readonly daemonPlistPath: string
   readonly watchdogPlistPath: string
   readonly loaded: boolean
+}
+
+export interface LaunchdUninstallOptions {
+  readonly plistDir?: string
+  readonly unload?: boolean
+}
+
+export interface LaunchdUninstallResult {
+  readonly daemonPlistPath: string
+  readonly watchdogPlistPath: string
+  readonly unloaded: boolean
+  readonly removed: readonly string[]
 }
 
 function escapeXml(value: string): string {
@@ -191,4 +203,30 @@ export function installLaunchdAgents(options: LaunchdInstallOptions): LaunchdIns
     }
   }
   return { daemonPlistPath, watchdogPlistPath, loaded: shouldLoad }
+}
+
+export function uninstallLaunchdAgents(options: LaunchdUninstallOptions = {}): LaunchdUninstallResult {
+  const plistDir = options.plistDir ?? join(homedir(), 'Library', 'LaunchAgents')
+  const daemonPlistPath = join(plistDir, 'io.super-agent.coordinator.plist')
+  const watchdogPlistPath = join(plistDir, 'io.super-agent.watchdog.plist')
+  const plists = [daemonPlistPath, watchdogPlistPath]
+
+  const shouldUnload = options.unload !== false && process.platform === 'darwin'
+  if (shouldUnload) {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 0
+    for (const plist of plists) {
+      try {
+        execFileSync('launchctl', ['bootout', `gui/${uid}`, plist], { stdio: 'ignore' })
+      } catch {}
+    }
+  }
+
+  const removed: string[] = []
+  for (const plist of plists) {
+    if (existsSync(plist)) {
+      unlinkSync(plist)
+      removed.push(plist)
+    }
+  }
+  return { daemonPlistPath, watchdogPlistPath, unloaded: shouldUnload, removed }
 }

@@ -36,7 +36,7 @@ import { Domain } from './domain.ts'
 import { createConsistencyBackup, inspectExistingSqliteStartupSha, listBackups } from './backup.ts'
 import { installHostHooks } from './hooks-config.ts'
 import { CoordinatorServer } from './http-mcp.ts'
-import { installLaunchdAgents } from './launchd.ts'
+import { installLaunchdAgents, uninstallLaunchdAgents } from './launchd.ts'
 import { deployRelease, rollbackRelease } from './deploy.ts'
 import { formatReportText, generateLedgerReport } from './report.ts'
 import { drainCanaryOutboxViaInbox, inspectDoctorDiagnostics, runCanarySuite } from './canary.ts'
@@ -100,7 +100,6 @@ const BOOLEAN_FLAGS = new Set([
   '--policy-history',
   '--dry-run',
   '--uninstall',
-  '--reset',
   '--bot',
   '--context',
   '--cross-system',
@@ -675,31 +674,32 @@ function usage(): string {
     '  agy [--workspace D | --no-workspace] [--session ID] [--home D]  交互式 AGY CLI 薄包装器，空闲时实时回投后台回执',
     '  codex [--workspace D | --no-workspace] [--session ID] [--home D] [--codex-home D]  交互式 Codex CLI 薄包装器，空闲时实时回投后台回执',
     '  takeover <ticketId|sessionId> [--dry-run] [--home D]  本机接管 AGY/Codex 隔离会话',
-  '  takeover T-01 --surface S --session S --workspace D --revision N  仅转交前台与未确认回执',
+  '  takeover T-01 --surface S --session ID [--workspace D] [--revision N] [--scope ticket|project|pool] [--tickets T1,T2] [--source-pool P] [--cross-system] [--new-model M] [--new-effort E] [--allow-all-workspaces]  转交前台归属或跨池迁移',
     '  event --input <JSON文件或->  提交一条本机来源记录',
     '  daemon [--port P]               启动常驻 Coordinator 守护进程',
-    '  deploy [--ref REF] [--releases-dir D] [--home D] [--no-load] [--skip-checks] [--skip-install] [--canary] [--rollback-release | rollback]  发布到独立目录并支持失败自动回滚',
+    '  deploy [--ref REF] [--releases-dir D] [--plist-dir D] [--home D] [--no-load] [--sync-hooks|--no-sync-hooks] [--skip-checks] [--skip-install] [--canary|--no-canary] [--rollback-release | rollback]  发布到独立目录并支持失败自动回滚',
     '  doctor [--home D]               只读诊断守护进程、发布目录、launchd 与宿主版本兼容性',
-    '  report [--since 24h|7d|all] [--surface S] [--format json|text] [--home D]  只读统计正式账本真实指标',
+    '  report [--since 24h|7d|all] [--surface S] [--format json|text] [--include-canary] [--home D]  只读统计正式账本真实指标',
     '  canary [--surface S] [--home D] [--timeout-ms N]  在隔离沙箱跑 3 单金丝雀验收',
-    '  install-launchd                 生成（或注册）launchd 用户级 plist',
+    '  install-launchd [--uninstall] [--no-load] [--plist-dir D] [--home D]  安装或卸载 launchd 用户级常驻服务 plist',
     '  install-hooks [--uninstall] [--dry-run] [--home D] [--agy-hooks P] [--codex-hooks P]  安装或卸载三端自动路由 Hook',
     '  backup [--reason R] [--list] [--home D]  主动创建或列出一致性备份（在线走 Coordinator，离线本地执行）',
-    '  on [--surface S] [--reset]      开启默认或指定端自动路由（新发话进入只读 Router；Coordinator 常驻不变）',
-    '  off [--surface S] [--reset]     切回默认或指定端原生直通（离线可用；在途工单不受影响）',
-    '  policy [status]                 查看当前 Auto-Route Policy 与三端解析生效态',
+    '  on [--surface S]                开启默认或指定端自动路由（不传 --surface 时同时将各端覆盖重置为继承；Coordinator 常驻不变）',
+    '  off [--surface S]               切回默认或指定端原生直通（离线可用；不传 --surface 时同时重置各端覆盖；在途工单不受影响）',
+    '  policy [status] | set <auto-route|passthrough|inherit> [--surface S]  查看或设置 Auto-Route Policy 与三端生效态',
     '  watchdog --observe [--once] [--ticket T-01] [--home D]  独立只读检查响应与账本进展',
-    '  watchdog [--once] [--home D] [--settings P]  执行休眠鲁棒 Watchdog 巡检与对账',
+    '  watchdog [--once] [--explain T-01] [--policy-history] [--policy-apply --reason R ...] [--rollback V] [--home D] [--settings P]  执行休眠鲁棒 Watchdog 巡检、解释与策略维护',
     '  watch [--once] [--workspace D | --no-workspace] [--surface S] [--home D]  订阅 events.sock 只读渲染看板',
     '  rex [--dry-run] [--home D]      拉起只读 Rex 分屏观察器（rex new / rex split --focus=false）',
-    '  status [--workspace D | --no-workspace] [--surface S] [--all]  查看工单与池态势',
+    '  status [--workspace D | --no-workspace] [--surface S] [--all] [--include-archived]  查看工单与池态势',
     '  read <ref> [--offset N] [--limit N]           分页查看事件/工单/证据详情',
-    '  submit [--workspace D | --no-workspace] --message M [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S]',
+    '  submit [--workspace D | --no-workspace] --message M [--title T] [--mode write|live_read|exclusive_exec] [--role worker|reviewer] [--surface S] [--target-pool P] [--model M] [--effort E] [--session ID] [--isolate-worktree]',
+    '  spawn-subtask <parentTicketId> --title T --text M [--mode ...] [--role ...] [--workspace D] [--priority N] [--budget N] [--complexity simple|standard|complex] [--isolate-worktree]  从父工单派生受限子工单',
     '  follow <ticketId> --text T [--mode write|live_read|exclusive_exec]',
     '  pause <ticketId>                暂停工单',
     '  cancel <ticketId> [--confirm-no-active-execution --assignment A [--generation N] [--ack-dirty-lease] [--surface S --session C] [--revision N] [--workspace D | --no-workspace] [--reason R]]  取消工单或管理员核销 needs_reconcile',
     '  resume <ticketId>               恢复暂停/失败工单',
-    '  approve <attentionId> [--allow|--deny|--defer] [--target T-01] [--reply R]',
+    '  approve <attentionId> [--allow|--deny|--defer] [--once-approval] [--target T-01] [--reply R] [--workspace D]',
     '  event --source S --thread source:id --text T [--workspace W] [--bot] [--actor A]',
     '  poll-sources [--once]           轮询外部 GitHub / Gitea 评论事件源',
     '  subscribe <ticketId> --thread source:id [--context]',
@@ -1194,9 +1194,14 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (command === 'install-launchd') {
-    const paths = resolvePaths({ homeDir: homeOverride })
     const plistDir = parsed.flags.get('--plist-dir')
     const load = !parsed.booleans.has('--no-load')
+    if (parsed.booleans.has('--uninstall')) {
+      const res = uninstallLaunchdAgents({ plistDir, unload: load })
+      process.stdout.write(`${JSON.stringify(res)}\n`)
+      return
+    }
+    const paths = resolvePaths({ homeDir: homeOverride })
     const cliEntry = fileURLToPath(import.meta.url)
     const res = installLaunchdAgents({ paths, cliEntry, plistDir, load })
     process.stdout.write(`${JSON.stringify(res)}\n`)
