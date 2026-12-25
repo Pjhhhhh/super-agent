@@ -106,7 +106,11 @@ test('repo-invariants: 正式文档相对链接、架构图资产与 README 模�
   }
   assert.deepEqual(brokenLinks, [], `发现断链: ${brokenLinks.join(', ')}`)
 
-  for (const asset of ['docs/assets/architecture.svg', 'docs/assets/architecture.html']) {
+  for (const asset of [
+    'docs/assets/architecture.svg',
+    'docs/assets/architecture-dark.svg',
+    'docs/assets/architecture.html',
+  ]) {
     const full = join(REPO_ROOT, asset)
     assert.ok(existsSync(full), `缺少架构图资产: ${asset}`)
     assert.ok(statSync(full).size > 0, `架构图资产为空: ${asset}`)
@@ -129,6 +133,7 @@ test('repo-invariants: 正式现状文档与架构图不包含已过时分支、
     'docs/ASSIGNMENT-POLICY.md',
     'docs/LOCAL-RELIABILITY-PLAN.md',
     'docs/assets/architecture.svg',
+    'docs/assets/architecture-dark.svg',
   ]
   const forbiddenPatterns = [
     /Wave 6/i,
