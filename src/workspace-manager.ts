@@ -296,7 +296,14 @@ export class WorkspaceManager {
   private readonly gitTimeoutMs: number
 
   constructor(options: WorkspaceManagerOptions = {}) {
-    this.paths = options.paths ?? resolvePaths()
+    const resolvedPaths = options.paths ?? resolvePaths()
+    if (!options.paths && process.env.SA_ISOLATED_TEST === '1') {
+      const officialDefault = normalizeExistingOrResolved(join(homedir(), '.local', 'state', 'super-agent'))
+      if (normalizeExistingOrResolved(resolvedPaths.homeDir) === officialDefault) {
+        throw new Error('隔离测试环境禁止无参构造指向正式目录的 WorkspaceManager')
+      }
+    }
+    this.paths = resolvedPaths
     this.gitBin = options.gitBin ?? 'git'
     this.now = options.clock ?? (() => new Date().toISOString())
     this.gitTimeoutMs = options.gitTimeoutMs ?? 30_000
@@ -946,6 +953,41 @@ export class WorkspaceManager {
     const msg = /^(?:feat|fix|docs|refactor|chore|test|perf|ci)(?:\([^)]+\))?!?:/.test(cleanTitle) ? cleanTitle : `chore: ${cleanTitle}`
     this.execGit([...gitArgs, 'commit', '-m', msg])
     return { committed: true, commit: this.currentCommit(normalizedPath) }
+  }
+
+  prepareIsolatedWriteReport(input: {
+    readonly tree: AllocatedWorktree
+    readonly title: string
+    readonly adapter: string | undefined
+    readonly reportSource?: 'report' | 'missed_recovery' | 'resume_verification'
+  }): { readonly ok: true; readonly headCommit: string } | { readonly ok: false; readonly error: string } {
+    const isCodex = input.adapter === 'codex-app-server'
+    if (isCodex && input.reportSource !== 'missed_recovery') {
+      try {
+        this.commitIsolatedWorktreeChanges(input.tree, input.title)
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+    const wtStatus = this.inspectWorktreeStatus(input.tree.worktreePath)
+    if (wtStatus.dirty) {
+      return {
+        ok: false,
+        error: isCodex
+          ? `隔离写工作树仍存在 ${wtStatus.files.length} 项未提交改动（${wtStatus.files.slice(0, 5).join(', ')}）。请检查冲突或受保护文件（无需自行执行 git commit）。`
+          : `隔离写工作树仍存在 ${wtStatus.files.length} 项未提交改动（${wtStatus.files.slice(0, 5).join(', ')}）。请先精确暂存目标文件并执行本地 git commit（严禁 git add -A 与 git push），确认工作树干净后再调用 sa_worker_report。`,
+      }
+    }
+    const headCommit = this.currentCommit(input.tree.worktreePath)
+    if (!headCommit || headCommit === input.tree.baseCommit) {
+      return {
+        ok: false,
+        error: isCodex
+          ? '隔离写工作树相对基线尚无新改动。若无需修改文件，请以 accepted: false 说明原因。'
+          : '隔离写工作树相对基线尚无新提交。请先将本次修改执行本地 git commit（严禁 git push）后再调用 sa_worker_report；若无需修改文件，请以 accepted: false 说明原因。',
+      }
+    }
+    return { ok: true, headCommit }
   }
 
   tryFastForwardLocalOnly(

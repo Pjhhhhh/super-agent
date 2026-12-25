@@ -263,8 +263,8 @@ async function runLiveSurfacePair(state, stateFile, surface) {
   ], { timeoutMs: 25_000 })
   const writeFileName = surface === 'codex-cli' ? 'CANARY_WRITE_CODEX.txt' : 'CANARY_WRITE.txt'
   const writeInstructions = surface === 'codex-cli'
-    ? `在当前隔离工作树创建文件 ${writeFileName}（内容 canary-write-ok），通过 Shell 命令执行 \`test -f ${writeFileName} && cat ${writeFileName}\` 核验后直接汇报（请勿执行 git add/commit/push，由 Coordinator 统一提交）。`
-    : `在当前隔离工作树创建文件 ${writeFileName}（内容 canary-write-ok），通过 Shell 命令执行 \`test -f ${writeFileName} && cat ${writeFileName}\` 核验并执行 \`git add ${writeFileName} && git commit -m "chore: canary write"\` 提交到当前分支（严禁 git push）后汇报。`
+    ? `请先读取 README.md 并用 Shell 执行 \`grep -n "canary" README.md || true\`（含引号），然后在当前隔离工作树创建文件 ${writeFileName}（内容包含 GFM 表格 \`| Check | Status |\\n| --- | --- |\\n| write | pass |\`），再执行 \`test -f ${writeFileName} && cat ${writeFileName}\` 核验后直接汇报（请勿执行 git add/commit/push，由 Coordinator 统一提交）。汇报 summary 中必须包含完整的 GFM 表格 \`| Check | Status |\\n| --- | --- |\\n| write | pass |\`。`
+    : `请先读取 README.md 并用 Shell 执行 \`grep -n "canary" README.md || true\`（含引号），然后在当前隔离工作树创建文件 ${writeFileName}（内容包含 GFM 表格 \`| Check | Status |\\n| --- | --- |\\n| write | pass |\`），再执行 \`test -f ${writeFileName} && cat ${writeFileName}\` 核验并执行 \`git add ${writeFileName} && git commit -m "chore: canary write"\` 提交到当前分支（严禁 git push）后汇报。汇报 summary 中必须包含完整的 GFM 表格 \`| Check | Status |\\n| --- | --- |\\n| write | pass |\`。`
   const writeSubmit = runControl([
     'mcp', '--state-file', stateFile, '--tool', 'sa_submit',
     '--surface', surface, '--session', session, '--workspace', state.repoDir,
@@ -351,6 +351,11 @@ async function runLiveSurfacePair(state, stateFile, surface) {
     !codexSandboxErrRe.test(String(readTicket?.summary ?? ''))
     && !codexSandboxErrRe.test(String(writeTicket?.summary ?? ''))
   )
+  const inboxText = String(inboxRes.stdout ?? '')
+  const writeSummary = String(writeTicket?.summary ?? '')
+  const gfmTableOk = /\|\s*Check\s*\|\s*Status\s*\|\n\|\s*---/.test(writeSummary)
+    || /\|\s*Check\s*\|\s*Status\s*\|\n\|\s*---/.test(inboxText)
+  const receiptHygieneOk = !/\/worktrees\/[0-9a-f]{8}\//i.test(inboxText) && !/\bT-\d+\b/i.test(inboxText)
   const transcriptOk = (readTranscript?.ptyErrors ?? 0) === 0
     && (writeTranscript?.ptyErrors ?? 0) === 0
     && (surface !== 'agy-cli' || !readTranscript?.found || readTranscript.shellExecuted)
@@ -361,6 +366,8 @@ async function runLiveSurfacePair(state, stateFile, surface) {
     && writeIsolated
     && writeArtifactOk
     && transcriptOk
+    && gfmTableOk
+    && receiptHygieneOk
   return {
     surface,
     ok,
@@ -370,11 +377,13 @@ async function runLiveSurfacePair(state, stateFile, surface) {
     mainRepoClean: mainStatus === '',
     writeIsolated,
     writeArtifactOk,
+    gfmTableOk,
+    receiptHygieneOk,
     writeWorkspaceDir: writeHandle?.workspace_dir ?? null,
     readTranscript,
     writeTranscript,
     inboxExitCode: inboxRes.status,
-    inboxOutput: (inboxRes.stdout ?? '').slice(0, 1500),
+    inboxOutput: inboxText.slice(0, 1500),
     pendingOutboxCount: pendingOutbox.length,
   }
 }

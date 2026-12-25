@@ -1,5 +1,7 @@
 /** @author Pjh */
 
+import { APPROVAL_CLASSIFIER_INLINE_JS } from './workspace-guard.ts'
+
 const PANEL_STYLE = `
 :root {
   color-scheme: light dark;
@@ -882,7 +884,8 @@ const PANEL_SCRIPT = String.raw`
       .trim()
       .replace(/^\[\s*T-\d+\s*\|\s*kind=(?:approval|question)\s*\|\s*gen=\d+\s*\|\s*ws=[^\]]+\]\s*/i, '')
       .replace(/^工单\s+T-\d+\s+/, '')
-      .replace(/^\[Watchdog\s+偏离提醒\]\s*/i, '');
+      .replace(/^\[Watchdog\s+偏离提醒\]\s*/i, '')
+      .replace(/(?:工作树\s+)?\/[^\s\n\x60"'()（），。；]*?\/worktrees\/[0-9a-f]{8}\/[A-Za-z0-9._-]+(?:-g\d+)?\s*|工作树\s+\/[^\n]*?\/worktrees\/[^\s\n]+\s*/gi, '');
   }
 
   function formatTicketStatusLabel(status) {
@@ -1723,22 +1726,7 @@ const PANEL_SCRIPT = String.raw`
     return String(item.kind || '待确认');
   }
 
-  function classifyApprovalOption(optText) {
-    const normalized = String(optText || '').trim().replace(/[。！!？?，,、；;]+$/g, '').trim();
-    if (!normalized) return 'unknown';
-    if (/^(?:allow_once|allow_always|approve_once|approve_always)$/i.test(normalized)) return 'allow';
-    if (/^(?:reject_once|reject_always|deny_once|deny_always)$/i.test(normalized)) return 'deny';
-    if (/^(?:reject|deny|cancel|abort|no|nope|refuse|disallow|disapprove|forbid|block|decline)(?:$|[\s_:-])|\b(?:do\s+not|don't|not)\s+(?:allow|approve|permit|accept|confirm|proceed)\b|reject_(?:once|always)|deny_(?:once|always)/i.test(normalized)) {
-      return 'deny';
-    }
-    if (/(?:拒绝|否决|取消|驳回|打回|禁止|不予|不批准|不允许|不同意|不通过|不接受|不确认|不可|不要|不行|不放行|不执行|不得|暂不)|^否$/.test(normalized)) {
-      return 'deny';
-    }
-    if (/^(?:allow|approve|yes|ok|okay|confirm|accept|permit)(?:$|[\s_:-](?:once|always|this|all|it)$)|^(?:允许|批准|同意|确认|放行|通过|准许|同意执行|允许一次|仅本次允许|始终允许|本次允许|允许本次)$/i.test(normalized)) {
-      return 'allow';
-    }
-    return 'unknown';
-  }
+  ${APPROVAL_CLASSIFIER_INLINE_JS}
 
   function buildAttentionActions(item, isAmbiguous, busy) {
     const draft = state.attentionDrafts[item.id] || '';

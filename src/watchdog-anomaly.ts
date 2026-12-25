@@ -176,8 +176,10 @@ export function resolveTranscriptPathForHandle(
           join(homedir(), '.gemini', 'antigravity', 'brain'),
         ]
     for (const dir of candidates) {
-      const candidate = join(dir, handle.hostSessionId, '.system_generated', 'logs', 'transcript.jsonl')
-      if (existsSync(candidate)) return candidate
+      for (const fileName of ['transcript_full.jsonl', 'transcript.jsonl']) {
+        const candidate = join(dir, handle.hostSessionId, '.system_generated', 'logs', fileName)
+        if (existsSync(candidate)) return candidate
+      }
     }
   }
   return null
@@ -351,7 +353,10 @@ export function inspectTranscriptForAnomalies(transcriptPath: string | null): Tr
     const item = extractTranscriptStepInfo(row)
     if (item.isStep) stepCount += 1
     writeToolCount += item.writeToolCount
-    if (item.writeToolCount > 0) readSigCounts.clear()
+    if (item.writeToolCount > 0) {
+      readSigCounts.clear()
+      readFileCounts.clear()
+    }
     for (const rt of item.readTargets) {
       readSigCounts.set(rt.sig, (readSigCounts.get(rt.sig) ?? 0) + 1)
       readFileCounts.set(rt.file, (readFileCounts.get(rt.file) ?? 0) + 1)
@@ -484,7 +489,7 @@ export function detectWatchdogAnomaly(
     return {
       kind: 'read_loop_spin',
       reason: `单文件连续读取 ${inspection.maxSingleFileReads} 次且零写入操作（${truncateText(inspection.topRepeatedReadFile ?? '', 120)}）`,
-      autoStop: true,
+      autoStop: false,
     }
   }
 
@@ -501,13 +506,10 @@ export function detectWatchdogAnomaly(
     && checkpointAgeMs >= 300_000
     && countUserDirtyWorktreeFiles(handle.workspaceDir || row.workspaceDir) === 0
   ) {
-    const autoStop = options.hasDiagnoseHook === false && (
-      maxRepeatedError >= 2 || inspection.maxRepeatedReadSig >= 3 || (inspection.stepCount >= 40 && checkpointAgeMs >= 600_000)
-    )
     return {
       kind: 'read_loop_spin',
       reason: `写工单推理 ${inspection.stepCount} 步、非缓存消耗 ${nonCachedObserved} Token（总 ${tokenObserved}）且超过 ${Math.round(checkpointAgeMs / 1000)}s 零编辑零检查点`,
-      autoStop,
+      autoStop: false,
     }
   }
 

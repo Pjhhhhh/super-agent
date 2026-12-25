@@ -4870,22 +4870,13 @@ export class CoordinatorServer {
           const worktreeDoc = this.domain.store.getDoc<AllocatedWorktree>('worktree', tokenRecord.ticketId)
           const workerHandle = this.domain.store.getWorkerHandle(tokenRecord.assignmentId)
           if (ticketRow?.accessMode === 'write' && worktreeDoc) {
-            const isCodex = workerHandle?.adapter === 'codex-app-server'
-            if (isCodex) {
-              this.workspaces.commitIsolatedWorktreeChanges(worktreeDoc, ticketRow.title)
-            }
-            const wtStatus = this.workspaces.inspectWorktreeStatus(worktreeDoc.worktreePath)
-            if (wtStatus.dirty) {
-              throw new Error(isCodex
-                ? `隔离写工作树仍存在 ${wtStatus.files.length} 项未提交改动（${wtStatus.files.slice(0, 5).join(', ')}）。请检查冲突或受保护文件（无需自行执行 git commit）。`
-                : `隔离写工作树仍存在 ${wtStatus.files.length} 项未提交改动（${wtStatus.files.slice(0, 5).join(', ')}）。请先精确暂存目标文件并执行本地 git commit（严禁 git add -A 与 git push），确认工作树干净后再调用 sa_worker_report。`)
-            }
-            const headCommit = this.workspaces.currentCommit(worktreeDoc.worktreePath)
-            if (!headCommit || headCommit === worktreeDoc.baseCommit) {
-              throw new Error(isCodex
-                ? '隔离写工作树相对基线尚无新改动。若无需修改文件，请以 accepted: false 说明原因。'
-                : '隔离写工作树相对基线尚无新提交。请先将本次修改执行本地 git commit（严禁 git push）后再调用 sa_worker_report；若无需修改文件，请以 accepted: false 说明原因。')
-            }
+            const prepared = this.workspaces.prepareIsolatedWriteReport({
+              tree: worktreeDoc,
+              title: ticketRow.title,
+              adapter: workerHandle?.adapter,
+              reportSource: 'report',
+            })
+            if (!prepared.ok) throw new Error(prepared.error)
           }
         }
         const reportInput: ReportInput = {

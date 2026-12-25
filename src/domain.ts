@@ -4535,8 +4535,7 @@ export class Domain {
           return ticketId
         }
         this.ensurePendingAssignmentForResume(this.coreTicket(advanced), '人工恢复工单')
-        const maxGen = Math.max(advanced.activeGeneration, ...this.store.listWorkerHandlesByTicket(advanced.id).map(h => h.generation))
-        saveTicketMeta(this.store, advanced.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(advanced.waitReason ? { lastStopReason: advanced.waitReason } : {}) })
+        this.recordGenerationBoundary(advanced, { clearMigration: false })
         this.store.updateTicketIndex({
           ...advanced,
           status: 'queued',
@@ -4585,9 +4584,7 @@ export class Domain {
               waitReason:'正在启动，收到执行句柄后停止并确认静默'})
             return ticketId
           }
-          const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+          this.recordGenerationBoundary(row)
           this.store.releaseLease(row.id)
           if (row.activeAssignmentId) this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
         }
@@ -4604,9 +4601,7 @@ export class Domain {
         if (target === 'cancelled') {
           this.finishAssessment(row, '')
           this.engine.stopTicket(row.coreId, '用户取消')
-          const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+          this.recordGenerationBoundary(row)
           this.store.releaseLease(row.id)
           if (row.activeAssignmentId && row.activeGeneration > 0) {
             this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
@@ -4862,6 +4857,24 @@ export class Domain {
 
   private isManuallyPaused(ticketId: string): boolean {
     return Boolean(this.store.getDoc('manual_pause', ticketId))
+  }
+
+  private recordGenerationBoundary(
+    row: TicketIndexRow,
+    options?: {
+      readonly clearMigration?: boolean
+      readonly stopReason?: string | null
+      readonly preserveHumanPriority?: boolean
+    },
+  ): void {
+    const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+    const lastStopReason = options?.stopReason !== undefined ? options.stopReason : row.waitReason
+    saveTicketMeta(this.store, row.id, {
+      ...(options?.preserveHumanPriority ? {} : { humanPriority: 1 }),
+      budgetBaseGeneration: maxGen,
+      ...(lastStopReason ? { lastStopReason } : {}),
+    })
+    if (options?.clearMigration !== false) this.store.deleteDoc('takeover_migration', row.id)
   }
 
   private setManualPause(ticketId: string, paused: boolean): void {
@@ -6024,13 +6037,16 @@ export class Domain {
     let gate: LandingGateResult
     if (!report.accepted) {
       gate = { passed: false, summary: '执行方自行报告结果待回修', evidence: [] }
-    } else if (reportSource !== 'missed_recovery' && allocatedTree && handle.accessMode === 'write' && handle.adapter === 'codex-app-server' && this.workspaces) {
-      try {
-        this.workspaces.commitIsolatedWorktreeChanges(allocatedTree, stillVerifying.title)
-        gate = await this.landingGate(ctx)
-      } catch (err) {
-        gate = { passed: false, summary: err instanceof Error ? err.message : String(err), evidence: [] }
-      }
+    } else if (allocatedTree && handle.accessMode === 'write' && handle.adapter === 'codex-app-server' && this.workspaces) {
+      const prepared = this.workspaces.prepareIsolatedWriteReport({
+        tree: allocatedTree,
+        title: stillVerifying.title,
+        adapter: handle.adapter,
+        reportSource,
+      })
+      gate = prepared.ok
+        ? await this.landingGate(ctx)
+        : { passed: false, summary: prepared.error, evidence: [] }
     } else {
       gate = await this.landingGate(ctx)
     }
@@ -6113,6 +6129,13 @@ export class Domain {
         if (!canAutoRetry) this.finishAssessment(fresh, '')
         if (fresh.accessMode === 'write' && canAutoRetry) this.store.markLeaseDirty(fresh.id, currentHandle.assignmentId, currentHandle.generation, true)
         else this.store.releaseLease(fresh.id, currentHandle.assignmentId)
+        if (canAutoRetry) {
+          this.recordGenerationBoundary(fresh, {
+            clearMigration: false,
+            preserveHumanPriority: true,
+            stopReason: `验收门禁未通过: ${finalSummary}`,
+          })
+        }
         const core = this.coreTicket(fresh)
         if (!canAutoRetry && core.channels[0]) {
           this.store.enqueueOutbox({ id: key('gate-failed-alert', fresh.id, currentHandle.assignmentId, String(currentHandle.generation)), channel: core.channels[0], kind: 'notice', ticketId: fresh.id, text: `[验收未通过] ${fresh.title ? `「${fresh.title}」` : fresh.id}: ${missing.join('；')}` }, true)
@@ -6960,9 +6983,7 @@ export class Domain {
       this.store.saveDoc('reconcile_audit', row.id, [...prevAudits, auditRecord])
 
       if (action === 'cancel') {
-        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+        this.recordGenerationBoundary(row)
         this.setManualPause(row.id, false)
         this.withdrawAllAttentions(row, 'withdrawn', false)
         const extItems = this.getPendingExternalInputs(row.id)
@@ -7011,9 +7032,7 @@ export class Domain {
         }
         this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核实无残留执行后重试')
       }
-      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+      this.recordGenerationBoundary(row)
       this.releaseVerifiedLease(row, currentHandle, currentLease)
       this.store.updateTicketIndex({
         ...row,
@@ -7195,6 +7214,11 @@ export class Domain {
       this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'interrupted', 'Watchdog 安全自动恢复: ' + reason)
       this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
       this.store.releaseLease(fresh.id, currentHandle.assignmentId)
+      this.recordGenerationBoundary(fresh, {
+        clearMigration: false,
+        preserveHumanPriority: true,
+        stopReason: 'Watchdog 安全自动恢复: ' + reason,
+      })
       this.store.updateTicketIndex({
         ...fresh,
         status: 'queued',
@@ -8849,9 +8873,7 @@ export class Domain {
         if (stopErr) extraStopDetail = `（停止尝试失败: ${stopErr}）`
         else if (probe.reason) extraStopDetail = `（当前执行状态: ${probe.reason}）`
       }
-      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+      this.recordGenerationBoundary(row)
       return {
         stopped: false,
         failureReason: `${row.waitReason ?? '工单处于待人工核对状态，迁移前须先确认旧执行停稳并保留租约'}${extraStopDetail}`,
@@ -8896,9 +8918,7 @@ export class Domain {
             unendedHandle.assignmentId,
             unendedHandle.generation,
           )
-          const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+          this.recordGenerationBoundary(row)
           return { stopped: false, failureReason: `迁移前缺少执行端 ${unendedHandle.adapter}，无法确认静默` }
         }
         const ref = handleRefOf(unendedHandle)
@@ -8907,9 +8927,7 @@ export class Domain {
           const stopErr = await safeRequestStop(oldAdapter, ref)
           if (stopErr) {
             this.needsReconcile(row.id, `迁移停止旧执行失败: ${stopErr}`, unendedHandle.assignmentId, unendedHandle.generation)
-            const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+            this.recordGenerationBoundary(row)
             return { stopped: false, failureReason: `迁移停止旧执行失败: ${stopErr}` }
           }
           q = await safeProbeQuiescence(oldAdapter, ref)
@@ -8917,9 +8935,7 @@ export class Domain {
         if (q.unknown || !q.quiescent) {
           const blockReason = q.reason ?? '迁移前旧执行停稳未确认，已保留租约等待核对'
           this.needsReconcile(row.id, blockReason, unendedHandle.assignmentId, unendedHandle.generation)
-          const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+          this.recordGenerationBoundary(row)
           return { stopped: false, failureReason: blockReason }
         }
       }
@@ -8970,9 +8986,7 @@ export class Domain {
         unendedHandle.assignmentId,
         unendedHandle.generation,
       )
-      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+      this.recordGenerationBoundary(row)
       return { stopped: false, failureReason: `迁移前缺少执行端 ${unendedHandle.adapter}，无法确认停稳` }
     }
 
@@ -8981,9 +8995,7 @@ export class Domain {
     if (stopErr) {
       const reason = `迁移停止旧执行失败: ${stopErr}`
       this.needsReconcile(row.id, reason, unendedHandle.assignmentId, unendedHandle.generation)
-      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+      this.recordGenerationBoundary(row)
       return { stopped: false, failureReason: reason }
     }
 
@@ -8991,9 +9003,7 @@ export class Domain {
     if (q.unknown || !q.quiescent) {
       const reason = q.reason ?? '迁移前旧执行停稳未确认，已保留租约等待核对'
       this.needsReconcile(row.id, reason, unendedHandle.assignmentId, unendedHandle.generation)
-      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+      this.recordGenerationBoundary(row)
       return { stopped: false, failureReason: reason }
     }
 
@@ -9057,9 +9067,7 @@ export class Domain {
         this.finishAssessment(row, '')
         this.engine.stopTicket(row.coreId, '用户取消')
         this.store.releaseLease(row.id)
-        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+        this.recordGenerationBoundary(row)
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
           targetSurface: mig.targetSurface,
@@ -9100,9 +9108,7 @@ export class Domain {
           this.onGenerationEnded?.(lingering.assignmentId, lingering.generation)
         }
         this.store.releaseLease(row.id)
-        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+        this.recordGenerationBoundary(row)
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
           targetSurface: mig.targetSurface,
@@ -9137,9 +9143,7 @@ export class Domain {
       }
 
       if ((row.status === 'paused' && !opts.hadActiveRun && mig.originalStatus === 'paused') || waitingForThreads(row) || this.hasUnapprovedExternalInputs(row.id)) {
-        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+        this.recordGenerationBoundary(row)
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
           targetSurface: mig.targetSurface,
@@ -9179,9 +9183,7 @@ export class Domain {
           previousAssignmentId: opts.handle?.assignmentId ?? row.activeAssignmentId ?? null,
           previousGeneration: opts.handle?.generation ?? row.activeGeneration,
         })
-        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+        this.recordGenerationBoundary(row)
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
           targetSurface: mig.targetSurface,
@@ -9233,9 +9235,7 @@ export class Domain {
       const core = this.coreTicket(row)
       this.prepareNextPendingAssignmentForMigration(core, `从 ${mig.fromPool} 迁移至 ${mig.targetPool}`, restartNote)
 
-      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
-      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
-      this.store.deleteDoc('takeover_migration', row.id)
+      this.recordGenerationBoundary(row)
       const moved = this.store.transferTicketForeground({
         ticketId: row.id,
         targetSurface: mig.targetSurface,

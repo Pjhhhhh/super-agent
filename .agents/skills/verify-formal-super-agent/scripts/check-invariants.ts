@@ -11,6 +11,7 @@ import { InMemoryExecutorAdapter } from '../../../../verification/in-memory-adap
 import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof } from '../../../../src/model-proof.ts'
 import { ensurePaths, resolvePaths } from '../../../../src/paths.ts'
 import { buildResidentRouterPrompt } from '../../../../src/resident-router.ts'
+import { getTicketMeta } from '../../../../src/subtasks.ts'
 import { classifyApprovalOptionIntent } from '../../../../src/workspace-guard.ts'
 import { WorkspaceManager } from '../../../../src/workspace-manager.ts'
 
@@ -316,7 +317,79 @@ async function checkApprovalAndTakeoverFastPathInvariant(): Promise<number> {
   return cases
 }
 
+async function checkGenerationBoundaryInvariant(): Promise<number> {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-gen-')))
+  const repoDir = join(dir, 'repo')
+  mkdirSync(repoDir, { recursive: true })
+  writeFileSync(join(repoDir, 'README.md'), 'init\n')
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 't@local'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['add', 'README.md'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
+  const paths = resolvePaths({ homeDir: join(dir, 'sa') })
+  const workspaces = new WorkspaceManager({ paths })
+  const adapter = new InMemoryExecutorAdapter()
+  const domain = new Domain({
+    dbPath: join(dir, 'state.sqlite'),
+    settings: DEFAULT_HOST_ROUTING_SETTINGS,
+    workspaces,
+    maxGateRetries: 2,
+    landingGate: async ctx => (ctx.generation === 1 ? { passed: false, summary: 'gate-fail' } : { passed: true }),
+  })
+  const routes = ['resume', 'reconcile_retry', 'orphan_recover', 'gate_retry'] as const
+  let cases = 0
+  try {
+    for (const route of routes) {
+      cases += 1
+      const [ticket] = domain.submit({
+        opId: `inv4-${route}`,
+        workspace: repoDir,
+        channel: { surface: 'agy-cli', clientSessionId: `s-${route}` },
+        message: route,
+        tasks: [{ title: route, instructions: 'run', mode: 'live_read', role: 'worker', budgetTokens: 1000 }],
+      })
+      const p1 = domain.beginLaunch(ticket!.id)!
+      const h1 = await adapter.startAssignment(p1.ctx, p1.roleModel)
+      domain.confirmLaunch({ ticketId: ticket!.id, assignmentId: p1.ctx.assignmentId, generation: 1, launchAttemptId: p1.ctx.launchAttemptId, handle: h1 })
+      const usageTokens = route === 'orphan_recover' || route === 'gate_retry' ? 800 : 1500
+      domain.recordTokenUsage(p1.ctx.assignmentId, 1, {
+        totalTokens: usageTokens, inputTokens: usageTokens, cachedInputTokens: 0, cacheWriteInputTokens: 0,
+        outputTokens: 0, reasoningOutputTokens: 0, modelContextWindow: null, costUsd: null,
+        source: 'agy-cli', updatedAt: '2026-12-25T05:00:00.000Z',
+      })
+      if (route === 'resume') {
+        await domain.dispatchStops({ memory: adapter })
+        domain.control({ opId: 'inv4-do-resume', id: ticket!.id, action: 'resume' })
+      } else if (route === 'reconcile_retry') {
+        domain.needsReconcile(ticket!.id, 'need-reconcile', p1.ctx.assignmentId, 1)
+        await adapter.requestStop(h1, 'stop')
+        await domain.reconcile({ opId: 'inv4-do-retry', id: ticket!.id, action: 'retry', confirmNoActiveExecution: true, adapters: { memory: adapter } })
+      } else if (route === 'orphan_recover') {
+        const prev = adapter.confirmQuiescence
+        adapter.confirmQuiescence = async () => ({ quiescent: true })
+        await domain.safeAutoRecoverOrphan({ ticketId: ticket!.id, assignmentId: p1.ctx.assignmentId, generation: 1, reason: 'orphan', adapters: { memory: adapter } })
+        adapter.confirmQuiescence = prev
+      } else {
+        await adapter.requestStop(h1, 'done')
+        const gateReport = { assignmentId: p1.ctx.assignmentId, generation: 1, requirementsVersion: 1, summary: 'done', accepted: true }
+        const prepared = domain.prepareVerification(ticket!.id, gateReport)
+        await domain.finishVerification(prepared, gateReport, { memory: adapter })
+      }
+      const meta = getTicketMeta(domain.store, ticket!.id)
+      if ((meta.budgetBaseGeneration ?? 0) < 1 || !meta.lastStopReason) {
+        throw new Error(`Invariant 4 violated on ${route}: budgetBaseGeneration=${meta.budgetBaseGeneration} lastStopReason=${meta.lastStopReason}`)
+      }
+    }
+  } finally {
+    domain.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
 const c1 = checkSubmodelLockInvariant()
 const c2 = await checkWriteLeaseQuiescenceInvariant()
 const c3 = await checkApprovalAndTakeoverFastPathInvariant()
-process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3 } })}\n`)
+const c4 = await checkGenerationBoundaryInvariant()
+process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4 } })}\n`)

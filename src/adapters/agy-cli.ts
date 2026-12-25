@@ -422,7 +422,7 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly
     : [
         seatbeltActive
           ? '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。'
-          : '- 当前为写模式（accessMode=write），受独立 worktree 工作区隔离与凭据护栏约束；当前在授权目录内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。',
+          : '- 当前为写模式（accessMode=write），受独立 worktree 工作区隔离与凭据护栏约束；当前在授权目录内以 Turbo 全自动权限执行（优先使用内置读写/搜索工具与 && 串联的简单命令；若触发权限询问，含管道/重定向/子命令替换的命令会被兜底策略拒绝）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。',
       ]
 
   return [
@@ -1608,14 +1608,17 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     return this.inspectGroup(handle, true)
   }
 
-  private resolveTranscriptPath(hostSessionId: string): string | null {
+  private resolveTranscriptPath(hostSessionId: string, preferFull = false): string | null {
     const sid = hostSessionId.trim()
     if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
       return null
     }
+    const candidates = preferFull ? ['transcript_full.jsonl', 'transcript.jsonl'] : ['transcript.jsonl']
     for (const brainDir of this.resolveBrainDirCandidates()) {
-      const transcriptPath = join(brainDir, sid, '.system_generated', 'logs', 'transcript.jsonl')
-      if (existsSync(transcriptPath)) return transcriptPath
+      for (const fileName of candidates) {
+        const transcriptPath = join(brainDir, sid, '.system_generated', 'logs', fileName)
+        if (existsSync(transcriptPath)) return transcriptPath
+      }
     }
     return null
   }
@@ -1624,7 +1627,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     handle: WorkerHandle,
     input: WorkerInput,
   ): 'found' | 'missing' | 'unknown' {
-    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId)
+    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId, false)
     if (!transcriptPath) return 'unknown'
     const extractTextBlocks = (value: unknown): string[] => {
       if (typeof value === 'string') return value ? [value] : []
@@ -1663,58 +1666,76 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       }
       return null
     }
-    let fd: number | undefined
-    let raw = ''
-    let mtimeMs = 0
-    let truncated = false
-    try {
-      fd = openSync(transcriptPath, 'r')
-      const stat = fstatSync(fd)
-      const size = stat.size
-      mtimeMs = stat.mtimeMs
-      const start = Math.max(0, size - 1024 * 1024)
-      truncated = start > 0
-      const len = size - start
-      const bytes = Buffer.alloc(len)
-      raw = bytes.toString('utf8', 0, readSync(fd, bytes, 0, len, start))
-    } catch {
-      return 'unknown'
-    } finally {
-      if (fd !== undefined) {
-        try { closeSync(fd) } catch {}
-      }
-    }
-    const lines = raw.split('\n')
-    if (truncated) lines.shift()
-    let corruptedLines = 0
-    let sawTruncatedUserInput = false
-    const blocks: string[] = []
-    for (const line of lines) {
-      if (!line.trim()) continue
-      let parsed: unknown
+    const scanTranscriptFile = (targetPath: string): {
+      readonly blocks: string[]
+      readonly truncated: boolean
+      readonly sawTruncatedUserInput: boolean
+      readonly corruptedLines: number
+      readonly mtimeMs: number
+    } | null => {
+      let fd: number | undefined
+      let raw = ''
+      let mtimeMs = 0
+      let truncated = false
       try {
-        parsed = JSON.parse(line)
+        fd = openSync(targetPath, 'r')
+        const stat = fstatSync(fd)
+        const size = stat.size
+        mtimeMs = stat.mtimeMs
+        const start = Math.max(0, size - 1024 * 1024)
+        truncated = start > 0
+        const len = size - start
+        const bytes = Buffer.alloc(len)
+        raw = bytes.toString('utf8', 0, readSync(fd, bytes, 0, len, start))
       } catch {
-        corruptedLines++
-        continue
+        return null
+      } finally {
+        if (fd !== undefined) {
+          try { closeSync(fd) } catch {}
+        }
       }
-      const entry = extractTrustedAgyUserInput(parsed)
-      if (!entry) continue
-      if (entry.truncated) {
-        sawTruncatedUserInput = true
-        continue
+      const lines = raw.split('\n')
+      if (truncated) lines.shift()
+      let corruptedLines = 0
+      let sawTruncatedUserInput = false
+      const blocks: string[] = []
+      for (const line of lines) {
+        if (!line.trim()) continue
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(line)
+        } catch {
+          corruptedLines++
+          continue
+        }
+        const entry = extractTrustedAgyUserInput(parsed)
+        if (!entry) continue
+        if (entry.truncated) {
+          sawTruncatedUserInput = true
+          continue
+        }
+        for (const block of entry.blocks) {
+          if (block) blocks.push(block)
+        }
       }
-      for (const block of entry.blocks) {
-        if (block) blocks.push(block)
+      return { blocks, truncated, sawTruncatedUserInput, corruptedLines, mtimeMs }
+    }
+    let scan = scanTranscriptFile(transcriptPath)
+    if (!scan) return 'unknown'
+    if (scan.sawTruncatedUserInput) {
+      const fullPath = this.resolveTranscriptPath(handle.hostSessionId, true)
+      if (fullPath && fullPath !== transcriptPath) {
+        const fullScan = scanTranscriptFile(fullPath)
+        if (fullScan) scan = fullScan
       }
     }
     return evaluateHostInputHistory(
       {
-        blocks,
+        blocks: scan.blocks,
         frameDelimiters: ['\n\n'],
-        truncated: truncated || sawTruncatedUserInput,
-        corruptedLines,
-        historyMtimeMs: mtimeMs,
+        truncated: scan.truncated || scan.sawTruncatedUserInput,
+        corruptedLines: scan.corruptedLines,
+        historyMtimeMs: scan.mtimeMs,
       },
       input,
       handle,
@@ -1734,7 +1755,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     if (active && !active.exited && active.promptInFlight) {
       return null
     }
-    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId)
+    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId, true)
     if (!transcriptPath) return null
     let raw = ''
     try {

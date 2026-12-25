@@ -269,6 +269,18 @@ export function classifyApprovalOptionIntent(raw: unknown): ApprovalOptionIntent
   return 'unknown'
 }
 
+export const APPROVAL_CLASSIFIER_INLINE_JS = [
+  'function classifyApprovalOption(optText) {',
+  '  const normalized = String(optText || "").trim().replace(/[。！!？?，,、；;]+$/g, "").trim();',
+  '  if (!normalized) return "unknown";',
+  `  if (${STRUCTURED_ALLOW_OPTION_RE.toString()}.test(normalized)) return "allow";`,
+  `  if (${STRUCTURED_DENY_OPTION_RE.toString()}.test(normalized)) return "deny";`,
+  `  if (${EN_DENY_OPTION_RE.toString()}.test(normalized) || ${ZH_DENY_OPTION_RE.toString()}.test(normalized)) return "deny";`,
+  `  if (${EXPLICIT_ALLOW_OPTION_RE.toString()}.test(normalized)) return "allow";`,
+  '  return "unknown";',
+  '}',
+].join('\n')
+
 export function selectPermissionOutcome(
   options: readonly PermissionOption[],
   allow: boolean,

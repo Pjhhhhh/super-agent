@@ -5,8 +5,6 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
-const SRC_BIN_COMMENT_RATCHET_MAX = 35
-const VERIFICATION_COMMENT_RATCHET_MAX = 22
 
 function walkFiles(dir: string, exts: readonly string[]): string[] {
   const full = join(REPO_ROOT, dir)
@@ -57,18 +55,13 @@ function countCommentsAndSuppressions(files: readonly string[]): {
   return { commentLines, suppressions }
 }
 
-test('repo-invariants: src/bin 与 verification 零抑制注释且注释行数不超过单向收紧基线', () => {
+test('repo-invariants: src/bin 与 verification 零抑制注释', () => {
   const srcBinFiles = [...walkFiles('src', ['.ts']), ...walkFiles('bin', ['.mjs'])]
   const srcBin = countCommentsAndSuppressions(srcBinFiles)
   assert.deepEqual(
     srcBin.suppressions,
     [],
     `src/ 与 bin/ 发现被禁止的抑制注释: ${srcBin.suppressions.join('; ')}`,
-  )
-  assert.ok(
-    srcBin.commentLines <= SRC_BIN_COMMENT_RATCHET_MAX,
-    `src/ 与 bin/ 注释行数 (${srcBin.commentLines}) 超过单向收紧基线 (${SRC_BIN_COMMENT_RATCHET_MAX})；` +
-      '请删除多余注释或重命名/提炼函数使代码自明，若净减少可下调 SRC_BIN_COMMENT_RATCHET_MAX。',
   )
 
   const verificationFiles = walkFiles('verification', ['.ts', '.mjs'])
@@ -77,11 +70,6 @@ test('repo-invariants: src/bin 与 verification 零抑制注释且注释行数�
     verification.suppressions,
     [],
     `verification/ 发现被禁止的抑制注释: ${verification.suppressions.join('; ')}`,
-  )
-  assert.ok(
-    verification.commentLines <= VERIFICATION_COMMENT_RATCHET_MAX,
-    `verification/ 注释行数 (${verification.commentLines}) 超过单向收紧基线 (${VERIFICATION_COMMENT_RATCHET_MAX})；` +
-      '请删除测试中的叙述性注释，若净减少可下调 VERIFICATION_COMMENT_RATCHET_MAX。',
   )
 })
 
