@@ -26,7 +26,7 @@ Super Agent 是面向 macOS 本机多终端工作流的异步多代理协调器�
 
 ![Super Agent 多端多仓协调架构](assets/architecture.svg)
 
-> 交互式版本（支持节点检索、缩放与动效切换）：[docs/assets/architecture.html](assets/architecture.html)。
+> 网页版架构图：[docs/assets/architecture.html](assets/architecture.html)。
 
 ```text
 1. 采集入队 (Source / Trigger / Thread)

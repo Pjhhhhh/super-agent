@@ -125,18 +125,10 @@ test('repo-invariants: 正式文档相对链接、架构图资产与 README 模�
   }
 
   const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
-  const treeBlockMatch = /```text\n([\s\S]*?)```/.exec(readme)
-  assert.ok(treeBlockMatch, 'README.md 缺少仓库结构树代码块')
-  const treeText = treeBlockMatch[1]!
-  const refs = [...treeText.matchAll(/(?:src|docs)\/[a-zA-Z0-9_./-]+/g)].map(m => m[0])
-  for (const ref of refs) {
-    const clean = ref.replace(/\*.*$/, '')
-    assert.ok(existsSync(join(REPO_ROOT, clean)), `README 仓库结构引用的路径不存在: ${ref}`)
-  }
-  for (const entry of readdirSync(join(REPO_ROOT, 'src'), { withFileTypes: true })) {
-    const expected = entry.isDirectory() ? `${entry.name}/` : entry.name
-    assert.ok(treeText.includes(expected), `README 仓库结构树缺少 src/${expected}`)
-  }
+  assert.ok(
+    !/[├└]──\s/.test(readme),
+    'README.md 应保持面向读者的简洁概览，禁止堆砌源码目录树清单',
+  )
 })
 
 test('repo-invariants: 正式现状文档与架构图不包含已过时分支、波次过程残留或已移除功能表述', () => {
