@@ -364,20 +364,28 @@ export class OutboxRelay {
         && isNoWorkspace(router.workspaceDir) === isNoWorkspace(scope.workspace)
       return busy ? pending.filter(item => item.immediate) : pending
     }
-    const buildData = (session: RelaySessionLike, messages: readonly OutboxRecord[]) => ({
-      text: formatCoalescedOutboxText(messages),
-      items: messages.map(m => {
-        const ticketRow = m.ticketId ? this.options.store.getTicketIndex(m.ticketId) : undefined
-        return {
-          id: m.id,
-          kind: m.kind,
-          ticketId: session.whenIdle && m.ticketId ? ticketRow?.id ?? m.ticketId : m.ticketId ?? null,
-          title: ticketRow?.title ?? null,
-          workspace: m.channel.address.workspace ?? scope.workspace,
-          text: m.text,
-        }
-      }),
-    })
+    const buildData = (session: RelaySessionLike, messages: readonly OutboxRecord[]) => {
+      const titleByTicketId = new Map<string, string>()
+      for (const m of messages) {
+        if (!m.ticketId) continue
+        const ticketRow = this.options.store.getTicketIndex(m.ticketId)
+        if (ticketRow?.title) titleByTicketId.set(m.ticketId, ticketRow.title)
+      }
+      return {
+        text: formatCoalescedOutboxText(messages, undefined, titleByTicketId),
+        items: messages.map(m => {
+          const ticketRow = m.ticketId ? this.options.store.getTicketIndex(m.ticketId) : undefined
+          return {
+            id: m.id,
+            kind: m.kind,
+            ticketId: session.whenIdle && m.ticketId ? ticketRow?.id ?? m.ticketId : m.ticketId ?? null,
+            title: ticketRow?.title ?? null,
+            workspace: m.channel.address.workspace ?? scope.workspace,
+            text: m.text,
+          }
+        }),
+      }
+    }
     const targets: Array<{ session: RelaySessionLike; client: ServerResponse; messages: OutboxRecord[] }> = []
     for (const session of [...sessions].reverse()) {
       const messages = resolveMessages(session)

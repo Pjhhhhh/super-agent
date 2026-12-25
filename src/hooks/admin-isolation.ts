@@ -124,9 +124,6 @@ export function checkAdminIsolationBlock(
       roughEnvMap.set(m[1], expandHomeVars(m[2], homeDir, roughEnvMap))
     }
     const dequotedCmd = expandHomeVars(strippedCmd, homeDir, roughEnvMap)
-    if (/(?:--confirm-no-active-execution|--ack-dirty-lease|\/admin\/reconcile-cancel|SUPER_AGENT_ADMIN_TOKEN|admin\.token)/i.test(dequotedCmd)) {
-      return '禁止 Router 或 Worker 读取独立管理凭证或通过 Shell 发起人工核销。'
-    }
     if (
       dequotedCmd.includes(adminDirCanon)
       || dequotedCmd.includes(adminTokenCanon)
@@ -136,8 +133,12 @@ export function checkAdminIsolationBlock(
     ) {
       return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
     }
+    const adminSensitiveRe = /(?:--confirm-no-active-execution|--ack-dirty-lease|\/admin\/reconcile-cancel|SUPER_AGENT_ADMIN_TOKEN|admin\.token)/i
     const segments = parseShellSegments(cmdLine)
     if (!segments) {
+      if (adminSensitiveRe.test(dequotedCmd)) {
+        return '禁止 Router 或 Worker 读取独立管理凭证或通过 Shell 发起人工核销。'
+      }
       if (isSensitiveCanon(baseDirCanon) || baseDirCanon === homeDirCanon) {
         return '禁止 Router 或 Worker 在 Super Agent 状态/管理/备份目录中执行复杂 Shell 表达式。'
       }
@@ -250,9 +251,6 @@ export function checkAdminIsolationBlock(
       for (let tIdx = 0; tIdx < tokens.length; tIdx++) {
         const tok = tokens[tIdx]
         const expandedTok = expandHomeVars(tok, homeDir, envMap)
-        if (/(?:--confirm-no-active-execution|--ack-dirty-lease|\/admin\/reconcile-cancel|SUPER_AGENT_ADMIN_TOKEN|admin\.token)/i.test(expandedTok)) {
-          return '禁止 Router 或 Worker 读取独立管理凭证或发起人工核销。'
-        }
         if (!isSafeSaCli && !isSafeWorktreeRemove) {
           if (expandedTok.includes('$')) {
             if (expandedTok.includes(homeDirCanon) || expandedTok.includes(homeDir)) {
@@ -305,23 +303,32 @@ export function checkAdminIsolationBlock(
             } else if (isSearchCmd) {
               if (skipNextSearchFlagValue) {
                 skipNextSearchFlagValue = false
-                isPatternArg = true
+                if (!afterDoubleDash) {
+                  isPatternArg = true
+                }
               } else if (!afterDoubleDash && expandedTok === '--') {
                 afterDoubleDash = true
               } else if (!afterDoubleDash && expandedTok.startsWith('-')) {
+                const isPatternFileFlag = expandedTok === '-f' || expandedTok === '--file' || expandedTok.startsWith('--file=')
                 if (
                   expandedTok === '-e'
                   || expandedTok === '--regexp'
-                  || expandedTok === '-f'
-                  || expandedTok === '--file'
+                  || isPatternFileFlag
                   || expandedTok.startsWith('--regexp=')
-                  || expandedTok.startsWith('--file=')
                   || /^-[A-Za-z]*[ef]/.test(expandedTok)
                 ) {
                   hasExplicitPatternFlag = true
                 }
                 if (SEARCH_VALUE_FLAGS.has(expandedTok) || /^-[A-Za-z]+[ef]$/.test(expandedTok)) {
-                  skipNextSearchFlagValue = true
+                  if (isPatternFileFlag || /^-[A-Za-z]*f$/.test(expandedTok)) {
+                    const nextTok = tokens[tIdx + 1]
+                    if (nextTok) {
+                      const err = checkValue(expandHomeVars(nextTok, homeDir, envMap))
+                      if (err) return err
+                    }
+                  } else {
+                    skipNextSearchFlagValue = true
+                  }
                 }
                 const eqIdx = expandedTok.indexOf('=')
                 if (eqIdx > 0 && eqIdx < expandedTok.length - 1) {
@@ -362,9 +369,12 @@ export function checkAdminIsolationBlock(
             if (isWorkerReportCli && isOwnWorkerTokenValue(expandedTok.includes('=') ? expandedTok.slice(expandedTok.indexOf('=') + 1) : expandedTok)) {
               strippedTok = ''
             }
-            if (strippedTok.includes(homeDirCanon) || strippedTok.includes(homeDir)) {
+            if (!(isPatternArg && !expandedTok.includes('/')) && (strippedTok.includes(homeDirCanon) || strippedTok.includes(homeDir))) {
               return '禁止 Router 或 Worker 通过 Shell 参数引用 Super Agent 状态目录。'
             }
+          }
+          if (!isPatternArg && adminSensitiveRe.test(expandedTok)) {
+            return '禁止 Router 或 Worker 读取独立管理凭证或发起人工核销。'
           }
           if (!isPatternArg && !allowBroadParentScan && /[*?[\]{}]/.test(expandedTok)) {
             const firstMeta = expandedTok.search(/[*?[\]{}]/)
@@ -380,6 +390,8 @@ export function checkAdminIsolationBlock(
               return '禁止 Router 或 Worker 通过通配符或展开表达式遍历 Super Agent 状态目录。'
             }
           }
+        } else if (adminSensitiveRe.test(expandedTok)) {
+          return '禁止 Router 或 Worker 读取独立管理凭证或发起人工核销。'
         }
       }
       if (!isSafeSaCli && !isSafeWorktreeRemove && !allowBroadParentScan && isRecursiveSeg && !sawPathArgForRecursive && enclosesProtectedDir(currentBaseCanon)) {

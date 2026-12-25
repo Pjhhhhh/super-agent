@@ -15,7 +15,8 @@
   "scripts": {
     "start": "node --import tsx src/cli.ts",
     "typecheck": "tsc --noEmit",
-    "verify": "node --import tsx verification/e2e.ts",
+    "verify": "node verification/isolated.mjs",
+    "verify:raw": "node --import tsx verification/e2e.ts",
     "verify:isolated": "node verification/isolated.mjs",
     "benchmark:local": "node --import tsx verification/local-benchmark.ts",
     "lint": "biome lint --diagnostic-level=error src bin scripts verification",

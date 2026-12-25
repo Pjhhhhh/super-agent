@@ -50,8 +50,19 @@ try {
   }
   const git = spawnSync('git', ['rev-parse', '--show-toplevel'], {cwd:home, env})
   if (git.error || git.status !== 128) throw new Error('临时目录仍能访问外层 Git 仓库，停止测试')
-  for (const target of ['typecheck', 'verify']) {
-    const result = spawnSync('npm', ['run', target], {cwd, env, stdio:'inherit'})
+  const probeBin = cmd => {
+    const out = spawnSync('/usr/bin/which', [cmd], { encoding: 'utf8', env: { PATH: env.PATH } })
+    return out.status === 0 ? out.stdout.trim() : ''
+  }
+  const nativeAgy = process.env.SA_NATIVE_AGY_BIN || probeBin('agy')
+  const nativeCodex = process.env.SA_NATIVE_CODEX_BIN || probeBin('codex')
+  if (nativeAgy) env.SA_NATIVE_AGY_BIN = nativeAgy
+  if (nativeCodex) env.SA_NATIVE_CODEX_BIN = nativeCodex
+  for (const [bin, args] of [
+    ['npm', ['run', 'typecheck']],
+    [process.execPath, ['--import', 'tsx', 'verification/e2e.ts']],
+  ]) {
+    const result = spawnSync(bin, args, {cwd, env, stdio:'inherit'})
     if (result.error) throw result.error
     if (result.status !== 0) {
       process.exitCode = result.status ?? 1

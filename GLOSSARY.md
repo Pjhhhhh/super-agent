@@ -87,7 +87,7 @@ _Avoid_: WorkerRuntime、执行驱动
 _Avoid_: 子代理容器、执行器
 
 **Watchdog**:
-独立运行的只读巡检角色，正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，自动识别长任务 `checkpoint` 活跃、`parent_join` 豁免、健康多文件审计与 `host_unreachable`；对致命环境/PTY/沙箱错误与连读空转即时发起零模型安全自动暂停，对疑似偏离交由 L2 只读语义诊断（独立 `watchdogTokenUsage` 分账），仅在真实停滞或连续失败时发起有限安全恢复（`maxSafeRecoveries`）。
+独立运行的只读巡检角色，正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，自动识别长任务 `checkpoint` 活跃、`parent_join` 豁免、健康多文件审计与 `host_unreachable`；仅对致命环境/PTY/沙箱错误与完全相同行号区间的死循环连读发起零模型安全自动暂停，对分段读大文件与高步数写单仅发软告警，对疑似偏离交由 L2 只读语义诊断（独立 `watchdogTokenUsage` 分账），仅在真实停滞或连续失败时发起有限安全恢复（`maxSafeRecoveries`）。
 _Avoid_: HealthWatchdog、心跳定时器
 
 **Access Mode**:
