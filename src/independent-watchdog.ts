@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync, renameSync, mkdirSync, chmodSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { TicketStatus } from './contracts.ts'
 import type { SuperAgentPaths } from './paths.ts'
@@ -274,12 +274,35 @@ function inspectInfrastructure(
   const staleOutbox = (db.prepare("SELECT id, ticket_id AS ticketId, created_at AS createdAt FROM sa_outbox WHERE status='pending' AND created_at < ?").all(staleCutoff) as Array<{ id: string; ticketId: string | null; createdAt: string }>)
   let orphanedWorktrees: string[] = []
   if (existsSync(paths.worktreeDir)) {
-    orphanedWorktrees = readdirSync(paths.worktreeDir).filter(name => {
-      if (name.startsWith('.')) return false
-      const matched = WORKTREE_TICKET_PATTERN.exec(name)
-      if (!matched) return true
-      return !activeIds.has(matched[1]!.toUpperCase())
-    })
+    for (const entry of readdirSync(paths.worktreeDir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue
+      if (entry.isDirectory() && /^[0-9a-f]{8}$/i.test(entry.name)) {
+        const hashDir = join(paths.worktreeDir, entry.name)
+        const subs = readdirSync(hashDir, { withFileTypes: true }).filter(s => !s.name.startsWith('.'))
+        if (subs.length === 0) {
+          orphanedWorktrees.push(entry.name)
+          continue
+        }
+        for (const sub of subs) {
+          if (!sub.isDirectory()) continue
+          const matched = WORKTREE_TICKET_PATTERN.exec(sub.name)
+          if (matched && activeIds.has(matched[1]!.toUpperCase())) continue
+          const subPath = join(hashDir, sub.name)
+          const gitFile = join(subPath, '.git')
+          let dangling = !existsSync(gitFile)
+          if (!dangling) {
+            try {
+              const gm = /^gitdir:\s*(.+)$/m.exec(readFileSync(gitFile, 'utf8'))
+              if (gm?.[1] && !existsSync(resolve(subPath, gm[1].trim()))) dangling = true
+            } catch {}
+          }
+          if (!matched || dangling) orphanedWorktrees.push(`${entry.name}/${sub.name}`)
+        }
+        continue
+      }
+      const matched = WORKTREE_TICKET_PATTERN.exec(entry.name)
+      if (!matched || !activeIds.has(matched[1]!.toUpperCase())) orphanedWorktrees.push(entry.name)
+    }
   }
   return { orphanedWorktrees, orphanedLeases, staleOutbox }
 }

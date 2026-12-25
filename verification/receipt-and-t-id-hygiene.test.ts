@@ -11,6 +11,9 @@ import { inspectTranscriptUserTail } from '../src/hooks/agy-runtime.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { OutboxRelay, formatCoalescedOutboxText } from '../src/outbox-relay.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { getTicketMeta } from '../src/subtasks.ts'
+import { inspectTranscriptForAnomalies } from '../src/watchdog-anomaly.ts'
+import { WorkspaceManager } from '../src/workspace-manager.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 
 const HOOK_ENTRY = resolve(import.meta.dirname, '..', 'bin', 'auto-route-hook.mjs')
@@ -528,12 +531,23 @@ test('P0-Codex: Codex 隔离写单由 Coordinator 安全校验提交，空改动
     execFileSync('git', ['-C', ws, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'], { stdio: 'pipe' })
     const paths = resolvePaths({ homeDir: join(root, 'home') })
     const capturedInstructions: string[] = []
+    const capturedByTicket = new Map<string, string[]>()
     const inner = new InMemoryExecutorAdapter()
+    const origInnerStart = inner.startAssignment.bind(inner)
+    inner.startAssignment = async (ctx, roleModel) => {
+      const list = capturedByTicket.get(ctx.ticketId) ?? []
+      list.push(ctx.instructions)
+      capturedByTicket.set(ctx.ticketId, list)
+      return origInnerStart(ctx, roleModel)
+    }
     const codexAdapter = Object.assign(Object.create(Object.getPrototypeOf(inner)), inner, {
       adapter: 'codex-app-server' as const,
       async startAssignment(ctx: Parameters<typeof inner.startAssignment>[0], roleModel: Parameters<typeof inner.startAssignment>[1]) {
         capturedInstructions.push(ctx.instructions)
-        const handle = await inner.startAssignment(ctx, roleModel)
+        const handle = await origInnerStart(ctx, roleModel)
+        const list = capturedByTicket.get(ctx.ticketId) ?? []
+        list.push(ctx.instructions)
+        capturedByTicket.set(ctx.ticketId, list)
         return { ...handle, adapter: 'codex-app-server' as const }
       },
       deliverInput: inner.deliverInput.bind(inner),
@@ -574,7 +588,7 @@ test('P0-Codex: Codex 隔离写单由 Coordinator 安全校验提交，空改动
       }
 
       const emptyRes = await callWorkerReport({ accepted: true, requirementsVersion: 1, summary: '空报' })
-      assert.match(emptyRes.error?.message ?? '', /新提交/)
+      assert.match(emptyRes.error?.message ?? '', /新改动/)
       assert.equal(coord.domain.get(ticket!.id)?.status, 'running')
 
       writeFileSync(join(wt.worktreePath, 'credentials.json'), '{"secret":1}\n', 'utf8')
@@ -596,6 +610,267 @@ test('P0-Codex: Codex 隔离写单由 Coordinator 安全校验提交，空改动
       assert.equal(readFileSync(join(ws, 'codex-doc.md'), 'utf8'), 'codex-landed\n')
       assert.equal(existsSync(join(ws, '.DS_Store')), false)
       assert.equal(execFileSync('git', ['-C', ws, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '')
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('P0-1/P2-2: 回执保留 GFM 表格结构、清洗裸 worktree 路径且长标题去重不重复', () => {
+  const longTitle = '排查并修复并发工作树回收策略以及长标题回执截断去重异常导致的用户重复阅读体验问题并补充完整的真机双宿主验收'
+  assert.ok(longTitle.length > 48)
+  const md = [
+    `「${longTitle}」`,
+    '',
+    '| 列A | 列B |',
+    '|---|---|',
+    '| 1 | 2 |',
+    '',
+    '参考路径 /Users/demo/.local/state/super-agent/worktrees/8710b5c5/T-49-g1（分支 feat/demo）',
+  ].join('\n')
+  const rendered = formatOutboxReceipts([{ title: longTitle, text: md }], '', true)
+  assert.ok(rendered.includes('| 列A | 列B |\n|---|---|\n| 1 | 2 |'), rendered)
+  assert.doesNotMatch(rendered, /\/worktrees\/[0-9a-f]{8}\//i)
+  const prefix = longTitle.slice(0, 20)
+  const occurrences = rendered.split(prefix).length - 1
+  assert.equal(occurrences, 1, rendered)
+})
+
+test('P0-2/P1-4/P2-1: Codex 漏报补收不代提交、脏主仓写单失败保锁、retry 持久化交接与 failed 标题直通', async () => {
+  await withTempRoot(async root => {
+    const ws = join(root, 'repo')
+    mkdirSync(ws, { recursive: true })
+    execFileSync('git', ['-C', ws, 'init', '-b', 'main'], { stdio: 'pipe' })
+    writeFileSync(join(ws, 'README.md'), 'init\n', 'utf8')
+    execFileSync('git', ['-C', ws, 'add', 'README.md'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', ws, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'], { stdio: 'pipe' })
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    const capturedInstructions: string[] = []
+    const capturedByTicket = new Map<string, string[]>()
+    const inner = new InMemoryExecutorAdapter()
+    const origInnerStart = inner.startAssignment.bind(inner)
+    inner.startAssignment = async (ctx, roleModel) => {
+      const list = capturedByTicket.get(ctx.ticketId) ?? []
+      list.push(ctx.instructions)
+      capturedByTicket.set(ctx.ticketId, list)
+      return origInnerStart(ctx, roleModel)
+    }
+    const codexAdapter = Object.assign(Object.create(Object.getPrototypeOf(inner)), inner, {
+      adapter: 'codex-app-server' as const,
+      async startAssignment(ctx: Parameters<typeof inner.startAssignment>[0], roleModel: Parameters<typeof inner.startAssignment>[1]) {
+        capturedInstructions.push(ctx.instructions)
+        const handle = await origInnerStart(ctx, roleModel)
+        const list = capturedByTicket.get(ctx.ticketId) ?? []
+        list.push(ctx.instructions)
+        capturedByTicket.set(ctx.ticketId, list)
+        return { ...handle, adapter: 'codex-app-server' as const }
+      },
+      deliverInput: inner.deliverInput.bind(inner),
+      requestStop: inner.requestStop.bind(inner),
+      confirmQuiescence: inner.confirmQuiescence.bind(inner),
+    })
+    let routerLlmCalls = 0
+    const coord = new CoordinatorServer({
+      paths,
+      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false },
+      adapters: { 'codex-app-server': codexAdapter, memory: inner },
+      watchdogIntervalMs: null,
+      coalesceMs: 10,
+      notificationsEnabled: false,
+      residentRouterHandler: async () => {
+        routerLlmCalls += 1
+        return { reply: 'llm', mode: 'reply' }
+      },
+    })
+    await coord.start()
+    try {
+      const [missedTk] = coord.domain.submit({
+        opId: 'p02-codex-missed',
+        workspace: ws,
+        channel: { surface: 'codex-cli', clientSessionId: 'win-p02-missed' },
+        message: '漏报补收禁止代提交',
+        tasks: [{ title: 'Codex 漏报单', instructions: 'edit half.txt', mode: 'write', role: 'worker', targetPool: 'codex-cli', gitDeliveryMode: 'local_only' }],
+      })
+      await coord.domain.dispatchTick({ 'codex-app-server': codexAdapter, memory: inner })
+      const mRow = coord.domain.store.getTicketIndex(missedTk!.id)!
+      const mHandle = coord.domain.store.getWorkerHandle(mRow.activeAssignmentId!)!
+      const mWt = coord.domain.store.getDoc<{ worktreePath: string }>('worktree', missedTk!.id)!
+      writeFileSync(join(mWt.worktreePath, 'half.txt'), 'wip\n', 'utf8')
+      const afterMissed = await coord.domain.verifyMissedResult(missedTk!.id, {
+        assignmentId: mHandle.assignmentId,
+        generation: mHandle.generation,
+        requirementsVersion: 1,
+        threadId: mHandle.hostSessionId,
+        summary: '已完成部分修改',
+        accepted: true,
+      }, { 'codex-app-server': codexAdapter, memory: inner })
+      assert.notEqual(afterMissed.status, 'completed')
+      assert.equal(existsSync(join(ws, 'half.txt')), false)
+
+      const wsMain = join(root, 'repo-main')
+      mkdirSync(wsMain, { recursive: true })
+      execFileSync('git', ['-C', wsMain, 'init', '-b', 'main'], { stdio: 'pipe' })
+      writeFileSync(join(wsMain, 'README.md'), 'init\n', 'utf8')
+      execFileSync('git', ['-C', wsMain, 'add', 'README.md'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', wsMain, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'], { stdio: 'pipe' })
+      const [dirtyMainTk] = coord.domain.submit({
+        opId: 'p02-dirty-main',
+        workspace: wsMain,
+        channel: { surface: 'agy-app', clientSessionId: 'win-p02-dirty' },
+        message: '主仓脏改保锁',
+        tasks: [{ title: '主仓写单', instructions: 'edit main', mode: 'write', role: 'worker', isolateWorktree: false, gitDeliveryMode: 'local_only' }],
+      })
+      await coord.domain.dispatchTick({ 'codex-app-server': codexAdapter, memory: inner })
+      const dRow = coord.domain.store.getTicketIndex(dirtyMainTk!.id)!
+      const dHandle = coord.domain.store.getWorkerHandle(dRow.activeAssignmentId!)!
+      writeFileSync(join(dHandle.workspaceDir, 'dirty.txt'), 'dirty\n', 'utf8')
+      inner.markExited(dHandle.assignmentId)
+      const afterReject = await coord.domain.verifyAndComplete(dirtyMainTk!.id, {
+        assignmentId: dHandle.assignmentId,
+        generation: dHandle.generation,
+        requirementsVersion: 1,
+        threadId: dHandle.hostSessionId,
+        summary: '遇到阻碍待人工处理',
+        accepted: false,
+      }, { 'codex-app-server': codexAdapter, memory: inner })
+      assert.equal(afterReject.status, 'needs_reconcile')
+      assert.ok(coord.domain.store.listLeases().some(l => l.ticketId === dirtyMainTk!.id))
+
+      await coord.domain.reconcile({ opId: 'p14-retry', id: dirtyMainTk!.id, action: 'retry', adapters: { 'codex-app-server': codexAdapter, memory: inner } })
+      const meta = getTicketMeta(coord.domain.store, dirtyMainTk!.id)
+      assert.ok((meta.budgetBaseGeneration ?? 0) >= 1)
+      assert.ok(meta.lastStopReason?.includes('阻碍'))
+      await coord.domain.dispatchTick({ 'codex-app-server': codexAdapter, memory: inner })
+      const dirtyInsts = capturedByTicket.get(dirtyMainTk!.id) ?? []
+      const lastInst = dirtyInsts[dirtyInsts.length - 1] ?? ''
+      assert.match(lastInst, /上一代中断\/失败原因:/)
+
+      const [failTk] = coord.domain.submit({
+        opId: 'p21-fail-fp',
+        workspace: ws,
+        channel: { surface: 'agy-app', clientSessionId: 'win-p21-fail' },
+        message: '失败恢复直通测试',
+        tasks: [{ title: '失败直通测试', instructions: 'read', mode: 'live_read', role: 'worker' }],
+      })
+      await coord.domain.dispatchTick({ 'codex-app-server': codexAdapter, memory: inner })
+      const fRow = coord.domain.store.getTicketIndex(failTk!.id)!
+      coord.domain.fail(failTk!.id, '模拟失败', fRow.activeAssignmentId!, fRow.activeGeneration, { confirmedQuiescent: true })
+      assert.equal(coord.domain.get(failTk!.id)?.status, 'failed')
+      const launchEffects = coord.domain.store.db.prepare("SELECT COUNT(*) AS cnt FROM sa_engine_effect WHERE ticket_id = ? AND kind = 'launch'").get(fRow.coreId) as { cnt: number }
+      assert.equal(launchEffects.cnt, 0)
+      const callsBefore = routerLlmCalls
+      const resumed = await coord.residentRouter.handleTurn({
+        surface: 'agy-app',
+        clientSessionId: 'win-p21-fail',
+        workspace: ws,
+        text: '恢复 失败直通测试 任务',
+      })
+      assert.equal(resumed.route, 'fast_path')
+      assert.equal(routerLlmCalls, callsBefore)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('P0-3/P1-1/P1-2/P1-3: .DS_Store 过滤、悬空工作树清理、分页读免误杀与 passthrough 拉取回执', async () => {
+  await withTempRoot(async root => {
+    const repo = join(root, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+    execFileSync('git', ['-C', repo, 'init', '-b', 'main'], { env: gitEnv, stdio: 'pipe' })
+    writeFileSync(join(repo, 'a.txt'), 'init\n', 'utf8')
+    execFileSync('git', ['-C', repo, 'add', 'a.txt'], { env: gitEnv, stdio: 'pipe' })
+    execFileSync('git', ['-C', repo, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'], { env: gitEnv, stdio: 'pipe' })
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    const wm = new WorkspaceManager({ paths })
+    const wt = wm.allocateWorktree(repo, { ticketId: 'T-01', generation: 1, title: 'ds-store-test' })
+    writeFileSync(join(wt.worktreePath, 'ok.txt'), 'ok\n', 'utf8')
+    writeFileSync(join(wt.worktreePath, '.DS_Store'), 'junk', 'utf8')
+    const prevGlobal = process.env.GIT_CONFIG_GLOBAL
+    process.env.GIT_CONFIG_GLOBAL = '/dev/null'
+    try {
+      const committed = wm.commitIsolatedWorktreeChanges(wt, 'ds-store-test')
+      assert.equal(committed.committed, true)
+      assert.equal(wm.inspectWorktreeStatus(wt.worktreePath).dirty, false)
+    } finally {
+      if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL
+      else process.env.GIT_CONFIG_GLOBAL = prevGlobal
+    }
+
+    const danglingParent = join(paths.worktreeDir, 'deadbeef')
+    const danglingWt = join(danglingParent, 'T-99-g1')
+    mkdirSync(danglingWt, { recursive: true })
+    writeFileSync(join(danglingWt, '.git'), 'gitdir: /nonexistent/temp/repo/.git/worktrees/T-99-g1\n', 'utf8')
+    const trashRoot = join(root, 'trash')
+    const pruneFn = (wm as unknown as { pruneDanglingWorktrees?: (ids: ReadonlySet<string>, tr?: string) => { movedToTrash: string[]; removedEmptyHashes: string[] } }).pruneDanglingWorktrees
+    assert.equal(typeof pruneFn, 'function')
+    const pruned = pruneFn!.call(wm, new Set<string>(), trashRoot)
+    assert.equal(existsSync(danglingWt), false)
+    assert.equal(existsSync(danglingParent), false)
+    assert.equal(existsSync(wt.worktreePath), true)
+    assert.ok(pruned.movedToTrash.length >= 1)
+
+    const tPaged = join(root, 'paged.jsonl')
+    writeFileSync(tPaged, [0, 46080, 92160, 138240].map(off => JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'read_file', args: { Path: '/repo/big.svg', StartLine: 1, EndLine: 200, ByteOffset: off } }],
+    })).join('\n'), 'utf8')
+    assert.ok(inspectTranscriptForAnomalies(tPaged).maxRepeatedReadSig < 4)
+
+    const tEdited = join(root, 'edited.jsonl')
+    writeFileSync(tEdited, [
+      { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.ts', StartLine: 1, EndLine: 50 } }] },
+      { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.ts', StartLine: 1, EndLine: 50 } }] },
+      { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'edit_file', args: { Path: '/repo/a.ts' } }] },
+      { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.ts', StartLine: 1, EndLine: 50 } }] },
+      { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.ts', StartLine: 1, EndLine: 50 } }] },
+    ].map(r => JSON.stringify(r)).join('\n'), 'utf8')
+    assert.ok(inspectTranscriptForAnomalies(tEdited).maxRepeatedReadSig < 4)
+
+    const tLoop = join(root, 'loop.jsonl')
+    writeFileSync(tLoop, [1, 2, 3, 4].map(() => JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.ts', StartLine: 1, EndLine: 50 } }],
+    })).join('\n'), 'utf8')
+    assert.equal(inspectTranscriptForAnomalies(tLoop).maxRepeatedReadSig, 4)
+
+    const hookPaths = resolvePaths({ homeDir: join(root, 'hook-home') })
+    const coord = new CoordinatorServer({
+      paths: hookPaths,
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      watchdogIntervalMs: null,
+      coalesceMs: 10,
+      notificationsEnabled: false,
+      residentRouterHandler: async () => ({ reply: 'ok', mode: 'reply' }),
+    })
+    await coord.start()
+    try {
+      const invokeCodexHook = (payload: Record<string, unknown>) => new Promise<string>((res, rej) => {
+        const child = spawn(process.execPath, [HOOK_ENTRY, '--host', 'codex', '--event', 'UserPromptSubmit', '--home', hookPaths.homeDir], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        let out = ''
+        child.stdout.on('data', d => { out += String(d) })
+        child.on('error', rej)
+        child.on('close', () => res(out.trim()))
+        child.stdin.end(JSON.stringify(payload))
+      })
+      const emptyOut = await invokeCodexHook({ session_id: 'pass-s1', cwd: repo, prompt: '你好' })
+      assert.equal(emptyOut, '{}')
+      assert.equal(coord.domain.store.getRouterSession('codex-cli', 'pass-s1'), undefined)
+
+      coord.domain.store.enqueueOutbox({
+        id: 'ob-pass-drain',
+        channel: { source: 'local:codex-cli', thread: 'pass-s1', address: { surface: 'codex-cli', clientSessionId: 'pass-s1', workspace: repo } },
+        kind: 'reply',
+        text: '后台任务已完成交付',
+      }, true)
+      const drainedOut = await invokeCodexHook({ session_id: 'pass-s1', cwd: repo, prompt: '继续' })
+      assert.match(drainedOut, /后台任务已完成交付/)
+      assert.equal(coord.domain.store.getOutboxById('ob-pass-drain')?.status, 'sent')
+      assert.equal(coord.domain.store.getRouterSession('codex-cli', 'pass-s1'), undefined)
     } finally {
       await coord.stop()
     }

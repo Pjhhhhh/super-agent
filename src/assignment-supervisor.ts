@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { createHash } from 'node:crypto'
 import {
@@ -472,6 +472,9 @@ export class AssignmentSupervisor {
         try { unlinkSync(join(this.paths.workerTokenDir, entry)) } catch {}
       }
     }
+    const safeId = assignmentId.replace(/[^A-Za-z0-9._-]/g, '_')
+    try { unlinkSync(join(this.paths.homeDir, 'seatbelt', `${safeId}-g${generation}.sb`)) } catch {}
+    try { rmdirSync(join(this.paths.homeDir, 'tmp', `${safeId}-g${generation}`)) } catch {}
   }
 
   resolveActiveWorkerToken(rawToken: string | null): WorkerTokenRecord | null {

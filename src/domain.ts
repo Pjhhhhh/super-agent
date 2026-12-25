@@ -4585,7 +4585,9 @@ export class Domain {
               waitReason:'正在启动，收到执行句柄后停止并确认静默'})
             return ticketId
           }
-          this.store.deleteDoc('takeover_migration', row.id)
+          const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
           this.store.releaseLease(row.id)
           if (row.activeAssignmentId) this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
         }
@@ -4602,7 +4604,9 @@ export class Domain {
         if (target === 'cancelled') {
           this.finishAssessment(row, '')
           this.engine.stopTicket(row.coreId, '用户取消')
-          this.store.deleteDoc('takeover_migration', row.id)
+          const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
           this.store.releaseLease(row.id)
           if (row.activeAssignmentId && row.activeGeneration > 0) {
             this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
@@ -4625,12 +4629,12 @@ export class Domain {
     return this.view(this.requireTicket(ticketId))
   }
 
-  private endCoreAssignmentAndRetry(coreId: string, handle: WorkerHandleRow, status: AssignmentStatus, reason: string): void {
+  private endCoreAssignmentAndRetry(coreId: string, handle: WorkerHandleRow, status: AssignmentStatus, reason: string, retry = true): void {
     this.store.saveWorkerHandle({ ...handle, status, endedAt: this.now() })
     const core = this.store.tickets.get(coreId)
     if (core && !core.ended && runningAssignment(core)?.id === handle.assignmentId) {
       this.engine.report(coreId, { state: 'failed', summary: reason })
-      this.engine.retryTicket(coreId)
+      if (retry) this.engine.retryTicket(coreId)
     }
   }
 
@@ -6020,7 +6024,7 @@ export class Domain {
     let gate: LandingGateResult
     if (!report.accepted) {
       gate = { passed: false, summary: '执行方自行报告结果待回修', evidence: [] }
-    } else if (allocatedTree && handle.accessMode === 'write' && handle.adapter === 'codex-app-server' && this.workspaces) {
+    } else if (reportSource !== 'missed_recovery' && allocatedTree && handle.accessMode === 'write' && handle.adapter === 'codex-app-server' && this.workspaces) {
       try {
         this.workspaces.commitIsolatedWorktreeChanges(allocatedTree, stillVerifying.title)
         gate = await this.landingGate(ctx)
@@ -6093,61 +6097,25 @@ export class Domain {
         ? `> ${tree && !fastForwardedLocal && !localDeliveryLine.includes(tree.branchName) ? `分支 \`${tree.branchName}\`：` : ''}${localDeliveryLine}`
         : ''
       const finalSummary = [report.summary, gateLine, deliveryNote].filter(Boolean).join('\n\n')
-      const reportId = key(
-        'report',
-        currentHandle.assignmentId,
-        String(currentHandle.generation),
-        report.threadId ?? currentHandle.hostSessionId,
-        report.turnId ?? currentHandle.hostTurnId ?? '',
-        String(report.requirementsVersion),
-        finalSummary,
-        String(gate.passed),
-      )
+      const reportId = key('report', currentHandle.assignmentId, String(currentHandle.generation), report.threadId ?? currentHandle.hostSessionId, report.turnId ?? currentHandle.hostTurnId ?? '', String(report.requirementsVersion), finalSummary, String(gate.passed))
 
       if (!gate.passed) {
         const missing = gate.missing?.length ? gate.missing : [gate.summary ?? '验收门禁未通过']
-        this.saveVerificationFinding(fresh.id, {
-          passed: false,
-          source: reportSource,
-          satisfied: gate.satisfied ?? [],
-          missing,
-          at,
-        })
-        if (gate.needsReconcile === true) {
-          return this.needsReconcile(fresh.id, finalSummary, currentHandle.assignmentId, currentHandle.generation)
-        }
-        this.saveReport({
-          id: reportId,
-          ticketId: fresh.id,
-          assignmentId: currentHandle.assignmentId,
-          generation: currentHandle.generation,
-          threadId: report.threadId ?? currentHandle.hostSessionId,
-          turnId: report.turnId ?? currentHandle.hostTurnId,
-          requirementsVersion: report.requirementsVersion,
-          summary: finalSummary,
-          accepted: false,
-          state: 'rejected',
-          at,
-        }, mergedEvidence)
-        this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'failed', finalSummary)
-        this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
-
+        this.saveVerificationFinding(fresh.id, { passed: false, source: reportSource, satisfied: gate.satisfied ?? [], missing, at })
+        if (gate.needsReconcile === true) return this.needsReconcile(fresh.id, finalSummary, currentHandle.assignmentId, currentHandle.generation)
         const canAutoRetry = report.accepted && fresh.gateRetries < this.maxGateRetries
-        if (!canAutoRetry) this.finishAssessment(fresh, '')
-        if (fresh.accessMode === 'write' && canAutoRetry) {
-          this.store.markLeaseDirty(fresh.id, currentHandle.assignmentId, currentHandle.generation, true)
-        } else {
-          this.store.releaseLease(fresh.id, currentHandle.assignmentId)
+        if (!canAutoRetry && fresh.accessMode === 'write' && this.workspaces?.inspectWorkspace(currentHandle.workspaceDir).isGitRepo && this.workspaces.inspectWorktreeStatus(currentHandle.workspaceDir).dirty) {
+          return this.needsReconcile(fresh.id, `验收门禁未通过: ${finalSummary}`, currentHandle.assignmentId, currentHandle.generation)
         }
+        this.saveReport({ id: reportId, ticketId: fresh.id, assignmentId: currentHandle.assignmentId, generation: currentHandle.generation, threadId: report.threadId ?? currentHandle.hostSessionId, turnId: report.turnId ?? currentHandle.hostTurnId, requirementsVersion: report.requirementsVersion, summary: finalSummary, accepted: false, state: 'rejected', at }, mergedEvidence)
+        this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'failed', finalSummary, canAutoRetry)
+        this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
+        if (!canAutoRetry) this.finishAssessment(fresh, '')
+        if (fresh.accessMode === 'write' && canAutoRetry) this.store.markLeaseDirty(fresh.id, currentHandle.assignmentId, currentHandle.generation, true)
+        else this.store.releaseLease(fresh.id, currentHandle.assignmentId)
         const core = this.coreTicket(fresh)
         if (!canAutoRetry && core.channels[0]) {
-          this.store.enqueueOutbox({
-            id: key('gate-failed-alert', fresh.id, currentHandle.assignmentId, String(currentHandle.generation)),
-            channel: core.channels[0],
-            kind: 'notice',
-            ticketId: fresh.id,
-            text: `[验收未通过] ${fresh.title ? `「${fresh.title}」` : fresh.id}: ${missing.join('；')}`,
-          }, true)
+          this.store.enqueueOutbox({ id: key('gate-failed-alert', fresh.id, currentHandle.assignmentId, String(currentHandle.generation)), channel: core.channels[0], kind: 'notice', ticketId: fresh.id, text: `[验收未通过] ${fresh.title ? `「${fresh.title}」` : fresh.id}: ${missing.join('；')}` }, true)
         }
         this.store.updateTicketIndex({
           ...fresh,
@@ -6474,7 +6442,7 @@ export class Domain {
       if (row.accessMode !== 'live_read') return this.needsReconcile(row.id, reason, assignmentId, generation, opts)
       const draft = this.captureReportDraftOnFailure(row, handle)
       const finalReason = draft ? this.appendDraftHintToReason(row.id, reason, draft) : reason
-      this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', finalReason)
+      this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', finalReason, false)
       this.finishAssessment(row, '')
       this.store.releaseLease(row.id, assignmentId)
       this.onGenerationEnded?.(assignmentId, generation)
@@ -6992,7 +6960,9 @@ export class Domain {
       this.store.saveDoc('reconcile_audit', row.id, [...prevAudits, auditRecord])
 
       if (action === 'cancel') {
-        this.store.deleteDoc('takeover_migration', row.id)
+        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
         this.setManualPause(row.id, false)
         this.withdrawAllAttentions(row, 'withdrawn', false)
         const extItems = this.getPendingExternalInputs(row.id)
@@ -7041,6 +7011,8 @@ export class Domain {
         }
         this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核实无残留执行后重试')
       }
+      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
       this.store.deleteDoc('takeover_migration', row.id)
       this.releaseVerifiedLease(row, currentHandle, currentLease)
       this.store.updateTicketIndex({
@@ -8877,6 +8849,8 @@ export class Domain {
         if (stopErr) extraStopDetail = `（停止尝试失败: ${stopErr}）`
         else if (probe.reason) extraStopDetail = `（当前执行状态: ${probe.reason}）`
       }
+      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
       this.store.deleteDoc('takeover_migration', row.id)
       return {
         stopped: false,
@@ -8922,7 +8896,9 @@ export class Domain {
             unendedHandle.assignmentId,
             unendedHandle.generation,
           )
-          this.store.deleteDoc('takeover_migration', row.id)
+          const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
           return { stopped: false, failureReason: `迁移前缺少执行端 ${unendedHandle.adapter}，无法确认静默` }
         }
         const ref = handleRefOf(unendedHandle)
@@ -8931,7 +8907,9 @@ export class Domain {
           const stopErr = await safeRequestStop(oldAdapter, ref)
           if (stopErr) {
             this.needsReconcile(row.id, `迁移停止旧执行失败: ${stopErr}`, unendedHandle.assignmentId, unendedHandle.generation)
-            this.store.deleteDoc('takeover_migration', row.id)
+            const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
             return { stopped: false, failureReason: `迁移停止旧执行失败: ${stopErr}` }
           }
           q = await safeProbeQuiescence(oldAdapter, ref)
@@ -8939,7 +8917,9 @@ export class Domain {
         if (q.unknown || !q.quiescent) {
           const blockReason = q.reason ?? '迁移前旧执行停稳未确认，已保留租约等待核对'
           this.needsReconcile(row.id, blockReason, unendedHandle.assignmentId, unendedHandle.generation)
-          this.store.deleteDoc('takeover_migration', row.id)
+          const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
           return { stopped: false, failureReason: blockReason }
         }
       }
@@ -8990,6 +8970,8 @@ export class Domain {
         unendedHandle.assignmentId,
         unendedHandle.generation,
       )
+      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
       this.store.deleteDoc('takeover_migration', row.id)
       return { stopped: false, failureReason: `迁移前缺少执行端 ${unendedHandle.adapter}，无法确认停稳` }
     }
@@ -8999,6 +8981,8 @@ export class Domain {
     if (stopErr) {
       const reason = `迁移停止旧执行失败: ${stopErr}`
       this.needsReconcile(row.id, reason, unendedHandle.assignmentId, unendedHandle.generation)
+      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
       this.store.deleteDoc('takeover_migration', row.id)
       return { stopped: false, failureReason: reason }
     }
@@ -9007,6 +8991,8 @@ export class Domain {
     if (q.unknown || !q.quiescent) {
       const reason = q.reason ?? '迁移前旧执行停稳未确认，已保留租约等待核对'
       this.needsReconcile(row.id, reason, unendedHandle.assignmentId, unendedHandle.generation)
+      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
       this.store.deleteDoc('takeover_migration', row.id)
       return { stopped: false, failureReason: reason }
     }
@@ -9071,7 +9057,9 @@ export class Domain {
         this.finishAssessment(row, '')
         this.engine.stopTicket(row.coreId, '用户取消')
         this.store.releaseLease(row.id)
-        this.store.deleteDoc('takeover_migration', row.id)
+        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
           targetSurface: mig.targetSurface,
@@ -9112,7 +9100,9 @@ export class Domain {
           this.onGenerationEnded?.(lingering.assignmentId, lingering.generation)
         }
         this.store.releaseLease(row.id)
-        this.store.deleteDoc('takeover_migration', row.id)
+        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
           targetSurface: mig.targetSurface,
@@ -9147,7 +9137,9 @@ export class Domain {
       }
 
       if ((row.status === 'paused' && !opts.hadActiveRun && mig.originalStatus === 'paused') || waitingForThreads(row) || this.hasUnapprovedExternalInputs(row.id)) {
-        this.store.deleteDoc('takeover_migration', row.id)
+        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
           targetSurface: mig.targetSurface,
@@ -9187,7 +9179,9 @@ export class Domain {
           previousAssignmentId: opts.handle?.assignmentId ?? row.activeAssignmentId ?? null,
           previousGeneration: opts.handle?.generation ?? row.activeGeneration,
         })
-        this.store.deleteDoc('takeover_migration', row.id)
+        const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
+      this.store.deleteDoc('takeover_migration', row.id)
         const moved = this.store.transferTicketForeground({
           ticketId: row.id,
           targetSurface: mig.targetSurface,
@@ -9239,6 +9233,8 @@ export class Domain {
       const core = this.coreTicket(row)
       this.prepareNextPendingAssignmentForMigration(core, `从 ${mig.fromPool} 迁移至 ${mig.targetPool}`, restartNote)
 
+      const maxGen = Math.max(row.activeGeneration, ...this.store.listWorkerHandlesByTicket(row.id).map(h => h.generation))
+      saveTicketMeta(this.store, row.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(row.waitReason ? { lastStopReason: row.waitReason } : {}) })
       this.store.deleteDoc('takeover_migration', row.id)
       const moved = this.store.transferTicketForeground({
         ticketId: row.id,

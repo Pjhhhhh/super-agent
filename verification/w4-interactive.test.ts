@@ -12,6 +12,7 @@ import { getDeliveryAudit, recordDeliveryConfirmed } from '../src/delivery-audit
 import { Domain } from '../src/domain.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { OutboxRelay } from '../src/outbox-relay.ts'
+import { resolvePaths } from '../src/paths.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 
 function withTempDir<T>(run: (dir: string) => Promise<T> | T): Promise<T> {
@@ -50,7 +51,7 @@ test('W4-13 可靠回投：断连未 ACK 重取、防跨作用域/重复 ACK、�
     const domain = new Domain({
       dbPath: join(dir, 'w4-13.sqlite'),
       settings: makeSettings(),
-      workspaces: new WorkspaceManager(),
+      workspaces: new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) }),
       clock: clock.now,
       clockMs: clock.nowMs,
     })
@@ -127,7 +128,7 @@ test('W4-14 并发十单控制（改3/停6/查8）、忙时 Attention 定位与�
     const domain = new Domain({
       dbPath: join(dir, 'w4-14.sqlite'),
       settings: makeSettings(12),
-      workspaces: new WorkspaceManager(),
+      workspaces: new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) }),
       clock: clock.now,
       clockMs: clock.nowMs,
     })
@@ -203,7 +204,7 @@ test('W4-15 三入口六向接管、任务树递归迁移、冻结防旧代派�
     const domain = new Domain({
       dbPath: join(dir, 'w4-15.sqlite'),
       settings: makeSettings(10),
-      workspaces: new WorkspaceManager(),
+      workspaces: new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) }),
       clock: clock.now,
       clockMs: clock.nowMs,
     })

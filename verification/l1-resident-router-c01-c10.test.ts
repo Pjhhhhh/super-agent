@@ -470,7 +470,8 @@ test('L1 防踩坑专项：软超时快返、跨信封不混批、富媒体引�
         transcriptPath: join(dir, '.gemini', 'antigravity-cli', 'brain', fpWinId, 'transcript.jsonl'),
       })
       assert.equal(fpRes.terminationBehavior, 'terminate')
-      assert.ok(extractHookUserText('agy-cli', fpRes).includes(t1.id))
+      assert.ok(extractHookUserText('agy-cli', fpRes).includes(t1.title))
+      assert.doesNotMatch(extractHookUserText('agy-cli', fpRes), /\bT-\d+\b/i)
       assert.equal(coordinator.domain.store.getAttention(fpAtt.id)!.status, 'resolved')
       assert.equal(batches.length, 0, '唯一阻塞 Attention 精确选项答复必须走 Fast Path（常驻 Router 0 调用）')
 

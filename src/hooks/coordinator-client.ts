@@ -207,8 +207,9 @@ export function formatOutboxReceipts(deliveredOutbox: unknown, replyText: unknow
     const ids = Array.isArray(item.ticketIds) && item.ticketIds.length > 0
       ? item.ticketIds.map(id => String(id))
       : (item.ticketId ? [String(item.ticketId)] : [])
-    const rawTitle = item.title ? String(item.title).trim().slice(0, 48) : ''
-    const formatted = formatReceiptBody(item.text, rawTitle)
+    const fullTitle = item.title ? String(item.title).trim() : ''
+    const rawTitle = fullTitle.slice(0, 48)
+    const formatted = formatReceiptBody(item.text, fullTitle)
     if (markdown && rawTitle && formatted.text.includes('\n')) {
       return `**${rawTitle}**\n\n${formatted.text}${formatted.hint}`
     }

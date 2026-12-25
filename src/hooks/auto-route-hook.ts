@@ -358,7 +358,37 @@ async function runHook(): Promise<Record<string, unknown>> {
   }
 
   if (effectiveMode !== 'auto-route') {
-    const pendingCtx = consumePendingForegroundContext()
+    let pendingCtx = consumePendingForegroundContext()
+    if (isPromptTurn && sessionId && surface !== 'agy-app') {
+      const liveDaemon = readLiveDaemon(homeDir)
+      if (liveDaemon) {
+        const hb = await postCoordinator(liveDaemon, '/router/heartbeat', {
+          surface,
+          clientSessionId: sessionId,
+          workspace,
+          ...(workspaces.length > 1 ? { workspaces } : {}),
+          status: 'idle',
+          passthroughDrainOnly: true,
+          requireOutboxAck: true,
+        }, 600).catch(() => null)
+        if (hb && Array.isArray(hb.deliveredOutbox) && hb.deliveredOutbox.length > 0) {
+          const receiptText = formatOutboxReceipts(hb.deliveredOutbox, '', true)
+          if (receiptText) pendingCtx = pendingCtx ? `${receiptText}\n\n${pendingCtx}` : receiptText
+          const ackIds = hb.deliveredOutbox
+            .map(item => (isRecord(item) && typeof item.ackId === 'string' ? item.ackId : ''))
+            .filter(Boolean)
+          if (ackIds.length > 0) {
+            await postCoordinator(liveDaemon, '/router/heartbeat', {
+              surface,
+              clientSessionId: sessionId,
+              workspace,
+              ackOutbox: ackIds,
+              deliveryProof: { kind: 'hook_injected', at: new Date().toISOString() },
+            }, 600).catch(() => null)
+          }
+        }
+      }
+    }
     return formatHostOutput(host, event, pendingCtx ? { context: pendingCtx } : {})
   }
 

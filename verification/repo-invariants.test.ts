@@ -175,3 +175,17 @@ test('repo-invariants: 正式现状文档与架构图不包含已过时分支、
   }
   assert.deepEqual(hits, [], `现状文档或架构图残留过时过程记录或已移除功能表述: ${hits.join('; ')}`)
 })
+
+test('repo-invariants: verification/ 禁止无参 new WorkspaceManager() 泄漏正式 worktrees 目录', () => {
+  const hits: string[] = []
+  for (const rel of walkFiles('verification', ['.ts', '.mjs'])) {
+    if (rel === 'verification/repo-invariants.test.ts') continue
+    const lines = readFileSync(join(REPO_ROOT, rel), 'utf8').split('\n')
+    for (let i = 0; i < lines.length; i++) {
+      if (/new\s+WorkspaceManager\s*\(\s*\)/.test(lines[i]!)) {
+        hits.push(`${rel}:${i + 1}`)
+      }
+    }
+  }
+  assert.deepEqual(hits, [], `发现未隔离 paths 的 new WorkspaceManager(): ${hits.join(', ')}`)
+})

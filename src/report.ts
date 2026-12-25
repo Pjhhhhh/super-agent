@@ -152,7 +152,9 @@ function isCanaryTicket(row: Record<string, unknown>): boolean {
 
 function isTempTestWorkspace(workspaceDir: string): boolean {
   const norm = workspaceDir.replaceAll('\\', '/')
-  return norm.startsWith('/tmp/')
+  return norm === '/tmp'
+    || norm === '/private/tmp'
+    || norm.startsWith('/tmp/')
     || norm.startsWith('/private/tmp/')
     || norm.startsWith('/var/folders/')
     || norm.startsWith('/private/var/folders/')

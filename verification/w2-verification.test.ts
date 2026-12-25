@@ -12,6 +12,7 @@ import {
 } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { ForgeChannel } from '../src/forge-channel.ts'
+import { resolvePaths } from '../src/paths.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 
@@ -73,7 +74,7 @@ test('W2-06 统一验收与漏报补收：只读与写任务漏报补收通过�
     mkdirSync(wsRead, { recursive: true })
     initGitRepo(wsWrite)
 
-    const workspaces = new WorkspaceManager()
+    const workspaces = new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) })
     const gateCalls: string[] = []
     const domain = new Domain({
       dbPath: join(dir, 'db.sqlite'),
@@ -243,7 +244,7 @@ test('W2-07 父子工单汇聚与资源释放：maxWorkers=1 同仓不死锁、�
     const repoDir2 = join(dir, 'repo2')
     initGitRepo(repoDir2)
 
-    const workspaces = new WorkspaceManager()
+    const workspaces = new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) })
     let remoteDeliverCount = 0
     const domain = new Domain({
       dbPath: join(dir, 'db.sqlite'),
@@ -505,7 +506,7 @@ process.exit(0);
     const prevFakeSha = process.env.FAKE_HEAD_SHA
     process.env.FAKE_HEAD_SHA = sha1
 
-    const workspaces = new WorkspaceManager()
+    const workspaces = new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) })
     const forge = new ForgeChannel({
       workspaceManager: workspaces,
       ghBin: ghPath,

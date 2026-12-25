@@ -141,7 +141,8 @@ test('Dec23 修复 2: settings.json taskModels 校验及按任务类型自动分
         { title: '简单查询', instructions: '简单只读', mode: 'live_read' as const, role: 'worker' as const, complexity: 'simple' as const, expectModel: 'gemini-helium-high' },
         { title: '常规写码', instructions: '写功能', mode: 'write' as const, role: 'worker' as const, complexity: 'standard' as const, isolateWorktree: false, expectModel: 'gemini-4-neon-high' },
         { title: '复杂重构', instructions: '架构调整', mode: 'write' as const, role: 'worker' as const, complexity: 'complex' as const, isolateWorktree: false, expectModel: 'gemini-4-neon-high' },
-        { title: '只读分析', instructions: '根因分析', mode: 'live_read' as const, role: 'worker' as const, complexity: 'standard' as const, expectModel: 'gemini-4-carbon-high' },
+        { title: '常规只读', instructions: '查源码', mode: 'live_read' as const, role: 'worker' as const, complexity: 'standard' as const, expectModel: 'gemini-4-neon-high' },
+        { title: '深度分析', instructions: '根因分析', mode: 'live_read' as const, role: 'worker' as const, complexity: 'complex' as const, expectModel: 'gemini-4-carbon-high' },
         { title: '独立审查', instructions: '代码审查', mode: 'live_read' as const, role: 'reviewer' as const, complexity: 'complex' as const, expectModel: 'gemini-4-carbon-high' },
         { title: '显式覆盖', instructions: '用户点名', mode: 'write' as const, role: 'worker' as const, complexity: 'simple' as const, model: 'claude-sonnet-5-5-high', modelLocked: true, isolateWorktree: false, expectModel: 'claude-sonnet-5-5-high' },
       ]

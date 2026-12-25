@@ -680,7 +680,7 @@ export class Watchdog {
           },
           kind: 'notice',
           ticketId: row.id,
-          text: `[Watchdog 恢复更新] ${row.id} 已恢复至 ${row.status}，原异常已解除。`,
+          text: `[Watchdog 恢复更新] ${row.title ? `「${row.title}」` : row.id} 已恢复至 ${row.status}，原异常已解除。`,
         }, true)
         delete alertMap[row.id]
         alertsChanged = true

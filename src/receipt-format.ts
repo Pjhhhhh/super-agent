@@ -1,7 +1,6 @@
 const MACHINE_ATTENTION_PREFIX_RE = /^\[\s*T-\d+\s*\|\s*(?:kind=(?:approval|question)\s*\|\s*gen=\d+\s*\||event_approval\s*\|)\s*ws=[^\]]+\]\s*/i
 const NOTICE_TAG_RE = /^\[(Watchdog\s+(?:异常自动暂停|偏离提醒|恢复更新|安全自动恢复|安全恢复已达上限)(?:\s*\([^)]*\))?|预算熔断自动暂停|预算提醒|验收未通过|事件需重评授权)\]\s*/i
-const WORKTREE_ABS_PATH_RE = /工作树\s+\/[^\n]*?\/worktrees\/[^\s\n]+\s*/g
-const LIST_OR_QUOTE_LINE_RE = /^\s*(?:[-*+]|\d+\.|>)\s/
+const WORKTREE_ABS_PATH_RE = /(?:工作树\s+)?\/[^\s\n`"'()（），。；]*?\/worktrees\/[0-9a-f]{8}\/[A-Za-z0-9._-]+(?:-g\d+)?\s*|工作树\s+\/[^\n]*?\/worktrees\/[^\s\n]+\s*/gi
 const FAST_CONTROL_SHORT_RE = /^(暂停|取消|停止|恢复重试|恢复|重试|继续)(?:当前|刚才的?|这个)?(?:任务|工单)?$/i
 const FAST_CONTROL_TITLED_RE = /^(暂停|取消|停止|恢复重试|恢复|重试|继续)\s+([\s\S]+?)$/i
 const WRAPPER_HEADER_RE = /^(?:Created At:[^\n]*\n)?(?:Completed At:[^\n]*\n)?(?:Command exited with code \d+\.\s*)?(?:Command output:\s*)?/i
@@ -57,25 +56,7 @@ export function formatReceiptBody(rawText: unknown, title?: string | null): {
 }
 
 function normalizeReceiptMarkdown(text: string): string {
-  const lines = text.split('\n')
-  const out: string[] = []
-  let inFence = false
-  for (let i = 0; i < lines.length; i++) {
-    const cur = lines[i]!
-    const trimmed = cur.trim()
-    if (/^```/.test(trimmed)) {
-      inFence = !inFence
-      out.push(cur)
-      continue
-    }
-    out.push(cur)
-    if (inFence || i === lines.length - 1) continue
-    const next = lines[i + 1]!
-    if (!trimmed || !next.trim()) continue
-    if (LIST_OR_QUOTE_LINE_RE.test(cur) && LIST_OR_QUOTE_LINE_RE.test(next)) continue
-    out.push('')
-  }
-  return out.join('\n').replace(/\n{3,}/g, '\n\n')
+  return text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n')
 }
 
 export interface FastControlCandidate {

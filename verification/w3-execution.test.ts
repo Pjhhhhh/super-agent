@@ -59,7 +59,7 @@ test('W3-09 停稳再启、重启恢复矩阵、旧代回调隔离与保留服�
     const domain = new Domain({
       dbPath,
       settings: makeSettings(2),
-      workspaces: new WorkspaceManager(),
+      workspaces: new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) }),
       clock: clock.now,
       clockMs: clock.nowMs,
     })
@@ -128,7 +128,7 @@ test('W3-09 停稳再启、重启恢复矩阵、旧代回调隔离与保留服�
     const db2 = new Domain({
       dbPath,
       settings: makeSettings(2),
-      workspaces: new WorkspaceManager(),
+      workspaces: new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) }),
       clock: clock.now,
       clockMs: clock.nowMs,
     })
@@ -411,7 +411,7 @@ rl.on('line', line => {
       const domain = new Domain({
         dbPath: join(dir, 'd11.sqlite'),
         settings: makeSettings(2),
-        workspaces: new WorkspaceManager(),
+        workspaces: new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) }),
       })
       try {
         const [tk] = domain.submit({
@@ -503,7 +503,7 @@ test('W3-12 忙时追问三态账本、同文两次保留、跨重启核对不�
     const domain = new Domain({
       dbPath,
       settings: makeSettings(1, 1),
-      workspaces: new WorkspaceManager(),
+      workspaces: new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) }),
       clock: clock.now,
       clockMs: clock.nowMs,
     })
@@ -545,7 +545,7 @@ test('W3-12 忙时追问三态账本、同文两次保留、跨重启核对不�
     const domain2 = new Domain({
       dbPath,
       settings: makeSettings(1, 1),
-      workspaces: new WorkspaceManager(),
+      workspaces: new WorkspaceManager({ paths: resolvePaths({ homeDir: join(dir, 'home') }) }),
       clock: clock.now,
       clockMs: clock.nowMs,
     })
