@@ -12,6 +12,7 @@ import {
   RESIDENT_ROUTER_MCP_NAME,
 } from './workspace-guard.ts'
 
+import { resolveFastControlTarget } from './receipt-format.ts'
 export { isRouterPermissionAllowed }
 import { readAgyTranscriptModelEvidence, snapshotAgyTranscriptBoundary } from './adapters/agy-transcript.ts'
 import { readCodexRolloutModelEvidence, snapshotCodexRolloutBoundary } from './adapters/codex-transcript.ts'
@@ -1280,51 +1281,40 @@ export class ResidentRouter {
       }
     }
 
-    const singleControlMatch = !hasQuestionOrQuoteFraming(trimmed)
-      ? /^(暂停|取消|停止|恢复重试|恢复|重试|继续)(?:当前|刚才的?|这个)?(?:任务|工单)?$/i.exec(stripTerminalCommandPunctuation(trimmed))
+    const fastControl = !hasQuestionOrQuoteFraming(trimmed)
+      ? resolveFastControlTarget(trimmed, snapshot.activeTickets)
       : null
-    if (singleControlMatch) {
-      const verb = singleControlMatch[1]!
-      const action: ControlAction = verb === '暂停'
-        ? 'pause'
-        : ((verb === '恢复' || verb === '恢复重试' || verb === '重试' || verb === '继续') ? 'resume' : 'cancel')
-      const eligible = snapshot.activeTickets.filter(t => {
-        if (action === 'pause') return t.status === 'running' || t.status === 'launching' || t.status === 'queued'
-        if (action === 'resume') return t.status === 'paused' || t.status === 'failed' || t.status === 'needs_reconcile'
-        return !['completed', 'cancelled', 'failed'].includes(t.status)
-      })
-      if (eligible.length === 1) {
-        const target = eligible[0]!
-        if (domain.canReadReference(target.id, envelope.workspace, channel)) {
-          try {
-            const expectedRev = target.foregroundRevision
-            this.checkHolderAndRevision(target.id, channel, expectedRev)
-            const opId = randomUUID()
-            let latestStatus: string
-            if (this.options.onControlTicket) {
-              const controlled = await this.options.onControlTicket({
-                opId,
-                id: target.id,
-                action,
-                surface: envelope.surface,
-                clientSessionId: envelope.clientSessionId,
-                workspace: envelope.workspace,
-                ...(expectedRev !== undefined ? { expectedRevision: expectedRev } : {}),
-              })
-              latestStatus = domain.get(target.id)?.status ?? controlled.status
-            } else {
-              const result = domain.control({ opId, id: target.id, action })
-              await this.options.onAfterFastPath?.({ kind: 'control', ticketId: target.id })
-              latestStatus = domain.get(target.id)?.status ?? result.status
-            }
-            const targetLabel = target.title ? `「${target.title}」` : target.id
-            return {
-              kind: 'control',
-              ticketId: target.id,
-              reply: `${targetLabel} 已提交控制，当前状态 ${latestStatus}。`,
-            }
-          } catch {}
-        }
+    if (fastControl) {
+      const { action, target } = fastControl
+      if (domain.canReadReference(target.id, envelope.workspace, channel)) {
+        try {
+          const expectedRev = target.foregroundRevision
+          this.checkHolderAndRevision(target.id, channel, expectedRev)
+          const opId = randomUUID()
+          let latestStatus: string
+          if (this.options.onControlTicket) {
+            const controlled = await this.options.onControlTicket({
+              opId,
+              id: target.id,
+              action,
+              surface: envelope.surface,
+              clientSessionId: envelope.clientSessionId,
+              workspace: envelope.workspace,
+              ...(expectedRev !== undefined ? { expectedRevision: expectedRev } : {}),
+            })
+            latestStatus = domain.get(target.id)?.status ?? controlled.status
+          } else {
+            const result = domain.control({ opId, id: target.id, action })
+            await this.options.onAfterFastPath?.({ kind: 'control', ticketId: target.id })
+            latestStatus = domain.get(target.id)?.status ?? result.status
+          }
+          const targetLabel = target.title ? `「${target.title}」` : target.id
+          return {
+            kind: 'control',
+            ticketId: target.id,
+            reply: `${targetLabel} 已提交控制，当前状态 ${latestStatus}。`,
+          }
+        } catch {}
       }
     }
 

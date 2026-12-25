@@ -65,7 +65,7 @@ _Avoid_: 进度回执、结果包
 _Avoid_: 人工干预项、弹窗审批
 
 **Outbox**:
-按 **Channel** 排队并防抖合并或即时投递外部输出（`acknowledgement` / `reply` / `notice`）的待发账本，由 `OutboxRelay` 与 `DeliveryLedger` 统一负责 SSE 推流、同批合并、Heartbeat 顺风车去重、6 级投递证据校验与桌面提示；超过 6 条合并消息时保留 `outbox:pending` 与 `outbox:<id>` 供按需召回全文。
+按 **Channel** 排队并防抖合并或即时投递外部输出（`acknowledgement` / `reply` / `notice`）的待发账本，由 `OutboxRelay`、`DeliveryLedger` 与 `receipt-format` 统一负责 SSE 推流、同批合并、Heartbeat 顺风车去重、6 级投递证据校验、正文清洗与快捷操作指引及桌面提示；超过 6 条合并消息时保留 `outbox:pending` 与 `outbox:<id>` 供按需召回全文。
 _Avoid_: 消息回执、回调队列
 
 ### 角色与工作区隔离
@@ -87,7 +87,7 @@ _Avoid_: WorkerRuntime、执行驱动
 _Avoid_: 子代理容器、执行器
 
 **Watchdog**:
-独立运行的只读巡检角色，在正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，自动识别长任务 `checkpoint` 活跃、`parent_join` 豁免与 `host_unreachable`，仅在真实停滞或连续失败时发起有限安全恢复（`maxSafeRecoveries`）或诊断。
+独立运行的只读巡检角色，正常等待与休眠期间保持零模型开销，结合异步 `kern.waketime` 防误判并以有界并发 `probeQuiescenceOnce` 巡检，自动识别长任务 `checkpoint` 活跃、`parent_join` 豁免、健康多文件审计与 `host_unreachable`；对致命环境/PTY/沙箱错误与连读空转即时发起零模型安全自动暂停，对疑似偏离交由 L2 只读语义诊断（独立 `watchdogTokenUsage` 分账），仅在真实停滞或连续失败时发起有限安全恢复（`maxSafeRecoveries`）。
 _Avoid_: HealthWatchdog、心跳定时器
 
 **Access Mode**:

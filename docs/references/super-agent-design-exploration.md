@@ -26,9 +26,9 @@
   - **2.1 Router 层**：常驻全局协调节点与序点（Sequence Point），承接人类交互与跨任务汇总；**不直接执行具体任务**（可不配备改写/执行工具），无需介入单任务内部拆解，使用较轻量的模型即可兼顾速度与效果；外部事件拥堵时天然通过 Prefill 并行形成批处理（Batching）。
   - **2.2 Worker 层**：彼此上下文隔离、挂载完整执行工具并配置最强模型；不直接对人类输出，而是向 `Router` 汇报，由 `Router` 统一对人回复并同步全局记忆；内部可再派生 Subagent 或 Agent Team，对 `Router` 透明。
 - **本项目对照**：
-  - 三个前台入口默认直通（`passthrough`）。显式启用 `auto-route` 后，[auto-route-hook.mjs](../../bin/auto-route-hook.mjs) 与 [hooks-config.ts](../../src/hooks-config.ts) 让前台承担只读 `Router` 角色，并支持 `/direct <任务>` 单轮直通。
-  - 后台 `Worker` 收敛为 `agy-cli`（`AgyCliAdapter`，90s Warm Keep-Alive，承接 `agy-app` 与 `agy-cli` 入口）与 `codex-cli`（`CodexAppServerAdapter`）双执行池，各池独立配额（限流不跨体系自动转移）；[subtasks.ts](../../src/subtasks.ts) 支持父子工单权限单调收敛、级联取消与子全完后自动重入父单验收。
-  - [model-router.ts](../../src/model-router.ts) 与 [execution-admission.ts](../../src/execution-admission.ts) 落地 `RoleModel` 四角色分层、预算守卫与按 `(adapter, account, model)` 键的持久化准入冷却及受控单次降级。
+  - 三个前台入口默认直通（`passthrough`）。启用 `auto-route` 后，[src/hooks/](../../src/hooks/)（`bin/auto-route-hook.mjs` 为薄入口）与 [hooks-config.ts](../../src/hooks-config.ts) 拦截纯文本发话转发至 `Coordinator` 托管的双生态常驻轻量 [ResidentRouter](../../src/resident-router.ts)（前台重模型零调用），并支持 `/direct <任务>` 单轮直通与明确归属控制/答复（含按标题精确匹配）的零模型 Fast Path。
+  - 后台 `Worker` 收敛为 `agy-cli`（`AgyCliAdapter`，90s Warm Keep-Alive，默认关闭 Seatbelt 并保留 Opt-In 与 ACP 护栏，承接 `agy-app` 与 `agy-cli` 入口）与 `codex-cli`（`CodexAppServerAdapter`，默认启用内核 Seatbelt）双执行池，各池独立配额（限流不跨体系自动转移）；[subtasks.ts](../../src/subtasks.ts) 支持父子工单权限单调收敛、级联取消与子全完后自动重入父单验收。
+  - [model-router.ts](../../src/model-router.ts)、[model-proof.ts](../../src/model-proof.ts) 与 [execution-admission.ts](../../src/execution-admission.ts) 落地 `RoleModel` 四角色分层、选配非缓存预算熔断、三级模型证明链与按 `(adapter, account, model)` 键的持久化准入冷却及受控单次降级。
 
 ---
 
@@ -50,8 +50,8 @@
 - **4.1 全双工异步交互**：经典 ReAct Loop 调用同步工具会阻塞新输入；将耗时操作改为异步 `start()` / `stop()`，调用后立即返回“已启动”，后台完成后再以事件消息投递回会话，前台随时可继续接收用户新指令。
 - **4.2 多信道带宽匹配**：IM 等即时信道侧重低打扰短结论（文中实证约束单次回复不超过 100 词）；GitHub/邮件/文档等异步信道侧重高信息密度的结构化交付（背景、改动说明与验证结果）。
 - **本项目对照**：
-  - `sa_submit` 返回受理编号与状态。`PostToolUse` 提醒主会话结束本轮。AGY 可用 `await-outbox` 监听，Codex 可经心跳取回结果。[OutboxRelay](../../src/outbox-relay.ts) 按入口、会话和实际目录回投。Hook 和选择显式确认的 SSE 客户端支持断线补领，三端主动起轮与接管仍待实测。
-  - 交互面按信道分层：聊天窗口输出简明汇总，MCP App 面板与 `super-agent rex` 展示实时队列与有效非缓存 Token（`computeEffectiveTokens`），GitHub（`gh`）与 Gitea（`tea`）按仓库规范创建结构化 PR。
+  - `sa_submit` 立即返回受理状态。AGY App 空闲原窗经 `/router/push-claim` 零重模型主动渲染，AGY CLI 与 Codex CLI 经 `super-agent agy` / `super-agent codex` 实时回投，[OutboxRelay](../../src/outbox-relay.ts) 与 [receipt-format.ts](../../src/receipt-format.ts) 按入口、会话和实际目录清洗并规范化 `\n\n` 分段防折叠后回投；Hook 与显式确认 SSE 客户端支持断线补领。
+  - 交互面按信道分层：聊天窗口输出简明结论要点、快捷指引与紧凑弱化页脚（`formatCompactReceiptFooter`），MCP App 面板与 `super-agent rex` 展示实时队列、置顶审批与有效非缓存 Token（`computeEffectiveTokens`），GitHub（`gh`）与 Gitea（`tea`）按仓库规范创建结构化 PR。
 
 ---
 
@@ -65,7 +65,7 @@
 ## 6. Watchdog（外部 Control Loop）
 
 - **原文设计**：分布式长跑系统不能仅靠进程存活探测，因为模型可能陷入无效循环或偏离目标；因此在主系统外引入独立的 `Watchdog` 控制回路，兼具基础设施故障恢复与模型语义进度诊断能力。
-- **本项目对照**：[watchdog.ts](../../src/watchdog.ts) 实现零模型开销的确定性巡检基线（异步 `readMacOsWakeTimeMsAsync` 休眠检测 + 120s 唤醒宽限期、有界并发 `probeQuiescenceOnce` 防阻塞、`agy-app` 60s 静默宽限期、等待 `Attention` 与 `429` 退避免超时、`needsReconcile` 代次 CAS 对账），并保留三阈值熔断的只读 `roles.watchdog` 诊断钩子（全机并发 1、单工单冷却 15m、同指纹最多 2 次）。
+- **本项目对照**：[watchdog.ts](../../src/watchdog.ts)、[watchdog-anomaly.ts](../../src/watchdog-anomaly.ts) 与 [watchdog-semantic.ts](../../src/watchdog-semantic.ts) 组合实现双层巡检：底层零模型开销确定性巡检（异步 `readMacOsWakeTimeMsAsync` + 120s 唤醒宽限期、有界并发 `probeQuiescenceOnce`、等待 `Attention` / `parent_join` / `429` 豁免、致命 PTY/EPERM/沙箱错误与连读空转即时自动暂停、按非缓存 Token 与真实改动数豁免健康多文件审计）；上层接入三阈值熔断的 L2 只读语义偏离诊断（全机并发 1、单工单冷却 15m、同指纹最多 2 次）并独立计入 `watchdogTokenUsage`。
 
 ---
 
@@ -83,24 +83,24 @@
 
 - **8.1 扩展双层架构与长程记忆**　保留单 Router 为实验基线，后续按召回准确率、吞吐和成本评估跨月记忆、水平切分与模型分工。
 - **8.2 脱离 Session 后的人机协作**：如何在后台自主推进与人类中途接管之间取得平衡。本项目提供 MCP App 看板、`super-agent rex` 只读分屏、`Attention` 阻塞审批以及 `agy --conversation <id>` / `codex resume <threadId>` 接管命令。
-- **8.3 上下文边界与 A2A**　本机两个私有实例已验证指定报告引用的双向确认、撤权和审计。跨账号隔离与任务协作待验。跨机器联调后置。
-- **8.4 安全与凭据隔离**：降低不可信输入下的提示词注入与凭据泄露风险。本项目在 `CodexAppServerAdapter` 中通过 Seatbelt 阻断读取 `auth.token` 与写入 `direct-turns` 等守护状态目录，并将 `Worker` 短期令牌限制为 `0600` 文件（`--token-file`）传递且严禁进入进程参数。
+- **8.3 上下文边界与 A2A**：当前聚焦本机单实例协调；跨实例与跨机器 A2A 协作按边界后置。
+- **8.4 安全与凭据隔离**：降低不可信输入下的提示词注入与凭据泄露风险。`CodexAppServerAdapter` 默认通过内核 Seatbelt 阻断读取 `auth.token`/`admin/` 与写入 `direct-turns` 等守护状态目录；`AgyCliAdapter` 默认采用独立进程组与 ACP 兜底权限守卫（[workspace-guard.ts](../../src/workspace-guard.ts)，保留 Opt-In Seatbelt）；双池均以 `0600` 文件（`--token-file`）传递短期 Worker 令牌并经 [admin-isolation.ts](../../src/hooks/admin-isolation.ts) 保护 `admin/` 与 `backups/`。
 
 ---
 
 ## 9. 总对照速查表
 
-表中区分实现路径与实际验证范围。隔离测试及完整的 17 项验收目标见[本机可靠性验收记录](../LOCAL-ACCEPTANCE.md)。
+表中区分实现路径与实际验证范围。隔离测试及完整的 17 项验收目标见[实现与验收状态](../IMPLEMENTATION-STATUS.md)与[本机可靠性验收记录](../LOCAL-ACCEPTANCE.md)。
 
 | 原文模块 | 原文核心思想 | 本项目实现路径 | 当前状态 |
 |---|---|---|---|
-| **2.1 Router 层** | 只读全局协调与拆单，不亲自动手干活，可用轻量模型 | `Auto-Route Gate` + `auto-route-hook.mjs` + `/direct` 单回合免检 + `roles.router` | 默认直通，Hook 已隔离验证 |
-| **2.2 Worker 层** | 上下文隔离、完整工具、高阶模型、不直连人类 | `agy-cli`（承接 `agy-app` 与 `agy-cli`）与 `codex-cli` 双执行池 + `ExecutionAdmission` | 协议与替身已验证，真实登录三端界面待验 |
-| **3.1~3.2 过滤与直通** | Fast Path 程序规则 + Slow Path 语义 + `Thread` 订阅直通 | `SourcePoller` + `POST /events` + `sa_subscribe` + `/t` 订阅直通、撤回重评与 `POST /threads/lifecycle` | 已测评论轮询、撤回混批与五类本机来源，外部平台身份待验 |
-| **3.3 `Inline & Spill`** | 上下文当 Cache 管理：高频短摘要内联、长内容按引用链式召回 | `TicketSummaryView` 紧凑载荷 + `sa_read` 8 跳分页展开（含 `delivery:<id>`） + 14 天热点折叠 | 已测跨月更正、过期和历史召回，长期质量待验 |
-| **3.4 提前行动** | 静默复现与试修，确认有效才交付 | 明确开启的只读预查（`runWatchdogTick` 空闲驱动）与人工授权试修 | 已测空闲 precheck 与独立工作树试修 |
-| **4.1 全双工异步** | 受理和停止不阻塞前台，后台完成后回投 | 异步派单、独立停止、监听、心跳与 `DeliveryLedger` 分级证据确认 | 已测受控 Codex 起轮和本地接管，AGY 原生起轮待验 |
-| **4.2 多信道适配** | 按信道选择回复内容 | 摘要、面板、`rex`、`gh` 与 `tea` | 本地仓库和模拟托管已测，真实交付待验 |
-| **5. 存算与环境分离** | 无状态 Loop、数据库与端侧执行分离 | 本机单个 Coordinator、SQLite WAL 和执行句柄 | 本机恢复持续验证，云端后置 |
-| **6. Watchdog** | 独立观察存活与进度，发现异常并纠偏 | 并发探测、代次核对和受限只读诊断 | 已测独立进程失联观察，语义偏离判断待补 |
-| **8.4 凭据隔离** | 模型通过受控能力执行任务 | Codex Seatbelt 与 Worker 短期令牌文件 | 跨宿主、跨账号隔离待实测 |
+| **2.1 Router 层** | 只读全局协调与拆单，不亲自动手干活，可用轻量模型 | `Auto-Route Gate` + `src/hooks/*` + 双生态常驻 `ResidentRouter` + 短句/标题 Fast Path + `/direct` | 默认直通，三端 `30/30` 隔离真机验收通过 |
+| **2.2 Worker 层** | 上下文隔离、完整工具、高阶模型、不直连人类 | `agy-cli`（承接 `agy-app` 与 `agy-cli`）与 `codex-cli` 双执行池 + `AssignmentSupervisor` + `ModelProof` + `ExecutionAdmission` | 双池隔离、模型证明与子代理取消均已真机复验 |
+| **3.1~3.2 过滤与直通** | Fast Path 程序规则 + Slow Path 语义 + `Thread` 订阅直通 | `SourcePoller` + `POST /events` + `sa_subscribe` + `/t` 订阅直通、撤回重评与 `POST /threads/lifecycle` | 已测评论轮询、撤回混批与五类本机来源，外部平台身份后置 |
+| **3.3 `Inline & Spill`** | 上下文当 Cache 管理：高频短摘要内联、长内容按引用链式召回 | `TicketSummaryView` 紧凑载荷 + `sa_read` 分页展开（含 `outbox:`/`checkpoint:`/`delivery:`） + 14 天热点折叠 | 已测跨月更正、过期和历史召回，长期质量待验 |
+| **3.4 提前行动** | 静默复现与试修，确认有效才交付 | 明确开启的只读预查（`runWatchdogTick` 空闲驱动）；独立试修未纳入当前主线 | 已测空闲 precheck，试修按需重建 |
+| **4.1 全双工异步** | 受理和停止不阻塞前台，后台完成后回投 | 异步派单、独立停止、`/router/push-claim`、`super-agent agy/codex`、`receipt-format` 与 `DeliveryLedger` 6 级证据确认 | 三端真机空闲主动回投通过 |
+| **4.2 多信道适配** | 按信道选择回复内容 | 摘要要点、快捷指引、紧凑页脚、MCP App 面板、`rex`、`gh` 与 `tea` | 本地仓库和模拟托管已测，真实外发按边界禁用 |
+| **5. 存算与环境分离** | 无状态 Loop、数据库与端侧执行分离 | 本机单个 `Coordinator`、SQLite WAL、`deploy`/`backup` 与执行句柄 | 本机恢复持续验证，云端后置 |
+| **6. Watchdog** | 独立观察存活与进度，发现异常并纠偏 | `watchdog` + `watchdog-anomaly`（零 LLM 异常快停与健康审计豁免）+ `watchdog-semantic`（L2 只读语义诊断） | 隔离回归与真实宿主语义冒烟通过 |
+| **8.4 凭据隔离** | 模型通过受控能力执行任务 | Codex 内核 Seatbelt、AGY ACP 兜底护栏（Opt-In Seatbelt）、`admin-isolation` 与短期 `--token-file` | 隔离验收通过，云端生产凭据隔离待上线阶段验证 |

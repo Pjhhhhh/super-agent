@@ -421,8 +421,8 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly
       ]
     : [
         seatbeltActive
-          ? '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令），仅在需求歧义或需人工决策时调用 sa_worker_attention，建议运行测试验证后调用 sa_worker_report。'
-          : '- 当前为写模式（accessMode=write），受独立 worktree 工作区隔离与凭据护栏约束；当前在授权目录内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令），仅在需求歧义或需人工决策时调用 sa_worker_attention，建议运行测试验证后调用 sa_worker_report。',
+          ? '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。'
+          : '- 当前为写模式（accessMode=write），受独立 worktree 工作区隔离与凭据护栏约束；当前在授权目录内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。',
       ]
 
   return [
@@ -441,7 +441,7 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly
       : '- 禁止调用 invoke_subagent、define_subagent、run_workflow 或 swarm 委派子代理（会导致当前执行轮在子代理返回前提前结束）；所有目录检查、文件读写、测试与 sa_worker_report 必须在当前会话内直接完成。',
     ...modeRules,
     '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
-    `- 请通过已挂载的 super-agent-worker MCP 工具（sa_worker_progress、sa_worker_attention、sa_worker_report）向 ${ctx.workerMcpUrl} 上报进展与完工结论。`,
+    `- 请通过已挂载的 super-agent-worker MCP 工具向 ${ctx.workerMcpUrl} 上报（无需先读 schema）：sa_worker_progress({ checkpoint, evidence? })、sa_worker_attention({ kind: "question"|"approval", prompt, options? })、sa_worker_report({ summary, accepted: boolean, requirementsVersion, evidence? })。`,
     '',
     '[工作区边界]',
     workspaceSection,

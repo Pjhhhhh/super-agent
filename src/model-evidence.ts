@@ -382,3 +382,33 @@ export function formatModelEvidenceLine(info: {
   }
   return parts.join(' | ')
 }
+
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(Math.max(0, Math.round(n)))
+}
+
+export function formatCompactReceiptFooter(info: Parameters<typeof formatModelEvidenceLine>[0]): string {
+  const reqModel = info.requestedModel ?? 'default'
+  const actualModel = info.confirmedModel ?? '未确认'
+  const effort = info.confirmedReasoningEffort ?? info.requestedReasoningEffort ?? null
+  const modelPart = info.modelMismatch
+    ? `⚠️ 模型不匹配（实际=${actualModel}，要求=${reqModel}）`
+    : info.runtimeModelConfirmed === true
+      ? `${actualModel}${effort && !actualModel.toLowerCase().includes(effort.toLowerCase()) ? ` (${effort})` : ''}`
+      : info.modelConfirmed === true
+        ? `${actualModel}（配置已确认，缺推理记录）`
+        : `${reqModel}（模型未确认）`
+  const parts = [modelPart]
+  if (info.tokenUsage) {
+    const u = info.tokenUsage
+    const uncached = Math.max(0, u.inputTokens - u.cachedInputTokens)
+    const effective = u.inputTokens === 0 && u.outputTokens === 0 ? Math.max(0, u.totalTokens) : uncached + Math.max(0, u.outputTokens)
+    const cachePct = u.inputTokens > 0 ? Math.round((u.cachedInputTokens / u.inputTokens) * 100) : 0
+    const subTotal = u.subagentTokenUsage?.totalTokens ?? 0
+    const subNote = subTotal > 0 ? `，含子代理 ${formatCompactCount(subTotal)}` : ''
+    parts.push(`有效 Token ${formatCompactCount(effective)}（总 ${formatCompactCount(u.totalTokens)}${cachePct > 0 ? `，缓存 ${cachePct}%` : ''}${subNote}）`)
+  }
+  return `_${parts.join(' · ')}_`
+}

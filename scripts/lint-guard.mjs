@@ -13,7 +13,7 @@ function parseRootArg(argv) {
 }
 
 const REPO_ROOT = parseRootArg(process.argv.slice(2))
-const SRC_BIN_COMMENT_MAX = 48
+const SRC_BIN_COMMENT_MAX = 35
 const VERIFICATION_COMMENT_MAX = 22
 const NEW_SRC_FILE_LINE_MAX = 600
 const LEGACY_BATCH_RE = /^(?:w\d+|r\d+|f\d+|p\d+|l\d+)-/

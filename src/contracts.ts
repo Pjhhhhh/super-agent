@@ -195,7 +195,6 @@ export type AssignmentRateLimit = RateLimitContext & RateLimitDecision & {
   readonly retryAtMs: number
 }
 
-// 仅由宿主提供当前 Assignment 的额度、授权及配置确认。返回值在路由入口校验。
 export type RateLimitEvidenceProvider = (context: RateLimitContext) => unknown
 
 export interface TaskModelPolicy {
@@ -402,7 +401,6 @@ export interface DeliveryAck {
   readonly attemptId: string
   readonly accepted: boolean
   readonly hostTurnId?: string
-  /** 宿主明确声明无法向同一 Assignment 追加 Input。 */
   readonly unavailable?: boolean
   readonly reason?: string
 }
@@ -544,10 +542,6 @@ export interface InputDeliveryView {
   readonly updatedAt: string
 }
 
-/**
- * HostWorkerAdapter 异步事件。状态所有权在 Domain：旧 ticket / assignment / generation 不得改变新代次。
- * rate_limit 走退避；exit 表示进程已退出；timeout 与 error 表示结果不明或执行失败。
- */
 export interface WorkerAsyncEvent {
   readonly ticketId: string
   readonly assignmentId: string
@@ -598,7 +592,6 @@ export interface HostWorkerAdapter {
     readonly orchestratorProof?: OrchestratorModelProof | null
     readonly reason?: string
   }
-  /** 可选。Coordinator 绑定后，适配器把异步失败交回 Domain，而不是只清内部状态。 */
   setAsyncEventCallback?(cb: (event: WorkerAsyncEvent) => void): void
 }
 

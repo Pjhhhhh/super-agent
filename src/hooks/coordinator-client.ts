@@ -209,10 +209,13 @@ export function formatOutboxReceipts(deliveredOutbox: unknown, replyText: unknow
       : (item.ticketId ? [String(item.ticketId)] : [])
     const rawTitle = item.title ? String(item.title).trim().slice(0, 48) : ''
     const formatted = formatReceiptBody(item.text, rawTitle)
+    if (markdown && rawTitle && formatted.text.includes('\n')) {
+      return `**${rawTitle}**\n\n${formatted.text}${formatted.hint}`
+    }
     const prefix = rawTitle ? `${rawTitle}: ` : (ids.length > 0 ? `[${ids.join(', ')}] ` : '')
     return `- ${prefix}${formatted.text}${formatted.hint}`
   })
-  const receiptBlock = [header, ...lines].join('\n')
+  const receiptBlock = markdown ? [header, ...lines].join('\n\n') : [header, ...lines].join('\n')
   return body ? `${receiptBlock}\n\n${body}` : receiptBlock
 }
 

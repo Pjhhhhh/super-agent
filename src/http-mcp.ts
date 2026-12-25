@@ -8,7 +8,7 @@ import { AgyCliAdapter } from './adapters/agy-cli.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest } from './adapters/codex-app-server.ts'
 import { AssignmentSupervisor } from './assignment-supervisor.ts'
-import { WorkspaceManager, createWorkspaceLandingGate } from './workspace-manager.ts'
+import { WorkspaceManager, createWorkspaceLandingGate, type AllocatedWorktree } from './workspace-manager.ts'
 import { ForgeChannel, type DeliverResult, type ForgeStepRecord } from './forge-channel.ts'
 import { collectCodexResult } from './codex-result.ts'
 import { parseDeliveryProof, type DeliveryProof } from './delivery-ledger.ts'
@@ -868,6 +868,7 @@ export class CoordinatorServer {
   private ownsDaemonInfo = false
   private readonly buildInfo: DaemonBuildInfo
   private readonly hostCompatibility: HostCompatibilityReport
+  private readonly workspaces: WorkspaceManager
   private readonly clockFn: () => string
 
   constructor(options: CoordinatorServerOptions = {}) {
@@ -922,6 +923,7 @@ export class CoordinatorServer {
 
     const initialPort = options.port ?? settings.listenPort ?? 0
     const workspaces = new WorkspaceManager({paths:this.paths})
+    this.workspaces = workspaces
     const forge = options.forge ?? new ForgeChannel({settings, workspaceManager:workspaces})
     const currentGitSha = this.buildInfo.gitSha ?? 'unknown'
     const preOpenSqlite = inspectExistingSqliteStartupSha(this.paths.dbPath)
@@ -973,7 +975,8 @@ export class CoordinatorServer {
             evidence: [...(existingRequested?.verificationEvidence ?? []), existingResult],
           }
         }
-        const requireClean = ctx.requireCleanWorktree ?? remote
+        const isIsolatedWrite = ctx.accessMode === 'write' && Boolean(this.domain.store.getDoc('worktree', ctx.ticketId))
+        const requireClean = ctx.requireCleanWorktree ?? (remote || isIsolatedWrite)
         const verify = createWorkspaceLandingGate({ workspaceManager: workspaces, requireCleanWorktree: requireClean,
           verification: settings.verification, originalWorkspaceDir: this.domain.store.getTicketIndex(ctx.ticketId)?.workspaceDir })
         const current = () => {
@@ -4849,6 +4852,24 @@ export class CoordinatorServer {
         if ((ticket?.requirementsVersion !== 1 || args.requirementsVersion !== undefined)
             && !Number.isSafeInteger(args.requirementsVersion)) {
           throw new Error('请明确回报已处理的 requirementsVersion，不得推定最新版')
+        }
+        if (args.accepted === true) {
+          const ticketRow = this.domain.store.getTicketIndex(tokenRecord.ticketId)
+          const worktreeDoc = this.domain.store.getDoc<AllocatedWorktree>('worktree', tokenRecord.ticketId)
+          const workerHandle = this.domain.store.getWorkerHandle(tokenRecord.assignmentId)
+          if (ticketRow?.accessMode === 'write' && worktreeDoc) {
+            if (workerHandle?.adapter === 'codex-app-server') {
+              this.workspaces.commitIsolatedWorktreeChanges(worktreeDoc, ticketRow.title)
+            }
+            const wtStatus = this.workspaces.inspectWorktreeStatus(worktreeDoc.worktreePath)
+            if (wtStatus.dirty) {
+              throw new Error(`隔离写工作树仍存在 ${wtStatus.files.length} 项未提交改动（${wtStatus.files.slice(0, 5).join(', ')}）。请先精确暂存目标文件并执行本地 git commit（严禁 git add -A 与 git push），确认工作树干净后再调用 sa_worker_report。`)
+            }
+            const headCommit = this.workspaces.currentCommit(worktreeDoc.worktreePath)
+            if (!headCommit || headCommit === worktreeDoc.baseCommit) {
+              throw new Error('隔离写工作树相对基线尚无新提交。请先将本次修改执行本地 git commit（严禁 git push）后再调用 sa_worker_report；若无需修改文件，请以 accepted: false 说明原因。')
+            }
+          }
         }
         const reportInput: ReportInput = {
           assignmentId: tokenRecord.assignmentId,

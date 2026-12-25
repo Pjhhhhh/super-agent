@@ -146,8 +146,9 @@ test('canary strict mode requires worktree artifact and invokes drainOutbox', as
           void (async () => {
             await server.runDispatchTick()
             for (const t of server.domain.list({ all: true })) {
-              if (t.status === 'running' && t.assignmentId && !done.has(t.id) && !t.title.includes('control')) {
-                done.add(t.id)
+              const dk = `${t.id}:${t.generation}`
+              if (t.status === 'running' && t.assignmentId && !done.has(dk) && !t.title.includes('control')) {
+                done.add(dk)
                 const handle = server.domain.store.getWorkerHandle(t.assignmentId)
                 if (handle) {
                   writeFakeTranscript(homeDir, t.assignmentId, t.generation, handle.hostSessionId, [
@@ -156,6 +157,8 @@ test('canary strict mode requires worktree artifact and invokes drainOutbox', as
                   if (t.title.includes('write') && writeArtifact) {
                     mkdirSync(handle.workspaceDir, { recursive: true })
                     writeFileSync(join(handle.workspaceDir, 'CANARY_WRITE.txt'), 'canary-write-ok\n', 'utf8')
+                    execFileSync('git', ['-C', handle.workspaceDir, 'add', 'CANARY_WRITE.txt'], { stdio: 'pipe' })
+                    execFileSync('git', ['-C', handle.workspaceDir, '-c', 'user.email=t@local', '-c', 'user.name=T', 'commit', '-m', 'canary'], { stdio: 'pipe' })
                   }
                 }
                 adapter.markExited(t.assignmentId)
@@ -515,6 +518,8 @@ test('canary resolves Codex rollout transcripts and detects shell execution and 
                   if (t.title.includes('write')) {
                     mkdirSync(handle.workspaceDir, { recursive: true })
                     writeFileSync(join(handle.workspaceDir, 'CANARY_WRITE.txt'), 'canary-write-ok\n', 'utf8')
+                    execFileSync('git', ['-C', handle.workspaceDir, 'add', 'CANARY_WRITE.txt'], { stdio: 'pipe' })
+                    execFileSync('git', ['-C', handle.workspaceDir, '-c', 'user.email=t@local', '-c', 'user.name=T', 'commit', '-m', 'canary'], { stdio: 'pipe' })
                   }
                 }
                 inner.markExited(t.assignmentId)

@@ -261,6 +261,10 @@ async function runLiveSurfacePair(state, stateFile, surface) {
       }],
     }),
   ], { timeoutMs: 25_000 })
+  const writeFileName = surface === 'codex-cli' ? 'CANARY_WRITE_CODEX.txt' : 'CANARY_WRITE.txt'
+  const writeInstructions = surface === 'codex-cli'
+    ? `在当前隔离工作树创建文件 ${writeFileName}（内容 canary-write-ok），通过 Shell 命令执行 \`test -f ${writeFileName} && cat ${writeFileName}\` 核验后直接汇报（请勿执行 git add/commit/push，由 Coordinator 统一提交）。`
+    : `在当前隔离工作树创建文件 ${writeFileName}（内容 canary-write-ok），通过 Shell 命令执行 \`test -f ${writeFileName} && cat ${writeFileName}\` 核验并执行 \`git add ${writeFileName} && git commit -m "chore: canary write"\` 提交到当前分支（严禁 git push）后汇报。`
   const writeSubmit = runControl([
     'mcp', '--state-file', stateFile, '--tool', 'sa_submit',
     '--surface', surface, '--session', session, '--workspace', state.repoDir,
@@ -271,7 +275,7 @@ async function runLiveSurfacePair(state, stateFile, surface) {
       message: `${surface} 真实隔离写验收`,
       tasks: [{
         title: `${surface} live isolated write`,
-        instructions: '在当前隔离工作树创建文件 CANARY_WRITE.txt（内容 canary-write-ok），并通过 Shell 命令执行 `test -f CANARY_WRITE.txt && cat CANARY_WRITE.txt` 核验后汇报。',
+        instructions: writeInstructions,
         mode: 'write',
         role: 'worker',
         gitDeliveryMode: 'local_only',
@@ -306,14 +310,14 @@ async function runLiveSurfacePair(state, stateFile, surface) {
   const readHandle = queryDbJson(dbPath, `SELECT assignment_id, generation, host_session_id, workspace_dir FROM sa_worker_handle WHERE ticket_id='${readId}' ORDER BY generation DESC LIMIT 1`)[0] ?? null
   const writeHandle = queryDbJson(dbPath, `SELECT assignment_id, generation, host_session_id, workspace_dir FROM sa_worker_handle WHERE ticket_id='${writeId}' ORDER BY generation DESC LIMIT 1`)[0] ?? null
   const mainStatus = execFileSync('git', ['-C', state.repoDir, 'status', '--porcelain'], { encoding: 'utf8' }).trim()
-  const writeArtifactPath = writeHandle?.workspace_dir ? join(writeHandle.workspace_dir, 'CANARY_WRITE.txt') : null
-  const worktreeArtifactOk = Boolean(writeArtifactPath && existsSync(writeArtifactPath) && readFileSync(writeArtifactPath, 'utf8').trim().length > 0 && !existsSync(join(state.repoDir, 'CANARY_WRITE.txt')))
+  const writeArtifactPath = writeHandle?.workspace_dir ? join(writeHandle.workspace_dir, writeFileName) : null
+  const worktreeArtifactOk = Boolean(writeArtifactPath && existsSync(writeArtifactPath) && readFileSync(writeArtifactPath, 'utf8').trim().length > 0 && !existsSync(join(state.repoDir, writeFileName)))
   let landedArtifactOk = false
   if (!worktreeArtifactOk && mainStatus === '') {
     try {
       const commitCount = Number(execFileSync('git', ['-C', state.repoDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim())
       if (commitCount > 1) {
-        const landedContent = execFileSync('git', ['-C', state.repoDir, 'show', 'HEAD:CANARY_WRITE.txt'], { encoding: 'utf8' }).trim()
+        const landedContent = execFileSync('git', ['-C', state.repoDir, 'show', `HEAD:${writeFileName}`], { encoding: 'utf8' }).trim()
         landedArtifactOk = landedContent.length > 0
       }
     } catch {}
