@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 import type { PoolKey } from './contracts.ts'
@@ -241,6 +241,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
   const repoDir = initCanaryRepo(join(sandboxDir, 'repo'))
   const sessionId = `canary-${Date.now()}`
   const checks: CanaryCheckResult[] = []
+  let allocatedWriteWorktree: string | null = null
 
   try {
     const readStart = Date.now()
@@ -250,7 +251,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         surface,
         clientSessionId: sessionId,
         message: '金丝雀只读检查：通过 Shell 读取 CANARY.txt 与 Git 短哈希并汇报。',
-        tasks: [{ title: 'Canary read', instructions: '通过 Shell 命令（如 cat CANARY.txt && git rev-parse --short HEAD）读取 CANARY.txt 内容与当前 Git 短哈希并原样汇报，不要修改任何文件。', mode: 'live_read', role: 'worker' }],
+        tasks: [{ title: 'Canary read', instructions: '通过 Shell 命令（如 cat CANARY.txt && git rev-parse --short HEAD）读取 CANARY.txt 内容与当前 Git 短哈希并原样汇报，不要修改任何文件。', mode: 'live_read', role: 'worker', complexity: 'simple' }],
       }, surface, sessionId, repoDir)
       const ticketId = extractFirstTicketId(submitRes)
       if (!ticketId) throw new Error('未返回只读金丝雀工单 ID')
@@ -295,7 +296,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         message: '金丝雀隔离写检查：在隔离工作树写入 CANARY_WRITE.txt 并通过 Shell 核验。',
         tasks: [{ title: 'Canary write', instructions: surface === 'codex-cli'
           ? '在当前隔离工作树中创建 CANARY_WRITE.txt（内容为 canary-write-ok），通过 Shell 命令（如 test -f CANARY_WRITE.txt && cat CANARY_WRITE.txt）核验后直接汇报（请勿执行 git add/commit/push）。'
-          : '在当前隔离工作树中创建 CANARY_WRITE.txt（内容为 canary-write-ok），通过 Shell 命令（如 test -f CANARY_WRITE.txt && cat CANARY_WRITE.txt）核验并执行 git add CANARY_WRITE.txt && git commit -m "chore: canary write" 提交到当前分支（严禁 git push）后汇报。', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+          : '在当前隔离工作树中创建 CANARY_WRITE.txt（内容为 canary-write-ok），通过 Shell 命令（如 test -f CANARY_WRITE.txt && cat CANARY_WRITE.txt）核验并执行 git add CANARY_WRITE.txt && git commit -m "chore: canary write" 提交到当前分支（严禁 git push）后汇报。', mode: 'write', role: 'worker', complexity: 'simple', gitDeliveryMode: 'local_only' }],
       }, surface, sessionId, repoDir)
       const ticketId = extractFirstTicketId(submitRes)
       if (!ticketId) throw new Error('未返回写金丝雀工单 ID')
@@ -303,6 +304,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const handle = readWorkerHandleFromDb(paths.dbPath, ticketId)
       const workerWs = handle.workspaceDir
       const isolated = Boolean(workerWs && workerWs !== repoDir && workerWs.includes('/worktrees/'))
+      if (isolated && workerWs) allocatedWriteWorktree = workerWs
       const mainClean = isRepoClean(repoDir)
       const transcriptPath = findWorkerTranscriptPath(paths.homeDir, handle, options.codexHomeDir)
       const health = inspectTranscriptHealth(transcriptPath)
@@ -343,7 +345,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         surface,
         clientSessionId: sessionId,
         message: '金丝雀控制检查：暂停后取消。',
-        tasks: [{ title: 'Canary control', instructions: '等待控制指令。', mode: 'live_read', role: 'worker' }],
+        tasks: [{ title: 'Canary control', instructions: '等待控制指令。', mode: 'live_read', role: 'worker', complexity: 'simple' }],
       }, surface, sessionId, repoDir)
       const ticketId = extractFirstTicketId(submitRes)
       if (!ticketId) throw new Error('未返回控制金丝雀工单 ID')
@@ -385,6 +387,13 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       outboxDrained,
     }
   } finally {
+    if (allocatedWriteWorktree) {
+      try { execFileSync('git', ['-C', repoDir, 'worktree', 'remove', '--force', allocatedWriteWorktree], { stdio: 'ignore' }) } catch {}
+      try {
+        const parentHashDir = dirname(allocatedWriteWorktree)
+        if (existsSync(parentHashDir) && readdirSync(parentHashDir).length === 0) rmdirSync(parentHashDir)
+      } catch {}
+    }
     try { rmSync(sandboxDir, { recursive: true, force: true }) } catch {}
   }
 }

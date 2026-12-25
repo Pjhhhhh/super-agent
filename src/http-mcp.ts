@@ -1145,6 +1145,17 @@ export class CoordinatorServer {
         gitSha: currentGitSha,
         updatedAt: this.clockFn(),
       })
+      const activeIds = new Set(
+        this.domain.store.listTicketIndices()
+          .filter(row => !['completed', 'cancelled', 'failed'].includes(row.status))
+          .map(row => row.id.toUpperCase()),
+      )
+      try { this.workspaces.pruneDanglingWorktrees(activeIds) } catch {}
+      for (const row of this.domain.store.listTicketIndices()) {
+        if (!['completed', 'cancelled', 'failed'].includes(row.status)) continue
+        const tree = this.domain.store.getDoc<AllocatedWorktree>('worktree', row.id)
+        if (tree && !existsSync(tree.worktreePath)) this.domain.store.deleteDoc('worktree', row.id)
+      }
     }
     this.domain.store.expireStaleOutbox((settings.outboxRetentionDays ?? 7) * 86_400_000)
     this.domain.store.archiveStaleRouterSessions((settings.routerSessionArchiveDays ?? 7) * 86_400_000)
@@ -3518,6 +3529,7 @@ export class CoordinatorServer {
       return
     }
     const status: 'active' | 'idle' = obj.status === 'active' ? 'active' : 'idle'
+    const passthroughDrainOnly = obj.passthroughDrainOnly === true
     const transcriptPath = typeof obj.transcriptPath === 'string' && obj.transcriptPath.trim()
       ? obj.transcriptPath.trim()
       : null
@@ -3555,7 +3567,7 @@ export class CoordinatorServer {
       || (transcriptPath !== null && existing.transcriptPath !== transcriptPath)
       || !isSameTokenUsage(existing.tokenUsage, selfUsage)
 
-    if (changed) {
+    if (changed && !passthroughDrainOnly) {
       this.domain.store.upsertRouterSession({
         surface,
         clientSessionId,
@@ -3670,7 +3682,7 @@ export class CoordinatorServer {
         foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
       }))
     const workspacePendingAttentions = this.collectHeartbeatAttentions(rolloverTickets, workspace)
-    if (status === 'active') this.domain.claimEvents(workspace, {surface,clientSessionId})
+    if (status === 'active' && !passthroughDrainOnly) this.domain.claimEvents(workspace, {surface,clientSessionId})
     if (status === 'idle') {
       const flushWorkspaces = new Set(authorizedSessionWorkspaces.map(ws => outboxWorkspace(ws)))
       for (const session of this.sessions.values()) {
@@ -3686,7 +3698,7 @@ export class CoordinatorServer {
         }
       }
     }
-    const deliveredOutbox: HeartbeatOutboxItem[] = status === 'active'
+    const deliveredOutbox: HeartbeatOutboxItem[] = status === 'active' || passthroughDrainOnly
       ? (() => {
           const allIndexRows = this.domain.store.listTicketIndices()
           const idByCoreId = new Map(allIndexRows.map(t => [t.coreId, t.id]))
@@ -4858,16 +4870,21 @@ export class CoordinatorServer {
           const worktreeDoc = this.domain.store.getDoc<AllocatedWorktree>('worktree', tokenRecord.ticketId)
           const workerHandle = this.domain.store.getWorkerHandle(tokenRecord.assignmentId)
           if (ticketRow?.accessMode === 'write' && worktreeDoc) {
-            if (workerHandle?.adapter === 'codex-app-server') {
+            const isCodex = workerHandle?.adapter === 'codex-app-server'
+            if (isCodex) {
               this.workspaces.commitIsolatedWorktreeChanges(worktreeDoc, ticketRow.title)
             }
             const wtStatus = this.workspaces.inspectWorktreeStatus(worktreeDoc.worktreePath)
             if (wtStatus.dirty) {
-              throw new Error(`隔离写工作树仍存在 ${wtStatus.files.length} 项未提交改动（${wtStatus.files.slice(0, 5).join(', ')}）。请先精确暂存目标文件并执行本地 git commit（严禁 git add -A 与 git push），确认工作树干净后再调用 sa_worker_report。`)
+              throw new Error(isCodex
+                ? `隔离写工作树仍存在 ${wtStatus.files.length} 项未提交改动（${wtStatus.files.slice(0, 5).join(', ')}）。请检查冲突或受保护文件（无需自行执行 git commit）。`
+                : `隔离写工作树仍存在 ${wtStatus.files.length} 项未提交改动（${wtStatus.files.slice(0, 5).join(', ')}）。请先精确暂存目标文件并执行本地 git commit（严禁 git add -A 与 git push），确认工作树干净后再调用 sa_worker_report。`)
             }
             const headCommit = this.workspaces.currentCommit(worktreeDoc.worktreePath)
             if (!headCommit || headCommit === worktreeDoc.baseCommit) {
-              throw new Error('隔离写工作树相对基线尚无新提交。请先将本次修改执行本地 git commit（严禁 git push）后再调用 sa_worker_report；若无需修改文件，请以 accepted: false 说明原因。')
+              throw new Error(isCodex
+                ? '隔离写工作树相对基线尚无新改动。若无需修改文件，请以 accepted: false 说明原因。'
+                : '隔离写工作树相对基线尚无新提交。请先将本次修改执行本地 git commit（严禁 git push）后再调用 sa_worker_report；若无需修改文件，请以 accepted: false 说明原因。')
             }
           }
         }

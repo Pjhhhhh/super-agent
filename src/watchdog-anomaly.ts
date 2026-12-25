@@ -218,7 +218,8 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
         if (file) {
           const start = stripQuoted(args?.StartLine ?? args?.startLine ?? '')
           const end = stripQuoted(args?.EndLine ?? args?.endLine ?? '')
-          readTargets.push({ file, sig: `${file}:${start}-${end}` })
+          const offset = stripQuoted(args?.ByteOffset ?? args?.byteOffset ?? args?.offset ?? '')
+          readTargets.push({ file, sig: offset ? `${file}:${start}-${end}@${offset}` : `${file}:${start}-${end}` })
         }
       }
     }
@@ -350,6 +351,7 @@ export function inspectTranscriptForAnomalies(transcriptPath: string | null): Tr
     const item = extractTranscriptStepInfo(row)
     if (item.isStep) stepCount += 1
     writeToolCount += item.writeToolCount
+    if (item.writeToolCount > 0) readSigCounts.clear()
     for (const rt of item.readTargets) {
       readSigCounts.set(rt.sig, (readSigCounts.get(rt.sig) ?? 0) + 1)
       readFileCounts.set(rt.file, (readFileCounts.get(rt.file) ?? 0) + 1)

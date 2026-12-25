@@ -1,7 +1,8 @@
 /** @author Pjh */
 import { execFile as execFileCb, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { Worker } from 'node:worker_threads'
@@ -266,9 +267,13 @@ function isManagedWorktreeNodeModulesSymlink(workspaceDir: string, mainTopLevelD
 }
 
 function filterManagedPorcelainFiles(workspaceDir: string, files: readonly string[], mainTopLevelDir?: string): string[] {
-  if (!files.some(f => parsePorcelainPath(f).path === 'node_modules')) return [...files]
-  if (!isManagedWorktreeNodeModulesSymlink(workspaceDir, mainTopLevelDir)) return [...files]
-  return files.filter(line => {
+  const withoutDsStore = files.filter(line => {
+    const parsed = parsePorcelainPath(line)
+    return !((parsed.code === '??' || parsed.code === '!!') && basename(parsed.path) === '.DS_Store')
+  })
+  if (!withoutDsStore.some(f => parsePorcelainPath(f).path === 'node_modules')) return withoutDsStore
+  if (!isManagedWorktreeNodeModulesSymlink(workspaceDir, mainTopLevelDir)) return withoutDsStore
+  return withoutDsStore.filter(line => {
     const parsed = parsePorcelainPath(line)
     return !((parsed.code === '??' || parsed.code === '!!') && parsed.path === 'node_modules')
   })
@@ -867,6 +872,41 @@ export class WorkspaceManager {
   isAncestorCommit(workspaceDir: string, baseCommit: string, headCommit: string): boolean {
     const res = this.tryExecGit(['-C', workspaceDir, 'merge-base', '--is-ancestor', baseCommit, headCommit])
     return res.ok
+  }
+
+  pruneDanglingWorktrees(activeTicketIds: ReadonlySet<string>, trashRoot = join(homedir(), '.Trash')): { readonly movedToTrash: string[]; readonly removedEmptyHashes: string[] } {
+    const movedToTrash: string[] = []
+    const removedEmptyHashes: string[] = []
+    const wtRoot = this.paths.worktreeDir
+    if (!existsSync(wtRoot)) return { movedToTrash, removedEmptyHashes }
+    for (const hashEntry of readdirSync(wtRoot, { withFileTypes: true })) {
+      if (!hashEntry.isDirectory() || !/^[0-9a-f]{8}$/i.test(hashEntry.name)) continue
+      const hashDir = join(wtRoot, hashEntry.name)
+      for (const subEntry of readdirSync(hashDir, { withFileTypes: true })) {
+        if (!subEntry.isDirectory()) continue
+        const ticketMatch = /^(T-\d+)-g\d+$/i.exec(subEntry.name)
+        if (ticketMatch && activeTicketIds.has(ticketMatch[1]!.toUpperCase())) continue
+        const subPath = join(hashDir, subEntry.name)
+        const gitFile = join(subPath, '.git')
+        let dangling = !existsSync(gitFile)
+        if (!dangling) {
+          try {
+            const gm = lstatSync(gitFile).isFile() ? /^gitdir:\s*(.+)$/m.exec(readFileSync(gitFile, 'utf8')) : null
+            if (gm?.[1] && !existsSync(resolve(subPath, gm[1].trim()))) dangling = true
+          } catch {}
+        }
+        if (!dangling) continue
+        mkdirSync(trashRoot, { recursive: true })
+        renameSync(subPath, join(trashRoot, `sa-dangling-wt-${hashEntry.name}-${subEntry.name}-${Date.now()}-${movedToTrash.length}`))
+        movedToTrash.push(subPath)
+      }
+      const remaining = readdirSync(hashDir)
+      if (remaining.every(name => name === '.DS_Store')) {
+        for (const name of remaining) try { unlinkSync(join(hashDir, name)) } catch {}
+        try { rmdirSync(hashDir); removedEmptyHashes.push(hashDir) } catch {}
+      }
+    }
+    return { movedToTrash, removedEmptyHashes }
   }
 
   commitIsolatedWorktreeChanges(tree: AllocatedWorktree, title: string): { readonly committed: boolean; readonly commit?: string } {

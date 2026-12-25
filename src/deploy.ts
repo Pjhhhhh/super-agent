@@ -207,8 +207,7 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
   const nowIso = (options.now ?? (() => new Date().toISOString()))()
 
   if (!options.skipChecks) {
-    execFileSync('npm', ['run', 'typecheck'], { cwd: sourceRepoDir, stdio: 'inherit', timeout: 120_000 })
-    execFileSync('npm', ['run', 'verify'], { cwd: sourceRepoDir, stdio: 'inherit', timeout: 300_000 })
+    execFileSync('npm', ['run', 'verify:isolated'], { cwd: sourceRepoDir, stdio: 'inherit', timeout: 600_000 })
   }
 
   const fullSha = resolveGitRev(sourceRepoDir, ref, false)

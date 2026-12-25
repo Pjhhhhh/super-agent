@@ -293,7 +293,19 @@ async function checkApprovalAndTakeoverFastPathInvariant(): Promise<number> {
           throw new Error(`Invariant 3 violated: foregroundRevision=${expectedRev} exact title exited Fast Path (got ${titleRes.route})`)
         }
         const rowAfterTitle = coord.domain.store.getTicketIndex(launched.id)!
-        coord.domain.store.updateTicketIndex({ ...rowAfterTitle, status: 'paused', waitReason: 'p' })
+        coord.domain.store.updateTicketIndex({ ...rowAfterTitle, status: 'failed', waitReason: 'f' })
+        const failedTitleRes = await coord.residentRouter.handleTurn({
+          surface: 'agy-app',
+          clientSessionId: owner,
+          workspace: dir,
+          text: '恢复 t 任务',
+          triggerId: `inv3-failed-title-${expectedRev}`,
+        })
+        if (failedTitleRes.route !== 'fast_path') {
+          throw new Error(`Invariant 3 violated: foregroundRevision=${expectedRev} failed ticket exact title exited Fast Path (got ${failedTitleRes.route})`)
+        }
+        const rowAfterFailed = coord.domain.store.getTicketIndex(launched.id)!
+        coord.domain.store.updateTicketIndex({ ...rowAfterFailed, status: 'paused', waitReason: 'p' })
       }
     } finally {
       await coord.stop()

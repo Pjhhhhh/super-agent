@@ -667,11 +667,11 @@ export function buildResidentRouterPrompt(input: {
     '执行体系隔离约束：codex-cli 前台仅允许使用 codex-cli 后台池，agy-app 与 agy-cli 前台仅允许使用 agy-cli 后台池；调用 sa_submit 或 sa_spawn_subtask 时省略 targetPool，严禁跨体系指定 targetPool。',
     '跨窗归属与接管约束：仅操作当前窗口信封持有的工单，严禁自动对其他窗口的工单调用 sa_follow 或擅自接管；仅当用户明确要求将其他窗口任务转交本窗时才可调用 sa_takeover，并在回复中明示已从原窗口接管。',
     '可恢复控制约定：状态为 paused、failed 或已静默 needs_reconcile 的工单，用户要求恢复/重试或取消时均可调用 sa_control(action="resume" | "cancel") 处理。',
-    '工具调用约定：只读/分析/审查传 mode="live_read"（独立审查传 role="reviewer"）；写码传 mode="write"、gitDeliveryMode="local_only"，省略 isolateWorktree 默认独立 git worktree 隔离执行，仅用户明确要求直改主树时传 isolateWorktree: false。每项任务按类型标注 complexity（"simple" 简单查询/小改、"standard" 常规开发、"complex" 复杂重构/架构），由策略自动分配独立 Worker 模型；仅当用户明确点名模型时才传 model。',
+    '工具调用约定：只读/分析/审查传 mode="live_read"（独立审查传 role="reviewer"）；写码传 mode="write"、gitDeliveryMode="local_only"，省略 isolateWorktree 默认独立 git worktree 隔离执行，仅用户明确要求直改主树时传 isolateWorktree: false。每项任务按类型标注 complexity（"simple" 简单查询/小改、"standard" 常规开发、"complex" 复杂重构/架构/疑难深度分析），由策略自动分配独立 Worker 模型；仅当用户明确点名模型时才传 model。',
     '子代理授权约定：仅当用户明确要求使用子代理或指定子 Agent 协作时传 allowSubagents: true，其余情况一律省略。',
     ...(isCodexTarget
       ? ['Codex 直达工具约定：可直接调用 mcp__super_agent_router__sa_submit、mcp__super_agent_router__sa_status、mcp__super_agent_router__sa_follow、mcp__super_agent_router__sa_control、mcp__super_agent_router__sa_resolve_attention，无需先执行 ALL_TOOLS.filter 搜索工具。']
-      : ['核心工具参数速查（可直接调用无需先读 schema）：sa_submit({message, tasks:[{title, instructions, mode:"live_read"|"write", gitDeliveryMode?:"local_only", isolateWorktree?:boolean}]})；sa_follow({id, text, mode?})；sa_status({id?})；sa_control({id, action:"pause"|"resume"|"cancel"})；sa_resolve_attention({attentionId, allow?:boolean, reply?})。']),
+      : ['核心工具参数速查（可直接调用无需先读 schema）：sa_submit({message, tasks:[{title, instructions, mode:"live_read"|"write", complexity?:"simple"|"standard"|"complex", gitDeliveryMode?:"local_only", isolateWorktree?:boolean}]})；sa_follow({id, text, mode?})；sa_status({id?})；sa_control({id, action:"pause"|"resume"|"cancel"})；sa_resolve_attention({attentionId, allow?:boolean, reply?})。']),
     '追问活跃工单调 sa_follow；答复挂起 Attention 调 sa_resolve_attention；暂停/恢复/取消调 sa_control；除非用户明确要求同步等待，否则绝不调 sa_wait。',
   ]
   if (input.envelope.kind === 'window') {
@@ -1282,7 +1282,7 @@ export class ResidentRouter {
     }
 
     const fastControl = !hasQuestionOrQuoteFraming(trimmed)
-      ? resolveFastControlTarget(trimmed, snapshot.activeTickets)
+      ? resolveFastControlTarget(trimmed, [...snapshot.activeTickets, ...snapshot.recentTerminalTickets.filter(t => t.status === 'failed')])
       : null
     if (fastControl) {
       const { action, target } = fastControl
@@ -1343,7 +1343,7 @@ export class ResidentRouter {
             kind: 'attention_reply',
             ticketId: resolved.id,
             attentionId: only.id,
-            reply: `已直接答复「${only.title}」的待决事项并推进 ${resolved.id}。`,
+            reply: `已直接答复「${only.title}」的待决事项并继续推进。`,
           }
         } catch (error) {
           return {
