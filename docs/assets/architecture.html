@@ -66,7 +66,7 @@
     <div class="diagram-container">
       <svg viewBox="0 0 1040 480" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="architecture-title architecture-desc">
         <title id="architecture-title">Super Agent 架构概览</title>
-        <desc id="architecture-desc">展示前台对话终端的请求经本机常驻路由与任务协调中心派发到后台并行工作池，最终提交到代码仓库并将结果与审批回投前台的流程。</desc>
+        <desc id="architecture-desc">展示前台对话窗口的指令经本机常驻路由与协调中心分派到后台并行执行，按需在本地工作区或代码仓库交付，并将结果与审批同步回当前对话的流程。</desc>
         <defs>
           <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
           <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
@@ -83,12 +83,12 @@
         <text x="442" y="140" fill="#5a6580" font-size="12" font-weight="500"
               font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">本机常驻服务</text>
 
-        <!-- Zone 2: 后台隔离执行 -->
-        <rect x="692" y="120" width="164" height="148" rx="8"
+        <!-- Zone 2: 后台并行执行 -->
+        <rect x="684" y="120" width="164" height="148" rx="8"
               fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
-        <rect x="724" y="128" width="100" height="16" rx="2" fill="#f5f5f5"/>
-        <text x="774" y="140" fill="#5a6580" font-size="12" font-weight="500"
-              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">后台隔离执行</text>
+        <rect x="716" y="128" width="100" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="766" y="140" fill="#5a6580" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">后台并行执行</text>
 
         <!-- Arrows first (drawn behind nodes) -->
         <!-- 对话终端 -> 路由分流 -->
@@ -97,10 +97,10 @@
         <line x1="400" y1="208" x2="472" y2="208" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
         <!-- 任务协调中心 -> 状态与巡检 -->
         <line x1="548" y1="244" x2="548" y2="288" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
-        <!-- 任务协调中心 -> 并行工作池 -->
-        <line x1="624" y1="208" x2="708" y2="208" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
-        <!-- 并行工作池 -> 代码仓库 -->
-        <line x1="840" y1="208" x2="896" y2="208" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <!-- 任务协调中心 -> 并行执行 -->
+        <line x1="624" y1="208" x2="700" y2="208" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <!-- 并行执行 -> 代码与工作区 (按需) -->
+        <line x1="832" y1="208" x2="904" y2="208" stroke="#2e5aa8" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow-link)"/>
         <!-- 任务协调中心 -> 对话终端 (异步回执与审批，走顶部无遮挡通道) -->
         <path d="M 548,172 V 72 Q 548,64 540,64 H 120 Q 112,64 112,72 V 172"
               fill="none" stroke="#4f5d75" stroke-width="1.1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
@@ -118,17 +118,17 @@
         <text x="590" y="268" fill="#4f5d75" font-size="12" font-weight="500"
               font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">读写巡检</text>
 
-        <rect x="632" y="184" width="68" height="16" rx="2" fill="#f5f5f5"/>
-        <text x="666" y="196" fill="#bf4520" font-size="12" font-weight="500"
+        <rect x="628" y="184" width="68" height="16" rx="2" fill="#f5f5f5"/>
+        <text x="662" y="196" fill="#bf4520" font-size="12" font-weight="500"
               font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">派发任务</text>
 
-        <rect x="844" y="184" width="48" height="16" rx="2" fill="#f5f5f5"/>
+        <rect x="840" y="184" width="56" height="16" rx="2" fill="#f5f5f5"/>
         <text x="868" y="196" fill="#2e5aa8" font-size="12" font-weight="500"
-              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">提 PR</text>
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">按需交付</text>
 
         <rect x="292" y="40" width="84" height="16" rx="2" fill="#f5f5f5"/>
         <text x="334" y="52" fill="#4f5d75" font-size="12" font-weight="500"
-              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">回执与审批</text>
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">结果与审批</text>
 
         <!-- Node 1: 对话终端 -->
         <rect x="40" y="172" width="144" height="72" rx="6" fill="#f5f5f5"/>
@@ -166,23 +166,23 @@
               font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">状态与巡检</text>
         <text x="548" y="340" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">SQLite · Watchdog</text>
 
-        <!-- Node 5: 并行工作池 -->
-        <rect x="708" y="172" width="132" height="72" rx="6" fill="#f5f5f5"/>
-        <rect x="708" y="172" width="132" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
-        <rect x="716" y="180" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
-        <text x="732" y="189" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">POOL</text>
-        <text x="774" y="212" fill="#2d3142" font-size="13" font-weight="600"
-              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">并行工作池</text>
-        <text x="774" y="228" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">git worktree</text>
+        <!-- Node 5: 并行执行 -->
+        <rect x="700" y="172" width="132" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="700" y="172" width="132" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="708" y="180" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="724" y="189" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WORK</text>
+        <text x="766" y="212" fill="#2d3142" font-size="13" font-weight="600"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">并行执行</text>
+        <text x="766" y="228" fill="#4f5d75" font-size="9" font-family="'Geist', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="middle">调研 · 测试 · 开发</text>
 
-        <!-- Node 6: 代码仓库 -->
-        <rect x="896" y="172" width="112" height="72" rx="6" fill="#f5f5f5"/>
-        <rect x="896" y="172" width="112" height="72" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
-        <rect x="904" y="180" width="24" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.28)" stroke-width="0.8"/>
-        <text x="916" y="189" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GIT</text>
-        <text x="952" y="212" fill="#2d3142" font-size="13" font-weight="600"
-              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">代码仓库</text>
-        <text x="952" y="228" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">GitHub · Gitea</text>
+        <!-- Node 6: 代码与工作区 -->
+        <rect x="904" y="172" width="112" height="72" rx="6" fill="#f5f5f5"/>
+        <rect x="904" y="172" width="112" height="72" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <rect x="912" y="180" width="28" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.28)" stroke-width="0.8"/>
+        <text x="926" y="189" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">REPO</text>
+        <text x="960" y="212" fill="#2d3142" font-size="13" font-weight="600"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">代码与工作区</text>
+        <text x="960" y="228" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">本地 · Git · PR</text>
 
         <!-- Legend strip -->
         <line x1="40" y1="404" x2="1008" y2="404" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
@@ -202,7 +202,7 @@
 
         <rect x="436" y="422" width="16" height="12" rx="2" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
         <text x="460" y="432" fill="#4f5d75" font-size="12" font-weight="500"
-              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">外部仓库</text>
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">目标工作区</text>
 
         <line x1="544" y1="428" x2="572" y2="428" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
         <text x="580" y="432" fill="#4f5d75" font-size="12" font-weight="500"
@@ -210,11 +210,11 @@
 
         <line x1="680" y1="428" x2="708" y2="428" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
         <text x="716" y="432" fill="#4f5d75" font-size="12" font-weight="500"
-              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">跨端请求</text>
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">交互与交付</text>
 
         <line x1="808" y1="428" x2="836" y2="428" stroke="#4f5d75" stroke-width="1.1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
         <text x="844" y="432" fill="#4f5d75" font-size="12" font-weight="500"
-              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">异步回投</text>
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">结果与审批</text>
       </svg>
     </div>
   </div>
