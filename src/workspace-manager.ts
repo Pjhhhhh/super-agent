@@ -70,6 +70,7 @@ export interface ShouldIsolateWorktreeInput {
 export interface AllocateWorktreeOptions {
   readonly ticketId: string
   readonly generation: number
+  readonly title?: string
   readonly branchName?: string
   readonly branchType?: SemanticBranchType
   readonly slug?: string
@@ -80,6 +81,7 @@ export interface PrepareWriteRequest {
   workspaceDir: string
   ticketId: string
   generation: number
+  title?: string
   isolate?: boolean
   isolateMode?: 'auto' | 'always' | 'never'
   requireCleanBase?: boolean
@@ -493,11 +495,12 @@ export class WorkspaceManager {
       }
     } else {
       const branchType = options.branchType ?? 'feat'
-      const defaultSlug = sanitizeBranchSlug(`${ticketId}-g${options.generation}`)
-      const requestedSlug = options.slug ? sanitizeBranchSlug(options.slug) : defaultSlug
+      const shortHash = sha256Hex(`${ticketId}:g${options.generation}`).slice(0, 6)
+      const titleSlug = (options.title ?? '').toLowerCase().replace(/\bt-\d+\b/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24).replace(/-+$/g, '')
+      const requestedSlug = options.slug ? sanitizeBranchSlug(options.slug) : (titleSlug ? `${titleSlug}-${shortHash}` : `work-${shortHash}`)
       const candidate = validateBranchName(`${branchType}/${requestedSlug}`)
       branchName = this.branchExists(inspection.topLevelDir, candidate)
-        ? validateBranchName(`${branchType}/${requestedSlug}-${defaultSlug}`)
+        ? validateBranchName(`${branchType}/${requestedSlug}-${shortHash}`)
         : candidate
     }
 
@@ -866,6 +869,45 @@ export class WorkspaceManager {
     return res.ok
   }
 
+  commitIsolatedWorktreeChanges(tree: AllocatedWorktree, title: string): { readonly committed: boolean; readonly commit?: string } {
+    const managedRoot = normalizeExistingOrResolved(this.paths.worktreeDir)
+    const normalizedPath = normalizeExistingOrResolved(tree.worktreePath)
+    if (!isPathStrictlyInsideDir(normalizedPath, managedRoot)) throw new Error(`拒绝自动提交非受管 worktree 目录: ${normalizedPath}`)
+    const inspection = this.inspectWorkspace(normalizedPath)
+    const expectedCommonDir = normalizeExistingOrResolved(tree.repoCommonDir)
+    if (!inspection.isGitRepo || !inspection.isLinkedWorktree || inspection.repoCommonDir !== expectedCommonDir) {
+      throw new Error(`工作树仓库校验失败，拒绝自动提交: ${normalizedPath}`)
+    }
+    const raw = this.execGit(['-C', normalizedPath, 'status', '--porcelain', '-z', '--untracked-files=all'])
+    const tokens = raw.split('\0').filter(Boolean)
+    const paths: string[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i]!
+      const code = entry.slice(0, 2)
+      const p1 = entry.slice(3)
+      if (CONFLICT_PORCELAIN_CODES.has(code)) throw new Error(`隔离写工作树存在未解决的合并冲突: ${p1}`)
+      if (p1) paths.push(p1)
+      if ((code[0] === 'R' || code[0] === 'C') && i + 1 < tokens.length) paths.push(tokens[++i]!)
+    }
+    const isManagedNm = isManagedWorktreeNodeModulesSymlink(normalizedPath)
+    const filtered = [...new Set(paths)].filter(p => !(p === 'node_modules' && isManagedNm) && basename(p) !== '.DS_Store')
+    const protectedRe = /(?:^|\/)(?:\.env(?:\..+)?|credentials\.json|id_rsa|id_ed25519|\.gemini|\.codex|\.scratch)(?:\/|$)|\.(?:pem|key)$/i
+    for (const p of filtered) {
+      if (protectedRe.test(p)) throw new Error(`隔离写工作树包含受保护或临时路径（${p}），拒绝自动提交`)
+    }
+    if (filtered.length === 0) return { committed: false, commit: this.currentCommit(normalizedPath) }
+    this.execGit(['-C', normalizedPath, 'add', '-A', '--', ...filtered])
+    const gitArgs: string[] = ['-C', normalizedPath]
+    const gitName = this.tryExecGit(['-C', normalizedPath, 'config', '--get', 'user.name'])
+    if (!gitName.ok || !gitName.stdout.trim()) gitArgs.push('-c', 'user.name=Super Agent')
+    const gitEmail = this.tryExecGit(['-C', normalizedPath, 'config', '--get', 'user.email'])
+    if (!gitEmail.ok || !gitEmail.stdout.trim()) gitArgs.push('-c', 'user.email=super-agent@localhost')
+    const cleanTitle = title.replace(/\bt-\d+\b/gi, '').replace(/\s+/g, ' ').trim() || 'update worktree'
+    const msg = /^(?:feat|fix|docs|refactor|chore|test|perf|ci)(?:\([^)]+\))?!?:/.test(cleanTitle) ? cleanTitle : `chore: ${cleanTitle}`
+    this.execGit([...gitArgs, 'commit', '-m', msg])
+    return { committed: true, commit: this.currentCommit(normalizedPath) }
+  }
+
   tryFastForwardLocalOnly(
     mainWorkspaceDir: string,
     tree: AllocatedWorktree,
@@ -878,91 +920,22 @@ export class WorkspaceManager {
     readonly hintCommand?: string
   } {
     const commit = this.currentCommit(tree.worktreePath)
-    if (!commit) {
-      return {
-        merged: false,
-        branchName: tree.branchName,
-        reason: '独立工作树缺少有效提交',
-      }
-    }
-    if (commit === tree.baseCommit) {
-      return {
-        merged: false,
-        branchName: tree.branchName,
-        commit,
-        reason: '独立工作树未产生新提交',
-      }
-    }
+    if (!commit) return { merged: false, branchName: tree.branchName, reason: '独立工作树缺少有效提交' }
+    if (commit === tree.baseCommit) return { merged: false, branchName: tree.branchName, commit, reason: '独立工作树未产生新提交' }
     const wtStatus = this.inspectWorktreeStatus(tree.worktreePath)
-    if (wtStatus.dirty) {
-      return {
-        merged: false,
-        branchName: tree.branchName,
-        commit,
-        reason: '独立工作树存在未提交改动，已保留分支等待处理',
-        hintCommand: `git -C ${mainWorkspaceDir} merge ${tree.branchName}`,
-      }
-    }
+    if (wtStatus.dirty) return { merged: false, branchName: tree.branchName, commit, reason: '独立工作树存在未提交改动，已保留分支等待处理', hintCommand: `git -C ${mainWorkspaceDir} merge ${tree.branchName}` }
     const mainInsp = this.inspectWorkspace(mainWorkspaceDir)
-    if (!mainInsp.isGitRepo) {
-      return {
-        merged: false,
-        branchName: tree.branchName,
-        commit,
-        reason: '主工作区不是有效 Git 仓库，已保留独立分支',
-        hintCommand: `git merge ${tree.branchName}`,
-      }
-    }
+    if (!mainInsp.isGitRepo) return { merged: false, branchName: tree.branchName, commit, reason: '主工作区不是有效 Git 仓库，已保留独立分支', hintCommand: `git merge ${tree.branchName}` }
     const mainStatus = this.inspectWorktreeStatus(mainWorkspaceDir)
-    if (mainStatus.dirty) {
-      return {
-        merged: false,
-        branchName: tree.branchName,
-        commit,
-        reason: '主工作区存在未提交改动，未自动合入',
-        hintCommand: `git merge ${tree.branchName}`,
-      }
-    }
+    if (mainStatus.dirty) return { merged: false, branchName: tree.branchName, commit, reason: '主工作区存在未提交改动，未自动合入', hintCommand: `git merge ${tree.branchName}` }
     const branchRes = this.tryExecGit(['-C', mainWorkspaceDir, 'symbolic-ref', '--quiet', '--short', 'HEAD'])
     const mainBranch = branchRes.ok ? branchRes.stdout.trim() : ''
-    if (!mainBranch) {
-      return {
-        merged: false,
-        branchName: tree.branchName,
-        commit,
-        reason: '主工作区处于游离 HEAD 状态，未自动合入',
-        hintCommand: `git merge ${tree.branchName}`,
-      }
-    }
+    if (!mainBranch) return { merged: false, branchName: tree.branchName, commit, reason: '主工作区处于游离 HEAD 状态，未自动合入', hintCommand: `git merge ${tree.branchName}` }
     const mainHead = this.currentCommit(mainWorkspaceDir)
-    if (!mainHead || !this.isAncestorCommit(mainWorkspaceDir, mainHead, commit)) {
-      return {
-        merged: false,
-        branchName: tree.branchName,
-        commit,
-        mainBranch,
-        reason: `主工作区分支 ${mainBranch} 已产生新提交，无法快进合入`,
-        hintCommand: `git merge ${tree.branchName}`,
-      }
-    }
+    if (!mainHead || !this.isAncestorCommit(mainWorkspaceDir, mainHead, commit)) return { merged: false, branchName: tree.branchName, commit, mainBranch, reason: `主工作区分支 ${mainBranch} 已产生新提交，无法快进合入`, hintCommand: `git merge ${tree.branchName}` }
     const mergeRes = this.tryExecGit(['-C', mainWorkspaceDir, 'merge', '--ff-only', commit])
-    if (!mergeRes.ok) {
-      return {
-        merged: false,
-        branchName: tree.branchName,
-        commit,
-        mainBranch,
-        reason: `快进合入 ${mainBranch} 失败: ${mergeRes.message}`,
-        hintCommand: `git merge ${tree.branchName}`,
-      }
-    }
-    return {
-      merged: true,
-      branchName: tree.branchName,
-      commit,
-      mainBranch,
-      reason: `已快进合入主工作区分支 ${mainBranch} (${commit.slice(0, 12)})`,
-    }
+    if (!mergeRes.ok) return { merged: false, branchName: tree.branchName, commit, mainBranch, reason: `快进合入 ${mainBranch} 失败: ${mergeRes.message}`, hintCommand: `git merge ${tree.branchName}` }
+    return { merged: true, branchName: tree.branchName, commit, mainBranch, reason: `已快进合入主工作区分支 ${mainBranch} (${commit.slice(0, 12)})` }
   }
 }
 

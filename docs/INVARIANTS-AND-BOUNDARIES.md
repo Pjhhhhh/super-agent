@@ -1,6 +1,6 @@
 # 核心不变量与对抗边界表
 
-本文档固化 Super Agent 当前版本（基线 `d9130bb`）在 7 个核心域的硬不变量、正向与对抗边界真值表，以及 3 项尚未完全闭环的真机验收清单。后续重构、缺陷修复与终验均以此表为统一外部判据；术语严格沿用 [GLOSSARY.md](../GLOSSARY.md)。
+本文档固化 Super Agent 在 10 个核心域的硬不变量、正向与对抗边界真值表。后续重构、缺陷修复与终验均以此表为统一外部判据；术语严格沿用 [GLOSSARY.md](../GLOSSARY.md)。
 
 ## 使用规则
 
@@ -26,12 +26,12 @@
 
 ## 2. 常驻 `Router` 回合边界、软轮转与 Fast Path 意图识别
 
-**硬不变量**：明确归属且无歧义的祈使控制/答复走零模型 Fast Path；疑问句与引用句一律回退 **Router**；忙时合批严格限定同一 `turnEnvelope`；每次真实推理回合独立校验当轮新增转录记录，缺失当轮记录不得沿用上轮确认；达到软轮转阈值自动回合间轮转且不丢账本。
+**硬不变量**：明确归属且无歧义的祈使控制（短句或按标题精确匹配）与答复走零模型 Fast Path；疑问句、引用句与歧义标题一律回退 **Router**；忙时合批严格限定同一 `turnEnvelope`；每次真实推理回合独立校验当轮新增转录记录，缺失当轮记录不得沿用上轮确认；达到软轮转阈值自动回合间轮转且不丢账本。
 
 | 输入 / 条件 | 预期行为 | 禁止退化 | 归属测试 |
 |---|---|---|---|
-| 单活跃 **Ticket** 下输入 `"暂停。"`、`"恢复！"`、`"取消。"`、`"批准。"` | 命中 Fast Path（零模型调用），直接执行状态变更或解决 **Attention** | 绕回 **Router** 产生额外推理开销 | [f7-tuning-and-subagent.test.ts](../verification/f7-tuning-and-subagent.test.ts) |
-| 输入 `"取消？"`、`"暂停?"`、`"恢复？"`、`"「取消」"`、`"能取消吗？"`、`"批准？"`、`"「批准」"` | 拒绝 Fast Path，交回 **Router** 澄清；工单与 **Attention** 状态不变 | 剥离问号/引号后误触发控制或审批 | [f7-tuning-and-subagent.test.ts](../verification/f7-tuning-and-subagent.test.ts) |
+| 单活跃 **Ticket** 下输入 `"暂停。"`、`"恢复！"`、`"取消。"`、`"批准。"` 或 `"恢复 <精确标题> 任务"` | 命中 Fast Path（零模型调用），直接执行状态变更或解决 **Attention** | 绕回 **Router** 产生额外推理开销 | [f7-tuning-and-subagent.test.ts](../verification/f7-tuning-and-subagent.test.ts)、[receipt-and-t-id-hygiene.test.ts](../verification/receipt-and-t-id-hygiene.test.ts) |
+| 输入 `"取消？"`、`"暂停?"`、`"恢复？"`、`"「取消」"`、`"能取消吗？"`、`"批准？"`、`"「批准」"` 或不存在的标题 | 拒绝 Fast Path，交回 **Router** 澄清；工单与 **Attention** 状态不变 | 剥离问号/引号后误触发控制或审批 | [f7-tuning-and-subagent.test.ts](../verification/f7-tuning-and-subagent.test.ts)、[receipt-and-t-id-hygiene.test.ts](../verification/receipt-and-t-id-hygiene.test.ts) |
 | 忙时积压来自两个不同 `(surface, clientSessionId, workspace)` 的请求 | 分回合按各自 `turnEnvelope` 独立执行 | 跨窗口合批导致控制工具继承错误身份 | [l1-resident-router-c01-c10.test.ts](../verification/l1-resident-router-c01-c10.test.ts) |
 | AGY / Codex 快速连续 3 回合（间隔 `<50ms`）：T1 有推理记录、T2 无新增推理记录、T3 有同秒级新记录 | T1 `runtimeModelConfirmed: true`；T2 重置 `runtimeModelConfirmed: false`、`modelEvidenceAt: null`、`modelUnconfirmed: true` 且不重试；T3 重新变为 `true` | T2 因 `1000ms` 容差误读 T1 记录或 Codex 负缓存导致 T1/T3 读不到 rollout | [f7-tuning-and-subagent.test.ts](../verification/f7-tuning-and-subagent.test.ts) |
 | AGY/Codex **Router** 达到 `35` 轮或累计缓存 `1,000,000` Token | 回合间自动软轮转新会话，保留工单关联、待决 **Attention** 与账本 | 丢弃在途状态或持续无限累积缓存上下文 | [f7-tuning-and-subagent.test.ts](../verification/f7-tuning-and-subagent.test.ts) |
@@ -57,15 +57,17 @@
 
 ## 4. 工作区 `Access Mode`、工作树三态隔离与敏感路径护栏
 
-**硬不变量**：工作树隔离完全独立于审查参数，统一为三态语义；敏感状态路径、`.git` 直写与目录穿越一律硬拦截；不支持的 Shell 语法直接 `reject_once` 不冻入人工审批。
+**硬不变量**：工作树隔离完全独立于审查参数，统一为三态语义；敏感状态路径、`.git` 直写与目录穿越一律硬拦截；不支持的 Shell 语法直接 `reject_once` 不冻入人工审批；隔离写单完工必须先在工作树完成本地 `git commit` 并通过干净度与 `baseCommit` 差异校验。
 
 | 输入 / 条件 | 预期行为 | 禁止退化 | 归属测试 |
 |---|---|---|---|
-| 同仓已有 `live_read` / `exclusive_exec` / `write`，新写单 `isolateWorktree` 未指定 | 自动分配独立 `git worktree` 并实际并发启动 | 因存在读租约而无故阻塞写单 | [l0-worktree-and-review-removal.test.ts](../verification/l0-worktree-and-review-removal.test.ts) |
+| 同仓已有 `live_read` / `exclusive_exec` / `write`，新写单 `isolateWorktree` 未指定 | 自动分配独立 `git worktree`（语义分支不含 `t-\d+`）并实际并发启动 | 因存在读租约而无故阻塞写单 | [l0-worktree-and-review-removal.test.ts](../verification/l0-worktree-and-review-removal.test.ts)、[receipt-and-t-id-hygiene.test.ts](../verification/receipt-and-t-id-hygiene.test.ts) |
+| 隔离写单在未提交改动或相对基线零新提交时上报 `accepted: true` | `sa_worker_report` 与 `LandingGate` 双层拦截，保持 `running` 或拒绝置 `completed`；`codex-app-server` 因沙箱保护 `.git` 只读，由 Coordinator 先校验非敏感改动（拒 `.env`/密钥/`.gemini`/`.codex`/`.scratch`）并代为提交后再核验 | 跳过 `requireClean`/`baseCommit` 产生假交付或自动提交敏感文件 | [receipt-and-t-id-hygiene.test.ts](../verification/receipt-and-t-id-hygiene.test.ts) |
 | 写单显式 `isolateWorktree: true` | 强制创建独立 `git worktree` | 复用主工作目录 | [worktree-forge.test.ts](../verification/worktree-forge.test.ts) |
 | 写单显式 `isolateWorktree: false` 且同仓存在冲突租约 | 禁止自动隔离，保持排队等待 | 偷偷创建独立工作树违反显式要求 | [l0-worktree-and-review-removal.test.ts](../verification/l0-worktree-and-review-removal.test.ts) |
 | 工具尝试直写 `.git`、使用 `..`/`%2e%2e` 穿越、或访问 `auth.token` / `settings.json` / `cli-sessions.json` / `direct-turns` / `workerClaimsDir` / `workerTokenDir` | 权限层硬拦截 | 三处清单漂移导致任一敏感文件/目录可被读写 | [agy-adapters.test.ts](../verification/agy-adapters.test.ts) |
 | Worker 调用合法工作树内相对脚本、`mkdir`/`chmod`、`git status -sb`、`git commit -a/-am`、`python3 -m unittest` | 按工作树授权自动放行 | 误拦合法本地测试与提交 | [agy-adapters.test.ts](../verification/agy-adapters.test.ts) |
+| 隔离工作树内存在指向主仓的受管 `node_modules` 符号链接 | `workspace-manager.ts` 过滤未暂存 `??`/`!!` 受管软链（保留暂存、外链与真实文件检测），回收前安全解链 | 污染 `git status`、阻断 LandingGate 合入或被 Watchdog 误判为有用户改动 | [dogfooding-p0-p2.test.ts](../verification/dogfooding-p0-p2.test.ts) |
 | Worker 发起不支持的复杂 Shell 语法 | 直接 `reject_once` 返回可恢复拒绝 | 冻结进人工 **Attention** 挂死工单 | [agy-adapters.test.ts](../verification/agy-adapters.test.ts) |
 
 ---
@@ -86,7 +88,7 @@
 
 ## 6. `Coordinator` 重启恢复、停机排空与请求幂等
 
-**硬不变量**：同一 `triggerId` 重放幂等不重复执行，用户主动两次同文输入视为两次独立请求；启动对账自动恢复退出中的 `running` **Ticket** 且保护 `paused` 状态；有界停机不将已生效控制误报为 `failed_router`；关库后迟到回调安全忽略；版本 `0` 工单同样校验持有者。
+**硬不变量**：同一 `triggerId` 重放幂等不重复执行，用户主动两次同文输入视为两次独立请求；启动对账自动恢复退出中的 `running` **Ticket** 且保护 `paused` 状态；人工 `resume` 保留 `lastStopReason` 注入下一代交接摘要；有界停机不将已生效控制误报为 `failed_router`；关库后迟到回调安全忽略；版本 `0` 工单同样校验持有者。
 
 | 输入 / 条件 | 预期行为 | 禁止退化 | 归属测试 |
 |---|---|---|---|
@@ -113,13 +115,14 @@
 
 ---
 
-## 8. `Watchdog` 模型语义偏离诊断（只读两级漏斗）
+## 8. `Watchdog` 零 LLM 异常快停与 L2 只读语义诊断
 
-**硬不变量**：L1 确定性疑似前置门禁零模型调用，正常运行与 `waiting`/`rate_limited`/`wake_grace` 豁免态零打扰；L2 语义裁决严格只读，绝不自动改代码、绝不修改工单状态、绝不创建额外业务工单；中/高置信度偏离仅向原窗口投递幂等 `[Watchdog 偏离提醒]`，并受既有 15 分钟冷却与同指纹上限 2 次熔断保护。
+**硬不变量**：正常运行与 `waiting`/`rate_limited`/`wake_grace`/`parent_join` 豁免态零打扰；确定性致命环境错误（排除 `exit_code=0` 正常读报告）、高频报错打转与连读空转触发零 LLM 即时自动暂停并经 `dispatchStops` 安全停机（未静默转 `needs_reconcile` 保锁）；写单零编辑规则区分非缓存 Token 与真实用户改动数，默认交语义诊断不误杀健康多文件审计；L2 语义裁决严格只读，绝不自动改代码、绝不修改工单状态、绝不创建额外业务工单，中/高置信度偏离仅向原窗发 1 条幂等 `[Watchdog 偏离提醒]` 并受 15 分钟冷却与同指纹上限 2 次熔断保护。
 
 | 输入 / 条件 | 预期行为 | 禁止退化 | 归属测试 |
 |---|---|---|---|
-| 活跃 `running` **Ticket** 正常推进（无重复进展、无报错打转、未超软阈值） | L1 返回 `null`，模型调用 `0` 次，无 Outbox 提醒 | 定时全量烧模型或误报正常长任务 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
+| 活跃 `running` **Ticket** 正常推进或健康多文件审计（零报错、高缓存命中、多文件只读核查） | 零 LLM 规则不误暂停；语义诊断判为 `on_track`，无 Outbox 打扰 | 把健康多文件审计误判为零编辑死循环并自动暂停 | [watchdog-failfast-and-audit.test.ts](../verification/watchdog-failfast-and-audit.test.ts) |
+| 真实转录含 `>=2` 次致命 PTY/EPERM/沙箱阻断错误（排除 `exit_code=0` JSON 报告）、同读取范围重复 `>=4` 次或单文件无写连读 `>=20` 次 | 零 LLM 即时 `autoStop` 暂停并经 `dispatchStops` 安全停机，写单保留工作树未提交改动提示 | 漏判死循环或把 `exit_code=0` 报告误判为致命环境错误 | [watchdog-failfast-and-audit.test.ts](../verification/watchdog-failfast-and-audit.test.ts) |
 | 同一代次连续 3 份 `progress` 摘要与证据完全相同 | L1 命中 `semantic_repeated_progress`，工单保持 `running` 不进入 `needs_reconcile`，仅进入 L2 诊断 | 误将存活工单转人工核对或打断执行 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
 | 转录活跃 `≥8` 步且同类归一化错误/拒绝签名重复 `≥3` 次 | L1 命中 `semantic_transcript_spin`，触发 L2 只读裁决 | 忽略原地重试死循环 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
 | L2 返回 `on_track` 或 `confidence: 'low'` | 落盘 `watchdog_diagnosis` 记录，Outbox 新增 `0` 条 | 低置信度噪音打扰原窗口 | [watchdog-semantic.test.ts](../verification/watchdog-semantic.test.ts) |
@@ -145,12 +148,15 @@
 
 ---
 
-## 10. 3 项未闭环真机验收清单（收口进度）
+## 10. 沙箱能力诚实声明、选配非缓存预算与回执编号卫生
 
-| 编号与缺口 | 验收场景 | 通过判据 | 当前状态 |
+**硬不变量**：`AgyCliAdapter` 默认关闭内核 Seatbelt（`useSeatbelt: false`，保留 Opt-In 并保持 ACP 护栏与 `ARCHIFY_CHROME_NO_SANDBOX=1`），`capabilities.isolation` 与 Worker 提示词必须与真实 `seatbeltActive` 一致；硬预算熔断默认关闭，显式配置时按非缓存 Token（`nonCachedTokenCount`）核算并在人工 `resume` 后推进 `budgetBaseGeneration` 按新代次重计（超限未静默保锁）；回执正文经 `receipt-format.ts` 统一 `\n\n` 分段防折叠、隐藏对外裸 `T-` 编号与工作树物理路径，正常通过时省略验收套话并以紧凑弱化页脚展示模型与有效非缓存 Token。
+
+| 输入 / 条件 | 预期行为 | 禁止退化 | 归属测试 |
 |---|---|---|---|
-| **缺口 2**：最新修复短真机冒烟（覆盖 `469ef7d` / `065e578` / `d9130bb`） | 隔离环境实跑 AGY CLI：① 显示名锁定 `gemini-helium-low` 结单；② `"取消？"` 防误触 vs `"取消。"` 直通；③ 快速连续两回合 **Router** 证明归属；④ 显式 `gemini-4-neon-medium` 覆盖池默认 `gemini-helium-low + low` | 4 项全部符合第 2、3 节真值表，真实转录与产品账本误差 `0%`，无 `failed_router` | **已闭环（`b30fdbf`）**：G2-1 `T-01` `27,342`（误差 `0`、`验证=实际推理已验证`）；G2-2 `"取消？"` 走 `resident_router` 保持 `running`、`"取消。"` 走 `fast_path` 零模型取消且零残留 PID；G2-3 两回合 `plannerStepCount` `2→3`、`45,342`（误差 `0`、`failed_router: 0`）；G2-4 `T-03` 显式 `gemini-4-neon-medium` 未继承 `low`、`27,445`（误差 `0`） |
-| **缺口 3**：运行中内部 Subagent 取消真机实证 | 隔离 AGY Worker 显式 `allowSubagents: true`，派发耗时真实 `invoke_subagent` 任务；**确认子会话已产生独立执行步骤后**取消父单 | 子代理与父单均进入停止终态、零残留 PID、并发槽立即释放、父子已耗 Token 如实分账入库 | **已闭环（`b30fdbf`）**：子会话 `0e2553a2-d2c4-4e35-9d77-aac1a41c42a5` 已达 `plannerSteps: 1`/`2,517B` 后取消父单 `T-04`；终态 `cancelled`、`holdsSlot: false`、`quiescent: true`、零残留 PID；`4s`/`7s` 静默复查均为 `2,517B`/`1` 步；父子分账 `28,218 + 6,146 = 34,364`（误差 `0`） |
-| **缺口 1**：正式环境切换与日常上线验收 | 将闭环版本合入 `main`；备份 `~/.local/state/super-agent/` 与全局 `hooks.json`；升级正式守护进程（替换旧 PID `56437`）并在正式入口跑短冒烟 | 正式 `sa_status`、`sa_policy`、Hooks 与回投全部正常且无测试数据污染，方可切入日常使用 | **已闭环（`main@6512103`）**：[PR #61](https://github.com/Pjhhhhh/super-agent/pull/61) 合入、Hooks 超时升至 `30s`、正式守护进程重启、`versionSkew: false` |
+| `AgyCliAdapter` 默认初始化（`useSeatbelt` 未设）与显式 `useSeatbelt: true` | 默认 `isolation: 'process_group'` 且提示词不宣称 OS 内核沙箱；开启且 macOS 存在 `sandbox-exec` 时 `isolation: 'seatbelt'` 并放行 Chromium 临时目录、封禁受管 `socketDir` | 未开沙箱仍报 `seatbelt` 产生能力漂移，或放行临时目录时漏封 `socketDir` | [worker-seatbelt-turbo.test.ts](../verification/worker-seatbelt-turbo.test.ts) |
+| 默认配置遇到高缓存 5.09M 总 Token（非缓存 310k）或跨 40 分钟活跃执行 | 不触发硬预算熔断与提醒，维持 `running` | 按含缓存总 Token 或硬编码默认值误杀健康长任务 | [reliability-p0-p1-fixes.test.ts](../verification/reliability-p0-p1-fixes.test.ts) |
+| 显式配置预算的写单超非缓存上限（或经人工 `resume` 恢复） | 未静默时转 `needs_reconcile` 保写租约；人工 `resume` 后推进 `budgetBaseGeneration` 按新代次重计不秒熔断 | 跳过静默确认直接释放写租约，或恢复时沿用旧代次累计秒停 | [reliability-p0-p1-fixes.test.ts](../verification/reliability-p0-p1-fixes.test.ts)、[dogfooding-p0-p2.test.ts](../verification/dogfooding-p0-p2.test.ts) |
+| 面向用户的回执（含快进合入与分叉未快进两种场景） | 剥离机器前缀与重复标题、双换行分段防折叠、隐藏验收套话/裸 `T-` 编号/worktree 绝对路径，输出紧凑弱化页脚 | 单换行被 CommonMark 折成一整段，或未快进时泄露物理路径与内部编号 | [receipt-and-t-id-hygiene.test.ts](../verification/receipt-and-t-id-hygiene.test.ts) |
 
 相关决策依据：[ADR 0001](./adr/0001-standalone-core-over-dsh-fork.md)、[ADR 0002](./adr/0002-protocol-control-plane-over-thin-pty.md)、[ADR 0003](./adr/0003-dual-runtime-and-dual-forge-seams.md)、[ADR 0004](./adr/0004-auto-route-policy-gate-and-session-accounting.md)。

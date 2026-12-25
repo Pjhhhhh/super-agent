@@ -260,6 +260,16 @@ async function checkApprovalAndTakeoverFastPathInvariant(): Promise<number> {
         if (expectedRev > 0) {
           coord.domain.store.takeOverTicket(launched.id, 'agy-app', dir, owner, expectedRev - 1)
         }
+        const wrongTitle = await coord.residentRouter.handleTurn({
+          surface: 'agy-app',
+          clientSessionId: owner,
+          workspace: dir,
+          text: '恢复 其他任务 任务',
+          triggerId: `inv3-wrong-title-${expectedRev}`,
+        })
+        if (wrongTitle.route === 'fast_path') {
+          throw new Error(`Invariant 3 violated: foregroundRevision=${expectedRev} wrong title hit Fast Path`)
+        }
         const res = await coord.residentRouter.handleTurn({
           surface: 'agy-app',
           clientSessionId: owner,
@@ -272,6 +282,18 @@ async function checkApprovalAndTakeoverFastPathInvariant(): Promise<number> {
         }
         const row = coord.domain.store.getTicketIndex(launched.id)!
         coord.domain.store.updateTicketIndex({ ...row, status: 'paused', waitReason: 'p' })
+        const titleRes = await coord.residentRouter.handleTurn({
+          surface: 'agy-app',
+          clientSessionId: owner,
+          workspace: dir,
+          text: '恢复 t 任务',
+          triggerId: `inv3-title-${expectedRev}`,
+        })
+        if (titleRes.route !== 'fast_path') {
+          throw new Error(`Invariant 3 violated: foregroundRevision=${expectedRev} exact title exited Fast Path (got ${titleRes.route})`)
+        }
+        const rowAfterTitle = coord.domain.store.getTicketIndex(launched.id)!
+        coord.domain.store.updateTicketIndex({ ...rowAfterTitle, status: 'paused', waitReason: 'p' })
       }
     } finally {
       await coord.stop()

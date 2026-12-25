@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
-const SRC_BIN_COMMENT_RATCHET_MAX = 48
+const SRC_BIN_COMMENT_RATCHET_MAX = 35
 const VERIFICATION_COMMENT_RATCHET_MAX = 22
 
 function walkFiles(dir: string, exts: readonly string[]): string[] {
@@ -126,23 +126,29 @@ test('repo-invariants: 正式文档相对链接、架构图资产与 README 模�
 
   const readme = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8')
   const treeBlockMatch = /```text\n([\s\S]*?)```/.exec(readme)
-  if (treeBlockMatch) {
-    const refs = [...treeBlockMatch[1]!.matchAll(/(?:src|docs)\/[a-zA-Z0-9_./-]+/g)].map(m => m[0])
-    for (const ref of refs) {
-      const clean = ref.replace(/\*.*$/, '')
-      assert.ok(existsSync(join(REPO_ROOT, clean)), `README 仓库结构引用的路径不存在: ${ref}`)
-    }
+  assert.ok(treeBlockMatch, 'README.md 缺少仓库结构树代码块')
+  const treeText = treeBlockMatch[1]!
+  const refs = [...treeText.matchAll(/(?:src|docs)\/[a-zA-Z0-9_./-]+/g)].map(m => m[0])
+  for (const ref of refs) {
+    const clean = ref.replace(/\*.*$/, '')
+    assert.ok(existsSync(join(REPO_ROOT, clean)), `README 仓库结构引用的路径不存在: ${ref}`)
+  }
+  for (const entry of readdirSync(join(REPO_ROOT, 'src'), { withFileTypes: true })) {
+    const expected = entry.isDirectory() ? `${entry.name}/` : entry.name
+    assert.ok(treeText.includes(expected), `README 仓库结构树缺少 src/${expected}`)
   }
 })
 
-test('repo-invariants: 正式现状文档不包含已过时分支、波次过程残留或已淘汰三执行池表述', () => {
+test('repo-invariants: 正式现状文档与架构图不包含已过时分支、波次过程残留或已移除功能表述', () => {
   const statusDocs = [
     'README.md',
     'AGENTS.md',
     'docs/ARCHITECTURE.md',
     'docs/IMPLEMENTATION-STATUS.md',
+    'docs/INVARIANTS-AND-BOUNDARIES.md',
     'docs/ASSIGNMENT-POLICY.md',
     'docs/LOCAL-RELIABILITY-PLAN.md',
+    'docs/assets/architecture.svg',
   ]
   const forbiddenPatterns = [
     /Wave 6/i,
@@ -152,6 +158,13 @@ test('repo-invariants: 正式现状文档不包含已过时分支、波次过程
     /AGY App Worker 池/,
     /三端对口\s*`?Worker`?\s*池/,
     /10\s*\/\s*10\s*\/\s*10/,
+    /foreground-workbench/,
+    /reviewVerdict/,
+    /pending_review/,
+    /结构化复核门禁/,
+    /A2A\/Exchange/,
+    /Router \(Main Session\)/,
+    /12 HTTP 路由/,
   ]
   const hits: string[] = []
   for (const rel of statusDocs) {
@@ -160,5 +173,5 @@ test('repo-invariants: 正式现状文档不包含已过时分支、波次过程
       if (pat.test(text)) hits.push(`${rel} matched ${pat}`)
     }
   }
-  assert.deepEqual(hits, [], `现状文档残留过时过程记录或已淘汰三池表述: ${hits.join('; ')}`)
+  assert.deepEqual(hits, [], `现状文档或架构图残留过时过程记录或已移除功能表述: ${hits.join('; ')}`)
 })

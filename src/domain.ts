@@ -104,7 +104,7 @@ import {
 import { getDeliveryAudit } from './delivery-audit.ts'
 import {
   assertModelAndEffortConsistent,
-  formatModelEvidenceLine,
+  formatCompactReceiptFooter,
   isAgyOrchestratorModel,
   resolveModelAndEffort,
 } from './model-evidence.ts'
@@ -2354,9 +2354,10 @@ export class Domain {
         }
       }
       const draftDoc = this.store.getDoc<{ summary?: string; deniedReason?: string | null; generation?: number }>('report_draft', row.id)
+      const lastReason = row.waitReason || meta.lastStopReason
       const handoffLines = [
         `前代执行代次: gen=${row.activeGeneration}`,
-        ...(row.waitReason ? [`上一代中断/失败原因: ${bounded(row.waitReason, 500)}`] : []),
+        ...(lastReason ? [`上一代中断/失败原因: ${bounded(lastReason, 500)}`] : []),
         ...progressLines.slice(-4),
         ...(draftDoc?.summary ? [`已保留的报告草稿(gen=${draftDoc.generation ?? row.activeGeneration}): ${bounded(draftDoc.summary, 800)}`] : []),
         ...(draftDoc?.deniedReason ? [`草稿提交被拒原因: ${bounded(draftDoc.deniedReason, 300)}`] : []),
@@ -4535,7 +4536,7 @@ export class Domain {
         }
         this.ensurePendingAssignmentForResume(this.coreTicket(advanced), '人工恢复工单')
         const maxGen = Math.max(advanced.activeGeneration, ...this.store.listWorkerHandlesByTicket(advanced.id).map(h => h.generation))
-        saveTicketMeta(this.store, advanced.id, { humanPriority: 1, budgetBaseGeneration: maxGen })
+        saveTicketMeta(this.store, advanced.id, { humanPriority: 1, budgetBaseGeneration: maxGen, ...(advanced.waitReason ? { lastStopReason: advanced.waitReason } : {}) })
         this.store.updateTicketIndex({
           ...advanced,
           status: 'queued',
@@ -6002,6 +6003,7 @@ export class Domain {
       )
     }
     const evidence = evidenceList(report.evidence)
+    const allocatedTree = this.store.getDoc<AllocatedWorktree>('worktree', stillVerifying.id)
     const ctx: LandingGateContext = {
       ticketId: stillVerifying.id,
       requirementsVersion: report.requirementsVersion,
@@ -6009,14 +6011,22 @@ export class Domain {
       generation: handle.generation,
       accessMode: handle.accessMode,
       gitDeliveryMode: stillVerifying.gitDeliveryMode,
-      repoCommonDir: this.store.getDoc<AllocatedWorktree>('worktree', stillVerifying.id)?.repoCommonDir ?? stillVerifying.repoCommonDir,
+      repoCommonDir: allocatedTree?.repoCommonDir ?? stillVerifying.repoCommonDir,
       workspaceDir: handle.workspaceDir,
+      ...(allocatedTree?.baseCommit ? { baseCommit: allocatedTree.baseCommit } : {}),
       summary: report.summary,
       evidence,
     }
     let gate: LandingGateResult
     if (!report.accepted) {
       gate = { passed: false, summary: '执行方自行报告结果待回修', evidence: [] }
+    } else if (allocatedTree && handle.accessMode === 'write' && handle.adapter === 'codex-app-server' && this.workspaces) {
+      try {
+        this.workspaces.commitIsolatedWorktreeChanges(allocatedTree, stillVerifying.title)
+        gate = await this.landingGate(ctx)
+      } catch (err) {
+        gate = { passed: false, summary: err instanceof Error ? err.message : String(err), evidence: [] }
+      }
     } else {
       gate = await this.landingGate(ctx)
     }
@@ -6078,12 +6088,11 @@ export class Domain {
           localDeliveryLine = `主工作区当前被其他工单占用，已保留分支 ${tree.branchName}${wtCommit ? ` (${wtCommit.slice(0, 12)})` : ''}（可手动执行: git merge ${tree.branchName}）`
         }
       }
-      const finalSummary = [
-        report.summary,
-        gate.summary,
-        tree && !fastForwardedLocal ? '工作树 ' + tree.worktreePath + ' 分支 ' + tree.branchName : '',
-        localDeliveryLine,
-      ].filter(Boolean).join('\n')
+      const gateLine = gate.passed && gate.summary === '工作区一致性与验收检查通过' ? '' : (gate.summary ?? '')
+      const deliveryNote = localDeliveryLine
+        ? `> ${tree && !fastForwardedLocal && !localDeliveryLine.includes(tree.branchName) ? `分支 \`${tree.branchName}\`：` : ''}${localDeliveryLine}`
+        : ''
+      const finalSummary = [report.summary, gateLine, deliveryNote].filter(Boolean).join('\n\n')
       const reportId = key(
         'report',
         currentHandle.assignmentId,
@@ -6209,7 +6218,7 @@ export class Domain {
       }>('assignment_model', `${currentHandle.assignmentId}:${currentHandle.generation}`)
       const totalUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(fresh.id).map(item => item.tokenUsage))
       const evidenceLine = (modelMeta?.requestedModel || totalUsage)
-        ? formatModelEvidenceLine({
+        ? formatCompactReceiptFooter({
             requestedModel: modelMeta?.requestedModel ?? null,
             confirmedModel: modelMeta?.confirmedModel ?? null,
             modelConfirmed: modelMeta?.modelConfirmed,
@@ -6223,7 +6232,7 @@ export class Domain {
             tokenUsage: totalUsage,
           })
         : ''
-      const baseReply = evidenceLine ? `${finalSummary}\n${evidenceLine}` : finalSummary
+      const baseReply = evidenceLine ? `${finalSummary}\n\n${evidenceLine}` : finalSummary
       const replyText = modelMeta?.modelProof === 'unconfirmed'
         ? `[模型未证实] ${baseReply}`
         : baseReply
@@ -7231,7 +7240,7 @@ export class Domain {
   private async prepareExecution(
     ctx: LaunchContext,
     row: TicketIndexRow,
-    _adapter?: HostWorkerAdapter,
+    adapter?: HostWorkerAdapter,
   ): Promise<LaunchContext> {
     const manager = this.workspaces
     if (!manager || isNoWorkspace(row.workspaceDir) || ctx.accessMode !== 'write') return ctx
@@ -7253,6 +7262,7 @@ export class Domain {
       workspaceDir: row.workspaceDir,
       ticketId: row.id,
       generation: ctx.generation,
+      ...(row.title ? { title: row.title } : {}),
       isolateMode,
       ...(existing ? { existing } : {}),
       otherOccupations,
@@ -7293,7 +7303,9 @@ export class Domain {
         assignmentId:ctx.assignmentId, generation:ctx.generation, mode:ctx.accessMode, dirty:false, acquiredAt:this.now()})
     })
     return {...ctx, repoCommonDir, workspaceDir, instructions: tree
-      ? ctx.instructions + '\n只在隔离目录 ' + workspaceDir + ' 工作。分支 ' + tree.branchName + '。'
+      ? ctx.instructions + '\n只在隔离目录 ' + workspaceDir + ' 工作（分支 ' + tree.branchName + '）；' + (adapter?.adapter === 'codex-app-server'
+        ? 'Codex 沙箱保护 .git 只读，请勿自行执行 git add/commit/push，修改就绪后直接调用 sa_worker_report 由 Coordinator 统一提交合入。'
+        : '调用 sa_worker_report 前必须精确 git add 目标文件并完成本地 git commit（严禁 git add -A 与 git push）。')
       : ctx.instructions}
   }
 

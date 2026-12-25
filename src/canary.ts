@@ -181,8 +181,9 @@ function inspectTranscriptHealth(transcriptPath: string | null): { readonly ptyE
 
 function verifyWriteArtifact(repoDir: string, workerWs: string | null): boolean {
   if (!workerWs) return false
-  if (existsSync(join(repoDir, 'CANARY_WRITE.txt'))) return false
-  const target = join(workerWs, 'CANARY_WRITE.txt')
+  const mainTarget = join(repoDir, 'CANARY_WRITE.txt')
+  if (existsSync(mainTarget) && !isRepoClean(repoDir)) return false
+  const target = existsSync(join(workerWs, 'CANARY_WRITE.txt')) ? join(workerWs, 'CANARY_WRITE.txt') : mainTarget
   if (!existsSync(target)) return false
   try {
     const text = readFileSync(target, 'utf8').trim()
@@ -292,7 +293,9 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         surface,
         clientSessionId: sessionId,
         message: '金丝雀隔离写检查：在隔离工作树写入 CANARY_WRITE.txt 并通过 Shell 核验。',
-        tasks: [{ title: 'Canary write', instructions: '在当前隔离工作树中创建 CANARY_WRITE.txt（内容为 canary-write-ok），并通过 Shell 命令（如 test -f CANARY_WRITE.txt && cat CANARY_WRITE.txt）核验后汇报。', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+        tasks: [{ title: 'Canary write', instructions: surface === 'codex-cli'
+          ? '在当前隔离工作树中创建 CANARY_WRITE.txt（内容为 canary-write-ok），通过 Shell 命令（如 test -f CANARY_WRITE.txt && cat CANARY_WRITE.txt）核验后直接汇报（请勿执行 git add/commit/push）。'
+          : '在当前隔离工作树中创建 CANARY_WRITE.txt（内容为 canary-write-ok），通过 Shell 命令（如 test -f CANARY_WRITE.txt && cat CANARY_WRITE.txt）核验并执行 git add CANARY_WRITE.txt && git commit -m "chore: canary write" 提交到当前分支（严禁 git push）后汇报。', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
       }, surface, sessionId, repoDir)
       const ticketId = extractFirstTicketId(submitRes)
       if (!ticketId) throw new Error('未返回写金丝雀工单 ID')

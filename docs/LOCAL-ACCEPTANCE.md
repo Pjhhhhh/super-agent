@@ -17,10 +17,10 @@
 | 路径 | 本次复验结果 | 限制 |
 |---|---|---|
 | [本机来源](../verification/local-source.test.ts) | CLI 文件和标准输入导入，HTTP 校验范围。支持 Issue、CI、群聊、邮件和日程。验证重复、冲突、单票退订、日程变更与取消、报告草稿 | 本机调用者声明来源身份。远端登录、真实投递与回执未验 |
-| 隔离试修（已归档） | 原 `trial-preauth` / `trial.test.ts` 已按主线架构收口移除 | 需要时按实际工作流重建 |
-| [独立巡检](../verification/independent-watchdog.test.ts) | 挂起真实 Coordinator 后，独立 CLI 报告超时且能只读查到原执行。恢复后代次不变。另测等待、限流、慢进展和相同进展重复 | 进展重复是诊断依据，无法单独判定目标偏离。自动语义纠偏和规则回滚仍待验证 |
-| [跨月决定](../verification/decision-memory.test.ts) | 真实 SQLite 重启、模拟月份推进。可查询首次失败与复验，保留更正历史，撤回和过期后不作为有效决定返回 | 当前绑定入口、会话与实际目录。不同入口自动共享、模型分工与真实长期召回质量待验 |
-| 本机双实例（已归档） | 原 `local-exchange` / `local-exchange.test.ts` 已按主线架构收口移除 | 需要时按实际工作流重建 |
+| 隔离试修 | 未纳入当前主线 | 需要时按实际工作流重建 |
+| [独立巡检](../verification/independent-watchdog.test.ts) | 挂起真实 Coordinator 后，独立 CLI 报告超时且只读查到原执行；恢复后代次不变。另通过 `watchdog-failfast-and-audit.test.ts` 与 `watchdog-semantic.test.ts` 覆盖零 LLM 致命错误/连读空转即时暂停、健康多文件审计豁免与 L2 只读语义诊断 | 生产跨月自动策略演进与外部告警通道待按需评估 |
+| [跨月决定](../verification/decision-memory.test.ts) | 真实 SQLite 重启、模拟月份推进。可查询首次失败与复验，保留更正历史，撤回和过期后不作为有效决定返回；`project`/`session` 作用域与 `conflictDiff` 已覆盖 | 真实跨月模型长期召回质量待验 |
+| 本机双实例 | 未纳入当前主线 | 需要时按实际工作流重建 |
 
 ### 固定负载实验
 

@@ -98,7 +98,6 @@ function draft(domain: Domain, receipt: Receipt, ticketId: string, kind: LocalSo
   return { delivery: 'local_only' as const, body, reportRef: t.refs.report }
 }
 
-/** Import normalized events from a trusted local caller. No provider login or external delivery. */
 export function ingestLocalSource(domain: Domain, obj: EventInput): Result | undefined {
   const source = field(obj, 'source')
   const kind = LOCAL_SOURCE_KINDS.find(k => k === source)

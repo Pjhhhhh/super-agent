@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -257,6 +257,345 @@ test('Hook: <SKILL> 元数据路径不绕过内联图片守卫，且 [后台回�
       })
       const ctx2 = directTurn2.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
       assert.doesNotMatch(ctx2, /最近后台回执上下文/)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('P0: 隔离写单零提交与未提交改动双重拦截，本地提交后快进合入主工作区', async () => {
+  await withTempRoot(async root => {
+    const ws = join(root, 'repo')
+    mkdirSync(ws, { recursive: true })
+    execFileSync('git', ['-C', ws, 'init', '-b', 'main'], { stdio: 'pipe' })
+    writeFileSync(join(ws, 'README.md'), 'init\n', 'utf8')
+    execFileSync('git', ['-C', ws, 'add', 'README.md'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', ws, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'], { stdio: 'pipe' })
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    const adapter = new InMemoryExecutorAdapter()
+    const coord = new CoordinatorServer({
+      paths,
+      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false },
+      adapters: { memory: adapter },
+      watchdogIntervalMs: null,
+      coalesceMs: 10,
+      notificationsEnabled: false,
+      residentRouterHandler: async () => ({ reply: '收到', mode: 'reply' }),
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'p0-commit-gate',
+        workspace: ws,
+        channel: { surface: 'agy-app', clientSessionId: 'win-p0-gate' },
+        message: '更新文档并同步',
+        tasks: [{ title: 'Sync Docs Gate Test', instructions: 'edit doc.md', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+      })
+      await coord.domain.dispatchTick({ memory: adapter })
+      const row = coord.domain.store.getTicketIndex(ticket!.id)!
+      const handle = coord.domain.store.getWorkerHandle(row.activeAssignmentId!)!
+      const wt = coord.domain.store.getDoc<{ worktreePath: string; branchName: string; baseCommit: string }>('worktree', ticket!.id)!
+      assert.doesNotMatch(wt.branchName, /\bt-\d+\b/i)
+      const tokenPath = coord.domain.workerTokenPathFor(row.id, handle.assignmentId, handle.generation)
+      const token = readFileSync(tokenPath, 'utf8').trim()
+      const callWorkerReport = async (args: Record<string, unknown>) => {
+        const res = await fetch(`http://127.0.0.1:${coord.port}/mcp/worker`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'sa_worker_report', arguments: args } }),
+        })
+        return await res.json() as { error?: { message: string }; result?: unknown }
+      }
+
+      const zeroCommitRes = await callWorkerReport({ accepted: true, requirementsVersion: 1, summary: '未改先报' })
+      assert.match(zeroCommitRes.error?.message ?? '', /新提交|git commit/)
+      assert.equal(coord.domain.get(ticket!.id)?.status, 'running')
+
+      writeFileSync(join(wt.worktreePath, 'doc.md'), 'synced\n', 'utf8')
+      const dirtyRes = await callWorkerReport({ accepted: true, requirementsVersion: 1, summary: '改了未提交' })
+      assert.match(dirtyRes.error?.message ?? '', /未提交改动/)
+      assert.equal(coord.domain.get(ticket!.id)?.status, 'running')
+
+      const gateBlocked = await coord.domain.verifyAndComplete(ticket!.id, {
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        requirementsVersion: 1,
+        threadId: handle.hostSessionId,
+        summary: '绕过回调直接验收脏工作树',
+        accepted: true,
+        evidence: [],
+      }, { memory: adapter })
+      assert.notEqual(gateBlocked.status, 'completed')
+
+      const [ticket2] = coord.domain.submit({
+        opId: 'p0-commit-gate-ok',
+        workspace: ws,
+        channel: { surface: 'agy-app', clientSessionId: 'win-p0-gate-2' },
+        message: '提交后正常交付',
+        tasks: [{ title: 'Sync Docs Clean Landing', instructions: 'edit doc2.md', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+      })
+      await coord.domain.dispatchTick({ memory: adapter })
+      const row2 = coord.domain.store.getTicketIndex(ticket2!.id)!
+      const handle2 = coord.domain.store.getWorkerHandle(row2.activeAssignmentId!)!
+      const wt2 = coord.domain.store.getDoc<{ worktreePath: string; branchName: string }>('worktree', ticket2!.id)!
+      assert.doesNotMatch(wt2.branchName, /\bt-\d+\b/i)
+      writeFileSync(join(wt2.worktreePath, 'doc2.md'), 'landed\n', 'utf8')
+      execFileSync('git', ['-C', wt2.worktreePath, 'add', 'doc2.md'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', wt2.worktreePath, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'docs: sync'], { stdio: 'pipe' })
+      coord.domain.recordTokenUsage(handle2.assignmentId, handle2.generation, {
+        totalTokens: 1_200_000,
+        inputTokens: 1_100_000,
+        cachedInputTokens: 1_000_000,
+        cacheWriteInputTokens: 0,
+        outputTokens: 100_000,
+        reasoningOutputTokens: 0,
+        source: 'agy-cli',
+        updatedAt: new Date().toISOString(),
+      })
+      adapter.markExited(handle2.assignmentId)
+      const done2 = await coord.domain.verifyAndComplete(ticket2!.id, {
+        assignmentId: handle2.assignmentId,
+        generation: handle2.generation,
+        requirementsVersion: 1,
+        threadId: handle2.hostSessionId,
+        summary: '已完成同步\n- 更新文档',
+        accepted: true,
+        evidence: [],
+      }, { memory: adapter })
+      assert.equal(done2.status, 'completed')
+      assert.equal(readFileSync(join(ws, 'doc2.md'), 'utf8'), 'landed\n')
+      assert.equal(execFileSync('git', ['-C', ws, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '')
+
+      const outbox2 = coord.domain.store.listOutbox().filter(o => (o.ticketId === ticket2!.id || o.ticketId === ticket2!.coreId) && o.kind === 'reply')
+      assert.ok(outbox2.length >= 1)
+      const rendered2 = formatOutboxReceipts([{ ticketId: ticket2!.id, title: ticket2!.title, text: outbox2[0]!.text }], '', true)
+      assert.doesNotMatch(rendered2, /工作区一致性与验收检查通过/)
+      assert.doesNotMatch(rendered2, /\/worktrees\//)
+      assert.doesNotMatch(rendered2, /\bT-\d+\b/i)
+      assert.ok(rendered2.includes('\n\n'), rendered2)
+      assert.match(rendered2, /_.*_/)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('P1: 分叉未快进回执不泄露 worktree 物理路径或内部 T- 编号', async () => {
+  await withTempRoot(async root => {
+    const ws = join(root, 'repo')
+    mkdirSync(ws, { recursive: true })
+    execFileSync('git', ['-C', ws, 'init', '-b', 'main'], { stdio: 'pipe' })
+    writeFileSync(join(ws, 'README.md'), 'init\n', 'utf8')
+    execFileSync('git', ['-C', ws, 'add', 'README.md'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', ws, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'], { stdio: 'pipe' })
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    const adapter = new InMemoryExecutorAdapter()
+    const coord = new CoordinatorServer({
+      paths,
+      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false },
+      adapters: { memory: adapter },
+      watchdogIntervalMs: null,
+      coalesceMs: 10,
+      notificationsEnabled: false,
+      residentRouterHandler: async () => ({ reply: '收到', mode: 'reply' }),
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'p1-diverged-receipt',
+        workspace: ws,
+        channel: { surface: 'agy-app', clientSessionId: 'win-p1-div' },
+        message: '更新说明文档',
+        tasks: [{ title: '更新说明文档', instructions: 'edit guide.md', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+      })
+      await coord.domain.dispatchTick({ memory: adapter })
+      const row = coord.domain.store.getTicketIndex(ticket!.id)!
+      const handle = coord.domain.store.getWorkerHandle(row.activeAssignmentId!)!
+      const wt = coord.domain.store.getDoc<{ worktreePath: string; branchName: string }>('worktree', ticket!.id)!
+      assert.doesNotMatch(wt.branchName, /\bt-\d+\b/i)
+      writeFileSync(join(wt.worktreePath, 'guide.md'), 'guide\n', 'utf8')
+      execFileSync('git', ['-C', wt.worktreePath, 'add', 'guide.md'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', wt.worktreePath, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'docs: guide'], { stdio: 'pipe' })
+      writeFileSync(join(ws, 'local-dirty.txt'), 'dirty\n', 'utf8')
+      adapter.markExited(handle.assignmentId)
+      const done = await coord.domain.verifyAndComplete(ticket!.id, {
+        assignmentId: handle.assignmentId,
+        generation: handle.generation,
+        requirementsVersion: 1,
+        threadId: handle.hostSessionId,
+        summary: '已完成说明文档更新',
+        accepted: true,
+        evidence: [],
+      }, { memory: adapter })
+      assert.equal(done.status, 'completed')
+      const reply = coord.domain.store.listOutbox().find(o => (o.ticketId === ticket!.id || o.ticketId === ticket!.coreId) && o.kind === 'reply')!
+      const rendered = formatOutboxReceipts([{ ticketId: ticket!.id, title: ticket!.title, text: reply.text }], '', true)
+      assert.ok(rendered.includes(wt.branchName))
+      assert.doesNotMatch(rendered, /\/worktrees\//)
+      assert.doesNotMatch(rendered, /\bT-\d+\b/i)
+      assert.doesNotMatch(rendered, /工作区一致性与验收检查通过/)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('P2: 按工单标题 Fast Path 零模型恢复并保留前代中断原因与内联 Worker 参数速查', async () => {
+  await withTempRoot(async root => {
+    const ws = join(root, 'repo')
+    mkdirSync(ws, { recursive: true })
+    execFileSync('git', ['-C', ws, 'init', '-b', 'main'], { stdio: 'pipe' })
+    writeFileSync(join(ws, 'README.md'), 'init\n', 'utf8')
+    execFileSync('git', ['-C', ws, 'add', 'README.md'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', ws, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'], { stdio: 'pipe' })
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    const capturedInstructions: string[] = []
+    const adapter = new InMemoryExecutorAdapter()
+    const origStart = adapter.startAssignment.bind(adapter)
+    adapter.startAssignment = async (ctx, roleModel) => {
+      capturedInstructions.push(ctx.instructions)
+      return origStart(ctx, roleModel)
+    }
+    let routerLlmCalls = 0
+    const coord = new CoordinatorServer({
+      paths,
+      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false },
+      adapters: { memory: adapter },
+      watchdogIntervalMs: null,
+      coalesceMs: 10,
+      notificationsEnabled: false,
+      residentRouterHandler: async () => {
+        routerLlmCalls += 1
+        return { reply: 'llm-fallback', mode: 'reply' }
+      },
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'p2-title-fastpath',
+        workspace: ws,
+        channel: { surface: 'agy-app', clientSessionId: 'win-p2-fp' },
+        message: '更新架构图与核心文档',
+        tasks: [{ title: '更新架构图与核心文档', instructions: 'sync docs', mode: 'live_read', role: 'worker' }],
+      })
+      await coord.domain.dispatchTick({ memory: adapter })
+      const running = coord.domain.get(ticket!.id)!
+      coord.domain.tripAnomalyPause(running.id, running.assignmentId!, running.generation, {
+        kind: 'fatal_env_error',
+        reason: '模拟中断原因',
+        fingerprint: 'fp-sim',
+      })
+      await coord.domain.dispatchStops({ memory: adapter })
+      assert.equal(coord.domain.get(ticket!.id)?.status, 'paused')
+
+      const wrongTitle = await coord.residentRouter.handleTurn({
+        surface: 'agy-app',
+        clientSessionId: 'win-p2-fp',
+        workspace: ws,
+        text: '恢复 不存在的别的任务',
+      })
+      assert.equal(wrongTitle.route, 'resident_router')
+      assert.equal(coord.domain.get(ticket!.id)?.status, 'paused')
+
+      const callsBefore = routerLlmCalls
+      const exactTitle = await coord.residentRouter.handleTurn({
+        surface: 'agy-app',
+        clientSessionId: 'win-p2-fp',
+        workspace: ws,
+        text: '恢复 更新架构图与核心文档 任务',
+      })
+      assert.equal(exactTitle.route, 'fast_path')
+      assert.equal(routerLlmCalls, callsBefore)
+      await coord.domain.dispatchTick({ memory: adapter })
+      assert.equal(coord.domain.get(ticket!.id)?.generation, 2)
+      assert.equal(coord.domain.get(ticket!.id)?.status, 'running')
+      const gen2Prompt = capturedInstructions[capturedInstructions.length - 1] ?? ''
+      assert.match(gen2Prompt, /上一代中断\/失败原因:/)
+      assert.match(gen2Prompt, /模拟中断原因/)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
+
+test('P0-Codex: Codex 隔离写单由 Coordinator 安全校验提交，空改动与敏感文件必拒', async () => {
+  await withTempRoot(async root => {
+    const ws = join(root, 'repo')
+    mkdirSync(ws, { recursive: true })
+    execFileSync('git', ['-C', ws, 'init', '-b', 'main'], { stdio: 'pipe' })
+    writeFileSync(join(ws, 'README.md'), 'init\n', 'utf8')
+    execFileSync('git', ['-C', ws, 'add', 'README.md'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', ws, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'], { stdio: 'pipe' })
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    const capturedInstructions: string[] = []
+    const inner = new InMemoryExecutorAdapter()
+    const codexAdapter = Object.assign(Object.create(Object.getPrototypeOf(inner)), inner, {
+      adapter: 'codex-app-server' as const,
+      async startAssignment(ctx: Parameters<typeof inner.startAssignment>[0], roleModel: Parameters<typeof inner.startAssignment>[1]) {
+        capturedInstructions.push(ctx.instructions)
+        const handle = await inner.startAssignment(ctx, roleModel)
+        return { ...handle, adapter: 'codex-app-server' as const }
+      },
+      deliverInput: inner.deliverInput.bind(inner),
+      requestStop: inner.requestStop.bind(inner),
+      confirmQuiescence: inner.confirmQuiescence.bind(inner),
+    })
+    const coord = new CoordinatorServer({
+      paths,
+      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false },
+      adapters: { 'codex-app-server': codexAdapter, memory: inner },
+      watchdogIntervalMs: null,
+      coalesceMs: 10,
+      notificationsEnabled: false,
+      residentRouterHandler: async () => ({ reply: '收到', mode: 'reply' }),
+    })
+    await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'p0-codex-commit',
+        workspace: ws,
+        channel: { surface: 'codex-cli', clientSessionId: 'win-p0-codex' },
+        message: 'Codex 更新文档',
+        tasks: [{ title: 'Codex Sync Doc', instructions: 'edit codex-doc.md', mode: 'write', role: 'worker', targetPool: 'codex-cli', gitDeliveryMode: 'local_only' }],
+      })
+      await coord.domain.dispatchTick({ 'codex-app-server': codexAdapter, memory: inner })
+      assert.match(capturedInstructions[0] ?? '', /请勿自行执行 git add/)
+      const row = coord.domain.store.getTicketIndex(ticket!.id)!
+      const handle = coord.domain.store.getWorkerHandle(row.activeAssignmentId!)!
+      const wt = coord.domain.store.getDoc<{ worktreePath: string; branchName: string; baseCommit: string }>('worktree', ticket!.id)!
+      const token = readFileSync(coord.domain.workerTokenPathFor(row.id, handle.assignmentId, handle.generation), 'utf8').trim()
+      const callWorkerReport = async (args: Record<string, unknown>) => {
+        const res = await fetch(`http://127.0.0.1:${coord.port}/mcp/worker`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'sa_worker_report', arguments: args } }),
+        })
+        return await res.json() as { error?: { message: string }; result?: unknown }
+      }
+
+      const emptyRes = await callWorkerReport({ accepted: true, requirementsVersion: 1, summary: '空报' })
+      assert.match(emptyRes.error?.message ?? '', /新提交/)
+      assert.equal(coord.domain.get(ticket!.id)?.status, 'running')
+
+      writeFileSync(join(wt.worktreePath, 'credentials.json'), '{"secret":1}\n', 'utf8')
+      const secretRes = await callWorkerReport({ accepted: true, requirementsVersion: 1, summary: '含密钥' })
+      assert.match(secretRes.error?.message ?? '', /受保护或临时路径/)
+      assert.equal(coord.domain.get(ticket!.id)?.status, 'running')
+      rmSync(join(wt.worktreePath, 'credentials.json'), { force: true })
+
+      writeFileSync(join(wt.worktreePath, 'codex-doc.md'), 'codex-landed\n', 'utf8')
+      writeFileSync(join(wt.worktreePath, '.DS_Store'), 'junk', 'utf8')
+      inner.markExited(handle.assignmentId)
+      const okRes = await callWorkerReport({ accepted: true, requirementsVersion: 1, summary: 'Codex 完成文档同步' })
+      assert.equal(okRes.error, undefined)
+      const deadline = Date.now() + 5000
+      while (Date.now() < deadline && coord.domain.get(ticket!.id)?.status === 'verifying') {
+        await new Promise(r => setTimeout(r, 25))
+      }
+      assert.equal(coord.domain.get(ticket!.id)?.status, 'completed')
+      assert.equal(readFileSync(join(ws, 'codex-doc.md'), 'utf8'), 'codex-landed\n')
+      assert.equal(existsSync(join(ws, '.DS_Store')), false)
+      assert.equal(execFileSync('git', ['-C', ws, 'status', '--porcelain'], { encoding: 'utf8' }).trim(), '')
     } finally {
       await coord.stop()
     }

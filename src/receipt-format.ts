@@ -1,5 +1,9 @@
 const MACHINE_ATTENTION_PREFIX_RE = /^\[\s*T-\d+\s*\|\s*(?:kind=(?:approval|question)\s*\|\s*gen=\d+\s*\||event_approval\s*\|)\s*ws=[^\]]+\]\s*/i
 const NOTICE_TAG_RE = /^\[(Watchdog\s+(?:异常自动暂停|偏离提醒|恢复更新|安全自动恢复|安全恢复已达上限)(?:\s*\([^)]*\))?|预算熔断自动暂停|预算提醒|验收未通过|事件需重评授权)\]\s*/i
+const WORKTREE_ABS_PATH_RE = /工作树\s+\/[^\n]*?\/worktrees\/[^\s\n]+\s*/g
+const LIST_OR_QUOTE_LINE_RE = /^\s*(?:[-*+]|\d+\.|>)\s/
+const FAST_CONTROL_SHORT_RE = /^(暂停|取消|停止|恢复重试|恢复|重试|继续)(?:当前|刚才的?|这个)?(?:任务|工单)?$/i
+const FAST_CONTROL_TITLED_RE = /^(暂停|取消|停止|恢复重试|恢复|重试|继续)\s+([\s\S]+?)$/i
 const WRAPPER_HEADER_RE = /^(?:Created At:[^\n]*\n)?(?:Completed At:[^\n]*\n)?(?:Command exited with code \d+\.\s*)?(?:Command output:\s*)?/i
 const FATAL_ERROR_ANCHOR_RE = /(?:Command failed to run:|Encountered error in step execution:|failed to create PTY|operation not permitted|\bEPERM\b|sandbox-exec:[^\n]*deny|Failed to create socket directory)/i
 const GENERIC_ERROR_ANCHOR_RE = /(?:Error:|ERR_|FAIL\b)/i
@@ -38,6 +42,7 @@ export function formatReceiptBody(rawText: unknown, title?: string | null): {
   } else {
     body = stripLeadingTitle(body, cleanTitle)
   }
+  body = normalizeReceiptMarkdown(body.replace(WORKTREE_ABS_PATH_RE, ''))
   const hasHint = raw.includes('快捷操作：')
   const hint = hasHint
     ? ''
@@ -49,6 +54,78 @@ export function formatReceiptBody(rawText: unknown, title?: string | null): {
           ? '\n\n快捷操作：直接回复「恢复」重试、「取消」释放现场，或在侧栏 Super Agent 面板操作。'
           : ''
   return { text: body.trim(), hint }
+}
+
+function normalizeReceiptMarkdown(text: string): string {
+  const lines = text.split('\n')
+  const out: string[] = []
+  let inFence = false
+  for (let i = 0; i < lines.length; i++) {
+    const cur = lines[i]!
+    const trimmed = cur.trim()
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence
+      out.push(cur)
+      continue
+    }
+    out.push(cur)
+    if (inFence || i === lines.length - 1) continue
+    const next = lines[i + 1]!
+    if (!trimmed || !next.trim()) continue
+    if (LIST_OR_QUOTE_LINE_RE.test(cur) && LIST_OR_QUOTE_LINE_RE.test(next)) continue
+    out.push('')
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n')
+}
+
+export interface FastControlCandidate {
+  readonly id: string
+  readonly title?: string | null
+  readonly status: string
+  readonly foregroundRevision?: number
+}
+
+function stripOuterQuotes(raw: string): string {
+  const t = raw.trim()
+  if (t.length >= 2) {
+    const first = t[0]!
+    const last = t[t.length - 1]!
+    if ((first === '「' && last === '」') || (first === '"' && last === '"') || (first === "'" && last === "'") || (first === '“' && last === '”')) {
+      return t.slice(1, -1).trim()
+    }
+  }
+  return t
+}
+
+export function resolveFastControlTarget(
+  trimmedInput: string,
+  activeTickets: readonly FastControlCandidate[],
+): { readonly action: 'pause' | 'resume' | 'cancel'; readonly target: FastControlCandidate } | null {
+  const cleaned = trimmedInput.trim().replace(/[。！!.？?\s]+$/g, '')
+  const mapAction = (verb: string): 'pause' | 'resume' | 'cancel' =>
+    verb === '暂停' ? 'pause' : ((verb === '恢复' || verb === '恢复重试' || verb === '重试' || verb === '继续') ? 'resume' : 'cancel')
+  const filterByAction = (action: 'pause' | 'resume' | 'cancel') => activeTickets.filter(t => {
+    if (action === 'pause') return t.status === 'running' || t.status === 'launching' || t.status === 'queued'
+    if (action === 'resume') return t.status === 'paused' || t.status === 'failed' || t.status === 'needs_reconcile'
+    return !['completed', 'cancelled', 'failed'].includes(t.status)
+  })
+  const shortMatch = FAST_CONTROL_SHORT_RE.exec(cleaned)
+  if (shortMatch) {
+    const action = mapAction(shortMatch[1]!)
+    const eligible = filterByAction(action)
+    return eligible.length === 1 ? { action, target: eligible[0]! } : null
+  }
+  const titledMatch = FAST_CONTROL_TITLED_RE.exec(cleaned)
+  if (!titledMatch) return null
+  const rawArg = titledMatch[2]!.trim()
+  if (/^T-\d+\b/i.test(rawArg)) return null
+  const norm = (s: string) => stripOuterQuotes(s).replace(/\s+/g, ' ').toLowerCase()
+  const strippedSuffix = stripOuterQuotes(rawArg.replace(/\s*(?:任务|工单)$/g, '').trim())
+  const needles = new Set([norm(rawArg), norm(strippedSuffix)].filter(Boolean))
+  if (needles.size === 0) return null
+  const action = mapAction(titledMatch[1]!)
+  const matched = filterByAction(action).filter(t => t.title && needles.has(norm(t.title)))
+  return matched.length === 1 ? { action, target: matched[0]! } : null
 }
 
 export function normalizeErrorSignature(raw: string): string {

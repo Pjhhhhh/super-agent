@@ -521,8 +521,15 @@ test('P1-2: runCanarySuite 对隔离 Coordinator 完成只读、隔离写与暂�
         void (async () => {
           await server.runDispatchTick()
           for (const t of server.domain.list({ all: true })) {
-            if (t.status === 'running' && t.assignmentId && !done.has(t.id) && !t.title.includes('control')) {
-              done.add(t.id)
+            const dk = `${t.id}:${t.generation}`
+            if (t.status === 'running' && t.assignmentId && !done.has(dk) && !t.title.includes('control')) {
+              done.add(dk)
+              const handle = server.domain.store.getWorkerHandle(t.assignmentId)
+              if (handle && t.mode === 'write' && existsSync(handle.workspaceDir)) {
+                writeFileSync(join(handle.workspaceDir, 'CANARY_WRITE.txt'), 'canary-write-ok\n', 'utf8')
+                execFileSync('git', ['-C', handle.workspaceDir, 'add', 'CANARY_WRITE.txt'], { stdio: 'pipe' })
+                execFileSync('git', ['-C', handle.workspaceDir, '-c', 'user.email=t@local', '-c', 'user.name=T', 'commit', '-m', 'canary'], { stdio: 'pipe' })
+              }
               adapter.markExited(t.assignmentId)
               await server.domain.verifyAndComplete(t.id, {
                 assignmentId: t.assignmentId,

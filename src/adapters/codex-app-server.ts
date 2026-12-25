@@ -434,13 +434,13 @@ function buildWorkerDeveloperInstructions(
   seatbeltProfilePath: string,
 ): string {
   const modeRule = ctx.accessMode === 'write'
-    ? `当前访问模式为 write，仅允许在 ${ctx.workspaceDir} 及必要仓库元数据目录 ${ctx.repoCommonDir} 内写入。运行 Python 测试或脚本时请使用 PYTHONDONTWRITEBYTECODE=1（避免产生 __pycache__ 或调用 rm -rf）；无需手动删除缓存目录。`
+    ? `当前访问模式为 write，仅允许在 ${ctx.workspaceDir} 内修改文件（Codex 沙箱保护 .git 只读，请勿自行执行 git add/commit/push，完工后由 Coordinator 统一提交）。运行 Python 测试或脚本时请使用 PYTHONDONTWRITEBYTECODE=1（避免产生 __pycache__ 或调用 rm -rf）；无需手动删除缓存目录。`
     : `当前访问模式为 ${ctx.accessMode}，严禁修改工作区文件或执行写入操作。`
   return [
     `[Super Agent Worker 契约]`,
     `ticketId=${ctx.ticketId} assignmentId=${ctx.assignmentId} generation=${ctx.generation} requirementsVersion=${ctx.requirementsVersion ?? 1} role=${ctx.role} accessMode=${ctx.accessMode}`,
     modeRule,
-    '结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 和实际处理的 requirementsVersion。长任务阶段切换或每 2–3 分钟调用 sa_worker_progress 上报检查点。仅在处理完追加要求后上报对应版本。收到 verifying 后立即结束本轮。由 Coordinator 负责授权后的 PR 交付。',
+    '结束前调用 sa_worker_report({ summary, accepted, requirementsVersion, evidence? })（保留工作树修改就绪，请勿自行 git add/commit/push，由 Coordinator 校验后统一提交并负责合入或授权 PR 交付）。长任务阶段切换或每 2–3 分钟调用 sa_worker_progress({ checkpoint })；需确认调用 sa_worker_attention({ kind, prompt, options? })。仅在处理完追加要求后上报对应版本。收到 verifying 后立即结束本轮。',
     `进度与完工回报端点: ${ctx.workerMcpUrl}`,
     `短期凭证只读文件路径: ${ctx.workerTokenPath}（严禁通过命令行参数传递令牌，严禁读取 auth.token）`,
     `隔离环境变量: SA_ASSIGNMENT_ID=${ctx.assignmentId}`,
