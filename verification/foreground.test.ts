@@ -122,13 +122,13 @@ for (const surface of ['agy-app','agy-cli','codex-cli'] as const) {
     await delay(220)
     assert.equal(printed, false)
     await heartbeat('A', { status: 'idle' })
-    assert.match(await pending, /\[T-01\] result-T-01/)
+    assert.match(await pending, /^test: result-T-01/m)
     assert.equal(domain.store.listOutbox('pending').length, 0)
     const next = await submit('C')
     const live = cli('inbox', 'C', '--once')
     await delay(220)
     await complete(next.id)
-    assert.match(await live, /\[T-02\] result-T-02/)
+    assert.match(await live, /^test: result-T-02/m)
   })
 }
 

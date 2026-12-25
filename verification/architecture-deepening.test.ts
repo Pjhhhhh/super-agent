@@ -9,6 +9,7 @@ import { DEFAULT_HOST_ROUTING_SETTINGS, type WorkerHandle, type WorkerInput } fr
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { formatWorkerInputEnvelope } from '../src/input-evidence.ts'
+import { formatInboxReceiptLines } from '../src/inbox.ts'
 import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { getTicketMeta } from '../src/subtasks.ts'
@@ -436,7 +437,7 @@ test('WorkspaceManager 深化: 统一隔离写汇报准备漏斗与隔离测试�
     try {
       process.env.SA_ISOLATED_TEST = '1'
       delete process.env.SUPER_AGENT_HOME
-      assert.throws(() => new WorkspaceManager(), /隔离测试/)
+      assert.throws(() => Reflect.construct(WorkspaceManager, []), /隔离测试/)
     } finally {
       if (prevIso === undefined) delete process.env.SA_ISOLATED_TEST
       else process.env.SA_ISOLATED_TEST = prevIso
@@ -483,5 +484,16 @@ test('审批意图同源与 AGY 双转录穿透: 面板编译同源且 transcrip
     ])
     assert.equal(adapter.checkInputInHistory(handle, input), 'found', '存在 transcript_full.jsonl 时应精确匹配 found')
     assert.equal(adapter.checkInputInHistory(handle, { ...input, id: 'inp-absent', ref: 'ev-absent', text: '不存在的消息' }), 'missing')
+
+    const inboxLine = formatInboxReceiptLines([{
+      id: 'ob-1',
+      ticketId: 'T-10',
+      title: '复合校验任务',
+      kind: 'reply',
+      text: '已完成检查。\n\n| Check | Status |\n| --- | --- |\n| write | pass |\n\n工作树 /tmp/worktrees/abcdef01/T-10-g1',
+    }])
+    assert.doesNotMatch(inboxLine, /\bT-\d+\b/i)
+    assert.doesNotMatch(inboxLine, /\/worktrees\/[0-9a-f]{8}\//i)
+    assert.ok(inboxLine.includes('| Check | Status |\n| --- | --- |\n| write | pass |'))
   })
 })

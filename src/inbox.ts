@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { ChannelContext } from './contracts.ts'
 import type { DeliveryProof } from './delivery-ledger.ts'
+import { formatReceiptBody } from './receipt-format.ts'
 
 interface Receipt {
   id: string
@@ -157,9 +158,11 @@ export interface CodexInboxDisplayOptions {
 
 export function formatInboxReceiptLines(items: readonly Receipt[]): string {
   return items.map(item => {
-    const id = item.ticketId ?? item.kind
-    const titlePrefix = item.title ? `${item.title} ` : ''
-    return `${titlePrefix}[${id}] ${item.text}`
+    const cleanTitle = item.title?.trim() ?? ''
+    const { text, hint } = formatReceiptBody(item.text, cleanTitle)
+    const body = `${text}${hint}`
+    if (cleanTitle) return body.includes('\n') ? `${cleanTitle}\n\n${body}` : `${cleanTitle}: ${body}`
+    return `[${item.kind}] ${body}`
   }).join('\n')
 }
 
