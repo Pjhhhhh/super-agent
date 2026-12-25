@@ -27,27 +27,43 @@
 
 ### 安装与启用
 
+先满足上述前置条件，再按场景选择一种启动方式：
+
+1. **生产常驻安装**（部署至独立发布目录并自动加载 `launchd` 与 Hook）：
+
 ```sh
-npm install
-npm link
+npm install && npm link
+super-agent deploy
+```
+
+2. **本地开发直跑**（指向当前源码仓库；此时 `doctor` 中 `launchdPointsToRelease` 为 `false` 属预期）：
+
+```sh
+npm install && npm link
 super-agent install-launchd
 super-agent install-hooks
-super-agent doctor
 ```
+
+3. **接入宿主 MCP**：`install-hooks` 不会自动写入 MCP 配置。stdio 宿主将 MCP Server 指向 `bin/router-mcp-bridge.mjs`（可传 `--surface`），HTTP 直连宿主指向 `http://127.0.0.1:<port>/mcp`。
+
+4. **检查与开启**：首次启动后运行 `super-agent doctor` 核验。安装后默认处于 `passthrough` 原生直通，需执行 `super-agent on` 才开启自动路由。
+
+完整步骤、最小配置示例与卸载顺序见[用户操作手册](docs/USER-GUIDE.md)。
 
 ### 日常命令
 
 ```sh
 super-agent on                  # 开启自动路由（复杂任务转入后台）
 super-agent off                 # 关闭自动路由（不影响已在运行的后台任务）
-super-agent agy                 # 启动接收后台通知的 AGY CLI 窗口
-super-agent codex               # 启动接收后台通知的 Codex CLI 窗口
-super-agent status --all        # 查看全部后台任务状态
-super-agent takeover <工单或会话> # 本机接管后台会话（跨窗口/跨端迁移需传 --surface/--session/--revision）
+super-agent agy                 # 启动 AGY CLI 包装器（空闲时实时回投后台回执）
+super-agent codex               # 启动 Codex CLI 包装器（空闲时实时回投后台回执）
+super-agent status --all        # 查看全部后台任务状态（默认折叠 14 天前终态）
+super-agent takeover T-01       # 模式 1：本机终端接管隔离会话（agy --conversation / codex resume）
+super-agent takeover T-01 --surface S --session ID --workspace D --revision N  # 模式 2：转交前台与未确认回执（加 --scope/--cross-system 可跨池迁移）
 super-agent rex                 # 打开只读分屏观察面板
 ```
 
-运行 `super-agent --help` 查看全部子命令与参数。
+与直接运行 `agy` 或 `codex` 相比，包装器会挂载原终端空闲实时回投监听；AGY App 直接打开应用内使用，无需包装器。运行 `super-agent --help` 查看全部子命令与参数。
 
 ## 开发与验证
 
@@ -57,16 +73,18 @@ npm run check && npm run verify # 运行类型检查、静态护栏与测试
 npm run verify:isolated         # 在隔离环境执行全量回归
 ```
 
-测试覆盖范围与当前限制见[本机可靠性验收记录](docs/LOCAL-ACCEPTANCE.md)。
+本机隔离回归、真机验收路径与退出判据见[本机可靠性验收指南](docs/LOCAL-ACCEPTANCE.md)。
 
 ## 文档导航
 
 | 想了解什么 | 入口 |
 | --- | --- |
+| 安装、开关、日常命令、配置与排障 | [用户操作手册](docs/USER-GUIDE.md) |
 | 完整系统架构、模块职责与接口契约 | [架构设计说明书](docs/ARCHITECTURE.md) |
+| 本机可靠性目标、体验分级与验收顺序 | [本机可靠性方案](docs/LOCAL-RELIABILITY-PLAN.md) |
 | 任务派发策略与权限规格 | [Assignment 与 Policy 规格](docs/ASSIGNMENT-POLICY.md) |
 | 核心不变量与安全边界 | [核心不变量与边界](docs/INVARIANTS-AND-BOUNDARIES.md) |
-| 实现状态与本机可靠性验收 | [实现与验收状态](docs/IMPLEMENTATION-STATUS.md) · [本机可靠性验收记录](docs/LOCAL-ACCEPTANCE.md) |
+| 实现状态与本机可靠性验收 | [实现与验收状态](docs/IMPLEMENTATION-STATUS.md) · [本机可靠性验收指南](docs/LOCAL-ACCEPTANCE.md) |
 | 领域术语与长期架构决策 | [领域词汇表](GLOSSARY.md) · [架构决策记录](docs/adr/) |
 
 ## 致谢与许可

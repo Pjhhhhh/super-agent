@@ -127,9 +127,12 @@ test('repo-invariants: 正式现状文档与架构图不包含已过时分支、
   const statusDocs = [
     'README.md',
     'AGENTS.md',
+    'GLOSSARY.md',
+    'docs/USER-GUIDE.md',
     'docs/ARCHITECTURE.md',
     'docs/IMPLEMENTATION-STATUS.md',
     'docs/INVARIANTS-AND-BOUNDARIES.md',
+    'docs/LOCAL-ACCEPTANCE.md',
     'docs/ASSIGNMENT-POLICY.md',
     'docs/LOCAL-RELIABILITY-PLAN.md',
     'docs/assets/architecture.svg',

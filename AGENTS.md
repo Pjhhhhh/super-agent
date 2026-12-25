@@ -13,8 +13,8 @@
 
 - **术语真源**：所有代码、接口、看板与文档必须沿用 [GLOSSARY.md](GLOSSARY.md) 原生术语，禁止另造同义词。
 - **内核禁区**：禁止修改 `vendor/deepseek/core/`。
-- **并发与交付**：同仓并发写必须隔离 `git worktree`；按 `origin` 自动路由 `gh` 或 `tea` 创建 PR。
-- **校验门禁**：改动后必须通过 `npm run check && npm run verify`（先运行 `npm run hooks:install` 启用 `.githooks/` 自动门禁）。
+- **并发与交付**：同仓并发写必须隔离 `git worktree`；需要远端 PR 交付时按 `origin` 自动路由 `gh` 或 `tea` 创建 PR。
+- **校验门禁**：改动后必须通过 `npm run check && npm run verify`（先运行 `npm run hooks:install` 启用 `.githooks/` 自动门禁）；文档改动后须运行 `npm run check` 与 `node --import tsx --test verification/repo-invariants.test.ts`。
 
 ## 验证纪律
 
