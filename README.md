@@ -2,7 +2,10 @@
 
 在 macOS 上为 Antigravity 与 Codex 提供 Super-agent 连续多任务工作模式。无需手动切换多个会话窗口或等待上一项任务结束，前台始终保持即时对话，资料调研、问题排查、测试验证与代码开发在后台并行推进并汇总结果。
 
-![Super Agent 连续多任务工作架构](docs/assets/architecture.svg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <img alt="Super Agent 连续多任务工作架构" src="docs/assets/architecture.svg">
+</picture>
 
 > 网页版架构图：[docs/assets/architecture.html](docs/assets/architecture.html)
 

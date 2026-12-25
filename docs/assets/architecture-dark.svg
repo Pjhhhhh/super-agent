@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1040 480" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="architecture-dark-title architecture-dark-desc" id="architecture-dark-root">
+        <title id="architecture-dark-title">Super Agent 架构概览</title>
+        <desc id="architecture-dark-desc">展示前台对话窗口的指令经本机常驻路由与协调中心分派到后台并行执行，按需在本地工作区或代码仓库交付，并将结果与审批同步回当前对话的流程。</desc>
+        <defs>
+      <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
+      #architecture-dark-root { --color-paper:   #2d3142;
+      --color-ink:     #f0efe9;
+      --color-muted:   #bfc0c0;
+      --color-accent:  #f08a59;
+      --font-sans:     'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', 'Noto Serif SC', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace; }
+      #architecture-dark-root { font-family: var(--font-sans); color: var(--color-ink); }
+      #architecture-dark-root .diagram-container { width: 100%; overflow-x: auto; }
+      @media print {
+#architecture-dark-root .diagram-container { overflow-x: visible; }
+}</style>
+          <marker id="architecture-dark-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bfc0c0"/></marker>
+          <marker id="architecture-dark-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#f08a59"/></marker>
+          <marker id="architecture-dark-arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#739fdf"/></marker>
+        </defs>
+
+        <!-- Background -->
+        <rect width="100%" height="100%" fill="#2d3142"/>
+
+        <!-- Zone 1: 本机常驻服务 -->
+        <rect x="220" y="120" width="392" height="248" rx="8"
+              fill="#34394c" stroke="#f0efe9" stroke-width="0.8" stroke-opacity="0.16"/>
+        <rect x="366" y="128" width="100" height="16" rx="2" fill="#34394c"/>
+        <text x="416" y="140" fill="#9ea8bc" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">本机常驻服务</text>
+
+        <!-- Zone 2: 后台并行执行 -->
+        <rect x="688" y="120" width="152" height="148" rx="8"
+              fill="#34394c" stroke="#f0efe9" stroke-width="0.8" stroke-opacity="0.16"/>
+        <rect x="716" y="128" width="96" height="16" rx="2" fill="#34394c"/>
+        <text x="764" y="140" fill="#9ea8bc" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">后台并行执行</text>
+
+        <!-- Arrows first (drawn behind nodes) -->
+        <!-- 对话终端 -> 路由分流 -->
+        <line x1="160" y1="208" x2="236" y2="208" stroke="#739fdf" stroke-width="1.2" marker-end="url(#architecture-dark-arrow-link)"/>
+        <!-- 路由分流 -> 任务协调中心 -->
+        <line x1="372" y1="208" x2="444" y2="208" stroke="#f08a59" stroke-width="1.4" marker-end="url(#architecture-dark-arrow-accent)"/>
+        <!-- 任务协调中心 -> 状态与巡检 -->
+        <line x1="520" y1="244" x2="520" y2="288" stroke="#bfc0c0" stroke-width="1.2" marker-end="url(#architecture-dark-arrow)"/>
+        <!-- 任务协调中心 -> 并行执行 -->
+        <line x1="596" y1="208" x2="704" y2="208" stroke="#f08a59" stroke-width="1.4" marker-end="url(#architecture-dark-arrow-accent)"/>
+        <!-- 并行执行 -> 代码与工作区 (按需) -->
+        <line x1="824" y1="208" x2="908" y2="208" stroke="#739fdf" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#architecture-dark-arrow-link)"/>
+        <!-- 任务协调中心 -> 对话终端 (结果与审批，走顶部无遮挡通道) -->
+        <path d="M 520,172 V 72 Q 520,64 512,64 H 100 Q 92,64 92,72 V 172"
+              fill="none" stroke="#bfc0c0" stroke-width="1.1" stroke-dasharray="5,4" marker-end="url(#architecture-dark-arrow)"/>
+
+        <!-- Arrow labels (mask matches underlying surface) -->
+        <rect x="164" y="184" width="52" height="16" rx="2" fill="#2d3142"/>
+        <text x="190" y="196" fill="#739fdf" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">发请求</text>
+
+        <rect x="380" y="184" width="56" height="16" rx="2" fill="#34394c"/>
+        <text x="408" y="196" fill="#f08a59" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">转后台</text>
+
+        <rect x="528" y="256" width="68" height="16" rx="2" fill="#34394c"/>
+        <text x="562" y="268" fill="#bfc0c0" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">读写巡检</text>
+
+        <rect x="616" y="184" width="68" height="16" rx="2" fill="#2d3142"/>
+        <text x="650" y="196" fill="#f08a59" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">派发任务</text>
+
+        <rect x="844" y="184" width="56" height="16" rx="2" fill="#2d3142"/>
+        <text x="872" y="196" fill="#739fdf" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">按需交付</text>
+
+        <rect x="268" y="40" width="84" height="16" rx="2" fill="#2d3142"/>
+        <text x="310" y="52" fill="#bfc0c0" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">结果与审批</text>
+
+        <!-- Node 1: 对话终端 -->
+        <rect x="24" y="172" width="136" height="72" rx="6" fill="#383e52" stroke="#9ea8bc" stroke-width="1"/>
+        <rect x="32" y="180" width="28" height="12" rx="2" fill="none" stroke="#9ea8bc" stroke-width="0.8" stroke-opacity="0.45"/>
+        <text x="46" y="189" fill="#bfc0c0" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CLI</text>
+        <text x="92" y="212" fill="#f0efe9" font-size="13" font-weight="600"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">对话终端</text>
+        <text x="92" y="228" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">AGY · Codex</text>
+
+        <!-- Node 2: 路由分流 -->
+        <rect x="236" y="172" width="136" height="72" rx="6" fill="#3b4156" stroke="#c8ced9" stroke-width="1"/>
+        <rect x="244" y="180" width="36" height="12" rx="2" fill="none" stroke="#c8ced9" stroke-width="0.8" stroke-opacity="0.45"/>
+        <text x="262" y="189" fill="#d8dce6" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">ROUTE</text>
+        <text x="304" y="212" fill="#f0efe9" font-size="13" font-weight="600"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">路由分流</text>
+        <text x="304" y="228" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Auto-Route</text>
+
+        <!-- Node 3: 任务协调中心 (唯一 focal 焦点) -->
+        <rect x="444" y="172" width="152" height="72" rx="6" fill="#463a42" stroke="#f08a59" stroke-width="1.2"/>
+        <rect x="452" y="180" width="32" height="12" rx="2" fill="none" stroke="#f08a59" stroke-width="0.8" stroke-opacity="0.55"/>
+        <text x="468" y="189" fill="#f08a59" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CORE</text>
+        <text x="520" y="212" fill="#f0efe9" font-size="13" font-weight="600"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">任务协调中心</text>
+        <text x="520" y="228" fill="#d4d2cc" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Coordinator</text>
+
+        <!-- Node 4: 状态与巡检 -->
+        <rect x="444" y="288" width="152" height="64" rx="6" fill="#353a4d" stroke="#9ea8bc" stroke-width="1"/>
+        <rect x="452" y="296" width="36" height="12" rx="2" fill="none" stroke="#9ea8bc" stroke-width="0.8" stroke-opacity="0.45"/>
+        <text x="470" y="305" fill="#bfc0c0" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">STATE</text>
+        <text x="520" y="324" fill="#f0efe9" font-size="13" font-weight="600"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">状态与巡检</text>
+        <text x="520" y="340" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">SQLite · Watchdog</text>
+
+        <!-- Node 5: 并行执行 -->
+        <rect x="704" y="172" width="120" height="72" rx="6" fill="#3b4156" stroke="#c8ced9" stroke-width="1"/>
+        <rect x="712" y="180" width="32" height="12" rx="2" fill="none" stroke="#c8ced9" stroke-width="0.8" stroke-opacity="0.45"/>
+        <text x="728" y="189" fill="#d8dce6" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">WORK</text>
+        <text x="764" y="212" fill="#f0efe9" font-size="13" font-weight="600"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">并行执行</text>
+        <text x="764" y="228" fill="#bfc0c0" font-size="9" font-family="'Geist', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="middle">调研 · 测试 · 开发</text>
+
+        <!-- Node 6: 代码与工作区 -->
+        <rect x="908" y="172" width="112" height="72" rx="6" fill="#323648" stroke="#f0efe9" stroke-width="1" stroke-opacity="0.34"/>
+        <rect x="916" y="180" width="28" height="12" rx="2" fill="none" stroke="#f0efe9" stroke-width="0.8" stroke-opacity="0.30"/>
+        <text x="930" y="189" fill="#bfc0c0" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">REPO</text>
+        <text x="964" y="212" fill="#f0efe9" font-size="13" font-weight="600"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle">代码与工作区</text>
+        <text x="964" y="228" fill="#bfc0c0" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">本地 · Git · PR</text>
+
+        <!-- Legend strip -->
+        <line x1="24" y1="404" x2="1020" y2="404" stroke="#f0efe9" stroke-width="0.8" stroke-opacity="0.16"/>
+        <text x="24" y="432" fill="#9ea8bc" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+
+        <rect x="96" y="422" width="16" height="12" rx="2" fill="#463a42" stroke="#f08a59" stroke-width="1"/>
+        <text x="120" y="432" fill="#bfc0c0" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">核心节点</text>
+
+        <rect x="204" y="422" width="16" height="12" rx="2" fill="#3b4156" stroke="#c8ced9" stroke-width="1"/>
+        <text x="228" y="432" fill="#bfc0c0" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">本机服务</text>
+
+        <rect x="312" y="422" width="16" height="12" rx="2" fill="#353a4d" stroke="#9ea8bc" stroke-width="1"/>
+        <text x="336" y="432" fill="#bfc0c0" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">状态存储</text>
+
+        <rect x="420" y="422" width="16" height="12" rx="2" fill="#323648" stroke="#f0efe9" stroke-width="1" stroke-opacity="0.34"/>
+        <text x="444" y="432" fill="#bfc0c0" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">目标工作区</text>
+
+        <line x1="536" y1="428" x2="564" y2="428" stroke="#f08a59" stroke-width="1.4" marker-end="url(#architecture-dark-arrow-accent)"/>
+        <text x="572" y="432" fill="#bfc0c0" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">后台主流程</text>
+
+        <line x1="672" y1="428" x2="700" y2="428" stroke="#739fdf" stroke-width="1.2" marker-end="url(#architecture-dark-arrow-link)"/>
+        <text x="708" y="432" fill="#bfc0c0" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">交互与交付</text>
+
+        <line x1="808" y1="428" x2="836" y2="428" stroke="#bfc0c0" stroke-width="1.1" stroke-dasharray="5,4" marker-end="url(#architecture-dark-arrow)"/>
+        <text x="844" y="432" fill="#bfc0c0" font-size="12" font-weight="500"
+              font-family="'Geist', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif">结果与审批</text>
+      </svg>
