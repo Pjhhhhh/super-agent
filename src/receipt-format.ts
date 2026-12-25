@@ -1,6 +1,8 @@
 const MACHINE_ATTENTION_PREFIX_RE = /^\[\s*T-\d+\s*\|\s*(?:kind=(?:approval|question)\s*\|\s*gen=\d+\s*\||event_approval\s*\|)\s*ws=[^\]]+\]\s*/i
 const NOTICE_TAG_RE = /^\[(Watchdog\s+(?:异常自动暂停|偏离提醒|恢复更新|安全自动恢复|安全恢复已达上限)(?:\s*\([^)]*\))?|预算熔断自动暂停|预算提醒|验收未通过|事件需重评授权)\]\s*/i
 const WORKTREE_ABS_PATH_RE = /(?:工作树\s+)?\/[^\s\n`"'()（），。；]*?\/worktrees\/[0-9a-f]{8}\/[A-Za-z0-9._-]+(?:-g\d+)?\s*|工作树\s+\/[^\n]*?\/worktrees\/[^\s\n]+\s*/gi
+const PAREN_INTERNAL_TICKET_ID_RE = /[ \t]*(?:\(\s*(?:工单\s*)?`?T-\d+`?\s*\)|（\s*(?:工单\s*)?`?T-\d+`?\s*）)/gi
+const STANDALONE_INTERNAL_TICKET_ID_RE = /(?<![/\w`-])(?:工单\s*)?(?:`T-\d+`|T-\d+)(?![/\w`-])/gi
 const FAST_CONTROL_SHORT_RE = /^(暂停|取消|停止|恢复重试|恢复|重试|继续)(?:当前|刚才的?|这个)?(?:任务|工单)?$/i
 const FAST_CONTROL_TITLED_RE = /^(暂停|取消|停止|恢复重试|恢复|重试|继续)\s+([\s\S]+?)$/i
 const WRAPPER_HEADER_RE = /^(?:Created At:[^\n]*\n)?(?:Completed At:[^\n]*\n)?(?:Command exited with code \d+\.\s*)?(?:Command output:\s*)?/i
@@ -41,7 +43,14 @@ export function formatReceiptBody(rawText: unknown, title?: string | null): {
   } else {
     body = stripLeadingTitle(body, cleanTitle)
   }
-  body = normalizeReceiptMarkdown(body.replace(WORKTREE_ABS_PATH_RE, ''))
+  body = normalizeReceiptMarkdown(
+    body
+      .replace(WORKTREE_ABS_PATH_RE, '')
+      .replace(PAREN_INTERNAL_TICKET_ID_RE, '')
+      .replace(/^(?:工单\s*)?(?:`T-\d+`|T-\d+)(?![/\w`-])[ \t]*/gim, '')
+      .replace(STANDALONE_INTERNAL_TICKET_ID_RE, '')
+      .replace(/([^\n ]) {2,}(?=[^\n |])/g, '$1 '),
+  )
   const hasHint = raw.includes('快捷操作：')
   const hint = hasHint
     ? ''

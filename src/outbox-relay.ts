@@ -571,7 +571,7 @@ export class OutboxRelay {
             const title = ticketId ? (options?.titleByTicketId?.get(ticketId) ?? this.options.store.getTicketIndex(ticketId)?.title ?? null) : null
             return `- ${title ? `${title}: ` : (ticketId ? `[${ticketId}] ` : '')}${m.text}`
           }).join('\n')
-        : truncateText(formatCoalescedOutboxText(items, idByCoreId, options?.titleByTicketId), 360) + ' (可用 sa_read outbox:<id> 逐项找回原文)',
+        : truncateText(formatCoalescedOutboxText(items, idByCoreId, options?.titleByTicketId), 1200) + ' (更多回执详情可在 Super Agent 面板「回执」页签查看)',
     }]
   }
 

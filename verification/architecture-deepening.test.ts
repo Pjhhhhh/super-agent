@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -8,11 +9,17 @@ import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type WorkerHandle, type WorkerInput } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
+import { formatOutboxReceipts } from '../src/hooks/coordinator-client.ts'
 import { formatWorkerInputEnvelope } from '../src/input-evidence.ts'
 import { formatInboxReceiptLines } from '../src/inbox.ts'
 import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { getTicketMeta } from '../src/subtasks.ts'
+import { callDecisionMemory } from '../src/decision-memory.ts'
+import { OutboxRelay } from '../src/outbox-relay.ts'
+import { applyTurnEnvelopeToToolArgs, buildResidentRouterPrompt } from '../src/resident-router.ts'
+import { buildRouterContinuityLines, recordRouterTurnDigest } from '../src/router-context-cache.ts'
+import { pruneExpiredCompletedWorktrees } from '../src/worktree-lifecycle.ts'
 import { detectWatchdogAnomaly, inspectTranscriptForAnomalies } from '../src/watchdog-anomaly.ts'
 import { classifyApprovalOptionIntent } from '../src/workspace-guard.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
@@ -495,5 +502,262 @@ test('审批意图同源与 AGY 双转录穿透: 面板编译同源且 transcrip
     assert.doesNotMatch(inboxLine, /\bT-\d+\b/i)
     assert.doesNotMatch(inboxLine, /\/worktrees\/[0-9a-f]{8}\//i)
     assert.ok(inboxLine.includes('| Check | Status |\n| --- | --- |\n| write | pass |'))
+  })
+})
+
+test('WorktreeLifecycle: 并发双写自动变基合入、金丝雀即时回收与归档工作树回收', async () => {
+  await withTempRoot(async root => {
+    const repo = join(root, 'repo')
+    initGitRepo(repo)
+    const paths = resolvePaths({ homeDir: join(root, 'sa-home') })
+    const manager = new WorkspaceManager({ paths })
+    const adapter = new InMemoryExecutorAdapter()
+    let nowMs = Date.parse('2026-12-25T10:00:00.000Z')
+    const domain = new Domain({
+      dbPath: paths.dbPath,
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      workspaces: manager,
+      clock: () => new Date(nowMs).toISOString(),
+      clockMs: () => nowMs,
+    })
+    try {
+      const [tA, tB] = domain.submit({
+        opId: 'conc-ab',
+        workspace: repo,
+        message: '并发修改 A 和 B',
+        channel: { surface: 'agy-cli', clientSessionId: 'canary-conc-1' },
+        tasks: [
+          { title: '写文件 A', instructions: 'add A', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' },
+          { title: '写文件 B', instructions: 'add B', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' },
+        ],
+      })
+      await domain.dispatchTick({ memory: adapter })
+      const leases = domain.store.listLeases()
+      const leaseA = leases.find(l => l.ticketId === tA!.id)!
+      const leaseB = leases.find(l => l.ticketId === tB!.id)!
+      const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
+      const commitIn = (dir: string, file: string, content: string) => {
+        writeFileSync(join(dir, file), content, 'utf8')
+        assert.equal(spawnSync('git', ['-C', dir, 'add', file], { env }).status, 0)
+        assert.equal(spawnSync('git', ['-C', dir, 'commit', '-m', `add ${file}`], { env }).status, 0)
+      }
+      commitIn(leaseA.workspaceDir, 'A.txt', 'alpha\n')
+      commitIn(leaseB.workspaceDir, 'B.txt', 'beta\n')
+      const viewA = domain.get(tA!.id)!
+      const viewB = domain.get(tB!.id)!
+      adapter.markExited(viewA.assignmentId!)
+      adapter.markExited(viewB.assignmentId!)
+      const doneA = await domain.verifyAndComplete(tA!.id, { assignmentId: viewA.assignmentId!, generation: viewA.generation, requirementsVersion: 1, summary: 'A done', accepted: true }, { memory: adapter })
+      const doneB = await domain.verifyAndComplete(tB!.id, { assignmentId: viewB.assignmentId!, generation: viewB.generation, requirementsVersion: 1, summary: 'B done', accepted: true }, { memory: adapter })
+      assert.equal(doneA.status, 'completed')
+      assert.equal(doneB.status, 'completed')
+      assert.equal(readFileSync(join(repo, 'A.txt'), 'utf8'), 'alpha\n')
+      assert.equal(readFileSync(join(repo, 'B.txt'), 'utf8'), 'beta\n')
+      assert.equal(existsSync(leaseA.workspaceDir), false, '金丝雀已合入 worktree 应即时回收')
+      assert.equal(existsSync(leaseB.workspaceDir), false, '金丝雀已合入 worktree 应即时回收')
+
+      const [tOld] = domain.submit({
+        opId: 'old-completed',
+        workspace: repo,
+        message: '普通完工工单',
+        channel: { surface: 'agy-cli', clientSessionId: 'user-win-1' },
+        tasks: [{ title: '写文件 C', instructions: 'add C', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+      })
+      await domain.dispatchTick({ memory: adapter })
+      const leaseC = domain.store.listLeases().find(l => l.ticketId === tOld!.id)!
+      commitIn(leaseC.workspaceDir, 'C.txt', 'gamma\n')
+      const viewC = domain.get(tOld!.id)!
+      adapter.markExited(viewC.assignmentId!)
+      const doneC = await domain.verifyAndComplete(tOld!.id, { assignmentId: viewC.assignmentId!, generation: viewC.generation, requirementsVersion: 1, summary: 'C done', accepted: true }, { memory: adapter })
+      assert.equal(doneC.status, 'completed')
+      assert.equal(existsSync(leaseC.workspaceDir), true, '普通未过期完工 worktree 应保留')
+      const pruned = pruneExpiredCompletedWorktrees({
+        store: domain.store,
+        manager,
+        retentionMs: 14 * 86_400_000,
+        nowMs: nowMs + 15 * 86_400_000,
+        nowIso: new Date(nowMs + 15 * 86_400_000).toISOString(),
+      })
+      assert.ok(pruned.reclaimed.includes(tOld!.id))
+      assert.equal(existsSync(leaseC.workspaceDir), false)
+    } finally {
+      domain.close()
+    }
+  })
+})
+
+test('RouterContextCache 与 Hook 超时防重: 轮转恢复摘要、未建单写入长期决定与超时拦截', async () => {
+  await withTempRoot(async root => {
+    const repo = join(root, 'repo')
+    initGitRepo(repo)
+    const homeDir = join(root, 'sa-home')
+    const paths = resolvePaths({ homeDir })
+    let capturedContinuityPrompt = ''
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      adapters: { memory: new InMemoryExecutorAdapter() },
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      residentRouterHandler: async input => {
+        const trgId = input.items.at(-1)!.triggerId
+        if (input.items.some(i => i.text.includes('Vitest'))) {
+          const res = await input.callTool('sa_memory', {
+            action: 'record',
+            scope: 'project',
+            topic: 'test-runner',
+            text: '统一使用 Vitest',
+          })
+          assert.equal(((res as { structuredContent?: { replayed?: boolean } }).structuredContent)?.replayed, false)
+          return '已记住使用 Vitest'
+        }
+        const continuityLines = buildRouterContinuityLines({ domain: coord.domain, envelope: input.envelope, includeTurnDigest: true })
+        capturedContinuityPrompt = buildResidentRouterPrompt({
+          envelope: input.envelope,
+          items: input.items,
+          snapshot: input.snapshot,
+          continuityLines,
+        })
+        assert.ok(trgId)
+        return 'ok'
+      },
+    })
+    await coord.start()
+    try {
+      const turn1 = await coord.residentRouter.handleTurn({
+        surface: 'agy-app',
+        clientSessionId: 'win-ctx-1',
+        workspace: repo,
+        text: '记住我们统一用 Vitest',
+        triggerId: 'trg-pre-ticket-1',
+      })
+      assert.equal(turn1.reply, '已记住使用 Vitest')
+      await coord.residentRouter.handleTurn({
+        surface: 'agy-app',
+        clientSessionId: 'win-ctx-1',
+        workspace: repo,
+        text: '开始写测试',
+        triggerId: 'trg-pre-ticket-2',
+      })
+      assert.ok(capturedContinuityPrompt.includes('[project:test-runner] 统一使用 Vitest'))
+      assert.ok(capturedContinuityPrompt.includes('前序对话连续性摘要'))
+      assert.ok(capturedContinuityPrompt.includes('interrupt: false'))
+      assert.ok(capturedContinuityPrompt.includes('sa_memory'))
+    } finally {
+      await coord.stop()
+    }
+
+    const slowHome = join(root, 'slow-hook-home')
+    mkdirSync(slowHome, { recursive: true })
+    writeFileSync(join(slowHome, 'auto-route-policy.json'), JSON.stringify({
+      version: 1,
+      defaultMode: 'auto-route',
+      surfaces: { 'agy-app': 'inherit', 'agy-cli': 'inherit', 'codex-cli': 'inherit' },
+      updatedAt: new Date().toISOString(),
+    }))
+    const hangServer = createServer(() => {})
+    await new Promise<void>(r => hangServer.listen(0, '127.0.0.1', () => r()))
+    const addr = hangServer.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+    const sockDir = join(root, 'hang-sock')
+    mkdirSync(sockDir, { recursive: true })
+    writeFileSync(join(sockDir, 'events.sock'), '')
+    writeFileSync(join(slowHome, 'auth.token'), 'test-token-1234567890123456789012\n', { mode: 0o600 })
+    writeFileSync(join(slowHome, 'daemon.json'), JSON.stringify({
+      pid: process.pid,
+      port,
+      socketDir: sockDir,
+      startedAt: new Date().toISOString(),
+      hostCompatibility: { agyVersion: '1.6.4', supported: true, degradationMode: 'normal', reason: 'ok' },
+    }))
+    try {
+      const res = await new Promise<{ status: number | null; stdout: string }>(resolveRun => {
+        const child = spawn(process.execPath, [HOOK_BIN, '--host', 'agy', '--event', 'PreInvocation', '--home', slowHome], {
+          env: { ...process.env, SUPER_AGENT_HOME: slowHome },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        let stdout = ''
+        child.stdout.on('data', c => { stdout += String(c) })
+        child.on('exit', status => resolveRun({ status, stdout }))
+        child.stdin.end(JSON.stringify({ conversationId: 'conv-hang', workspacePaths: [repo], lastUserInput: 'run task', invocationNum: 0, appDataDir: 'antigravity-cli' }))
+      })
+      assert.equal(res.status, 0)
+      const parsed = JSON.parse(res.stdout) as { terminationBehavior?: string }
+      assert.equal(parsed.terminationBehavior, 'terminate', '请求超时绝不得 Fail-Open 放行前台重模型')
+      assert.match(JSON.stringify(parsed), /后台处理中/)
+    } finally {
+      hangServer.closeAllConnections?.()
+      await new Promise<void>(r => hangServer.close(() => r()))
+    }
+  })
+})
+
+test('无损 follow 队列、Outbox 人类提示卫生与 onExternalEventDecision 落盘', async () => {
+  await withTempRoot(async root => {
+    const repo = join(root, 'repo')
+    initGitRepo(repo)
+    const paths = resolvePaths({ homeDir: join(root, 'sa-home') })
+    const fakeBin = join(root, 'fake-agy.mjs')
+    const logPath = join(root, 'agy.log')
+    writeFileSync(fakeBin, [
+      '#!/usr/bin/env node',
+      'import { appendFileSync } from "node:fs";',
+      'import readline from "node:readline";',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'rl.on("line", line => {',
+      '  if (!line.trim()) return;',
+      '  const msg = JSON.parse(line);',
+      '  appendFileSync(process.env.FAKE_LOG, (msg.method ?? "resp") + "\\n");',
+      '  if (msg.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");',
+      '  else if (msg.method === "session/new") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-non-int", models: { currentModelId: "m1" } } }) + "\\n");',
+      '});',
+    ].join('\n'), { mode: 0o755 })
+    process.env.FAKE_LOG = logPath
+    const tokPath = join(root, 'tok')
+    writeFileSync(tokPath, 'dummy-tok\n', 'utf8')
+    const adapter = new AgyCliAdapter({ paths, agyBin: fakeBin, baseArgs: [] })
+    try {
+      const handle = await adapter.startAssignment({
+        ticketId: 'T-01', assignmentId: 'asgn-ni-1', generation: 1, launchAttemptId: 'la-1', requirementsVersion: 1,
+        accessMode: 'live_read', role: 'worker', repoCommonDir: repo, workspaceDir: repo, instructions: 'init',
+        workerMcpUrl: 'http://127.0.0.1:1/mcp/worker', workerTokenPath: tokPath,
+      }, { model: '' })
+      const ack = await adapter.deliverInput(handle, [{ id: 'inp-1', ref: 'ev-1', attemptId: 'att-1', kind: 'follow', interrupt: false, text: 'append later' }])
+      assert.equal(ack.accepted, false)
+      assert.match(ack.reason ?? '', /无损投递/)
+      assert.ok(!readFileSync(logPath, 'utf8').includes('session/cancel'), 'interrupt=false 严禁发送 session/cancel')
+    } finally {
+      delete process.env.FAKE_LOG
+      adapter.close()
+    }
+
+    const domain = new Domain({ dbPath: paths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
+    const relay = new OutboxRelay({ store: domain.store, coalesceMs: 0, listSessions: () => [], notificationsEnabled: false })
+    try {
+      for (let i = 1; i <= 7; i++) {
+        domain.store.enqueueOutbox({
+          id: `ob-batch-${i}`,
+          channel: { source: 'local:agy-cli', thread: 'w-batch', address: { surface: 'agy-cli', clientSessionId: 'w-batch', workspace: repo } },
+          kind: 'reply',
+          text: `完成第 ${i} 项检查：${'详情'.repeat(20)}`,
+        }, true)
+      }
+      const batch = relay.consumeForHeartbeat('agy-cli', 'w-batch', new Map(), repo, 'explicit')
+      assert.equal(batch.length, 1)
+      assert.ok(!batch[0]!.text.includes('sa_read outbox:'), '人类回执不得泄露内部 sa_read 工具语法')
+      assert.ok(batch[0]!.text.includes('面板「回执」页签'))
+      const cleaned = formatOutboxReceipts([{
+        title: '金丝雀写验收',
+        text: 'Completed T-02 canary write (T-02) on feat/agy-cli-live\n\n| Check | Status |\n| --- | --- |\n| write | pass |',
+      }], '', true)
+      assert.doesNotMatch(cleaned, /\bT-\d+\b/i)
+      assert.doesNotMatch(cleaned, /\(\s*\)/)
+      assert.match(cleaned, /feat\/agy-cli-live/)
+      assert.match(cleaned, /\|\s*Check\s*\|\s*Status\s*\|\n\|\s*---/)
+    } finally {
+      relay.stop()
+      domain.close()
+    }
   })
 })

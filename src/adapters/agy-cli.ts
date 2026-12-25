@@ -53,7 +53,9 @@ import {
   parsePermissionOptions,
   selectPermissionOutcome,
 } from '../workspace-guard.ts'
+import { extractLatestReportDraftFromTranscript, parseRetryAfterFromText, type ExtractedReportDraft } from './agy-report-draft.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptModelEvidence } from './agy-transcript.ts'
+export { extractLatestReportDraftFromTranscript, parseRetryAfterFromText, type ExtractedReportDraft }
 import {
   findAssignmentProcessIdsAsync,
   isProcessGroupAlive,
@@ -184,36 +186,6 @@ interface ManagedAgyCliSession {
 
 const AGY_QUOTA_WARNING_PATTERN = /(?:⚠\s*.*(?:quota reached|rate[- ]?limit|resource_exhausted|too many requests|429)|(?:individual|third-party)\s+quota\s+reached\.)/i
 
-export function parseRetryAfterFromText(text: string): number | null {
-  if (!text) return null
-  const resetsMatch = /resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(text)
-  if (resetsMatch) {
-    let totalMs = 0
-    const partRe = /(\d+)\s*([dhms])/gi
-    let m: RegExpExecArray | null
-    while ((m = partRe.exec(resetsMatch[1]!)) !== null) {
-      const value = Number(m[1])
-      const unit = m[2]!.toLowerCase()
-      if (unit === 'd') totalMs += value * 86_400_000
-      else if (unit === 'h') totalMs += value * 3_600_000
-      else if (unit === 'm') totalMs += value * 60_000
-      else if (unit === 's') totalMs += value * 1_000
-    }
-    if (totalMs > 0) return totalMs
-  }
-  const secMatch = /(?:retry[- ]?after|try\s+again\s+in)\s+(\d+)\s*(?:s|sec|seconds?)?/i.exec(text)
-  if (secMatch) {
-    const sec = Number(secMatch[1])
-    if (Number.isFinite(sec) && sec > 0) return sec * 1_000
-  }
-  const minMatch = /(?:retry[- ]?after|try\s+again\s+in)\s+(\d+)\s*(?:m|min|minutes?)/i.exec(text)
-  if (minMatch) {
-    const min = Number(minMatch[1])
-    if (Number.isFinite(min) && min > 0) return min * 60_000
-  }
-  return null
-}
-
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
   return value as Record<string, unknown>
@@ -278,121 +250,6 @@ function validateRelativeDirFlags(args: readonly string[]): void {
 
 const UNSAFE_SESSION_ID_PATTERN = /[\s"'`$&|;<>\\\u0000-\u001f\u007f]/
 
-export interface ExtractedReportDraft {
-  readonly accepted: boolean
-  readonly summary: string
-  readonly evidence?: readonly unknown[]
-  readonly requirementsVersion?: number
-  readonly deniedReason?: string | null
-}
-
-function unwrapTranscriptString(raw: unknown): string {
-  if (typeof raw !== 'string') return ''
-  const trimmed = raw.trim()
-  if (!trimmed) return ''
-  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
-    try {
-      const parsed = JSON.parse(trimmed)
-      if (typeof parsed === 'string') return parsed.trim()
-    } catch {}
-  }
-  return trimmed
-}
-
-function unwrapTranscriptObject(raw: unknown): Record<string, unknown> {
-  if (typeof raw === 'object' && raw !== null && !Array.isArray(raw)) {
-    return raw as Record<string, unknown>
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim()
-    if (trimmed) {
-      try {
-        const parsed = JSON.parse(trimmed)
-        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>
-        }
-        if (typeof parsed === 'string') {
-          const nested = JSON.parse(parsed)
-          if (typeof nested === 'object' && nested !== null && !Array.isArray(nested)) {
-            return nested as Record<string, unknown>
-          }
-        }
-      } catch {}
-    }
-  }
-  return {}
-}
-
-export function extractLatestReportDraftFromTranscript(
-  brainDirs: readonly string[],
-  hostSessionId: string,
-): ExtractedReportDraft | null {
-  const sid = hostSessionId.trim()
-  if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
-    return null
-  }
-  for (const brainDir of brainDirs) {
-    const logsDir = join(brainDir, sid, '.system_generated', 'logs')
-    for (const fileName of ['transcript_full.jsonl', 'transcript.jsonl']) {
-      const transcriptPath = join(logsDir, fileName)
-      if (!existsSync(transcriptPath)) continue
-      let raw: string
-      try {
-        raw = readFileSync(transcriptPath, 'utf8')
-      } catch {
-        continue
-      }
-      let lastDraft: ExtractedReportDraft | null = null
-      let lastDenied: string | null = null
-      for (const line of raw.split('\n')) {
-        const trimmed = line.trim()
-        if (!trimmed || !trimmed.includes('sa_worker_report')) continue
-        let row: Record<string, unknown>
-        try {
-          row = asRecord(JSON.parse(trimmed))
-        } catch {
-          continue
-        }
-        const toolCalls = Array.isArray(row.tool_calls) ? row.tool_calls : []
-        for (const tc of toolCalls) {
-          const call = asRecord(tc)
-          const name = unwrapTranscriptString(firstNonEmptyString(call.name, call.tool_name))
-          const args = unwrapTranscriptObject(call.args ?? call.arguments ?? call.input)
-          const innerTool = unwrapTranscriptString(firstNonEmptyString(args.ToolName, args.toolName, args.tool_name))
-          const isReportCall = name.includes('sa_worker_report') || innerTool === 'sa_worker_report'
-          if (!isReportCall) continue
-          const payload = innerTool === 'sa_worker_report'
-            ? unwrapTranscriptObject(args.Arguments ?? args.arguments)
-            : args
-          const summary = typeof payload.summary === 'string' ? payload.summary.trim() : ''
-          if (!summary) continue
-          const accepted = payload.accepted !== false
-          const evidence = Array.isArray(payload.evidence) ? payload.evidence : undefined
-          const reqVer = typeof payload.requirementsVersion === 'number' && Number.isSafeInteger(payload.requirementsVersion) && payload.requirementsVersion > 0
-            ? payload.requirementsVersion
-            : undefined
-          lastDraft = {
-            accepted,
-            summary,
-            ...(evidence ? { evidence } : {}),
-            ...(reqVer !== undefined ? { requirementsVersion: reqVer } : {}),
-          }
-        }
-        const content = typeof row.content === 'string' ? row.content : ''
-        const statusUpper = typeof row.status === 'string' ? row.status.toUpperCase() : ''
-        const hasErrorFlag = statusUpper === 'ERROR' || statusUpper === 'FAILED' || Boolean(row.error)
-        if (content && content.includes('sa_worker_report') && (hasErrorFlag || /denied|rejected|禁止/i.test(content))) {
-          lastDenied = content.slice(0, 400)
-        }
-      }
-      if (lastDraft) {
-        return lastDenied ? { ...lastDraft, deniedReason: lastDenied } : lastDraft
-      }
-    }
-  }
-  return null
-}
-
 export function buildAgyCliResumeCommand(hostSessionId: string): string {
   if (typeof hostSessionId !== 'string' || !hostSessionId || UNSAFE_SESSION_ID_PATTERN.test(hostSessionId)) {
     throw new Error('无效的 hostSessionId：必须非空且不得包含空白、控制字符或 Shell 元字符')
@@ -434,7 +291,7 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly
     `role: ${ctx.role}`,
     '',
     '[执行纪律]',
-    '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
+    '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion（summary 直接面向用户展示，严禁写入内部 ticketId 如 T-xx、assignmentId 或 worktree 物理路径）。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
     '- 长任务或多文件审计在阶段完成或每 2–3 分钟调用 sa_worker_progress 上报检查点。',
     ctx.allowSubagents === true
       ? '- 本工单已按用户要求显式授权子代理（allowSubagents=true）：可按需调用 invoke_subagent / define_subagent / manage_subagents 协作，但必须等待所有子代理结束并清理后再调用 sa_worker_report；严禁越权触碰敏感路径。'
@@ -806,6 +663,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
           session.observedModelConfig = observedCfg
         }
         if (update.sessionUpdate === 'agent_message_chunk') {
+          session.consecutivePermissionDenials = 0
           const content = asRecord(update.content)
           const text = typeof content.text === 'string' ? content.text : ''
           if (text) {
@@ -821,6 +679,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
               }
             }
           }
+        } else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+          session.consecutivePermissionDenials = 0
         } else if (update.sessionUpdate === 'error') {
           const errObj = asRecord(update.error ?? update)
           const errMsg = firstNonEmptyString(errObj.message, update.message, JSON.stringify(update))
@@ -1455,8 +1315,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       return { attemptId, accepted: false, reason: 'AGY CLI 会话已退出或未连接' }
     }
     if (session.promptInFlight) {
-      const hasFollow = batch.some(item => item.kind === 'follow')
-      if (hasFollow && !session.steerCancelRequested && !session.closingIntentionally) {
+      const shouldInterrupt = batch.some(item => item.kind === 'follow' && item.interrupt !== false)
+      if (shouldInterrupt && !session.steerCancelRequested && !session.closingIntentionally) {
         session.steerCancelRequested = true
         this.sendNotification(session, 'session/cancel', { sessionId: handle.hostSessionId })
         return {
@@ -1470,7 +1330,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         attemptId,
         accepted: false,
         unavailable: false,
-        reason: 'AGY CLI 当前有运行中的 prompt，不支持运行中追加',
+        reason: batch.some(item => item.kind === 'follow')
+          ? 'AGY CLI 当前轮执行中，已排队待当前轮空闲后无损投递追加要求'
+          : 'AGY CLI 当前有运行中的 prompt，不支持运行中追加',
       }
     }
     const stdin = session.child.stdin

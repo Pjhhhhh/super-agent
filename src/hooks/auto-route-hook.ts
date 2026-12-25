@@ -55,6 +55,8 @@ import {
 
 let confirmOutbox: (() => Promise<unknown>) | undefined
 
+export const HOOK_ROUTER_TURN_TIMEOUT_MS = 23_500
+
 async function runHook(): Promise<Record<string, unknown>> {
   const opts = parseArgs(process.argv.slice(2))
   const rawInput = await readHookStdin()
@@ -503,7 +505,7 @@ async function runHook(): Promise<Record<string, unknown>> {
     try {
       const res = await fetch(`http://127.0.0.1:${daemon.port}/router/turn`, {
         method: 'POST',
-        signal: AbortSignal.timeout(23_500),
+        signal: AbortSignal.timeout(HOOK_ROUTER_TURN_TIMEOUT_MS),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${daemon.authToken}`,
@@ -529,6 +531,12 @@ async function runHook(): Promise<Record<string, unknown>> {
       turnError = err
     }
     if (!turn) {
+      const isTimeoutAbort = turnHttpStatus === 0
+        && turnError instanceof Error
+        && (turnError.name === 'TimeoutError' || turnError.name === 'AbortError')
+      if (isTimeoutAbort) {
+        return finishTurn('[Super Agent] 路由正在后台处理中，结果将通过回执自动同步。')
+      }
       const errDetail = turnHttpStatus > 0
         ? `HTTP ${turnHttpStatus}`
         : (turnError instanceof Error ? turnError.message : 'timeout')

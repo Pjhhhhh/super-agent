@@ -179,14 +179,11 @@ function inspectTranscriptHealth(transcriptPath: string | null): { readonly ptyE
   }
 }
 
-function verifyWriteArtifact(repoDir: string, workerWs: string | null): boolean {
-  if (!workerWs) return false
+function verifyWriteArtifact(repoDir: string, _workerWs: string | null): boolean {
   const mainTarget = join(repoDir, 'CANARY_WRITE.txt')
-  if (existsSync(mainTarget) && !isRepoClean(repoDir)) return false
-  const target = existsSync(join(workerWs, 'CANARY_WRITE.txt')) ? join(workerWs, 'CANARY_WRITE.txt') : mainTarget
-  if (!existsSync(target)) return false
+  if (!isRepoClean(repoDir) || !existsSync(mainTarget)) return false
   try {
-    const text = readFileSync(target, 'utf8').trim()
+    const text = readFileSync(mainTarget, 'utf8').trim()
     return text.length > 0 && (text.includes('canary-write-ok') || text.includes('ok'))
   } catch {
     return false
@@ -262,7 +259,8 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const health = inspectTranscriptHealth(transcriptPath)
       const approvalCount = countTicketApprovalsFromDb(paths.dbPath, ticketId)
       const strictReal = options.verifyRealExecution === true
-      const shellOk = !strictReal || transcriptPath === null || health.shellExecuted
+      const isRealAdapter = Boolean(handle.adapter && handle.adapter !== 'memory')
+      const shellOk = !strictReal || !isRealAdapter || (transcriptPath !== null && health.shellExecuted)
       const approvalOk = !strictReal || approvalCount === 0
       const ok = status === 'completed' && mainClean && health.ptyErrorCount === 0 && shellOk && approvalOk
       checks.push({
@@ -311,9 +309,12 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const approvalCount = countTicketApprovalsFromDb(paths.dbPath, ticketId)
       const writeArtifactVerified = verifyWriteArtifact(repoDir, workerWs)
       const strictReal = options.verifyRealExecution === true
+      const isRealAdapter = Boolean(handle.adapter && handle.adapter !== 'memory')
       const artifactOk = !strictReal || writeArtifactVerified
+      const shellOk = !strictReal || !isRealAdapter || (transcriptPath !== null && health.shellExecuted)
+      const worktreeReclaimed = !strictReal || !isRealAdapter || !workerWs || !existsSync(workerWs)
       const approvalOk = !strictReal || approvalCount === 0
-      const ok = status === 'completed' && isolated && (!strictReal || mainClean) && health.ptyErrorCount === 0 && artifactOk && approvalOk
+      const ok = status === 'completed' && isolated && (!strictReal || mainClean) && health.ptyErrorCount === 0 && artifactOk && shellOk && worktreeReclaimed && approvalOk
       checks.push({
         id: 'isolated_write',
         ok,
@@ -327,7 +328,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         transcriptPath,
         approvalCount,
         durationMs: Date.now() - writeStart,
-        ...(!ok ? { error: `写金丝雀未达标: status=${status}, workerWs=${workerWs ?? 'null'}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, artifact=${writeArtifactVerified}, approvals=${approvalCount}` } : {}),
+        ...(!ok ? { error: `写金丝雀未达标: status=${status}, workerWs=${workerWs ?? 'null'}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, artifact=${writeArtifactVerified}, shellExecuted=${health.shellExecuted}, reclaimed=${worktreeReclaimed}, approvals=${approvalCount}` } : {}),
       })
     } catch (err) {
       checks.push({
@@ -387,7 +388,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       outboxDrained,
     }
   } finally {
-    if (allocatedWriteWorktree) {
+    if (allocatedWriteWorktree && existsSync(allocatedWriteWorktree)) {
       try { execFileSync('git', ['-C', repoDir, 'worktree', 'remove', '--force', allocatedWriteWorktree], { stdio: 'ignore' }) } catch {}
       try {
         const parentHashDir = dirname(allocatedWriteWorktree)

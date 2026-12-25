@@ -427,7 +427,7 @@ test('audit P1-3/P2-1/P2-2: settings 校验并继承 agy-app、taskModels 继承
       snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
       routerHost: 'agy-cli',
     })
-    assert.ok(prompt.includes('sa_follow({id, text, mode?})'))
+    assert.ok(prompt.includes('sa_follow({id, text, mode?, interrupt?:boolean})'))
     assert.equal(prompt.includes('sa_follow({id, message})'), false)
   })
 })

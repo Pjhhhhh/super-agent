@@ -84,7 +84,7 @@ Super Agent 是面向 macOS 的异步多代理协调器，核心围绕**连续�
 ### 3.2 `Router`（生态隔离常驻轻量协调器）
 - **双生态槽位与 Hook 守卫**：三端默认策略为 `passthrough`。启用 `auto-route` 后，[src/hooks/](../src/hooks/)（`bin/auto-route-hook.mjs` 为薄入口）将前台纯文本发话转发至 `ResidentRouter`（[resident-router.ts](../src/resident-router.ts)）：
   - `agy-app` 与 `agy-cli` 接入 `agy-cli` 槽位（默认 `gemini-helium-low`），`codex-cli` 接入 `codex-cli` 槽位（默认 `gpt-6.2-sol` / `low`），禁止跨生态混用。
-  - 默认软超时为 `21s`（`DEFAULT_SOFT_TIMEOUT_MS = 21_000`），超时先返回异步受理回执并拦住前台重模型，完成后经 `Outbox` 回投。
+  - 默认软超时为 `13.5s`（`DEFAULT_SOFT_TIMEOUT_MS = 13_500`，相对 Hook `23.5s` 预留 `10s` 裕量），超时先返回异步受理回执并拦住前台重模型，完成后经 `Outbox` 回投；`src/router-context-cache.ts` 在轮转新会话首轮恢复最近 5 轮摘要并自动内联活跃 `DecisionMemory`。
   - 达到软轮转阈值（默认 `35` 轮或累计缓存 `1,000,000` Token）自动在回合间轮转新会话，停机排空期间对已生效操作记录 `reconciled_after_restart`。
   - `/direct <任务>` 签发 5 分钟单轮直通租约，在 `Stop` 或下轮非 `/direct` 输入时撤销；[admin-isolation.ts](../src/hooks/admin-isolation.ts) 守卫 `admin/` 与 `backups/` 隔离边界。
 - **Fast Path、接管与异步受理**：明确归属且无歧义的祈使短句与按标题精确控制走零模型 Fast Path；疑问句、引用句与歧义标题交回 `Router` 澄清。`sa_takeover` 支持按 `scope: 'ticket' | 'project' | 'pool'` 接管或跨体系迁移。`sa_submit` 立即返回受理状态；`sa_follow` 遇扩权请求时保持原 `Mandate` 不变并通过 `escalateFollow` 创建新工单。
