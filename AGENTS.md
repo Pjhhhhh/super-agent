@@ -1,6 +1,6 @@
 # AGENTS.md
 
-面向 macOS 本机三端（`agy cli`、`agy app`、`codex cli`）与双托管平台（GitHub / Gitea）的异步多代理协调器。
+让 Antigravity（`agy app`、`agy cli`）与 Codex（`codex cli`）在 macOS 后台并行处理开发任务，通过独立 `git worktree` 完成修改与验证并创建 GitHub / Gitea PR。
 
 ## 方案依据（Codex 与 AGY）
 
