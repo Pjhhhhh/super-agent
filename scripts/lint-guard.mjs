@@ -48,13 +48,13 @@ const VERIFICATION_ANY_ALLOWLIST = new Map([
 ])
 
 const SRC_FILE_LINE_ALLOWLIST = new Map([
-  ['src/adapters/agy-cli.ts', 1971],
+  ['src/adapters/agy-cli.ts', 1660],
   ['src/adapters/codex-app-server.ts', 2034],
   ['src/assignment-supervisor.ts', 820],
   ['src/cli.ts', 2881],
   ['src/contracts.ts', 1400],
   ['src/domain.ts', 9277],
-  ['src/forge-channel.ts', 1483],
+  ['src/forge-channel.ts', 1009],
   ['src/http-mcp.ts', 4980],
   ['src/input-evidence.ts', 729],
   ['src/model-proof.ts', 952],
@@ -64,8 +64,8 @@ const SRC_FILE_LINE_ALLOWLIST = new Map([
   ['src/store.ts', 1200],
   ['src/watchdog-semantic.ts', 1050],
   ['src/watchdog.ts', 1030],
-  ['src/workspace-guard.ts', 2216],
-  ['src/workspace-manager.ts', 1280],
+  ['src/workspace-guard.ts', 2123],
+  ['src/workspace-manager.ts', 1259],
 ])
 
 const LEGACY_BATCH_TEST_ALLOWLIST = new Set([

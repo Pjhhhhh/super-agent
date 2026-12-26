@@ -573,7 +573,7 @@ export class Watchdog {
   }
 
   private isNormalWaitExempt(row: TicketIndexRow): boolean {
-    if (this.domain.store.getDoc<{ frozen?: boolean }>('takeover_migration', row.id)?.frozen === true) return true
+    if (this.domain.isMigrationFrozen(row.id)) return true
     if (row.status === 'verifying' && Boolean(this.domain.store.getDoc('parent_join', row.id))) {
       return true
     }

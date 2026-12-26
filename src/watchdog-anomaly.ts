@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { resolveAgyBrainDirCandidates, resolveAgyTranscriptPath } from './adapters/agy-result.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 import type { AdapterKind, HostWorkerAdapter } from './contracts.ts'
 import type { Domain } from './domain.ts'
@@ -170,17 +171,17 @@ export function resolveTranscriptPathForHandle(
   if (handle.adapter === 'agy-cli' || handle.adapter === 'agy-app') {
     const candidates = brainDirs && brainDirs.length > 0
       ? brainDirs
-      : [
-          join(paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain'),
-          join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
-          join(homedir(), '.gemini', 'antigravity', 'brain'),
-        ]
-    for (const dir of candidates) {
-      for (const fileName of ['transcript_full.jsonl', 'transcript.jsonl']) {
-        const candidate = join(dir, handle.hostSessionId, '.system_generated', 'logs', fileName)
-        if (existsSync(candidate)) return candidate
-      }
-    }
+      : resolveAgyBrainDirCandidates({
+          homeDir: paths.homeDir,
+          assignmentId: handle.assignmentId,
+          generation: handle.generation,
+          includeUserDefaults: true,
+        })
+    return resolveAgyTranscriptPath({
+      brainDirs: candidates,
+      hostSessionId: handle.hostSessionId,
+      preferFull: true,
+    })
   }
   return null
 }

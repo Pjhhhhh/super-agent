@@ -8740,7 +8740,7 @@ export class Domain {
     return batchResult
   }
 
-  private isMigrationFrozen(ticketId: string): boolean {
+  isMigrationFrozen(ticketId: string): boolean {
     let cursor: string | null = ticketId
     const seen = new Set<string>()
     while (cursor && !seen.has(cursor)) {

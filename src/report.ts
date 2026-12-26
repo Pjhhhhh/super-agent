@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { isPoolKey, type PoolKey } from './contracts.ts'
+import { isCanarySessionOrWorkspace } from './worktree-lifecycle.ts'
 
 export interface SurfaceStats {
   readonly total: number
@@ -145,9 +146,10 @@ function classifyFailureReason(raw: string): string {
 }
 
 function isCanaryTicket(row: Record<string, unknown>): boolean {
-  const sid = String(row.client_session_id ?? '')
-  const ws = String(row.workspace_dir ?? '').replaceAll('\\', '/')
-  return sid.startsWith('canary-') || ws.includes('/sa-canary-')
+  return isCanarySessionOrWorkspace(
+    String(row.client_session_id ?? ''),
+    String(row.workspace_dir ?? '').replaceAll('\\', '/'),
+  )
 }
 
 function isTempTestWorkspace(workspaceDir: string): boolean {

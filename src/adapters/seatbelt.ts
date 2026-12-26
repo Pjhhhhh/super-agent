@@ -210,9 +210,6 @@ export function buildSeatbeltProfile(options: SeatbeltProfileOptions): SeatbeltP
   for (const variant of expandPathVariants(rawAdminTokenPath, 'adminTokenPath')) {
     lines.push(`(deny file-read* file-write* (literal "${escapeSbplString(variant)}"))`)
   }
-  for (const dir of collectSensitiveHardDenyDirs(options.superAgentHome)) {
-    lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(dir)}"))`)
-  }
   for (const variant of expandPathVariants(resolveShortSocketDir(options.superAgentHome), 'socketDir')) {
     lines.push(`(deny file-read* file-write* (subpath "${escapeSbplString(variant)}"))`)
   }

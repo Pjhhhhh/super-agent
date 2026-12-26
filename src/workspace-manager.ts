@@ -19,7 +19,7 @@ import {
   type TicketStatus,
 } from './contracts.ts'
 import { resolvePaths, type SuperAgentPaths } from './paths.ts'
-import { isPathStrictlyInsideDir } from './workspace-guard.ts'
+import { isPathStrictlyInsideDir, resolveCanonicalPath } from './path-isolation.ts'
 import { landLocalOnlyWorktree, type LocalWorktreeLandingResult } from './worktree-lifecycle.ts'
 
 const execFileAsync = promisify(execFileCb)
@@ -155,25 +155,7 @@ export interface WorkspaceLandingGateOptions {
 function normalizeExistingOrResolved(targetPath: string): string {
   const trimmed = targetPath.trim()
   if (!trimmed) throw new Error('工作目录不能为空')
-  const abs = resolve(trimmed)
-  try {
-    return realpathSync(abs)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-  const trailing: string[] = []
-  let cursor = abs
-  while (true) {
-    const parent = dirname(cursor)
-    if (parent === cursor) return abs
-    trailing.unshift(basename(cursor))
-    cursor = parent
-    try {
-      return join(realpathSync(cursor), ...trailing)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
-  }
+  return resolveCanonicalPath(trimmed, process.cwd(), { throwNonEnoent: true })
 }
 
 function sha256Hex(value: string): string {

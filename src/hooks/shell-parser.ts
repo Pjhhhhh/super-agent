@@ -1,7 +1,15 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  expandHomeVars,
+  extractAllToolTargetPaths,
+  extractToolWriteTargetPaths,
+  isPathInsideOrEqual,
+  resolveCanonicalPath,
+} from '../path-isolation.ts'
+export { expandHomeVars, isPathInsideOrEqual }
 import {
   ALLOWED_AWAIT_OUTBOX_ENV_NAMES,
   AWAIT_OUTBOX_BOOL_FLAGS,
@@ -46,63 +54,15 @@ interface ParsedTrustedCliArgs {
 }
 
 export function canonicalizePath(rawPath: string, baseDir: string): string {
-  const trimmed = rawPath.trim()
-  const abs = trimmed.startsWith('/') ? resolve(trimmed) : resolve(baseDir, trimmed)
-  if (existsSync(abs)) {
-    try { return realpathSync(abs) } catch { return abs }
-  }
-  const trailing: string[] = []
-  let current = abs
-  while (true) {
-    const parent = dirname(current)
-    if (parent === current) break
-    trailing.unshift(basename(current))
-    current = parent
-    if (existsSync(current)) {
-      try { return join(realpathSync(current), ...trailing) } catch { return abs }
-    }
-  }
-  return abs
+  return resolveCanonicalPath(rawPath, baseDir)
 }
 
 export function extractWriteTargets(toolName: string, args: Record<string, unknown>): string[] {
-  if (toolName === 'ApplyPatch' || toolName === 'apply_patch') {
-    const patchText = typeof args.patch === 'string' ? args.patch : (typeof args.input === 'string' ? args.input : '')
-    const targets: string[] = []
-    const regex = /^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s+(.+)$|^\*\*\*\s+Move\s+to:\s+(.+)$/gm
-    let match = regex.exec(patchText)
-    while (match !== null) {
-      const target = (match[1] ?? match[2] ?? '').trim()
-      if (target) targets.push(target)
-      match = regex.exec(patchText)
-    }
-    return targets
-  }
-  const paths: string[] = []
-  for (const key of ['TargetFile', 'Path', 'file_path', 'path', 'notebook_path', 'destination', 'source']) {
-    const val = args[key]
-    if (typeof val === 'string' && val.trim()) paths.push(val.trim())
-  }
-  if (Array.isArray(args.edits)) {
-    for (const item of args.edits) {
-      if (!isRecord(item)) continue
-      const p = item.file_path ?? item.Path
-      if (typeof p === 'string' && p.trim()) paths.push(p.trim())
-    }
-  }
-  return paths
+  return extractToolWriteTargetPaths(toolName, args)
 }
 
 export function extractAllPathArgs(toolName: string, args: Record<string, unknown>): string[] {
-  const paths = [...extractWriteTargets(toolName, args)]
-  for (const key of [
-    'AbsolutePath', 'DirectoryPath', 'SearchPath', 'SearchDirectory', 'DirPath', 'RootDir',
-    'File', 'FilePath', 'Directory', 'directory', 'cwd', 'Cwd', 'target', 'target_file',
-  ]) {
-    const val = args[key]
-    if (typeof val === 'string' && val.trim()) paths.push(val.trim())
-  }
-  return paths
+  return extractAllToolTargetPaths(toolName, args)
 }
 
 export function isSafeArtifact(canonicalTarget: string, sessionId: string): boolean {
@@ -440,30 +400,6 @@ export function isTrustedWorktreeRemoveSegment(
   }
   const targetCanon = canonicalizePath(targetExpanded, repoBase)
   return targetCanon !== worktreesDirCanon && targetCanon.startsWith(`${worktreesDirCanon}/`)
-}
-
-export function isPathInsideOrEqual(targetPath: string, protectedPath: string): boolean {
-  return targetPath === protectedPath || targetPath.startsWith(`${protectedPath}/`)
-}
-
-export function expandHomeVars(
-  rawPath: string,
-  homeDir: string,
-  envMap: ReadonlyMap<string, string> | null = null,
-): string {
-  const userHome = homedir()
-  let out = rawPath
-    .replace(/\$\{SUPER_AGENT_HOME\}/g, homeDir)
-    .replace(/\$SUPER_AGENT_HOME\b/g, homeDir)
-    .replace(/\$\{HOME\}/g, userHome)
-    .replace(/\$HOME\b/g, userHome)
-    .replace(/(^|[\s"'=:<>&|;(])~(?=\/|$|[\s"'<>|;&)])/g, `$1${userHome}`)
-  if (envMap && envMap.size > 0) {
-    out = out
-      .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, k: string) => (envMap.has(k) ? (envMap.get(k) ?? m) : m))
-      .replace(/\$([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, k: string) => (envMap.has(k) ? (envMap.get(k) ?? m) : m))
-  }
-  return out
 }
 
 export function stripShellQuotesAndEscapes(text: string): string {

@@ -21,7 +21,11 @@ import { applyTurnEnvelopeToToolArgs, buildResidentRouterPrompt } from '../src/r
 import { buildRouterContinuityLines, recordRouterTurnDigest } from '../src/router-context-cache.ts'
 import { pruneExpiredCompletedWorktrees } from '../src/worktree-lifecycle.ts'
 import { detectWatchdogAnomaly, inspectTranscriptForAnomalies } from '../src/watchdog-anomaly.ts'
-import { classifyApprovalOptionIntent } from '../src/workspace-guard.ts'
+import { classifyApprovalOptionIntent, evaluateAgyWorkerPermission } from '../src/workspace-guard.ts'
+import { resolveTranscriptPathForHandle } from '../src/watchdog-anomaly.ts'
+import { createDefaultSemanticModelInvoker } from '../src/watchdog-semantic.ts'
+import { Watchdog } from '../src/watchdog.ts'
+import { agyModelsMatch } from '../src/model-evidence.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 
@@ -757,6 +761,136 @@ test('无损 follow 队列、Outbox 人类提示卫生与 onExternalEventDecisio
       assert.match(cleaned, /\|\s*Check\s*\|\s*Status\s*\|\n\|\s*---/)
     } finally {
       relay.stop()
+      domain.close()
+    }
+  })
+})
+
+test('Wave 1 深化回归: Hook Worker 敏感文件全集、apply_patch 越界拦截、隔离转录定位、父冻结豁免与 AGY 模型参数序', async () => {
+  await withTempRoot(async root => {
+    const repo = join(root, 'repo')
+    initGitRepo(repo)
+    const homeDir = join(root, 'sa-home')
+    mkdirSync(join(homeDir, 'worker-tokens'), { recursive: true })
+    mkdirSync(join(homeDir, 'direct-turns'), { recursive: true })
+    writeFileSync(join(homeDir, 'auto-route-policy.json'), '{}')
+    writeFileSync(join(homeDir, 'worker-sessions.json'), '{}')
+    writeFileSync(join(homeDir, 'settings.json'), '{}')
+    const ownTok = join(homeDir, 'worker-tokens', 'asgn-own.token')
+    writeFileSync(ownTok, 'tok')
+
+    const runWorkerHook = (toolName: string, args: Record<string, unknown>) => spawnSync(
+      process.execPath,
+      [HOOK_BIN, '--host', 'agy', '--event', 'PreToolUse', '--home', homeDir],
+      {
+        input: JSON.stringify({ conversationId: 'w-iso', workspacePaths: [repo], toolCall: { name: toolName, args } }),
+        env: { ...process.env, SA_WORKER_HOST: '1', SUPER_AGENT_HOME: homeDir },
+        encoding: 'utf8',
+      },
+    )
+    for (const rel of ['auto-route-policy.json', 'worker-sessions.json', 'settings.json', 'direct-turns/a.json']) {
+      const res = runWorkerHook('read_file', { Path: join(homeDir, rel) })
+      assert.equal(JSON.parse(res.stdout).decision, 'deny', `Worker 读取 ${rel} 必拒`)
+    }
+    const allowOwnTok = runWorkerHook('run_command', { CommandLine: `super-agent worker-progress --token-file "${ownTok}" --checkpoint ok`, Cwd: repo })
+    assert.notEqual(JSON.parse(allowOwnTok.stdout).decision, 'deny', 'Worker 使用自身 --token-file 应放行')
+
+    const paths = resolvePaths({ homeDir })
+    const patchOutside = evaluateAgyWorkerPermission({
+      accessMode: 'write',
+      workspaceDir: repo,
+      paths,
+      effectiveHome: root,
+      hasAttentionBridge: false,
+      workerTokenPath: ownTok,
+      params: {
+        toolCall: {
+          name: 'write_file',
+          kind: 'edit',
+          args: { patch: `*** Begin Patch\n*** Update File: ${join(root, 'outside.txt')}\n*** End Patch` },
+        },
+      },
+    })
+    assert.notEqual(patchOutside.decision, 'allow', '携带越界 apply_patch 补丁头的写调用必拒')
+    const writeInside = evaluateAgyWorkerPermission({
+      accessMode: 'write',
+      workspaceDir: repo,
+      paths,
+      effectiveHome: root,
+      hasAttentionBridge: false,
+      workerTokenPath: ownTok,
+      params: {
+        toolCall: {
+          name: 'write_file',
+          kind: 'edit',
+          args: { Path: join(repo, 'README.md'), Content: 'ok\n' },
+        },
+      },
+    })
+    assert.equal(writeInside.decision, 'allow', '工作区内结构化写入应放行')
+
+    const isoBrain = join(homeDir, 'agy-gemini-workers', 'asgn-iso-1-g2', 'antigravity-cli', 'brain', 'sid-iso', '.system_generated', 'logs')
+    mkdirSync(isoBrain, { recursive: true })
+    const isoTranscript = join(isoBrain, 'transcript.jsonl')
+    writeFileSync(isoTranscript, `${JSON.stringify({ type: 'USER_INPUT', content: 'hello isolated worker' })}\n`)
+    const located = resolveTranscriptPathForHandle(paths, {
+      assignmentId: 'asgn-iso-1',
+      generation: 2,
+      adapter: 'agy-cli',
+      hostSessionId: 'sid-iso',
+      workspaceDir: repo,
+    } as never)
+    assert.equal(located, isoTranscript)
+
+    assert.equal(agyModelsMatch('Gemini Helium (Low)', 'gemini-helium-low'), true)
+    assert.equal(agyModelsMatch('Gemini Carbon (High)', 'gemini-helium-low'), false)
+    assert.equal(typeof createDefaultSemanticModelInvoker, 'function')
+
+    const adapter = new InMemoryExecutorAdapter()
+    const domain = new Domain({ dbPath: paths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
+    try {
+      const [parent] = domain.submit({
+        opId: 'w1-parent-mig',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 's-mig' },
+        message: 'parent',
+        tasks: [{ title: 'parent', instructions: 'p', mode: 'live_read', role: 'worker' }],
+      })
+      const p1 = domain.beginLaunch(parent!.id)!
+      const h1 = await adapter.startAssignment(p1.ctx, p1.roleModel)
+      domain.confirmLaunch({ ticketId: parent!.id, assignmentId: p1.ctx.assignmentId, generation: 1, launchAttemptId: p1.ctx.launchAttemptId, handle: h1 })
+      const child = domain.spawnChildTicket({
+        opId: 'w1-child-mig',
+        parentTicketId: parent!.id,
+        title: 'child',
+        instructions: 'c',
+        mode: 'live_read',
+      })
+      const origConfirm = adapter.confirmQuiescence
+      let parentFrozenDuringTakeover = false
+      let childFrozenDuringTakeover = false
+      let watchdogExemptDuringTakeover = false
+      const wd = new Watchdog({ domain, adapters: { memory: adapter }, clockMs: () => Date.now() })
+      adapter.confirmQuiescence = async () => {
+        parentFrozenDuringTakeover = domain.isMigrationFrozen(parent!.id)
+        childFrozenDuringTakeover = domain.isMigrationFrozen(child.id)
+        const childRow = domain.store.getTicketIndex(child.id)!
+        watchdogExemptDuringTakeover = (wd as unknown as { isNormalWaitExempt: (row: unknown) => boolean }).isNormalWaitExempt(childRow)
+        return { quiescent: true }
+      }
+      await domain.takeOverExecution({
+        opId: 'w1-takeover-mig',
+        targetSurface: 'codex-cli',
+        targetSessionId: 's-mig-2',
+        workspace: repo,
+        scope: 'ticket',
+        ticketIds: [parent!.id],
+      }, { memory: adapter })
+      adapter.confirmQuiescence = origConfirm
+      assert.equal(parentFrozenDuringTakeover, true)
+      assert.equal(childFrozenDuringTakeover, true, '子工单应继承父工单迁移冻结状态')
+      assert.equal(watchdogExemptDuringTakeover, true, 'Watchdog 应豁免父工单迁移冻结中的子工单')
+    } finally {
       domain.close()
     }
   })
