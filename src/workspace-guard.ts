@@ -1224,6 +1224,16 @@ export function isScopedReadOnlyWorkspaceCommandAllowed(
   return segments.every(tokens => isAllowedReadOnlySegment(tokens, workspaceDir))
 }
 
+export function isCodexWriteCommandAutoApproved(input: { readonly command: unknown; readonly cwd?: unknown; readonly workspaceDir: string; readonly gitDeliveryMode?: GitDeliveryMode }): boolean {
+  const rawCmd = Array.isArray(input.command) ? input.command.map(String).join(' ') : (typeof input.command === 'string' ? input.command : '')
+  const cmdToCheck = rawCmd.trim().replace(/^\/bin\/(?:z?sh)\s+-[a-z]*c\s+(['"])([\s\S]*)\1$/, '$2').trim() || rawCmd.trim()
+  if (!cmdToCheck) return false
+  const reqCwd = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : input.workspaceDir
+  try { const cReq = canonicalizePath(reqCwd, 'cwd'), cWs = canonicalizePath(input.workspaceDir, 'workspaceDir'); if (cReq !== cWs && !cReq.startsWith(cWs + '/')) return false } catch { return false }
+  if (/(?:^|[\s;&])rm(?:\s|$)/.test(cmdToCheck) || /\bgit\s+(?:push|reset|clean|rebase|checkout|switch)\b|\s--force\b/.test(cmdToCheck)) return false
+  return isScopedLocalWorktreeCommandAllowed(cmdToCheck, reqCwd, 'write', input.gitDeliveryMode ?? 'local_only')
+}
+
 export function isScopedLocalWorktreeCommandAllowed(
   commandLine: string,
   workspaceDir: string,

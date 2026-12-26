@@ -17,6 +17,8 @@ import {
   type HostWorkerAdapter,
   type LaunchContext,
   type MissedResultCandidate,
+  type NativeAttentionBridgeDecision,
+  type NativeAttentionBridgeRequest,
   type QuiescenceProbeOptions,
   type QuiescenceState,
   type ReasoningEffort,
@@ -27,13 +29,14 @@ import {
   type WorkerInput,
 } from '../contracts.ts'
 import { classifyCodexMessages, hasCodexInputInHistory, readCodexAnswer, readCodexTurnCompletionEvidence } from '../codex-result.ts'
-import { isScopedLocalWorktreeCommandAllowed, buildCodexSensitiveFilesystemMap } from '../workspace-guard.ts'
+import { isCodexWriteCommandAutoApproved, buildCodexSensitiveFilesystemMap } from '../workspace-guard.ts'
 import { evaluateCodexRuntimeEvidence } from '../model-proof.ts'
 import { readCodexRolloutModelEvidence } from './codex-transcript.ts'
 import {
   findAssignmentProcessIds,
   findAssignmentProcessIdsAsync,
-  invalidatePsSnapshotCache,
+  scanAssignmentProcessTreeAsync,
+  terminateAssignmentProcessTree,
 } from './process-group.ts'
 import { resolvePaths } from '../paths.ts'
 
@@ -703,6 +706,20 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
     this.attentionBridge = bridge
   }
 
+  setNativeAttentionBridge(
+    bridge: (request: NativeAttentionBridgeRequest) => Promise<NativeAttentionBridgeDecision>,
+  ): void {
+    this.attentionBridge = async request => {
+      const decision = await bridge(request)
+      return {
+        allow: decision.allow,
+        ...(decision.reply !== undefined ? { reply: decision.reply } : {}),
+        ...(decision.scope === 'turn' || decision.scope === 'session' ? { scope: decision.scope } : {}),
+        ...(decision.answers !== undefined ? { answers: decision.answers } : {}),
+      }
+    }
+  }
+
   hasExplicitTokenUsageCallback(): boolean {
     return this.onTokenUsage !== undefined
   }
@@ -1198,37 +1215,18 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
       if (
         (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval')
         && session.ctx.accessMode === 'write'
+        && isCodexWriteCommandAutoApproved({
+          command: params.command,
+          cwd: params.cwd,
+          workspaceDir: session.ctx.workspaceDir,
+          gitDeliveryMode: session.ctx.gitDeliveryMode ?? 'local_only',
+        })
       ) {
-        const rawCmd = Array.isArray(params.command)
-          ? params.command.map(String).join(' ')
-          : (typeof params.command === 'string' ? params.command : '')
-        const unwrapped = rawCmd.trim().replace(/^\/bin\/(?:z?sh)\s+-[a-z]*c\s+(['"])([\s\S]*)\1$/, '$2').trim()
-        const cmdToCheck = unwrapped || rawCmd.trim()
-        const reqCwd = typeof params.cwd === 'string' && params.cwd.trim() ? params.cwd.trim() : session.ctx.workspaceDir
-        const safeCwd = (() => {
-          try {
-            const cReq = canonicalizeSandboxPath(reqCwd, 'cwd')
-            const cWs = canonicalizeSandboxPath(session.ctx.workspaceDir, 'workspaceDir')
-            return cReq === cWs || cReq.startsWith(cWs + '/')
-          } catch {
-            return false
-          }
-        })()
-        const hasRm = /(?:^|[\s;&])rm(?:\s|$)/.test(cmdToCheck)
-        const hasPushOrForce = /\bgit\s+(?:push|reset|clean|rebase|checkout|switch)\b|\s--force\b/.test(cmdToCheck)
-        if (
-          safeCwd
-          && cmdToCheck
-          && !hasRm
-          && !hasPushOrForce
-          && isScopedLocalWorktreeCommandAllowed(cmdToCheck, reqCwd, 'write', session.ctx.gitDeliveryMode ?? 'local_only')
-        ) {
-          if (!entry.resolved) {
-            entry.resolved = true
-            this.sendServerResponse(requestId, buildApprovalRpcResult(method, params, { allow: true }, false))
-          }
-          return
+        if (!entry.resolved) {
+          entry.resolved = true
+          this.sendServerResponse(requestId, buildApprovalRpcResult(method, params, { allow: true }, false))
         }
+        return
       }
 
       if (!this.attentionBridge) {
@@ -1632,52 +1630,21 @@ export class CodexAppServerAdapter implements HostWorkerAdapter {
   }
 
   private async scanAssignmentProcessesAsync(assignmentId: string): Promise<number[]> {
-    if (this.processScanner) {
-      return [...new Set(this.processScanner(assignmentId))].filter(
-        pid => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && pid !== this.managedProcess?.pid,
-      )
-    }
-    const exclude = new Set<number>()
-    if (this.managedProcess?.pid) exclude.add(this.managedProcess.pid)
-    return findAssignmentProcessIdsAsync(assignmentId, exclude)
+    return scanAssignmentProcessTreeAsync({
+      assignmentId,
+      excludePids: this.managedProcess?.pid ? [this.managedProcess.pid] : [],
+      customScanner: this.processScanner,
+    })
   }
 
   private async terminateAssignmentProcesses(assignmentId: string): Promise<number[]> {
-    invalidatePsSnapshotCache()
-    let pids = await this.scanAssignmentProcessesAsync(assignmentId)
-    if (pids.length === 0) return []
-
-    for (const pid of pids) {
-      try { process.kill(pid, 'SIGTERM') } catch {}
-    }
-
-    const graceDeadline = Date.now() + this.stopGraceMs
-    while (Date.now() < graceDeadline) {
-      invalidatePsSnapshotCache()
-      pids = (await this.scanAssignmentProcessesAsync(assignmentId)).filter(isPidAlive)
-      if (pids.length === 0) {
-        invalidatePsSnapshotCache()
-        return []
-      }
-      await sleep(50)
-    }
-
-    for (const pid of pids) {
-      try { process.kill(pid, 'SIGKILL') } catch {}
-    }
-
-    const killDeadline = Date.now() + DEFAULT_KILL_WAIT_MS
-    while (Date.now() < killDeadline) {
-      invalidatePsSnapshotCache()
-      pids = (await this.scanAssignmentProcessesAsync(assignmentId)).filter(isPidAlive)
-      if (pids.length === 0) {
-        invalidatePsSnapshotCache()
-        return []
-      }
-      await sleep(50)
-    }
-    invalidatePsSnapshotCache()
-    return (await this.scanAssignmentProcessesAsync(assignmentId)).filter(isPidAlive)
+    return terminateAssignmentProcessTree({
+      assignmentId,
+      excludePids: this.managedProcess?.pid ? [this.managedProcess.pid] : [],
+      customScanner: this.processScanner,
+      stopGraceMs: this.stopGraceMs,
+      killWaitMs: DEFAULT_KILL_WAIT_MS,
+    })
   }
 
   async requestStop(handle: WorkerHandle, _reason: string): Promise<void> {

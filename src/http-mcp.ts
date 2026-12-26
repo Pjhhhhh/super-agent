@@ -8,6 +8,16 @@ import { AgyCliAdapter } from './adapters/agy-cli.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest } from './adapters/codex-app-server.ts'
 import { AssignmentSupervisor } from './assignment-supervisor.ts'
+import {
+  CoordinatorControlPlane,
+  collectHeartbeatAttentions,
+  parseTakeoverScope,
+  parseTakeoverTicketIds,
+  projectAttentionForView,
+} from './control-plane-ops.ts'
+import {
+  WindowSessionLedger,
+} from './window-session-ledger.ts'
 import { WorkspaceManager, createWorkspaceLandingGate, type AllocatedWorktree } from './workspace-manager.ts'
 import { ForgeChannel, type DeliverResult, type ForgeStepRecord } from './forge-channel.ts'
 import { clearMissingWorktreeDocs, runForgeDeliveryWithReconcile } from './forge-delivery-runner.ts'
@@ -134,17 +144,6 @@ interface RouterSession {
 }
 
 type WaitWakeReason = 'settled' | 'attention' | 'blocked' | 'timeout' | 'empty' | 'cancelled' | 'daemon_stopping'
-
-const ACTIVE_ROUTER_SESSION_TTL_MS = 5 * 60 * 1000
-const INTERNAL_ROUTER_PROMPT_PREFIX = '你是 Super Agent 全局常驻轻量只读 Router。'
-
-function isPollutedInternalRouterSessionRow(row: {
-  readonly workspaceDir: string
-  readonly title: string | null
-}): boolean {
-  if (row.workspaceDir.endsWith('/router-empty-cwd')) return true
-  return typeof row.title === 'string' && row.title.trimStart().startsWith(INTERNAL_ROUTER_PROMPT_PREFIX)
-}
 
 interface WaitRegistration {
   readonly workspace?: string | undefined
@@ -867,9 +866,9 @@ export class CoordinatorServer {
   private readonly ownedCodexAdapter?: CodexAppServerAdapter
   private readonly sessions = new Map<string, RouterSession>()
   private readonly outboxRelay: OutboxRelay
+  private readonly controlPlane: CoordinatorControlPlane
+  private readonly windowLedger: WindowSessionLedger
   private readonly waitQueue = new Set<WaitRegistration>()
-  private readonly transcriptPollAt = new Map<string, number>()
-  private readonly directTurnSessions = new Set<string>()
   private readonly requestedPort?: number
   private readonly watchdogIntervalMs: number | null
   private watchdogTimer: ReturnType<typeof setInterval> | null = null
@@ -1102,6 +1101,14 @@ export class CoordinatorServer {
       ...(options.sourcePollFetcher ? { fetcher: options.sourcePollFetcher } : {}),
       ...(options.clock ? { clock: options.clock } : {}),
     })
+    this.controlPlane = new CoordinatorControlPlane({
+      domain: this.domain,
+      supervisor: this.supervisor,
+      outboxRelay: this.outboxRelay,
+      drainOutbox: () => this.drainOutbox(),
+      notifyChange: (type, data) => this.notifyChange(type, data),
+      notifyPendingAttentions: ticketIds => this.notifyPendingAttentions(ticketIds),
+    })
     const routerHost = settings.routerHost ?? 'agy-cli'
     const routerModel = settings.pools[routerHost].roles.router
     this.residentRouter = new ResidentRouter({
@@ -1120,8 +1127,8 @@ export class CoordinatorServer {
       ...(options.residentRouterCodexBin ? { codexBin: options.residentRouterCodexBin } : {}),
       getMcpUrl: () => (this.boundPort ? `http://127.0.0.1:${this.boundPort}/mcp` : ''),
       invokeTool: async (name, args, envelope) => await this.invokeToolForResidentRouter(name, args, envelope),
-      registerWindow: req => this.registerWindowForRouterTurn(req),
-      onWindowTurnSettled: (surface, clientSessionId) => this.markWindowRouterSessionIdle(surface, clientSessionId),
+      registerWindow: req => this.windowLedger.registerWindowForRouterTurn(req),
+      onWindowTurnSettled: (surface, clientSessionId) => this.windowLedger.markWindowRouterSessionIdle(surface, clientSessionId),
       onAfterFastPath: async info => {
         if (info.kind === 'control') await this.supervisor.scheduleControls()
         else await this.supervisor.scheduleDispatch()
@@ -1135,75 +1142,20 @@ export class CoordinatorServer {
         this.notifyChange('event.evaluated', { eventRefs, ...decision, at })
       },
       onControlTicket: async req => {
-        const existing = this.domain.store.getTicketIndex(req.id)
-        let controlled: TicketView
-        if (existing?.status === 'needs_reconcile') {
-          if (req.action === 'pause') {
-            controlled = this.domain.control({ opId: req.opId, id: req.id, action: 'pause' })
-          } else if (req.action === 'resume') {
-            controlled = await this.domain.reconcile({
-              opId: req.opId,
-              id: req.id,
-              action: 'retry',
-              adapters: this.supervisor.getAdapters(),
-              confirmNoActiveExecution: false,
-              adminAuthorized: false,
-              ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
-              actor: { surface: req.surface, clientSessionId: req.clientSessionId },
-            })
-          } else {
-            const preRevision = this.domain.store.foregroundRevision(existing.id)
-            try {
-              controlled = await this.domain.reconcile({
-                opId: req.opId,
-                id: req.id,
-                action: 'cancel',
-                adapters: this.supervisor.getAdapters(),
-                confirmNoActiveExecution: false,
-                adminAuthorized: false,
-                ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
-                expectedChannel: { surface: req.surface, clientSessionId: req.clientSessionId },
-                expectedWorkspace: req.workspace,
-                actor: { surface: req.surface, clientSessionId: req.clientSessionId },
-              })
-            } catch (error) {
-              if (
-                error instanceof ReconcileError
-                && (
-                  error.code === 'active_execution'
-                  || ((error.code === 'quiescence_unconfirmed' || error.code === 'quiescence_conflict') && existing.stopTarget !== 'cancelled')
-                )
-              ) {
-                this.domain.control({
-                  opId: `${req.opId}:cancel-intent`,
-                  id: req.id,
-                  action: 'cancel',
-                  expectedState: {
-                    surface: existing.surface,
-                    clientSessionId: existing.clientSessionId,
-                    workspaceDir: existing.workspaceDir,
-                    foregroundRevision: preRevision,
-                    activeAssignmentId: existing.activeAssignmentId,
-                    activeGeneration: existing.activeGeneration,
-                    status: 'needs_reconcile',
-                  },
-                })
-                await this.supervisor.scheduleControls()
-                controlled = this.domain.get(req.id)!
-              } else {
-                throw error
-              }
-            }
-          }
-        } else {
-          controlled = this.domain.control({ opId: req.opId, id: req.id, action: req.action })
-        }
-        const dispatch = req.action === 'resume' ? await this.supervisor.scheduleDispatch() : await this.supervisor.scheduleControls()
-        this.notifyChange('ticket.controlled', { ticket: controlled, dispatch })
-        return { status: controlled.status }
+        const { ticket } = await this.controlPlane.controlOrReconcile({
+          opId: req.opId,
+          id: req.id,
+          action: req.action,
+          ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
+          expectedChannel: { surface: req.surface, clientSessionId: req.clientSessionId },
+          expectedWorkspace: req.workspace,
+          actor: { surface: req.surface, clientSessionId: req.clientSessionId },
+          checkConfirmPrecondition: false,
+        })
+        return { status: ticket.status }
       },
       onTakeover: async req => {
-        const batch = await this.domain.takeOverExecution({
+        const batch = await this.controlPlane.takeover({
           opId: req.opId,
           scope: 'ticket',
           ticketIds: [req.ticketId],
@@ -1211,9 +1163,9 @@ export class CoordinatorServer {
           targetSessionId: req.clientSessionId,
           workspace: req.workspace,
           expectedRevision: req.expectedRevision,
-        }, this.supervisor.getAdapters())
-        this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
-        this.drainOutbox()
+          notifyAttentions: false,
+          notifyChange: false,
+        })
         const first = batch.items[0]
         return {
           outcome: first?.outcome ?? 'blocked',
@@ -1222,14 +1174,7 @@ export class CoordinatorServer {
         }
       },
       onResolveAttention: async req => {
-        const hasNative = this.supervisor.hasPendingNativeRequest(req.attentionId)
-        if (!hasNative && this.domain.store.getDoc('native_request', req.attentionId)
-            && this.domain.store.getAttention(req.attentionId)?.status === 'pending') {
-          this.domain.expireAttention(req.attentionId)
-          throw new Error('原生审批请求已失效')
-        }
-        const resolved = this.domain.resolveAttention({
-          native: hasNative,
+        const { ticket } = await this.controlPlane.resolveAttention({
           opId: req.opId,
           attentionId: req.attentionId,
           ...(req.allow !== undefined ? { allow: req.allow } : {}),
@@ -1238,13 +1183,7 @@ export class CoordinatorServer {
           callerWorkspace: req.callerWorkspace,
           ...(req.expectedRevision !== undefined ? { expectedRevision: req.expectedRevision } : {}),
         })
-        this.supervisor.resolveNativeRequest(req.attentionId, {
-          allow: req.allow === true,
-          ...(req.reply !== undefined ? { reply: req.reply } : {}),
-        })
-        const dispatch = await this.supervisor.scheduleDispatch()
-        this.notifyChange('attention.resolved', { ticket: this.domain.get(resolved.id) ?? resolved, dispatch })
-        return { id: resolved.id }
+        return { id: ticket.id }
       },
       onAsyncReply: (envelope, triggerId, reply, ticketId) => {
         if (envelope.kind !== 'window') return
@@ -1265,6 +1204,27 @@ export class CoordinatorServer {
         }, true)
         this.drainOutbox()
         this.notifyChange('router.updated', { triggerId })
+      },
+    })
+    this.windowLedger = new WindowSessionLedger({
+      domain: this.domain,
+      paths: this.paths,
+      outboxRelay: this.outboxRelay,
+      residentRouter: this.residentRouter,
+      clockFn: this.clockFn,
+      isStopped: () => this.stopped,
+      drainOutbox: () => this.drainOutbox(),
+      notifyChange: (type, data) => this.notifyChange(type, data),
+      recordAgyAppEndpoint: (surface, clientSessionId, lsEndpoint) => this.recordAgyAppEndpoint(surface, clientSessionId, lsEndpoint),
+      flushIdleSseSessions: (surface, clientSessionId, workspaces) => {
+        const flushWorkspaces = new Set(workspaces)
+        for (const session of this.sessions.values()) {
+          if (session.whenIdle && session.channel?.surface === surface &&
+              session.channel.clientSessionId === clientSessionId &&
+              session.defaultWorkspace && flushWorkspaces.has(outboxWorkspace(session.defaultWorkspace))) {
+            this.outboxRelay.flushPendingForSession(session)
+          }
+        }
       },
     })
   }
@@ -1493,7 +1453,7 @@ export class CoordinatorServer {
       this.supervisor.markRunning()
       await this.domain.reconcileStartup(this.supervisor.getAdapters())
       this.residentRouter.reconcileStartup()
-      this.reconcileStaleActiveRouterSessions({ startup: true })
+      this.windowLedger.reconcileStaleActiveRouterSessions({ startup: true })
       if (this.domain.store.listTicketIndices({status:'queued'}).length || this.domain.hasPendingReconcileWork()) this.supervisor.scheduleDispatch()
       for (const item of this.domain.store.listPendingAttentions()) {
         if (this.domain.store.getDoc('native_request',item.id)) this.domain.expireAttention(item.id)
@@ -1589,7 +1549,7 @@ export class CoordinatorServer {
         const allTickets = this.domain.listSummaries({ all: true })
         const resync = ['dispatch.tick', 'worker.report', 'ticket.controlled', 'ticket.submitted', 'watchdog.tick'].includes(type)
           ? {tickets: allTickets} : {}
-        const routerData = this.buildRouterSessionsSnapshot(allTickets)
+        const routerData = this.windowLedger.buildRouterSessionsSnapshot(allTickets)
         const watchdogTokenUsage = routerData.watchdogTokenUsage
         const recentWatchdogDiagnoses = listRecentWatchdogDiagnoses(this.domain.store, 10)
         this.eventStream.publish(type as StreamEventType, {
@@ -2331,211 +2291,10 @@ export class CoordinatorServer {
     }
   }
 
-  private sampleRouterSessionUsage(options: {
-    readonly surface: PoolKey
-    readonly clientSessionId: string
-    readonly transcriptPath?: string | null
-  }): TokenUsageSummary | null {
-    if (options.surface === 'codex-cli') {
-      return readCodexRolloutUsage({
-        ...(options.transcriptPath ? { transcriptPath: options.transcriptPath } : {}),
-        threadId: options.clientSessionId,
-      })
-    }
-    const brainDir = options.surface === 'agy-cli'
-      ? join(homedir(), '.gemini', 'antigravity-cli', 'brain')
-      : join(homedir(), '.gemini', 'antigravity', 'brain')
-    return readAgyTranscriptUsage({
-      ...(options.transcriptPath ? { transcriptPath: options.transcriptPath } : {}),
-      brainDir,
-      conversationId: options.clientSessionId,
-      source: options.surface,
-    })
-  }
-
-  private reconcileStaleActiveRouterSessions(options?: {
-    readonly startup?: boolean
-    readonly nowMs?: number
-  }): void {
-    const startup = options?.startup === true
-    const parsedClock = Date.parse(this.clockFn())
-    const nowMs = options?.nowMs ?? (Number.isFinite(parsedClock) ? parsedClock : Date.now())
-    for (const row of this.domain.store.listRouterSessions()) {
-      if (row.status !== 'active') continue
-      if (!startup && this.residentRouter.hasActiveWindowTurn(row.surface, row.clientSessionId)) continue
-      const updatedMs = Date.parse(row.updatedAt)
-      if (startup || !Number.isFinite(updatedMs) || (nowMs - updatedMs) > ACTIVE_ROUTER_SESSION_TTL_MS) {
-        this.domain.store.upsertRouterSession({
-          ...row,
-          status: 'idle',
-          updatedAt: row.updatedAt,
-        })
-      }
-    }
-  }
-
   private refreshTranscriptUsagesThrottled(): void {
-    const parsedClock = Date.parse(this.clockFn())
-    const nowMs = Number.isFinite(parsedClock) ? parsedClock : Date.now()
-    this.reconcileStaleActiveRouterSessions({ nowMs })
-    const policy = this.domain.getAutoRoutePolicy()
-    for (const row of this.domain.store.listRouterSessions()) {
-      if (isPollutedInternalRouterSessionRow(row)) continue
-      if (resolveSurfaceAutoRoute(policy, row.surface).effective === 'passthrough') continue
-      if (this.directTurnSessions.has(`${row.surface}\0${row.clientSessionId}`)) continue
-      if (row.status !== 'active' && !row.transcriptPath) continue
-      if (row.status !== 'active') {
-        const updatedMs = Date.parse(row.updatedAt)
-        if (row.tokenUsage !== null && Number.isFinite(updatedMs) && (nowMs - updatedMs) > 60_000) {
-          continue
-        }
-      }
-      const throttleMs = row.status === 'active' ? 2000 : 30_000
-      const key = `router:${row.surface}:${row.clientSessionId}`
-      const prevAt = this.transcriptPollAt.get(key) ?? 0
-      if (nowMs - prevAt < throttleMs) continue
-      this.transcriptPollAt.set(key, nowMs)
-      const cumulative = this.sampleRouterSessionUsage({
-        surface: row.surface,
-        clientSessionId: row.clientSessionId,
-        transcriptPath: row.transcriptPath,
-      })
-      const selfUsage = subtractTokenUsage(cumulative, row.baselineUsage)
-      if (selfUsage && !isSameTokenUsage(row.tokenUsage, selfUsage)) {
-        this.domain.store.upsertRouterSession({
-          ...row,
-          tokenUsage: selfUsage,
-          updatedAt: new Date().toISOString(),
-        })
-      }
-    }
-    for (const ticket of this.domain.store.listTicketIndices()) {
-      const isActive = ticket.status === 'running' || ticket.status === 'waiting'
-      const updatedMs = Date.parse(ticket.updatedAt)
-      const isRecentMissing = !isActive && Number.isFinite(updatedMs) && (nowMs - updatedMs) <= 300_000
-      if (!isActive && !isRecentMissing) continue
-      if (!ticket.activeAssignmentId) continue
-      const handle = this.domain.store.getWorkerHandle(ticket.activeAssignmentId)
-      if (!handle || handle.adapter !== 'agy-cli') continue
-      if (!isActive && handle.tokenUsage !== null) continue
-      const key = `worker:${handle.assignmentId}:${handle.generation}`
-      const prevAt = this.transcriptPollAt.get(key) ?? 0
-      if (nowMs - prevAt < (isActive ? 2000 : 30_000)) continue
-      this.transcriptPollAt.set(key, nowMs)
-      const usage = handle.adapter === 'agy-cli'
-        ? (readAgySessionTreeUsage({
-            brainDir: join(this.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain'),
-            conversationId: handle.hostSessionId,
-            source: 'agy-cli',
-          }) ?? readAgySessionTreeUsage({
-            brainDir: join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
-            conversationId: handle.hostSessionId,
-            source: 'agy-cli',
-          }))
-        : readAgyTranscriptUsage({
-            brainDir: join(homedir(), '.gemini', 'antigravity', 'brain'),
-            conversationId: handle.hostSessionId,
-            source: handle.adapter,
-          })
-      if (usage && !isSameTokenUsage(handle.tokenUsage, usage)) {
-        const updated = this.domain.recordTokenUsage(handle.assignmentId, handle.generation, usage)
-        if (updated) {
-          this.drainOutbox()
-          if (updated.status === 'pause_requested') {
-            void this.supervisor.scheduleControls().catch(() => {})
-          }
-        }
-      }
-    }
-    if (this.transcriptPollAt.size > 500) {
-      for (const [k, polledAt] of this.transcriptPollAt) {
-        if (nowMs - polledAt > 120_000) {
-          this.transcriptPollAt.delete(k)
-        }
-      }
-    }
-  }
-
-  private buildRouterSessionsSnapshot(
-    allTickets: readonly TicketSummaryView[],
-    filter?: { readonly surface?: PoolKey; readonly workspace?: string; readonly all?: boolean },
-  ): {
-    readonly allRouterSessions: RouterSessionView[]
-    readonly filteredRouterSessions: RouterSessionView[]
-    readonly routerSelfTokenUsage: TokenUsageSummary | null
-    readonly workerPoolTokenUsage: TokenUsageSummary | null
-    readonly watchdogTokenUsage: TokenUsageSummary | null
-    readonly totalTokenUsage: TokenUsageSummary | null
-  } {
-    this.reconcileStaleActiveRouterSessions()
-    const workerHostSessions = new Set(this.domain.store.listAllWorkerHostSessionIds(5000))
-    const ticketsBySessionKey = new Map<string, TicketSummaryView[]>()
-    for (const t of allTickets) {
-      const k = `${t.surface}\0${t.clientSessionId}`
-      const list = ticketsBySessionKey.get(k)
-      if (list) list.push(t)
-      else ticketsBySessionKey.set(k, [t])
-    }
-    const allRouterSessions: RouterSessionView[] = []
-    const ledgerSelfUsages: Array<TokenUsageSummary | null> = []
-    for (const row of this.domain.store.listRouterSessions()) {
-      if (
-        !row.clientSessionId
-        || row.clientSessionId.startsWith('cli-')
-        || row.clientSessionId.startsWith('bridge-')
-        || workerHostSessions.has(row.clientSessionId)
-        || this.residentRouter.isActiveResidentSession(row.clientSessionId)
-        || isPollutedInternalRouterSessionRow(row)
-      ) {
-        continue
-      }
-      ledgerSelfUsages.push(row.tokenUsage)
-      const ownedTickets = ticketsBySessionKey.get(`${row.surface}\0${row.clientSessionId}`) ?? []
-      const activeTicketCount = ownedTickets.filter(
-        t => !['completed', 'cancelled', 'failed', 'paused'].includes(t.status),
-      ).length
-      const inUse = row.status === 'active' || activeTicketCount > 0
-      if (!inUse) continue
-      const spawnedWorkerTokenUsage = aggregateTokenUsage(ownedTickets.map(t => t.tokenUsage))
-      const attributedTokenUsage = aggregateTokenUsage([row.tokenUsage, spawnedWorkerTokenUsage])
-      const isPartial = row.tokenUsage === null && spawnedWorkerTokenUsage !== null
-      allRouterSessions.push({
-        surface: row.surface,
-        clientSessionId: row.clientSessionId,
-        workspace: row.workspaceDir,
-        status: row.status,
-        title: row.title,
-        selfTokenUsage: row.tokenUsage,
-        spawnedWorkerTokenUsage,
-        attributedTokenUsage,
-        isPartial,
-        ticketIds: ownedTickets.map(t => t.id),
-        activeTicketCount,
-        updatedAt: row.updatedAt,
-      })
-    }
-    const filteredRouterSessions = filter?.all
-      ? allRouterSessions
-      : allRouterSessions.filter(item => {
-          if (filter?.surface !== undefined && item.surface !== filter.surface) return false
-          if (filter?.workspace !== undefined && item.workspace !== filter.workspace) return false
-          return true
-        })
-    const residentUsage = this.residentRouter.getTokenUsage()
-    const routerSelfTokenUsage = this.residentRouter.hasHandledTurn()
-      ? residentUsage
-      : aggregateTokenUsage(ledgerSelfUsages)
-    const workerPoolTokenUsage = aggregateTokenUsage(allTickets.map(t => t.tokenUsage))
-    const watchdogTokenUsage = aggregateWatchdogTokenUsage(this.domain.store)
-    const totalTokenUsage = aggregateTokenUsage([routerSelfTokenUsage, workerPoolTokenUsage, watchdogTokenUsage])
-    return {
-      allRouterSessions,
-      filteredRouterSessions,
-      routerSelfTokenUsage,
-      workerPoolTokenUsage,
-      watchdogTokenUsage,
-      totalTokenUsage,
-    }
+    this.windowLedger.refreshTranscriptUsagesThrottled(() => {
+      void this.supervisor.scheduleControls().catch(() => {})
+    })
   }
 
   async runSourcePollOnce(): Promise<SourcePollerReport> {
@@ -2583,7 +2342,8 @@ export class CoordinatorServer {
     const seenAmbigEvents = new Set<string>()
     const attentions: Array<Record<string, unknown>> = []
     for (const pending of this.domain.store.listPendingAttentions()) {
-      const projected = this.projectAttentionForView(pending, {
+      const projected = projectAttentionForView(pending, {
+        domain: this.domain,
         ticketById,
         revisions,
         normalizedWorkspace,
@@ -2601,7 +2361,7 @@ export class CoordinatorServer {
       attentions.push(projected)
     }
     const pools = this.buildPools(allTickets)
-    const routerData = this.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace: normalizedWorkspace })
+    const routerData = this.windowLedger.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace: normalizedWorkspace })
     const recentWatchdogDiagnoses = listRecentWatchdogDiagnoses(this.domain.store, 10)
       .filter(item => all || ticketById.has(item.ticketId))
     return {
@@ -2629,125 +2389,6 @@ export class CoordinatorServer {
       ...(recentWatchdogDiagnoses.length > 0 ? { recentWatchdogDiagnoses } : {}),
       ...(routerData.watchdogTokenUsage ? { watchdogTokenUsage: routerData.watchdogTokenUsage } : {}),
     }
-  }
-
-  private projectAttentionForView(
-    att: ReturnType<Domain['store']['listPendingAttentions']>[number],
-    opts: {
-      readonly ticketById: ReadonlyMap<string, TicketSummaryView>
-      readonly revisions: ReadonlyMap<string, number>
-      readonly normalizedWorkspace: string | undefined
-      readonly sessionChannel: ChannelContext | undefined
-      readonly all: boolean
-    },
-  ): Record<string, unknown> | null {
-    if (!att.assignmentId.startsWith('ambiguous-event:')) {
-      const ticket = opts.ticketById.get(att.ticketId)
-      if (!ticket) return null
-      return { ...att, ticketTitle: ticket.title, poolKey: ticket.poolKey, surface: ticket.surface, workspace: ticket.workspace }
-    }
-    const eventId = att.assignmentId.slice('ambiguous-event:'.length)
-    const ambig = this.domain.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
-    if (
-      !ambig
-      || (ambig.status !== 'pending' && ambig.status !== 'deferred')
-      || this.domain.isEventRetracted(eventId)
-      || this.domain.isEventHandled(eventId)
-    ) {
-      return null
-    }
-    if (
-      opts.normalizedWorkspace !== undefined
-      && ambig.workspace
-      && !isNoWorkspace(ambig.workspace)
-      && ambig.workspace !== opts.normalizedWorkspace
-    ) {
-      return null
-    }
-    const liveRows = this.domain.getAmbiguousLiveCandidates(ambig)
-    const visibleRows = liveRows.filter(r => {
-      if (!opts.ticketById.has(r.id)) return false
-      if (opts.all) return true
-      const scope = opts.normalizedWorkspace ?? r.workspaceDir
-      return this.domain.canReadReference(r.id, scope, opts.sessionChannel)
-    })
-    if (visibleRows.length === 0) return null
-    const lead = opts.ticketById.get(visibleRows[0]!.id)!
-    const ambiguousCandidates = visibleRows.map(r => {
-      const view = opts.ticketById.get(r.id)!
-      return {
-        ticketId: r.id,
-        title: view.title,
-        status: view.status,
-        surface: r.surface,
-        clientSessionId: r.clientSessionId,
-        poolKey: view.poolKey,
-        foregroundRevision: opts.revisions.get(r.id) ?? 0,
-        ...(opts.sessionChannel
-          ? { heldByCaller: r.surface === opts.sessionChannel.surface && r.clientSessionId === opts.sessionChannel.clientSessionId }
-          : {}),
-      }
-    })
-    const redacted = visibleRows.length < liveRows.length || liveRows.length < ambig.candidateTicketIds.length
-    const options = [...visibleRows.map(r => `转入 ${r.id}`), '暂不处理', '忽略事件']
-    const prompt = redacted
-      ? `[多义事件待澄清] event:${eventId} (${ambig.threadKey}) 涉及当前有权候选工单 (${visibleRows.map(r => r.id).join(', ')})，请确认目标工单或暂缓/忽略`
-      : att.prompt
-    return {
-      ...att,
-      ticketId: lead.id,
-      ticketTitle: lead.title,
-      poolKey: lead.poolKey,
-      surface: lead.surface,
-      workspace: lead.workspace,
-      prompt,
-      options,
-      ambiguous: true,
-      ambiguousEventId: eventId,
-      ambiguousCandidates,
-    }
-  }
-
-  private collectHeartbeatAttentions(
-    tickets: readonly TicketSummaryView[],
-    workspace: string,
-    sessionChannel?: ChannelContext,
-  ): Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly options: readonly string[] | null; readonly workspace: string; readonly foregroundRevision: number; readonly deferred?: boolean }> {
-    const ticketById = new Map(tickets.map(t => [t.id, t]))
-    const revisions = this.domain.store.foregroundRevisions()
-    const seenIds = new Set<string>()
-    const chanKey = sessionChannel ? `${sessionChannel.surface}:${sessionChannel.clientSessionId}` : null
-    const result: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly options: readonly string[] | null; readonly workspace: string; readonly foregroundRevision: number; readonly deferred?: boolean }> = []
-    for (const pending of this.domain.store.listPendingAttentions()) {
-      const projected = this.projectAttentionForView(pending, {
-        ticketById,
-        revisions,
-        normalizedWorkspace: workspace,
-        sessionChannel,
-        all: false,
-      })
-      if (!projected) continue
-      const keyId = pending.assignmentId.startsWith('ambiguous-event:') ? pending.assignmentId : pending.id
-      if (seenIds.has(keyId)) continue
-      seenIds.add(keyId)
-      const resp = pending.response as { deferred?: boolean; deferredChannels?: readonly string[] } | null
-      const deferred = Array.isArray(resp?.deferredChannels)
-        ? resp.deferredChannels.includes('*') || (chanKey !== null && resp.deferredChannels.includes(chanKey))
-        : resp?.deferred === true
-      const projectedTicketId = String(projected.ticketId)
-      result.push({
-        id: String(projected.id),
-        ticketId: projectedTicketId,
-        title: String(projected.ticketTitle ?? ticketById.get(projectedTicketId)?.title ?? projectedTicketId),
-        kind: String(projected.kind),
-        prompt: String(projected.prompt),
-        options: Array.isArray(pending.options) ? pending.options : null,
-        workspace: String(projected.workspace ?? workspace),
-        foregroundRevision: revisions.get(projectedTicketId) ?? 0,
-        ...(deferred ? { deferred: true } : {}),
-      })
-    }
-    return result
   }
 
   private buildPools(allTickets: readonly TicketSummaryView[] = this.domain.listSummaries({ all: true })) {
@@ -2815,7 +2456,8 @@ export class CoordinatorServer {
           ? (resp.deferredChannels.includes('*') || (waitChanKey ? resp.deferredChannels.includes(waitChanKey) : resp?.deferred === true))
           : resp?.deferred === true
         if (isDeferredForWaiter) continue
-        const projected = this.projectAttentionForView(att, {
+        const projected = projectAttentionForView(att, {
+          domain: this.domain,
           ticketById: targetById,
           revisions,
           normalizedWorkspace: reg.workspace,
@@ -2905,44 +2547,7 @@ export class CoordinatorServer {
     }
   }
 
-  private parseTakeoverScope(rawScope: unknown): 'ticket' | 'project' | 'pool' | undefined {
-    if (rawScope === undefined) return undefined
-    if (rawScope === 'ticket' || rawScope === 'project' || rawScope === 'pool') return rawScope
-    throw new Error(`接管范围 scope 无效：${String(rawScope)}`)
-  }
 
-  private parseTakeoverTicketIds(rawTicketIds: unknown, rawId: unknown): string[] | undefined {
-    let fromId: string | undefined
-    if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
-      const normalized = String(rawId).trim().toUpperCase()
-      if (!/^T-\d+$/.test(normalized)) {
-        throw new Error(`工单编号无效: ${String(rawId)}`)
-      }
-      fromId = normalized
-    }
-    if (rawTicketIds !== undefined) {
-      if (!Array.isArray(rawTicketIds)) {
-        throw new Error('ticketIds 必须为工单编号数组')
-      }
-      const normalized: string[] = []
-      const seen = new Set<string>()
-      for (const entry of rawTicketIds) {
-        if (typeof entry !== 'string' || !/^T-\d+$/i.test(entry.trim())) {
-          throw new Error(`工单编号无效: ${String(entry)}`)
-        }
-        const upper = entry.trim().toUpperCase()
-        if (!seen.has(upper)) {
-          seen.add(upper)
-          normalized.push(upper)
-        }
-      }
-      if (fromId !== undefined && (normalized.length !== 1 || normalized[0] !== fromId)) {
-        throw new Error('接管参数冲突：id 与 ticketIds 不一致')
-      }
-      return normalized
-    }
-    return fromId !== undefined ? [fromId] : undefined
-  }
 
   private async handleForeground(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!this.verifyRouterAuth(req, res)) return
@@ -2976,8 +2581,8 @@ export class CoordinatorServer {
         : undefined
 
       if (body.action === 'takeover') {
-        const scope = this.parseTakeoverScope(body.scope)
-        const ticketIds = this.parseTakeoverTicketIds(body.ticketIds, body.id)
+        const scope = parseTakeoverScope(body.scope)
+        const ticketIds = parseTakeoverTicketIds(body.ticketIds, body.id)
         if (body.allowAllWorkspaces !== undefined && typeof body.allowAllWorkspaces !== 'boolean') {
           throw new Error('allowAllWorkspaces 必须为布尔值')
         }
@@ -3004,7 +2609,7 @@ export class CoordinatorServer {
             throw new Error('前台与工单范围不匹配')
           }
           const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId.trim() : randomUUID()
-          const batch = await this.domain.takeOverExecution({
+          const batch = await this.controlPlane.takeover({
             opId,
             targetSurface: surface,
             targetSessionId: clientSessionId,
@@ -3017,12 +2622,7 @@ export class CoordinatorServer {
             ...(newModel !== undefined ? { newModel } : {}),
             ...(newReasoningEffort !== undefined ? { newReasoningEffort } : {}),
             ...(lockNewModel !== undefined ? { lockNewModel } : {}),
-          }, this.supervisor.getAdapters())
-          this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
-          this.drainOutbox()
-          this.notifyPendingAttentions(batch.items.map(item => item.ticketId))
-          void this.supervisor.scheduleDispatch()
-          this.notifyChange('ticket.controlled', { takeover: batch })
+          })
           return sendJson(res, 200, batch)
         }
         const workspace = explicitWorkspace ?? callerWorkspace
@@ -3035,16 +2635,9 @@ export class CoordinatorServer {
         }
         const expected = body.foregroundRevision
         if (typeof expected !== 'number' || !Number.isSafeInteger(expected)) throw new Error('请指定前台版本')
-        const change = this.domain.store.takeOverTicket(id, surface, workspace, clientSessionId, expected)
-        this.outboxRelay.releaseTransferred(change.moved)
-        this.drainOutbox()
-        const ticketView = this.domain.get(id)
-        this.notifyChange('ticket.controlled', { ticket: ticketView })
-        return sendJson(res, 200, {
-          id,
-          foregroundRevision: change.revision,
-          pending: change.moved.length,
-        })
+        return sendJson(res, 200, this.controlPlane.takeoverSingleTicket({
+          id, surface, workspace, clientSessionId, expectedRevision: expected,
+        }))
       }
 
       const workspace = explicitWorkspace ?? callerWorkspace
@@ -3058,11 +2651,16 @@ export class CoordinatorServer {
       this.checkForeground(id, { surface, clientSessionId }, body.foregroundRevision)
       if (body.action !== 'pause' && body.action !== 'cancel' && body.action !== 'resume') throw new Error('无效前台操作')
       const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId : randomUUID()
-      const result = this.domain.control({ opId, id, action: body.action })
-      if (body.action === 'resume') await this.supervisor.scheduleDispatch()
-      else await this.supervisor.scheduleControls()
-      this.notifyChange('ticket.controlled', { ticket: this.domain.get(id) })
-      sendJson(res, 200, { id, opId, status: this.domain.get(id)?.status ?? result.status })
+      const { ticket: controlled } = await this.controlPlane.controlOrReconcile({
+        opId,
+        id,
+        action: body.action,
+        expectedChannel: { surface, clientSessionId },
+        expectedWorkspace: workspace,
+        actor: { surface, clientSessionId },
+        checkConfirmPrecondition: false,
+      })
+      sendJson(res, 200, { id, opId, status: controlled.status })
     } catch (error) {
       sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
     }
@@ -3127,160 +2725,6 @@ export class CoordinatorServer {
     const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, args, this.residentRouter.getActiveTurnText(), this.residentRouter.getActiveTurnBinding()?.triggerIds.at(-1))
     const session = this.buildResidentRouterSession(envelope)
     return await this.executeRouterTool(session, { name, arguments: enforcedArgs })
-  }
-
-  private normalizeRouterWorkspace(raw: string): string {
-    const trimmed = raw.trim()
-    if (!trimmed || isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
-    try {
-      return this.domain.normalizeWorkspaceScope(trimmed)
-    } catch {
-      return resolvePath(trimmed)
-    }
-  }
-
-  private registerWindowForRouterTurn(req: ResidentRouterTurnRequest): {
-    readonly deliveredOutbox: readonly HeartbeatOutboxItem[]
-    readonly ackIds: readonly string[]
-    readonly snapshot: ResidentRouterContextSnapshot
-    readonly isWorker: boolean
-  } {
-    const { surface, clientSessionId } = req
-    if (
-      clientSessionId.startsWith('cli-')
-      || clientSessionId.startsWith('bridge-')
-      || this.domain.store.isKnownWorkerHostSessionId(clientSessionId)
-      || this.residentRouter.isActiveResidentSession(clientSessionId)
-    ) {
-      return {
-        deliveredOutbox: [],
-        ackIds: [],
-        snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
-        isWorker: true,
-      }
-    }
-    const workspace = this.normalizeRouterWorkspace(req.workspace)
-    const candidateWorkspaces: string[] = [workspace]
-    if (!isNoWorkspace(workspace) && Array.isArray(req.workspaces)) {
-      for (const item of req.workspaces) {
-        if (candidateWorkspaces.length >= 16) break
-        if (typeof item !== 'string' || !item.trim()) continue
-        const normalized = this.normalizeRouterWorkspace(item)
-        if (isNoWorkspace(normalized)) continue
-        if (!candidateWorkspaces.includes(normalized)) candidateWorkspaces.push(normalized)
-      }
-    }
-    const candidateSet = new Set(candidateWorkspaces)
-    const existing = this.domain.store.getRouterSession(surface, clientSessionId)
-    const nowIso = new Date().toISOString()
-    this.domain.store.upsertRouterSession({
-      surface,
-      clientSessionId,
-      workspaceDir: workspace,
-      status: 'active',
-      transcriptPath: req.transcriptPath ?? existing?.transcriptPath ?? null,
-      title: req.text.trim().slice(0, 120) || existing?.title || null,
-      baselineUsage: existing?.baselineUsage ?? null,
-      tokenUsage: existing?.tokenUsage ?? null,
-      createdAt: existing?.createdAt ?? nowIso,
-      updatedAt: nowIso,
-    })
-    const allSurfaceTickets = this.domain.listSummaries({ surface })
-    const allHeldRows = this.domain.store.listTicketIndices({ surface })
-      .filter(row => row.clientSessionId === clientSessionId && candidateSet.has(row.workspaceDir))
-    const heldIdsByWorkspace = new Map<string, Set<string>>()
-    for (const row of allHeldRows) {
-      let bucket = heldIdsByWorkspace.get(row.workspaceDir)
-      if (!bucket) {
-        bucket = new Set<string>()
-        heldIdsByWorkspace.set(row.workspaceDir, bucket)
-      }
-      bucket.add(row.id)
-      bucket.add(row.coreId)
-    }
-    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId && candidateSet.has(t.workspace))
-    const activeTickets = sessionTickets
-      .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
-      .slice(-6)
-      .map(t => ({
-        id: t.id,
-        title: t.title,
-        status: t.status,
-        mode: t.mode,
-        workspace: t.workspace,
-        foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
-        ...(t.waitReason ? { waitReason: truncateText(t.waitReason, 160) } : {}),
-      }))
-    const recentTerminalTickets = sessionTickets
-      .filter(t => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled')
-      .sort((a, b) => {
-        const cmp = b.updatedAt.localeCompare(a.updatedAt)
-        return cmp !== 0 ? cmp : b.id.localeCompare(a.id)
-      })
-      .slice(0, 3)
-      .map(t => {
-        const rawSummary = t.summary ?? t.waitReason ?? (t.status === 'cancelled' ? '已取消' : null)
-        return {
-          id: t.id,
-          title: t.title,
-          status: t.status,
-          workspace: t.workspace,
-          foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
-          summary: rawSummary ? sanitizeCompactSummary(rawSummary, 160) : null,
-          updatedAt: t.updatedAt,
-        }
-      })
-    const authorizedWorkspaces = [
-      workspace,
-      ...candidateWorkspaces.filter(ws => ws !== workspace && heldIdsByWorkspace.has(ws)),
-    ]
-    const seenAttIds = new Set<string>()
-    const pendingAttentions: Array<{
-      readonly id: string
-      readonly ticketId: string
-      readonly title: string
-      readonly kind: string
-      readonly prompt: string
-      readonly options: readonly string[] | null
-      readonly workspace: string
-      readonly foregroundRevision: number
-      readonly deferred?: boolean
-    }> = []
-    for (const ws of authorizedWorkspaces) {
-      const wsTickets = sessionTickets.filter(t => t.workspace === ws)
-      for (const att of this.collectHeartbeatAttentions(wsTickets, ws, { surface, clientSessionId })) {
-        if (seenAttIds.has(att.id)) continue
-        seenAttIds.add(att.id)
-        pendingAttentions.push(att)
-      }
-    }
-    const allIndexRows = this.domain.store.listTicketIndices()
-    const idByCoreId = new Map(allIndexRows.map(t => [t.coreId, t.id]))
-    const titleByTicketId = new Map(allIndexRows.map(t => [t.id, t.title]))
-    const deliveredOutbox: HeartbeatOutboxItem[] = []
-    for (const ws of authorizedWorkspaces) {
-      const batch = this.outboxRelay.consumeForHeartbeat(
-        surface,
-        clientSessionId,
-        idByCoreId,
-        ws,
-        'explicit',
-        {
-          allowedTicketIds: heldIdsByWorkspace.get(ws) ?? new Set<string>(),
-          requireOwnedTicket: ws !== workspace,
-          titleByTicketId,
-          untruncated: 'inline_only',
-        },
-      )
-      deliveredOutbox.push(...batch)
-    }
-    const ackIds = deliveredOutbox.map(item => item.ackId).filter(Boolean)
-    return {
-      deliveredOutbox,
-      ackIds,
-      snapshot: { activeTickets, recentTerminalTickets, pendingAttentions },
-      isWorker: false,
-    }
   }
 
   private async handleRouterTurn(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -3364,298 +2808,8 @@ export class CoordinatorServer {
       sendJson(res, 400, { error: 'clientSessionId 不能为空' })
       return
     }
-    if (
-      clientSessionId.startsWith('cli-')
-      || clientSessionId.startsWith('bridge-')
-      || this.domain.store.isKnownWorkerHostSessionId(clientSessionId)
-      || this.residentRouter.isActiveResidentSession(clientSessionId)
-    ) {
-      sendJson(res, 200, {
-        isWorker: true,
-        policy: this.domain.getAutoRoutePolicy(),
-        effectiveMode: 'passthrough',
-        activeTickets: [],
-        pendingAttentions: [],
-        deliveredOutbox: [],
-      })
-      return
-    }
-
-    const normalizeHeartbeatWorkspace = (raw: string): string => {
-      const trimmed = raw.trim()
-      if (!trimmed || isNoWorkspace(trimmed)) return NO_WORKSPACE_SCOPE
-      try {
-        return this.domain.normalizeWorkspaceScope(trimmed)
-      } catch {
-        return resolvePath(trimmed)
-      }
-    }
-    const rawWorkspace = typeof obj.workspace === 'string' && obj.workspace.trim()
-      ? obj.workspace.trim()
-      : NO_WORKSPACE_SCOPE
-    const workspace = normalizeHeartbeatWorkspace(rawWorkspace)
-    const primaryIsNoWorkspace = isNoWorkspace(workspace)
-    const candidateWorkspaces: string[] = [workspace]
-    if (!primaryIsNoWorkspace && Array.isArray(obj.workspaces)) {
-      for (const item of obj.workspaces) {
-        if (candidateWorkspaces.length >= 16) break
-        if (typeof item !== 'string' || !item.trim()) continue
-        const normalized = normalizeHeartbeatWorkspace(item)
-        if (isNoWorkspace(normalized)) continue
-        if (!candidateWorkspaces.includes(normalized)) candidateWorkspaces.push(normalized)
-      }
-    }
-    const candidateSet = new Set(candidateWorkspaces)
-    if (Array.isArray(obj.ackOutbox)) {
-      const ids = obj.ackOutbox.filter((v): v is string => typeof v === 'string')
-      const rawStages = obj.deliveryStages && typeof obj.deliveryStages === 'object'
-        ? obj.deliveryStages as Record<string, unknown> : undefined
-      let proof: DeliveryProof | undefined
-      try {
-        if (obj.deliveryProof !== undefined) {
-          proof = parseDeliveryProof(obj.deliveryProof)
-        }
-        const acknowledged = this.outboxRelay.acknowledge(surface, clientSessionId, workspace, ids, {
-          ...(proof ? { proof } : {}),
-          ...(rawStages ? { rawStages } : {}),
-        })
-        sendJson(res, 200, { acknowledged })
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error)
-        const statusCode = msg.includes('跨工作区') || msg.includes('跨会话') ? 403 : 400
-        sendJson(res, statusCode, { error: msg })
-      }
-      return
-    }
-    const status: 'active' | 'idle' = obj.status === 'active' ? 'active' : 'idle'
-    const passthroughDrainOnly = obj.passthroughDrainOnly === true
-    const transcriptPath = typeof obj.transcriptPath === 'string' && obj.transcriptPath.trim()
-      ? obj.transcriptPath.trim()
-      : null
-    const title = typeof obj.title === 'string' && obj.title.trim()
-      ? obj.title.trim().slice(0, 120)
-      : null
-    const isSessionStart = obj.isSessionStart === true
-    const nowIso = new Date().toISOString()
-    this.recordAgyAppEndpoint(surface, clientSessionId, obj.lsEndpoint)
-
-    const existing = this.domain.store.getRouterSession(surface, clientSessionId)
-    const policy = this.domain.getAutoRoutePolicy()
-    const resolvedPolicy = resolveSurfaceAutoRoute(policy, surface)
-    const sessionKey = `${surface}\0${clientSessionId}`
-    if (obj.isDirectTurn === true) this.directTurnSessions.add(sessionKey)
-    else if (status === 'active') this.directTurnSessions.delete(sessionKey)
-    const skipSelfUsage = obj.isDirectTurn === true || resolvedPolicy.effective === 'passthrough'
-    const cumulativeUsage = skipSelfUsage
-      ? null
-      : this.sampleRouterSessionUsage({
-          surface,
-          clientSessionId,
-          transcriptPath: transcriptPath ?? existing?.transcriptPath,
-        })
-    const baselineUsage = existing?.baselineUsage !== undefined && existing.baselineUsage !== null
-      ? existing.baselineUsage
-      : (isSessionStart || skipSelfUsage ? null : cumulativeUsage)
-    const selfUsage = skipSelfUsage
-      ? (existing?.tokenUsage ?? null)
-      : (subtractTokenUsage(cumulativeUsage, baselineUsage) ?? existing?.tokenUsage ?? null)
-
-    const changed = !existing
-      || existing.status !== status
-      || existing.workspaceDir !== workspace
-      || (transcriptPath !== null && existing.transcriptPath !== transcriptPath)
-      || !isSameTokenUsage(existing.tokenUsage, selfUsage)
-
-    if (changed && !passthroughDrainOnly) {
-      this.domain.store.upsertRouterSession({
-        surface,
-        clientSessionId,
-        workspaceDir: workspace,
-        status,
-        transcriptPath: transcriptPath ?? existing?.transcriptPath ?? null,
-        title: title ?? existing?.title ?? null,
-        baselineUsage: baselineUsage ?? null,
-        tokenUsage: selfUsage,
-        createdAt: existing?.createdAt ?? nowIso,
-        updatedAt: nowIso,
-      })
-      this.notifyChange('router.updated', { surface, clientSessionId, status })
-    }
-
-    const allSurfaceTickets = this.domain.listSummaries({ surface })
-    const allHeldRows = this.domain.store.listTicketIndices({ surface })
-      .filter(row => row.clientSessionId === clientSessionId && candidateSet.has(row.workspaceDir))
-    const heldIdsByWorkspace = new Map<string, Set<string>>()
-    for (const row of allHeldRows) {
-      let bucket = heldIdsByWorkspace.get(row.workspaceDir)
-      if (!bucket) {
-        bucket = new Set<string>()
-        heldIdsByWorkspace.set(row.workspaceDir, bucket)
-      }
-      bucket.add(row.id)
-      bucket.add(row.coreId)
-    }
-    const allSessionSurfaceTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId)
-    const sessionTickets = allSessionSurfaceTickets.filter(t => candidateSet.has(t.workspace))
-    const allActiveSessionTickets = sessionTickets.filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
-    const inFlightCount = sessionTickets.filter(
-      t => !['completed', 'failed', 'cancelled', 'needs_reconcile', 'paused'].includes(t.status),
-    ).length
-    const activeTickets = allActiveSessionTickets
-      .slice(-6)
-      .map(t => ({
-        id: t.id,
-        status: t.status,
-        title: t.title,
-        mode: t.mode,
-        workspace: t.workspace,
-        foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
-      }))
-    const activeTicketsTruncated = allActiveSessionTickets.length > 6
-    const allTerminalSessionTickets = sessionTickets
-      .filter(t => t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled')
-      .sort((a, b) => {
-        const cmp = b.updatedAt.localeCompare(a.updatedAt)
-        return cmp !== 0 ? cmp : b.id.localeCompare(a.id)
-      })
-    const recentTerminalTickets = allTerminalSessionTickets
-      .slice(0, 3)
-      .map(t => {
-        const rawSummary = t.summary ?? t.waitReason ?? (t.status === 'cancelled' ? '已取消' : null)
-        return {
-          id: t.id,
-          title: t.title,
-          status: t.status,
-          workspace: t.workspace,
-          foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
-          summary: rawSummary ? sanitizeCompactSummary(rawSummary, 160) : null,
-          updatedAt: t.updatedAt,
-        }
-      })
-    const recentTerminalTicketsTruncated = allTerminalSessionTickets.length > 3
-
-    const authorizedSessionWorkspaces = [
-      workspace,
-      ...candidateWorkspaces.filter(ws => ws !== workspace && heldIdsByWorkspace.has(ws)),
-    ]
-    const seenSessionAttIds = new Set<string>()
-    const pendingAttentions: Array<{ readonly id: string; readonly ticketId: string; readonly title: string; readonly kind: string; readonly prompt: string; readonly workspace: string; readonly deferred?: boolean }> = []
-    for (const ws of authorizedSessionWorkspaces) {
-      const wsSessionTickets = sessionTickets.filter(t => t.workspace === ws)
-      for (const att of this.collectHeartbeatAttentions(wsSessionTickets, ws, { surface, clientSessionId })) {
-        if (seenSessionAttIds.has(att.id)) continue
-        seenSessionAttIds.add(att.id)
-        pendingAttentions.push(att)
-      }
-    }
-    let hasBlockingAttention = pendingAttentions.some(att => att.deferred !== true)
-    if (!hasBlockingAttention) {
-      const extraSessionWorkspaces = [...new Set(
-        allSessionSurfaceTickets
-          .filter(t => isNoWorkspace(t.workspace) === primaryIsNoWorkspace && !authorizedSessionWorkspaces.includes(t.workspace))
-          .map(t => t.workspace),
-      )]
-      for (const ws of extraSessionWorkspaces) {
-        const wsTickets = allSessionSurfaceTickets.filter(t => t.workspace === ws)
-        if (this.collectHeartbeatAttentions(wsTickets, ws, { surface, clientSessionId }).some(att => att.deferred !== true)) {
-          hasBlockingAttention = true
-          break
-        }
-      }
-    }
-    const rolloverTickets = !isNoWorkspace(workspace)
-      ? allSurfaceTickets.filter(t =>
-          t.workspace === workspace
-          && t.clientSessionId !== clientSessionId
-          && !['completed', 'cancelled', 'failed'].includes(t.status),
-        )
-      : []
-    const workspaceActiveTickets = rolloverTickets
-      .slice(-6)
-      .map(t => ({
-        id: t.id,
-        status: t.status,
-        title: t.title,
-        mode: t.mode,
-        workspace: t.workspace,
-        foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id),
-      }))
-    const workspacePendingAttentions = this.collectHeartbeatAttentions(rolloverTickets, workspace)
-    if (status === 'active' && !passthroughDrainOnly) this.domain.claimEvents(workspace, {surface,clientSessionId})
-    if (status === 'idle') {
-      const flushWorkspaces = new Set(authorizedSessionWorkspaces.map(ws => outboxWorkspace(ws)))
-      for (const session of this.sessions.values()) {
-        if (session.whenIdle && session.channel?.surface === surface &&
-            session.channel.clientSessionId === clientSessionId &&
-            session.defaultWorkspace && flushWorkspaces.has(outboxWorkspace(session.defaultWorkspace))) {
-          this.outboxRelay.flushPendingForSession(session)
-        }
-      }
-      if (surface === 'agy-app') {
-        for (const ws of authorizedSessionWorkspaces) {
-          void this.outboxRelay.pushAgyAppOutboxIfIdle({ surface, clientSessionId }, ws).catch(() => {})
-        }
-      }
-    }
-    const deliveredOutbox: HeartbeatOutboxItem[] = status === 'active' || passthroughDrainOnly
-      ? (() => {
-          const allIndexRows = this.domain.store.listTicketIndices()
-          const idByCoreId = new Map(allIndexRows.map(t => [t.coreId, t.id]))
-          const titleByTicketId = new Map(allIndexRows.map(t => [t.id, t.title]))
-          const deliveryMode = obj.requireOutboxAck === true ? 'explicit' : res
-          const collected: HeartbeatOutboxItem[] = []
-          for (const ws of authorizedSessionWorkspaces) {
-            const extraWs = ws !== workspace
-            const allowedTicketIds = heldIdsByWorkspace.get(ws) ?? new Set<string>()
-            const batch = this.outboxRelay.consumeForHeartbeat(
-              surface,
-              clientSessionId,
-              idByCoreId,
-              ws,
-              deliveryMode,
-              {
-                allowedTicketIds,
-                requireOwnedTicket: extraWs,
-                titleByTicketId,
-              },
-            )
-            collected.push(...batch)
-          }
-          return collected
-        })()
-      : []
-
-    const related = new Map(allSurfaceTickets.filter(t => t.workspace === workspace && t.clientSessionId !== clientSessionId)
-      .map(t => [t.coreId, t]))
-    const unread = new Map<string, string>()
-    if (!isNoWorkspace(workspace)) {
-      for (const item of this.domain.store.listOutbox('pending')) {
-        const t = item.ticketId ? related.get(item.ticketId) : undefined
-        if (!t || item.kind !== 'reply' || item.channel.thread !== t.clientSessionId || item.channel.source !== 'local:' + surface) continue
-        unread.set(t.coreId, item.text)
-      }
-    }
-    const workspaceResults = [...unread].map(([key, body], index) => {
-      const t = related.get(key)!
-      const ref = {ticketId: t.id, status: t.status, ref: t.ref, foregroundRevision: t.foregroundRevision ?? this.domain.store.foregroundRevision(t.id)}
-      return index < unread.size - 6 ? ref : {...ref, title: truncateText(t.title, 60), text: truncateText(body, 120)}
-    })
-    sendJson(res, 200, {
-      isWorker: false,
-      workspaceResults,
-      policy,
-      effectiveMode: resolvedPolicy.effective,
-      activeTickets,
-      activeTicketsTruncated,
-      inFlightCount,
-      recentTerminalTickets,
-      recentTerminalTicketsTruncated,
-      pendingAttentions,
-      hasBlockingAttention,
-      workspaceActiveTickets,
-      workspacePendingAttentions,
-      deliveredOutbox,
-    })
+    const result = this.windowLedger.handleHeartbeatRequest(surface, clientSessionId, obj, res)
+    sendJson(res, result.statusCode, result.body)
   }
 
   private async handleEventsEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -4333,8 +3487,8 @@ export class CoordinatorServer {
       const ch = this.resolveSessionChannel(session, args)
       if (!ch) throw new Error('接管需要指定 surface 与 clientSessionId')
       const opId = typeof args.opId === 'string' && args.opId.trim() ? args.opId.trim() : randomUUID()
-      const scope = this.parseTakeoverScope(args.scope)
-      const ticketIds = this.parseTakeoverTicketIds(args.ticketIds, args.id)
+      const scope = parseTakeoverScope(args.scope)
+      const ticketIds = parseTakeoverTicketIds(args.ticketIds, args.id)
       if (args.allowAllWorkspaces !== undefined && typeof args.allowAllWorkspaces !== 'boolean') {
         throw new Error('allowAllWorkspaces 必须为布尔值')
       }
@@ -4359,7 +3513,7 @@ export class CoordinatorServer {
       const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
       const newModel = parseOptionalModel(args.newModel)
       const newReasoningEffort = parseOptionalEffort(args.newReasoningEffort)
-      const batch = await this.domain.takeOverExecution({
+      const batch = await this.controlPlane.takeover({
         opId,
         targetSurface: ch.surface,
         targetSessionId: ch.clientSessionId,
@@ -4372,12 +3526,7 @@ export class CoordinatorServer {
         ...(newModel !== undefined ? { newModel } : {}),
         ...(newReasoningEffort !== undefined ? { newReasoningEffort } : {}),
         ...(typeof args.lockNewModel === 'boolean' ? { lockNewModel: args.lockNewModel } : {}),
-      }, this.supervisor.getAdapters())
-      this.outboxRelay.releaseTransferred(batch.items.flatMap(item => item.movedOutboxIds ?? []))
-      this.drainOutbox()
-      this.notifyPendingAttentions(batch.items.map(item => item.ticketId))
-      void this.supervisor.scheduleDispatch()
-      this.notifyChange('ticket.controlled', { takeover: batch })
+      })
       return {
         content: [{ type: 'text', text: JSON.stringify(batch) }],
         structuredContent: batch,
@@ -4467,91 +3616,20 @@ export class CoordinatorServer {
         }
       }
       const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
-      let controlled: TicketView
-      if (existing?.status === 'needs_reconcile' || isReconcileReplay) {
-        if (action === 'pause') {
-          controlled = this.domain.control({ opId, id: ticketId, action: 'pause' })
-        } else if (action === 'resume') {
-          controlled = await this.domain.reconcile({
-            opId,
-            id: ticketId,
-            action: 'retry',
-            adapters: this.supervisor.getAdapters(),
-            confirmNoActiveExecution,
-            adminAuthorized: false,
-            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-            ...(confirmNoActiveExecution && actorChannel ? { expectedChannel: actorChannel } : {}),
-            ...(confirmNoActiveExecution && session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
-            ...(reason !== undefined ? { reason } : {}),
-            ...(actorChannel ? { actor: actorChannel } : {}),
-          })
-        } else if (confirmNoActiveExecution) {
-          controlled = await this.domain.reconcile({
-            opId,
-            id: ticketId,
-            action: 'cancel',
-            adapters: this.supervisor.getAdapters(),
-            confirmNoActiveExecution: true,
-            adminAuthorized: false,
-            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-            ...(actorChannel ? { expectedChannel: actorChannel } : {}),
-            ...(session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
-            ...(reason !== undefined ? { reason } : {}),
-            ...(actorChannel ? { actor: actorChannel } : {}),
-          })
-        } else {
-          const preRow = this.domain.store.getTicketIndex(ticketId)
-          const preRevision = preRow ? this.domain.store.foregroundRevision(preRow.id) : 0
-          const boundHolder = this.resolveBoundForegroundHolder(session, actorChannel)
-          try {
-            controlled = await this.domain.reconcile({
-              opId,
-              id: ticketId,
-              action: 'cancel',
-              adapters: this.supervisor.getAdapters(),
-              confirmNoActiveExecution: false,
-              adminAuthorized: false,
-              ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-              ...(boundHolder ? { expectedChannel: boundHolder } : {}),
-              ...(session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
-              ...(actorChannel ? { actor: actorChannel } : {}),
-            })
-          } catch (error) {
-            if (
-              preRow
-              && error instanceof ReconcileError
-              && (
-                error.code === 'active_execution'
-                || ((error.code === 'quiescence_unconfirmed' || error.code === 'quiescence_conflict') && preRow.stopTarget !== 'cancelled')
-              )
-            ) {
-              this.domain.control({
-                opId: `${opId}:cancel-intent`,
-                id: ticketId,
-                action: 'cancel',
-                expectedState: {
-                  surface: preRow.surface,
-                  clientSessionId: preRow.clientSessionId,
-                  workspaceDir: preRow.workspaceDir,
-                  foregroundRevision: preRevision,
-                  activeAssignmentId: preRow.activeAssignmentId,
-                  activeGeneration: preRow.activeGeneration,
-                  status: 'needs_reconcile',
-                },
-              })
-              await this.supervisor.scheduleControls()
-              controlled = this.domain.get(ticketId)!
-            } else {
-              throw error
-            }
-          }
-        }
-      } else {
-        controlled = this.domain.control({ opId, id: ticketId, action })
-      }
-      const dispatch = action === 'resume' ? await this.supervisor.scheduleDispatch() : await this.supervisor.scheduleControls()
-      const ticket = this.domain.get(controlled.id) ?? controlled
-      this.notifyChange('ticket.controlled', { ticket, dispatch })
+      const boundHolder = !confirmNoActiveExecution && action === 'cancel'
+        ? this.resolveBoundForegroundHolder(session, actorChannel)
+        : actorChannel
+      const { ticket, dispatch } = await this.controlPlane.controlOrReconcile({
+        opId,
+        id: ticketId,
+        action,
+        confirmNoActiveExecution,
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        ...(boundHolder ? { expectedChannel: boundHolder } : {}),
+        ...(session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        ...(actorChannel ? { actor: actorChannel } : {}),
+      })
       const compactTicket = compactTicketForRouter(ticket)
       return {
         content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
@@ -4580,12 +3658,6 @@ export class CoordinatorServer {
       const ambigCaller = isAmbiguous ? this.resolveAmbiguousCallerIdentity(session, args) : undefined
       const ch = isAmbiguous ? ambigCaller!.channel : this.resolveSessionChannel(session, args)
       const holder = isAmbiguous ? ambigCaller!.channel : this.resolveBoundForegroundHolder(session, ch)
-      const hasNative = this.supervisor.hasPendingNativeRequest(attentionId)
-      if (!hasNative && this.domain.store.getDoc('native_request',attentionId)
-          && this.domain.store.getAttention(attentionId)?.status === 'pending') {
-        this.domain.expireAttention(attentionId)
-        throw new Error('原生审批请求已失效')
-      }
       if (args.defer !== undefined && typeof args.defer !== 'boolean') {
         throw new Error('defer 必须为布尔值')
       }
@@ -4593,8 +3665,7 @@ export class CoordinatorServer {
       const targetTicketId = typeof args.targetTicketId === 'string' && args.targetTicketId.trim()
         ? args.targetTicketId.trim().toUpperCase()
         : undefined
-      const resolved = this.domain.resolveAttention({
-        native: hasNative,
+      const { ticket, dispatch } = await this.controlPlane.resolveAttention({
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         attentionId,
         ...(typeof args.allow === 'boolean' ? { allow: args.allow } : {}),
@@ -4608,13 +3679,6 @@ export class CoordinatorServer {
           : (session.workspaceBound && session.defaultWorkspace ? { callerWorkspace: session.defaultWorkspace } : {})),
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       })
-      this.supervisor.resolveNativeRequest(attentionId, {
-        allow: args.allow === true,
-        ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
-      })
-      const dispatch = await this.supervisor.scheduleDispatch()
-      const ticket = this.domain.get(resolved.id) ?? resolved
-      this.notifyChange('attention.resolved', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)
       return {
         content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
@@ -4858,7 +3922,7 @@ export class CoordinatorServer {
       return
     }
     const rawWorkspace = typeof obj.workspace === 'string' && obj.workspace.trim() ? obj.workspace.trim() : ''
-    const normalizedWs = rawWorkspace ? outboxWorkspace(this.normalizeRouterWorkspace(rawWorkspace)) : ''
+    const normalizedWs = rawWorkspace ? outboxWorkspace(this.windowLedger.normalizeRouterWorkspace(rawWorkspace)) : ''
     const result = this.outboxRelay.consumePushClaim({
       nonce: rawNonce,
       surface,
@@ -4874,17 +3938,6 @@ export class CoordinatorServer {
       return
     }
     sendJson(res, 200, result.claim)
-  }
-
-  private markWindowRouterSessionIdle(surface: PoolKey, clientSessionId: string): void {
-    const existing = this.domain.store.getRouterSession(surface, clientSessionId)
-    if (!existing || existing.status !== 'active') return
-    this.domain.store.upsertRouterSession({
-      ...existing,
-      status: 'idle',
-      updatedAt: new Date().toISOString(),
-    })
-    if (!this.stopped) this.drainOutbox()
   }
 
   drainOutbox(): void {

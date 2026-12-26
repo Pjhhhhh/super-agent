@@ -9,6 +9,8 @@ import {
   type AdapterKind,
   type HostWorkerAdapter,
   type LaunchContext,
+  type NativeAttentionBridgeDecision,
+  type NativeAttentionBridgeRequest,
   type PoolKey,
   type TicketSummaryView,
   type TicketView,
@@ -16,12 +18,6 @@ import {
 } from './contracts.ts'
 import type { DispatchSummary, Domain, ReportInput } from './domain.ts'
 import type { SuperAgentPaths } from './paths.ts'
-import { AgyCliAdapter, type AgyCliAsyncError } from './adapters/agy-cli.ts'
-import {
-  CodexAppServerAdapter,
-  type CodexApprovalBridgeDecision,
-  type CodexApprovalBridgeRequest,
-} from './adapters/codex-app-server.ts'
 
 export interface WorkerTokenRecord {
   readonly tokenHash: string
@@ -49,7 +45,7 @@ function sha256Hex(value: string): string {
 }
 
 export class AssignmentSupervisor {
-  readonly nativeRequests = new Map<string, (decision: CodexApprovalBridgeDecision) => void>()
+  readonly nativeRequests = new Map<string, (decision: NativeAttentionBridgeDecision) => void>()
 
   private readonly domain: Domain
   private readonly paths: SuperAgentPaths
@@ -96,32 +92,8 @@ export class AssignmentSupervisor {
   }
 
   bindAdapterCallbacks(adapter: HostWorkerAdapter): void {
-    if (adapter instanceof CodexAppServerAdapter && !adapter.hasExplicitAttentionBridge()) {
-      adapter.setAttentionBridge(request => this.requestNativeAttention(request))
-    }
-    if (adapter instanceof AgyCliAdapter && !adapter.hasExplicitAttentionBridge()) {
-      adapter.setAttentionBridge(request => {
-        const handle = this.domain.store.getWorkerHandle(request.assignmentId)
-        return this.requestNativeAttention({
-          method: 'item/commandExecution/requestApproval',
-          requestId: `agy-${request.assignmentId}-${request.generation}-${Date.now()}`,
-          ticketId: request.ticketId,
-          assignmentId: request.assignmentId,
-          generation: request.generation,
-          threadId: handle?.hostSessionId ?? '',
-          turnId: handle?.hostTurnId ?? '',
-          itemId: '',
-          rawParams: {},
-          kind: request.kind,
-          prompt: request.prompt,
-          options: request.options ?? [],
-        })
-      })
-    }
-    if (adapter instanceof AgyCliAdapter && !adapter.hasExplicitAsyncErrorCallback()) {
-      adapter.setAsyncErrorCallback(info => {
-        void this.handleAdapterAsyncError(adapter, info)
-      })
+    if (typeof adapter.setNativeAttentionBridge === 'function' && !adapter.hasExplicitAttentionBridge?.()) {
+      adapter.setNativeAttentionBridge(request => this.requestNativeAttention(request))
     }
     if (typeof adapter.setAsyncEventCallback === 'function') {
       adapter.setAsyncEventCallback(event => {
@@ -130,10 +102,7 @@ export class AssignmentSupervisor {
         })
       })
     }
-    if (
-      (adapter instanceof AgyCliAdapter || adapter instanceof CodexAppServerAdapter)
-      && !adapter.hasExplicitTokenUsageCallback()
-    ) {
+    if (typeof adapter.setTokenUsageCallback === 'function' && !adapter.hasExplicitTokenUsageCallback?.()) {
       adapter.setTokenUsageCallback((assignmentId, generation, usage) => {
         if (this.stopped) return
         try {
@@ -156,7 +125,7 @@ export class AssignmentSupervisor {
     return this.nativeRequests.has(attentionId)
   }
 
-  resolveNativeRequest(attentionId: string, decision: CodexApprovalBridgeDecision): boolean {
+  resolveNativeRequest(attentionId: string, decision: NativeAttentionBridgeDecision): boolean {
     const respond = this.nativeRequests.get(attentionId)
     if (!respond) return false
     respond(decision)
@@ -174,14 +143,14 @@ export class AssignmentSupervisor {
     }
   }
 
-  requestNativeAttention(request: CodexApprovalBridgeRequest): Promise<CodexApprovalBridgeDecision> {
+  requestNativeAttention(request: NativeAttentionBridgeRequest): Promise<NativeAttentionBridgeDecision> {
     const { ticketId, signal } = request
     const prior = this.attentionQueues.get(ticketId)
     let releaseQueue!: () => void
     const current = new Promise<void>(resolve => { releaseQueue = resolve })
     const chained = (prior ?? Promise.resolve()).then(() => current)
     this.attentionQueues.set(ticketId, chained)
-    const run = async (): Promise<CodexApprovalBridgeDecision> => {
+    const run = async (): Promise<NativeAttentionBridgeDecision> => {
       if (prior) {
         await new Promise<void>(resolve => {
           const onAbort = () => resolve()
@@ -204,23 +173,29 @@ export class AssignmentSupervisor {
     return run()
   }
 
-  private requestNativeAttentionSerial(request: CodexApprovalBridgeRequest): Promise<CodexApprovalBridgeDecision> {
-    const { ticketId, assignmentId, generation, threadId, turnId, kind, prompt, options, signal } = request
+  private requestNativeAttentionSerial(request: NativeAttentionBridgeRequest): Promise<NativeAttentionBridgeDecision> {
+    const { ticketId, assignmentId, generation, kind, prompt, options, signal } = request
     const handle = this.domain.store.getWorkerHandle(assignmentId)
+    const effectiveThreadId = request.threadId !== undefined ? request.threadId : (handle?.hostSessionId ?? '')
+    const effectiveTurnId = request.turnId !== undefined ? request.turnId : (handle?.hostTurnId ?? '')
     if (
       this.stopped || signal?.aborted || !handle || handle.ticketId !== ticketId
-      || handle.hostSessionId !== threadId || handle.generation !== generation
-      || (handle.hostTurnId && turnId && handle.hostTurnId !== turnId)
+      || handle.hostSessionId !== effectiveThreadId || handle.generation !== generation
+      || (handle.hostTurnId && effectiveTurnId && handle.hostTurnId !== effectiveTurnId)
       || this.domain.store.getPendingAttentionForTicket(ticketId)
     ) {
       return Promise.resolve({ allow: false })
     }
     const record = this.domain.store.atomic(() => {
       const item = this.domain.raiseAttention({ id: ticketId, assignmentId, generation, kind, prompt, options })
-      this.domain.store.saveDoc('native_request', item.id, { threadId, turnId, requestId: request.requestId })
+      this.domain.store.saveDoc('native_request', item.id, {
+        threadId: effectiveThreadId,
+        turnId: effectiveTurnId,
+        requestId: request.requestId ?? `${assignmentId}:${generation}`,
+      })
       return item
     })
-    const response = new Promise<CodexApprovalBridgeDecision>(resolve => {
+    const response = new Promise<NativeAttentionBridgeDecision>(resolve => {
       const expire = () => {
         if (!this.nativeRequests.has(record.id)) return
         this.nativeRequests.delete(record.id)
@@ -379,27 +354,6 @@ export class AssignmentSupervisor {
     this.onDrainOutbox()
     this.onNotifyChange('ticket.controlled', { ticket: afterRateLimit })
     if (afterRateLimit) this.onNotifyTerminalDesktop(afterRateLimit)
-  }
-
-  private async handleAdapterAsyncError(adapter: HostWorkerAdapter, info: AgyCliAsyncError): Promise<void> {
-    if (this.stopped) return
-    if (info.isRateLimit429 === true) {
-      await this.finishObservedRateLimit(adapter, info)
-      return
-    }
-    if (!this.matchesAsyncIdentity(adapter, info)) return
-    const updated = this.domain.observeWorkerEvent({
-      ticketId: info.ticketId,
-      assignmentId: info.assignmentId,
-      generation: info.generation,
-      kind: 'error',
-      message: info.message,
-    })
-    if (updated) {
-      this.onDrainOutbox()
-      this.onNotifyChange('ticket.controlled', { ticket: updated })
-      this.onNotifyTerminalDesktop(updated)
-    }
   }
 
   private assignmentKey(assignmentId: string, generation: number): string {
@@ -804,7 +758,7 @@ export class AssignmentSupervisor {
       ])
     }
     for (const adapter of Object.values(this.adapters)) {
-      if (adapter instanceof AgyCliAdapter) adapter.close()
+      if (adapter?.adapter === 'agy-cli') adapter.close?.()
     }
     this.workerTokens.clear()
     this.assignmentTokenIndex.clear()

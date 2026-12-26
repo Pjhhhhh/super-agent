@@ -556,6 +556,18 @@ export interface WorkerAsyncEvent {
   readonly errorCategory?: CodexErrorCategory
 }
 
+export interface NativeAttentionBridgeRequest {
+  readonly method?: string; readonly requestId?: string | number; readonly ticketId: string
+  readonly assignmentId: string; readonly generation: number; readonly threadId?: string
+  readonly turnId?: string; readonly itemId?: string; readonly rawParams?: Record<string, unknown>
+  readonly kind: AttentionKind; readonly prompt: string; readonly options?: readonly string[]; readonly signal?: AbortSignal
+}
+
+export interface NativeAttentionBridgeDecision {
+  readonly allow: boolean; readonly scope?: 'once' | 'session' | 'turn'
+  readonly reply?: string; readonly answers?: Readonly<Record<string, readonly string[]>>
+}
+
 export interface HostWorkerAdapter {
   readonly adapter: AdapterKind
   readonly capabilities?: ExecutorCapabilities
@@ -565,35 +577,22 @@ export interface HostWorkerAdapter {
   probeQuiescenceOnce?(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState>
   tryRecoverPrematureIdle?(handle: WorkerHandle): { readonly recovered: boolean; readonly reason: string }
   confirmQuiescence(handle: WorkerHandle, options?: QuiescenceProbeOptions): Promise<QuiescenceState>
-  checkInputInHistory?(
-    handle: WorkerHandle,
-    input: WorkerInput,
-  ): Promise<'found' | 'missing' | 'unknown'> | 'found' | 'missing' | 'unknown'
-  collectMissedResult?(
-    handle: WorkerHandle,
-    context: {
-      readonly ticketId: string
-      readonly accessMode: AccessMode
-      readonly gitDeliveryMode: GitDeliveryMode
-      readonly workspaceDir: string
-    },
-  ): Promise<MissedResultCandidate | null> | MissedResultCandidate | null
+  checkInputInHistory?(handle: WorkerHandle, input: WorkerInput): Promise<'found' | 'missing' | 'unknown'> | 'found' | 'missing' | 'unknown'
+  collectMissedResult?(handle: WorkerHandle, context: { readonly ticketId: string; readonly accessMode: AccessMode; readonly gitDeliveryMode: GitDeliveryMode; readonly workspaceDir: string }): Promise<MissedResultCandidate | null> | MissedResultCandidate | null
   resumeSession?(handle: WorkerHandle): Promise<{ readonly resumed: boolean; readonly reason?: string }>
   verifyRuntimeModelEvidence?(handle: WorkerHandle): {
-    readonly ok: boolean
-    readonly mismatch: boolean
-    readonly unconfirmed: boolean
-    readonly confirmedModel: string | null
-    readonly confirmedReasoningEffort?: ReasoningEffort | null
-    readonly reasoningConfirmed?: boolean
-    readonly reasoningMismatch?: boolean
-    readonly evidenceSource: ModelEvidenceSource | null
-    readonly evidenceAt: string | null
-    readonly runtimeVerified?: boolean
-    readonly orchestratorProof?: OrchestratorModelProof | null
-    readonly reason?: string
+    readonly ok: boolean; readonly mismatch: boolean; readonly unconfirmed: boolean
+    readonly confirmedModel: string | null; readonly confirmedReasoningEffort?: ReasoningEffort | null
+    readonly reasoningConfirmed?: boolean; readonly reasoningMismatch?: boolean
+    readonly evidenceSource: ModelEvidenceSource | null; readonly evidenceAt: string | null
+    readonly runtimeVerified?: boolean; readonly orchestratorProof?: OrchestratorModelProof | null; readonly reason?: string
   }
+  hasExplicitAttentionBridge?(): boolean
+  setNativeAttentionBridge?(bridge: (request: NativeAttentionBridgeRequest) => Promise<NativeAttentionBridgeDecision>): void
+  hasExplicitTokenUsageCallback?(): boolean
+  setTokenUsageCallback?(cb: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void): void
   setAsyncEventCallback?(cb: (event: WorkerAsyncEvent) => void): void
+  close?(): Promise<void> | void
 }
 
 export type DeliveryStage = 'working' | 'verified' | 'pending_delivery' | 'delivered' | 'needs_reconcile'

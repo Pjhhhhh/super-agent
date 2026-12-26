@@ -1,32 +1,35 @@
-import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, realpathSync, unlinkSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { join, posix } from 'node:path'
-import WebSocket from 'ws'
-import { discoverConfiguredMcpServers } from './adapters/codex-app-server.ts'
-import { isProcessGroupAlive } from './adapters/process-group.ts'
 import {
-  buildCodexSensitiveFilesystemMap,
+  AgyRouterHostDriver,
+  asRecord,
+  buildSanitizedRouterEnv,
+  firstNonEmptyString,
+  RESIDENT_ROUTER_TOKEN_HEADER,
+  sleep,
+  type RouterHostDriver,
+  type RouterHostModelStatus,
+  type RouterHostTurnContext,
+  type RouterHostTurnOutput,
+} from './adapters/agy-router-driver.ts'
+import { CodexRouterHostDriver } from './adapters/codex-router-driver.ts'
+import {
   classifyApprovalOptionIntent,
   isRouterPermissionAllowed,
-  RESIDENT_ROUTER_MCP_NAME,
 } from './workspace-guard.ts'
-
 import { resolveFastControlTarget } from './receipt-format.ts'
-export { isRouterPermissionAllowed }
-import { readAgyTranscriptModelEvidence, snapshotAgyTranscriptBoundary } from './adapters/agy-transcript.ts'
-import { readCodexRolloutModelEvidence, snapshotCodexRolloutBoundary } from './adapters/codex-transcript.ts'
-import {
-  extractModelConfigFromOptions,
-  extractModelConfigFromUpdate,
-  parseEffortValue,
-  type AgyObservedModelConfig,
-} from './model-evidence.ts'
-import {
-  applyAgySessionModel,
-  evaluateAgyRuntimeEvidence,
-  evaluateCodexRuntimeEvidence,
-} from './model-proof.ts'
+
+export {
+  AgyRouterHostDriver,
+  buildSanitizedRouterEnv,
+  CodexRouterHostDriver,
+  isRouterPermissionAllowed,
+  RESIDENT_ROUTER_TOKEN_HEADER,
+  type RouterHostDriver,
+  type RouterHostTurnContext,
+  type RouterHostTurnOutput,
+}
 import {
   aggregateTokenUsage,
   DEFAULT_AGY_ROUTER_MODEL,
@@ -38,7 +41,6 @@ import {
   type ChannelContext,
   type ControlAction,
   type ExecutionPoolKey,
-  type ModelEvidenceSource,
   type PoolKey,
   type RoleModel,
   type TokenUsageSummary,
@@ -46,7 +48,7 @@ import {
 import type { Domain } from './domain.ts'
 import { IndependentWatchdog } from './independent-watchdog.ts'
 import type { HeartbeatOutboxItem } from './outbox-relay.ts'
-import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from './paths.ts'
+import type { SuperAgentPaths } from './paths.ts'
 import { buildRouterContinuityLines, recordRouterTurnDigest } from './router-context-cache.ts'
 
 function buildLocalChannelRef(channel: ChannelContext, workspaceDir: string) {
@@ -61,7 +63,6 @@ function buildLocalChannelRef(channel: ChannelContext, workspaceDir: string) {
   }
 }
 
-export const RESIDENT_ROUTER_TOKEN_HEADER = 'x-super-agent-resident-router-token'
 export const DEFAULT_SOFT_TIMEOUT_MS = 13_500
 const DEFAULT_HARD_TIMEOUT_MS = 60_000
 const DEFAULT_STOP_GRACE_MS = 1_500
@@ -80,7 +81,6 @@ const WINDOW_MUTATING_TOOLS = new Set([
 ])
 const READ_ONLY_MEMORY_ACTIONS = new Set(['recall', 'history'])
 const WRITE_MEMORY_ACTIONS = new Set(['record', 'correct', 'revoke', 'propose', 'confirm', 'forget'])
-const COLD_BOOT_MODEL_CATALOG_PATTERN = /(?:Unknown model ID|plan model not specified|model catalog unavailable|loadCodeAssist|failed to get model config)/i
 
 export type TurnEnvelope =
   | {
@@ -96,28 +96,7 @@ export type TurnEnvelope =
       readonly workspace: string
     }
 
-export interface ResidentRouterModelStatus {
-  readonly requestedModel: string | null
-  readonly resolvedModelId?: string | null
-  readonly confirmedModel: string | null
-  readonly hostModelName?: string | null
-  readonly modelApplied?: boolean
-  readonly modelConfirmed: boolean
-  readonly modelMismatch: boolean
-  readonly modelUnconfirmed?: boolean
-  readonly modelEvidenceSource?: ModelEvidenceSource | null
-  readonly modelEvidenceAt?: string | null
-  readonly acpVersion?: string | null
-  readonly modelEvidenceLogPath?: string | null
-  readonly runtimeModelConfirmed?: boolean
-  readonly runtimeConfirmedModel?: string | null
-  readonly requestedReasoningEffort: string | null
-  readonly confirmedReasoningEffort: string | null
-  readonly reasoningConfirmed: boolean
-  readonly reasoningMismatch: boolean
-  readonly reasoningEvidenceSource?: ModelEvidenceSource | null
-  readonly warning: string | null
-}
+export type ResidentRouterModelStatus = RouterHostModelStatus
 
 export interface AppliedRouterOp {
   readonly toolName: string
@@ -299,6 +278,7 @@ export interface ResidentRouterOptions {
   ) => void
   readonly agyBin?: string
   readonly codexBin?: string
+  readonly hostDrivers?: Partial<Record<ExecutionPoolKey, RouterHostDriver>>
 }
 
 interface QueuedTurnItem {
@@ -338,33 +318,17 @@ interface PersistedResidentRouterState {
 interface LiveRouterHostSlot {
   readonly host: ExecutionPoolKey
   readonly model: RoleModel
+  readonly driver: RouterHostDriver
   activeSessionToken: string | null
   activeSessionTokenHash: string | null
   currentSessionTokenUsage: TokenUsageSummary | null
-  agyTurnInFlight: boolean
   latestAgyTurnUsage: TokenUsageSummary | null
   sessionTurnCount: number
   sessionCachedTokens: number
   rotationCount: number
   hostSessionId: string | null
   modelStatus: ResidentRouterModelStatus | null
-  liveChild: ChildProcess | null
-  livePgid: number | null
-  liveStderrTail: string
-  liveNextRpcId: number
-  readonly livePending: Map<number, PendingRpcCall>
-  liveBuffer: string
-  liveReplyText: string
-  liveAgyTurnError: string | null
-  liveAgyModelsObj: Record<string, unknown>
-  expectedModelName: string | null
-  observedModelConfig: AgyObservedModelConfig | null
-  configEvidenceSource: ModelEvidenceSource | null
   lastClientSessionId: string | null
-  liveWs: WebSocket | null
-  liveCodexSocketPath: string | null
-  liveCodexTurnResolve: ((text: string) => void) | null
-  liveCodexTurnReject: ((err: Error) => void) | null
 }
 
 interface FastPathMatch {
@@ -372,25 +336,6 @@ interface FastPathMatch {
   readonly reply: string
   readonly ticketId?: string
   readonly attentionId?: string
-}
-
-interface PendingRpcCall {
-  readonly resolve: (value: unknown) => void
-  readonly reject: (error: Error) => void
-  readonly timer: ReturnType<typeof setTimeout>
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {}
-}
-
-function firstNonEmptyString(...candidates: readonly unknown[]): string {
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
-  }
-  return ''
 }
 
 function sha256Hex(value: string): string {
@@ -462,29 +407,6 @@ function parsePositiveIntEnv(name: string): number | undefined {
   return Math.trunc(raw)
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
-
-export function buildSanitizedRouterEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of Object.keys(env)) {
-    if (key.startsWith('ANTIGRAVITY_')) {
-      delete env[key]
-    } else if (key.startsWith('CODEX_') && key !== 'CODEX_HOME' && key !== 'CODEX_API_KEY') {
-      delete env[key]
-    }
-  }
-  delete env.SA_WRAPPER_CLIENT_SESSION_ID
-  delete env.SA_SURFACE
-  env.SA_RESIDENT_ROUTER_SELF = '1'
-  return env
-}
-
-function isColdBootModelCatalogError(msg: string): boolean {
-  return COLD_BOOT_MODEL_CATALOG_PATTERN.test(msg)
-}
-
 function extractUsageCandidate(payload: unknown): unknown {
   const rec = asRecord(payload)
   if (rec.tokenUsage) return rec.tokenUsage
@@ -500,28 +422,6 @@ function extractUsageCandidate(payload: unknown): unknown {
     return update
   }
   return null
-}
-
-function selectAgyPermissionOutcome(rawOptions: unknown, allow: boolean): Record<string, unknown> {
-  const options = Array.isArray(rawOptions)
-    ? rawOptions
-        .map(item => {
-          const obj = asRecord(item)
-          const optionId = firstNonEmptyString(obj.optionId)
-          return optionId ? { optionId, kind: firstNonEmptyString(obj.kind).toLowerCase() } : null
-        })
-        .filter((x): x is { optionId: string; kind: string } => x !== null)
-    : []
-  if (allow) {
-    const chosen = options.find(opt => opt.kind === 'allow_once') ?? options.find(opt => opt.kind.includes('allow'))
-    return chosen ? { outcome: { outcome: 'selected', optionId: chosen.optionId } } : { outcome: { outcome: 'cancelled' } }
-  }
-  const rejected = options.find(opt => opt.kind.includes('reject') || opt.kind.includes('deny'))
-  return rejected ? { outcome: { outcome: 'selected', optionId: rejected.optionId } } : { outcome: { outcome: 'cancelled' } }
-}
-
-function formatTomlKeySegment(value: string): string {
-  return /^[A-Za-z0-9_-]+$/.test(value) ? value : JSON.stringify(value)
 }
 
 export function turnEnvelopeKey(envelope: TurnEnvelope): string {
@@ -742,18 +642,18 @@ export class ResidentRouter {
     this.routerHost = options.routerHost ?? 'agy-cli'
     const agyModel = resolveDefaultRouterModel('agy-cli', options.routerModels?.['agy-cli'] ?? (this.routerHost === 'agy-cli' ? options.routerModel : undefined))
     const codexModel = resolveDefaultRouterModel('codex-cli', options.routerModels?.['codex-cli'] ?? (this.routerHost === 'codex-cli' ? options.routerModel : undefined))
-    this.hostSlots = {
-      'agy-cli': this.createHostSlot('agy-cli', agyModel),
-      'codex-cli': this.createHostSlot('codex-cli', codexModel),
-    }
-    this.routerModel = this.hostSlots[this.routerHost].model
-    this.lastActiveHost = this.routerHost
     this.softTimeoutMs = options.softTimeoutMs ?? parseSoftTimeoutEnv() ?? DEFAULT_SOFT_TIMEOUT_MS
     this.hardTimeoutMs = options.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS
     this.stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS
     this.maxSessionTurns = options.maxSessionTurns ?? parsePositiveIntEnv('SA_ROUTER_MAX_SESSION_TURNS') ?? DEFAULT_MAX_SESSION_TURNS
     this.maxSessionCachedTokens = options.maxSessionCachedTokens ?? parsePositiveIntEnv('SA_ROUTER_MAX_SESSION_CACHED_TOKENS') ?? DEFAULT_MAX_SESSION_CACHED_TOKENS
     this.routerEmptyCwd = join(options.paths.homeDir, 'router-empty-cwd')
+    this.hostSlots = {
+      'agy-cli': this.createHostSlot('agy-cli', agyModel),
+      'codex-cli': this.createHostSlot('codex-cli', codexModel),
+    }
+    this.routerModel = this.hostSlots[this.routerHost].model
+    this.lastActiveHost = this.routerHost
     this.routerToken = randomBytes(24).toString('hex')
     this.routerTokenHash = sha256Hex(this.routerToken)
     const persisted = options.domain.store.getDoc<PersistedResidentRouterState>('resident_router_state', 'self')
@@ -790,36 +690,26 @@ export class ResidentRouter {
   }
 
   private createHostSlot(host: ExecutionPoolKey, model: RoleModel): LiveRouterHostSlot {
+    const customDriver = this.options.hostDrivers?.[host]
+    const driver: RouterHostDriver = customDriver ?? (
+      host === 'codex-cli'
+        ? new CodexRouterHostDriver({ paths: this.options.paths, codexBin: this.options.codexBin, stopGraceMs: this.stopGraceMs, isClosed: () => this.closed })
+        : new AgyRouterHostDriver({ paths: this.options.paths, agyBin: this.options.agyBin, stopGraceMs: this.stopGraceMs, isClosed: () => this.closed })
+    )
     return {
       host,
       model,
+      driver,
       activeSessionToken: null,
       activeSessionTokenHash: null,
       currentSessionTokenUsage: null,
-      agyTurnInFlight: false,
       latestAgyTurnUsage: null,
       sessionTurnCount: 0,
       sessionCachedTokens: 0,
       rotationCount: 0,
       hostSessionId: null,
       modelStatus: null,
-      liveChild: null,
-      livePgid: null,
-      liveStderrTail: '',
-      liveNextRpcId: 1,
-      livePending: new Map(),
-      liveBuffer: '',
-      liveReplyText: '',
-      liveAgyTurnError: null,
-      liveAgyModelsObj: {},
-      expectedModelName: null,
-      observedModelConfig: null,
-      configEvidenceSource: null,
       lastClientSessionId: null,
-      liveWs: null,
-      liveCodexSocketPath: null,
-      liveCodexTurnResolve: null,
-      liveCodexTurnReject: null,
     }
   }
 
@@ -989,7 +879,7 @@ export class ResidentRouter {
     }
   }
 
-  private recordUsageFromPayload(slot: LiveRouterHostSlot, payload: unknown, source: 'agy-cli' | 'codex-app-server'): void {
+  private recordUsageFromPayload(slot: LiveRouterHostSlot, payload: unknown, source: 'agy-cli' | 'codex-app-server', inFlight: boolean): void {
     const candidate = extractUsageCandidate(payload)
     if (!candidate) return
     const parsed = parseTokenUsage(candidate, source)
@@ -1006,7 +896,7 @@ export class ResidentRouter {
       this.persistState()
       return
     }
-    if (slot.agyTurnInFlight) {
+    if (inFlight) {
       slot.latestAgyTurnUsage = parsed
       return
     }
@@ -1852,879 +1742,96 @@ export class ResidentRouter {
     }, true)
   }
 
-  private rejectAllPending(slot: LiveRouterHostSlot, reason: string): void {
-    for (const pending of slot.livePending.values()) {
-      clearTimeout(pending.timer)
-      pending.reject(new Error(reason))
-    }
-    slot.livePending.clear()
-    if (slot.liveCodexTurnReject) {
-      const rejectTurn = slot.liveCodexTurnReject
-      slot.liveCodexTurnResolve = null
-      slot.liveCodexTurnReject = null
-      rejectTurn(new Error(reason))
-    }
-  }
-
-  private sendLiveJsonRpcMessage(slot: LiveRouterHostSlot, payload: Record<string, unknown>): void {
-    const serialized = `${JSON.stringify(payload)}\n`
-    if (slot.liveWs && slot.liveWs.readyState === WebSocket.OPEN) {
-      slot.liveWs.send(JSON.stringify(payload))
-      return
-    }
-    const stdin = slot.liveChild?.stdin
-    if (!stdin || stdin.destroyed || stdin.writableEnded) {
-      throw new Error('常驻 Router 标准输入已关闭')
-    }
-    stdin.write(serialized)
-  }
-
-  private sendLiveRpc(slot: LiveRouterHostSlot, method: string, params: Record<string, unknown>, timeoutMs = 20_000): Promise<unknown> {
-    if (slot.host === 'agy-cli') {
-      const stdin = slot.liveChild?.stdin
-      if (!slot.liveChild || !stdin || stdin.destroyed || stdin.writableEnded) {
-        return Promise.reject(new Error('常驻 Router 宿主进程未运行或输入流已关闭'))
-      }
-    } else if (!slot.liveWs || slot.liveWs.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error('Codex 常驻 Router 连接未就绪'))
-    }
-    const id = slot.liveNextRpcId++
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        slot.livePending.delete(id)
-        reject(new Error(`常驻 Router RPC 超时: ${method}`))
-      }, timeoutMs)
-      timer.unref?.()
-      slot.livePending.set(id, { resolve, reject, timer })
-      try {
-        this.sendLiveJsonRpcMessage(slot, { jsonrpc: '2.0', id, method, params })
-      } catch (error) {
-        clearTimeout(timer)
-        slot.livePending.delete(id)
-        reject(error instanceof Error ? error : new Error(String(error)))
-      }
-    })
-  }
-
-  private handleIncomingProtocolMessage(slot: LiveRouterHostSlot, msg: Record<string, unknown>): void {
-    const hasMethod = typeof msg.method === 'string' && msg.method.length > 0
-    const hasId = msg.id !== undefined
-    if (!hasMethod && typeof msg.id === 'number' && slot.livePending.has(msg.id)) {
-      const pending = slot.livePending.get(msg.id)!
-      slot.livePending.delete(msg.id)
-      clearTimeout(pending.timer)
-      if (msg.error !== undefined) {
-        const errMsg = firstNonEmptyString(asRecord(msg.error).message, JSON.stringify(msg.error))
-        pending.reject(new Error(errMsg || 'RPC error'))
-      } else {
-        pending.resolve(msg.result)
-      }
-      return
-    }
-    if (hasMethod && !hasId) {
-      const params = asRecord(msg.params)
-      if (msg.method === 'session/update') {
-        this.recordUsageFromPayload(slot, params, 'agy-cli')
-        const update = asRecord(params.update)
-        const observedCfg = extractModelConfigFromUpdate(update)
-        if (observedCfg) {
-          slot.observedModelConfig = observedCfg
-        }
-        if (update.sessionUpdate === 'agent_message_chunk') {
-          const text = asRecord(update.content).text
-          if (typeof text === 'string') slot.liveReplyText += text
-        } else if (update.sessionUpdate === 'error') {
-          const errObj = asRecord(update.error ?? update)
-          slot.liveAgyTurnError = firstNonEmptyString(
-            errObj.message,
-            typeof update.error === 'string' ? update.error : '',
-            update.message,
-            JSON.stringify(update),
-          )
-        }
-      } else if (msg.method === 'session/error' || msg.method === 'error') {
-        const errObj = asRecord(params.error ?? params)
-        slot.liveAgyTurnError = firstNonEmptyString(
-          errObj.message,
-          typeof params.error === 'string' ? params.error : '',
-          params.message,
-          JSON.stringify(params),
-        )
-      } else if (msg.method === 'thread/tokenUsage/updated') {
-        this.recordUsageFromPayload(slot, params, 'codex-app-server')
-      } else if (msg.method === 'item/agentMessage/delta') {
-        if (typeof params.delta === 'string') slot.liveReplyText += params.delta
-      } else if (msg.method === 'item/completed') {
-        const item = asRecord(params.item)
-        if (item.type === 'agentMessage' && typeof item.text === 'string' && !slot.liveReplyText) {
-          slot.liveReplyText = item.text
-        }
-      } else if (msg.method === 'turn/completed') {
-        const turn = asRecord(params.turn)
-        const turnStatus = firstNonEmptyString(turn.status).toLowerCase()
-        const turnError = turn.error
-        const resolveTurn = slot.liveCodexTurnResolve
-        const rejectTurn = slot.liveCodexTurnReject
-        slot.liveCodexTurnResolve = null
-        slot.liveCodexTurnReject = null
-        if (turnStatus === 'failed' || turnStatus === 'interrupted' || (turnError !== undefined && turnError !== null)) {
-          const detail = firstNonEmptyString(
-            asRecord(turnError).message,
-            typeof turnError === 'string' ? turnError : '',
-            turnStatus || 'failed',
-          )
-          rejectTurn?.(new Error(`Codex 常驻 Router 回合失败: ${detail}`))
-        } else {
-          resolveTurn?.(slot.liveReplyText.trim())
-        }
-      }
-      return
-    }
-    if (hasMethod && hasId) {
-      const rpcId = typeof msg.id === 'string' || typeof msg.id === 'number' || msg.id === null ? msg.id : null
-      const params = asRecord(msg.params)
-      if (msg.method === 'session/request_permission') {
-        const allow = isRouterPermissionAllowed(params, this.options.paths.homeDir)
-        try {
-          this.sendLiveJsonRpcMessage(slot, {
-            jsonrpc: '2.0',
-            id: rpcId,
-            result: selectAgyPermissionOutcome(params.options, allow),
-          })
-        } catch {}
-        return
-      }
-      if (String(msg.method).includes('requestApproval')) {
-        try {
-          this.sendLiveJsonRpcMessage(slot, {
-            jsonrpc: '2.0',
-            id: rpcId,
-            result: { decision: 'decline' },
-          })
-        } catch {}
-        return
-      }
-      try {
-        this.sendLiveJsonRpcMessage(slot, {
-          jsonrpc: '2.0',
-          id: rpcId,
-          error: { code: -32601, message: `常驻 Router 不支持客户端方法: ${String(msg.method)}` },
-        })
-      } catch {}
-    }
-  }
-
-  private handleLiveStdoutChunk(slot: LiveRouterHostSlot, chunk: string): void {
-    slot.liveBuffer += chunk
-    let nl = slot.liveBuffer.indexOf('\n')
-    while (nl !== -1) {
-      const raw = slot.liveBuffer.slice(0, nl).trim()
-      slot.liveBuffer = slot.liveBuffer.slice(nl + 1)
-      nl = slot.liveBuffer.indexOf('\n')
-      if (!raw) continue
-      try {
-        this.handleIncomingProtocolMessage(slot, JSON.parse(raw) as Record<string, unknown>)
-      } catch {}
-    }
-  }
-
-  private resolveAgyLogDirCandidates(): string[] {
-    const isolatedLog = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'log')
-    return [isolatedLog]
-  }
-
-  private async applyAgyRouterModel(
-    slot: LiveRouterHostSlot,
-    sessionId: string,
-    currentModelId: string | null,
-    modelsObj: Record<string, unknown> = {},
-  ): Promise<ResidentRouterModelStatus & { readonly explicitModelMismatch: boolean }> {
-    const applied = await applyAgySessionModel({
-      sessionId,
-      roleModel: slot.model,
-      currentModelId,
-      modelsObj,
-      logDirCandidates: this.resolveAgyLogDirCandidates(),
-      pid: slot.liveChild?.pid ?? null,
-      rethrow429: false,
-      port: {
-        sendRpc: (method, params) => this.sendLiveRpc(slot, method, params),
-        getObservedConfig: () => slot.observedModelConfig,
-        resetObservedConfig: () => { slot.observedModelConfig = null },
-      },
-    })
-    slot.expectedModelName = applied.expectedModelName
-    return {
-      requestedModel: applied.requestedModel,
-      resolvedModelId: applied.resolvedModelId,
-      confirmedModel: applied.confirmedModel,
-      hostModelName: applied.hostModelName,
-      modelApplied: applied.modelApplied,
-      modelConfirmed: applied.modelConfirmed,
-      modelMismatch: applied.modelMismatch,
-      modelUnconfirmed: applied.modelUnconfirmed,
-      explicitModelMismatch: applied.explicitModelMismatch,
-      modelEvidenceSource: applied.modelEvidenceSource,
-      modelEvidenceAt: applied.modelEvidenceAt,
-      acpVersion: applied.acpVersion,
-      modelEvidenceLogPath: applied.modelEvidenceLogPath,
-      requestedReasoningEffort: applied.requestedReasoningEffort,
-      confirmedReasoningEffort: applied.confirmedReasoningEffort,
-      reasoningConfirmed: applied.reasoningConfirmed,
-      reasoningMismatch: applied.reasoningMismatch,
-      reasoningEvidenceSource: applied.reasoningEvidenceSource,
-      warning: applied.warning,
-    }
-  }
-
-  private attachChildLifecycle(slot: LiveRouterHostSlot, child: ChildProcess, label: string): void {
-    slot.liveChild = child
-    slot.livePgid = child.pid ?? null
-    slot.liveStderrTail = ''
-    child.stderr?.setEncoding('utf8')
-    child.stderr?.on('data', chunk => {
-      slot.liveStderrTail = `${slot.liveStderrTail}${String(chunk)}`.slice(-4096)
-    })
-    child.stdin?.on('error', () => {})
-    child.once('error', error => {
-      if (slot.liveChild === child) {
-        this.archiveCurrentSessionUsage(slot)
-        slot.liveChild = null
-        slot.livePgid = null
-        slot.hostSessionId = null
-        slot.liveAgyModelsObj = {}
-        this.persistState()
-      }
-      this.rejectAllPending(slot, `${label} 启动失败: ${error.message}`)
-    })
-    child.once('exit', (code, signal) => {
-      if (slot.liveChild === child) {
-        this.archiveCurrentSessionUsage(slot)
-        slot.liveChild = null
-        slot.livePgid = null
-        slot.hostSessionId = null
-        slot.liveAgyModelsObj = {}
-        this.persistState()
-      }
-      this.rejectAllPending(slot, `${label} 已退出 (code=${String(code)}, signal=${String(signal)})${slot.liveStderrTail ? `: ${slot.liveStderrTail.trim()}` : ''}`)
-    })
-  }
-
-  private buildCodexRouterPermissions(): Record<string, 'none' | 'read' | 'write'> {
-    return {
-      '/': 'read',
-      ...buildCodexSensitiveFilesystemMap({
-        homeDir: this.options.paths.homeDir,
-        authTokenPath: this.options.paths.authTokenPath,
-        adminTokenPath: this.options.paths.adminTokenPath,
-        allowReadLogDirs: false,
-      }),
-    }
-  }
-
   private shouldRotateSession(slot: LiveRouterHostSlot): boolean {
     return slot.sessionTurnCount >= this.maxSessionTurns
       || slot.sessionCachedTokens >= this.maxSessionCachedTokens
   }
 
-  private async ensureLiveAgySession(slot: LiveRouterHostSlot, mcpUrl: string): Promise<string> {
-    if (this.closed) throw new Error('ResidentRouter 已关闭')
-    if (slot.liveChild && slot.liveChild.exitCode === null && !slot.liveChild.killed && slot.hostSessionId) {
-      if (this.shouldRotateSession(slot)) {
-        await this.terminateLiveProcess(slot)
-        slot.sessionTurnCount = 0
-        slot.sessionCachedTokens = 0
-        slot.rotationCount += 1
-        this.persistState()
-      } else {
-        if (Boolean(slot.model.model?.trim()) && !slot.modelStatus?.modelConfirmed) {
-          const applied = await this.applyAgyRouterModel(
-            slot,
-            slot.hostSessionId,
-            slot.modelStatus?.confirmedModel ?? null,
-            slot.liveAgyModelsObj,
-          )
-          const { explicitModelMismatch, ...status } = applied
-          slot.modelStatus = status
-          if (this.closed) throw new Error('ResidentRouter 已关闭')
-          this.persistState()
-          if (explicitModelMismatch) {
-            await this.terminateLiveProcess(slot)
-            throw new Error(status.warning || `AGY Router 模型不匹配: ${status.confirmedModel}`)
-          }
-          if (!status.modelConfirmed) {
-            await this.terminateLiveProcess(slot)
-            throw new Error(status.warning || `model_unconfirmed: 无法证明实际模型（请求 ${status.requestedModel}）`)
-          }
-        }
-        return slot.hostSessionId
-      }
-    }
-    const maxAttempts = 3
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      if (this.closed) throw new Error('ResidentRouter 已关闭')
-      if (slot.liveChild || slot.liveWs || slot.liveCodexSocketPath) {
-        await this.terminateLiveProcess(slot)
-      }
-      if (this.closed) throw new Error('ResidentRouter 已关闭')
-      this.archiveCurrentSessionUsage(slot)
-      const emptyCwd = this.ensureEmptyCwd()
-      const isolatedGeminiDir = ensureIsolatedAgyGeminiDir(this.options.paths.homeDir)
-      const agyBin = this.options.agyBin?.trim() || 'agy'
-      const child = spawn(agyBin, ['acp', '--stdio', '--gemini-dir', isolatedGeminiDir, '--app-data-dir', 'antigravity-cli'], {
-        cwd: emptyCwd,
-        detached: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: buildSanitizedRouterEnv(),
-      })
-      slot.liveBuffer = ''
-      const sessionToken = this.rotateSessionToken(slot)
-      this.attachChildLifecycle(slot, child, 'AGY 常驻 Router')
-      child.stdout?.setEncoding('utf8')
-      child.stdout?.on('data', chunk => this.handleLiveStdoutChunk(slot, String(chunk)))
-      try {
-        await this.sendLiveRpc(slot, 'initialize', {
-          protocolVersion: 1,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-        })
-        const created = asRecord(await this.sendLiveRpc(slot, 'session/new', {
-          cwd: emptyCwd,
-          mcpServers: [
-            {
-              name: RESIDENT_ROUTER_MCP_NAME,
-              type: 'http',
-              url: mcpUrl,
-              headers: [
-                { name: RESIDENT_ROUTER_TOKEN_HEADER, value: sessionToken },
-              ],
-            },
-          ],
-        }))
-        const sessionId = firstNonEmptyString(created.sessionId)
-        if (!sessionId) throw new Error('常驻 Router session/new 未返回 sessionId')
-        slot.hostSessionId = sessionId
-        const modelsObj = asRecord(created.models)
-        slot.liveAgyModelsObj = modelsObj
-        const currentModelId = firstNonEmptyString(modelsObj.currentModelId, created.currentModelId) || null
-        const applied = await this.applyAgyRouterModel(slot, sessionId, currentModelId, modelsObj)
-        const { explicitModelMismatch, ...status } = applied
-        slot.configEvidenceSource = status.modelEvidenceSource ?? null
-        slot.modelStatus = status
-        this.persistState()
-        if (
-          attempt < maxAttempts
-          && !this.closed
-          && Boolean(slot.model.model?.trim())
-          && !slot.modelStatus.modelApplied
-          && !slot.modelStatus.modelConfirmed
-          && isColdBootModelCatalogError(slot.modelStatus.warning ?? '')
-        ) {
-          await this.terminateLiveProcess(slot)
-          await sleep(500)
-          continue
-        }
-        if (explicitModelMismatch) {
-          throw new Error(status.warning || `AGY Router 模型不匹配: ${status.confirmedModel}`)
-        }
-        if (Boolean(slot.model.model?.trim()) && !status.modelConfirmed) {
-          throw new Error(status.warning || `model_unconfirmed: 无法证明实际模型（请求 ${status.requestedModel}）`)
-        }
-        return sessionId
-      } catch (error) {
-        await this.terminateLiveProcess(slot)
-        throw error
-      }
-    }
-    throw new Error('AGY 常驻 Router 冷启动失败')
-  }
-
-  private async ensureLiveCodexSession(slot: LiveRouterHostSlot, mcpUrl: string): Promise<string> {
-    if (
-      slot.liveChild
-      && slot.liveChild.exitCode === null
-      && !slot.liveChild.killed
-      && slot.liveWs?.readyState === WebSocket.OPEN
-      && slot.hostSessionId
-    ) {
-      if (this.shouldRotateSession(slot)) {
-        await this.terminateLiveProcess(slot)
-        slot.sessionTurnCount = 0
-        slot.sessionCachedTokens = 0
-        slot.rotationCount += 1
-        this.persistState()
-      } else {
-        return slot.hostSessionId
-      }
-    }
-    if (slot.liveChild || slot.liveWs || slot.liveCodexSocketPath) {
-      await this.terminateLiveProcess(slot)
-    }
-    this.archiveCurrentSessionUsage(slot)
-    const emptyCwd = this.ensureEmptyCwd()
-    const codexBin = this.options.codexBin?.trim() || 'codex'
-    const sockPath = join(this.options.paths.socketDir, `router-${randomUUID().slice(0, 8)}.sock`)
-    if (existsSync(sockPath)) {
-      try { unlinkSync(sockPath) } catch {}
-    }
-    slot.liveCodexSocketPath = sockPath
-    const sessionToken = this.rotateSessionToken(slot)
-    const disabledMcpNames = discoverConfiguredMcpServers(process.env.CODEX_HOME)
-      .filter(name => name !== RESIDENT_ROUTER_MCP_NAME)
-    const args = [
-      'app-server',
-      '--listen',
-      `unix://${sockPath}`,
-      '-c',
-      'features.plugins=false',
-      '-c',
-      'features.hooks=false',
-      '-c',
-      'project_doc_max_bytes=0',
-      '-c',
-      `mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.url=${JSON.stringify(mcpUrl)}`,
-      '-c',
-      `mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.http_headers.${formatTomlKeySegment(RESIDENT_ROUTER_TOKEN_HEADER)}=${JSON.stringify(sessionToken)}`,
-      '-c',
-      `mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.default_tools_approval_mode="approve"`,
-    ]
-    for (const serverName of disabledMcpNames) {
-      args.push('-c', `mcp_servers.${formatTomlKeySegment(serverName)}.enabled=false`)
-    }
-    const child = spawn(codexBin, args, {
-      cwd: emptyCwd,
-      detached: true,
-      stdio: ['ignore', 'ignore', 'pipe'],
-      env: buildSanitizedRouterEnv(),
-    })
-    this.attachChildLifecycle(slot, child, 'Codex 常驻 Router')
-    try {
-      const deadline = Date.now() + 10_000
-      while (Date.now() < deadline) {
-        if (!slot.liveChild) throw new Error(`Codex 常驻 Router 提前退出${slot.liveStderrTail ? `: ${slot.liveStderrTail.trim()}` : ''}`)
-        if (existsSync(sockPath)) break
-        await sleep(25)
-      }
-      if (!existsSync(sockPath)) {
-        throw new Error('Codex 常驻 Router Unix Socket 未就绪')
-      }
-      const ws = new WebSocket(`ws+unix://${sockPath}:/`)
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Codex 常驻 Router WebSocket 连接超时')), 5_000)
-        timer.unref?.()
-        ws.once('open', () => { clearTimeout(timer); resolve() })
-        ws.once('error', err => { clearTimeout(timer); reject(err) })
-      })
-      slot.liveWs = ws
-      ws.on('message', raw => {
-        try {
-          this.handleIncomingProtocolMessage(slot, JSON.parse(String(raw)) as Record<string, unknown>)
-        } catch {}
-      })
-      ws.on('error', err => {
-        if (slot.liveWs === ws) slot.liveWs = null
-        this.rejectAllPending(slot, `Codex 常驻 Router WebSocket 错误: ${err.message}`)
-        if (!this.closed) void this.terminateLiveProcess(slot)
-      })
-      ws.once('close', () => {
-        if (slot.liveWs === ws) slot.liveWs = null
-        this.rejectAllPending(slot, 'Codex 常驻 Router WebSocket 已关闭')
-        if (!this.closed) void this.terminateLiveProcess(slot)
-      })
-      await this.sendLiveRpc(slot, 'initialize', {
-        clientInfo: { name: 'super-agent-resident-router', title: 'Super Agent Resident Router', version: '0.1.0' },
-        capabilities: { experimentalApi: true, requestAttestation: false },
-      })
-      this.sendLiveJsonRpcMessage(slot, { jsonrpc: '2.0', method: 'initialized', params: {} })
-      const threadConfig: Record<string, unknown> = {
-        project_doc_max_bytes: 0,
-        [`mcp_servers.${formatTomlKeySegment(RESIDENT_ROUTER_MCP_NAME)}.default_tools_approval_mode`]: 'approve',
-        default_permissions: 'sa_router',
-        permissions: {
-          sa_router: {
-            filesystem: this.buildCodexRouterPermissions(),
-            network: { enabled: false },
-          },
-        },
-        ...(slot.model.reasoningEffort ? { model_reasoning_effort: slot.model.reasoningEffort } : {}),
-      }
-      for (const serverName of disabledMcpNames) {
-        threadConfig[`mcp_servers.${formatTomlKeySegment(serverName)}.enabled`] = false
-      }
-      const started = asRecord(await this.sendLiveRpc(slot, 'thread/start', {
-        cwd: emptyCwd,
-        sandbox: 'read-only',
-        approvalPolicy: 'never',
-        config: threadConfig,
-        ...(slot.model.model ? { model: slot.model.model } : {}),
-        ...(slot.model.provider ? { modelProvider: slot.model.provider } : {}),
-      }))
-      const threadId = firstNonEmptyString(asRecord(started.thread).id)
-      if (!threadId) throw new Error('Codex 常驻 Router thread/start 未返回 thread.id')
-      slot.hostSessionId = threadId
-      const confirmedModel = firstNonEmptyString(started.model, asRecord(started.thread).model) || null
-      const modelMismatch = Boolean(slot.model.model && confirmedModel && confirmedModel !== slot.model.model)
-      const confirmedEffort = parseEffortValue(firstNonEmptyString(started.effort, started.reasoningEffort, asRecord(started.thread).effort, asRecord(started.thread).reasoningEffort))
-      const reasoningMismatch = Boolean(slot.model.reasoningEffort && confirmedEffort && confirmedEffort !== slot.model.reasoningEffort)
-      slot.configEvidenceSource = confirmedModel ? 'codex_thread_start' : null
-      slot.modelStatus = {
-        requestedModel: slot.model.model ?? null,
-        resolvedModelId: slot.model.model ?? null,
-        confirmedModel,
-        modelApplied: !modelMismatch,
-        modelConfirmed: Boolean(slot.model.model && confirmedModel === slot.model.model),
-        modelMismatch,
-        modelUnconfirmed: Boolean(slot.model.model && !confirmedModel),
-        modelEvidenceSource: confirmedModel ? 'codex_thread_start' : null,
-        modelEvidenceAt: confirmedModel ? new Date().toISOString() : null,
-        requestedReasoningEffort: slot.model.reasoningEffort ?? null,
-        confirmedReasoningEffort: confirmedEffort,
-        reasoningConfirmed: !slot.model.reasoningEffort || confirmedEffort === slot.model.reasoningEffort,
-        reasoningMismatch,
-        reasoningEvidenceSource: confirmedEffort ? 'codex_thread_start' : null,
-        warning: modelMismatch
-          ? `Codex thread/start 返回模型 ${confirmedModel} 与请求 ${slot.model.model} 不一致`
-          : (reasoningMismatch ? `Codex thread/start 返回档位 ${confirmedEffort} 与请求 ${slot.model.reasoningEffort} 不一致` : null),
-      }
-      this.persistState()
-      if (modelMismatch) {
-        throw new Error(slot.modelStatus.warning || `Codex Router 模型不匹配: ${confirmedModel}`)
-      }
-      if (reasoningMismatch) {
-        throw new Error(slot.modelStatus.warning || `Codex Router 推理档位不匹配: ${confirmedEffort}`)
-      }
-      if (slot.model.model && confirmedModel === null) {
-        throw new Error(`model_unconfirmed: Codex thread/start 未返回模型标识（请求 ${slot.model.model}）`)
-      }
-      return threadId
-    } catch (error) {
-      await this.terminateLiveProcess(slot)
-      throw error
-    }
-  }
-
   private async executeWithHostSession(input: ResidentRouterHandlerInput, slot: LiveRouterHostSlot): Promise<ResidentRouterHandlerResult> {
+    if (slot.driver.isLive() && this.shouldRotateSession(slot)) {
+      await this.terminateLiveProcess(slot)
+      slot.rotationCount += 1
+      this.persistState()
+    }
     const previousClientSessionId = slot.lastClientSessionId
-    const continuityLines = buildRouterContinuityLines({ domain: this.options.domain, envelope: input.envelope, includeTurnDigest: slot.sessionTurnCount === 0 })
-    const prompt = buildResidentRouterPrompt({ envelope: input.envelope, items: input.items, snapshot: input.snapshot, routerHost: slot.host, previousClientSessionId, continuityLines })
+    const includeTurnDigest = !slot.driver.isLive() || slot.sessionTurnCount === 0
+    const continuityLines = buildRouterContinuityLines({
+      domain: this.options.domain,
+      envelope: input.envelope,
+      includeTurnDigest,
+    })
+    const prompt = buildResidentRouterPrompt({
+      envelope: input.envelope,
+      items: input.items,
+      snapshot: input.snapshot,
+      routerHost: slot.host,
+      previousClientSessionId,
+      continuityLines,
+    })
     if (input.envelope.kind === 'window') {
       slot.lastClientSessionId = input.envelope.clientSessionId
     }
-    if (slot.host === 'codex-cli') {
-      const threadId = await this.ensureLiveCodexSession(slot, input.mcpUrl)
-      slot.liveReplyText = ''
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const completion = new Promise<string>((resolve, reject) => {
-        timer = setTimeout(() => {
-          slot.liveCodexTurnResolve = null
-          slot.liveCodexTurnReject = null
-          reject(new Error('Codex 常驻 Router 回合超时'))
-        }, this.hardTimeoutMs)
-        timer.unref?.()
-        slot.liveCodexTurnResolve = text => {
-          if (timer) clearTimeout(timer)
-          resolve(text)
-        }
-        slot.liveCodexTurnReject = err => {
-          if (timer) clearTimeout(timer)
-          reject(err)
-        }
+    slot.latestAgyTurnUsage = null
+    try {
+      const result: RouterHostTurnOutput = await slot.driver.executeTurn({
+        mcpUrl: input.mcpUrl,
+        prompt,
+        model: slot.model,
+        hardTimeoutMs: this.hardTimeoutMs,
+        emptyCwd: this.ensureEmptyCwd(),
+        rotateSessionToken: () => this.rotateSessionToken(slot),
+        onSessionSpawned: (sessionId, modelStatus) => {
+          slot.hostSessionId = sessionId
+          slot.modelStatus = modelStatus
+          this.persistState()
+        },
+        onModelStatusChange: modelStatus => {
+          slot.modelStatus = modelStatus
+          this.persistState()
+        },
+        onUsagePayload: (payload, source, inFlight) => {
+          this.recordUsageFromPayload(slot, payload, source, inFlight)
+        },
+        onUnexpectedExit: () => {
+          this.archiveCurrentSessionUsage(slot)
+          this.invalidateSessionToken(slot)
+          slot.hostSessionId = null
+          slot.sessionTurnCount = 0
+          slot.sessionCachedTokens = 0
+          this.persistState()
+        },
       })
-      completion.catch(() => {})
-      try {
-        const turnStartedAt = new Date().toISOString()
-        const codexBoundary = snapshotCodexRolloutBoundary({
-          threadId,
-          codexHomeDir: process.env.CODEX_HOME,
-        })
-        const rawTurnStart = await this.sendLiveRpc(slot, 'turn/start', {
-          threadId,
-          input: [{ type: 'text', text: prompt, text_elements: [] }],
-          ...(slot.model.reasoningEffort ? { effort: slot.model.reasoningEffort } : {}),
-        }, this.hardTimeoutMs)
-        const turnResp = asRecord(rawTurnStart)
-        const turnObj = asRecord(turnResp.turn)
-        const turnId = firstNonEmptyString(turnObj.id, turnObj.turnId, turnResp.turnId) || null
-        const reqModelBefore = slot.model.model?.trim() || null
-        const reqEffortBefore = slot.model.reasoningEffort ?? null
-        const turnModel = firstNonEmptyString(turnObj.model, turnResp.model) || null
-        const turnEffort = parseEffortValue(firstNonEmptyString(turnObj.effort, turnResp.effort, turnObj.reasoningEffort, turnResp.reasoningEffort))
-        if (turnModel && reqModelBefore && turnModel !== reqModelBefore) {
-          throw new Error(`Codex turn/start 返回模型 ${turnModel} 与要求 ${reqModelBefore} 不一致`)
-        }
-        if (turnEffort && reqEffortBefore && turnEffort !== reqEffortBefore) {
-          throw new Error(`Codex turn/start 返回推理档位 ${turnEffort} 与要求 ${reqEffortBefore} 不一致`)
-        }
-        const text = await completion
-        const rolloutEv = readCodexRolloutModelEvidence({
-          threadId,
-          codexHomeDir: process.env.CODEX_HOME,
-          minTimestamp: turnStartedAt,
-          boundary: codexBoundary,
-          turnId,
-        })
-        const reqModel = slot.model.model?.trim() || null
-        const reqEffort = slot.model.reasoningEffort ?? null
-        const verdict = evaluateCodexRuntimeEvidence({
-          rollout: rolloutEv,
-          requestedModel: reqModel,
-          requestedReasoningEffort: reqEffort,
-          turnModel,
-          turnEffort,
-          priorConfirmedModel: slot.modelStatus?.confirmedModel ?? null,
-          priorConfirmedEffort: parseEffortValue(slot.modelStatus?.confirmedReasoningEffort),
-          priorModelMismatch: slot.modelStatus?.modelMismatch === true,
-          priorReasoningConfirmed: slot.modelStatus?.reasoningConfirmed,
-          priorReasoningMismatch: slot.modelStatus?.reasoningMismatch,
-          priorEvidenceSource: slot.modelStatus?.modelEvidenceSource ?? null,
-          priorEvidenceAt: slot.modelStatus?.modelEvidenceAt ?? null,
-        })
-        if (verdict.hasRuntimeRecords) {
-          slot.modelStatus = {
-            requestedModel: reqModel,
-            resolvedModelId: reqModel,
-            confirmedModel: verdict.confirmedModel,
-            modelApplied: !verdict.mismatch,
-            modelConfirmed: verdict.runtimeVerified,
-            modelMismatch: verdict.mismatch,
-            modelUnconfirmed: verdict.unconfirmed,
-            modelEvidenceSource: verdict.evidenceSource ?? 'codex_rollout',
-            modelEvidenceAt: verdict.evidenceAt,
-            runtimeModelConfirmed: verdict.runtimeVerified,
-            runtimeConfirmedModel: verdict.confirmedModel,
-            requestedReasoningEffort: reqEffort,
-            confirmedReasoningEffort: verdict.confirmedReasoningEffort ?? null,
-            reasoningConfirmed: verdict.reasoningConfirmed ?? !reqEffort,
-            reasoningMismatch: verdict.reasoningMismatch ?? false,
-            reasoningEvidenceSource: verdict.confirmedReasoningEffort ? 'codex_rollout' : null,
-            warning: verdict.ok ? null : (verdict.reason ?? 'Codex 实际推理模型或档位未确认'),
-          }
-          this.persistState()
-          if (!verdict.ok) {
-            throw new Error(slot.modelStatus.warning || 'Codex 实际推理模型或档位不匹配')
-          }
-        } else if (reqModel || reqEffort) {
-          const fallbackCfgSource = slot.configEvidenceSource
-            ?? (slot.modelStatus?.modelEvidenceSource === 'codex_rollout'
-              ? 'codex_thread_start'
-              : (slot.modelStatus?.modelEvidenceSource ?? null))
-          slot.modelStatus = {
-            ...(slot.modelStatus ?? {
-              requestedModel: reqModel,
-              resolvedModelId: reqModel,
-              confirmedModel: null,
-              modelApplied: false,
-              modelConfirmed: false,
-              modelMismatch: false,
-              requestedReasoningEffort: reqEffort,
-              confirmedReasoningEffort: null,
-              reasoningConfirmed: !reqEffort,
-              reasoningMismatch: false,
-              warning: null,
-            }),
-            modelUnconfirmed: true,
-            runtimeModelConfirmed: false,
-            runtimeConfirmedModel: null,
-            modelEvidenceSource: fallbackCfgSource,
-            modelEvidenceAt: null,
-            reasoningEvidenceSource: slot.modelStatus?.reasoningEvidenceSource === 'codex_rollout'
-              ? (slot.modelStatus?.confirmedReasoningEffort ? 'codex_thread_start' : null)
-              : (slot.modelStatus?.reasoningEvidenceSource ?? null),
-            warning: 'model_unconfirmed: 当前回合缺少实际推理记录，未沿用上轮运行时证明',
-          }
-          this.persistState()
-        }
-        slot.sessionTurnCount += 1
+      slot.hostSessionId = result.hostSessionId
+      slot.modelStatus = result.modelStatus
+      slot.sessionTurnCount += 1
+      if (slot.host === 'codex-cli') {
         slot.sessionCachedTokens = slot.currentSessionTokenUsage?.cachedInputTokens ?? slot.sessionCachedTokens
-        this.persistState()
-        return { reply: text || '已完成处理。' }
-      } catch (error) {
-        await this.terminateLiveProcess(slot)
-        throw error
-      } finally {
-        if (timer) clearTimeout(timer)
-        slot.liveCodexTurnResolve = null
-        slot.liveCodexTurnReject = null
-      }
-    }
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (this.closed) throw new Error('ResidentRouter 已关闭')
-      const sessionId = await this.ensureLiveAgySession(slot, input.mcpUrl)
-      slot.liveReplyText = ''
-      slot.liveAgyTurnError = null
-      slot.agyTurnInFlight = true
-      slot.latestAgyTurnUsage = null
-      try {
-        const turnStartedAt = new Date().toISOString()
-        const brainDir = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
-        const agyBoundary = snapshotAgyTranscriptBoundary({
-          brainDir,
-          conversationId: sessionId,
-        })
-        const promptResult = await this.sendLiveRpc(slot, 'session/prompt', {
-          sessionId,
-          prompt: [{ type: 'text', text: prompt }],
-        }, this.hardTimeoutMs)
-        this.recordUsageFromPayload(slot, promptResult, 'agy-cli')
-        if (slot.liveAgyTurnError) {
-          throw new Error(slot.liveAgyTurnError)
-        }
-        const resRec = asRecord(promptResult)
-        const stopReason = firstNonEmptyString(resRec.stopReason, resRec.stop_reason)
-        if (stopReason && stopReason !== 'end_turn') {
-          throw new Error(`AGY 常驻 Router 回合未正常结束 (stopReason=${stopReason})`)
-        }
-        const reqModel = slot.model.model?.trim() || null
-        if (reqModel) {
-          const trEv = readAgyTranscriptModelEvidence({
-            brainDir,
-            conversationId: sessionId,
-            minTimestamp: turnStartedAt,
-            boundary: agyBoundary,
-          })
-          const reqEffort = slot.model.reasoningEffort ?? null
-          const verdict = evaluateAgyRuntimeEvidence({
-            transcript: trEv,
-            requestedModel: reqModel,
-            resolvedModelId: slot.modelStatus?.resolvedModelId ?? reqModel,
-            expectedModelName: slot.expectedModelName ?? null,
-            hostModelName: slot.modelStatus?.hostModelName ?? null,
-            modelsObj: slot.liveAgyModelsObj,
-            requestedReasoningEffort: reqEffort,
-            priorConfirmedModel: slot.modelStatus?.confirmedModel ?? null,
-            priorConfirmedEffort: parseEffortValue(slot.modelStatus?.confirmedReasoningEffort),
-            priorModelMismatch: slot.modelStatus?.modelMismatch === true,
-            priorReasoningConfirmed: slot.modelStatus?.reasoningConfirmed,
-            priorReasoningMismatch: slot.modelStatus?.reasoningMismatch,
-            priorEvidenceSource: slot.modelStatus?.modelEvidenceSource ?? null,
-            priorEvidenceAt: slot.modelStatus?.modelEvidenceAt ?? null,
-            requireRuntimeEffortProof: false,
-          })
-          if (verdict.hasRuntimeRecords) {
-            slot.modelStatus = {
-              ...(slot.modelStatus ?? {
-                requestedModel: reqModel,
-                confirmedModel: verdict.confirmedModel,
-                modelConfirmed: verdict.runtimeVerified,
-                modelMismatch: verdict.mismatch,
-                requestedReasoningEffort: reqEffort,
-                confirmedReasoningEffort: verdict.confirmedReasoningEffort ?? null,
-                reasoningConfirmed: verdict.reasoningConfirmed ?? !reqEffort,
-                reasoningMismatch: verdict.reasoningMismatch ?? false,
-                warning: null,
-              }),
-              confirmedModel: verdict.confirmedModel,
-              modelConfirmed: verdict.runtimeVerified,
-              modelMismatch: verdict.mismatch,
-              modelUnconfirmed: verdict.unconfirmed,
-              runtimeModelConfirmed: verdict.runtimeVerified,
-              runtimeConfirmedModel: verdict.mismatch ? verdict.confirmedModel : (verdict.runtimeVerified ? verdict.confirmedModel : null),
-              ...(verdict.evidenceSource ? { modelEvidenceSource: verdict.evidenceSource } : {}),
-              ...(verdict.evidenceAt ? { modelEvidenceAt: verdict.evidenceAt } : {}),
-              ...(verdict.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: verdict.confirmedReasoningEffort } : {}),
-              ...(verdict.reasoningConfirmed !== undefined ? { reasoningConfirmed: verdict.reasoningConfirmed } : {}),
-              ...(verdict.reasoningMismatch !== undefined ? { reasoningMismatch: verdict.reasoningMismatch } : {}),
-              ...(verdict.evidenceSource === 'agy_transcript' && verdict.confirmedReasoningEffort ? { reasoningEvidenceSource: 'agy_transcript' as const } : {}),
-              warning: verdict.ok ? null : (verdict.reason ?? 'model_unconfirmed'),
-            }
-            this.persistState()
-            if (!verdict.ok) {
-              throw new Error(slot.modelStatus.warning ?? 'AGY Router 实际推理模型不匹配')
-            }
-          } else {
-            const fallbackCfgSource = slot.configEvidenceSource
-              ?? (slot.modelStatus?.modelEvidenceSource === 'agy_transcript'
-                ? 'acp_config_options'
-                : (slot.modelStatus?.modelEvidenceSource ?? null))
-            slot.modelStatus = {
-              ...(slot.modelStatus ?? {
-                requestedModel: reqModel,
-                confirmedModel: null,
-                modelConfirmed: false,
-                modelMismatch: false,
-                requestedReasoningEffort: reqEffort,
-                confirmedReasoningEffort: null,
-                reasoningConfirmed: !reqEffort,
-                reasoningMismatch: false,
-                warning: null,
-              }),
-              modelUnconfirmed: true,
-              runtimeModelConfirmed: false,
-              runtimeConfirmedModel: null,
-              modelEvidenceSource: fallbackCfgSource,
-              modelEvidenceAt: null,
-              warning: 'model_unconfirmed: 当前回合缺少实际推理记录，未沿用上轮运行时证明',
-            }
-            this.persistState()
-          }
-        }
-        slot.sessionTurnCount += 1
+      } else {
         const readLatestAgyUsage = (): TokenUsageSummary | null => slot.latestAgyTurnUsage
         const cachedDelta = readLatestAgyUsage()?.cachedInputTokens ?? 0
         slot.sessionCachedTokens = Math.max(slot.sessionCachedTokens, slot.currentSessionTokenUsage?.cachedInputTokens ?? 0) + cachedDelta
-        this.persistState()
-        return { reply: slot.liveReplyText.trim() || '已完成处理。' }
-      } catch (error) {
-        const errMsg = error instanceof Error ? error.message : String(error)
-        if (attempt === 0 && !this.closed && !slot.liveReplyText && isColdBootModelCatalogError(errMsg)) {
-          await this.terminateLiveProcess(slot)
-          await sleep(500)
-          continue
-        }
-        await this.terminateLiveProcess(slot)
-        throw error
-      } finally {
-        slot.agyTurnInFlight = false
-        if (slot.latestAgyTurnUsage) {
-          const usage = slot.latestAgyTurnUsage
-          slot.latestAgyTurnUsage = null
-          this.recordTokenUsage(usage)
-        }
+      }
+      this.persistState()
+      return { reply: result.reply || '已完成处理。' }
+    } catch (error) {
+      await this.terminateLiveProcess(slot)
+      throw error
+    } finally {
+      if (slot.latestAgyTurnUsage) {
+        const usage = slot.latestAgyTurnUsage
+        slot.latestAgyTurnUsage = null
+        this.recordTokenUsage(usage)
       }
     }
-    throw new Error('AGY 常驻 Router 回合失败')
   }
 
   private async terminateLiveProcess(slot: LiveRouterHostSlot): Promise<void> {
     this.archiveCurrentSessionUsage(slot)
-    const ws = slot.liveWs
-    slot.liveWs = null
-    if (ws) {
-      try { ws.close() } catch {}
-    }
-    const child = slot.liveChild
-    const pgid = slot.livePgid
-    slot.liveChild = null
-    slot.livePgid = null
     this.invalidateSessionToken(slot)
     slot.hostSessionId = null
-    slot.liveAgyModelsObj = {}
-    slot.configEvidenceSource = null
-    slot.liveBuffer = ''
-    slot.liveReplyText = ''
-    slot.liveAgyTurnError = null
     slot.sessionTurnCount = 0
     slot.sessionCachedTokens = 0
-    this.rejectAllPending(slot, '常驻 Router 会话已终止')
-    if (child && !child.killed) {
-      try { child.stdin?.end() } catch {}
-    }
-    if (pgid && pgid > 0 && isProcessGroupAlive(pgid)) {
-      try { process.kill(-pgid, 'SIGTERM') } catch {}
-      const deadline = Date.now() + this.stopGraceMs
-      while (Date.now() < deadline && isProcessGroupAlive(pgid)) {
-        await sleep(25)
-      }
-      if (isProcessGroupAlive(pgid)) {
-        try { process.kill(-pgid, 'SIGKILL') } catch {}
-      }
-    }
-    if (slot.liveCodexSocketPath) {
-      const sock = slot.liveCodexSocketPath
-      slot.liveCodexSocketPath = null
-      if (existsSync(sock)) {
-        try { unlinkSync(sock) } catch {}
-      }
-    }
+    await slot.driver.terminate()
     this.persistState()
   }
 
@@ -2734,8 +1841,6 @@ export class ResidentRouter {
     while (this.running && Date.now() < drainDeadline) {
       await sleep(30)
     }
-    this.rejectAllPending(this.hostSlots['agy-cli'], 'ResidentRouter 正在关闭')
-    this.rejectAllPending(this.hostSlots['codex-cli'], 'ResidentRouter 正在关闭')
     await Promise.all([
       this.terminateLiveProcess(this.hostSlots['agy-cli']),
       this.terminateLiveProcess(this.hostSlots['codex-cli']),

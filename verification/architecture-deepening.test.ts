@@ -21,6 +21,12 @@ import { applyTurnEnvelopeToToolArgs, buildResidentRouterPrompt } from '../src/r
 import { buildRouterContinuityLines, recordRouterTurnDigest } from '../src/router-context-cache.ts'
 import { pruneExpiredCompletedWorktrees } from '../src/worktree-lifecycle.ts'
 import { detectWatchdogAnomaly, inspectTranscriptForAnomalies } from '../src/watchdog-anomaly.ts'
+import { symlinkSync } from 'node:fs'
+import { AssignmentSupervisor } from '../src/assignment-supervisor.ts'
+import { CoordinatorControlPlane } from '../src/control-plane-ops.ts'
+import { assertNoAssignmentProcessesSync, terminateAssignmentProcessTree } from '../src/adapters/process-group.ts'
+import { ResidentRouter, type RouterHostDriver, type RouterHostTurnContext } from '../src/resident-router.ts'
+import { isCodexWriteCommandAutoApproved } from '../src/workspace-guard.ts'
 import { classifyApprovalOptionIntent, evaluateAgyWorkerPermission } from '../src/workspace-guard.ts'
 import { resolveTranscriptPathForHandle } from '../src/watchdog-anomaly.ts'
 import { createDefaultSemanticModelInvoker } from '../src/watchdog-semantic.ts'
@@ -891,6 +897,196 @@ test('Wave 1 深化回归: Hook Worker 敏感文件全集、apply_patch 越界�
       assert.equal(childFrozenDuringTakeover, true, '子工单应继承父工单迁移冻结状态')
       assert.equal(watchdogExemptDuringTakeover, true, 'Watchdog 应豁免父工单迁移冻结中的子工单')
     } finally {
+      domain.close()
+    }
+  })
+})
+
+test('Wave 2: ResidentRouter 轮换前重注滚动摘要、淘汰旧会话凭证并无损归档 Token', async () => {
+  await withTempRoot(async root => {
+    const ws = join(root, 'repo')
+    initGitRepo(ws)
+    const paths = resolvePaths({ homeDir: join(root, 'sa-home') })
+    const domain = new Domain({ dbPath: paths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
+    let seq = 0
+    let live = false
+    let sid: string | null = null
+    const prompts: string[] = []
+    const tokens: string[] = []
+    const fakeDriver: RouterHostDriver = {
+      host: 'agy-cli',
+      isLive: () => live,
+      getHostSessionId: () => sid,
+      getModelStatus: () => null,
+      async executeTurn(ctx: RouterHostTurnContext) {
+        prompts.push(ctx.prompt)
+        if (!live) {
+          seq += 1
+          sid = `fake-router-${seq}`
+          live = true
+          tokens.push(ctx.rotateSessionToken())
+          ctx.onSessionSpawned?.(sid, null)
+        }
+        ctx.onUsagePayload?.({
+          usage: {
+            inputTokens: 100,
+            cachedInputTokens: 600,
+            outputTokens: 50,
+            totalTokens: 750,
+          },
+        }, 'agy-cli', true)
+        return { reply: `turn-${prompts.length}`, hostSessionId: sid!, modelStatus: null }
+      },
+      async terminate() {
+        live = false
+        sid = null
+      },
+    }
+    const router = new ResidentRouter({
+      paths,
+      domain,
+      routerHost: 'agy-cli',
+      maxSessionTurns: 2,
+      maxSessionCachedTokens: 1_000,
+      hostDrivers: { 'agy-cli': fakeDriver },
+    })
+    try {
+      const turn = async (text: string) => router.handleTurn({
+        surface: 'agy-cli',
+        clientSessionId: 'win-rot',
+        workspace: ws,
+        text,
+      })
+      await turn('first unique alpha')
+      const tok1 = tokens[0]!
+      assert.equal(router.getRotationCount('agy-cli'), 0)
+      assert.equal(prompts[0]!.includes('前序对话连续性摘要'), false)
+      await turn('second beta')
+      assert.equal(router.getRotationCount('agy-cli'), 0)
+      assert.equal(prompts[1]!.includes('前序对话连续性摘要'), false, '会话内续轮不应重复注入摘要')
+      await turn('third gamma')
+      assert.equal(router.getRotationCount('agy-cli'), 1, '达到 maxSessionTurns 后应触发轮换')
+      assert.equal(tokens.length, 2)
+      assert.notEqual(tokens[1], tok1)
+      assert.equal(prompts[2]!.includes('前序对话连续性摘要'), true, '触发轮换的新回合必须重新注入滚动摘要')
+      assert.equal(router.verifyToken(tok1), false, '轮换前旧会话凭证必须立即失效')
+      assert.equal(router.getTokenUsage()?.totalTokens, 2250, '轮换后累计 Token 不得丢失')
+    } finally {
+      await router.close()
+      domain.close()
+    }
+  })
+})
+
+test('Wave 2: CoordinatorControlPlane 幂等写入 cancel-intent、Store.takeOverTicket 符号链接迁移与进程组守护', async () => {
+  await withTempRoot(async root => {
+    const ws = join(root, 'repo')
+    initGitRepo(ws)
+    const alias = join(root, 'repo-alias')
+    symlinkSync(ws, alias)
+    const paths = resolvePaths({ homeDir: join(root, 'sa-home') })
+    const workspaces = new WorkspaceManager({ paths })
+    const adapter = new InMemoryExecutorAdapter()
+    const domain = new Domain({ dbPath: paths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS, workspaces })
+    const outboxRelay = new OutboxRelay({
+      store: domain.store,
+      coalesceMs: 0,
+      listSessions: () => [],
+      notificationsEnabled: false,
+    })
+    const supervisor = new AssignmentSupervisor({
+      domain,
+      paths,
+      adapters: { memory: adapter },
+      onDrainOutbox: () => {},
+      onNotifyChange: () => {},
+      onNotifyTerminalDesktop: () => {},
+      onNotifyAttentionDesktop: () => {},
+    })
+    const cp = new CoordinatorControlPlane({
+      domain,
+      supervisor,
+      outboxRelay,
+      drainOutbox: () => {},
+      notifyChange: () => {},
+      notifyPendingAttentions: () => {},
+    })
+    try {
+      const [ticket] = domain.submit({
+        opId: 'cp-1',
+        workspace: ws,
+        channel: { surface: 'agy-cli', clientSessionId: 'win-a' },
+        message: 'write test',
+        tasks: [{ title: 'write task', instructions: 'do write', mode: 'write', role: 'worker' }],
+      })
+      const started = domain.beginLaunch(ticket!.id)!
+      const handle = await adapter.startAssignment(started.ctx, started.roleModel)
+      domain.confirmLaunch({ ticketId: ticket!.id, assignmentId: started.ctx.assignmentId, generation: 1, launchAttemptId: started.ctx.launchAttemptId, handle })
+      domain.store.enqueueOutbox({
+        id: 'ob-sym-1',
+        channel: { source: 'local:agy-cli', thread: 'win-a', address: { surface: 'agy-cli', clientSessionId: 'win-a', workspace: ws } },
+        kind: 'reply',
+        ticketId: ticket!.coreId,
+        text: 'hello',
+      }, false)
+      const moved = cp.takeoverSingleTicket({ id: ticket!.id, surface: 'agy-cli', workspace: alias, clientSessionId: 'win-b', expectedRevision: 0 })
+      assert.equal(moved.foregroundRevision, 1)
+      assert.equal(moved.pending, 1)
+
+      domain.observeWorkerEvent({
+        ticketId: ticket!.id,
+        assignmentId: handle.assignmentId,
+        generation: 1,
+        kind: 'timeout',
+        message: 'unconfirmed',
+      })
+      assert.equal(domain.get(ticket!.id)?.status, 'needs_reconcile')
+      adapter.confirmQuiescence = async () => ({ quiescent: false, reason: 'still running' })
+      const res = await cp.controlOrReconcile({
+        opId: 'cp-cancel-1',
+        id: ticket!.id,
+        action: 'cancel',
+        expectedRevision: 1,
+        expectedChannel: { surface: 'agy-cli', clientSessionId: 'win-b' },
+        expectedWorkspace: ws,
+        actor: { surface: 'agy-cli', clientSessionId: 'win-b' },
+      })
+      assert.equal(res.ticket.stopTarget, 'cancelled')
+      assert.ok(domain.store.listLeases().some(l => l.ticketId === ticket!.id), '未确认静默时写租约不得提前释放')
+
+      assert.equal(isCodexWriteCommandAutoApproved({ command: "/bin/zsh -lc 'npm test'", cwd: ws, workspaceDir: ws, gitDeliveryMode: 'local_only' }), true)
+      assert.equal(isCodexWriteCommandAutoApproved({ command: "/bin/sh -c 'rm -rf src'", cwd: ws, workspaceDir: ws, gitDeliveryMode: 'local_only' }), false)
+      assert.equal(isCodexWriteCommandAutoApproved({ command: 'git push origin main', cwd: ws, workspaceDir: ws, gitDeliveryMode: 'local_only' }), false)
+      assert.equal(isCodexWriteCommandAutoApproved({ command: 'npm test', cwd: root, workspaceDir: ws, gitDeliveryMode: 'local_only' }), false)
+
+      const tag = `sa-w2-pg-${Date.now()}`
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        env: { ...process.env, SA_ASSIGNMENT_ID: tag },
+        stdio: 'ignore',
+      })
+      assert.ok(child.pid && child.pid > 0)
+      try {
+        assert.equal(assertNoAssignmentProcessesSync([tag]).has(tag), true)
+        const preserved = await terminateAssignmentProcessTree({
+          assignmentId: tag,
+          excludePids: [child.pid],
+          stopGraceMs: 300,
+          killWaitMs: 300,
+        })
+        assert.deepEqual(preserved, [], 'excludePids 保护的共享宿主进程不得被误杀')
+        assert.equal(assertNoAssignmentProcessesSync([tag]).has(tag), true)
+        const left = await terminateAssignmentProcessTree({
+          assignmentId: tag,
+          stopGraceMs: 500,
+          killWaitMs: 300,
+        })
+        assert.deepEqual(left, [])
+      } finally {
+        try { child.kill('SIGKILL') } catch {}
+      }
+    } finally {
+      outboxRelay.stop()
+      await supervisor.stop()
       domain.close()
     }
   })

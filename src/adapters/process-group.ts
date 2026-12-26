@@ -152,6 +152,138 @@ export function findAssignmentProcessIds(
   return collectAssignmentProcessIdsFromOutputs(envOutput, treeOutput, trimmed, excludePids)
 }
 
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+export async function terminateProcessGroup(
+  pgid: number,
+  options: { readonly stopGraceMs: number; readonly killWaitMs?: number },
+): Promise<boolean> {
+  if (!Number.isSafeInteger(pgid) || pgid <= 1 || !isProcessGroupAlive(pgid)) return true
+  try { process.kill(-pgid, 'SIGTERM') } catch {}
+  const graceDeadline = Date.now() + options.stopGraceMs
+  while (Date.now() < graceDeadline && isProcessGroupAlive(pgid)) {
+    await sleep(25)
+  }
+  if (isProcessGroupAlive(pgid)) {
+    try { process.kill(-pgid, 'SIGKILL') } catch {}
+    const killDeadline = Date.now() + (options.killWaitMs ?? 300)
+    while (Date.now() < killDeadline && isProcessGroupAlive(pgid)) {
+      await sleep(20)
+    }
+  }
+  return !isProcessGroupAlive(pgid)
+}
+
+export async function scanAssignmentProcessTreeAsync(options: {
+  readonly assignmentId: string
+  readonly excludePids?: Iterable<number>
+  readonly customScanner?: (assignmentId: string) => readonly number[]
+}): Promise<number[]> {
+  const excludeSet = new Set<number>(options.excludePids ?? [])
+  if (options.customScanner) {
+    return [...new Set(options.customScanner(options.assignmentId))].filter(
+      pid => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && !excludeSet.has(pid),
+    )
+  }
+  return findAssignmentProcessIdsAsync(options.assignmentId, excludeSet)
+}
+
+export async function terminateAssignmentProcessTree(options: {
+  readonly assignmentId: string
+  readonly ownedPgid?: number | null
+  readonly samePgidOwner?: boolean
+  readonly excludePids?: Iterable<number>
+  readonly customScanner?: (assignmentId: string) => readonly number[]
+  readonly stopGraceMs: number
+  readonly killWaitMs?: number
+}): Promise<number[]> {
+  if (options.ownedPgid && options.ownedPgid > 1 && options.samePgidOwner !== false) {
+    await terminateProcessGroup(options.ownedPgid, {
+      stopGraceMs: options.stopGraceMs,
+      killWaitMs: options.killWaitMs,
+    })
+  }
+  invalidatePsSnapshotCache()
+  let pids = await scanAssignmentProcessTreeAsync(options)
+  if (pids.length === 0) return []
+
+  for (const pid of pids) {
+    try { process.kill(pid, 'SIGTERM') } catch {}
+  }
+
+  const graceDeadline = Date.now() + options.stopGraceMs
+  while (Date.now() < graceDeadline) {
+    invalidatePsSnapshotCache()
+    pids = (await scanAssignmentProcessTreeAsync(options)).filter(isProcessAlive)
+    if (pids.length === 0) {
+      invalidatePsSnapshotCache()
+      return []
+    }
+    await sleep(30)
+  }
+
+  for (const pid of pids) {
+    try { process.kill(pid, 'SIGKILL') } catch {}
+  }
+
+  const killDeadline = Date.now() + (options.killWaitMs ?? 500)
+  while (Date.now() < killDeadline) {
+    invalidatePsSnapshotCache()
+    pids = (await scanAssignmentProcessTreeAsync(options)).filter(isProcessAlive)
+    if (pids.length === 0) {
+      invalidatePsSnapshotCache()
+      return []
+    }
+    await sleep(25)
+  }
+  invalidatePsSnapshotCache()
+  return (await scanAssignmentProcessTreeAsync(options)).filter(isProcessAlive)
+}
+
+export function assertNoAssignmentProcessesSync(
+  assignmentIds: readonly string[],
+  excludePids: ReadonlySet<number> = new Set(),
+): Set<string> {
+  let envOutput = ''
+  let treeOutput = ''
+  try {
+    envOutput = execFileSync('/bin/ps', ['eww', '-axo', 'pid=,pgid=,command='], {
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+    })
+    treeOutput = execFileSync('/bin/ps', ['-axo', 'pid=,ppid='], {
+      encoding: 'utf8',
+      maxBuffer: 8 * 1024 * 1024,
+    })
+  } catch {
+    throw new Error('无法确认进程状态')
+  }
+  if (!envOutput.trim()) {
+    throw new Error('无法确认进程状态')
+  }
+  const busy = new Set<string>()
+  for (const rawId of assignmentIds) {
+    const id = rawId.trim()
+    if (!id) continue
+    if (collectAssignmentProcessIdsFromOutputs(envOutput, treeOutput, id, excludePids).length > 0) {
+      busy.add(id)
+    }
+  }
+  return busy
+}
+
 export async function findAssignmentProcessIdsAsync(
   assignmentId: string,
   excludePids: ReadonlySet<number> = new Set(),
