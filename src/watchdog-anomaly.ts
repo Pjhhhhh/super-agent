@@ -85,6 +85,17 @@ function truncateText(text: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(0, maxChars - 1))}…`
 }
 
+export function normalizeWatchdogErrorSignature(detail: string): string {
+  return detail
+    .toLowerCase()
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<uuid>')
+    .replace(/\/[^\s"'`():;]+/g, '<path>')
+    .replace(/\b[0-9a-f]{7,40}\b/gi, '<hex>')
+    .replace(/\b\d+(?:\.\d+)?(ms|s|m|h|k|tokens?|tok|%)?\b/gi, (_m, unit?: string) => (unit ? `<n>${unit}` : '<n>'))
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 export function isSafeSessionId(sessionId: string): boolean {
   const trimmed = sessionId.trim()
   if (!trimmed) return false
@@ -420,10 +431,11 @@ export function detectWatchdogAnomaly(
     const tail = recent.slice(-3)
     const first = tail[0]!
     if (tail.every(item => item.summary === first.summary && item.evidenceJson === first.evidenceJson)) {
+      const hardRepeat = recent.length >= 5 && recent.slice(-5).every(item => item.summary === first.summary && item.evidenceJson === first.evidenceJson)
       return {
         kind: 'semantic_repeated_progress',
-        reason: `同一代次最近 3 份进展与证据完全相同（${truncateText(first.summary || '空摘要', 60)}）`,
-        autoStop: options.hasDiagnoseHook === false,
+        reason: `同一代次最近 ${hardRepeat ? 5 : 3} 份进展与证据完全相同（${truncateText(first.summary || '空摘要', 60)}）`,
+        autoStop: hardRepeat || options.hasDiagnoseHook === false,
       }
     }
   }

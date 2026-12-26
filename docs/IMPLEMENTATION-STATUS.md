@@ -27,7 +27,7 @@
 | **14 性能、Token 与成本** | 原文 §7 | `model-evidence.ts`, `model-proof.ts`, `adapters/agy-model-session.ts`, `model-router.ts`, `report.ts`, `canary.ts` | 本地基准、三角色模型证明、结构化双端转录健康解析、非缓存预算与金丝雀排除测试（`npm run benchmark:local`） | `真实宿主验证通过` | 硬预算上限默认关闭；选配启用时按非缓存 Token 核算并在人工恢复时按新代次重计 |
 | **15 长期记忆、Router 扩展与多模型协同** | 原文 §8.1 | `decision-memory.ts`, `model-router.ts`, `execution-admission.ts` | `project`/`session` 作用域、冲突记录与跨月查询测试（`verification/decision-memory.test.ts`） | `隔离验证通过` | 真实跨月模型召回质量与专项微调待后续授权评估 |
 | **16 A2A 多实例协作** | 原文 §8.3 | 未纳入当前主线 | — | `未实现` | 按本机单实例边界延后，有实际需求再启动 |
-| **17 隐私、身份和权限隔离** | 原文 §8.4 | `privacy-guard.ts`, `path-isolation.ts`, `workspace-guard.ts`, `hooks/admin-isolation.ts`, `adapters/seatbelt.ts`, `http-mcp.ts`, `decision-memory.ts` | 敏感路径护栏、Seatbelt 与隐私脱敏测试（`verification/worker-seatbelt-turbo.test.ts` 等） | `隔离验证通过` | `codex-cli` 默认启用内核 Seatbelt；`agy-cli` 默认关闭内核 Seatbelt 保留 Opt-In 与 ACP 兜底护栏 |
+| **17 隐私、身份和权限隔离** | 原文 §8.4 | `privacy-guard.ts`, `path-isolation.ts`, `workspace-guard.ts`, `read-only-pipe.ts`, `hooks/admin-isolation.ts`, `adapters/seatbelt.ts`, `http-mcp.ts`, `decision-memory.ts` | 敏感路径护栏、Seatbelt 与隐私脱敏测试（`verification/worker-seatbelt-turbo.test.ts` 等） | `隔离验证通过` | `codex-cli` 默认使用 Codex 内置沙箱与敏感路径映射（外层 `useHostSeatbelt` 默认 `false`）；`agy-cli` 默认关闭内核 Seatbelt 保留 Opt-In、worktree 与 ACP 兜底护栏 |
 
 ## 3. 工程不变量与验证入口
 
@@ -38,6 +38,6 @@
 
 ## 4. 关键环境与协议核验摘要
 
-- **沙箱与环境变量**：`codex-cli` 默认启用内核 Seatbelt 并固定注入 `ARCHIFY_CHROME_NO_SANDBOX=1`；`agy-cli` 默认关闭内核 Seatbelt（报告 `isolation: 'process_group'`），仅在 Opt-In 开启内核 Seatbelt 且 macOS 存在 `sandbox-exec` 时注入 `ARCHIFY_CHROME_NO_SANDBOX=1` 并双重封禁受管 `socketDir`。
+- **沙箱与环境变量**：`codex-cli` 与 `agy-cli` 外层宿主 Seatbelt 默认均为关闭（`useHostSeatbelt: false` / `useSeatbelt: false`），`codex-cli` 依赖内置 `workspaceWrite`/`readOnly` 沙箱与敏感路径只读映射并固定注入 `ARCHIFY_CHROME_NO_SANDBOX=1`；`agy-cli` 仅在 Opt-In 开启内核 Seatbelt 且 macOS 存在 `sandbox-exec` 时注入 `ARCHIFY_CHROME_NO_SANDBOX=1` 并双重封禁受管 `socketDir`。
 - **离线真实二进制协议**：`verification/native-codex.test.ts` 与 `verification/native-agy.test.ts` 验证真实 `codex app-server` 与 `agy acp` 协议握手与能力声明；`npm run benchmark:local` 验证批处理与排空零误差。
 - **真机交互基线**：三前台入口（`agy-app`、`agy-cli`、`codex-cli`）均已验证生态严格隔离、并发工作树写隔离、重启保留暂停态与空闲原窗零重模型回投，具体验收方法与退出判据见[本机可靠性验收指南](LOCAL-ACCEPTANCE.md)。

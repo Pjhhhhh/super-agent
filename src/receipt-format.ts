@@ -25,6 +25,33 @@ function stripLeadingTitle(body: string, title: string): string {
     .replace(new RegExp(`^${escaped}\\s*[:：]\\s*`), '')
 }
 
+function sanitizeProseSegment(text: string): string {
+  return text
+    .replace(WORKTREE_ABS_PATH_RE, '')
+    .replace(PAREN_INTERNAL_TICKET_ID_RE, '')
+    .replace(/^(?:工单\s*)?(?:`T-\d+`|T-\d+)(?![/\w`-])[ \t]*/gim, '')
+    .replace(STANDALONE_INTERNAL_TICKET_ID_RE, '')
+    .replace(/([^\n ]) {2,}(?=[^\n |])/g, '$1 ')
+}
+
+function sanitizeReceiptPreservingCode(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n')
+  const parts: string[] = []
+  const fenceRe = /(^|\n)(```[^\n]*\n[\s\S]*?\n```|~~~[^\n]*\n[\s\S]*?\n~~~)(?=\n|$)/g
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = fenceRe.exec(normalized)) !== null) {
+    const lead = match[1] ?? ''
+    const prose = normalized.slice(lastIndex, match.index + lead.length)
+    if (prose) parts.push(sanitizeProseSegment(prose))
+    parts.push(match[2]!)
+    lastIndex = match.index + match[0].length
+  }
+  const tail = normalized.slice(lastIndex)
+  if (tail) parts.push(sanitizeProseSegment(tail))
+  return normalizeReceiptMarkdown(parts.join(''))
+}
+
 export function formatReceiptBody(rawText: unknown, title?: string | null): {
   readonly text: string
   readonly hint: string
@@ -43,14 +70,7 @@ export function formatReceiptBody(rawText: unknown, title?: string | null): {
   } else {
     body = stripLeadingTitle(body, cleanTitle)
   }
-  body = normalizeReceiptMarkdown(
-    body
-      .replace(WORKTREE_ABS_PATH_RE, '')
-      .replace(PAREN_INTERNAL_TICKET_ID_RE, '')
-      .replace(/^(?:工单\s*)?(?:`T-\d+`|T-\d+)(?![/\w`-])[ \t]*/gim, '')
-      .replace(STANDALONE_INTERNAL_TICKET_ID_RE, '')
-      .replace(/([^\n ]) {2,}(?=[^\n |])/g, '$1 '),
-  )
+  body = sanitizeReceiptPreservingCode(body)
   const hasHint = raw.includes('快捷操作：')
   const hint = hasHint
     ? ''

@@ -1,5 +1,6 @@
 import { existsSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from 'node:path'
+import { evaluateReadOnlyPipeExpression } from './read-only-pipe.ts'
 import { isNoWorkspace, type AccessMode, type GitDeliveryMode } from './contracts.ts'
 import type { SuperAgentPaths } from './paths.ts'
 import {
@@ -1216,17 +1217,12 @@ function isAllowedReadOnlySegment(tokens: readonly string[], workspaceDir: strin
   return false
 }
 
-export function isScopedReadOnlyWorkspaceCommandAllowed(
-  commandLine: string,
-  workspaceDir: string,
-): boolean {
-  if (!workspaceDir || isNoWorkspace(workspaceDir)) return false
-  if (/[\n\r\0]/.test(commandLine)) return false
+export function isScopedReadOnlyWorkspaceCommandAllowed(commandLine: string, workspaceDir: string): boolean {
+  if (!workspaceDir || isNoWorkspace(workspaceDir) || /[\n\r\0]/.test(commandLine)) return false
   const trimmed = commandLine.trim()
   if (!trimmed) return false
   const segments = splitAndTokens(trimmed)
-  if (!segments || segments.length === 0) return false
-  return segments.every(tokens => isAllowedReadOnlySegment(tokens, workspaceDir))
+  return segments && segments.length > 0 ? segments.every(tokens => isAllowedReadOnlySegment(tokens, workspaceDir)) : evaluateReadOnlyPipeExpression(trimmed, isAllowedReadOnlySegment, workspaceDir)
 }
 
 export function isCodexWriteCommandAutoApproved(input: { readonly command: unknown; readonly cwd?: unknown; readonly workspaceDir: string; readonly gitDeliveryMode?: GitDeliveryMode }): boolean {

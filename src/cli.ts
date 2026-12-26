@@ -2408,7 +2408,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       const id = String(t.id ?? '')
       const status = String(t.status ?? '')
       const stage = typeof t.deliveryStage === 'string'
-        && (t.deliveryStage === 'pending_delivery' || t.deliveryStage === 'needs_reconcile')
+        && (t.deliveryStage === 'pending_delivery' || t.deliveryStage === 'needs_reconcile' || t.deliveryStage === 'committed_unmerged')
         ? `/${t.deliveryStage}`
         : ''
       const ws = String(t.workspace ?? '')

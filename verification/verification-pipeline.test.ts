@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { CodexAppServerAdapter } from '../src/adapters/codex-app-server.ts'
-import { inspectDoctorDiagnostics, runCanarySuite } from '../src/canary.ts'
+import { drainCanaryOutboxViaInbox, inspectDoctorDiagnostics, runCanarySuite } from '../src/canary.ts'
 import type { HostWorkerAdapter, LaunchContext, RoleModel, WorkerHandle } from '../src/contracts.ts'
 import { deployRelease, rollbackRelease } from '../src/deploy.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
@@ -181,7 +181,10 @@ test('canary strict mode requires worktree artifact and invokes drainOutbox', as
             timeoutMs: 10_000,
             pollIntervalMs: 25,
             verifyRealExecution: true,
-            drainOutbox: async () => 2,
+            drainOutbox: async args => {
+              const authToken = readFileSync(paths.authTokenPath, 'utf8').trim()
+              return drainCanaryOutboxViaInbox({ port: server.port, authToken }, args)
+            },
             caller: {
               async callTool(toolName, args, surface, sessionId, workspace) {
                 if (toolName === 'sa_submit') {

@@ -6,3 +6,4 @@ if ! command -v node >/dev/null 2>&1 && [ -x "${HOME}/.gemini/hooks/nvm-env.sh" 
 fi
 npm run typecheck
 node --import tsx --test verification/repo-invariants.test.ts verification/lint-guard.test.ts
+node --import tsx .agents/skills/verify-formal-super-agent/scripts/check-invariants.ts

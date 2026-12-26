@@ -122,7 +122,7 @@ test('workspace-guard: 拦截路径穿越、符号链接越界、.git 直写与�
       { toolCall: { kind: 'write', name: 'write_file', rawInput: { Path: `${repo}/%2e%2e/outside/x.txt` } } },
       { toolCall: { kind: 'write', name: 'write_file', rawInput: { Path: linkInRepo } } },
       { toolCall: { kind: 'write', name: 'write_file', rawInput: { Path: join(repo, '.git', 'config') } } },
-      { toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: 'cat a.txt | grep foo' } } },
+      { toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: 'cat a.txt | tee evil.txt' } } },
       { toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: 'echo hi > out.txt' } } },
       { toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: 'ls; id' } } },
       { toolCall: { kind: 'exec', name: 'run_command', rawInput: { CommandLine: 'echo $(whoami)' } } },

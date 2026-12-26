@@ -243,6 +243,7 @@ export class OutboxRelay {
     }
     for (const id of attempt.ids) this.inFlight.delete(id)
     this.attempts.delete(ackId)
+    if (error && attempt.scope.source === 'local:agy-app' && !this.stopped) this.scheduleAgyAppIdleRetry()
   }
 
   releaseAttempts(ackIds: readonly string[], error?: string): void {

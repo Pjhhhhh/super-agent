@@ -11,7 +11,7 @@ import { resolvePaths } from './paths.ts'
 import { inspectTranscriptExecutionHealth } from './adapters/codex-transcript.ts'
 
 export interface CanaryCheckResult {
-  readonly id: 'readonly' | 'isolated_write' | 'pause_then_cancel'
+  readonly id: 'readonly' | 'isolated_write' | 'pause_then_cancel' | 'outbox_drain'
   readonly ok: boolean
   readonly ticketId?: string | null
   readonly status?: string | null
@@ -142,12 +142,46 @@ function inspectTranscriptHealth(transcriptPath: string | null): { readonly ptyE
   return inspectTranscriptExecutionHealth(transcriptPath)
 }
 
+function readAssignmentModelProofOk(dbPath: string, assignmentId: string | null, generation: number | null): { readonly ok: boolean; readonly status: string | null } {
+  if (!assignmentId || generation === null) return { ok: true, status: null }
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const row = db.prepare("SELECT value FROM sa_aggregate WHERE kind='assignment_model' AND id=?").get(`${assignmentId}:${generation}`) as { value?: string } | undefined
+      if (!row?.value) return { ok: true, status: null }
+      const parsed = JSON.parse(row.value) as Record<string, unknown>
+      const proof = typeof parsed.modelProof === 'string' ? parsed.modelProof : null
+      const bad = proof === 'unconfirmed' || proof === 'mismatch' || parsed.modelUnconfirmed === true || parsed.modelMismatch === true
+      return { ok: !bad, status: proof ?? (bad ? 'unconfirmed' : 'ok') }
+    } finally { db.close() }
+  } catch { return { ok: true, status: null } }
+}
+
+function countPendingOutboxForSession(dbPath: string, sessionId: string): number {
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const row = db.prepare("SELECT COUNT(*) AS cnt FROM sa_outbox WHERE status='pending' AND channel_thread=?").get(sessionId) as { cnt?: unknown } | undefined
+      return typeof row?.cnt === 'number' && Number.isFinite(row.cnt) ? row.cnt : 0
+    } finally { db.close() }
+  } catch { return 0 }
+}
+
+function countActiveLeaseForTicket(dbPath: string, ticketId: string): number {
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const row = db.prepare('SELECT COUNT(*) AS cnt FROM sa_lease WHERE ticket_id=?').get(ticketId) as { cnt?: unknown } | undefined
+      return typeof row?.cnt === 'number' && Number.isFinite(row.cnt) ? row.cnt : 0
+    } finally { db.close() }
+  } catch { return 0 }
+}
+
 function verifyWriteArtifact(repoDir: string, _workerWs: string | null): boolean {
   const mainTarget = join(repoDir, 'CANARY_WRITE.txt')
   if (!isRepoClean(repoDir) || !existsSync(mainTarget)) return false
   try {
-    const text = readFileSync(mainTarget, 'utf8').trim()
-    return text.length > 0 && (text.includes('canary-write-ok') || text.includes('ok'))
+    return readFileSync(mainTarget, 'utf8').trim() === 'canary-write-ok'
   } catch {
     return false
   }
@@ -225,7 +259,9 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const isRealAdapter = Boolean(handle.adapter && handle.adapter !== 'memory')
       const shellOk = !strictReal || !isRealAdapter || (transcriptPath !== null && health.shellExecuted)
       const approvalOk = !strictReal || approvalCount === 0
-      const ok = status === 'completed' && mainClean && health.ptyErrorCount === 0 && shellOk && approvalOk
+      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation)
+      const modelProofOk = !strictReal || !isRealAdapter || proof.ok
+      const ok = status === 'completed' && mainClean && health.ptyErrorCount === 0 && shellOk && approvalOk && modelProofOk
       checks.push({
         id: 'readonly',
         ok,
@@ -237,7 +273,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         transcriptPath,
         approvalCount,
         durationMs: Date.now() - readStart,
-        ...(!ok ? { error: `只读金丝雀未达标: status=${status}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, shellExecuted=${health.shellExecuted}, approvals=${approvalCount}` } : {}),
+        ...(!ok ? { error: `只读金丝雀未达标: status=${status}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, shellExecuted=${health.shellExecuted}, approvals=${approvalCount}, modelProof=${proof.status ?? 'null'}` } : {}),
       })
     } catch (err) {
       checks.push({
@@ -277,7 +313,9 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const shellOk = !strictReal || !isRealAdapter || (transcriptPath !== null && health.shellExecuted)
       const worktreeReclaimed = !strictReal || !isRealAdapter || !workerWs || !existsSync(workerWs)
       const approvalOk = !strictReal || approvalCount === 0
-      const ok = status === 'completed' && isolated && (!strictReal || mainClean) && health.ptyErrorCount === 0 && artifactOk && shellOk && worktreeReclaimed && approvalOk
+      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation)
+      const modelProofOk = !strictReal || !isRealAdapter || proof.ok
+      const ok = status === 'completed' && isolated && (!strictReal || mainClean) && health.ptyErrorCount === 0 && artifactOk && shellOk && worktreeReclaimed && approvalOk && modelProofOk
       checks.push({
         id: 'isolated_write',
         ok,
@@ -291,7 +329,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         transcriptPath,
         approvalCount,
         durationMs: Date.now() - writeStart,
-        ...(!ok ? { error: `写金丝雀未达标: status=${status}, workerWs=${workerWs ?? 'null'}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, artifact=${writeArtifactVerified}, shellExecuted=${health.shellExecuted}, reclaimed=${worktreeReclaimed}, approvals=${approvalCount}` } : {}),
+        ...(!ok ? { error: `写金丝雀未达标: status=${status}, workerWs=${workerWs ?? 'null'}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, artifact=${writeArtifactVerified}, shellExecuted=${health.shellExecuted}, reclaimed=${worktreeReclaimed}, approvals=${approvalCount}, modelProof=${proof.status ?? 'null'}` } : {}),
       })
     } catch (err) {
       checks.push({
@@ -317,14 +355,16 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const pausedStatus = await pollTicketStatus(options.caller, surface, sessionId, repoDir, ticketId, new Set(['paused', 'cancelled', 'completed', 'failed']), timeoutMs, pollIntervalMs)
       await options.caller.callTool('sa_control', { id: ticketId, action: 'cancel', surface, clientSessionId: sessionId }, surface, sessionId, repoDir)
       const finalStatus = await pollTicketStatus(options.caller, surface, sessionId, repoDir, ticketId, new Set(['cancelled', 'completed', 'failed']), timeoutMs, pollIntervalMs)
-      const ok = (pausedStatus === 'paused' || pausedStatus === 'cancelled') && finalStatus === 'cancelled'
+      const leaseRemaining = options.verifyRealExecution === true ? countActiveLeaseForTicket(paths.dbPath, ticketId) : 0
+      const pauseOk = options.verifyRealExecution === true ? pausedStatus === 'paused' : (pausedStatus === 'paused' || pausedStatus === 'cancelled')
+      const ok = pauseOk && finalStatus === 'cancelled' && leaseRemaining === 0
       checks.push({
         id: 'pause_then_cancel',
         ok,
         ticketId,
         status: finalStatus,
         durationMs: Date.now() - ctrlStart,
-        ...(!ok ? { error: `控制金丝雀未达标: paused=${pausedStatus}, final=${finalStatus}` } : {}),
+        ...(!ok ? { error: `控制金丝雀未达标: paused=${pausedStatus}, final=${finalStatus}, leases=${leaseRemaining}` } : {}),
       })
     } catch (err) {
       checks.push({
@@ -336,10 +376,25 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
     }
 
     let outboxDrained = 0
+    let outboxDrainError: string | null = null
+    let pendingRemaining = 0
     if (options.drainOutbox) {
       try {
         outboxDrained = await options.drainOutbox({ surface, clientSessionId: sessionId, workspace: repoDir })
-      } catch {}
+      } catch (err) {
+        outboxDrainError = err instanceof Error ? err.message : String(err)
+      }
+      pendingRemaining = countPendingOutboxForSession(paths.dbPath, sessionId)
+      if (outboxDrainError || pendingRemaining > 0) {
+        checks.push({
+          id: 'outbox_drain',
+          ok: false,
+          durationMs: 0,
+          error: outboxDrainError
+            ? `金丝雀回执排空失败: ${outboxDrainError}`
+            : `金丝雀回执排空后仍滞留 ${pendingRemaining} 条 pending`,
+        })
+      }
     }
 
     return {
