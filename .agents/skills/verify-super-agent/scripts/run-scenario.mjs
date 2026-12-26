@@ -1488,7 +1488,7 @@ async function scenario10(evidenceDir) {
     let handbackOk = false
     let hbDetail = {}
     if (hbId && hbHandle) {
-      const subRes = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_subscribe', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ ticketId: hbId, thread: 'github:org/repo#101' })], { timeoutMs: 15_000 })
+      const subRes = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_subscribe', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ action: 'subscribe', ticketId: hbId, thread: 'github:org/repo#101' })], { timeoutMs: 15_000 })
       const evtRes = await callRouter('/events', { opId: `s10-hb-evt-${Date.now()}`, source: 'github', thread: 'github:org/repo#101', workspace: state.repoDir, text: '重构整套权限模型', human: true })
       const evtRef = evtRes.json?.eventRef
       const hbCall = await callWorkerTool(hbHandle.assignment_id, hbHandle.generation, 'sa_worker_handback', { triggerRef: evtRef, reason: '超出拼写检查范围' })
