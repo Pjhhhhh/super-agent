@@ -21,7 +21,7 @@ description: "Exhaustive property-based invariant checks for Super Agent's highe
 ## Coverage & Sync Record
 
 - `sync_commit`: `57b2a31`
-- 覆盖文件与真实导入符号（均在 `scripts/check-invariants.ts` 中直接导入并断言）：
+- 覆盖文件与被验证符号（在 `scripts/check-invariants.ts` 中直接导入，或经真实公开方法与源码常量断言）：
   - `src/model-proof.ts`：`evaluateAgyRuntimeEvidence`、`evaluateCompletionModelProof`、`reconcileRouterTurnModelStatus`
   - `src/model-router.ts`：`resolvePoolRoleModel`
   - `src/model-evidence.ts`：`agyModelsMatch`

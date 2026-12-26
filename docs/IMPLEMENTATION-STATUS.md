@@ -33,8 +33,8 @@
 
 - **全量回归**：`npm run check && npm run verify:isolated`（依次运行 `scripts/lint-guard.mjs`、Biome 静态检查、`tsc --noEmit` 与全量隔离测试）。
 - **代码与文档门禁（`scripts/lint-guard.mjs` + `verification/repo-invariants.test.ts`）**：强制校验 `vendor/deepseek/core/` 不可变、`src/`/`bin/` 与 `verification/` 零抑制注释、`verification/` 禁止无参 `new WorkspaceManager()`、正式文档相对链接与架构图资产可达、禁止 `README.md` 堆砌源码目录树符号，以及现状文档零过时分支/波次残留或已移除功能表述。
-- **形式化穷举不变量**：`node --import tsx .agents/skills/verify-formal-super-agent/scripts/check-invariants.ts`，覆盖锁定 Orchestrator 子模型证明、写租约静默安全及审批/接管后 Fast Path 授权。
-- **用户视角端到端与真实宿主门禁**：`.agents/skills/verify-super-agent/scripts/run-scenario.mjs`（7 场景：`01` 守护与 doctor、`02` Hook 路由与接管、`03` Seatbelt PTY 与工作树隔离、`04` 双池真实 Worker `--live-hosts` 强制主树落盘与双端转录、`05` 面板 Outbox 与预算守卫、`06` 发布回滚金丝雀与只读报告、`07` `auto-route` 并发双写变基合入与 Hook 拦截）。
+- **形式化穷举不变量**：`node --import tsx .agents/skills/verify-formal-super-agent/scripts/check-invariants.ts`，覆盖 10 项核心不变量（锁定 Orchestrator 子模型证明、写租约静默安全、审批与接管后 Fast Path 授权、五路径代次边界与新代次预算重计、超时契约与只读快进门禁、跨执行面路径与凭证隔离、人类回执卫生与三层迁移豁免、常驻路由轮换与控制安全、回报准入预检与核销重放幂等、事件退回闭环与双端转录健康证明）。
+- **用户视角端到端与真实宿主门禁**：`.agents/skills/verify-super-agent/scripts/run-scenario.mjs`（10 场景：`01` 守护与 doctor、`02` Hook 路由与接管、`03` Seatbelt PTY 与工作树隔离、`04` 双池真实 Worker `--live-hosts` 强制主树落盘与双端转录、`05` 面板 Outbox 与预算守卫、`06` 发布回滚金丝雀与只读报告、`07` `auto-route` 并发双写变基合入与 Hook 拦截、`08` 生命周期 Fast Path 与空闲原窗回投恢复、`09` 多义澄清复杂度路由与 `sa_wait`/`sa_memory`、`10` Watchdog 零 LLM 快停恢复与 `sa_worker_handback` 退回重领）及 `verify-release-canary.mjs --surface all` 双端严格隔离金丝雀。
 
 ## 4. 关键环境与协议核验摘要
 

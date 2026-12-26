@@ -5,7 +5,7 @@ description: "Verify Super Agent end-to-end from a real user perspective using a
 
 # Verify Super Agent
 
-End-to-end, user-POV verification for Super Agent (`/Users/pjh/code/super-agent`). Replaces mocked internal state calls with a clean isolated daemon controller (`scripts/control-super-agent.mjs`) and scenario runner (`scripts/run-scenario.mjs`) covering 9 real-world flows — including real `agy-cli` and `codex-cli` Workers executing Shell commands in isolated git worktrees.
+End-to-end, user-POV verification for Super Agent (`/Users/pjh/code/super-agent`). Replaces mocked internal state calls with a clean isolated daemon controller (`scripts/control-super-agent.mjs`) and scenario runner (`scripts/run-scenario.mjs`) covering 10 real-world flows — including real `agy-cli` and `codex-cli` Workers executing Shell commands in isolated git worktrees.
 
 ## Launch
 
@@ -104,6 +104,6 @@ Proof standards:
 ## Helpers
 
 - `scripts/control-super-agent.mjs`: Isolated daemon controller (`launch`, `doctor`, `cli`, `hook`, `mcp`, `panel`, `seatbelt-probe`, `teardown`).
-- `scripts/run-scenario.mjs`: Orchestrates scenarios `01`–`09` or `all` with `--live-hosts` and `--evidence-dir`.
+- `scripts/run-scenario.mjs`: Orchestrates scenarios `01`–`10` or `all` with `--live-hosts` and `--evidence-dir`.
 - `scripts/doctor.mjs`: Read-only health check wrapping `control-super-agent.mjs doctor`.
-- `scripts/verify-release-canary.mjs`: Runs `doctor` + strict `canary` + `report` (isolated by default unless `--home` or `--production` is passed).
+- `scripts/verify-release-canary.mjs`: Runs `doctor` + strict `canary` (`--surface agy-cli | codex-cli | all`) + `report` (isolated by default unless `--home` or `--production` is passed).
