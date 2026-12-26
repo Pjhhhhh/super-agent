@@ -11,7 +11,7 @@
 
 | 编号与目标 | 原始设计依据 | 实现模块 | 验证方式与核心入口 | 当前状态 | 剩余限制 / 阻塞原因 |
 |---|---|---|---|---|---|
-| **01 全局 Router 与连续协作** | 原文 §1、§2.1 | `resident-router.ts`, `domain.ts`, `http-mcp.ts`, `hooks/*`, `bridges/*` | 常驻路由回合边界、Fast Path、模型证明与回执卫生单测 + 三端真机交互验收 | `真实宿主验证通过` | 指定精确模型/档位结单强制校验本次真实推理记录（缺失置 `failed` + `model_unconfirmed`，不自动重跑） |
+| **01 全局 Router 与连续协作** | 原文 §1、§2.1 | `resident-router.ts`, `adapters/*-router-driver.ts`, `window-session-ledger.ts`, `domain.ts`, `http-mcp.ts`, `hooks/*`, `bridges/*` | 常驻路由回合边界、Fast Path、模型证明与回执卫生单测 + 三端真机交互验收 | `真实宿主验证通过` | 指定精确模型/档位结单强制校验本次真实推理记录（缺失置 `failed` + `model_unconfirmed`，不自动重跑） |
 | **02 Worker、Subagent 与 Agent Team** | 原文 §2.2 | `subtasks.ts`, `assignment-supervisor.ts`, `adapters/agy-cli.ts`, `adapters/agy-result.ts`, `adapters/agy-transcript.ts`, `adapters/process-group.ts` | 子工单权限收敛、父子 Token 分账与取消回收单测 + 真实 `agy acp` `invoke_subagent` 复验 | `真实宿主验证通过` | `allowSubagents` 落盘继承、父子 Token 归集与运行中取消回收已实证 |
 | **03 并发和资源调度** | 原文 §2、§7；ADR 0003 | `domain.ts`, `execution-admission.ts`, `workspace-manager.ts`, `worktree-lifecycle.ts`, `prepare-worktree.ts`, `assignment-supervisor.ts` | 双池配额、持久化冷却、三态 worktree 自动变基合入、金丝雀/归档回收与受管 `node_modules` 软链过滤测试 | `真实宿主验证通过` | 隔离写单经 `prepareIsolatedWriteReport` 与 `LandingGate` 双层拦截零提交/脏工作树；主分支干净且无冲突时自动变基快进合入 |
 | **04 计算、状态与执行环境分离（本机）** | 原文 §5；`LOCAL-RELIABILITY-PLAN.md` | `store.ts`, `domain.ts`, `input-evidence.ts`, `deploy.ts`, `backup.ts` | 崩溃恢复矩阵、安全核销与一致性备份清理测试（`verification/crash-matrix.test.ts` 等） | `隔离验证通过` | 云端托管与跨机器常驻按边界后置 |
@@ -22,7 +22,7 @@
 | **09 三端原生全双工交互** | 原文 §4.1；ADR 0002、0004 | `resident-router.ts`, `inbox.ts`, `codex-inbox.ts`, `outbox-relay.ts`, `receipt-format.ts`, `hooks/*`, `adapters/*` | 三端矩阵、原窗回投与回执分段测试 + 三端真机交互验收 | `真实宿主验证通过` | AGY App 空闲原窗经 `/router/push-claim` 零重模型渲染 |
 | **10 多信道交付** | 原文 §4.2 | `delivery-ledger.ts`, `delivery-audit.ts`, `outbox-relay.ts`, `forge-channel.ts`, `forge-providers.ts`, `panel.ts`, `rex-observer.ts` | 6 级投递证据、SSE 去重、面板与观察器测试 | `隔离验证通过` | 真实外部消息/邮件/PR 发送按边界禁止 |
 | **11 人工介入和审批** | 原文 §8.2 | `domain.ts`, `panel.ts`, `outbox-relay.ts`, `workspace-guard.ts`, `hooks/*`, `adapters/agy-cli.ts` | 应用内审批卡、幂等锁与服务端拒绝词拦截测试（`verification/agy-app-approval.test.ts`） | `隔离验证通过` | AGY App 仅限应用内审批（侧栏置顶卡 + 原窗快捷回复，零系统模态弹窗） |
-| **12 前台接管和跨体系迁移** | ADR 0003 | `domain.ts`, `http-mcp.ts`, `cli.ts` | 同池换窗、版本校验与跨池迁移测试（`verification/foreground.test.ts`） | `隔离验证通过` | 跨机与网页/SSH 接管按边界后置 |
+| **12 前台接管和跨体系迁移** | ADR 0003 | `domain.ts`, `control-plane-ops.ts`, `http-mcp.ts`, `cli.ts` | 同池换窗、版本校验与跨池迁移测试（`verification/foreground.test.ts`） | `隔离验证通过` | 跨机与网页/SSH 接管按边界后置 |
 | **13 独立 Watchdog** | 原文 §6；`LOCAL-RELIABILITY-PLAN.md` | `independent-watchdog.ts`, `watchdog.ts`, `watchdog-anomaly.ts`, `watchdog-semantic.ts` | 零 LLM 快停、健康审计豁免与 L2 语义诊断测试 + 真实 `agy` 隔离语义冒烟 | `真实宿主验证通过` | 致命环境错误、高频报错打转与同范围连读触发自动暂停；单文件无写连读与高步数写单零编辑仅软告警 |
 | **14 性能、Token 与成本** | 原文 §7 | `model-evidence.ts`, `model-proof.ts`, `model-router.ts`, `report.ts`, `canary.ts` | 本地基准、模型证明、非缓存预算与金丝雀排除测试（`npm run benchmark:local`） | `真实宿主验证通过` | 硬预算上限默认关闭；选配启用时按非缓存 Token 核算并在人工恢复时按新代次重计 |
 | **15 长期记忆、Router 扩展与多模型协同** | 原文 §8.1 | `decision-memory.ts`, `model-router.ts`, `execution-admission.ts` | `project`/`session` 作用域、冲突记录与跨月查询测试（`verification/decision-memory.test.ts`） | `隔离验证通过` | 真实跨月模型召回质量与专项微调待后续授权评估 |

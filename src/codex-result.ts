@@ -1,11 +1,11 @@
 import { closeSync, fstatSync, openSync, readSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
-import { execFileSync } from 'node:child_process'
 import type { Domain, ReportInput } from './domain.ts'
 import type { WorkerHandle, WorkerInput } from './contracts.ts'
 import { evaluateHostInputHistory } from './input-evidence.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
+import { assertNoAssignmentProcessesSync } from './adapters/process-group.ts'
 
 export type CodexAnswerPhase = 'final_answer' | 'partial_answer' | 'unphased'
 
@@ -492,10 +492,9 @@ export function recoverReadOnlyTickets(domain: Domain, ids: string[], home?: str
     if (!report) throw new Error('缺少对应 Codex 终态证据 ' + id)
     return {id, report}
   })
-  const processes = execFileSync('/bin/ps', ['eww', '-axo', 'pid=,command='], {encoding:'utf8', maxBuffer:32*1024*1024})
-  if (!processes.trim()) throw new Error('无法确认进程状态')
+  const busyAssignments = assertNoAssignmentProcessesSync(candidates.map(c => c.report.assignmentId))
   return domain.store.atomic(() => candidates.map(({id, report}) => {
-    if (processes.includes('SA_ASSIGNMENT_ID=' + report.assignmentId)) throw new Error('仍有子进程 ' + id)
+    if (busyAssignments.has(report.assignmentId)) throw new Error('仍有子进程 ' + id)
     if (domain.store.getTicketIndex(id)?.status !== 'needs_reconcile') throw new Error('工单状态已变化 ' + id)
     return domain.recoverCodexAnswer(id, report)
   }))

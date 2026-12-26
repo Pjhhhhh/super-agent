@@ -17,6 +17,8 @@ import {
   type LaunchContext,
   type MissedResultCandidate,
   type ModelEvidenceSource,
+  type NativeAttentionBridgeDecision,
+  type NativeAttentionBridgeRequest,
   type OrchestratorModelProof,
   type QuiescenceProbeOptions,
   type QuiescenceState,
@@ -66,6 +68,7 @@ import {
   findAssignmentProcessIdsAsync,
   isProcessGroupAlive,
   listProcessGroupPids,
+  terminateAssignmentProcessTree,
 } from './process-group.ts'
 import {
   SANDBOX_EXEC_PATH,
@@ -378,6 +381,28 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   setAttentionBridge(bridge: AgyCliAttentionBridge): void {
     this.attentionBridge = bridge
+  }
+
+  setNativeAttentionBridge(
+    bridge: (request: NativeAttentionBridgeRequest) => Promise<NativeAttentionBridgeDecision>,
+  ): void {
+    this.attentionBridge = async request => {
+      const session = this.sessions.get(request.assignmentId)
+      const decision = await bridge({
+        method: 'item/commandExecution/requestApproval',
+        requestId: `agy-${request.assignmentId}-${request.generation}-${Date.now()}`,
+        ticketId: request.ticketId,
+        assignmentId: request.assignmentId,
+        generation: request.generation,
+        ...(session?.sessionId ? { threadId: session.sessionId } : {}),
+        itemId: '',
+        rawParams: {},
+        kind: request.kind,
+        prompt: request.prompt,
+        options: request.options ?? [],
+      })
+      return { allow: decision.allow, ...(decision.reply !== undefined ? { reply: decision.reply } : {}) }
+    }
   }
 
   hasExplicitTokenUsageCallback(): boolean {
@@ -1368,48 +1393,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     }
 
     const pgid = handle.pgid
-    if (pgid && pgid > 1 && Number.isSafeInteger(pgid)) {
-      const sameOwner = !session || (session.pgid === pgid && session.ctx.generation === handle.generation && session.sessionId === handle.hostSessionId)
-      if (sameOwner) {
-        try { process.kill(-pgid, 'SIGTERM') } catch {}
-        const deadline = Date.now() + this.stopGraceMs
-        while (Date.now() < deadline && isProcessGroupAlive(pgid)) {
-          await sleep(25)
-        }
-        if (isProcessGroupAlive(pgid)) {
-          try { process.kill(-pgid, 'SIGKILL') } catch {}
-          const killDeadline = Date.now() + 300
-          while (Date.now() < killDeadline && isProcessGroupAlive(pgid)) {
-            await sleep(20)
-          }
-        }
-      }
-    }
-    try {
-      const tagged = await findAssignmentProcessIdsAsync(handle.assignmentId)
-      if (tagged.length > 0) {
-        for (const pid of tagged) {
-          try { process.kill(pid, 'SIGTERM') } catch {}
-        }
-        const tagDeadline = Date.now() + this.stopGraceMs
-        let remaining = tagged
-        while (Date.now() < tagDeadline) {
-          remaining = await findAssignmentProcessIdsAsync(handle.assignmentId)
-          if (remaining.length === 0) break
-          await sleep(30)
-        }
-        if (remaining.length > 0) {
-          for (const pid of remaining) {
-            try { process.kill(pid, 'SIGKILL') } catch {}
-          }
-          const killTagDeadline = Date.now() + 300
-          while (Date.now() < killTagDeadline) {
-            if ((await findAssignmentProcessIdsAsync(handle.assignmentId)).length === 0) break
-            await sleep(20)
-          }
-        }
-      }
-    } catch {}
+    const sameOwner = !session || (session.pgid === pgid && session.ctx.generation === handle.generation && session.sessionId === handle.hostSessionId)
+    await terminateAssignmentProcessTree({
+      assignmentId: handle.assignmentId,
+      ownedPgid: pgid,
+      samePgidOwner: sameOwner,
+      stopGraceMs: this.stopGraceMs,
+      killWaitMs: 300,
+    }).catch(() => {})
     this.syncTranscriptUsage(handle.assignmentId, handle.generation, handle.hostSessionId)
   }
 

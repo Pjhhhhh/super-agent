@@ -1,6 +1,6 @@
 /** @author Pjh */
-
 import { APPROVAL_CLASSIFIER_INLINE_JS } from './workspace-guard.ts'
+import { INTERNAL_ROUTER_PROMPT_PREFIX, ROUTER_EMPTY_CWD_SUFFIX } from './window-session-ledger.ts'
 
 const PANEL_STYLE = `
 :root {
@@ -1275,8 +1275,8 @@ const PANEL_SCRIPT = String.raw`
       if (!s) return false;
       const titleText = String(s.title || '').trim();
       const wsText = String(s.workspace || '');
-      if (titleText.indexOf('你是 Super Agent 全局常驻轻量只读 Router。') === 0) return false;
-      if (wsText.slice(-17) === '/router-empty-cwd') return false;
+      if (titleText.indexOf(${JSON.stringify(INTERNAL_ROUTER_PROMPT_PREFIX)}) === 0) return false;
+      if (wsText.slice(-${ROUTER_EMPTY_CWD_SUFFIX.length}) === ${JSON.stringify(ROUTER_EMPTY_CWD_SUFFIX)}) return false;
       if (s.status === 'active') return true;
       if (Number(s.activeTicketCount || 0) > 0) return true;
       if (Array.isArray(s.ticketIds) && s.ticketIds.some(function (id) { return Boolean(activeTicketMap[id]); })) return true;
