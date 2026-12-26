@@ -1091,3 +1091,104 @@ test('Wave 2: CoordinatorControlPlane 幂等写入 cancel-intent、Store.takeOve
     }
   })
 })
+
+test('审批意图复合词与疑问/引号反例: 后端与面板同源一致且经真实 Fast Path 拒绝/放行', async () => {
+  const html = renderPanelHtml()
+  const fnMatch = /function classifyApprovalOption\(optText\)\s*\{[\s\S]*?\n\}/.exec(html)
+  assert.ok(fnMatch, '面板 HTML 应内联 classifyApprovalOption')
+  const panelClassify = new Function(`${fnMatch![0]}; return classifyApprovalOption;`)() as (v: unknown) => string
+
+  const cases: readonly [string, 'allow' | 'deny' | 'unknown'][] = [
+    ['允许', 'allow'],
+    ['批准。', 'allow'],
+    ['允许执行', 'allow'],
+    ['批准执行', 'allow'],
+    ['同意执行', 'allow'],
+    ['确认执行', 'allow'],
+    ['放行执行', 'allow'],
+    ['继续执行', 'allow'],
+    ['仅本次允许', 'allow'],
+    ['allow_once', 'allow'],
+    ['allow execution', 'allow'],
+    ['拒绝执行', 'deny'],
+    ['不允许执行', 'deny'],
+    ['不批准执行', 'deny'],
+    ['不同意', 'deny'],
+    ['不要执行', 'deny'],
+    ['暂不执行', 'deny'],
+    ['取消', 'deny'],
+    ['do not allow', 'deny'],
+    ['允许？', 'unknown'],
+    ['允许执行?', 'unknown'],
+    ['批准执行？', 'unknown'],
+    ['"允许执行"', 'unknown'],
+    ['「允许」', 'unknown'],
+  ]
+  for (const [text, expected] of cases) {
+    assert.equal(classifyApprovalOptionIntent(text), expected, `后端 classifyApprovalOptionIntent(${JSON.stringify(text)})`)
+    assert.equal(panelClassify(text), expected, `面板 classifyApprovalOption(${JSON.stringify(text)})`)
+  }
+
+  await withTempRoot(async root => {
+    const ws = join(root, 'repo')
+    initGitRepo(ws)
+    const paths = resolvePaths({ homeDir: join(root, 'sa-home') })
+    const mem = new InMemoryExecutorAdapter()
+    const coord = new CoordinatorServer({
+      paths,
+      port: 0,
+      adapters: { memory: mem },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+    })
+    const port = await coord.start()
+    try {
+      const [ticket] = coord.domain.submit({
+        opId: 'att-compound-1',
+        workspace: ws,
+        message: '复合审批测试',
+        channel: { surface: 'agy-cli', clientSessionId: 'win-att' },
+        tasks: [{ title: '复合审批', instructions: 'run', mode: 'live_read', role: 'worker', targetPool: 'agy-cli' }],
+      })
+      await coord.domain.dispatchTick({ memory: mem })
+      const launched = coord.domain.get(ticket!.id)!
+      const postTurn = async (text: string, triggerId: string) => {
+        const res = await fetch(`http://127.0.0.1:${port}/router/turn`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${coord.authToken}` },
+          body: JSON.stringify({ surface: 'agy-cli', clientSessionId: 'win-att', workspace: ws, text, triggerId }),
+        })
+        assert.equal(res.status, 200)
+        return await res.json() as { route: string; routerInvoked: boolean }
+      }
+
+      const att1 = coord.domain.raiseAttention({
+        id: launched.id,
+        assignmentId: launched.assignmentId!,
+        generation: launched.generation,
+        kind: 'approval',
+        prompt: '是否允许删除？',
+        options: ['允许执行', '拒绝执行'],
+      })
+      const r1 = await postTurn('拒绝执行', 'trg-att-deny')
+      assert.equal(r1.route, 'fast_path')
+      assert.equal(r1.routerInvoked, false)
+      assert.equal((coord.domain.store.getAttention(att1.id)?.response as { allow?: boolean } | null)?.allow, false)
+
+      const att2 = coord.domain.raiseAttention({
+        id: launched.id,
+        assignmentId: launched.assignmentId!,
+        generation: launched.generation,
+        kind: 'approval',
+        prompt: '是否允许输出摘要？',
+        options: ['允许执行', '拒绝执行'],
+      })
+      const r2 = await postTurn('允许执行', 'trg-att-allow')
+      assert.equal(r2.route, 'fast_path')
+      assert.equal(r2.routerInvoked, false)
+      assert.equal((coord.domain.store.getAttention(att2.id)?.response as { allow?: boolean } | null)?.allow, true)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
