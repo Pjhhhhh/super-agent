@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:f
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { key } from '../vendor/deepseek/core/index.ts'
+import { resolveAgyBrainDirCandidates } from './adapters/agy-result.ts'
 import { readAgyTranscriptModelEvidence, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { readCodexRolloutModelEvidence, readCodexRolloutUsage, resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 import {
@@ -428,11 +429,7 @@ function runCommandAsync(
 
 function resolveAgyBrainCandidates(homeDir?: string, brainDirs?: readonly string[]): string[] {
   if (brainDirs && brainDirs.length > 0) return [...brainDirs]
-  const list: string[] = []
-  if (homeDir) list.push(join(homeDir, 'agy-gemini', 'antigravity-cli', 'brain'))
-  list.push(join(homedir(), '.gemini', 'antigravity-cli', 'brain'))
-  list.push(join(homedir(), '.gemini', 'antigravity', 'brain'))
-  return [...new Set(list)]
+  return resolveAgyBrainDirCandidates({ homeDir, includeUserDefaults: true })
 }
 
 function collectAgyInvokeProof(
@@ -466,7 +463,7 @@ function collectAgyInvokeProof(
         confirmedModel = ev.latestModel
         modelEvidenceSource = 'agy_transcript'
         if (requestedModel) {
-          const matched = agyModelsMatch(requestedModel, ev.latestModel)
+          const matched = agyModelsMatch(ev.latestModel, requestedModel)
           runtimeModelConfirmed = matched
           modelMismatch = !matched
         } else {

@@ -54,6 +54,12 @@ import {
   selectPermissionOutcome,
 } from '../workspace-guard.ts'
 import { extractLatestReportDraftFromTranscript, parseRetryAfterFromText, type ExtractedReportDraft } from './agy-report-draft.ts'
+import {
+  checkAgyInputInHistory,
+  collectAgyMissedResult,
+  resolveAgyBrainDirCandidates,
+  resolveAgyTranscriptPath,
+} from './agy-result.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptModelEvidence } from './agy-transcript.ts'
 export { extractLatestReportDraftFromTranscript, parseRetryAfterFromText, type ExtractedReportDraft }
 import {
@@ -564,17 +570,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     return ['acp', '--stdio', '--dangerously-skip-permissions', '--gemini-dir', isolatedGeminiDir, '--app-data-dir', 'antigravity-cli']
   }
 
-  private resolveBrainDirCandidates(): string[] {
-    if (this.explicitTranscriptBrainDir) return [this.transcriptBrainDir]
-    const isolatedBrain = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
-    return isolatedBrain === this.transcriptBrainDir
-      ? [this.transcriptBrainDir]
-      : [isolatedBrain, this.transcriptBrainDir]
+  private resolveBrainDirCandidates(assignmentId?: string | null, generation?: number | null): string[] {
+    if (this.explicitTranscriptBrainDir) {
+      return resolveAgyBrainDirCandidates({ extraBrainDirs: [this.transcriptBrainDir] })
+    }
+    return resolveAgyBrainDirCandidates({
+      homeDir: this.options.paths.homeDir,
+      assignmentId,
+      generation,
+      extraBrainDirs: [this.transcriptBrainDir],
+    })
   }
 
   private syncTranscriptUsage(assignmentId: string, generation: number, hostSessionId: string): boolean {
     if (!hostSessionId) return false
-    for (const brainDir of this.resolveBrainDirCandidates()) {
+    for (const brainDir of this.resolveBrainDirCandidates(assignmentId, generation)) {
       const usage = readAgySessionTreeUsage({
         brainDir,
         conversationId: hostSessionId,
@@ -588,9 +598,9 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     return false
   }
 
-  private readRuntimeModelEvidence(hostSessionId: string, minTimestamp?: string | null) {
+  private readRuntimeModelEvidence(hostSessionId: string, minTimestamp?: string | null, assignmentId?: string | null, generation?: number | null) {
     if (!hostSessionId) return null
-    for (const brainDir of this.resolveBrainDirCandidates()) {
+    for (const brainDir of this.resolveBrainDirCandidates(assignmentId, generation)) {
       const ev = readAgyTranscriptModelEvidence({
         brainDir,
         conversationId: hostSessionId,
@@ -619,7 +629,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const requestedEffort = handle.requestedReasoningEffort ?? null
     const session = this.sessions.get(handle.assignmentId)
     const trEv = (requestedModel || requestedEffort)
-      ? this.readRuntimeModelEvidence(handle.hostSessionId, handle.startedAt ?? null)
+      ? this.readRuntimeModelEvidence(handle.hostSessionId, handle.startedAt ?? null, handle.assignmentId, handle.generation)
       : null
     const verdict = evaluateAgyRuntimeEvidence({
       transcript: trEv,
@@ -1092,13 +1102,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     env.SA_GENERATION = String(ctx.generation)
     env.SA_WORKER_HOST = '1'
 
-    const safeId = ctx.assignmentId.replace(/[^A-Za-z0-9._-]/g, '_')
-    const assignmentTmpDir = join(this.options.paths.homeDir, 'tmp', `${safeId}-g${ctx.generation}`)
-    mkdirSync(assignmentTmpDir, { recursive: true, mode: 0o700 })
-    env.TMPDIR = assignmentTmpDir
-    env.TMP = assignmentTmpDir
-    env.TEMP = assignmentTmpDir
-
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.closed) throw new Error('AgyCliAdapter 已关闭')
@@ -1470,138 +1473,28 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     return this.inspectGroup(handle, true)
   }
 
-  private resolveTranscriptPath(hostSessionId: string, preferFull = false): string | null {
-    const sid = hostSessionId.trim()
-    if (!sid || sid.includes('/') || sid.includes('\\') || sid.includes('..') || sid.includes('\0')) {
-      return null
-    }
-    const candidates = preferFull ? ['transcript_full.jsonl', 'transcript.jsonl'] : ['transcript.jsonl']
-    for (const brainDir of this.resolveBrainDirCandidates()) {
-      for (const fileName of candidates) {
-        const transcriptPath = join(brainDir, sid, '.system_generated', 'logs', fileName)
-        if (existsSync(transcriptPath)) return transcriptPath
-      }
-    }
-    return null
+  private resolveTranscriptPath(
+    hostSessionId: string,
+    preferFull = false,
+    assignmentId?: string | null,
+    generation?: number | null,
+  ): string | null {
+    return resolveAgyTranscriptPath({
+      brainDirs: this.resolveBrainDirCandidates(assignmentId, generation),
+      hostSessionId,
+      preferFull,
+    })
   }
 
   checkInputInHistory(
     handle: WorkerHandle,
     input: WorkerInput,
   ): 'found' | 'missing' | 'unknown' {
-    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId, false)
-    if (!transcriptPath) return 'unknown'
-    const extractTextBlocks = (value: unknown): string[] => {
-      if (typeof value === 'string') return value ? [value] : []
-      if (Array.isArray(value)) {
-        const blocks: string[] = []
-        for (const item of value) {
-          if (typeof item === 'string' && item.length > 0) blocks.push(item)
-          else if (typeof item === 'object' && item !== null) {
-            const rec = item as Record<string, unknown>
-            if (typeof rec.text === 'string' && rec.text.length > 0) blocks.push(rec.text)
-          }
-        }
-        return blocks
-      }
-      if (typeof value === 'object' && value !== null) {
-        const rec = value as Record<string, unknown>
-        if (typeof rec.text === 'string' && rec.text.length > 0) return [rec.text]
-      }
-      return []
-    }
-    const extractTrustedAgyUserInput = (parsed: unknown): { readonly blocks: readonly string[]; readonly truncated: boolean } | null => {
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
-      const obj = parsed as Record<string, unknown>
-      const rawType = typeof obj.type === 'string' ? obj.type.toUpperCase() : ''
-      const isTruncated = obj.truncated === true
-        || (Array.isArray(obj.truncated_fields) && obj.truncated_fields.some(f => String(f).toLowerCase() === 'content'))
-      if (rawType) {
-        if (rawType !== 'USER_INPUT') return null
-        if (isTruncated) return { blocks: [], truncated: true }
-        return { blocks: extractTextBlocks(obj.content), truncated: false }
-      }
-      if (obj.role === 'user') {
-        if (isTruncated) return { blocks: [], truncated: true }
-        const textBlocks = extractTextBlocks(obj.text)
-        return { blocks: textBlocks.length > 0 ? textBlocks : extractTextBlocks(obj.content), truncated: false }
-      }
-      return null
-    }
-    const scanTranscriptFile = (targetPath: string): {
-      readonly blocks: string[]
-      readonly truncated: boolean
-      readonly sawTruncatedUserInput: boolean
-      readonly corruptedLines: number
-      readonly mtimeMs: number
-    } | null => {
-      let fd: number | undefined
-      let raw = ''
-      let mtimeMs = 0
-      let truncated = false
-      try {
-        fd = openSync(targetPath, 'r')
-        const stat = fstatSync(fd)
-        const size = stat.size
-        mtimeMs = stat.mtimeMs
-        const start = Math.max(0, size - 1024 * 1024)
-        truncated = start > 0
-        const len = size - start
-        const bytes = Buffer.alloc(len)
-        raw = bytes.toString('utf8', 0, readSync(fd, bytes, 0, len, start))
-      } catch {
-        return null
-      } finally {
-        if (fd !== undefined) {
-          try { closeSync(fd) } catch {}
-        }
-      }
-      const lines = raw.split('\n')
-      if (truncated) lines.shift()
-      let corruptedLines = 0
-      let sawTruncatedUserInput = false
-      const blocks: string[] = []
-      for (const line of lines) {
-        if (!line.trim()) continue
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(line)
-        } catch {
-          corruptedLines++
-          continue
-        }
-        const entry = extractTrustedAgyUserInput(parsed)
-        if (!entry) continue
-        if (entry.truncated) {
-          sawTruncatedUserInput = true
-          continue
-        }
-        for (const block of entry.blocks) {
-          if (block) blocks.push(block)
-        }
-      }
-      return { blocks, truncated, sawTruncatedUserInput, corruptedLines, mtimeMs }
-    }
-    let scan = scanTranscriptFile(transcriptPath)
-    if (!scan) return 'unknown'
-    if (scan.sawTruncatedUserInput) {
-      const fullPath = this.resolveTranscriptPath(handle.hostSessionId, true)
-      if (fullPath && fullPath !== transcriptPath) {
-        const fullScan = scanTranscriptFile(fullPath)
-        if (fullScan) scan = fullScan
-      }
-    }
-    return evaluateHostInputHistory(
-      {
-        blocks: scan.blocks,
-        frameDelimiters: ['\n\n'],
-        truncated: scan.truncated || scan.sawTruncatedUserInput,
-        corruptedLines: scan.corruptedLines,
-        historyMtimeMs: scan.mtimeMs,
-      },
-      input,
+    return checkAgyInputInHistory({
+      brainDirs: this.resolveBrainDirCandidates(handle.assignmentId, handle.generation),
       handle,
-    )
+      input,
+    })
   }
 
   collectMissedResult(
@@ -1614,95 +1507,14 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     },
   ): MissedResultCandidate | null {
     const active = this.sessions.get(handle.assignmentId)
-    if (active && !active.exited && active.promptInFlight) {
-      return null
-    }
-    const transcriptPath = this.resolveTranscriptPath(handle.hostSessionId, true)
-    if (!transcriptPath) return null
-    let raw = ''
-    try {
-      raw = readFileSync(transcriptPath, 'utf8')
-    } catch {
-      return null
-    }
-    const lines = raw.split('\n')
-    let lastReply = ''
-    let sawTrailingStepFailure = false
-    let pendingSubagentReply = false
-    let transcriptStopReason: string | null = null
-    for (const line of lines) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      let row: Record<string, unknown>
-      try {
-        row = asRecord(JSON.parse(trimmed))
-      } catch {
-        continue
-      }
-      const rawStop = firstNonEmptyString(row.stopReason, row.stop_reason, asRecord(row.result).stopReason)
-      if (rawStop) transcriptStopReason = rawStop
-      const rowType = typeof row.type === 'string' ? row.type.toUpperCase() : ''
-      const rowSource = typeof row.source === 'string' ? row.source.toUpperCase() : ''
-      const rowStatus = typeof row.status === 'string' ? row.status.toUpperCase() : ''
-      const isFailedStep = rowStatus === 'ERROR' || rowStatus === 'CANCELED' || rowStatus === 'CANCELLED'
-      if (rowType === 'SYSTEM_MESSAGE') {
-        pendingSubagentReply = false
-        continue
-      }
-      if (rowType === 'GENERIC') {
-        if (isFailedStep) sawTrailingStepFailure = true
-        const genericText = firstNonEmptyString(row.content, row.text)
-        if (genericText.includes('Created the following subagent:')) {
-          pendingSubagentReply = true
-        }
-        continue
-      }
-      if (rowType !== 'PLANNER_RESPONSE' && (rowType || rowSource !== 'MODEL')) continue
-      if (isFailedStep) {
-        sawTrailingStepFailure = true
-        continue
-      }
-      const text = firstNonEmptyString(row.content, row.text, asRecord(row.message).content)
-      if (text) {
-        lastReply = text
-        sawTrailingStepFailure = false
-      }
-    }
-    if (!lastReply) return null
-    const stopReason = active?.lastStopReason ?? transcriptStopReason
-    const exitCode = active?.exited ? active.lastExitCode : null
-    const incompleteByStop = Boolean(stopReason && stopReason !== 'end_turn')
-    const incompleteByExit = Boolean(exitCode !== null && exitCode !== 0 && stopReason !== 'end_turn')
-    const requirementsVersion = handle.requirementsVersion ?? 1
-    if (incompleteByStop || incompleteByExit || sawTrailingStepFailure || pendingSubagentReply) {
-      return {
-        assignmentId: handle.assignmentId,
-        generation: handle.generation,
-        requirementsVersion,
-        threadId: handle.hostSessionId,
-        turnId: handle.hostTurnId ?? null,
-        summary: lastReply,
-        accepted: false,
-        evidence: [{
-          source: 'agy.transcript.planner_response',
-          threadId: handle.hostSessionId,
-          incomplete: true,
-          ...(stopReason ? { stopReason } : {}),
-          ...(exitCode !== null ? { exitCode } : {}),
-          recovered: true,
-        }],
-      }
-    }
-    return {
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-      requirementsVersion,
-      threadId: handle.hostSessionId,
-      turnId: handle.hostTurnId ?? null,
-      summary: lastReply,
-      accepted: true,
-      evidence: [{ source: 'agy.transcript.planner_response', threadId: handle.hostSessionId, recovered: true }],
-    }
+    return collectAgyMissedResult({
+      brainDirs: this.resolveBrainDirCandidates(handle.assignmentId, handle.generation),
+      handle,
+      lastStopReason: active?.lastStopReason ?? null,
+      exited: active?.exited === true,
+      lastExitCode: active?.lastExitCode ?? null,
+      promptInFlight: Boolean(active && !active.exited && active.promptInFlight),
+    })
   }
 
   private spawnManagedChild(p: {

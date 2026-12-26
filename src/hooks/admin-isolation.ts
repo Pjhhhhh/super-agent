@@ -1,11 +1,16 @@
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
-  canonicalizePath,
+  SENSITIVE_STATE_TOKEN_PATTERN,
+  collectWorkerProtectedHomePaths,
   expandHomeVars,
-  extractAllPathArgs,
-  extractSuperAgentSubcommandFromTokens,
+  extractAllToolTargetPaths,
   isPathInsideOrEqual,
+  resolveCanonicalPath,
+  resolveCanonicalPath as canonicalizePath,
+} from '../path-isolation.ts'
+import {
+  extractSuperAgentSubcommandFromTokens,
   isTrustedAwaitOutboxSegment,
   isTrustedSuperAgentBackupSegment,
   isTrustedSuperAgentReadOnlySegment,
@@ -43,23 +48,14 @@ export function checkAdminIsolationBlock(
     : (typeof toolArgs.cwd === 'string' && toolArgs.cwd.trim()
         ? toolArgs.cwd.trim()
         : (workspace === NO_WORKSPACE ? homedir() : workspace))
-  const adminDirCanon = canonicalizePath(join(homeDir, 'admin'), homeDir)
-  const adminTokenCanon = canonicalizePath(join(homeDir, 'admin', 'admin.token'), homeDir)
-  const backupsDirCanon = canonicalizePath(join(homeDir, 'backups'), homeDir)
-  const homeDirCanon = canonicalizePath(homeDir, homeDir)
-  const worktreesDirCanon = canonicalizePath(join(homeDir, 'worktrees'), homeDir)
-  const workspaceCanon = workspace !== NO_WORKSPACE ? canonicalizePath(workspace, homeDir) : ''
-  const baseDirCanon = canonicalizePath(expandHomeVars(baseDir, homeDir), homedir())
-  const workerProtectedFiles = isWorker
-    ? [
-        canonicalizePath(join(homeDir, 'auth.token'), homeDir),
-        canonicalizePath(join(homeDir, 'state.sqlite'), homeDir),
-        canonicalizePath(join(homeDir, 'state.sqlite-wal'), homeDir),
-        canonicalizePath(join(homeDir, 'state.sqlite-shm'), homeDir),
-        canonicalizePath(join(homeDir, 'daemon.json'), homeDir),
-        canonicalizePath(join(homeDir, 'worker-claims'), homeDir),
-      ]
-    : []
+  const adminDirCanon = resolveCanonicalPath(join(homeDir, 'admin'), homeDir)
+  const adminTokenCanon = resolveCanonicalPath(join(homeDir, 'admin', 'admin.token'), homeDir)
+  const backupsDirCanon = resolveCanonicalPath(join(homeDir, 'backups'), homeDir)
+  const homeDirCanon = resolveCanonicalPath(homeDir, homeDir)
+  const worktreesDirCanon = resolveCanonicalPath(join(homeDir, 'worktrees'), homeDir)
+  const workspaceCanon = workspace !== NO_WORKSPACE ? resolveCanonicalPath(workspace, homeDir) : ''
+  const baseDirCanon = resolveCanonicalPath(expandHomeVars(baseDir, homeDir), homedir())
+  const workerProtectedFiles = isWorker ? collectWorkerProtectedHomePaths(homeDir) : []
 
   const isSafeWorktreePath = (canon: string): boolean => Boolean(
     workspaceCanon
@@ -82,8 +78,8 @@ export function checkAdminIsolationBlock(
 
   const isOwnWorkerTokenValue = (val: string): boolean => {
     if (!isWorker || !val || val.includes('..')) return false
-    const canon = canonicalizePath(val, baseDir)
-    const tokenDirCanon = canonicalizePath(join(homeDir, 'worker-tokens'), homeDir)
+    const canon = resolveCanonicalPath(val, baseDir)
+    const tokenDirCanon = resolveCanonicalPath(join(homeDir, 'worker-tokens'), homeDir)
     return isPathInsideOrEqual(canon, tokenDirCanon) && /^[A-Za-z0-9._-]+\.token$/.test(basename(canon))
   }
 
@@ -94,18 +90,18 @@ export function checkAdminIsolationBlock(
   ): boolean => {
     const expanded = expandHomeVars(rawTarget.trim(), homeDir, envMap)
     if (!expanded) return false
-    const canon = canonicalizePath(expanded, dirBase)
+    const canon = resolveCanonicalPath(expanded, dirBase)
     return isSensitiveCanon(canon)
   }
 
   const isRecursiveSearchTool = /^(?:grep_search|find_by_name|list_dir|Grep|Glob|LS)$/i.test(toolName)
-  const extractedPathArgs = extractAllPathArgs(toolName, toolArgs)
+  const extractedPathArgs = extractAllToolTargetPaths(toolName, toolArgs)
   for (const rawTarget of extractedPathArgs) {
     if (hitsProtectedTarget(rawTarget)) {
       return '禁止 Router 或 Worker 访问 Super Agent 独立管理凭证（admin/）或备份目录（backups/）。'
     }
     if (isRecursiveSearchTool && !allowBroadParentScan) {
-      const canon = canonicalizePath(expandHomeVars(rawTarget, homeDir), baseDir)
+      const canon = resolveCanonicalPath(expandHomeVars(rawTarget, homeDir), baseDir)
       if (enclosesProtectedDir(canon)) {
         return '禁止 Router 或 Worker 扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
       }
@@ -152,7 +148,7 @@ export function checkAdminIsolationBlock(
           '',
         )
       }
-      const workerSensitive = isWorker && /(?:auth\.token|state\.sqlite|daemon\.json|worker-claims|worker-tokens)/i.test(scannable)
+      const workerSensitive = isWorker && (SENSITIVE_STATE_TOKEN_PATTERN.test(scannable) || /worker-tokens/i.test(scannable))
       if (workerSensitive || scannable.includes(homeDirCanon) || scannable.includes(homeDir)) {
         return '禁止 Router 或 Worker 通过复杂 Shell 表达式访问管理凭证或执行受限管理操作。'
       }
@@ -170,7 +166,7 @@ export function checkAdminIsolationBlock(
         if (rt.includes('$')) {
           const dollarPrefix = rt.slice(0, rt.indexOf('$'))
           const pDir = dollarPrefix
-            ? canonicalizePath(dollarPrefix.endsWith('/') ? dollarPrefix : dirname(dollarPrefix), baseDir)
+            ? resolveCanonicalPath(dollarPrefix.endsWith('/') ? dollarPrefix : dirname(dollarPrefix), baseDir)
             : baseDirCanon
           if (isSensitiveCanon(pDir) || (!allowBroadParentScan && enclosesProtectedDir(pDir))) {
             return '禁止 Router 或 Worker 通过未展开变量遍历 Super Agent 状态目录。'
@@ -180,7 +176,7 @@ export function checkAdminIsolationBlock(
           if (hitsProtectedTarget(rt, baseDir, roughEnvMap)) {
             return '禁止 Router 或 Worker 通过 Shell 访问独立管理目录（admin/）或备份目录（backups/）。'
           }
-          if (hasRoughRecursive && !allowBroadParentScan && enclosesProtectedDir(canonicalizePath(rt, baseDir))) {
+          if (hasRoughRecursive && !allowBroadParentScan && enclosesProtectedDir(resolveCanonicalPath(rt, baseDir))) {
             return '禁止 Router 或 Worker 递归扫描包含独立管理凭证（admin/）或备份目录（backups/）的状态根目录。'
           }
         }

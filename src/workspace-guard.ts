@@ -1,7 +1,45 @@
 import { existsSync, realpathSync, statSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, posix, relative, resolve as resolvePath, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from 'node:path'
 import { isNoWorkspace, type AccessMode, type GitDeliveryMode } from './contracts.ts'
 import type { SuperAgentPaths } from './paths.ts'
+import {
+  SENSITIVE_HARD_DENY_DIR_NAMES,
+  SENSITIVE_ISOLATED_DIR_NAMES,
+  SENSITIVE_READABLE_LOG_DIR_NAMES,
+  SENSITIVE_STATE_FILE_NAMES,
+  SENSITIVE_STATE_TOKEN_PATTERN,
+  SENSITIVE_WRITE_PROTECTED_DIR_NAMES,
+  assertSafePathInput,
+  buildCodexSensitiveFilesystemMap,
+  canonicalizePath,
+  collectSensitiveHardDenyDirs,
+  collectSensitiveIsolatedDirs,
+  collectSensitiveStateFiles,
+  collectSensitiveWriteProtectedDirs,
+  expandHomeVars,
+  expandPathVariants,
+  extractPatchTargetPaths,
+  isPathStrictlyInsideDir,
+  resolveCanonicalPath,
+} from './path-isolation.ts'
+
+export {
+  SENSITIVE_HARD_DENY_DIR_NAMES,
+  SENSITIVE_ISOLATED_DIR_NAMES,
+  SENSITIVE_READABLE_LOG_DIR_NAMES,
+  SENSITIVE_STATE_FILE_NAMES,
+  SENSITIVE_STATE_TOKEN_PATTERN,
+  SENSITIVE_WRITE_PROTECTED_DIR_NAMES,
+  assertSafePathInput,
+  buildCodexSensitiveFilesystemMap,
+  canonicalizePath,
+  collectSensitiveHardDenyDirs,
+  collectSensitiveIsolatedDirs,
+  collectSensitiveStateFiles,
+  collectSensitiveWriteProtectedDirs,
+  expandPathVariants,
+  isPathStrictlyInsideDir,
+}
 
 export const RESIDENT_ROUTER_MCP_NAME = 'super-agent-router'
 
@@ -20,25 +58,6 @@ export const ALLOWED_ROUTER_TOOLS = new Set([
   'sa_diagnose',
   'sa_open_panel',
 ])
-
-export const SENSITIVE_STATE_FILE_NAMES = [
-  'state.sqlite',
-  'state.sqlite-wal',
-  'state.sqlite-shm',
-  'daemon.json',
-  'auto-route-policy.json',
-  'worker-sessions.json',
-  'agy-app-endpoint.json',
-  'cli-sessions.json',
-  'settings.json',
-] as const
-
-export const SENSITIVE_HARD_DENY_DIR_NAMES = ['admin', 'backups'] as const
-export const SENSITIVE_ISOLATED_DIR_NAMES = ['admin', 'backups', 'worker-claims', 'worker-tokens'] as const
-export const SENSITIVE_WRITE_PROTECTED_DIR_NAMES = ['worker-claims', 'worker-tokens', 'direct-turns', 'leases', 'logs', 'seatbelt'] as const
-export const SENSITIVE_READABLE_LOG_DIR_NAMES = ['leases', 'logs', 'seatbelt'] as const
-
-export const SENSITIVE_STATE_TOKEN_PATTERN = /(?:^|[\\/\s"'])(?:auth\.token|admin\.token|state\.sqlite(?:-wal|-shm)?|direct-turns|worker-tokens|worker-claims|daemon\.json|agy-app-endpoint\.json|auto-route-policy\.json|worker-sessions\.json|cli-sessions\.json|(?:antigravity-cli|antigravity|super-agent|\.gemini|\.codex)[\\/]settings\.json)(?:$|[\\/\s"'])/i
 
 const ROUTER_FORBIDDEN_FILE_TOOL_PATTERN = /^(?:read_file|view_file|view_file_outline|view_code_item|list_dir|grep_search|find_by_name|read|grep|glob|ls|fetch)$/i
 const ROUTER_WRITE_OR_SHELL_PATTERN = /(?:write_file|edit_file|write_to_file|replace_file_content|create_file|delete_file|move_file|run_command|apply_patch|\bbash\b|\bshell\b|\bexec_command\b|terminal)/i
@@ -111,48 +130,6 @@ function uniquePaths(paths: readonly string[]): string[] {
   return [...new Set(paths)]
 }
 
-export function assertSafePathInput(rawPath: string, label: string): string {
-  const trimmed = rawPath.trim()
-  if (!trimmed) throw new Error(`${label} 不能为空`)
-  if (/[\0\r\n]/.test(trimmed)) {
-    throw new Error(`${label} 包含非法控制字符，拒绝写入 Seatbelt 策略`)
-  }
-  return trimmed
-}
-
-export function canonicalizePath(targetPath: string, label = '路径'): string {
-  const abs = resolvePath(assertSafePathInput(targetPath, label))
-  if (existsSync(abs)) {
-    try {
-      return realpathSync(abs)
-    } catch {
-      return abs
-    }
-  }
-  const trailing: string[] = []
-  let current = abs
-  while (true) {
-    const parent = dirname(current)
-    if (parent === current) break
-    trailing.unshift(basename(current))
-    current = parent
-    if (existsSync(current)) {
-      try {
-        return join(realpathSync(current), ...trailing)
-      } catch {
-        return abs
-      }
-    }
-  }
-  return abs
-}
-
-export function expandPathVariants(rawPath: string, label = '路径'): string[] {
-  const resolved = resolvePath(assertSafePathInput(rawPath, label))
-  const canonical = canonicalizePath(resolved, label)
-  return uniquePaths([resolved, canonical])
-}
-
 function collectNormalizedPathVariants(rawHome: string): string[] {
   const cleaned = rawHome.replace(/\\/g, '/').replace(/\/+$/, '')
   const variants = new Set<string>()
@@ -165,76 +142,6 @@ function collectNormalizedPathVariants(rawHome: string): string[] {
     if (resolved) variants.add(resolved)
   } catch {}
   return [...variants]
-}
-
-export function isPathStrictlyInsideDir(targetPath: string, containerDir: string): boolean {
-  const rel = relative(containerDir, targetPath)
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
-}
-
-export function collectSensitiveStateFiles(options: {
-  readonly homeDir: string
-  readonly authTokenPath?: string
-  readonly adminTokenPath?: string
-}): string[] {
-  const authTokenPath = options.authTokenPath?.trim() || join(options.homeDir, 'auth.token')
-  const adminTokenPath = options.adminTokenPath?.trim() || join(options.homeDir, 'admin', 'admin.token')
-  return uniquePaths([
-    ...expandPathVariants(authTokenPath, 'authTokenPath'),
-    ...expandPathVariants(adminTokenPath, 'adminTokenPath'),
-    ...SENSITIVE_STATE_FILE_NAMES.flatMap(name => expandPathVariants(join(options.homeDir, name), name)),
-  ])
-}
-
-export function collectSensitiveHardDenyDirs(homeDir: string): string[] {
-  return uniquePaths(SENSITIVE_HARD_DENY_DIR_NAMES.flatMap(name => expandPathVariants(join(homeDir, name), name)))
-}
-
-export function collectSensitiveIsolatedDirs(homeDir: string): string[] {
-  return uniquePaths(SENSITIVE_ISOLATED_DIR_NAMES.flatMap(name => expandPathVariants(join(homeDir, name), name)))
-}
-
-export function collectSensitiveWriteProtectedDirs(homeDir: string, extraDirs: readonly string[] = []): string[] {
-  return uniquePaths([
-    ...SENSITIVE_WRITE_PROTECTED_DIR_NAMES.flatMap(name => expandPathVariants(join(homeDir, name), name)),
-    ...extraDirs.filter(dir => dir.trim().length > 0).flatMap(dir => expandPathVariants(dir, 'extraProtectedDir')),
-  ])
-}
-
-export function buildCodexSensitiveFilesystemMap(options: {
-  readonly homeDir: string
-  readonly authTokenPath: string
-  readonly adminTokenPath?: string
-  readonly workerTokenPath?: string | null
-  readonly allowReadLogDirs?: boolean
-}): Record<string, 'none' | 'read'> {
-  const filesystem: Record<string, 'none' | 'read'> = {}
-  for (const name of SENSITIVE_STATE_FILE_NAMES) {
-    filesystem[canonicalizePath(join(options.homeDir, name), name)] = 'none'
-  }
-  const canonicalAuth = canonicalizePath(options.authTokenPath, 'authTokenPath')
-  filesystem[canonicalAuth] = 'none'
-  const canonicalAdmin = options.adminTokenPath?.trim()
-    ? canonicalizePath(options.adminTokenPath, 'adminTokenPath')
-    : null
-  if (canonicalAdmin) {
-    filesystem[canonicalAdmin] = 'none'
-  }
-  if (options.allowReadLogDirs) {
-    for (const dirName of SENSITIVE_READABLE_LOG_DIR_NAMES) {
-      filesystem[canonicalizePath(join(options.homeDir, dirName), dirName)] = 'read'
-    }
-  }
-  for (const dirName of SENSITIVE_ISOLATED_DIR_NAMES) {
-    filesystem[canonicalizePath(join(options.homeDir, dirName), dirName)] = 'none'
-  }
-  const canonicalWorker = options.workerTokenPath?.trim()
-    ? canonicalizePath(options.workerTokenPath, 'workerTokenPath')
-    : null
-  if (canonicalWorker && canonicalWorker !== canonicalAuth && canonicalWorker !== canonicalAdmin) {
-    filesystem[canonicalWorker] = 'read'
-  }
-  return filesystem
 }
 
 export function parsePermissionOptions(rawOptions: unknown): PermissionOption[] {
@@ -348,6 +255,13 @@ function extractAllWriteTargetPaths(
     if (!Array.isArray(arr)) continue
     for (const item of arr) {
       collectObjectPathFields(asRecord(item), out)
+    }
+  }
+  for (const rawPatch of [mergedInput.patch, mergedInput.input, toolCall.patch, toolCall.input, params.patch, params.input]) {
+    if (typeof rawPatch === 'string' && /\*\*\*\s+(?:Add|Update|Delete)\s+File:/.test(rawPatch)) {
+      for (const target of extractPatchTargetPaths(rawPatch)) {
+        out.add(target)
+      }
     }
   }
   return [...out]
@@ -559,24 +473,7 @@ function normalizeForPlatformPathCompare(p: string): string {
 }
 
 function resolveRealPathWithAncestors(rawPath: string, baseDir: string): string {
-  const resolvedBase = resolvePath(baseDir)
-  const target = isAbsolute(rawPath) ? resolvePath(rawPath) : resolvePath(resolvedBase, rawPath)
-  let realTarget = target
-  const missing: string[] = []
-  let cursor = target
-  while (true) {
-    try {
-      const resolvedCursor = realpathSync(cursor)
-      realTarget = missing.length > 0 ? join(resolvedCursor, ...missing.reverse()) : resolvedCursor
-      break
-    } catch {
-      const parent = dirname(cursor)
-      if (parent === cursor) break
-      missing.push(basename(cursor))
-      cursor = parent
-    }
-  }
-  return realTarget
+  return resolveCanonicalPath(rawPath, baseDir)
 }
 
 function isTokenSafeInsideWorkspace(rawArg: string, workspaceDir: string): boolean {
@@ -1763,12 +1660,7 @@ export function isReadOnlyPermissionAllowed(params: Record<string, unknown>): bo
 }
 
 function expandRuntimeHome(raw: string, homeDir: string, effectiveHome: string): string {
-  return raw
-    .replace(/\$\{SUPER_AGENT_HOME\}/g, homeDir)
-    .replace(/\$SUPER_AGENT_HOME\b/g, homeDir)
-    .replace(/\$\{HOME\}/g, effectiveHome)
-    .replace(/\$HOME\b/g, effectiveHome)
-    .replace(/(^|["'\s=:])~(?=\/|$|["'\s:])/g, `$1${effectiveHome}`)
+  return expandHomeVars(raw, homeDir, null, effectiveHome)
 }
 
 function resolveRealTargetPath(

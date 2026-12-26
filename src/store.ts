@@ -8,6 +8,7 @@ import type {
   ReplyStatus, Thread, Ticket, Trigger, TriggerDisposition,
 } from '../vendor/deepseek/core/index.ts'
 import { threadKey } from '../vendor/deepseek/core/index.ts'
+import { recordDeliveryGenerated } from './delivery-audit.ts'
 import { scanAndRedactSecrets } from './privacy-guard.ts'
 import {
   isNoWorkspace,
@@ -706,18 +707,13 @@ export class Store implements Repositories {
       at,
       at,
     )
-    this.saveDoc('delivery_audit', message.id, {
+    recordDeliveryGenerated(this, {
       outboxId: message.id,
       ticketId: message.ticketId ?? null,
       source: channel.source,
       thread: channel.thread,
       workspace: target.address.workspace ?? null,
-      generatedAt: at,
-      attempts: [],
-      hostAcceptedAt: null,
-      nativeCompletedAt: null,
-      foregroundVisibleAt: null,
-      userReadAt: null,
+      at,
     })
   }
 

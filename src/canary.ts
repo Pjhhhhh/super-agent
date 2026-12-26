@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { resolveAgyBrainDirCandidates, resolveAgyTranscriptPath } from './adapters/agy-result.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 import type { PoolKey } from './contracts.ts'
 import { listenInbox } from './inbox.ts'
@@ -116,10 +117,6 @@ function countTicketApprovalsFromDb(dbPath: string, ticketId: string): number {
   }
 }
 
-function safeSegment(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'worker'
-}
-
 function findWorkerTranscriptPath(homeDir: string, handle: WorkerHandleRow, codexHomeDir?: string): string | null {
   const sessionId = handle.hostSessionId?.trim() ?? ''
   if (handle.adapter === 'codex-app-server') {
@@ -130,34 +127,17 @@ function findWorkerTranscriptPath(homeDir: string, handle: WorkerHandleRow, code
       skipNegativeCache: true,
     })
   }
-  const candidates: string[] = []
-  const workerBrainDirs: string[] = []
-  if (handle.assignmentId && handle.generation !== null) {
-    workerBrainDirs.push(join(homeDir, 'agy-gemini-workers', `${safeSegment(handle.assignmentId)}-g${handle.generation}`, 'antigravity-cli', 'brain'))
-  }
-  if (handle.assignmentId) {
-    workerBrainDirs.push(join(homeDir, 'agy-gemini-workers', safeSegment(handle.assignmentId), 'antigravity-cli', 'brain'))
-  }
-  workerBrainDirs.push(join(homeDir, 'agy-gemini', 'antigravity-cli', 'brain'))
-  if (sessionId && !sessionId.includes('/') && !sessionId.includes('\\') && !sessionId.includes('..')) {
-    for (const brainDir of workerBrainDirs) {
-      candidates.push(join(brainDir, sessionId, '.system_generated', 'logs', 'transcript.jsonl'))
-    }
-  }
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate
-  }
-  for (const brainDir of workerBrainDirs.slice(0, 2)) {
-    if (!existsSync(brainDir)) continue
-    try {
-      for (const entry of readdirSync(brainDir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue
-        const nested = join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl')
-        if (existsSync(nested)) return nested
-      }
-    } catch {}
-  }
-  return null
+  const brainDirs = resolveAgyBrainDirCandidates({
+    homeDir,
+    assignmentId: handle.assignmentId,
+    generation: handle.generation,
+  })
+  return resolveAgyTranscriptPath({
+    brainDirs,
+    hostSessionId: sessionId,
+    preferFull: false,
+    allowSingleDirFallback: true,
+  })
 }
 
 function inspectTranscriptHealth(transcriptPath: string | null): { readonly ptyErrorCount: number; readonly shellExecuted: boolean } {
