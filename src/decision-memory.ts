@@ -103,7 +103,7 @@ function resolveSource(
       ref,
       ticketRef: trigDoc.ticketId ? 'ticket:' + trigDoc.ticketId : null,
       threadRef: 'thread:local:' + (trigDoc.envelope.clientSessionId ?? channel.clientSessionId),
-      triggerRef: 'trigger:' + triggerId,
+      triggerRef: store.triggers.get(triggerId) ? 'trigger:' + triggerId : null,
       assignmentRef: null,
       requirementsVersion: 0,
     }

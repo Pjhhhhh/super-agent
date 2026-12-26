@@ -14,6 +14,7 @@ import {
   type TicketView,
 } from './contracts.ts'
 import { ReconcileError, type AmbiguousEventDoc, type DispatchSummary, type Domain } from './domain.ts'
+import { isAttentionDeferredForChannel } from './event-attention-gate.ts'
 import type { OutboxRelay } from './outbox-relay.ts'
 
 export function parseTakeoverScope(rawScope: unknown): TakeoverScope | undefined {
@@ -156,7 +157,6 @@ export function collectHeartbeatAttentions(
   const ticketById = new Map(tickets.map(t => [t.id, t]))
   const revisions = domain.store.foregroundRevisions()
   const seenIds = new Set<string>()
-  const chanKey = sessionChannel ? `${sessionChannel.surface}:${sessionChannel.clientSessionId}` : null
   const result: HeartbeatAttentionView[] = []
   for (const pending of domain.store.listPendingAttentions()) {
     const projected = projectAttentionForView(pending, {
@@ -171,10 +171,7 @@ export function collectHeartbeatAttentions(
     const keyId = pending.assignmentId.startsWith('ambiguous-event:') ? pending.assignmentId : pending.id
     if (seenIds.has(keyId)) continue
     seenIds.add(keyId)
-    const resp = pending.response as { deferred?: boolean; deferredChannels?: readonly string[] } | null
-    const deferred = Array.isArray(resp?.deferredChannels)
-      ? resp.deferredChannels.includes('*') || (chanKey !== null && resp.deferredChannels.includes(chanKey))
-      : resp?.deferred === true
+    const deferred = isAttentionDeferredForChannel(pending, sessionChannel)
     const projectedTicketId = String(projected.ticketId)
     result.push({
       id: String(projected.id),
@@ -272,9 +269,18 @@ export class CoordinatorControlPlane {
     const expectedReconcileScope = existing && (action === 'cancel' || action === 'resume')
       ? `reconcile:${existing.id}:${action === 'resume' ? 'retry' : 'cancel'}`
       : null
-    const priorReconcileOp = expectedReconcileScope
-      ? this.domain.store.getDoc<{ scope: string }>('op', opId)
-      : undefined
+    const priorReconcileOp = this.domain.store.getDoc<{ scope: string }>('op', opId)
+    const priorCancelIntent = this.domain.store.getDoc<{ scope: string }>('op', `${opId}:cancel-intent`)
+    if (priorCancelIntent) {
+      if (action !== 'cancel' || confirmNoActiveExecution) {
+        throw new Error(`操作号 ${opId} 已绑定取消意图，禁止跨动作复用`)
+      }
+      const dispatch = await this.supervisor.scheduleControls()
+      return { ticket: this.domain.get(ticketId)!, dispatch }
+    }
+    if (priorReconcileOp && existing && priorReconcileOp.scope.startsWith(`reconcile:${existing.id}:`) && expectedReconcileScope !== priorReconcileOp.scope) {
+      throw new Error(`操作号 ${opId} 已用于 ${priorReconcileOp.scope}，禁止跨动作复用`)
+    }
     const isReconcileReplay = Boolean(priorReconcileOp && expectedReconcileScope && priorReconcileOp.scope === expectedReconcileScope)
 
     if (confirmNoActiveExecution && req.checkConfirmPrecondition !== false) {

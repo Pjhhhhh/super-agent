@@ -105,8 +105,8 @@ Super Agent 是面向 macOS 的异步多代理协调器，核心围绕**连续�
 - **环回 Streamable HTTP MCP 与鉴权**：
   - 单个 `Coordinator` 在 `http://127.0.0.1:<port>` 提供服务；stdio 宿主通过 [src/bridges/](../src/bridges/)（`bin/router-mcp-bridge.mjs` 与 `bin/worker-mcp-bridge.mjs` 为薄入口，按 `mtimeMs` 缓存凭证并在 `401` 或网络错误时刷新重试）接入。
   - `/mcp` 暴露 14 个 Router 工具（含面板资源 `ui://super-agent/panel.html`），校验 `Authorization: Bearer <auth.token>`、`Host` 与本地 `Origin` 白名单。
-  - `/mcp/worker` 仅暴露 3 个 Worker 工具（`sa_worker_progress`、`sa_worker_attention`、`sa_worker_report`），硬绑定短期令牌（`0600` 凭证文件传递），`generation` 终止即吊销。
-  - 隔离写单上报完成时，统一经过 `WorkspaceManager.prepareIsolatedWriteReport`（[http-mcp.ts](../src/http-mcp.ts)）：当适配器为 `codex-app-server`（沙箱保护 `.git` 只读）且非 `missed_recovery` 时，先调用 `commitIsolatedWorktreeChanges` 校验非敏感改动并代为提交，再核验工作树干净度与相对基线的新提交。
+  - `/mcp/worker` 暴露 `sa_worker_progress`、`sa_worker_attention`、`sa_worker_report` 与 `sa_worker_handback`，硬绑定短期令牌（`0600` 凭证文件传递），`generation` 终止即吊销；退回事件清除 `event_handled` 并重入评估或回投 `[事件退回待重评]`。
+  - 隔离写单上报完成时，由 `Domain.prepareVerification` 在准入核验（代次、版本、未读输入、冻结状态与未决 `Attention`）通过后才调用 `WorkspaceManager.prepareIsolatedWriteReport`（[domain.ts](../src/domain.ts)）；当适配器为 `codex-app-server`（沙箱保护 `.git` 只读）且非 `missed_recovery` 时，先调用 `commitIsolatedWorktreeChanges` 校验非敏感改动并代为提交，再核验工作树干净度与相对基线的新提交。
   - 控制面与运维 HTTP 路由共 14 条（连同 `/mcp` 与 `/mcp/worker` 共 16 条）：`/healthz`、`/policy`、`/events`、`/sources/poll`、`/threads/lifecycle`、`/router/turn`、`/router/heartbeat`、`/router/foreground`、`/router/push-claim`、`/router/delivery-audit`、`/watchdog/once`、`/watchdog/explain`、`/backup` 与管理令牌门控的 `/admin/reconcile-cancel`。
   - 桌面 `agy app` 使用 `~/.gemini/antigravity`；`agy cli` Worker 隔离解析至 `~/.gemini/antigravity-cli`（独立 Worker 目录位于 `$SUPER_AGENT_HOME/agy-gemini-workers/`）。
 
@@ -146,6 +146,7 @@ Super Agent 是面向 macOS 的异步多代理协调器，核心围绕**连续�
 
 授权分工、生命周期与跨窗接管规则以 [ASSIGNMENT-POLICY.md](ASSIGNMENT-POLICY.md) 为准，10 个核心域的正反真值表见 [INVARIANTS-AND-BOUNDARIES.md](INVARIANTS-AND-BOUNDARIES.md)。本节仅概括关键实现流程：
 
+- **引用读取、事件门禁与模型握手深模块**：[reference-reader.ts](../src/reference-reader.ts) 统一 15 类引用协议（含 `router-turn:`、`outbox:pending` 与 `outbox:<id>`）的鉴权与分页读取；[event-attention-gate.ts](../src/event-attention-gate.ts) 收口多义澄清、外部未授信输入隔离推进及按窗口暂缓判定（`isAttentionDeferredForChannel`）；[agy-model-session.ts](../src/adapters/agy-model-session.ts) 收口 AGY ACP 5 级会话模型握手，[model-proof.ts](../src/model-proof.ts) 通过 `reconcileRouterTurnModelStatus` 统一 `Worker`、`Router` 与 `Watchdog` 三角色运行时证明权威。
 - **分层长期决策记忆**：`sa_memory`（[decision-memory.ts](../src/decision-memory.ts)）区分跨同工作区共享的 `project` 记忆（冲突保留 `conflictDiff`）与仅当前会话可见的 `session` 记忆，写入前经 `assertNoSecrets()` 强拦截。
 - **有序完工门禁**：
 

@@ -1,54 +1,24 @@
 import type {
+  ExecutionPoolKey,
   ModelEvidenceSource,
   OrchestratorModelProof,
   ReasoningEffort,
   ResolvedOrchestratorSnapshot,
-  RoleModel,
 } from './contracts.ts'
 import type { AgyTranscriptModelEvidence } from './adapters/agy-transcript.ts'
 import type { CodexRolloutModelEvidence } from './adapters/codex-transcript.ts'
 import {
   agyModelsMatch,
-  composeAgyObservedModel,
   extractEffortFromModelName,
-  extractModelConfigFromOptions,
   isAgyOrchestratorExecutionModel,
   isAgyOrchestratorModel,
-  parseEffortValue,
-  readAgyServerLogModelEvidence,
-  resolveAgyModelEntry,
-  type AgyObservedModelConfig,
 } from './model-evidence.ts'
 
-export interface AgyModelRpcPort {
-  sendRpc(method: string, params: Record<string, unknown>): Promise<unknown>
-  getObservedConfig(): AgyObservedModelConfig | null
-  resetObservedConfig(): void
-}
-
-export interface AgyModelApplyResult {
-  readonly requestedModel: string | null
-  readonly resolvedModelId: string | null
-  readonly expectedModelName: string | null
-  readonly confirmedModel: string | null
-  readonly hostModelName: string | null
-  readonly modelApplied: boolean
-  readonly modelConfirmed: boolean
-  readonly modelMismatch: boolean
-  readonly explicitModelMismatch: boolean
-  readonly modelUnconfirmed: boolean
-  readonly modelEvidenceSource: ModelEvidenceSource | null
-  readonly modelEvidenceAt: string | null
-  readonly acpVersion: string | null
-  readonly modelEvidenceLogPath: string | null
-  readonly requestedReasoningEffort: ReasoningEffort | null
-  readonly confirmedReasoningEffort: ReasoningEffort | null
-  readonly reasoningConfirmed: boolean
-  readonly reasoningMismatch: boolean
-  readonly reasoningApplied: boolean
-  readonly reasoningEvidenceSource: ModelEvidenceSource | null
-  readonly warning: string | null
-}
+export {
+  applyAgySessionModel,
+  type AgyModelApplyResult,
+  type AgyModelRpcPort,
+} from './adapters/agy-model-session.ts'
 
 export interface RuntimeModelProofVerdict {
   readonly ok: boolean
@@ -91,253 +61,136 @@ export interface AssignmentModelRecord {
   readonly [key: string]: unknown
 }
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {}
+export interface RouterTurnModelStatusLike {
+  readonly requestedModel: string | null
+  readonly resolvedModelId?: string | null
+  readonly confirmedModel: string | null
+  readonly hostModelName?: string | null
+  readonly modelApplied?: boolean
+  readonly modelConfirmed: boolean
+  readonly modelMismatch: boolean
+  readonly modelUnconfirmed?: boolean
+  readonly modelEvidenceSource?: ModelEvidenceSource | null
+  readonly modelEvidenceAt?: string | null
+  readonly acpVersion?: string | null
+  readonly modelEvidenceLogPath?: string | null
+  readonly runtimeModelConfirmed?: boolean
+  readonly runtimeConfirmedModel?: string | null
+  readonly requestedReasoningEffort: string | null
+  readonly confirmedReasoningEffort: string | null
+  readonly reasoningConfirmed: boolean
+  readonly reasoningMismatch: boolean
+  readonly reasoningEvidenceSource?: ModelEvidenceSource | null
+  readonly warning: string | null
 }
 
-function firstNonEmptyString(...candidates: readonly unknown[]): string {
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim()) {
-      return candidate.trim()
+export function reconcileRouterTurnModelStatus(input: {
+  readonly host: ExecutionPoolKey
+  readonly requestedModel: string | null
+  readonly requestedEffort: ReasoningEffort | null
+  readonly priorStatus: RouterTurnModelStatusLike | null
+  readonly configEvidenceSource: ModelEvidenceSource | null
+  readonly verdict: RuntimeModelProofVerdict
+}): {
+  readonly status: RouterTurnModelStatusLike
+  readonly ok: boolean
+  readonly error: string | null
+} {
+  const { host, requestedModel, requestedEffort, priorStatus, configEvidenceSource, verdict } = input
+  const isCodex = host === 'codex-cli'
+  const runtimeSource: ModelEvidenceSource = isCodex ? 'codex_rollout' : 'agy_transcript'
+  const defaultCfgSource: ModelEvidenceSource = isCodex ? 'codex_thread_start' : 'acp_config_options'
+
+  if (verdict.hasRuntimeRecords) {
+    if (isCodex) {
+      const status: RouterTurnModelStatusLike = {
+        requestedModel,
+        resolvedModelId: requestedModel,
+        confirmedModel: verdict.confirmedModel,
+        modelApplied: !verdict.mismatch,
+        modelConfirmed: verdict.runtimeVerified,
+        modelMismatch: verdict.mismatch,
+        modelUnconfirmed: verdict.unconfirmed,
+        modelEvidenceSource: verdict.evidenceSource ?? runtimeSource,
+        modelEvidenceAt: verdict.evidenceAt,
+        runtimeModelConfirmed: verdict.runtimeVerified,
+        runtimeConfirmedModel: verdict.confirmedModel,
+        requestedReasoningEffort: requestedEffort,
+        confirmedReasoningEffort: verdict.confirmedReasoningEffort ?? null,
+        reasoningConfirmed: verdict.reasoningConfirmed ?? !requestedEffort,
+        reasoningMismatch: verdict.reasoningMismatch ?? false,
+        reasoningEvidenceSource: verdict.confirmedReasoningEffort ? runtimeSource : null,
+        warning: verdict.ok ? null : (verdict.reason ?? 'Codex 实际推理模型或档位未确认'),
+      }
+      return {
+        status,
+        ok: verdict.ok,
+        error: verdict.ok ? null : (status.warning || 'Codex 实际推理模型或档位不匹配'),
+      }
     }
-  }
-  return ''
-}
-
-function isStatus429(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && (error as { status?: number }).status === 429
-}
-
-export async function applyAgySessionModel(input: {
-  readonly sessionId: string
-  readonly roleModel: RoleModel
-  readonly currentModelId?: string | null
-  readonly modelsObj?: Record<string, unknown>
-  readonly logDirCandidates: readonly string[]
-  readonly pid?: number | null
-  readonly rethrow429?: boolean
-  readonly port: AgyModelRpcPort
-}): Promise<AgyModelApplyResult> {
-  const { sessionId, roleModel, port } = input
-  const modelsObj = input.modelsObj ?? {}
-  const requestedModelId = typeof roleModel.model === 'string' && roleModel.model.trim()
-    ? roleModel.model.trim()
-    : null
-  const resolvedEntry = requestedModelId
-    ? resolveAgyModelEntry(requestedModelId, modelsObj)
-    : { modelId: null, name: null }
-  const modelId = resolvedEntry.modelId
-  const expectedName = resolvedEntry.name
-  const requestedReasoningEffort: ReasoningEffort | null = roleModel.reasoningEffort ?? null
-
-  let resolvedModelId: string | null = modelId
-  let confirmedModel: string | null = null
-  let hostModelName: string | null = expectedName
-  let modelApplied = !modelId
-  let modelConfirmed = false
-  let modelMismatch = false
-  let explicitModelMismatch = false
-  let modelUnconfirmed = false
-  let modelEvidenceSource: ModelEvidenceSource | null = null
-  let modelEvidenceAt: string | null = null
-  let acpVersion: string | null = null
-  let modelEvidenceLogPath: string | null = null
-  let confirmedReasoningEffort: ReasoningEffort | null = null
-  let reasoningConfirmed = !requestedReasoningEffort
-  let reasoningMismatch = false
-  let reasoningApplied = !requestedReasoningEffort
-  let reasoningEvidenceSource: ModelEvidenceSource | null = null
-  const warnings: string[] = []
-
-  const evaluateCandidate = (
-    candidate: string,
-    source: ModelEvidenceSource,
-    at = new Date().toISOString(),
-    candidateName?: string | null,
-  ): void => {
-    confirmedModel = candidateName?.trim() || candidate
-    modelEvidenceSource = source
-    modelEvidenceAt = at
-    if (
-      modelId
-      && (agyModelsMatch(candidate, modelId, expectedName, modelsObj)
-        || agyModelsMatch(candidate, requestedModelId!, expectedName, modelsObj))
-    ) {
-      modelApplied = true
-      modelConfirmed = true
-      modelMismatch = false
-      explicitModelMismatch = false
-      modelUnconfirmed = false
-    } else {
-      modelApplied = false
-      modelConfirmed = false
-      modelMismatch = true
-      explicitModelMismatch = true
-      modelUnconfirmed = false
-      warnings.push(`${source} 返回模型 ${confirmedModel} 与请求 ${requestedModelId} 不一致`)
+    const status: RouterTurnModelStatusLike = {
+      ...(priorStatus ?? {
+        requestedModel,
+        confirmedModel: verdict.confirmedModel,
+        modelConfirmed: verdict.runtimeVerified,
+        modelMismatch: verdict.mismatch,
+        requestedReasoningEffort: requestedEffort,
+        confirmedReasoningEffort: verdict.confirmedReasoningEffort ?? null,
+        reasoningConfirmed: verdict.reasoningConfirmed ?? !requestedEffort,
+        reasoningMismatch: verdict.reasoningMismatch ?? false,
+        warning: null,
+      }),
+      confirmedModel: verdict.confirmedModel,
+      modelConfirmed: verdict.runtimeVerified,
+      modelMismatch: verdict.mismatch,
+      modelUnconfirmed: verdict.unconfirmed,
+      runtimeModelConfirmed: verdict.runtimeVerified,
+      runtimeConfirmedModel: verdict.mismatch ? verdict.confirmedModel : (verdict.runtimeVerified ? verdict.confirmedModel : null),
+      ...(verdict.evidenceSource ? { modelEvidenceSource: verdict.evidenceSource } : {}),
+      ...(verdict.evidenceAt ? { modelEvidenceAt: verdict.evidenceAt } : {}),
+      ...(verdict.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: verdict.confirmedReasoningEffort } : {}),
+      ...(verdict.reasoningConfirmed !== undefined ? { reasoningConfirmed: verdict.reasoningConfirmed } : {}),
+      ...(verdict.reasoningMismatch !== undefined ? { reasoningMismatch: verdict.reasoningMismatch } : {}),
+      ...(verdict.evidenceSource === runtimeSource && verdict.confirmedReasoningEffort ? { reasoningEvidenceSource: runtimeSource } : {}),
+      warning: verdict.ok ? null : (verdict.reason ?? 'model_unconfirmed'),
+    }
+    return {
+      status,
+      ok: verdict.ok,
+      error: verdict.ok ? null : (status.warning ?? 'AGY Router 实际推理模型不匹配'),
     }
   }
 
-  const applyModelResponse = (
-    raw: unknown,
-    methodSource: 'acp_set_model_result' | 'acp_config_options',
-  ): void => {
-    const res = asRecord(raw)
-    const direct = firstNonEmptyString(res.modelId, res.model)
-    if (direct) {
-      evaluateCandidate(direct, methodSource)
-      return
-    }
-    const cfg = extractModelConfigFromOptions(res.configOptions, methodSource)
-    if (cfg?.modelId && modelId) {
-      const composed = composeAgyObservedModel(cfg, modelId, expectedName)
-      evaluateCandidate(composed.candidateId, cfg.source, cfg.at, composed.candidateName)
-      return
-    }
-    modelApplied = true
-    modelConfirmed = false
-    modelMismatch = false
-    explicitModelMismatch = false
-  }
-
-  if (modelId) {
-    port.resetObservedConfig()
-    try {
-      const raw = await port.sendRpc('session/set_model', { sessionId, modelId })
-      applyModelResponse(raw, 'acp_set_model_result')
-    } catch (error) {
-      if (input.rethrow429 && isStatus429(error)) throw error
-      try {
-        const raw = await port.sendRpc('session/set_config_option', {
-          sessionId,
-          configId: 'model',
-          value: modelId,
-        })
-        applyModelResponse(raw, 'acp_config_options')
-      } catch (fallbackError) {
-        if (input.rethrow429 && isStatus429(fallbackError)) throw fallbackError
-        modelApplied = false
-        if (input.currentModelId && !agyModelsMatch(input.currentModelId, modelId, expectedName, modelsObj)) {
-          confirmedModel = input.currentModelId
-          modelMismatch = true
-          explicitModelMismatch = true
+  const fallbackCfgSource = configEvidenceSource
+    ?? (priorStatus?.modelEvidenceSource === runtimeSource ? defaultCfgSource : (priorStatus?.modelEvidenceSource ?? null))
+  const status: RouterTurnModelStatusLike = {
+    ...(priorStatus ?? {
+      requestedModel,
+      ...(isCodex ? { resolvedModelId: requestedModel, modelApplied: false } : {}),
+      confirmedModel: null,
+      modelConfirmed: false,
+      modelMismatch: false,
+      requestedReasoningEffort: requestedEffort,
+      confirmedReasoningEffort: null,
+      reasoningConfirmed: !requestedEffort,
+      reasoningMismatch: false,
+      warning: null,
+    }),
+    modelUnconfirmed: true,
+    runtimeModelConfirmed: false,
+    runtimeConfirmedModel: null,
+    modelEvidenceSource: fallbackCfgSource,
+    modelEvidenceAt: null,
+    ...(isCodex
+      ? {
+          reasoningEvidenceSource: priorStatus?.reasoningEvidenceSource === runtimeSource
+            ? (priorStatus?.confirmedReasoningEffort ? defaultCfgSource : null)
+            : (priorStatus?.reasoningEvidenceSource ?? null),
         }
-        warnings.push(`模型设置被拒绝: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`)
-      }
-    }
-
-    const obs1 = port.getObservedConfig()
-    if (!modelConfirmed && !explicitModelMismatch && obs1?.modelId) {
-      const composed = composeAgyObservedModel(obs1, modelId, expectedName)
-      evaluateCandidate(composed.candidateId, obs1.source, obs1.at, composed.candidateName)
-    }
-
-    if (!modelConfirmed && !explicitModelMismatch && modelApplied) {
-      try {
-        const cfgRaw = await port.sendRpc('session/set_config_option', {
-          sessionId,
-          configId: 'model',
-          value: modelId,
-        })
-        applyModelResponse(cfgRaw, 'acp_config_options')
-      } catch {}
-    }
-
-    const obs2 = port.getObservedConfig()
-    if (!modelConfirmed && !explicitModelMismatch && obs2?.modelId) {
-      const composed = composeAgyObservedModel(obs2, modelId, expectedName)
-      evaluateCandidate(composed.candidateId, obs2.source, obs2.at, composed.candidateName)
-    }
-
-    if (!modelConfirmed && !explicitModelMismatch && modelApplied) {
-      for (const logDir of input.logDirCandidates) {
-        const logEv = readAgyServerLogModelEvidence({ logDir, sessionId, pid: input.pid ?? null })
-        if (!logEv) continue
-        acpVersion = logEv.acpVersion
-        modelEvidenceLogPath = logEv.logPath
-        hostModelName = logEv.hostModelName
-        if (logEv.resolvedModelId) resolvedModelId = logEv.resolvedModelId
-        evaluateCandidate(logEv.hostModelName, 'agy_acp_server_log', logEv.at, logEv.hostModelName)
-        break
-      }
-    }
-
-    if (!modelConfirmed && !explicitModelMismatch) {
-      modelUnconfirmed = true
-      warnings.push(`model_unconfirmed: 无法证明实际模型（请求 ${requestedModelId}）`)
-    }
+      : {}),
+    warning: 'model_unconfirmed: 当前回合缺少实际推理记录，未沿用上轮运行时证明',
   }
-
-  if (requestedReasoningEffort && !explicitModelMismatch) {
-    const mapped = requestedReasoningEffort === 'max' ? 'xhigh' : requestedReasoningEffort
-    try {
-      const raw = await port.sendRpc('session/set_config_option', {
-        sessionId,
-        configId: 'thought_level',
-        value: mapped,
-      })
-      const res = asRecord(raw)
-      const directEffort = firstNonEmptyString(res.value, res.thoughtLevel, res.effort)
-      const cfgEffort = extractModelConfigFromOptions(res.configOptions, 'acp_config_options')?.thoughtLevel
-        ?? port.getObservedConfig()?.thoughtLevel
-        ?? null
-      const resolvedEffort = parseEffortValue(directEffort)
-        ?? cfgEffort
-        ?? extractEffortFromModelName(confirmedModel ?? resolvedModelId)
-      if (resolvedEffort) {
-        confirmedReasoningEffort = resolvedEffort
-        reasoningEvidenceSource = directEffort
-          ? 'acp_config_options'
-          : (port.getObservedConfig()?.source ?? 'acp_config_options')
-        if (resolvedEffort === mapped || resolvedEffort === requestedReasoningEffort) {
-          reasoningConfirmed = true
-          reasoningMismatch = false
-          reasoningApplied = true
-        } else {
-          reasoningConfirmed = false
-          reasoningMismatch = true
-          reasoningApplied = false
-          warnings.push(`推理档位返回 ${resolvedEffort} 与请求 ${mapped} 不一致`)
-        }
-      } else {
-        confirmedReasoningEffort = null
-        reasoningConfirmed = false
-        reasoningMismatch = false
-        reasoningApplied = true
-      }
-    } catch (error) {
-      if (input.rethrow429 && isStatus429(error)) throw error
-      reasoningApplied = false
-      reasoningConfirmed = false
-      warnings.push(`推理档位 ${mapped} 设置失败: ${error instanceof Error ? error.message : String(error)}`)
-    }
-  }
-
-  return {
-    requestedModel: requestedModelId,
-    resolvedModelId,
-    expectedModelName: expectedName,
-    confirmedModel,
-    hostModelName,
-    modelApplied,
-    modelConfirmed,
-    modelMismatch,
-    explicitModelMismatch,
-    modelUnconfirmed,
-    modelEvidenceSource,
-    modelEvidenceAt,
-    acpVersion,
-    modelEvidenceLogPath,
-    requestedReasoningEffort,
-    confirmedReasoningEffort,
-    reasoningConfirmed,
-    reasoningMismatch,
-    reasoningApplied,
-    reasoningEvidenceSource,
-    warning: warnings.length ? warnings.join('; ') : null,
-  }
+  return { status, ok: true, error: null }
 }
 
 export function evaluateAgyRuntimeEvidence(input: {

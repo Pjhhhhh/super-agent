@@ -33,6 +33,7 @@ import {
   type TaskInput,
 } from './contracts.ts'
 import { Domain } from './domain.ts'
+import { isAttentionDeferredForChannel } from './event-attention-gate.ts'
 import { createConsistencyBackup, inspectExistingSqliteStartupSha, listBackups } from './backup.ts'
 import { installHostHooks } from './hooks-config.ts'
 import { CoordinatorServer } from './http-mcp.ts'
@@ -2416,15 +2417,8 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const isAmbiguousAttention = (a: WaitAttention): boolean =>
       a.ambiguous === true || String(a.assignmentId ?? '').startsWith('ambiguous-event:')
-    const waitChanKey = scopeSurface && sessionId ? `${scopeSurface}:${sessionId}` : null
-    const isDeferredForWaiter = (a: WaitAttention): boolean => {
-      const resp = a.response
-      if (Array.isArray(resp?.deferredChannels)) {
-        return resp.deferredChannels.includes('*')
-          || (waitChanKey !== null && resp.deferredChannels.includes(waitChanKey))
-      }
-      return resp?.deferred === true
-    }
+    const isDeferredForWaiter = (a: WaitAttention): boolean =>
+      isAttentionDeferredForChannel(a, scopeSurface && sessionId ? { surface: scopeSurface, clientSessionId: sessionId } : null)
     const formatAttentionLine = (a: WaitAttention, matchedCandidates?: readonly WaitCandidate[]) => {
       const id = String(a.id ?? '')
       if (isAmbiguousAttention(a) && matchedCandidates?.length) {

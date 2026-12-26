@@ -7,7 +7,8 @@ import {
   parseEffortValue,
   type AgyObservedModelConfig,
 } from '../model-evidence.ts'
-import { applyAgySessionModel, evaluateAgyRuntimeEvidence } from '../model-proof.ts'
+import { evaluateAgyRuntimeEvidence, reconcileRouterTurnModelStatus } from '../model-proof.ts'
+import { applyAgySessionModel } from './agy-model-session.ts'
 import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from '../paths.ts'
 import { isRouterPermissionAllowed, RESIDENT_ROUTER_MCP_NAME } from '../workspace-guard.ts'
 import { readAgyTranscriptModelEvidence, snapshotAgyTranscriptBoundary } from './agy-transcript.ts'
@@ -468,29 +469,17 @@ export class AgyRouterHostDriver implements RouterHostDriver {
               priorReasoningMismatch: this.modelStatus?.reasoningMismatch, priorEvidenceSource: this.modelStatus?.modelEvidenceSource ?? null,
               priorEvidenceAt: this.modelStatus?.modelEvidenceAt ?? null, requireRuntimeEffortProof: false,
             })
-            if (verdict.hasRuntimeRecords) {
-              this.modelStatus = {
-                ...(this.modelStatus ?? { requestedModel: reqModel, confirmedModel: verdict.confirmedModel, modelConfirmed: verdict.runtimeVerified, modelMismatch: verdict.mismatch, requestedReasoningEffort: reqEffort, confirmedReasoningEffort: verdict.confirmedReasoningEffort ?? null, reasoningConfirmed: verdict.reasoningConfirmed ?? !reqEffort, reasoningMismatch: verdict.reasoningMismatch ?? false, warning: null }),
-                confirmedModel: verdict.confirmedModel, modelConfirmed: verdict.runtimeVerified, modelMismatch: verdict.mismatch, modelUnconfirmed: verdict.unconfirmed,
-                runtimeModelConfirmed: verdict.runtimeVerified, runtimeConfirmedModel: verdict.mismatch ? verdict.confirmedModel : (verdict.runtimeVerified ? verdict.confirmedModel : null),
-                ...(verdict.evidenceSource ? { modelEvidenceSource: verdict.evidenceSource } : {}), ...(verdict.evidenceAt ? { modelEvidenceAt: verdict.evidenceAt } : {}),
-                ...(verdict.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: verdict.confirmedReasoningEffort } : {}),
-                ...(verdict.reasoningConfirmed !== undefined ? { reasoningConfirmed: verdict.reasoningConfirmed } : {}),
-                ...(verdict.reasoningMismatch !== undefined ? { reasoningMismatch: verdict.reasoningMismatch } : {}),
-                ...(verdict.evidenceSource === 'agy_transcript' && verdict.confirmedReasoningEffort ? { reasoningEvidenceSource: 'agy_transcript' as const } : {}),
-                warning: verdict.ok ? null : (verdict.reason ?? 'model_unconfirmed'),
-              }
-              ctx.onModelStatusChange?.(this.modelStatus)
-              if (!verdict.ok) throw new Error(this.modelStatus.warning ?? 'AGY Router 实际推理模型不匹配')
-            } else {
-              const fallbackCfgSource = this.configEvidenceSource ?? (this.modelStatus?.modelEvidenceSource === 'agy_transcript' ? 'acp_config_options' : (this.modelStatus?.modelEvidenceSource ?? null))
-              this.modelStatus = {
-                ...(this.modelStatus ?? { requestedModel: reqModel, confirmedModel: null, modelConfirmed: false, modelMismatch: false, requestedReasoningEffort: reqEffort, confirmedReasoningEffort: null, reasoningConfirmed: !reqEffort, reasoningMismatch: false, warning: null }),
-                modelUnconfirmed: true, runtimeModelConfirmed: false, runtimeConfirmedModel: null, modelEvidenceSource: fallbackCfgSource, modelEvidenceAt: null,
-                warning: 'model_unconfirmed: 当前回合缺少实际推理记录，未沿用上轮运行时证明',
-              }
-              ctx.onModelStatusChange?.(this.modelStatus)
-            }
+            const reconciled = reconcileRouterTurnModelStatus({
+              host: 'agy-cli',
+              requestedModel: reqModel,
+              requestedEffort: reqEffort,
+              priorStatus: this.modelStatus,
+              configEvidenceSource: this.configEvidenceSource,
+              verdict,
+            })
+            this.modelStatus = reconciled.status
+            ctx.onModelStatusChange?.(this.modelStatus)
+            if (!reconciled.ok) throw new Error(reconciled.error ?? 'AGY Router 实际推理模型不匹配')
           }
           return { reply: this.replyText.trim() || '已完成处理。', hostSessionId: sessionId, modelStatus: this.modelStatus }
         } catch (error) {

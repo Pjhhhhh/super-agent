@@ -14,6 +14,7 @@ import {
   type PoolKey,
   type TicketSummaryView,
   type TicketView,
+  type TokenUsageSummary,
   type WorkerAsyncEvent,
 } from './contracts.ts'
 import type { DispatchSummary, Domain, ReportInput } from './domain.ts'
@@ -106,14 +107,7 @@ export class AssignmentSupervisor {
       adapter.setTokenUsageCallback((assignmentId, generation, usage) => {
         if (this.stopped) return
         try {
-          const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
-          if (updated && !this.stopped) {
-            this.onNotifyChange('worker.usage', updated)
-            this.onDrainOutbox()
-            if (updated.status === 'pause_requested') {
-              void this.scheduleControls().catch(() => {})
-            }
-          }
+          this.recordWorkerUsage(assignmentId, generation, usage)
         } catch (error) {
           if (!this.stopped) throw error
         }
@@ -652,11 +646,23 @@ export class AssignmentSupervisor {
     return pending
   }
 
+  recordWorkerUsage(assignmentId: string, generation: number, usage: TokenUsageSummary): TicketView | null {
+    const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
+    if (updated && !this.stopped) {
+      this.onNotifyChange('worker.usage', updated)
+      this.onDrainOutbox()
+      if (updated.status === 'pause_requested') {
+        void this.scheduleControls().catch(() => {})
+      }
+    }
+    return updated ?? null
+  }
+
   async submitWorkerReport(
     tokenRecord: WorkerTokenRecord,
     reportInput: ReportInput,
   ): Promise<{ readonly view: TicketView; readonly asyncVerifying: boolean }> {
-    const prepared = this.domain.prepareVerification(tokenRecord.ticketId, reportInput)
+    const prepared = this.domain.prepareVerification(tokenRecord.ticketId, reportInput, { preflightIsolatedWrite: true })
     let view = prepared.view
     if (prepared.proceed && prepared.handle) {
       const verifying = this.verifyResult(

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import WebSocket from 'ws'
 import type { ModelEvidenceSource, RoleModel } from '../contracts.ts'
 import { parseEffortValue } from '../model-evidence.ts'
-import { evaluateCodexRuntimeEvidence } from '../model-proof.ts'
+import { evaluateCodexRuntimeEvidence, reconcileRouterTurnModelStatus } from '../model-proof.ts'
 import type { SuperAgentPaths } from '../paths.ts'
 import { buildCodexSensitiveFilesystemMap, RESIDENT_ROUTER_MCP_NAME } from '../workspace-guard.ts'
 import {
@@ -380,28 +380,18 @@ export class CodexRouterHostDriver implements RouterHostDriver {
         priorReasoningMismatch: this.modelStatus?.reasoningMismatch, priorEvidenceSource: this.modelStatus?.modelEvidenceSource ?? null,
         priorEvidenceAt: this.modelStatus?.modelEvidenceAt ?? null,
       })
-      if (verdict.hasRuntimeRecords) {
-        this.modelStatus = {
-          requestedModel: reqModel, resolvedModelId: reqModel, confirmedModel: verdict.confirmedModel, modelApplied: !verdict.mismatch,
-          modelConfirmed: verdict.runtimeVerified, modelMismatch: verdict.mismatch, modelUnconfirmed: verdict.unconfirmed,
-          modelEvidenceSource: verdict.evidenceSource ?? 'codex_rollout', modelEvidenceAt: verdict.evidenceAt,
-          runtimeModelConfirmed: verdict.runtimeVerified, runtimeConfirmedModel: verdict.confirmedModel,
-          requestedReasoningEffort: reqEffort, confirmedReasoningEffort: verdict.confirmedReasoningEffort ?? null,
-          reasoningConfirmed: verdict.reasoningConfirmed ?? !reqEffort, reasoningMismatch: verdict.reasoningMismatch ?? false,
-          reasoningEvidenceSource: verdict.confirmedReasoningEffort ? 'codex_rollout' : null,
-          warning: verdict.ok ? null : (verdict.reason ?? 'Codex 实际推理模型或档位未确认'),
-        }
+      if (verdict.hasRuntimeRecords || reqModel || reqEffort) {
+        const reconciled = reconcileRouterTurnModelStatus({
+          host: 'codex-cli',
+          requestedModel: reqModel,
+          requestedEffort: reqEffort,
+          priorStatus: this.modelStatus,
+          configEvidenceSource: this.configEvidenceSource,
+          verdict,
+        })
+        this.modelStatus = reconciled.status
         ctx.onModelStatusChange?.(this.modelStatus)
-        if (!verdict.ok) throw new Error(this.modelStatus.warning || 'Codex 实际推理模型或档位不匹配')
-      } else if (reqModel || reqEffort) {
-        const fallbackCfgSource = this.configEvidenceSource ?? (this.modelStatus?.modelEvidenceSource === 'codex_rollout' ? 'codex_thread_start' : (this.modelStatus?.modelEvidenceSource ?? null))
-        this.modelStatus = {
-          ...(this.modelStatus ?? { requestedModel: reqModel, resolvedModelId: reqModel, confirmedModel: null, modelApplied: false, modelConfirmed: false, modelMismatch: false, requestedReasoningEffort: reqEffort, confirmedReasoningEffort: null, reasoningConfirmed: !reqEffort, reasoningMismatch: false, warning: null }),
-          modelUnconfirmed: true, runtimeModelConfirmed: false, runtimeConfirmedModel: null, modelEvidenceSource: fallbackCfgSource, modelEvidenceAt: null,
-          reasoningEvidenceSource: this.modelStatus?.reasoningEvidenceSource === 'codex_rollout' ? (this.modelStatus?.confirmedReasoningEffort ? 'codex_thread_start' : null) : (this.modelStatus?.reasoningEvidenceSource ?? null),
-          warning: 'model_unconfirmed: 当前回合缺少实际推理记录，未沿用上轮运行时证明',
-        }
-        ctx.onModelStatusChange?.(this.modelStatus)
+        if (!reconciled.ok) throw new Error(reconciled.error ?? 'Codex 实际推理模型或档位不匹配')
       }
       return { reply: text || '已完成处理。', hostSessionId: threadId, modelStatus: this.modelStatus }
     } catch (error) {

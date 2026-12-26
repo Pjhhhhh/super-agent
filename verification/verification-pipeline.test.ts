@@ -152,7 +152,7 @@ test('canary strict mode requires worktree artifact and invokes drainOutbox', as
                 const handle = server.domain.store.getWorkerHandle(t.assignmentId)
                 if (handle) {
                   writeFakeTranscript(homeDir, t.assignmentId, t.generation, handle.hostSessionId, [
-                    JSON.stringify({ type: 'tool_call', name: 'run_command', command: 'cat CANARY.txt' }),
+                    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'cat CANARY.txt' } }] }),
                   ])
                   if (t.title.includes('write') && writeArtifact) {
                     mkdirSync(handle.workspaceDir, { recursive: true })
