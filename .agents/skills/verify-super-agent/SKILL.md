@@ -44,7 +44,7 @@ Checks:
 
 ## Drive
 
-Run all 9 scenarios (add `--live-hosts` to execute real `agy-cli` and `codex-cli` Workers):
+Run all 10 scenarios (add `--live-hosts` to execute real `agy-cli` and `codex-cli` Workers):
 
 ```bash
 node .agents/skills/verify-super-agent/scripts/run-scenario.mjs \
@@ -53,7 +53,7 @@ node .agents/skills/verify-super-agent/scripts/run-scenario.mjs \
   --evidence-dir .gemini/tmp/verify-evidence
 ```
 
-Individual scenarios (`--scenario 01`..`09`) map 1:1 to [features/README.md](features/README.md):
+Individual scenarios (`--scenario 01`..`10`) map 1:1 to [features/README.md](features/README.md):
 1. `01-daemon-cli-and-doctor`
 2. `02-auto-route-hooks-and-takeover`
 3. `03-seatbelt-pty-and-worktree-isolation`
@@ -63,12 +63,13 @@ Individual scenarios (`--scenario 01`..`09`) map 1:1 to [features/README.md](fea
 7. `07-auto-route-concurrent-write-and-continuity`
 8. `08-daily-ux-lifecycle-fastpath-pushclaim-and-recovery`
 9. `09-daily-ux-attention-complexity-follow-and-diagnose`
+10. `10-daily-ux-watchdog-autostop-reconcile-and-handback`
 
-Isolated release canary check (uses an ephemeral isolated daemon by default; pass `--home <dir>` or `--production` only when explicitly authorized):
+Isolated release canary check (supports `agy-cli`, `codex-cli`, or `all`; pass `--home <dir>` or `--production` only when explicitly authorized):
 
 ```bash
 node .agents/skills/verify-super-agent/scripts/verify-release-canary.mjs \
-  --surface agy-cli --since 24h \
+  --surface all --since 24h \
   --evidence-dir .gemini/tmp/verify-evidence
 ```
 
@@ -84,6 +85,7 @@ All verification artifacts are written under `.gemini/tmp/verify-evidence/`:
 - `07-auto-route-concurrent-write-and-continuity.json`
 - `08-daily-ux-lifecycle-fastpath-pushclaim-and-recovery.json`
 - `09-daily-ux-attention-complexity-follow-and-diagnose.json`
+- `10-daily-ux-watchdog-autostop-reconcile-and-handback.json`
 - `prod-doctor-readonly.json` (read-only snapshot)
 
 Proof standards:

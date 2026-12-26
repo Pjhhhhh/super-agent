@@ -4,16 +4,19 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { inspectTranscriptExecutionHealth } from '../../../../src/adapters/codex-transcript.ts'
 import { scanAssignmentProcessTreeAsync } from '../../../../src/adapters/process-group.ts'
 import { buildSeatbeltProfile } from '../../../../src/adapters/seatbelt.ts'
-import { DEFAULT_HOST_ROUTING_SETTINGS } from '../../../../src/contracts.ts'
+import { DEFAULT_HOST_ROUTING_SETTINGS, type HostWorkerAdapter } from '../../../../src/contracts.ts'
+import { CoordinatorControlPlane } from '../../../../src/control-plane-ops.ts'
 import { Domain } from '../../../../src/domain.ts'
+import { isAttentionDeferredForChannel } from '../../../../src/event-attention-gate.ts'
 import { checkAdminIsolationBlock } from '../../../../src/hooks/admin-isolation.ts'
 import { formatOutboxReceipts } from '../../../../src/hooks/coordinator-client.ts'
 import { CoordinatorServer } from '../../../../src/http-mcp.ts'
 import { formatInboxReceiptLines } from '../../../../src/inbox.ts'
 import { agyModelsMatch } from '../../../../src/model-evidence.ts'
-import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof } from '../../../../src/model-proof.ts'
+import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof, reconcileRouterTurnModelStatus } from '../../../../src/model-proof.ts'
 import { resolvePoolRoleModel } from '../../../../src/model-router.ts'
 import { OutboxRelay } from '../../../../src/outbox-relay.ts'
 import {
@@ -30,7 +33,10 @@ import {
   type RouterHostTurnContext,
 } from '../../../../src/resident-router.ts'
 import { getTicketMeta } from '../../../../src/subtasks.ts'
+import { inspectTranscriptForAnomalies } from '../../../../src/watchdog-anomaly.ts'
+import { createWatchdogSemanticDiagnoseHook } from '../../../../src/watchdog-semantic.ts'
 import { Watchdog } from '../../../../src/watchdog.ts'
+import { isPollutedInternalRouterSessionRow } from '../../../../src/window-session-ledger.ts'
 import {
   classifyApprovalOptionIntent,
   evaluateAgyWorkerPermission,
@@ -330,7 +336,40 @@ async function checkApprovalAndTakeoverFastPathInvariant(): Promise<number> {
           throw new Error(`Invariant 3 violated: foregroundRevision=${expectedRev} failed ticket exact title exited Fast Path (got ${failedTitleRes.route})`)
         }
         const rowAfterFailed = coord.domain.store.getTicketIndex(launched.id)!
-        coord.domain.store.updateTicketIndex({ ...rowAfterFailed, status: 'paused', waitReason: 'p' })
+        coord.domain.store.updateTicketIndex({ ...rowAfterFailed, status: 'needs_reconcile', waitReason: 'nr' })
+        const nrTitleRes = await coord.residentRouter.handleTurn({
+          surface: 'agy-app',
+          clientSessionId: owner,
+          workspace: dir,
+          text: '恢复 t 任务',
+          triggerId: `inv3-nr-title-${expectedRev}`,
+        })
+        if (nrTitleRes.route !== 'fast_path') {
+          throw new Error(`Invariant 3 violated: foregroundRevision=${expectedRev} needs_reconcile title exited Fast Path (got ${nrTitleRes.route})`)
+        }
+        const rowAfterNr = coord.domain.store.getTicketIndex(launched.id)!
+        coord.domain.store.updateTicketIndex({ ...rowAfterNr, status: 'paused', waitReason: 'p' })
+      }
+      const origConfirm = mem.confirmQuiescence
+      const nrHandle = coord.domain.store.getWorkerHandle(launched.assignmentId!)!
+      coord.domain.store.saveWorkerHandle({ ...nrHandle, status: 'running', endedAt: null })
+      const nrRow = coord.domain.store.getTicketIndex(launched.id)!
+      coord.domain.store.updateTicketIndex({ ...nrRow, status: 'needs_reconcile', stopTarget: null, waitReason: 'nr-unq' })
+      mem.confirmQuiescence = async () => ({ quiescent: false, unknown: true, reason: '执行端尚未静默' })
+      try {
+        cases += 1
+        const nrErr = await coord.residentRouter.handleTurn({
+          surface: 'agy-app',
+          clientSessionId: 'win-2',
+          workspace: dir,
+          text: '恢复 t 任务',
+          triggerId: 'inv3-nr-err',
+        })
+        if (nrErr.route !== 'fast_path' || nrErr.routerInvoked !== false || !nrErr.reply.includes('控制失败')) {
+          throw new Error(`Invariant 3 violated: title Fast Path swallowed error: ${JSON.stringify(nrErr)}`)
+        }
+      } finally {
+        mem.confirmQuiescence = origConfirm
       }
     } finally {
       await coord.stop()
@@ -361,7 +400,7 @@ async function checkGenerationBoundaryInvariant(): Promise<number> {
     maxGateRetries: 2,
     landingGate: async ctx => (ctx.generation === 1 ? { passed: false, summary: 'gate-fail' } : { passed: true }),
   })
-  const routes = ['resume', 'reconcile_retry', 'orphan_recover', 'gate_retry'] as const
+  const routes = ['resume', 'reconcile_retry', 'orphan_recover', 'gate_retry', 'reconcile_startup'] as const
   let cases = 0
   try {
     for (const route of routes) {
@@ -376,7 +415,7 @@ async function checkGenerationBoundaryInvariant(): Promise<number> {
       const p1 = domain.beginLaunch(ticket!.id)!
       const h1 = await adapter.startAssignment(p1.ctx, p1.roleModel)
       domain.confirmLaunch({ ticketId: ticket!.id, assignmentId: p1.ctx.assignmentId, generation: 1, launchAttemptId: p1.ctx.launchAttemptId, handle: h1 })
-      const usageTokens = route === 'orphan_recover' || route === 'gate_retry' ? 800 : 1500
+      const usageTokens = route === 'orphan_recover' || route === 'gate_retry' || route === 'reconcile_startup' ? 800 : 1500
       domain.recordTokenUsage(p1.ctx.assignmentId, 1, {
         totalTokens: usageTokens, inputTokens: usageTokens, cachedInputTokens: 0, cacheWriteInputTokens: 0,
         outputTokens: 0, reasoningOutputTokens: 0, modelContextWindow: null, costUsd: null,
@@ -394,6 +433,25 @@ async function checkGenerationBoundaryInvariant(): Promise<number> {
         adapter.confirmQuiescence = async () => ({ quiescent: true })
         await domain.safeAutoRecoverOrphan({ ticketId: ticket!.id, assignmentId: p1.ctx.assignmentId, generation: 1, reason: 'orphan', adapters: { memory: adapter } })
         adapter.confirmQuiescence = prev
+      } else if (route === 'reconcile_startup') {
+        domain.follow({ opId: 'inv4-startup-v2', id: ticket!.id, text: 'bump to v2', interrupt: false })
+        const startupAdapter: HostWorkerAdapter = {
+          adapter: 'memory',
+          capabilities: { canSteerInFlight: false, canDeliverWhenIdle: true, canStopHard: true, canResume: false, canCollectMissedResult: true, supportsAttentionBridge: false, isolation: 'none' },
+          startAssignment: (ctx, rm) => adapter.startAssignment(ctx, rm),
+          deliverInput: (h, b) => adapter.deliverInput(h, b),
+          requestStop: (h, r) => adapter.requestStop(h, r),
+          confirmQuiescence: async () => ({ quiescent: true, unknown: false }),
+          probeQuiescenceOnce: async () => ({ quiescent: true, unknown: false }),
+          collectMissedResult: async h => ({
+            assignmentId: h.assignmentId, generation: h.generation, requirementsVersion: 1,
+            threadId: h.hostSessionId, summary: 'stale missed', accepted: true,
+          }),
+        }
+        await domain.reconcileStartup({ memory: startupAdapter })
+        if (domain.get(ticket!.id)?.status !== 'queued') {
+          throw new Error(`Invariant 4 violated: stale missed result left live_read stuck in ${domain.get(ticket!.id)?.status}`)
+        }
       } else {
         await adapter.requestStop(h1, 'done')
         const gateReport = { assignmentId: p1.ctx.assignmentId, generation: 1, requirementsVersion: 1, summary: 'done', accepted: true }
@@ -884,6 +942,298 @@ async function checkRouterRotationContinuityAndControlSafetyInvariant(): Promise
   return cases
 }
 
+async function checkReportAdmissionReferenceAndReconcileIdempotencyInvariant(): Promise<number> {
+  let cases = 0
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-inv9-')))
+  const repoDir = join(dir, 'repo')
+  mkdirSync(repoDir, { recursive: true })
+  writeFileSync(join(repoDir, 'README.md'), 'init\n')
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 't@local'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['add', 'README.md'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
+  const paths = resolvePaths({ homeDir: join(dir, 'sa') })
+  const workspaces = new WorkspaceManager({ paths })
+  const adapter = new InMemoryExecutorAdapter()
+  const domain = new Domain({ dbPath: paths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS, workspaces })
+  try {
+    const [wt] = domain.submit({
+      opId: 'inv9-wt',
+      workspace: repoDir,
+      channel: { surface: 'codex-cli', clientSessionId: 'win-9' },
+      message: 'isolated preflight',
+      tasks: [{ title: 'preflight-write', instructions: 'edit', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+    })
+    await domain.dispatchLaunches({ memory: adapter })
+    const launchedWt = domain.get(wt!.id)!
+    const wtDoc = domain.store.getDoc<{ worktreePath: string }>('worktree', wt!.id)
+    if (!wtDoc || !launchedWt.assignmentId) {
+      throw new Error('Invariant 9a setup failed: dispatchLaunches did not allocate isolated worktree')
+    }
+    const wtPath = wtDoc.worktreePath
+    writeFileSync(join(wtPath, 'UNVERIFIED.txt'), 'dirty\n')
+    const headBefore = execFileSync('git', ['-C', wtPath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+
+    for (const reportGen of [1, 2]) {
+      for (const reportVer of [1, 2]) {
+        for (const stopTarget of [null, 'paused'] as const) {
+          for (const frozen of [false, true]) {
+            const isValid = reportGen === 1 && reportVer === 1 && stopTarget === null && !frozen
+            if (isValid) continue
+            cases += 1
+            const row = domain.store.getTicketIndex(wt!.id)!
+            domain.store.updateTicketIndex({ ...row, stopTarget, status: stopTarget ? 'pause_requested' : 'running' })
+            if (frozen) domain.store.saveDoc('takeover_migration', wt!.id, { opId: 'inv9-mig', ticketId: wt!.id, rootId: wt!.id, frozen: true, phase: 'stopping' })
+            const res = domain.prepareVerification(wt!.id, {
+              assignmentId: launchedWt.assignmentId,
+              generation: reportGen,
+              requirementsVersion: reportVer,
+              summary: `invalid-${reportGen}-${reportVer}-${stopTarget}-${frozen}`,
+              accepted: true,
+            }, { preflightIsolatedWrite: true })
+            if (frozen) domain.store.deleteDoc('takeover_migration', wt!.id)
+            const headNow = execFileSync('git', ['-C', wtPath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+            if (res.proceed || headNow !== headBefore) {
+              throw new Error(`Invariant 9a violated: invalid report (${reportGen},${reportVer},${stopTarget},${frozen}) committed or proceeded`)
+            }
+          }
+        }
+      }
+    }
+    const rowClean = domain.store.getTicketIndex(wt!.id)!
+    domain.store.updateTicketIndex({ ...rowClean, stopTarget: null, status: 'running' })
+    rmSync(join(wtPath, 'UNVERIFIED.txt'), { force: true })
+    cases += 1
+    let zeroRejected = false
+    try {
+      domain.prepareVerification(wt!.id, {
+        assignmentId: launchedWt.assignmentId,
+        generation: 1,
+        requirementsVersion: 1,
+        summary: 'zero-commit',
+        accepted: true,
+      }, { preflightIsolatedWrite: true })
+    } catch {
+      zeroRejected = true
+    }
+    if (!zeroRejected || domain.get(wt!.id)?.status !== 'running') {
+      throw new Error('Invariant 9a violated: valid zero-commit report did not throw before entering verifying')
+    }
+
+    domain.store.enqueueOutbox({
+      id: 'inv9-ob-1',
+      channel: { source: 'local:codex-cli', thread: 'win-9', address: { surface: 'codex-cli', clientSessionId: 'win-9', workspace: repoDir } },
+      kind: 'notice',
+      text: 'ob-text',
+    }, true)
+    domain.store.saveDoc('router_trigger', 'rt-inv9', {
+      envelope: { kind: 'window', surface: 'codex-cli', clientSessionId: 'win-9', workspace: repoDir },
+      text: 'router turn body',
+    })
+    const readableRefs = [wt!.id, `ticket:${wt!.id}`, 'router-turn:rt-inv9', 'outbox:pending', 'outbox:inv9-ob-1']
+    for (const ref of readableRefs) {
+      cases += 1
+      if (!domain.canReadReference(ref, repoDir, { surface: 'codex-cli', clientSessionId: 'win-9' }) || !domain.read(ref)) {
+        throw new Error(`Invariant 9b violated: ref ${ref} authorized/readable mismatch`)
+      }
+    }
+    cases += 1
+    if (isAttentionDeferredForChannel({ response: { deferred: true, deferredChannels: ['agy-cli:other'] } }, null)) {
+      throw new Error('Invariant 9b violated: unbound channel treated single-window defer as deferred')
+    }
+    cases += 1
+    const samplePrompt = buildResidentRouterPrompt({
+      envelope: { kind: 'window', surface: 'agy-cli', clientSessionId: 'win-p', workspace: repoDir, workspaces: [repoDir] },
+      routerHost: 'agy-cli',
+      snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
+      items: [{ triggerId: 'trg-p', text: 'hello' }],
+    })
+    if (!isPollutedInternalRouterSessionRow({ workspaceDir: repoDir, title: samplePrompt })) {
+      throw new Error('Invariant 9b violated: INTERNAL_ROUTER_PROMPT_PREFIX drifted from buildResidentRouterPrompt')
+    }
+
+    for (const probeState of ['unknown', 'active'] as const) {
+      const [wt2] = domain.submit({
+        opId: `inv9-cp-${probeState}`,
+        workspace: repoDir,
+        channel: { surface: 'codex-cli', clientSessionId: 'win-9' },
+        message: 'cp-idemp',
+        tasks: [{ title: `cp-${probeState}`, instructions: 'w', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+      })
+      const p2 = domain.beginLaunch(wt2!.id)!
+      const h2 = await adapter.startAssignment(p2.ctx, p2.roleModel)
+      domain.confirmLaunch({ ticketId: wt2!.id, assignmentId: p2.ctx.assignmentId, generation: 1, launchAttemptId: p2.ctx.launchAttemptId, handle: h2 })
+      domain.needsReconcile(wt2!.id, 'probe', p2.ctx.assignmentId, 1)
+      const probeAdapter: HostWorkerAdapter = {
+        ...adapter,
+        async confirmQuiescence() {
+          return probeState === 'unknown' ? { quiescent: false, unknown: true, reason: 'unk' } : { quiescent: false, unknown: false, reason: 'act' }
+        },
+      }
+      const cp = new CoordinatorControlPlane({
+        domain,
+        supervisor: {
+          getAdapters: () => ({ memory: probeAdapter }),
+          scheduleDispatch: async () => ({ scheduled: true }),
+          scheduleControls: async () => ({ scheduled: true }),
+          cancelPendingNativeRequestsForTicket: () => {},
+        } as unknown as CoordinatorServer['supervisor'],
+        outboxRelay: { notifyNow: () => {} } as unknown as CoordinatorServer['outboxRelay'],
+        drainOutbox: () => {},
+        notifyChange: () => {},
+        notifyPendingAttentions: () => {},
+      })
+      const opId = `inv9-cancel-op-${probeState}`
+      const c1 = await cp.controlOrReconcile({ opId, id: wt2!.id, action: 'cancel', expectedChannel: { surface: 'codex-cli', clientSessionId: 'win-9' } })
+      const c2 = await cp.controlOrReconcile({ opId, id: wt2!.id, action: 'cancel', expectedChannel: { surface: 'codex-cli', clientSessionId: 'win-9' } })
+      cases += 1
+      if (c1.ticket.stopTarget !== 'cancelled' || c2.ticket.stopTarget !== 'cancelled' || domain.store.listLeases().filter(l => l.ticketId === wt2!.id).length === 0) {
+        throw new Error(`Invariant 9c violated (${probeState}): cancel-intent replay failed or released dirty lease`)
+      }
+      cases += 1
+      let conflictBlocked = false
+      try {
+        await cp.controlOrReconcile({ opId, id: wt2!.id, action: 'resume', expectedChannel: { surface: 'codex-cli', clientSessionId: 'win-9' } })
+      } catch {
+        conflictBlocked = true
+      }
+      if (!conflictBlocked) {
+        throw new Error(`Invariant 9c violated (${probeState}): cross-action opId reuse not blocked`)
+      }
+    }
+  } finally {
+    domain.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
+async function checkHandbackTranscriptHealthAndWatchdogProofInvariant(): Promise<number> {
+  let cases = 0
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-inv10-')))
+  const repoDir = join(dir, 'repo')
+  mkdirSync(repoDir, { recursive: true })
+  writeFileSync(join(repoDir, 'README.md'), 'init\n')
+  const paths = resolvePaths({ homeDir: join(dir, 'sa') })
+  const domain = new Domain({ dbPath: paths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
+  const adapter = new InMemoryExecutorAdapter()
+  try {
+    const [wt] = domain.submit({
+      opId: 'inv10-hb',
+      workspace: repoDir,
+      channel: { surface: 'codex-cli', clientSessionId: 'win-10' },
+      message: 'hb',
+      tasks: [{ title: 'hb-task', instructions: 'only typo', mode: 'live_read', role: 'worker' }],
+    })
+    const prep = domain.beginLaunch(wt!.id)!
+    const h = await adapter.startAssignment(prep.ctx, prep.roleModel)
+    domain.confirmLaunch({ ticketId: wt!.id, assignmentId: prep.ctx.assignmentId, generation: 1, launchAttemptId: prep.ctx.launchAttemptId, handle: h })
+    domain.subscribeThread({ opId: 'inv10-sub', ticketId: wt!.id, thread: 'github:org/repo#99' })
+    const ing = domain.ingestEvent({
+      opId: 'inv10-evt',
+      source: 'github',
+      thread: 'github:org/repo#99',
+      workspace: repoDir,
+      text: 'refactor auth',
+      human: true,
+    })
+    const evtId = ing.eventRef.slice('event:'.length)
+    cases += 1
+    let wrongGenRejected = false
+    try {
+      domain.handbackTrigger({ ticketId: wt!.id, assignmentId: prep.ctx.assignmentId, generation: 9, triggerRef: ing.eventRef, reason: 'bad' })
+    } catch { wrongGenRejected = true }
+    if (!wrongGenRejected) throw new Error('Invariant 10a violated: wrong generation handback accepted')
+
+    cases += 1
+    const hb = domain.handbackTrigger({ ticketId: wt!.id, assignmentId: prep.ctx.assignmentId, generation: 1, triggerRef: ing.eventRef, reason: 'out of scope' })
+    if (!hb.queuedForEval || domain.isEventHandled(evtId)) {
+      throw new Error('Invariant 10a violated: handback kept event_handled or did not queue eval')
+    }
+    cases += 1
+    let dupRejected = false
+    try {
+      domain.handbackTrigger({ ticketId: wt!.id, assignmentId: prep.ctx.assignmentId, generation: 1, triggerRef: ing.eventRef, reason: 'dup' })
+    } catch { dupRejected = true }
+    if (!dupRejected) throw new Error('Invariant 10a violated: duplicate handback accepted')
+
+    cases += 1
+    const claimed = domain.submit({
+      opId: 'inv10-reclaim',
+      workspace: repoDir,
+      channel: { surface: 'codex-cli', clientSessionId: 'win-10' },
+      eventRef: ing.eventRef,
+      message: 'new ticket',
+      tasks: [{ title: 'auth-refactor', instructions: 'refactor', mode: 'live_read', role: 'worker' }],
+    })
+    if (claimed.length !== 1 || !domain.isEventHandled(evtId)) {
+      throw new Error('Invariant 10a violated: re-claim via sa_submit failed after handback')
+    }
+
+    const fixturePath = resolve(repoRoot, 'verification/fixtures/codex-0.180.0-rollout.jsonl')
+    const health = inspectTranscriptExecutionHealth(fixturePath)
+    const anom = inspectTranscriptForAnomalies(fixturePath)
+    cases += 1
+    if (!health.shellExecuted || health.ptyErrorCount !== 0 || anom.fatalEnvErrors.length !== 0 || anom.writeToolCount !== 1) {
+      throw new Error(`Invariant 10b violated: codex 0.180.0 fixture parsed wrongly: ${JSON.stringify({ health, anom })}`)
+    }
+    const declOnly = join(dir, 'decl-only.jsonl')
+    writeFileSync(declOnly, `${readFileSync(fixturePath, 'utf8').trim().split('\n').slice(0, 3).join('\n')}\n`)
+    cases += 1
+    if (inspectTranscriptExecutionHealth(declOnly).shellExecuted) {
+      throw new Error('Invariant 10b violated: additional_tools declaration falsely flagged shellExecuted=true')
+    }
+
+    const hook = createWatchdogSemanticDiagnoseHook({
+      domain,
+      paths,
+      invoker: async () => ({
+        text: JSON.stringify({ verdict: 'looping', confidence: 'high', evidence: 'bad', suggestedAction: 'pause', userMessage: 'stop' }),
+        requestedModel: 'gpt-6.2-sol',
+        confirmedModel: 'other-model',
+        runtimeModelConfirmed: false,
+        modelMismatch: true,
+        modelEvidenceSource: 'codex_event',
+        hostSessionId: 'inv10-wd',
+      }),
+    })
+    const outboxBefore = domain.store.listOutbox('pending').length
+    const wdRes = await hook({
+      ticketId: wt!.id,
+      assignmentId: prep.ctx.assignmentId,
+      generation: 1,
+      poolKey: 'codex-cli',
+      role: 'watchdog',
+      accessMode: 'live_read',
+      workspaceDir: repoDir,
+      roleModel: { model: 'gpt-6.2-sol' },
+      reason: 'suspect',
+      fingerprint: 'inv10-fp',
+    })
+    cases += 1
+    if (wdRes.autoStopRecommended || domain.store.listOutbox('pending').length !== outboxBefore) {
+      throw new Error('Invariant 10c violated: modelMismatch diagnosis emitted advisory or autoStopRecommended')
+    }
+    cases += 1
+    const proj = reconcileRouterTurnModelStatus({
+      host: 'codex-cli',
+      requestedModel: 'gpt-6.2-sol',
+      requestedEffort: 'low',
+      priorStatus: null,
+      configEvidenceSource: 'codex_thread_start',
+      verdict: { ok: false, mismatch: false, unconfirmed: true, hasRuntimeRecords: false, confirmedModel: null, evidenceSource: 'codex_thread_start', evidenceAt: null, runtimeVerified: false },
+    })
+    if (!proj.status.modelUnconfirmed || proj.status.runtimeModelConfirmed) {
+      throw new Error('Invariant 10c violated: missing runtime records falsely marked confirmed')
+    }
+  } finally {
+    domain.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
 const c1 = checkSubmodelLockInvariant()
 const c2 = await checkWriteLeaseQuiescenceInvariant()
 const c3 = await checkApprovalAndTakeoverFastPathInvariant()
@@ -892,4 +1242,6 @@ const c5 = await checkTimeoutMarginAndConcurrentLandingInvariant()
 const c6 = checkPathAndCredentialIsolationInvariant()
 const c7 = await checkReceiptHygieneAndMigrationExemptionInvariant()
 const c8 = await checkRouterRotationContinuityAndControlSafetyInvariant()
-process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5, pathAndCredentialIsolation: c6, receiptHygieneAndMigrationExemption: c7, routerRotationAndControlSafety: c8 } })}\n`)
+const c9 = await checkReportAdmissionReferenceAndReconcileIdempotencyInvariant()
+const c10 = await checkHandbackTranscriptHealthAndWatchdogProofInvariant()
+process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5, pathAndCredentialIsolation: c6, receiptHygieneAndMigrationExemption: c7, routerRotationAndControlSafety: c8, reportAdmissionReferenceAndReconcileIdempotency: c9, handbackTranscriptHealthAndWatchdogProof: c10 } })}\n`)
