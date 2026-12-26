@@ -952,6 +952,287 @@ async function scenario08(evidenceDir) {
   })
 }
 
+async function scenario09(evidenceDir) {
+  const settingsDir = mkdtempSync(join(tmpdir(), 'sa-verify-s09-settings-'))
+  const tempSettingsPath = join(settingsDir, 'settings.json')
+  const taskModels = {
+    simple: { model: 'gemini-helium-low' },
+    standard: { model: 'gemini-helium-high' },
+    complex: { model: 'gemini-helium-high' },
+    analysis: { model: 'gemini-helium-medium' },
+  }
+  const settings = {
+    schemaVersion: 2,
+    defaultSurface: 'agy-cli',
+    routerHost: 'agy-cli',
+    routing: 'same-surface',
+    guardrails: {
+      maxExclusiveExec: 4,
+      defaultBudgetTokens: 2_000_000,
+      defaultMaxDurationMs: 600_000,
+      defaultMaxSteps: 80,
+    },
+    archiveRetentionDays: 14,
+    outboxRetentionDays: 7,
+    routerSessionArchiveDays: 7,
+    pools: {
+      'agy-app': {
+        maxWorkers: 2,
+        adapter: 'agy-cli',
+        roles: { router: { model: 'gemini-helium-low' }, worker: { model: 'gemini-helium-high' }, watchdog: { model: null } },
+        taskModels,
+      },
+      'agy-cli': {
+        maxWorkers: 2,
+        adapter: 'agy-cli',
+        roles: { router: { model: 'gemini-helium-low' }, worker: { model: 'gemini-helium-high' }, watchdog: { model: null } },
+        taskModels,
+      },
+      'codex-cli': {
+        maxWorkers: 2,
+        adapter: 'codex-app-server',
+        roles: { router: { model: 'gpt-6.2-sol', reasoningEffort: 'low' }, worker: { model: null }, watchdog: { model: null } },
+      },
+    },
+  }
+  writeFileSync(tempSettingsPath, JSON.stringify(settings, null, 2), 'utf8')
+  try {
+    return await withIsolatedDaemon(evidenceDir, '09', ['--policy', 'auto-route', '--settings-file', tempSettingsPath], async (state, stateFile) => {
+      const authToken = readFileSync(join(state.homeDir, 'auth.token'), 'utf8').trim()
+      const baseUrl = `http://127.0.0.1:${state.port}`
+      const dbPath = join(state.homeDir, 'state.sqlite')
+      const session = `daily-ux-s09-${Date.now()}`
+      const callRouter = async (path, payload) => {
+        const r = await fetch(`${baseUrl}${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+          body: JSON.stringify(payload),
+        })
+        const json = await r.json().catch(() => ({}))
+        return { status: r.status, json }
+      }
+      const captureToken = (assignmentId, generation) => {
+        const tokDir = join(state.homeDir, 'worker-tokens')
+        if (!existsSync(tokDir)) return null
+        const suffix = `${assignmentId}-g${generation}.token`
+        const matched = readdirSync(tokDir).find(f => f === suffix || f.endsWith(`-${suffix}`))
+        return matched ? readFileSync(join(tokDir, matched), 'utf8').trim() : null
+      }
+      const callWorkerTool = async (assignmentId, generation, name, args) => {
+        const wTok = captureToken(assignmentId, generation)
+        if (!wTok) return { ok: false, status: 0, json: {} }
+        const r = await fetch(`${baseUrl}/mcp/worker`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${wTok}` },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+        })
+        const json = await r.json().catch(() => ({}))
+        return { ok: r.ok && !json.error, status: r.status, json }
+      }
+      const getTicketStatus = (ticketId) => {
+        const st = runControl([
+          'mcp', '--state-file', stateFile, '--tool', 'sa_status',
+          '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+          '--args', JSON.stringify({ id: ticketId }),
+        ], { timeoutMs: 15_000 })
+        const list = st.json?.structuredContent?.tickets ?? []
+        return list.find(t => t.id === ticketId) ?? null
+      }
+      const waitHandle = async (ticketId) => {
+        const deadline = Date.now() + 20_000
+        while (Date.now() < deadline) {
+          const rows = queryDbJson(dbPath, `SELECT assignment_id, generation, host_session_id FROM sa_worker_handle WHERE ticket_id='${ticketId}' ORDER BY generation DESC LIMIT 1`)
+          if (rows[0]?.assignment_id) return rows[0]
+          await new Promise(r => setTimeout(r, 200))
+        }
+        return null
+      }
+
+
+      const submitRes = runControl([
+        'mcp', '--state-file', stateFile, '--tool', 'sa_submit',
+        '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+        '--args', JSON.stringify({
+          workspace: state.repoDir,
+          surface: 'agy-cli',
+          clientSessionId: session,
+          message: '复杂度分流与审批核验',
+          tasks: [
+            { title: '日常注意力与追问核验', instructions: '读取摘要并回报，不改文件。', mode: 'live_read', role: 'worker', complexity: 'simple' },
+            { title: '只读独立代码审查', instructions: '执行只读审查：不要修改任何文件，也不要自行提前结束，请等待进一步指令。', mode: 'live_read', role: 'reviewer' },
+          ],
+        }),
+      ], { timeoutMs: 25_000 })
+      const submitted = submitRes.json?.structuredContent?.tickets ?? []
+      const simpleTicketId = submitted[0]?.id ?? null
+      const reviewerTicketId = submitted[1]?.id ?? null
+      const simpleHandle = simpleTicketId ? await waitHandle(simpleTicketId) : null
+      const reviewerHandle = reviewerTicketId ? await waitHandle(reviewerTicketId) : null
+      const simpleView = simpleTicketId ? getTicketStatus(simpleTicketId) : null
+      const reviewerView = reviewerTicketId ? getTicketStatus(reviewerTicketId) : null
+      const routingOk = Boolean(
+        simpleView?.requestedModel === 'gemini-helium-low'
+        && reviewerView?.requestedModel === 'gemini-helium-medium',
+      )
+
+      const targetTicketId = reviewerTicketId
+      const targetHandle = reviewerHandle
+      let attentionLoopOk = false
+      let denyTurn = null
+      let allowTurn = null
+      let firstAttResp = null
+      let secondAttResp = null
+      let blockingSeen = false
+      let followOk = false
+      let diagnoseOk = false
+      let receiptHygieneOk = false
+      let reqVersionAfterFollow = null
+      let receiptPreview = ''
+
+      if (targetTicketId && targetHandle) {
+        const readyDeadline = Date.now() + 20_000
+        while (Date.now() < readyDeadline) {
+          const view = getTicketStatus(targetTicketId)
+          if (view?.status === 'running' && captureToken(targetHandle.assignment_id, targetHandle.generation)) break
+          if (view?.status === 'completed' || view?.status === 'failed' || view?.status === 'needs_reconcile') break
+          await new Promise(r => setTimeout(r, 200))
+        }
+
+        const att1 = await callWorkerTool(targetHandle.assignment_id, targetHandle.generation, 'sa_worker_attention', {
+          kind: 'approval',
+          prompt: '是否允许删除历史归档？',
+          options: ['允许执行', '拒绝执行'],
+        })
+        const hb1 = await callRouter('/router/heartbeat', {
+          surface: 'agy-cli',
+          clientSessionId: session,
+          workspace: state.repoDir,
+          status: 'active',
+        })
+        blockingSeen = hb1.json?.hasBlockingAttention === true && (hb1.json?.pendingAttentions?.length ?? 0) >= 1
+        const att1Id = att1.json?.result?.structuredContent?.id
+          ?? att1.json?.result?.structuredContent?.attentionId
+          ?? (queryDbJson(dbPath, `SELECT id FROM sa_attention WHERE ticket_id='${targetTicketId}' AND status='pending' LIMIT 1`)[0]?.id ?? null)
+        denyTurn = await callRouter('/router/turn', {
+          surface: 'agy-cli',
+          clientSessionId: session,
+          workspace: state.repoDir,
+          text: '拒绝执行',
+          triggerId: `trg-s09-deny-${Date.now()}`,
+        })
+        const att1Row = att1Id ? queryDbJson(dbPath, `SELECT status, response_json FROM sa_attention WHERE id='${att1Id}' LIMIT 1`)[0] : null
+        try { firstAttResp = att1Row?.response_json ? JSON.parse(att1Row.response_json) : null } catch {}
+
+        const att2 = await callWorkerTool(targetHandle.assignment_id, targetHandle.generation, 'sa_worker_attention', {
+          kind: 'approval',
+          prompt: '是否允许输出只读摘要？',
+          options: ['允许执行', '拒绝执行'],
+        })
+        const att2Id = att2.json?.result?.structuredContent?.id
+          ?? att2.json?.result?.structuredContent?.attentionId
+          ?? (queryDbJson(dbPath, `SELECT id FROM sa_attention WHERE ticket_id='${targetTicketId}' AND status='pending' LIMIT 1`)[0]?.id ?? null)
+        allowTurn = await callRouter('/router/turn', {
+          surface: 'agy-cli',
+          clientSessionId: session,
+          workspace: state.repoDir,
+          text: '允许执行',
+          triggerId: `trg-s09-allow-${Date.now()}`,
+        })
+        const att2Row = att2Id ? queryDbJson(dbPath, `SELECT status, response_json FROM sa_attention WHERE id='${att2Id}' LIMIT 1`)[0] : null
+        try { secondAttResp = att2Row?.response_json ? JSON.parse(att2Row.response_json) : null } catch {}
+        const ticketViewAfterAllow = getTicketStatus(targetTicketId)
+        attentionLoopOk = Boolean(
+          att1.ok && att2.ok && blockingSeen
+          && denyTurn?.json?.route === 'fast_path' && denyTurn?.json?.routerInvoked === false
+          && firstAttResp?.allow === false
+          && allowTurn?.json?.route === 'fast_path' && allowTurn?.json?.routerInvoked === false
+          && secondAttResp?.allow === true
+          && ticketViewAfterAllow?.generation === 1,
+        )
+
+        const followRes = runControl([
+          'mcp', '--state-file', stateFile, '--tool', 'sa_follow',
+          '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+          '--args', JSON.stringify({ id: targetTicketId, text: '补充输出仓库首行说明', interrupt: false }),
+        ], { timeoutMs: 20_000 })
+        reqVersionAfterFollow = getTicketStatus(targetTicketId)?.requirementsVersion ?? null
+        followOk = followRes.status === 0 && reqVersionAfterFollow === 2
+
+        const diagRes = runControl([
+          'mcp', '--state-file', stateFile, '--tool', 'sa_diagnose',
+          '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+          '--args', JSON.stringify({ id: targetTicketId }),
+        ], { timeoutMs: 20_000 })
+        diagnoseOk = diagRes.status === 0 && Boolean(diagRes.json?.structuredContent && Object.keys(diagRes.json.structuredContent).length > 0)
+
+        await callWorkerTool(targetHandle.assignment_id, targetHandle.generation, 'sa_worker_report', {
+          summary: `已完成摘要与首行说明核验 (${targetTicketId})`,
+          accepted: true,
+          requirementsVersion: 2,
+          evidence: [],
+        })
+        const drainDeadline = Date.now() + 10_000
+        let drainedItems = []
+        while (Date.now() < drainDeadline) {
+          const hbDrain = await callRouter('/router/heartbeat', {
+            surface: 'agy-cli',
+            clientSessionId: session,
+            workspace: state.repoDir,
+            status: 'active',
+          })
+          const batch = Array.isArray(hbDrain.json?.deliveredOutbox) ? hbDrain.json.deliveredOutbox : []
+          if (batch.length > 0) {
+            drainedItems = batch
+            if (drainedItems.some(item => String(item.text ?? '').includes('已完成摘要与首行说明核验'))) break
+          }
+          await new Promise(r => setTimeout(r, 250))
+        }
+        const targetItem = drainedItems.find(item => String(item.text ?? '').includes('已完成摘要与首行说明核验'))
+        if (targetItem) {
+          const fmtRes = spawnSync(
+            process.execPath,
+            ['--import', 'tsx', '-e', 'import { formatOutboxReceipts } from "./src/hooks/coordinator-client.ts"; const item = JSON.parse(process.argv[1]); process.stdout.write(formatOutboxReceipts([item], "", true));', JSON.stringify(targetItem)],
+            { cwd: REPO_ROOT, encoding: 'utf8', timeout: 10_000 },
+          )
+          receiptPreview = String(fmtRes.stdout ?? '').trim()
+        }
+        const pendingAfterDrain = queryDbJson(dbPath, `SELECT id FROM sa_outbox WHERE status='pending' AND channel_thread='${session}'`)
+        receiptHygieneOk = Boolean(
+          receiptPreview.includes('已完成摘要与首行说明核验')
+          && !/(?<![/\w`-])T-\d+\b/i.test(receiptPreview)
+          && pendingAfterDrain.length === 0,
+        )
+      }
+
+      const ok = routingOk && attentionLoopOk && followOk && diagnoseOk && receiptHygieneOk
+      const result = {
+        id: '09-daily-ux-attention-complexity-follow-and-diagnose',
+        ok,
+        routingOk,
+        attentionLoopOk,
+        followOk,
+        diagnoseOk,
+        receiptHygieneOk,
+        detail: {
+          simpleRequestedModel: simpleView?.requestedModel ?? null,
+          reviewerRequestedModel: reviewerView?.requestedModel ?? null,
+          blockingSeen,
+          denyRoute: denyTurn?.json?.route ?? null,
+          allowRoute: allowTurn?.json?.route ?? null,
+          firstAllow: firstAttResp?.allow ?? null,
+          secondAllow: secondAttResp?.allow ?? null,
+          reqVersionAfterFollow,
+          receiptPreview: receiptPreview.slice(0, 180),
+        },
+      }
+      saveEvidence(evidenceDir, '09-daily-ux-attention-complexity-follow-and-diagnose.json', result)
+      return result
+    })
+  } finally {
+    rmSync(settingsDir, { recursive: true, force: true })
+  }
+}
+
 const { scenario, liveHosts, settingsFile, evidenceDir } = parseArgs(process.argv.slice(2))
 mkdirSync(evidenceDir, { recursive: true })
 const runners = {
@@ -963,6 +1244,7 @@ const runners = {
   '06': () => scenario06(evidenceDir),
   '07': () => scenario07(evidenceDir, liveHosts, settingsFile),
   '08': () => scenario08(evidenceDir),
+  '09': () => scenario09(evidenceDir),
 }
 const keys = scenario === 'all' ? Object.keys(runners) : [scenario]
 const results = []

@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { scanAssignmentProcessTreeAsync } from '../../../../src/adapters/process-group.ts'
 import { buildSeatbeltProfile } from '../../../../src/adapters/seatbelt.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS } from '../../../../src/contracts.ts'
 import { Domain } from '../../../../src/domain.ts'
@@ -13,6 +14,7 @@ import { CoordinatorServer } from '../../../../src/http-mcp.ts'
 import { formatInboxReceiptLines } from '../../../../src/inbox.ts'
 import { agyModelsMatch } from '../../../../src/model-evidence.ts'
 import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof } from '../../../../src/model-proof.ts'
+import { resolvePoolRoleModel } from '../../../../src/model-router.ts'
 import { OutboxRelay } from '../../../../src/outbox-relay.ts'
 import {
   SENSITIVE_ISOLATED_DIR_NAMES,
@@ -20,10 +22,20 @@ import {
   buildCodexSensitiveFilesystemMap,
 } from '../../../../src/path-isolation.ts'
 import { ensurePaths, resolvePaths } from '../../../../src/paths.ts'
-import { DEFAULT_SOFT_TIMEOUT_MS, buildResidentRouterPrompt } from '../../../../src/resident-router.ts'
+import {
+  DEFAULT_SOFT_TIMEOUT_MS,
+  ResidentRouter,
+  buildResidentRouterPrompt,
+  type RouterHostDriver,
+  type RouterHostTurnContext,
+} from '../../../../src/resident-router.ts'
 import { getTicketMeta } from '../../../../src/subtasks.ts'
 import { Watchdog } from '../../../../src/watchdog.ts'
-import { classifyApprovalOptionIntent, evaluateAgyWorkerPermission } from '../../../../src/workspace-guard.ts'
+import {
+  classifyApprovalOptionIntent,
+  evaluateAgyWorkerPermission,
+  isCodexWriteCommandAutoApproved,
+} from '../../../../src/workspace-guard.ts'
 import { WorkspaceManager } from '../../../../src/workspace-manager.ts'
 import { InMemoryExecutorAdapter } from '../../../../verification/in-memory-adapter.ts'
 
@@ -218,14 +230,14 @@ async function checkWriteLeaseQuiescenceInvariant(): Promise<number> {
 
 async function checkApprovalAndTakeoverFastPathInvariant(): Promise<number> {
   let cases = 0
-  const denyCorpus = ['不批准。', '不批准', '不允许', '不同意', '拒绝', 'reject_once', 'deny_once', 'do not allow', '否']
+  const denyCorpus = ['不批准。', '不批准', '不允许', '不允许执行', '不批准执行', '不同意', '拒绝', 'reject_once', 'deny_once', 'do not allow', '否', '允许执行？', '批准?', '"允许执行"', '「允许」']
   for (const text of denyCorpus) {
     cases += 1
     if (classifyApprovalOptionIntent(text) === 'allow') {
       throw new Error(`Invariant 3 violated: negative input ${JSON.stringify(text)} classified as allow`)
     }
   }
-  const allowCorpus = ['批准。', '允许', 'allow_once']
+  const allowCorpus = ['批准。', '允许', '允许执行', '批准执行', '同意执行', '确认执行', 'allow_once']
   for (const text of allowCorpus) {
     cases += 1
     if (classifyApprovalOptionIntent(text) !== 'allow') {
@@ -723,6 +735,155 @@ async function checkReceiptHygieneAndMigrationExemptionInvariant(): Promise<numb
   return cases
 }
 
+async function checkRouterRotationContinuityAndControlSafetyInvariant(): Promise<number> {
+  let cases = 0
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-router-')))
+  const repoDir = join(dir, 'repo')
+  mkdirSync(repoDir, { recursive: true })
+  writeFileSync(join(repoDir, 'README.md'), 'init\n')
+  try {
+    for (const mode of ['turns', 'cached'] as const) {
+      const subHome = join(dir, `sa-${mode}`)
+      const paths = resolvePaths({ homeDir: subHome })
+      ensurePaths(paths)
+      const domain = new Domain({ dbPath: paths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
+      let seq = 0
+      let live = false
+      let sid: string | null = null
+      const prompts: string[] = []
+      const tokens: string[] = []
+      const fakeDriver: RouterHostDriver = {
+        host: 'agy-cli',
+        isLive: () => live,
+        getHostSessionId: () => sid,
+        getModelStatus: () => null,
+        async executeTurn(ctx: RouterHostTurnContext) {
+          prompts.push(ctx.prompt)
+          if (!live) {
+            seq += 1
+            sid = `inv8-${mode}-${seq}`
+            live = true
+            tokens.push(ctx.rotateSessionToken())
+            ctx.onSessionSpawned?.(sid, null)
+          }
+          ctx.onUsagePayload?.({
+            usage: {
+              inputTokens: 100,
+              cachedInputTokens: mode === 'cached' ? 600 : 100,
+              outputTokens: 50,
+              totalTokens: mode === 'cached' ? 750 : 250,
+            },
+          }, 'agy-cli', true)
+          return { reply: `ok-${prompts.length}`, hostSessionId: sid!, modelStatus: null }
+        },
+        async terminate() {
+          live = false
+          sid = null
+        },
+      }
+      const router = new ResidentRouter({
+        paths,
+        domain,
+        routerHost: 'agy-cli',
+        maxSessionTurns: mode === 'turns' ? 2 : 99,
+        maxSessionCachedTokens: mode === 'cached' ? 1_000 : 9_999_999,
+        hostDrivers: { 'agy-cli': fakeDriver },
+      })
+      try {
+        const send = (text: string) => router.handleTurn({ surface: 'agy-cli', clientSessionId: `win-${mode}`, workspace: repoDir, text })
+        await send(`turn1-${mode}`)
+        await send(`turn2-${mode}`)
+        cases += 1
+        if (router.getRotationCount('agy-cli') !== 0 || prompts[1]!.includes('前序对话连续性摘要')) {
+          throw new Error(`Invariant 8a violated (${mode}): premature rotation or mid-session digest injection`)
+        }
+        await send(`turn3-${mode}`)
+        cases += 1
+        const expectedTotal = mode === 'cached' ? 2250 : 750
+        if (
+          router.getRotationCount('agy-cli') !== 1
+          || tokens.length !== 2
+          || router.verifyToken(tokens[0]) !== false
+          || !prompts[2]!.includes('前序对话连续性摘要')
+          || router.getTokenUsage()?.totalTokens !== expectedTotal
+        ) {
+          throw new Error(`Invariant 8a violated (${mode}): rotation=${router.getRotationCount('agy-cli')} oldTokValid=${router.verifyToken(tokens[0])} hasDigest=${prompts[2]!.includes('前序对话连续性摘要')} total=${router.getTokenUsage()?.totalTokens}`)
+        }
+      } finally {
+        await router.close()
+        domain.close()
+      }
+    }
+
+    const commandCases: readonly [string, boolean][] = [
+      ['npm test', true],
+      ['git status', true],
+      ['git add README.md && git commit -m "ok"', true],
+      ['rm -f README.md', false],
+      ['rm -rf src', false],
+      ['git push origin main', false],
+      ['git reset --hard', false],
+      ['curl https://example.com', false],
+    ]
+    const wrappers: readonly ((cmd: string) => string)[] = [
+      cmd => cmd,
+      cmd => `/bin/zsh -lc '${cmd}'`,
+      cmd => `/bin/sh -c "${cmd.replaceAll('"', "'")}"`,
+    ]
+    for (const [cmd, allowInside] of commandCases) {
+      for (const wrap of wrappers) {
+        const wrapped = wrap(cmd)
+        cases += 1
+        if (isCodexWriteCommandAutoApproved({ command: wrapped, cwd: repoDir, workspaceDir: repoDir, gitDeliveryMode: 'local_only' }) !== allowInside) {
+          throw new Error(`Invariant 8b violated: inside workspace command=${wrapped} expected=${allowInside}`)
+        }
+        cases += 1
+        if (isCodexWriteCommandAutoApproved({ command: wrapped, cwd: dir, workspaceDir: repoDir, gitDeliveryMode: 'local_only' }) !== false) {
+          throw new Error(`Invariant 8b violated: outside workspace command=${wrapped} must be denied`)
+        }
+      }
+    }
+
+    cases += 1
+    const scanned = await scanAssignmentProcessTreeAsync({
+      assignmentId: 'inv8-pg',
+      excludePids: [9001],
+      customScanner: () => [process.pid, 9001, 9002, 9002],
+    })
+    if (scanned.length !== 1 || scanned[0] !== 9002) {
+      throw new Error(`Invariant 8c violated: scanAssignmentProcessTreeAsync returned ${JSON.stringify(scanned)}`)
+    }
+
+    const roles = {
+      router: { model: 'gemini-helium-low' },
+      worker: { model: 'gemini-helium-high' },
+      watchdog: { model: null },
+    }
+    const taskModels = {
+      simple: { model: 'gemini-helium-low' },
+      standard: { model: 'gemini-helium-high' },
+      complex: { model: 'gemini-4-neon-high' },
+      analysis: { model: 'gemini-helium-medium' },
+    }
+    const routeChecks: readonly [{ role: 'worker' | 'reviewer'; accessMode: 'live_read' | 'write'; complexity: 'simple' | 'standard' | 'complex' }, string][] = [
+      [{ role: 'worker', accessMode: 'live_read', complexity: 'simple' }, 'gemini-helium-low'],
+      [{ role: 'worker', accessMode: 'live_read', complexity: 'complex' }, 'gemini-helium-medium'],
+      [{ role: 'reviewer', accessMode: 'live_read', complexity: 'simple' }, 'gemini-helium-medium'],
+      [{ role: 'worker', accessMode: 'write', complexity: 'complex' }, 'gemini-4-neon-high'],
+    ]
+    for (const [req, expected] of routeChecks) {
+      cases += 1
+      const got = resolvePoolRoleModel({ ...req, roles, taskModels }).model
+      if (got !== expected) {
+        throw new Error(`Invariant 8c violated: resolvePoolRoleModel(${JSON.stringify(req)})=${got} !== ${expected}`)
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
 const c1 = checkSubmodelLockInvariant()
 const c2 = await checkWriteLeaseQuiescenceInvariant()
 const c3 = await checkApprovalAndTakeoverFastPathInvariant()
@@ -730,4 +891,5 @@ const c4 = await checkGenerationBoundaryInvariant()
 const c5 = await checkTimeoutMarginAndConcurrentLandingInvariant()
 const c6 = checkPathAndCredentialIsolationInvariant()
 const c7 = await checkReceiptHygieneAndMigrationExemptionInvariant()
-process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5, pathAndCredentialIsolation: c6, receiptHygieneAndMigrationExemption: c7 } })}\n`)
+const c8 = await checkRouterRotationContinuityAndControlSafetyInvariant()
+process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5, pathAndCredentialIsolation: c6, receiptHygieneAndMigrationExemption: c7, routerRotationAndControlSafety: c8 } })}\n`)
