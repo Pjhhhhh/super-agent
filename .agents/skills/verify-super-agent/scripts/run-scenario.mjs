@@ -226,16 +226,66 @@ function findCodexRolloutForSession(sessionId, codexHomeDir = process.env.CODEX_
 
 function inspectTranscript(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return { found: false, ptyErrors: 0, shellExecuted: false, lines: 0 }
-  const lines = readFileSync(transcriptPath, 'utf8').split(/\r?\n/).filter(Boolean)
+  const rawLines = readFileSync(transcriptPath, 'utf8').split(/\r?\n/).filter(Boolean)
   const ptyRe = /failed to create pty|operation not permitted|sandbox-exec:.*deny/i
-  const shellRe = /run_command|exec_command|shell_command|"name"\s*:\s*"(?:Bash|shell)"|"type"\s*:\s*"local_shell_call"|tools\.(?:exec_command|shell_command|shell)\s*\(/i
-  return {
-    found: true,
-    path: transcriptPath,
-    lines: lines.length,
-    ptyErrors: lines.filter(l => ptyRe.test(l)).length,
-    shellExecuted: lines.some(l => shellRe.test(l)),
+  const shellNames = new Set(['run_command', 'exec_command', 'shell_command', 'shell', 'Bash'])
+  const embeddedShellRe = /\btools\.(?:exec_command|shell_command|shell)\s*\(/
+  const readPrefixRe = /^(?:Created At:[^\n]*\n(?:Completed At:[^\n]*\n)?)?(?:Showing lines |Partial read |Showing binary file )/i
+  let ptyErrors = 0
+  let shellExecuted = false
+  for (const line of rawLines) {
+    let obj
+    try { obj = JSON.parse(line) } catch { continue }
+    if (!obj || typeof obj !== 'object') continue
+    const t = typeof obj.type === 'string' ? obj.type : ''
+    const ut = t.toUpperCase()
+    if (t === 'event_msg' && obj.payload?.item?.type === 'CommandExecution') {
+      shellExecuted = true
+      if (obj.payload.item.exit_code !== 0 && ptyRe.test(String(obj.payload.item.aggregated_output ?? ''))) ptyErrors += 1
+      continue
+    }
+    if (t === 'response_item') {
+      const p = obj.payload
+      if (!p || p.type === 'additional_tools' || p.type === 'message') continue
+      if (p.type === 'custom_tool_call' || p.type === 'function_call') {
+        const name = String(p.name ?? '')
+        if (shellNames.has(name) || (name === 'exec' && typeof p.input === 'string' && embeddedShellRe.test(p.input))) shellExecuted = true
+      } else if (p.type === 'custom_tool_call_output' || p.type === 'function_call_output') {
+        const parts = []
+        let sawZero = false
+        let sawNonZero = false
+        const scan = txt => {
+          parts.push(txt)
+          const tr = txt.trim()
+          if (tr.startsWith('{')) {
+            try {
+              const j = JSON.parse(tr)
+              const ec = typeof j?.exit_code === 'number' ? j.exit_code : j?.metadata?.exit_code
+              if (ec === 0) sawZero = true
+              else if (typeof ec === 'number') sawNonZero = true
+            } catch {}
+          }
+        }
+        if (typeof p.output === 'string') scan(p.output)
+        else if (Array.isArray(p.output)) {
+          for (const ch of p.output) if (typeof ch?.text === 'string') scan(ch.text)
+        } else scan(JSON.stringify(p.output ?? ''))
+        const joined = parts.join('\n')
+        const zeroExit = (sawZero && !sawNonZero) || (!sawNonZero && /(?:^|\n)(?:Exit code|Process exited with code):\s*0\b/i.test(joined))
+        if (!zeroExit && ptyRe.test(joined)) ptyErrors += 1
+      }
+      continue
+    }
+    if (ut === 'PLANNER_RESPONSE' && Array.isArray(obj.tool_calls)) {
+      if (obj.tool_calls.some(tc => shellNames.has(String(tc?.name ?? '').trim()))) shellExecuted = true
+    } else if (ut === 'TOOL_RESULT' || ut === 'ERROR_MESSAGE' || ut === 'GENERIC') {
+      if (shellNames.has(String(obj.tool_name ?? obj.name ?? '').trim())) shellExecuted = true
+      const content = typeof obj.content === 'string' ? obj.content : ''
+      const hasZero = obj.exit_code === 0 || /\bCommand exited with code 0\b/i.test(content)
+      if (!readPrefixRe.test(content) && !hasZero && ptyRe.test(content)) ptyErrors += 1
+    }
   }
+  return { found: true, path: transcriptPath, lines: rawLines.length, ptyErrors, shellExecuted }
 }
 
 function queryDbJson(dbPath, sql) {
@@ -1088,6 +1138,7 @@ async function scenario09(evidenceDir) {
       let receiptHygieneOk = false
       let reqVersionAfterFollow = null
       let receiptPreview = ''
+      let resultFollowDetail = null
 
       if (targetTicketId && targetHandle) {
         const readyDeadline = Date.now() + 20_000
@@ -1158,6 +1209,28 @@ async function scenario09(evidenceDir) {
         reqVersionAfterFollow = getTicketStatus(targetTicketId)?.requirementsVersion ?? null
         followOk = followRes.status === 0 && reqVersionAfterFollow === 2
 
+        const staleReport = await callWorkerTool(targetHandle.assignment_id, targetHandle.generation, 'sa_worker_report', {
+          summary: '旧版本 v1 抢跑回报',
+          accepted: true,
+          requirementsVersion: 1,
+          evidence: [],
+        })
+        const missingVerReport = await callWorkerTool(targetHandle.assignment_id, targetHandle.generation, 'sa_worker_report', {
+          summary: '省略版本号抢跑回报',
+          accepted: true,
+          evidence: [],
+        })
+        const staleGuardOk = Boolean(
+          getTicketStatus(targetTicketId)?.status === 'running'
+          && missingVerReport.json?.error,
+        )
+        const verDeadline = Date.now() + 10_000
+        while (Date.now() < verDeadline) {
+          const hRow = queryDbJson(dbPath, `SELECT requirements_version FROM sa_worker_handle WHERE assignment_id='${targetHandle.assignment_id}' AND generation=${targetHandle.generation} LIMIT 1`)[0]
+          if (Number(hRow?.requirements_version) === 2) break
+          await new Promise(r => setTimeout(r, 150))
+        }
+
         const diagRes = runControl([
           'mcp', '--state-file', stateFile, '--tool', 'sa_diagnose',
           '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
@@ -1165,12 +1238,68 @@ async function scenario09(evidenceDir) {
         ], { timeoutMs: 20_000 })
         diagnoseOk = diagRes.status === 0 && Boolean(diagRes.json?.structuredContent && Object.keys(diagRes.json.structuredContent).length > 0)
 
+        const memTopic = `s09-policy-${Date.now()}`
+        const propRes = runControl([
+          'mcp', '--state-file', stateFile, '--tool', 'sa_memory',
+          '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+          '--args', JSON.stringify({ action: 'propose', opId: `mem-prop-${Date.now()}`, scope: 'session', topic: memTopic, sourceRef: `ticket:${targetTicketId}`, text: '偏好简洁结论' }),
+        ], { timeoutMs: 15_000 })
+        const recallBeforeConfirm = runControl([
+          'mcp', '--state-file', stateFile, '--tool', 'sa_memory',
+          '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+          '--args', JSON.stringify({ action: 'recall', scope: 'session', topic: memTopic }),
+        ], { timeoutMs: 15_000 })
+        const confirmRes = runControl([
+          'mcp', '--state-file', stateFile, '--tool', 'sa_memory',
+          '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+          '--args', JSON.stringify({ action: 'confirm', opId: `mem-conf-${Date.now()}`, scope: 'session', topic: memTopic, sourceRef: `ticket:${targetTicketId}`, expectedRevision: 1 }),
+        ], { timeoutMs: 15_000 })
+        const recallAfterConfirm = runControl([
+          'mcp', '--state-file', stateFile, '--tool', 'sa_memory',
+          '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+          '--args', JSON.stringify({ action: 'recall', scope: 'session', topic: memTopic }),
+        ], { timeoutMs: 15_000 })
+        const memoryOk = Boolean(
+          propRes.status === 0
+          && (recallBeforeConfirm.json?.structuredContent?.items?.length ?? 0) === 0
+          && confirmRes.status === 0
+          && (recallAfterConfirm.json?.structuredContent?.items?.length ?? 0) === 1,
+        )
+
+        const simpleId = simpleTicketId
+        if (simpleId && getTicketStatus(simpleId)?.status !== 'completed') {
+          runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_control', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id: simpleId, action: 'cancel' })], { timeoutMs: 15_000 })
+          const cDeadline = Date.now() + 8_000
+          while (Date.now() < cDeadline) {
+            const st = getTicketStatus(simpleId)?.status
+            if (st === 'cancelled' || st === 'completed' || st === 'failed') break
+            await new Promise(r => setTimeout(r, 150))
+          }
+        }
+        const waitInit = await fetch(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${authToken}` },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 's09-wait', version: '1' } } }),
+        })
+        const mcpSid = waitInit.headers.get('mcp-session-id') ?? ''
+        const waitPromise = fetch(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${authToken}`, 'mcp-session-id': mcpSid },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'sa_wait', arguments: { surface: 'agy-cli', clientSessionId: session, workspace: state.repoDir, timeoutMs: 8000 } } }),
+        }).then(r => r.json()).catch(() => ({}))
+        await new Promise(r => setTimeout(r, 150))
         await callWorkerTool(targetHandle.assignment_id, targetHandle.generation, 'sa_worker_report', {
           summary: `已完成摘要与首行说明核验 (${targetTicketId})`,
           accepted: true,
           requirementsVersion: 2,
           evidence: [],
         })
+        const waitJson = await waitPromise
+        const waitPayload = waitJson?.result?.structuredContent ?? {}
+        const waitOk = waitPayload.wokenBy === 'settled'
+          && Array.isArray(waitPayload.tickets)
+          && waitPayload.tickets.some(t => t.id === targetTicketId)
+
         const drainDeadline = Date.now() + 10_000
         let drainedItems = []
         while (Date.now() < drainDeadline) {
@@ -1202,6 +1331,23 @@ async function scenario09(evidenceDir) {
           && !/(?<![/\w`-])T-\d+\b/i.test(receiptPreview)
           && pendingAfterDrain.length === 0,
         )
+        followOk = followOk && staleGuardOk && memoryOk && waitOk
+        void staleReport
+        resultFollowDetail = {
+          reqVerOk: reqVersionAfterFollow === 2,
+          staleGuardOk,
+          missingVerErr: missingVerReport.json?.error ?? null,
+          statusAfterStale: getTicketStatus(targetTicketId)?.status ?? null,
+          memoryOk,
+          propStatus: propRes.status,
+          propErr: propRes.stderr || propRes.stdout.slice(0, 120),
+          beforeCount: recallBeforeConfirm.json?.structuredContent?.items?.length ?? -1,
+          confStatus: confirmRes.status,
+          confErr: confirmRes.stderr || confirmRes.stdout.slice(0, 120),
+          afterCount: recallAfterConfirm.json?.structuredContent?.items?.length ?? -1,
+          waitOk,
+          waitPayload,
+        }
       }
 
       const ok = routingOk && attentionLoopOk && followOk && diagnoseOk && receiptHygieneOk
@@ -1222,6 +1368,7 @@ async function scenario09(evidenceDir) {
           firstAllow: firstAttResp?.allow ?? null,
           secondAllow: secondAttResp?.allow ?? null,
           reqVersionAfterFollow,
+          followDetail: resultFollowDetail,
           receiptPreview: receiptPreview.slice(0, 180),
         },
       }
@@ -1231,6 +1378,147 @@ async function scenario09(evidenceDir) {
   } finally {
     rmSync(settingsDir, { recursive: true, force: true })
   }
+}
+
+async function scenario10(evidenceDir) {
+  return await withIsolatedDaemon(evidenceDir, '10', ['--policy', 'passthrough', '--settings-mode', 'single-model'], async (state, stateFile) => {
+    const authToken = readFileSync(join(state.homeDir, 'auth.token'), 'utf8').trim()
+    const dbPath = join(state.homeDir, 'state.sqlite')
+    const session = `s10-daily-${Date.now()}`
+    const callRouter = async (path, body) => {
+      const resp = await fetch(`http://127.0.0.1:${state.port}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(body),
+      })
+      const text = await resp.text()
+      let json = null
+      try { json = JSON.parse(text) } catch {}
+      return { status: resp.status, json, text }
+    }
+    const callWorkerTool = async (assignmentId, generation, name, args) => {
+      const tokenDir = join(state.homeDir, 'worker-tokens')
+      let rawToken = null
+      if (existsSync(tokenDir)) {
+        for (const f of readdirSync(tokenDir)) {
+          if (f.endsWith(`-${assignmentId}-g${generation}.token`)) {
+            rawToken = readFileSync(join(tokenDir, f), 'utf8').trim()
+            break
+          }
+        }
+      }
+      if (!rawToken) return { ok: false, error: 'missing token' }
+      const resp = await fetch(`http://127.0.0.1:${state.port}/mcp/worker`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${rawToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: { name, arguments: args } }),
+      })
+      const json = await resp.json()
+      return { ok: resp.status === 200 && !json.error, json }
+    }
+    const getStatus = id => {
+      const r = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_status', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id })], { timeoutMs: 15_000 })
+      const tickets = Array.isArray(r.json?.structuredContent?.tickets) ? r.json.structuredContent.tickets : []
+      return tickets.find(t => t.id === id) ?? null
+    }
+    const waitRunning = async id => {
+      const deadline = Date.now() + 20_000
+      while (Date.now() < deadline) {
+        const h = queryDbJson(dbPath, `SELECT assignment_id, generation FROM sa_worker_handle WHERE ticket_id='${id}' ORDER BY generation DESC LIMIT 1`)[0]
+        const v = getStatus(id)
+        if (h?.assignment_id && v?.status === 'running') return h
+        await new Promise(r => setTimeout(r, 200))
+      }
+      return null
+    }
+
+    const wdSub = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_submit', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({
+      workspace: state.repoDir, surface: 'agy-cli', clientSessionId: session, message: '重复进展自动暂停验收',
+      tasks: [{ title: '重复进展停机测试', instructions: '保持运行等待进展上报', mode: 'live_read', role: 'worker', complexity: 'standard' }],
+    })], { timeoutMs: 25_000 })
+    const wdId = wdSub.json?.structuredContent?.tickets?.[0]?.id ?? null
+    const wdHandle = wdId ? await waitRunning(wdId) : null
+    let watchdogAutoPauseOk = false
+    let watchdogReceiptClean = false
+    let titleFastResumeOk = false
+    let wdDetail = {}
+    if (wdId && wdHandle) {
+      for (let i = 0; i < 3; i++) {
+        await callWorkerTool(wdHandle.assignment_id, wdHandle.generation, 'sa_worker_progress', {
+          checkpoint: '卡在同一步骤',
+          evidence: ['same-ev'],
+        })
+      }
+      const wdCli = runControl(['cli', '--state-file', stateFile, '--', 'watchdog', '--once'], { timeoutMs: 15_000 })
+      const pauseDeadline = Date.now() + 10_000
+      while (Date.now() < pauseDeadline) {
+        if (getStatus(wdId)?.status === 'paused') break
+        await new Promise(r => setTimeout(r, 200))
+      }
+      watchdogAutoPauseOk = getStatus(wdId)?.status === 'paused'
+      const hb = await callRouter('/router/heartbeat', { surface: 'agy-cli', clientSessionId: session, workspace: state.repoDir, status: 'active' })
+      const items = Array.isArray(hb.json?.deliveredOutbox) ? hb.json.deliveredOutbox : []
+      const wdItem = items.find(it => String(it.text ?? '').includes('Watchdog') || String(it.text ?? '').includes('重复'))
+      let rendered = ''
+      if (wdItem) {
+        const fmtRes = spawnSync(
+          process.execPath,
+          ['--import', 'tsx', '-e', 'import { formatOutboxReceipts } from "./src/hooks/coordinator-client.ts"; const item = JSON.parse(process.argv[1]); process.stdout.write(formatOutboxReceipts([item], "", true));', JSON.stringify(wdItem)],
+          { cwd: REPO_ROOT, encoding: 'utf8', timeout: 10_000 },
+        )
+        rendered = String(fmtRes.stdout ?? '').trim()
+        watchdogReceiptClean = rendered.length > 0 && !/(?<![/\w`-])T-\d+\b/i.test(rendered)
+      }
+      const resTurn = await callRouter('/router/turn', {
+        surface: 'agy-cli', clientSessionId: session, workspace: state.repoDir,
+        text: '恢复 重复进展停机测试 任务', triggerId: `trg-s10-res-${Date.now()}`,
+      })
+      const afterRes = getStatus(wdId)
+      titleFastResumeOk = resTurn.json?.route === 'fast_path' && resTurn.json?.routerInvoked === false && (afterRes?.generation ?? 0) >= 2
+      wdDetail = { wdCliStatus: wdCli.status, outboxCount: items.length, outboxTexts: items.map(i => String(i.text ?? '').slice(0, 80)), rendered: rendered.slice(0, 120), resTurn: resTurn.json, afterResGen: afterRes?.generation ?? null, afterResStatus: afterRes?.status ?? null }
+      runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_control', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id: wdId, action: 'cancel' })], { timeoutMs: 15_000 })
+    }
+
+    const hbSub = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_submit', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({
+      workspace: state.repoDir, surface: 'agy-cli', clientSessionId: session, message: '事件退回闭环验收',
+      tasks: [{ title: '只修拼写检查', instructions: '保持运行等待事件退回', mode: 'live_read', role: 'worker', complexity: 'standard' }],
+    })], { timeoutMs: 25_000 })
+    const hbId = hbSub.json?.structuredContent?.tickets?.[0]?.id ?? null
+    const hbHandle = hbId ? await waitRunning(hbId) : null
+    let handbackOk = false
+    let hbDetail = {}
+    if (hbId && hbHandle) {
+      const subRes = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_subscribe', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ ticketId: hbId, thread: 'github:org/repo#101' })], { timeoutMs: 15_000 })
+      const evtRes = await callRouter('/events', { opId: `s10-hb-evt-${Date.now()}`, source: 'github', thread: 'github:org/repo#101', workspace: state.repoDir, text: '重构整套权限模型', human: true })
+      const evtRef = evtRes.json?.eventRef
+      const hbCall = await callWorkerTool(hbHandle.assignment_id, hbHandle.generation, 'sa_worker_handback', { triggerRef: evtRef, reason: '超出拼写检查范围' })
+      const outboxRow = queryDbJson(dbPath, "SELECT text FROM sa_outbox WHERE text LIKE '%事件退回待重评%' LIMIT 1")[0]
+      const reclaim = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_submit', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({
+        workspace: state.repoDir, surface: 'agy-cli', clientSessionId: session, eventRef: evtRef, message: '另开任务重构权限',
+        tasks: [{ title: '重构权限模型', instructions: '重构权限', mode: 'live_read', role: 'worker' }],
+      })], { timeoutMs: 20_000 })
+      const reclaimId = reclaim.json?.structuredContent?.tickets?.[0]?.id ?? null
+      handbackOk = Boolean(hbCall.ok && hbCall.json?.result?.structuredContent?.queuedForEval === true && outboxRow?.text && reclaim.status === 0)
+      hbDetail = { subStatus: subRes.status, subErr: subRes.stderr || '', evt: evtRes.json, hbCall: hbCall.json, hasOutbox: Boolean(outboxRow?.text), reclaimStatus: reclaim.status, reclaimErr: reclaim.stderr || '' }
+      runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_control', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id: hbId, action: 'cancel' })], { timeoutMs: 15_000 })
+      if (reclaimId) {
+        runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_control', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id: reclaimId, action: 'cancel' })], { timeoutMs: 15_000 })
+      }
+    }
+
+    const ok = watchdogAutoPauseOk && watchdogReceiptClean && titleFastResumeOk && handbackOk
+    const result = {
+      id: '10-daily-ux-watchdog-autostop-reconcile-and-handback',
+      ok,
+      watchdogAutoPauseOk,
+      watchdogReceiptClean,
+      titleFastResumeOk,
+      handbackOk,
+      detail: { wdDetail, hbDetail },
+    }
+    saveEvidence(evidenceDir, '10-daily-ux-watchdog-autostop-reconcile-and-handback.json', result)
+    return result
+  })
 }
 
 const { scenario, liveHosts, settingsFile, evidenceDir } = parseArgs(process.argv.slice(2))
@@ -1245,6 +1533,7 @@ const runners = {
   '07': () => scenario07(evidenceDir, liveHosts, settingsFile),
   '08': () => scenario08(evidenceDir),
   '09': () => scenario09(evidenceDir),
+  '10': () => scenario10(evidenceDir),
 }
 const keys = scenario === 'all' ? Object.keys(runners) : [scenario]
 const results = []
