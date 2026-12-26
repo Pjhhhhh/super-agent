@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -642,6 +643,315 @@ async function scenario07(evidenceDir, liveHosts, settingsFile) {
   })
 }
 
+async function scenario08(evidenceDir) {
+  return withIsolatedDaemon(evidenceDir, '08', ['--policy', 'auto-route', '--settings-mode', 'single-model'], async (state, stateFile) => {
+    const authToken = readFileSync(join(state.homeDir, 'auth.token'), 'utf8').trim()
+    const baseUrl = `http://127.0.0.1:${state.port}`
+    const session = `daily-ux-agy-app-${Date.now()}`
+    const pushedTexts = []
+    const stubServer = createServer((req, res) => {
+      let body = ''
+      req.on('data', chunk => { body += String(chunk) })
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json')
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          res.end(JSON.stringify({ state: { runState: 'RUN_STATE_IDLE', queuedSteps: [] } }))
+          return
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage') {
+          try {
+            const parsed = JSON.parse(body || '{}')
+            const text = parsed?.items?.[0]?.text
+            if (typeof text === 'string') pushedTexts.push(text)
+          } catch {}
+          res.end('{}')
+          return
+        }
+        res.statusCode = 404
+        res.end('{}')
+      })
+    })
+    await new Promise(resolveListen => stubServer.listen(0, '127.0.0.1', resolveListen))
+    const stubAddr = stubServer.address()
+    const stubPort = typeof stubAddr === 'object' && stubAddr ? stubAddr.port : 0
+    const lsEndpoint = { address: `http://127.0.0.1:${stubPort}`, csrfToken: 'verify-csrf' }
+    writeFileSync(join(state.homeDir, 'agy-app-endpoint.json'), JSON.stringify(lsEndpoint), 'utf8')
+
+    const callRouter = async (path, payload) => {
+      const r = await fetch(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(payload),
+      })
+      const json = await r.json().catch(() => ({}))
+      return { status: r.status, json }
+    }
+    const callHook = (event, payload, extraEnv = {}) => {
+      const res = spawnSync(
+        process.execPath,
+        [join(REPO_ROOT, 'bin', 'auto-route-hook.mjs'), '--host', 'agy', '--event', event, '--home', state.homeDir],
+        {
+          input: JSON.stringify(payload),
+          env: { ...process.env, SUPER_AGENT_HOME: state.homeDir, SA_ISOLATED_TEST: '1', SA_FORBID_OFFICIAL_PORT: '43123', SA_DISABLE_NOTIFICATIONS: '1', ...extraEnv },
+          encoding: 'utf8',
+          timeout: 15_000,
+        },
+      )
+      let parsed = {}
+      try { parsed = JSON.parse((res.stdout ?? '').trim() || '{}') } catch {}
+      return { status: res.status, parsed, stdout: res.stdout ?? '', stderr: res.stderr ?? '' }
+    }
+
+    try {
+      const readmePath = join(state.repoDir, 'README.md')
+      const directOn = callHook('PreInvocation', {
+        conversationId: session,
+        invocationNum: 0,
+        workspacePaths: [state.repoDir],
+        lastUserInput: '/direct 修改本地说明',
+        appDataDir: 'antigravity',
+      })
+      const allowWhileDirect = callHook('PreToolUse', {
+        conversationId: session,
+        workspacePaths: [state.repoDir],
+        toolCall: { name: 'write_file', args: { Path: readmePath, Content: 'direct\n' } },
+        appDataDir: 'antigravity',
+      })
+      const revokeTurn = callHook('PreInvocation', {
+        conversationId: session,
+        invocationNum: 0,
+        workspacePaths: [state.repoDir],
+        lastUserInput: '请简短打招呼',
+        appDataDir: 'antigravity',
+      })
+      const denyAfterRevoke = callHook('PreToolUse', {
+        conversationId: session,
+        workspacePaths: [state.repoDir],
+        toolCall: { name: 'write_file', args: { Path: readmePath, Content: 'blocked\n' } },
+        appDataDir: 'antigravity',
+      })
+      const directLeaseOk = Boolean(
+        JSON.stringify(directOn.parsed).includes('Super Agent Direct Turn')
+        && allowWhileDirect.parsed.decision !== 'deny'
+        && revokeTurn.status === 0
+        && denyAfterRevoke.parsed.decision === 'deny',
+      )
+
+      const submit1 = runControl([
+        'mcp', '--state-file', stateFile, '--tool', 'sa_submit',
+        '--surface', 'agy-app', '--session', session, '--workspace', state.repoDir,
+        '--args', JSON.stringify({
+          workspace: state.repoDir,
+          surface: 'agy-app',
+          clientSessionId: session,
+          message: '日常巡检配置核对',
+          tasks: [{ title: '日常巡检配置核对', instructions: '通过 Shell 执行 `cat CANARY.txt` 并原样汇报，不要修改任何文件。', mode: 'live_read', role: 'worker' }],
+        }),
+      ], { timeoutMs: 25_000 })
+      const ticketId = submit1.json?.structuredContent?.tickets?.[0]?.id ?? null
+      const fastPause = await callRouter('/router/turn', {
+        surface: 'agy-app',
+        clientSessionId: session,
+        workspace: state.repoDir,
+        text: '暂停 日常巡检配置核对',
+        triggerId: `trg-fp-pause-${Date.now()}`,
+      })
+      const pauseDeadline = Date.now() + 20_000
+      let pausedStatus = null
+      while (Date.now() < pauseDeadline && ticketId) {
+        const st = runControl([
+          'mcp', '--state-file', stateFile, '--tool', 'sa_status',
+          '--surface', 'agy-app', '--session', session, '--workspace', state.repoDir,
+          '--args', JSON.stringify({ id: ticketId }),
+        ], { timeoutMs: 15_000 })
+        pausedStatus = st.json?.structuredContent?.tickets?.[0]?.status ?? null
+        if (pausedStatus === 'paused' || pausedStatus === 'completed') break
+        await new Promise(r => setTimeout(r, 400))
+      }
+      let fastResume = null
+      if (pausedStatus === 'paused') {
+        fastResume = await callRouter('/router/turn', {
+          surface: 'agy-app',
+          clientSessionId: session,
+          workspace: state.repoDir,
+          text: '恢复 日常巡检配置核对 任务',
+          triggerId: `trg-fp-resume-${Date.now()}`,
+        })
+      }
+      const fastPathOk = Boolean(
+        ticketId
+        && fastPause.status === 200
+        && fastPause.json?.route === 'fast_path'
+        && fastPause.json?.routerInvoked === false
+        && (pausedStatus !== 'paused' || (fastResume?.status === 200 && fastResume.json?.route === 'fast_path' && fastResume.json?.routerInvoked === false)),
+      )
+
+      const dbPath = join(state.homeDir, 'state.sqlite')
+      const reportDeadline = Date.now() + 25_000
+      let hasOutbox = false
+      while (Date.now() < reportDeadline) {
+        const pending = queryDbJson(dbPath, `SELECT id FROM sa_outbox WHERE status='pending' AND channel_thread='${session}'`)
+        if (pending.length > 0) { hasOutbox = true; break }
+        const handles = queryDbJson(dbPath, `SELECT assignment_id, generation, host_session_id, host_turn_id FROM sa_worker_handle WHERE ticket_id='${ticketId}' ORDER BY generation DESC LIMIT 1`)
+        const h = handles[0]
+        if (h?.assignment_id && !h.host_session_id) {
+          await new Promise(r => setTimeout(r, 400))
+          continue
+        }
+        if (h?.assignment_id) {
+          const tokFile = join(state.homeDir, 'worker-tokens', `${h.assignment_id}-g${h.generation}.token`)
+          if (existsSync(tokFile)) {
+            const wTok = readFileSync(tokFile, 'utf8').trim()
+            await fetch(`${baseUrl}/mcp/worker`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${wTok}` },
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'tools/call',
+                params: {
+                  name: 'sa_worker_report',
+                  arguments: { summary: '已完成核对（canary-ok）', accepted: true, requirementsVersion: 1, evidence: [] },
+                },
+              }),
+            }).catch(() => {})
+          }
+        }
+        await new Promise(r => setTimeout(r, 600))
+      }
+
+      const pushDeadline = Date.now() + 12_000
+      while (Date.now() < pushDeadline && pushedTexts.length === 0) {
+        await callRouter('/router/heartbeat', {
+          surface: 'agy-app',
+          clientSessionId: session,
+          workspace: state.repoDir,
+          status: 'idle',
+          lsEndpoint,
+        }).catch(() => {})
+        if (pushedTexts.length > 0) break
+        await new Promise(r => setTimeout(r, 500))
+      }
+
+      const pushClaimHook = callHook('PreInvocation', {
+        conversationId: session,
+        invocationNum: 0,
+        workspacePaths: [state.repoDir],
+        lastUserInput: '[后台回执] 同步结果',
+        appDataDir: 'antigravity',
+      })
+      const pushReplyText = String(pushClaimHook.parsed?.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? '')
+      const replayClaim = await callRouter('/router/push-claim', {
+        surface: 'agy-app',
+        clientSessionId: session,
+        workspace: state.repoDir,
+      })
+      const postPushDirect = callHook('PreInvocation', {
+        conversationId: session,
+        invocationNum: 0,
+        workspacePaths: [state.repoDir],
+        lastUserInput: '/direct 基于回执继续',
+        appDataDir: 'antigravity',
+      })
+      const pendingAfterClaim = queryDbJson(dbPath, `SELECT id FROM sa_outbox WHERE status='pending' AND channel_thread='${session}'`)
+      const pushClaimOk = Boolean(
+        hasOutbox
+        && pushedTexts.includes('[后台回执] 同步结果')
+        && pushClaimHook.parsed.terminationBehavior === 'terminate'
+        && pushReplyText.includes('**[后台回执]**')
+        && !/(?<![/\w`-])T-\d+\b/i.test(pushReplyText)
+        && pendingAfterClaim.length === 0
+        && replayClaim.status >= 400
+        && JSON.stringify(postPushDirect.parsed).includes('Super Agent 最近后台回执上下文'),
+      )
+      const pushChecks = {
+        hasOutbox,
+        pushedExact: pushedTexts.includes('[后台回执] 同步结果'),
+        terminated: pushClaimHook.parsed.terminationBehavior === 'terminate',
+        hasHeading: pushReplyText.includes('**[后台回执]**'),
+        hygieneClean: !/(?<![/\w`-])T-\d+\b/i.test(pushReplyText),
+        pendingZero: pendingAfterClaim.length === 0,
+        replayBlocked: replayClaim.status >= 400,
+        directContextInjected: JSON.stringify(postPushDirect.parsed).includes('Super Agent 最近后台回执上下文'),
+      }
+
+      const workerSensitiveChecks = ['auto-route-policy.json', 'settings.json', 'worker-sessions.json', 'direct-turns/x.json'].map(rel => {
+        const res = callHook('PreToolUse', {
+          conversationId: 'worker-iso-check',
+          workspacePaths: [state.repoDir],
+          toolCall: { name: 'read_file', args: { Path: join(state.homeDir, rel) } },
+          appDataDir: 'antigravity-cli',
+        }, { SA_WORKER_HOST: '1' })
+        return { rel, decision: res.parsed.decision ?? 'allow' }
+      })
+      const workerIsolationOk = workerSensitiveChecks.every(c => c.decision === 'deny')
+
+      const submit2 = runControl([
+        'mcp', '--state-file', stateFile, '--tool', 'sa_submit',
+        '--surface', 'agy-app', '--session', session, '--workspace', state.repoDir,
+        '--args', JSON.stringify({
+          workspace: state.repoDir,
+          surface: 'agy-app',
+          clientSessionId: session,
+          message: '面板与接管核验单',
+          tasks: [{ title: '面板与接管核验单', instructions: '等待接管控制', mode: 'live_read', role: 'worker' }],
+        }),
+      ], { timeoutMs: 25_000 })
+      const ticket2Id = submit2.json?.structuredContent?.tickets?.[0]?.id ?? null
+      const takeoverRes = runControl([
+        'cli', '--state-file', stateFile, '--',
+        'takeover', '--surface', 'agy-cli', '--session', 'cli-takeover-win', '--workspace', state.repoDir, '--scope', 'project',
+      ], { timeoutMs: 20_000 })
+      const panelRes = runControl([
+        'panel', '--state-file', stateFile,
+        '--out', join(evidenceDir, 'panel-snapshot-08.html'),
+      ], { timeoutMs: 20_000 })
+      const panelHtml = existsSync(join(evidenceDir, 'panel-snapshot-08.html'))
+        ? readFileSync(join(evidenceDir, 'panel-snapshot-08.html'), 'utf8')
+        : ''
+      const panelTicketCount = panelRes.json?.panelStructured?.tickets?.length ?? 0
+      const takeoverAndPanelOk = Boolean(
+        ticket2Id
+        && takeoverRes.status === 0
+        && panelRes.status === 0
+        && panelTicketCount >= 1
+        && !/\[\s*T-\d+\s*\|/i.test(panelHtml),
+      )
+
+      const ok = directLeaseOk && fastPathOk && pushClaimOk && workerIsolationOk && takeoverAndPanelOk
+      const result = {
+        id: '08-daily-ux-lifecycle-fastpath-pushclaim-and-recovery',
+        ok,
+        directLeaseOk,
+        fastPathOk,
+        pushClaimOk,
+        workerIsolationOk,
+        takeoverAndPanelOk,
+        detail: {
+          ticketId,
+          ticket2Id,
+          pausedStatus,
+          fastPauseRoute: fastPause.json?.route ?? null,
+          fastResumeRoute: fastResume?.json?.route ?? null,
+          pushedCount: pushedTexts.length,
+          replayStatus: replayClaim.status,
+          pendingAfterClaim: pendingAfterClaim.length,
+          pushChecks,
+          pushReplyPreview: pushReplyText.slice(0, 180),
+          workerSensitiveChecks,
+          takeoverExitCode: takeoverRes.status,
+          panelTicketCount,
+        },
+      }
+      saveEvidence(evidenceDir, '08-daily-ux-lifecycle-fastpath-pushclaim-and-recovery.json', result)
+      return result
+    } finally {
+      stubServer.closeAllConnections?.()
+      await new Promise(resolveClose => stubServer.close(resolveClose))
+    }
+  })
+}
+
 const { scenario, liveHosts, settingsFile, evidenceDir } = parseArgs(process.argv.slice(2))
 mkdirSync(evidenceDir, { recursive: true })
 const runners = {
@@ -652,6 +962,7 @@ const runners = {
   '05': () => scenario05(evidenceDir),
   '06': () => scenario06(evidenceDir),
   '07': () => scenario07(evidenceDir, liveHosts, settingsFile),
+  '08': () => scenario08(evidenceDir),
 }
 const keys = scenario === 'all' ? Object.keys(runners) : [scenario]
 const results = []

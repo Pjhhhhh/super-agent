@@ -4,16 +4,28 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { buildSeatbeltProfile } from '../../../../src/adapters/seatbelt.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS } from '../../../../src/contracts.ts'
 import { Domain } from '../../../../src/domain.ts'
+import { checkAdminIsolationBlock } from '../../../../src/hooks/admin-isolation.ts'
+import { formatOutboxReceipts } from '../../../../src/hooks/coordinator-client.ts'
 import { CoordinatorServer } from '../../../../src/http-mcp.ts'
-import { InMemoryExecutorAdapter } from '../../../../verification/in-memory-adapter.ts'
+import { formatInboxReceiptLines } from '../../../../src/inbox.ts'
+import { agyModelsMatch } from '../../../../src/model-evidence.ts'
 import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof } from '../../../../src/model-proof.ts'
+import { OutboxRelay } from '../../../../src/outbox-relay.ts'
+import {
+  SENSITIVE_ISOLATED_DIR_NAMES,
+  SENSITIVE_STATE_FILE_NAMES,
+  buildCodexSensitiveFilesystemMap,
+} from '../../../../src/path-isolation.ts'
 import { ensurePaths, resolvePaths } from '../../../../src/paths.ts'
 import { DEFAULT_SOFT_TIMEOUT_MS, buildResidentRouterPrompt } from '../../../../src/resident-router.ts'
 import { getTicketMeta } from '../../../../src/subtasks.ts'
-import { classifyApprovalOptionIntent } from '../../../../src/workspace-guard.ts'
+import { Watchdog } from '../../../../src/watchdog.ts'
+import { classifyApprovalOptionIntent, evaluateAgyWorkerPermission } from '../../../../src/workspace-guard.ts'
 import { WorkspaceManager } from '../../../../src/workspace-manager.ts'
+import { InMemoryExecutorAdapter } from '../../../../verification/in-memory-adapter.ts'
 
 const repoRoot = resolve(import.meta.dirname, '../../../..')
 
@@ -462,9 +474,260 @@ async function checkTimeoutMarginAndConcurrentLandingInvariant(): Promise<number
   return cases
 }
 
+function checkPathAndCredentialIsolationInvariant(): number {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-iso-')))
+  let cases = 0
+  try {
+    const repoDir = join(dir, 'repo')
+    const homeDir = join(dir, 'sa-home')
+    mkdirSync(repoDir, { recursive: true })
+    mkdirSync(join(homeDir, 'admin'), { recursive: true })
+    mkdirSync(join(homeDir, 'backups'), { recursive: true })
+    mkdirSync(join(homeDir, 'worker-claims'), { recursive: true })
+    mkdirSync(join(homeDir, 'worker-tokens'), { recursive: true })
+    mkdirSync(join(homeDir, 'direct-turns'), { recursive: true })
+    writeFileSync(join(repoDir, 'README.md'), 'init\n')
+    for (const fileName of SENSITIVE_STATE_FILE_NAMES) {
+      writeFileSync(join(homeDir, fileName), '{}')
+    }
+    const authTok = join(homeDir, 'auth.token')
+    const adminTok = join(homeDir, 'admin', 'admin.token')
+    const ownTok = join(homeDir, 'worker-tokens', 'asgn-own.token')
+    const otherTok = join(homeDir, 'worker-tokens', 'asgn-other.token')
+    writeFileSync(authTok, 'auth')
+    writeFileSync(adminTok, 'admin')
+    writeFileSync(ownTok, 'own')
+    writeFileSync(otherTok, 'other')
+    writeFileSync(join(homeDir, 'backups', 'b.sqlite'), '')
+    writeFileSync(join(homeDir, 'worker-claims', 'c.json'), '{}')
+    writeFileSync(join(homeDir, 'direct-turns', 'd.json'), '{}')
+
+    const workerReadTargets = [
+      ...SENSITIVE_STATE_FILE_NAMES.map(name => join(homeDir, name)),
+      authTok,
+      adminTok,
+      join(homeDir, 'backups', 'b.sqlite'),
+      join(homeDir, 'worker-claims', 'c.json'),
+      join(homeDir, 'direct-turns', 'd.json'),
+    ]
+    for (const target of workerReadTargets) {
+      cases += 1
+      const blocked = checkAdminIsolationBlock(
+        { conversationId: 'w1', workspacePaths: [repoDir], toolCall: { name: 'read_file', args: { Path: target } } },
+        homeDir,
+        repoDir,
+        true,
+      )
+      if (!blocked) {
+        throw new Error(`Invariant 6 violated: Hook allowed Worker read_file on ${target}`)
+      }
+    }
+
+    cases += 1
+    const allowOwn = checkAdminIsolationBlock(
+      {
+        conversationId: 'w1',
+        workspacePaths: [repoDir],
+        toolCall: { name: 'run_command', args: { CommandLine: `super-agent worker-progress --token-file "${ownTok}" --checkpoint ok`, Cwd: repoDir } },
+      },
+      homeDir,
+      repoDir,
+      true,
+    )
+    if (allowOwn !== null) {
+      throw new Error(`Invariant 6 violated: Hook blocked Worker own --token-file: ${allowOwn}`)
+    }
+
+    const codexMap = buildCodexSensitiveFilesystemMap({
+      homeDir,
+      authTokenPath: authTok,
+      adminTokenPath: adminTok,
+      workerTokenPath: ownTok,
+    })
+    for (const name of [...SENSITIVE_STATE_FILE_NAMES, ...SENSITIVE_ISOLATED_DIR_NAMES]) {
+      cases += 1
+      const keyPath = realpathSync(join(homeDir, name))
+      if (codexMap[keyPath] !== 'none') {
+        throw new Error(`Invariant 6 violated: Codex filesystem map missing deny for ${name}`)
+      }
+    }
+    cases += 1
+    if (codexMap[realpathSync(ownTok)] !== 'read') {
+      throw new Error('Invariant 6 violated: Codex filesystem map did not allow own worker token read')
+    }
+
+    cases += 1
+    const profile = buildSeatbeltProfile({
+      accessMode: 'write',
+      workspaceDir: repoDir,
+      superAgentHome: homeDir,
+      authTokenPath: authTok,
+      adminTokenPath: adminTok,
+      workerTokenPath: ownTok,
+    })
+    if (
+      !profile.profileText.includes(realpathSync(authTok))
+      || !profile.profileText.includes(realpathSync(join(homeDir, 'admin')))
+      || !profile.profileText.includes(realpathSync(join(homeDir, 'backups')))
+      || !profile.profileText.includes(`(allow file-read* (literal "${realpathSync(ownTok)}"))`)
+    ) {
+      throw new Error('Invariant 6 violated: Seatbelt profileText missing required deny/allow rules')
+    }
+
+    const paths = resolvePaths({ homeDir })
+    cases += 1
+    const patchOutside = evaluateAgyWorkerPermission({
+      accessMode: 'write',
+      workspaceDir: repoDir,
+      paths,
+      effectiveHome: dir,
+      hasAttentionBridge: false,
+      workerTokenPath: ownTok,
+      params: {
+        toolCall: {
+          name: 'write_file',
+          kind: 'edit',
+          args: { patch: `*** Begin Patch\n*** Update File: ${join(dir, 'outside.txt')}\n*** End Patch` },
+        },
+      },
+    })
+    if (patchOutside.decision === 'allow') {
+      throw new Error('Invariant 6 violated: AGY permission allowed out-of-workspace apply_patch header')
+    }
+    cases += 1
+    const writeInside = evaluateAgyWorkerPermission({
+      accessMode: 'write',
+      workspaceDir: repoDir,
+      paths,
+      effectiveHome: dir,
+      hasAttentionBridge: false,
+      workerTokenPath: ownTok,
+      params: {
+        toolCall: {
+          name: 'write_file',
+          kind: 'edit',
+          args: { Path: join(repoDir, 'README.md'), Content: 'ok\n' },
+        },
+      },
+    })
+    if (writeInside.decision !== 'allow') {
+      throw new Error(`Invariant 6 violated: AGY permission denied valid workspace write: ${JSON.stringify(writeInside)}`)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
+async function checkReceiptHygieneAndMigrationExemptionInvariant(): Promise<number> {
+  let cases = 0
+  const samples = [
+    'T-01 已完成修改',
+    'Completed T-02 canary write (T-02) on feat/t-53-g1\n\n| Check | Status |\n| --- | --- |\n| write | pass |',
+    '工作树 /Users/pjh/.local/state/super-agent/worktrees/a1b2c3d4/T-02-g1 处理 `T-15` 完成',
+  ]
+  const leakedTicketRe = /(?<![/\w`-])T-\d+\b/i
+  const leakedWorktreeRe = /\/worktrees\/[0-9a-f]{8}\//i
+  for (const text of samples) {
+    cases += 1
+    const renderedHook = formatOutboxReceipts([{ title: '任务标题', text }], '', true)
+    const renderedInbox = String(formatInboxReceiptLines([{ title: '任务标题', text }]))
+    for (const output of [renderedHook, renderedInbox]) {
+      if (leakedTicketRe.test(output) || leakedWorktreeRe.test(output) || /sa_read outbox:/i.test(output)) {
+        throw new Error(`Invariant 7 violated: receipt leaked internal marker: ${output}`)
+      }
+    }
+    if (text.includes('feat/t-53-g1') && !renderedHook.includes('feat/t-53-g1')) {
+      throw new Error('Invariant 7 violated: branch name feat/t-53-g1 was stripped')
+    }
+    if (text.includes('| Check | Status |') && !renderedHook.includes('| Check | Status |')) {
+      throw new Error('Invariant 7 violated: GFM table was corrupted')
+    }
+  }
+
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-mig-')))
+  const repoDir = join(dir, 'repo')
+  mkdirSync(repoDir, { recursive: true })
+  writeFileSync(join(repoDir, 'README.md'), 'init\n')
+  const paths = resolvePaths({ homeDir: join(dir, 'sa') })
+  const adapter = new InMemoryExecutorAdapter()
+  const domain = new Domain({ dbPath: paths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS })
+  const relay = new OutboxRelay({ store: domain.store, coalesceMs: 0, listSessions: () => [], notificationsEnabled: false })
+  try {
+    cases += 1
+    for (let i = 1; i <= 7; i++) {
+      domain.store.enqueueOutbox({
+        id: `inv7-ob-${i}`,
+        channel: { source: 'local:agy-cli', thread: 'w-inv7', address: { surface: 'agy-cli', clientSessionId: 'w-inv7', workspace: repoDir } },
+        kind: 'reply',
+        text: `第 ${i} 条（T-${String(i).padStart(2, '0')}）${'详情'.repeat(20)}`,
+      }, true)
+    }
+    const batch = relay.consumeForHeartbeat('agy-cli', 'w-inv7', new Map(), repoDir, 'explicit')
+    if (batch.length !== 1 || /sa_read outbox:/i.test(batch[0]!.text) || /\/worktrees\/[0-9a-f]{8}\//i.test(batch[0]!.text)) {
+      throw new Error(`Invariant 7 violated: coalesced outbox batch hygiene failed: ${batch[0]?.text}`)
+    }
+
+    cases += 1
+    const [parent] = domain.submit({
+      opId: 'inv7-parent',
+      workspace: repoDir,
+      channel: { surface: 'agy-cli', clientSessionId: 's-inv7' },
+      message: 'parent',
+      tasks: [{ title: 'parent', instructions: 'p', mode: 'live_read', role: 'worker' }],
+    })
+    const p1 = domain.beginLaunch(parent!.id)!
+    const h1 = await adapter.startAssignment(p1.ctx, p1.roleModel)
+    domain.confirmLaunch({ ticketId: parent!.id, assignmentId: p1.ctx.assignmentId, generation: 1, launchAttemptId: p1.ctx.launchAttemptId, handle: h1 })
+    const child = domain.spawnChildTicket({ opId: 'inv7-child', parentTicketId: parent!.id, title: 'child', instructions: 'c', mode: 'live_read' })
+    const grandChild = domain.spawnChildTicket({ opId: 'inv7-grandchild', parentTicketId: child.id, title: 'grand', instructions: 'g', mode: 'live_read' })
+    const wd = new Watchdog({ domain, adapters: { memory: adapter }, clockMs: () => Date.now() })
+    let allFrozen = false
+    let childAndGrandExempt = false
+    const origConfirm = adapter.confirmQuiescence
+    adapter.confirmQuiescence = async () => {
+      allFrozen = domain.isMigrationFrozen(parent!.id) && domain.isMigrationFrozen(child.id) && domain.isMigrationFrozen(grandChild.id)
+      const isExempt = (wd as unknown as { isNormalWaitExempt: (row: unknown) => boolean }).isNormalWaitExempt.bind(wd)
+      childAndGrandExempt = isExempt(domain.store.getTicketIndex(child.id)!) && isExempt(domain.store.getTicketIndex(grandChild.id)!)
+      return { quiescent: true }
+    }
+    await domain.takeOverExecution({
+      opId: 'inv7-takeover',
+      targetSurface: 'codex-cli',
+      targetSessionId: 's-inv7-next',
+      workspace: repoDir,
+      scope: 'ticket',
+      ticketIds: [parent!.id],
+    }, { memory: adapter })
+    adapter.confirmQuiescence = origConfirm
+    if (!allFrozen || !childAndGrandExempt) {
+      throw new Error(`Invariant 7 violated: ancestor migration freeze did not propagate allFrozen=${allFrozen} exempt=${childAndGrandExempt}`)
+    }
+  } finally {
+    relay.stop()
+    domain.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  const modelMatrix: readonly [string, string, boolean][] = [
+    ['Gemini Helium (Low)', 'gemini-helium-low', true],
+    ['gemini-4-neon-high', 'gemini-4-neon-high', true],
+    ['Gemini Carbon (High)', 'gemini-helium-low', false],
+  ]
+  for (const [candidate, expected, want] of modelMatrix) {
+    cases += 1
+    if (agyModelsMatch(candidate, expected) !== want) {
+      throw new Error(`Invariant 7 violated: agyModelsMatch(${candidate}, ${expected}) !== ${want}`)
+    }
+  }
+  return cases
+}
+
 const c1 = checkSubmodelLockInvariant()
 const c2 = await checkWriteLeaseQuiescenceInvariant()
 const c3 = await checkApprovalAndTakeoverFastPathInvariant()
 const c4 = await checkGenerationBoundaryInvariant()
 const c5 = await checkTimeoutMarginAndConcurrentLandingInvariant()
-process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5 } })}\n`)
+const c6 = checkPathAndCredentialIsolationInvariant()
+const c7 = await checkReceiptHygieneAndMigrationExemptionInvariant()
+process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5, pathAndCredentialIsolation: c6, receiptHygieneAndMigrationExemption: c7 } })}\n`)
