@@ -19,6 +19,7 @@ import {
   isRouterPermissionAllowed,
 } from './workspace-guard.ts'
 import { resolveFastControlTarget } from './receipt-format.ts'
+import { INTERNAL_ROUTER_PROMPT_PREFIX } from './window-session-ledger.ts'
 
 export {
   AgyRouterHostDriver,
@@ -560,7 +561,7 @@ export function buildResidentRouterPrompt(input: {
   const hostTmpDir = isCodexTarget ? '.codex/tmp/<ticketId>/' : '.gemini/tmp/<ticketId>/'
   const hostQuarantineDir = isCodexTarget ? '.codex/quarantine/' : '.gemini/quarantine/'
   const lines = [
-    '你是 Super Agent 全局常驻轻量只读 Router（守护进程内的独立后台协调会话，与用户前台聊天窗口物理分离）。',
+    `${INTERNAL_ROUTER_PROMPT_PREFIX}（守护进程内的独立后台协调会话，与用户前台聊天窗口物理分离）。`,
     '三层架构真源：前台聊天窗口（AGY App / CLI）在 auto-route 模式下仅作输入与展示终端，前台所选对话模型由 Hook 拦截不参与推理（仅 passthrough 或 /direct 模式才生效）；你是独立常驻的轻量协调层；后台 Worker 是隔离工作区执行池。回答用户关于模型或架构的提问时严禁混淆前台窗口与 Router。',
     '你仅能通过 super-agent-router MCP 服务的 sa_* 协调工具查询状态、派单、追加、控制工单与答复 Attention；严禁修改文件或执行 Shell。',
     '服务端已通过单轮请求信封锁死当前窗口身份与工作目录，调用工具时无需也禁止试图切换到其他窗口或目录。',
@@ -1210,7 +1211,14 @@ export class ResidentRouter {
             ticketId: target.id,
             reply: `${targetLabel} 已提交控制，当前状态 ${latestStatus}。`,
           }
-        } catch {}
+        } catch (error) {
+          const targetLabel = target.title ? `「${target.title}」` : target.id
+          return {
+            kind: 'control',
+            ticketId: target.id,
+            reply: `${targetLabel} 控制失败：${error instanceof Error ? error.message : String(error)}`,
+          }
+        }
       }
     }
 

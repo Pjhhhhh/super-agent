@@ -38,10 +38,8 @@ import {
   isAgyOrchestratorModel,
   type AgyObservedModelConfig,
 } from '../model-evidence.ts'
-import {
-  applyAgySessionModel,
-  evaluateAgyRuntimeEvidence,
-} from '../model-proof.ts'
+import { applyAgySessionModel } from './agy-model-session.ts'
+import { evaluateAgyRuntimeEvidence } from '../model-proof.ts'
 import {
   ensureIsolatedAgyGeminiDir,
   ensureIsolatedAgyWorkerGeminiDir, resolveWorkerBrainTarget,

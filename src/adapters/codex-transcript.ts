@@ -388,3 +388,86 @@ export function readCodexRolloutModelEvidence(options: {
     latestAt,
   }
 }
+
+const HEALTH_SHELL_TOOL_NAMES = new Set(['run_command', 'exec_command', 'shell_command', 'shell', 'Bash'])
+const HEALTH_EMBEDDED_SHELL_RE = /\btools\.(?:exec_command|shell_command|shell)\s*\(/
+const HEALTH_PTY_ERR_RE = /failed to create pty|operation not permitted|sandbox-exec:.*deny/i
+const HEALTH_READ_BODY_PREFIX_RE = /^(?:Created At:[^\n]*\n(?:Completed At:[^\n]*\n)?)?(?:Showing lines |Partial read |Showing binary file )/i
+
+export function parseCodexToolOutput(rawOutput: unknown): { readonly text: string; readonly zeroExit: boolean } {
+  const parts: string[] = []
+  let sawZero = false
+  let sawNonZero = false
+  const inspectText = (txt: string) => {
+    parts.push(txt)
+    const trimmed = txt.trim()
+    if (trimmed.startsWith('{')) {
+      try {
+        const obj = asRecord(JSON.parse(trimmed))
+        const ec = typeof obj?.exit_code === 'number' ? obj.exit_code : asRecord(obj?.metadata)?.exit_code
+        if (ec === 0) sawZero = true
+        else if (typeof ec === 'number') sawNonZero = true
+      } catch {}
+    }
+  }
+  if (typeof rawOutput === 'string') inspectText(rawOutput)
+  else if (Array.isArray(rawOutput)) {
+    for (const chunk of rawOutput) {
+      const c = asRecord(chunk)
+      if (typeof c?.text === 'string') inspectText(c.text)
+    }
+  } else {
+    inspectText(JSON.stringify(rawOutput ?? ''))
+  }
+  const text = parts.join('\n')
+  const zeroExit = (sawZero && !sawNonZero) || (!sawNonZero && /(?:^|\n)(?:Exit code|Process exited with code):\s*0\b/i.test(text))
+  return { text, zeroExit }
+}
+
+export function inspectTranscriptExecutionHealth(transcriptPath: string | null): { readonly ptyErrorCount: number; readonly shellExecuted: boolean } {
+  if (!transcriptPath || !existsSync(transcriptPath)) return { ptyErrorCount: 0, shellExecuted: false }
+  let raw = ''
+  try { raw = readFileSync(transcriptPath, 'utf8') } catch { return { ptyErrorCount: 0, shellExecuted: false } }
+  let ptyErrorCount = 0
+  let shellExecuted = false
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    let obj: Record<string, unknown> | null = null
+    try { obj = asRecord(JSON.parse(trimmed)) } catch { continue }
+    if (!obj) continue
+    const rowType = typeof obj.type === 'string' ? obj.type : ''
+    const upperType = rowType.toUpperCase()
+    if (rowType === 'event_msg') {
+      const item = asRecord(asRecord(obj.payload)?.item)
+      if (item?.type === 'CommandExecution') {
+        shellExecuted = true
+        if (item.exit_code !== 0 && HEALTH_PTY_ERR_RE.test(String(item.aggregated_output ?? ''))) ptyErrorCount += 1
+      }
+      continue
+    }
+    if (rowType === 'response_item') {
+      const payload = asRecord(obj.payload)
+      const pType = typeof payload?.type === 'string' ? payload.type : ''
+      if (pType === 'additional_tools' || pType === 'message') continue
+      if (pType === 'custom_tool_call' || pType === 'function_call') {
+        const name = typeof payload?.name === 'string' ? payload.name : ''
+        if (HEALTH_SHELL_TOOL_NAMES.has(name) || (name === 'exec' && typeof payload?.input === 'string' && HEALTH_EMBEDDED_SHELL_RE.test(payload.input))) shellExecuted = true
+      } else if (pType === 'custom_tool_call_output' || pType === 'function_call_output') {
+        const parsed = parseCodexToolOutput(payload?.output)
+        if (!parsed.zeroExit && HEALTH_PTY_ERR_RE.test(parsed.text)) ptyErrorCount += 1
+      }
+      continue
+    }
+    if (upperType === 'PLANNER_RESPONSE' && Array.isArray(obj.tool_calls)) {
+      if (obj.tool_calls.some(tc => HEALTH_SHELL_TOOL_NAMES.has(String(asRecord(tc)?.name ?? '').trim()))) shellExecuted = true
+    } else if (upperType === 'TOOL_RESULT' || upperType === 'ERROR_MESSAGE' || upperType === 'GENERIC') {
+      const toolName = String(obj.tool_name ?? obj.name ?? '').trim()
+      if (HEALTH_SHELL_TOOL_NAMES.has(toolName)) shellExecuted = true
+      const content = typeof obj.content === 'string' ? obj.content : ''
+      const hasZero = obj.exit_code === 0 || /\bCommand exited with code 0\b/i.test(content)
+      if (!HEALTH_READ_BODY_PREFIX_RE.test(content) && !hasZero && HEALTH_PTY_ERR_RE.test(content)) ptyErrorCount += 1
+    }
+  }
+  return { ptyErrorCount, shellExecuted }
+}

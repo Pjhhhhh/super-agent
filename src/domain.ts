@@ -116,7 +116,31 @@ import { readReleaseMeta } from './paths.ts'
 import { extractLatestReportDraftFromTranscript, type ExtractedReportDraft } from './adapters/agy-cli.ts'
 import { isCanarySessionOrWorkspace, reclaimCancelledTicketWorktree, reclaimMergedTicketWorktree } from './worktree-lifecycle.ts'
 import { resolveOrchestratorSnapshot } from './settings.ts'
+import {
+  advanceApprovedExternalInputs as advanceApprovedExternalInputsGate,
+  emitExternalEventApproval as emitExternalEventApprovalGate,
+  getAmbiguousLiveCandidates as getAmbiguousLiveCandidatesGate,
+  getPendingExternalInputs as getPendingExternalInputsStore,
+  hasPendingExternalInputs as hasPendingExternalInputsStore,
+  hasUnapprovedExternalInputs as hasUnapprovedExternalInputsStore,
+  invalidateAmbiguousEvent as invalidateAmbiguousEventGate,
+  notifyAmbiguousRouteFailure,
+  resolveAmbiguousEventAttention,
+  resolveExternalApprovalAttention,
+  savePendingExternalInputs as savePendingExternalInputsStore,
+  type AmbiguousEventDoc,
+  type EventGateContext,
+  type PendingExternalInputDoc,
+} from './event-attention-gate.ts'
+import {
+  canReadReference as canReadReferenceFromReader,
+  getTicketCheckpoint as getTicketCheckpointFromReader,
+  readReference as readReferenceFromReader,
+  type ReferenceReaderContext,
+  type ReferenceReadOptions,
+} from './reference-reader.ts'
 import { classifyApprovalOptionIntent } from './workspace-guard.ts'
+export type { AmbiguousEventDoc }
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
 import {
   buildAdmissionKey,
@@ -208,46 +232,6 @@ interface MigrationCheckpointDoc {
   readonly worktreeDir: string | null
   readonly dirtyHint: string | null
   readonly at: string
-}
-
-interface PendingExternalInputDoc {
-  readonly id: string
-  readonly ticketId: string
-  readonly eventId: string
-  readonly attentionId: string
-  readonly source: string
-  readonly threadKey: string
-  readonly threadRef: ThreadRef
-  readonly text: string
-  readonly human: boolean
-  readonly actorId: string | null
-  readonly metadata: Record<string, unknown>
-  readonly status: 'pending' | 'approved_pending_stop' | 'released' | 'rejected'
-  readonly createdAt: string
-  readonly decidedAt: string | null
-  readonly releasedAt: string | null
-  readonly releasedTriggerId: string | null
-}
-
-export interface AmbiguousEventDoc {
-  readonly eventId: string
-  readonly attentionId: string
-  readonly candidateTicketIds: readonly string[]
-  readonly defaultTicketId: string
-  readonly workspace: string
-  readonly workspaceExplicit?: boolean
-  readonly source: string
-  readonly threadKey: string
-  readonly threadRef: ThreadRef
-  readonly text: string
-  readonly human: boolean
-  readonly external: boolean
-  readonly actorId: string | null
-  readonly metadata: Record<string, unknown>
-  readonly status: 'pending' | 'deferred' | 'routed' | 'dismissed' | 'claimed_elsewhere'
-  readonly routedTicketId: string | null
-  readonly createdAt: string
-  readonly resolvedAt: string | null
 }
 
 export interface ReportInput {
@@ -1552,7 +1536,9 @@ export class Domain {
         throw new Error('预查工单需要关联同目录的本机事件')
       }
       if (event) {
-        const subscribed = event.triggerId && this.store.triggers.disposition(event.triggerId)?.fanout.length
+        const disp = event.triggerId ? this.store.triggers.disposition(event.triggerId) : undefined
+        const returned = new Set(disp?.handbacks?.map(item => item.ticketId) ?? [])
+        const subscribed = Boolean(disp?.fanout.some(cid => !returned.has(cid) && !(disp.context ?? []).includes(cid)))
         if (subscribed) throw new Error('事件已交给订阅工单')
         if (this.isEventHandled(event.id)) {
           throw new Error(`事件 ${input.eventRef} 已处理，禁止重复建单`)
@@ -1563,6 +1549,20 @@ export class Domain {
         if (existing.length) return existing
         if (!this.markEventHandled(event.id, `foreground_submit:${surface}:${clientSessionId}`)) {
           throw new Error(`事件 ${input.eventRef} 已处理，禁止重复建单`)
+        }
+        if (event.triggerId && returned.size > 0) {
+          const trig = this.store.triggers.get(event.triggerId)
+          if (trig) {
+            const cand = this.engine.candidate(trig.id)
+            if (cand) {
+              this.engine.decide(trig.id, { evalId: cand.evalId, kind: 'ignore', reason: '已由前台关联 eventRef 另建工单认领' })
+            } else {
+              const th = trig.threads[0] ? this.store.threads.get(threadKey(trig.threads[0])) : undefined
+              if (th?.pending.includes(trig.id)) {
+                this.store.threads.save({ ...th, pending: th.pending.filter(id => id !== trig.id) })
+              }
+            }
+          }
         }
       } else {
         requiredText(input.message, '原始消息')
@@ -3328,8 +3328,11 @@ export class Domain {
               accepted: missed.accepted,
               evidence: missed.evidence,
             }, adapters)
-            reconciled.push(row.id)
-            recoveredMissed = true
+            const afterMissed = this.store.getTicketIndex(row.id)
+            if (afterMissed && afterMissed.status !== 'running') {
+              reconciled.push(row.id)
+              recoveredMissed = true
+            }
           }
         } catch {}
       }
@@ -3348,6 +3351,7 @@ export class Domain {
         if (!curHandle || curHandle.generation !== handle.generation) return
         if (fresh.accessMode === 'live_read') {
           const reason = '启动恢复：只读执行进程已退出且无完工报告，已自动重排'
+          this.recordGenerationBoundary(fresh, { clearMigration: false, preserveHumanPriority: true, stopReason: reason })
           this.store.releaseLease(fresh.id, handle.assignmentId)
           this.store.saveWorkerHandle({ ...curHandle, status: 'interrupted', endedAt: this.now() })
           this.onGenerationEnded?.(handle.assignmentId, handle.generation)
@@ -3889,27 +3893,7 @@ export class Domain {
     reason: string,
     nextStatus: 'claimed_elsewhere' | 'dismissed' = 'claimed_elsewhere',
   ): void {
-    const cleanId = eventId.startsWith('event:') ? eventId.slice('event:'.length) : eventId
-    if (!cleanId) return
-    const ambig = this.store.getDoc<AmbiguousEventDoc>('ambiguous_event', cleanId)
-    if (!ambig) return
-    const at = this.now()
-    if (ambig.status === 'pending' || ambig.status === 'deferred') {
-      this.store.saveDoc('ambiguous_event', cleanId, {
-        ...ambig,
-        status: nextStatus,
-        resolvedAt: at,
-      } satisfies AmbiguousEventDoc)
-    }
-    const att = this.store.getAttention(ambig.attentionId)
-    if (att && att.status === 'pending') {
-      this.store.saveAttention({
-        ...att,
-        status: 'withdrawn',
-        response: { allow: false, reply: reason },
-        resolvedAt: at,
-      })
-    }
+    invalidateAmbiguousEventGate(this.eventGateCtx(), eventId, reason, nextStatus)
   }
 
   markEventRetracted(eventId: string, opId?: string): void {
@@ -3964,20 +3948,7 @@ export class Domain {
   }
 
   getAmbiguousLiveCandidates(ambig: AmbiguousEventDoc): TicketIndexRow[] {
-    const liveThread = this.store.threads.get(ambig.threadKey)
-    if (!liveThread) return []
-    const ctxSet = new Set(liveThread.context ?? [])
-    const results: TicketIndexRow[] = []
-    for (const candidateId of ambig.candidateTicketIds) {
-      const candidate = this.store.getTicketIndex(candidateId)
-      if (!candidate) continue
-      if (TERMINAL_STATUSES.has(candidate.status) || candidate.stopTarget === 'cancelled') continue
-      if (this.store.getDoc<AssessmentRef>('assessment', candidate.id)) continue
-      if (ambig.workspace && !isNoWorkspace(ambig.workspace) && candidate.workspaceDir !== ambig.workspace) continue
-      if (!liveThread.subscriptions.includes(candidate.coreId) || ctxSet.has(candidate.coreId)) continue
-      results.push(candidate)
-    }
-    return results
+    return getAmbiguousLiveCandidatesGate(this.eventGateCtx(), ambig)
   }
 
   private assertNotAssessment(id: string): void {
@@ -4852,12 +4823,55 @@ export class Domain {
     })
   }
 
+  private referenceReaderCtx(): ReferenceReaderContext {
+    return {
+      store: this.store,
+      normalizeWorkspaceScope: ws => this.normalizeWorkspaceScope(ws),
+      getEventRecord: id => this.getEventRecord(id),
+      getReport: id => this.getReport(id),
+      getReconcileAudit: id => this.getReconcileAudit(id),
+      resolveRequirementsWithText: id => this.resolveRequirementsWithText(id),
+      triggerText: trigger => this.triggerText(trigger),
+      view: row => this.view(row),
+      toAssignmentView: handle => this.toAssignmentView(handle),
+      listTurnRecords: id => this.listTurnRecords(id),
+      listAssignmentReportIds: id => this.listAssignmentReportIds(id),
+      coreTicket: row => this.coreTicket(row),
+      requireTicket: id => this.requireTicket(id),
+    }
+  }
+
+  private eventGateCtx(): EventGateContext {
+    return {
+      store: this.store,
+      engine: this.engine,
+      policy: this.policy,
+      now: () => this.now(),
+      clockMs: () => this.clockMs(),
+      normalizeWorkspaceScope: ws => this.normalizeWorkspaceScope(ws),
+      isEventRetracted: id => this.isEventRetracted(id),
+      isEventHandled: id => this.isEventHandled(id),
+      markEventHandled: (id, by) => this.markEventHandled(id, by),
+      isMigrationFrozen: id => this.isMigrationFrozen(id),
+      isManuallyPaused: id => this.isManuallyPaused(id),
+      isAssessment: id => Boolean(this.store.getDoc<AssessmentRef>('assessment', id)),
+      assertNotAssessment: id => this.assertNotAssessment(id),
+      activeHandle: row => this.activeHandle(row),
+      coreTicket: row => this.coreTicket(row),
+      requireTicket: id => this.requireTicket(id),
+      ensurePendingAssignmentForResume: (core, reason) => this.ensurePendingAssignmentForResume(core, reason),
+      appendRequirement: (id, entry) => this.appendRequirement(id, entry),
+      getStoredInputDeliveries: id => this.getStoredInputDeliveries(id),
+      saveStoredInputDeliveries: (id, items) => this.saveStoredInputDeliveries(id, items),
+    }
+  }
+
   private getPendingExternalInputs(ticketId: string): PendingExternalInputDoc[] {
-    return this.store.getDoc<PendingExternalInputDoc[]>('pending_external_inputs', ticketId) ?? []
+    return getPendingExternalInputsStore(this.store, ticketId)
   }
 
   private savePendingExternalInputs(ticketId: string, items: readonly PendingExternalInputDoc[]): void {
-    this.store.saveDoc('pending_external_inputs', ticketId, items)
+    savePendingExternalInputsStore(this.store, ticketId, items)
   }
 
   private isManuallyPaused(ticketId: string): boolean {
@@ -4888,12 +4902,11 @@ export class Domain {
   }
 
   private hasUnapprovedExternalInputs(ticketId: string): boolean {
-    return this.getPendingExternalInputs(ticketId).some(item => item.status === 'pending')
-      || this.store.listAttentions(ticketId).some(a => a.status === 'pending' && a.assignmentId.startsWith('event-approval:'))
+    return hasUnapprovedExternalInputsStore(this.store, ticketId)
   }
 
   private hasPendingExternalInputs(ticketId: string): boolean {
-    return this.getPendingExternalInputs(ticketId).some(item => item.status === 'pending' || item.status === 'approved_pending_stop')
+    return hasPendingExternalInputsStore(this.store, ticketId)
   }
 
   private hasPendingWorkerAttention(ticketId: string): boolean {
@@ -4902,156 +4915,8 @@ export class Domain {
     )
   }
 
-  private releaseApprovedExternalInput(
-    row: TicketIndexRow,
-    item: PendingExternalInputDoc,
-    at: string,
-    options?: { preserveActiveExecution?: boolean; keepPausedReason?: string | null },
-  ): TicketIndexRow {
-    if (item.status === 'released') return row
-    const core = this.coreTicket(row)
-    if (!this.policy.revalidate(core.mandate)) {
-      throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
-    }
-    const targetRow = row
-    const activeHandle = this.activeHandle(targetRow)
-    if (!options?.preserveActiveExecution && (!activeHandle || ['completed', 'failed'].includes(targetRow.status))) {
-      this.ensurePendingAssignmentForResume(this.coreTicket(targetRow), '人工批准外部事件恢复')
-    }
-    const localRef = localThread(targetRow.id)
-    const localKey = threadKey(localRef)
-    const existingLocalThread = this.store.threads.get(localKey)
-    if (existingLocalThread && !existingLocalThread.subscriptions.includes(targetRow.coreId)) {
-      this.store.threads.save({
-        ...existingLocalThread,
-        subscriptions: [...existingLocalThread.subscriptions, targetRow.coreId],
-      })
-    }
-    const triggerId = key('trigger', 'approved-ext', targetRow.id, item.eventId)
-    const originTrigger = this.store.triggers.get(core.origin.triggerId)
-    const releaseTrigger: Trigger = {
-      id: triggerId,
-      source: originTrigger?.source ?? `local:${targetRow.surface}`,
-      threads: [localRef],
-      text: '',
-      human: true,
-      at,
-      actor: { source: item.source, id: item.actorId ?? 'owner' },
-      addressed: 'direct',
-      ...(originTrigger?.channel ? { channel: originTrigger.channel } : {}),
-      meta: { eventId: item.eventId, approvedExternalInput: true },
-    }
-    this.engine.receive(releaseTrigger)
-    const nextVersion = targetRow.requirementsVersion + 1
-    this.appendRequirement(targetRow.id, { version: nextVersion, triggerId: releaseTrigger.id, mode: targetRow.accessMode })
-    const addedInput = this.coreTicket(targetRow).inputs.at(-1)
-    if (addedInput) {
-      const deliveries = this.getStoredInputDeliveries(targetRow.id)
-      if (!deliveries.some(d => d.inputId === addedInput.id)) {
-        const preview = item.text.replace(/\s+/g, ' ').trim().slice(0, 80)
-        deliveries.push({
-          inputId: addedInput.id,
-          attemptId: key('attempt', 'ext', item.eventId, addedInput.id),
-          kind: addedInput.kind,
-          textPreview: preview,
-          state: 'queued',
-          attempts: 0,
-          hostTurnId: null,
-          inFlightAttemptId: null,
-          updatedAt: at,
-        })
-        this.saveStoredInputDeliveries(targetRow.id, deliveries)
-      }
-    }
-    const updatedItems = this.getPendingExternalInputs(targetRow.id).map(entry =>
-      entry.id === item.id
-        ? { ...entry, status: 'released' as const, decidedAt: entry.decidedAt ?? at, releasedAt: at, releasedTriggerId: releaseTrigger.id }
-        : entry,
-    )
-    this.savePendingExternalInputs(targetRow.id, updatedItems)
-    saveTicketMeta(this.store, targetRow.id, { humanPriority: 1 })
-    const latestRow = this.requireTicket(targetRow.id)
-    const updatedRow: TicketIndexRow = options?.preserveActiveExecution
-      ? {
-          ...latestRow,
-          requirementsVersion: nextVersion,
-          ...(options.keepPausedReason !== undefined ? { waitReason: options.keepPausedReason } : {}),
-          updatedAt: at,
-        }
-      : {
-          ...latestRow,
-          status: 'queued',
-          requirementsVersion: nextVersion,
-          activeAssignmentId: null,
-          launchAttemptId: null,
-          stopTarget: null,
-          waitReason: null,
-          summary: null,
-          latestReportId: null,
-          updatedAt: at,
-        }
-    this.store.updateTicketIndex(updatedRow)
-    return updatedRow
-  }
-
   private advanceApprovedExternalInputs(ticketId: string, at = this.now()): TicketIndexRow {
-    let row = this.requireTicket(ticketId)
-    const approved = this.getPendingExternalInputs(row.id).filter(item => item.status === 'approved_pending_stop')
-    if (approved.length === 0) return row
-    if (TERMINAL_STATUSES.has(row.status) || row.stopTarget === 'cancelled' || row.status === 'cancel_requested') {
-      return row
-    }
-    const core = this.coreTicket(row)
-    if (!this.policy.revalidate(core.mandate)) {
-      throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
-    }
-    if (row.status === 'pause_requested' || row.status === 'launching') {
-      this.store.updateTicketIndex({
-        ...row,
-        waitReason: row.waitReason ?? '已批准外部事件，等待当前操作稳定后自动纳管',
-        updatedAt: at,
-      })
-      return this.requireTicket(row.id)
-    }
-    if (row.status === 'verifying') {
-      if (!row.stopTarget) {
-        this.store.updateTicketIndex({
-          ...row,
-          status: 'pause_requested',
-          stopTarget: 'paused',
-          waitReason: '已批准新外部事件，停止当前验收轮以纳管新版本要求',
-          updatedAt: at,
-        })
-      }
-      return this.requireTicket(row.id)
-    }
-    const holdPaused = this.isManuallyPaused(row.id)
-    const activeHandle = this.activeHandle(row)
-    if (row.status === 'paused') {
-      if (holdPaused) {
-        for (const item of approved) {
-          row = this.releaseApprovedExternalInput(this.requireTicket(row.id), item, at, {
-            preserveActiveExecution: true,
-            keepPausedReason: '已批准外部事件，保持人工暂停等待显式恢复',
-          })
-        }
-        return row
-      }
-      for (const item of approved) {
-        row = this.releaseApprovedExternalInput(this.requireTicket(row.id), item, at)
-      }
-      return row
-    }
-    if (['running', 'waiting', 'queued', 'needs_reconcile'].includes(row.status)) {
-      const preserve = Boolean(activeHandle) || row.status !== 'queued'
-      for (const item of approved) {
-        row = this.releaseApprovedExternalInput(this.requireTicket(row.id), item, at, {
-          preserveActiveExecution: preserve,
-        })
-      }
-      return row
-    }
-    return row
+    return advanceApprovedExternalInputsGate(this.eventGateCtx(), ticketId, at)
   }
 
   private emitExternalEventApproval(
@@ -5060,32 +4925,7 @@ export class Domain {
     normalizedThreadKey: string,
     at: string,
   ): void {
-    const targetChannel = buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir)
-    this.store.enqueueOutbox({
-      id: key('reauth-event', row.id, eventId),
-      channel: targetChannel,
-      kind: 'notice',
-      ticketId: row.id,
-      text: `[事件需重评授权] ${row.title ? `「${row.title}」` : row.id} 收到外部线程输入 (${normalizedThreadKey})，已暂停等待人工确认后恢复`,
-    }, true)
-    const attId = key('evt-att', row.id, eventId)
-    if (!this.store.getAttention(attId)) {
-      this.store.saveAttention({
-        id: attId,
-        coreAttentionId: null,
-        ticketId: row.id,
-        assignmentId: `event-approval:${eventId}`,
-        generation: row.activeGeneration,
-        kind: 'approval',
-        prompt: `[${row.id} | event_approval | ws=${row.workspaceDir}] 外部事件 ${eventRef(eventId)} (${normalizedThreadKey}) 请求恢复写入工单，请确认是否授权继续`,
-        options: ['批准恢复并带入事件', '暂保持暂停'],
-        status: 'pending',
-        response: null,
-        createdAt: at,
-        resolvedAt: null,
-        expiresAt: null,
-      })
-    }
+    emitExternalEventApprovalGate(this.store, row, eventId, normalizedThreadKey, at)
   }
 
   private parkForActiveChildren(
@@ -5267,301 +5107,9 @@ export class Domain {
         }
       }
       const at = this.now()
-      const isAmbiguous = current.assignmentId.startsWith('ambiguous-event:')
-      if (isAmbiguous) {
-        const eventId = current.assignmentId.slice('ambiguous-event:'.length)
-        const ambig = this.store.getDoc<AmbiguousEventDoc>('ambiguous_event', eventId)
-        if (
-          !ambig
-          || (ambig.status !== 'pending' && ambig.status !== 'deferred')
-          || this.isEventRetracted(eventId)
-          || this.isEventHandled(eventId)
-        ) {
-          throw new Error(`多义事件 ${eventRef(eventId)} 已处理或已失效`)
-        }
-        if (
-          !input.callerChannel
-          || !isSurfaceKey(input.callerChannel.surface)
-          || typeof input.callerChannel.clientSessionId !== 'string'
-          || !input.callerChannel.clientSessionId.trim()
-        ) {
-          throw new Error('处理多义事件必须提供明确的调用窗口身份（surface 与 clientSessionId）')
-        }
-        const caller: ChannelContext = {
-          surface: input.callerChannel.surface,
-          clientSessionId: input.callerChannel.clientSessionId.trim(),
-        }
-        const callerWs = input.callerWorkspace !== undefined
-          ? this.normalizeWorkspaceScope(input.callerWorkspace)
-          : undefined
-        if (callerWs !== undefined) {
-          if (ambig.workspace && !isNoWorkspace(ambig.workspace) && ambig.workspace !== callerWs) {
-            throw new Error('目标不属于当前工作区')
-          }
-          if (ambig.workspaceExplicit && ambig.workspace && ambig.workspace !== callerWs) {
-            throw new Error('目标不属于当前工作区')
-          }
-          if (ambig.workspace && isNoWorkspace(ambig.workspace) && !isNoWorkspace(callerWs)) {
-            throw new Error('目标不属于当前工作区')
-          }
-        }
-        const parsed = parseAmbiguousAttentionAction({
-          allow: input.allow,
-          defer: input.defer,
-          targetTicketId: input.targetTicketId,
-          reply: input.reply,
-        })
-        const liveCandidates = this.getAmbiguousLiveCandidates(ambig)
-        const matchesCaller = (candidate: TicketIndexRow) => (
-          candidate.surface === caller.surface && candidate.clientSessionId === caller.clientSessionId
-        )
-        if (parsed.action === 'defer') {
-          if (liveCandidates.length === 0) {
-            throw new Error(`多义事件 ${eventRef(eventId)} 当前已无活跃候选工单，请刷新后重试`)
-          }
-          if (callerWs !== undefined && liveCandidates.every(candidate => candidate.workspaceDir !== callerWs)) {
-            throw new Error('目标不属于当前工作区')
-          }
-          const scopedCandidates = callerWs !== undefined
-            ? liveCandidates.filter(candidate => candidate.workspaceDir === callerWs)
-            : liveCandidates
-          const heldCandidates = scopedCandidates.filter(matchesCaller)
-          if (heldCandidates.length === 0) {
-            throw new Error(`无权在非持有窗口 (${caller.surface}:${caller.clientSessionId}) 暂缓多义事件`)
-          }
-          const unfrozenHeld = heldCandidates.filter(candidate => !this.isMigrationFrozen(candidate.id))
-          if (unfrozenHeld.length === 0) {
-            throw new Error('所持候选工单正在执行体系迁移，冻结期间禁止暂缓操作')
-          }
-          const heldRevs = unfrozenHeld.map(candidate => this.store.foregroundRevision(candidate.id))
-          if (input.expectedRevision !== undefined) {
-            if (!heldRevs.includes(input.expectedRevision)) {
-              throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，所持候选当前版本 ${heldRevs.join(', ')}），请刷新后重试`)
-            }
-          } else if (heldRevs.every(rev => rev > 0)) {
-            throw new Error(`所持候选前台版本已更新（当前 ${heldRevs.join(', ')}），请提供 foregroundRevision 后重试`)
-          }
-          const prevResp = (current.response ?? {}) as { deferredChannels?: readonly string[] }
-          const nextChannels = new Set<string>(Array.isArray(prevResp.deferredChannels) ? prevResp.deferredChannels : [])
-          nextChannels.add(`${caller.surface}:${caller.clientSessionId}`)
-          const deferReply = parsed.reply ?? '暂不处理'
-          this.store.saveDoc('ambiguous_event', eventId, {
-            ...ambig,
-            status: 'deferred',
-            resolvedAt: null,
-          } satisfies AmbiguousEventDoc)
-          this.store.saveAttention({
-            ...current,
-            status: 'pending',
-            response: {
-              deferred: true,
-              deferredChannels: [...nextChannels],
-              reply: deferReply,
-            },
-            resolvedAt: null,
-          })
-          return unfrozenHeld[0]!.id
-        }
-        if (parsed.action === 'dismiss') {
-          if (liveCandidates.length === 0) {
-            throw new Error(`多义事件 ${eventRef(eventId)} 当前已无未终态活跃候选工单，禁止全局忽略`)
-          }
-          if (callerWs !== undefined && liveCandidates.some(candidate => candidate.workspaceDir !== callerWs)) {
-            throw new Error('目标不属于当前工作区')
-          }
-          const frozenCandidate = liveCandidates.find(candidate => this.isMigrationFrozen(candidate.id))
-          if (frozenCandidate) {
-            throw new Error(`多义事件全局忽略失败：候选工单 ${frozenCandidate.id} 正在执行体系迁移`)
-          }
-          const foreign = liveCandidates.filter(candidate => !matchesCaller(candidate))
-          if (foreign.length > 0) {
-            const owned = liveCandidates.filter(matchesCaller)
-            const ownedHint = owned.length > 0 ? `转入本窗候选 (${owned.map(r => r.id).join(', ')})、` : ''
-            throw new Error(`多义事件尚有其他窗口持有的活跃候选，拒绝在 (${caller.surface}:${caller.clientSessionId}) 单方面全局忽略；可选择${ownedHint}暂缓(defer=true)，或先接管其他活跃候选后再忽略`)
-          }
-          const requiredRev = Math.max(...liveCandidates.map(candidate => this.store.foregroundRevision(candidate.id)))
-          if (input.expectedRevision !== undefined && input.expectedRevision !== requiredRev) {
-            throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，当前 ${requiredRev}），请刷新后重试`)
-          }
-          if (input.expectedRevision === undefined && requiredRev > 0) {
-            throw new Error(`前台版本已更新（当前 ${requiredRev}），请提供 foregroundRevision 后重试`)
-          }
-          if (!this.markEventHandled(eventId, 'ambiguous_dismissed')) {
-            throw new Error(`多义事件 ${eventRef(eventId)} 已处理或已失效`)
-          }
-          const answerText = parsed.reply ?? '已明确忽略该多义事件'
-          this.store.saveDoc('ambiguous_event', eventId, {
-            ...ambig,
-            status: 'dismissed',
-            resolvedAt: at,
-          } satisfies AmbiguousEventDoc)
-          this.store.saveAttention({
-            ...current,
-            status: 'resolved',
-            response: { allow: false, reply: answerText },
-            resolvedAt: at,
-          })
-          return liveCandidates[0]!.id
-        }
-        const selectedId = parsed.targetTicketId
-        if (!ambig.candidateTicketIds.includes(selectedId)) {
-          throw new Error(`目标工单 ${selectedId} 不在事件 ${eventRef(eventId)} 的候选订阅范围内 (${ambig.candidateTicketIds.join(', ')})`)
-        }
-        const targetRow = this.store.getTicketIndex(selectedId)
-        if (!targetRow) {
-          throw new Error(`多义事件路由失败：目标工单 ${selectedId} 不存在`)
-        }
-        const defaultCandidate = this.store.getTicketIndex(ambig.defaultTicketId)
-        if (
-          (callerWs !== undefined && targetRow.workspaceDir !== callerWs)
-          || (ambig.workspace && !isNoWorkspace(ambig.workspace) && targetRow.workspaceDir !== ambig.workspace)
-          || (defaultCandidate && targetRow.workspaceDir !== defaultCandidate.workspaceDir)
-        ) {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 工作区与当前或事件来源工作区不符`)
-        }
-        if (TERMINAL_STATUSES.has(targetRow.status) || targetRow.stopTarget === 'cancelled') {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 当前状态为 ${targetRow.status}，请改选其他有效候选工单`)
-        }
-        if (this.isMigrationFrozen(targetRow.id)) {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 正在执行体系迁移`)
-        }
-        this.assertNotAssessment(targetRow.id)
-        const liveThread = this.store.threads.get(ambig.threadKey)
-        if (!liveThread || !liveThread.subscriptions.includes(targetRow.coreId) || (liveThread.context ?? []).includes(targetRow.coreId)) {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 当前未持有 ${ambig.threadKey} 的有效非上下文订阅`)
-        }
-        if (!matchesCaller(targetRow)) {
-          throw new Error(`无权在非目标持有窗口 (${caller.surface}:${caller.clientSessionId}) 路由多义事件至 ${targetRow.id}`)
-        }
-        const targetRev = this.store.foregroundRevision(targetRow.id)
-        if (input.expectedRevision !== undefined && input.expectedRevision !== targetRev) {
-          throw new Error(`目标工单 ${targetRow.id} 前台版本已过期（预期 ${input.expectedRevision}，当前 ${targetRev}），请刷新后重试`)
-        }
-        if (input.expectedRevision === undefined && targetRev > 0) {
-          throw new Error(`目标工单 ${targetRow.id} 前台版本已更新（当前 ${targetRev}），请提供 foregroundRevision 后重试`)
-        }
-        const targetCore = this.coreTicket(targetRow)
-        if (!this.policy.revalidate(targetCore.mandate)) {
-          throw new Error(`多义事件路由失败：目标工单 ${targetRow.id} 的 Mandate 授权已失效`)
-        }
-        const needsExternalApproval = (ambig.external || !ambig.human) && targetRow.accessMode !== 'live_read'
-        if (!this.markEventHandled(eventId, needsExternalApproval ? `ambiguous_quarantined:${targetRow.id}` : `ambiguous_routed:${targetRow.id}`)) {
-          throw new Error(`多义事件 ${eventRef(eventId)} 已由其他路径认领，禁止重复处理`)
-        }
-        const answerText = parsed.reply ?? `已确认路由至 ${targetRow.id}`
-        this.store.saveDoc('ambiguous_event', eventId, {
-          ...ambig,
-          status: 'routed',
-          routedTicketId: targetRow.id,
-          resolvedAt: at,
-        } satisfies AmbiguousEventDoc)
-        this.store.saveAttention({
-          ...current,
-          status: 'resolved',
-          response: { allow: true, reply: answerText },
-          resolvedAt: at,
-        })
-        if (needsExternalApproval) {
-          const attId = key('evt-att', targetRow.id, eventId)
-          const existingQueue = this.getPendingExternalInputs(targetRow.id)
-          if (!existingQueue.some(item => item.eventId === eventId)) {
-            this.savePendingExternalInputs(targetRow.id, [
-              ...existingQueue,
-              {
-                id: key('ext-in', targetRow.id, eventId),
-                ticketId: targetRow.id,
-                eventId,
-                attentionId: attId,
-                source: ambig.source,
-                threadKey: ambig.threadKey,
-                threadRef: ambig.threadRef,
-                text: ambig.text,
-                human: ambig.human,
-                actorId: ambig.actorId,
-                metadata: ambig.metadata,
-                status: 'pending',
-                createdAt: at,
-                decidedAt: null,
-                releasedAt: null,
-                releasedTriggerId: null,
-              },
-            ])
-          }
-          this.emitExternalEventApproval(targetRow, eventId, ambig.threadKey, at)
-          const canResumePaused = (waitingForThreads(targetRow) || (ambig.human && ['completed', 'failed'].includes(targetRow.status)))
-            && targetCore.ended?.by !== 'human'
-            && !this.activeHandle(targetRow)
-          if (['running', 'verifying', 'launching'].includes(targetRow.status) && !targetRow.stopTarget) {
-            this.store.updateTicketIndex({
-              ...targetRow,
-              status: targetRow.status === 'launching' ? 'launching' : 'pause_requested',
-              stopTarget: 'paused',
-              waitReason: '多义外部事件路由后仍需人工授权写入',
-              updatedAt: at,
-            })
-          } else if (targetRow.status === 'queued' || canResumePaused) {
-            this.store.updateTicketIndex({
-              ...targetRow,
-              status: 'paused',
-              waitReason: '多义外部事件路由后等待人工授权写入',
-              updatedAt: at,
-            })
-          }
-          return targetRow.id
-        }
-        const activeHandle = this.activeHandle(targetRow)
-        const canResume = (waitingForThreads(targetRow) || (ambig.human && ['completed', 'failed'].includes(targetRow.status)))
-          && targetCore.ended?.by !== 'human'
-          && !activeHandle
-        if (canResume) {
-          this.ensurePendingAssignmentForResume(targetCore, '多义事件确认路由至当前工单')
-        }
-        const localRef = localThread(targetRow.id)
-        const localKey = threadKey(localRef)
-        const existingLocalThread = this.store.threads.get(localKey)
-        if (existingLocalThread && !existingLocalThread.subscriptions.includes(targetRow.coreId)) {
-          this.store.threads.save({
-            ...existingLocalThread,
-            subscriptions: [...existingLocalThread.subscriptions, targetRow.coreId],
-          })
-        }
-        const originTrigger = this.store.triggers.get(targetCore.origin.triggerId)
-        const routedTrigger: Trigger = {
-          id: key('trigger', 'ambig-route', targetRow.id, eventId),
-          source: originTrigger?.source ?? `local:${targetRow.surface}`,
-          threads: [localRef],
-          text: '',
-          human: true,
-          at,
-          actor: { source: ambig.source, id: ambig.actorId ?? 'owner' },
-          addressed: 'direct',
-          ...(originTrigger?.channel ? { channel: originTrigger.channel } : {}),
-          meta: { eventId, ambiguousRoutedTo: targetRow.id },
-        }
-        this.engine.receive(routedTrigger)
-        if (ambig.human && !targetRow.stopTarget && ['queued', 'launching', 'running', 'waiting', 'paused', 'verifying'].includes(targetRow.status) && !canResume) {
-          const version = targetRow.requirementsVersion + 1
-          this.appendRequirement(targetRow.id, { version, triggerId: routedTrigger.id, mode: targetRow.accessMode })
-          this.store.updateTicketIndex({
-            ...targetRow,
-            requirementsVersion: version,
-            updatedAt: at,
-            ...(targetRow.status === 'verifying' ? { status: 'pause_requested' as const, stopTarget: 'queued' as const } : {}),
-          })
-        } else if (canResume) {
-          const nextVersion = ambig.human ? targetRow.requirementsVersion + 1 : targetRow.requirementsVersion
-          if (ambig.human) this.appendRequirement(targetRow.id, { version: nextVersion, triggerId: routedTrigger.id, mode: targetRow.accessMode })
-          this.store.updateTicketIndex({
-            ...targetRow,
-            status: 'queued',
-            requirementsVersion: nextVersion,
-            waitReason: null,
-            summary: null,
-            latestReportId: null,
-            updatedAt: at,
-          })
-        }
-        return targetRow.id
+      const gateCtx = this.eventGateCtx()
+      if (current.assignmentId.startsWith('ambiguous-event:')) {
+        return resolveAmbiguousEventAttention(gateCtx, current, input, at)
       }
       if (input.defer === true) {
         throw new Error('仅多义事件澄清支持 defer=true 暂缓操作')
@@ -5574,68 +5122,7 @@ export class Domain {
         throw new Error(`工单 ${row.id} 正在执行体系迁移，冻结期间禁止处理 Attention`)
       }
       if (current.assignmentId.startsWith('event-approval:')) {
-        if (typeof input.allow !== 'boolean') throw new Error('事件授权审批需要明确 allow=true 或 allow=false')
-        if (TERMINAL_STATUSES.has(row.status) || row.stopTarget === 'cancelled') {
-          throw new Error(`工单 ${row.id} 已处于终态或已取消，事件审批已失效`)
-        }
-        if (input.callerChannel) {
-          if (input.callerChannel.surface !== row.surface || input.callerChannel.clientSessionId !== row.clientSessionId) {
-            throw new Error(`无权在非当前持有窗口 (${input.callerChannel.surface}:${input.callerChannel.clientSessionId}) 处理外部事件审批，请在 ${row.surface}:${row.clientSessionId} 操作`)
-          }
-        }
-        const revNow = this.store.foregroundRevision(row.id)
-        if (input.expectedRevision !== undefined && input.expectedRevision !== revNow) {
-          throw new Error(`前台版本已过期（预期 ${input.expectedRevision}，当前 ${revNow}），请刷新后重试`)
-        }
-        const eventId = current.assignmentId.slice('event-approval:'.length)
-        const existingQueue = this.getPendingExternalInputs(row.id)
-        const targetExt = existingQueue.find(item => item.eventId === eventId || item.attentionId === current.id)
-        const answerText = input.reply?.trim() || (input.allow ? '已授权继续处理外部事件' : '已拒绝外部事件自动恢复')
-        this.store.saveAttention({
-          ...current,
-          status: 'resolved',
-          response: { allow: input.allow, reply: answerText },
-          resolvedAt: at,
-        })
-        if (!input.allow) {
-          if (targetExt) {
-            this.savePendingExternalInputs(
-              row.id,
-              existingQueue.map(item => (item.id === targetExt.id ? { ...item, status: 'rejected' as const, decidedAt: at } : item)),
-            )
-          }
-          if (row.status === 'paused' && !this.isManuallyPaused(row.id)) {
-            this.store.updateTicketIndex({
-              ...row,
-              waitReason: '已拒绝外部事件恢复执行',
-              updatedAt: at,
-            })
-          }
-          return row.id
-        }
-        const core = this.coreTicket(row)
-        if (!this.policy.revalidate(core.mandate)) {
-          throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
-        }
-        if (targetExt) {
-          this.savePendingExternalInputs(
-            row.id,
-            existingQueue.map(item => (item.id === targetExt.id
-              ? { ...item, status: item.status === 'released' ? ('released' as const) : ('approved_pending_stop' as const), decidedAt: item.decidedAt ?? at }
-              : item)),
-          )
-          this.advanceApprovedExternalInputs(row.id, at)
-        } else if (row.status === 'paused' && !this.isManuallyPaused(row.id)) {
-          this.ensurePendingAssignmentForResume(core, '人工批准外部事件恢复')
-          saveTicketMeta(this.store, row.id, { humanPriority: 1 })
-          this.store.updateTicketIndex({
-            ...row,
-            status: 'queued',
-            waitReason: null,
-            updatedAt: at,
-          })
-        }
-        return row.id
+        return resolveExternalApprovalAttention(gateCtx, current, row, input, at)
       }
       const handle = this.activeHandle(row)
       if (!handle || handle.status !== 'waiting' || row.status !== 'waiting' || row.stopTarget
@@ -5718,46 +5205,18 @@ export class Domain {
       targetTicketId: input.targetTicketId,
     })
     } catch (error) {
-      const freshAtt = this.store.getAttention(input.attentionId)
-      if (freshAtt?.status === 'pending' && freshAtt.assignmentId.startsWith('ambiguous-event:')) {
-        const ambigEventId = freshAtt.assignmentId.slice('ambiguous-event:'.length)
-        const ambigDoc = this.store.getDoc<AmbiguousEventDoc>('ambiguous_event', ambigEventId)
-        if (ambigDoc && (ambigDoc.status === 'pending' || ambigDoc.status === 'deferred') && !this.isEventHandled(ambigEventId) && !this.isEventRetracted(ambigEventId)) {
-          const liveRows = this.getAmbiguousLiveCandidates(ambigDoc)
-          const sameWorkspaceRow = (candidate?: TicketIndexRow): TicketIndexRow | undefined => (
-            candidate && (!ambigDoc.workspace || isNoWorkspace(ambigDoc.workspace) || candidate.workspaceDir === ambigDoc.workspace)
-              ? candidate
-              : undefined
-          )
-          const callerHeldRow = input.callerChannel
-            ? liveRows.find(r => r.surface === input.callerChannel!.surface && r.clientSessionId === input.callerChannel!.clientSessionId)
-            : undefined
-          const hostRow = sameWorkspaceRow(this.store.getTicketIndex(freshAtt.ticketId))
-          const hostOwnedByCaller = input.callerChannel && hostRow
-            && hostRow.surface === input.callerChannel.surface
-            && hostRow.clientSessionId === input.callerChannel.clientSessionId
-            ? hostRow
-            : undefined
-          const notifyRow = callerHeldRow ?? (liveRows.length === 0 ? hostOwnedByCaller : undefined)
-          if (notifyRow) {
-            const msg = error instanceof Error ? error.message : String(error)
-            this.store.enqueueOutbox({
-              id: key('ambig-route-err', freshAtt.id, notifyRow.id, msg, String(this.clockMs())),
-              channel: buildChannelRef({ surface: notifyRow.surface, clientSessionId: notifyRow.clientSessionId }, notifyRow.workspaceDir),
-              kind: 'notice',
-              ticketId: notifyRow.id,
-              text: `[多义事件路由提示] ${msg}（Attention ${freshAtt.id} 仍保留待处理）`,
-            }, true)
-          }
-        }
-      }
+      notifyAmbiguousRouteFailure(this.eventGateCtx(), input, error)
       throw error
     }
 
     return this.view(this.requireTicket(resultTicketId))
   }
 
-  private beginVerification(id: string, report: ReportInput): {
+  private beginVerification(
+    id: string,
+    report: ReportInput,
+    options?: { readonly preflightIsolatedWrite?: boolean },
+  ): {
     proceed: boolean
     handle?: WorkerHandleRow
     row: TicketIndexRow
@@ -5823,6 +5282,19 @@ export class Domain {
         return { proceed: false, row: this.requireTicket(row.id) }
       }
 
+      if (options?.preflightIsolatedWrite === true && report.accepted === true && row.accessMode === 'write' && this.workspaces) {
+        const worktreeDoc = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
+        if (worktreeDoc) {
+          const prepared = this.workspaces.prepareIsolatedWriteReport({
+            tree: worktreeDoc,
+            title: row.title,
+            adapter: handle.adapter,
+            reportSource: 'report',
+          })
+          if (!prepared.ok) throw new Error(prepared.error)
+        }
+      }
+
       const processed = this.coreTicket(row).inputs.flatMap(i =>
         i.kind === 'trigger' && i.deliveredTo === handle.assignmentId && !i.readAt ? [i.id] : [])
       if (processed.length) this.engine.inputsRead(row.coreId, processed)
@@ -5844,8 +5316,12 @@ export class Domain {
     })
   }
 
-  prepareVerification(id: string, report: ReportInput): PreparedVerification {
-    const start = this.beginVerification(id, report)
+  prepareVerification(
+    id: string,
+    report: ReportInput,
+    options?: { readonly preflightIsolatedWrite?: boolean },
+  ): PreparedVerification {
+    const start = this.beginVerification(id, report, options)
     return { ...start, view: this.view(start.row) }
   }
 
@@ -7078,7 +6554,17 @@ export class Domain {
     return normCandidate === normContainer || normCandidate.startsWith(`${normContainer}${sep}`)
   }
 
-  handbackTrigger(input: { readonly ticketId: string; readonly assignmentId: string; readonly generation: number; readonly triggerRef: string; readonly reason: string }): { readonly queuedForEval: boolean; readonly triggerId: string } {
+  handbackTrigger(input: { readonly ticketId: string; readonly assignmentId: string; readonly generation: number; readonly triggerRef: string; readonly reason: string }): {
+    readonly queuedForEval: boolean
+    readonly triggerId: string
+    readonly eventRef: string | null
+    readonly eventSource: EventRecord['source'] | null
+    readonly precheck: boolean
+    readonly threadKey: string
+    readonly source: string
+    readonly workspace: string
+    readonly text: string
+  } {
     return this.store.atomic(() => {
       const row = this.requireTicket(input.ticketId)
       const handle = this.activeHandle(row)
@@ -7092,7 +6578,48 @@ export class Domain {
       const resolvedId = rawRef.startsWith('trigger:') ? rawRef.slice(8)
         : rawRef.startsWith('event:') ? (matchedTrigger?.kind === 'trigger' ? matchedTrigger.triggerId : '') : rawRef
       if (!resolvedId) throw new Error(`未找到可退回的事件引用: ${rawRef}`)
-      return { queuedForEval: this.engine.handback(row.coreId, resolvedId, input.reason.trim()), triggerId: resolvedId }
+      const trimmedReason = input.reason.trim()
+      const queuedForEval = this.engine.handback(row.coreId, resolvedId, trimmedReason)
+      const trigger = this.store.triggers.get(resolvedId)
+      const rawEventId = typeof trigger?.meta.eventId === 'string' ? trigger.meta.eventId : ''
+      const event = rawEventId ? this.getEventRecord(rawEventId) : undefined
+      const tKey = trigger?.threads[0] ? threadKey(trigger.threads[0]) : row.threadKey
+      const ws = event?.workspace ?? row.workspaceDir
+      const text = event?.text ?? trigger?.text ?? ''
+      if (queuedForEval && rawEventId && !this.isEventRetracted(rawEventId)) {
+        this.store.deleteDoc('event_handled', rawEventId)
+        if (!event?.precheckChannel) {
+          const sessions = this.store.listRouterSessions()
+            .filter(s => s.workspaceDir === ws)
+            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+          const activeRouter = sessions.find(s => s.status === 'active' && s.surface === row.surface && s.clientSessionId === row.clientSessionId)
+            ?? sessions.find(s => s.status === 'active')
+            ?? null
+          const targetChannel = activeRouter
+            ? buildChannelRef({ surface: activeRouter.surface, clientSessionId: activeRouter.clientSessionId }, ws)
+            : buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir)
+          this.store.enqueueOutbox({
+            id: key('handback-event', row.id, resolvedId),
+            channel: targetChannel,
+            kind: 'notice',
+            text: `[事件退回待重评] ${eventRef(rawEventId)} (${tKey})（原任务「${row.title}」退回：${bounded(trimmedReason, 120)}）：${bounded(text, 120)}（可调用 sa_submit 关联 eventRef 或 sa_read 展开）`,
+          }, true)
+          if (!activeRouter && event) {
+            this.deferEvent(event)
+          }
+        }
+      }
+      return {
+        queuedForEval,
+        triggerId: resolvedId,
+        eventRef: rawEventId ? eventRef(rawEventId) : null,
+        eventSource: event?.source ?? null,
+        precheck: Boolean(event?.precheckChannel),
+        threadKey: tKey,
+        source: trigger?.source ?? 'local',
+        workspace: ws,
+        text,
+      }
     })
   }
 
@@ -7752,379 +7279,16 @@ export class Domain {
     return {launched:[], delivered:[], stopped, errors}
   }
 
-  private chunks(kind: string, value: string): unknown[] {
-    const size = 3000
-    const parts = Math.ceil(value.length / size)
-    return Array.from({ length: parts }, (_value, index) => ({
-      kind,
-      part: index + 1,
-      text: value.slice(index * size, (index + 1) * size),
-    }))
-  }
-
   canReadReference(ref: string, workspace: string, channel?: ChannelContext): boolean {
-    const scope = this.normalizeWorkspaceScope(workspace)
-    const owns = (row?: TicketIndexRow) => !!row && row.workspaceDir === scope &&
-      (!channel || (row.surface === channel.surface &&
-        (!isNoWorkspace(scope) || row.clientSessionId === channel.clientSessionId)))
-    const ticket = (id?: string) => !!id && owns(this.store.getTicketIndex(id))
-    const event = (id: string) => {
-      if (this.getEventRecord(id)?.workspace !== scope) return false
-      if (!isNoWorkspace(scope)) return true
-      return this.store.listTicketIndices().some(row=>owns(row) && row.eventId === id)
-    }
-    const trigger = (id:string) => {
-      const value = this.store.triggers.get(id)
-      return typeof value?.meta.eventId === 'string' && event(value.meta.eventId) &&
-        (!isNoWorkspace(scope) || value.channel?.thread === channel?.clientSessionId)
-    }
-    if (/^T-\d+$/i.test(ref)) return ticket(ref.toUpperCase())
-    const pos = ref.indexOf(':')
-    const id = ref.slice(pos+1)
-    switch (ref.slice(0,pos)) {
-      case 'ticket': return ticket(id)
-      case 'event': return event(id)
-      case 'trigger': return trigger(id)
-      case 'router-turn': {
-        const doc = this.store.getDoc<{ envelope?: { kind?: string; surface?: string; clientSessionId?: string; workspace?: string } }>('router_trigger', id)
-        if (!doc?.envelope || doc.envelope.kind !== 'window') return false
-        if (this.normalizeWorkspaceScope(doc.envelope.workspace ?? '') !== scope) return false
-        return !channel || (doc.envelope.surface === channel.surface && (!isNoWorkspace(scope) || doc.envelope.clientSessionId === channel.clientSessionId))
-      }
-      case 'assignment': return ticket(this.store.getWorkerHandle(id)?.ticketId)
-      case 'report': return ticket(this.getReport(id)?.ticketId)
-      case 'report-draft': return ticket(id.toUpperCase())
-      case 'evidence': return ticket(this.getReport(id.split(':')[0]!)?.ticketId)
-      case 'input': return ticket(id.split(':')[0])
-      case 'attention': return ticket(this.store.getAttention(id)?.ticketId)
-      case 'checkpoint': return ticket(id.toUpperCase())
-      case 'reconcile-audit': return ticket(id.toUpperCase())
-      case 'delivery': {
-        const audit = getDeliveryAudit(this.store, id)
-        if (!audit) return false
-        if (audit.ticketId) return ticket(audit.ticketId)
-        return audit.workspace === scope && (!channel || audit.source === 'local:' + channel.surface)
-      }
-      case 'thread': {
-        const thread = this.store.threads.get(id)
-        if (!thread) return false
-        const timeline = this.store.timeline(id)
-        return !!(thread.subscriptions.length || timeline.length) &&
-          thread.subscriptions.every(ticket) && timeline.every(trigger)
-      }
-      default: return false
-    }
-  }
-
-  private describeTrigger(id: string): unknown[] | undefined {
-    const trigger = this.store.triggers.get(id)
-    if (!trigger) return undefined
-    const { text, threads, ...info } = trigger
-    return [
-      {
-        kind: 'trigger',
-        ...info,
-        summary: bounded(this.triggerText(trigger)),
-        eventRef: typeof trigger.meta.eventId === 'string' ? eventRef(trigger.meta.eventId) : null,
-        threadRefs: threads.map(thread => `thread:${threadKey(thread)}`),
-      },
-      ...this.chunks('text', text),
-    ]
-  }
-
-  private describeEvent(id: string): unknown[] | undefined {
-    const event = this.getEventRecord(id)
-    if (!event) return undefined
-    const { text, ...info } = event
-    const threads = this.store.getDoc<string[]>('event_threads', id) ?? []
-    return [
-      { kind: 'event', ref: eventRef(id), ...info },
-      ...threads.map(thread => ({ kind: 'thread', ref: `thread:${thread}` })),
-      ...this.chunks('text', text),
-    ]
-  }
-
-  private describeThread(id: string): unknown[] | undefined {
-    const thread = this.store.threads.get(id)
-    if (!thread) return undefined
-    return [
-      {
-        kind: 'thread',
-        ref: `thread:${id}`,
-        source: thread.ref.source,
-        createdAt: thread.createdAt,
-        lastAt: thread.lastAt,
-      },
-      ...thread.subscriptions.flatMap(coreId => {
-        const ticket = this.store.getTicketIndex(coreId)
-        return ticket ? [{ kind: 'ticket', ref: ticketRef(ticket.id), title: ticket.title, status: ticket.status }] : []
-      }),
-      ...this.store.timeline(id).flatMap(triggerId => {
-        const trigger = this.store.triggers.get(triggerId)
-        if (!trigger) return []
-        const eventId = trigger.meta.eventId
-        return [{
-          kind: 'trigger',
-          ref: `trigger:${triggerId}`,
-          at: trigger.at,
-          eventRef: typeof eventId === 'string' ? eventRef(eventId) : null,
-        }]
-      }),
-    ]
-  }
-
-  private describeTicket(id: string): unknown[] | undefined {
-    const row = this.store.getTicketIndex(id)
-    if (!row) return undefined
-    const { instructions, ...summary } = this.view(row)
-    const handles = this.store.listWorkerHandlesByTicket(row.id)
-    const attentions = this.store.listAttentions(row.id)
-    const reportDraft = this.store.getDoc<{
-      summary?: string
-      accepted?: boolean
-      deniedReason?: string | null
-      assignmentId?: string
-      generation?: number
-      hostSessionId?: string
-      savedAt?: string
-    }>('report_draft', row.id)
-    return [
-      { kind: 'ticket', ...summary, instructions: bounded(instructions) },
-      ...(reportDraft?.summary ? [{
-        kind: 'report_draft',
-        ref: `report-draft:${row.id}`,
-        status: 'unverified_draft',
-        verified: false,
-        assignmentId: reportDraft.assignmentId ?? null,
-        generation: reportDraft.generation ?? null,
-        hostSessionId: reportDraft.hostSessionId ?? null,
-        accepted: reportDraft.accepted !== false,
-        deniedReason: reportDraft.deniedReason ?? null,
-        totalChars: reportDraft.summary.length,
-        truncated: reportDraft.summary.length > 4000,
-        summary: bounded(reportDraft.summary, 4000),
-        savedAt: reportDraft.savedAt ?? null,
-      }] : []),
-      ...row.dependencies.map(dependency => ({ kind: 'dependency', ref: ticketRef(dependency) })),
-      ...this.resolveRequirementsWithText(row.id).map(({ triggerId, text, version, mode }) => ({
-        kind: 'requirements',
-        version,
-        mode,
-        ref: `trigger:${triggerId}`,
-        summary: bounded(text),
-      })),
-      ...handles.map(handle => ({
-        kind: 'assignment',
-        ref: `assignment:${handle.assignmentId}`,
-        generation: handle.generation,
-        status: handle.status,
-      })),
-      ...attentions.map(attention => ({
-        kind: 'attention',
-        ref: attentionRef(attention.id),
-        status: attention.status,
-        prompt: bounded(attention.prompt),
-      })),
-      ...this.getReconcileAudit(row.id).map(audit => ({
-        kind: 'reconcile_audit',
-        ref: `reconcile-audit:${row.id}`,
-        ...audit,
-      })),
-    ]
-  }
-
-  private describeReportDraft(id: string): unknown[] | undefined {
-    const row = this.store.getTicketIndex(id)
-    if (!row) return undefined
-    const reportDraft = this.store.getDoc<{
-      summary?: string
-      accepted?: boolean
-      deniedReason?: string | null
-      assignmentId?: string
-      generation?: number
-      hostSessionId?: string
-      requirementsVersion?: number
-      evidence?: readonly unknown[]
-      savedAt?: string
-    }>('report_draft', row.id)
-    if (!reportDraft?.summary) return undefined
-    return [
-      {
-        kind: 'report_draft',
-        ref: `report-draft:${row.id}`,
-        ticketId: row.id,
-        status: 'unverified_draft',
-        verified: false,
-        assignmentId: reportDraft.assignmentId ?? null,
-        generation: reportDraft.generation ?? null,
-        hostSessionId: reportDraft.hostSessionId ?? null,
-        requirementsVersion: reportDraft.requirementsVersion ?? null,
-        accepted: reportDraft.accepted !== false,
-        deniedReason: reportDraft.deniedReason ?? null,
-        totalChars: reportDraft.summary.length,
-        savedAt: reportDraft.savedAt ?? null,
-      },
-      ...this.chunks('text', reportDraft.summary),
-    ]
-  }
-
-  private describeAssignment(id: string): unknown[] | undefined {
-    const handle = this.store.getWorkerHandle(id)
-    if (!handle) return undefined
-    const row = this.requireTicket(handle.ticketId)
-    const turns = this.listTurnRecords(id)
-    const reports = this.listAssignmentReportIds(id).flatMap(reportId => {
-      const report = this.getReport(reportId)
-      return report ? [{ kind: 'report', ref: reportRef(report.id), state: report.state, summary: bounded(report.summary), at: report.at }] : []
-    })
-    return [
-      { kind: 'assignment', ...this.toAssignmentView(handle), ticketRef: ticketRef(row.id), threadRef: `thread:${row.threadKey}` },
-      ...turns.map(turn => ({
-        kind: 'turn',
-        threadId: handle.hostSessionId,
-        turnId: turn.turnId,
-        requirementsVersion: turn.version,
-        at: turn.at,
-      })),
-      ...this.coreTicket(row).inputs.flatMap(input =>
-        input.kind === 'trigger' && input.deliveredTo === id ? [{ kind: 'input', ref: `trigger:${input.triggerId}` }] : [],
-      ),
-      ...reports,
-    ]
-  }
-
-  private describeReport(id: string): unknown[] | undefined {
-    const report = this.getReport(id)
-    if (!report) return undefined
-    const entries = this.store.getDoc<unknown[]>('evidence', id) ?? []
-    return [
-      {
-        kind: 'report',
-        ...report,
-        summary: bounded(report.summary),
-        assignmentRef: `assignment:${report.assignmentId}`,
-        ticketRef: ticketRef(report.ticketId),
-      },
-      ...entries.map((_entry, position) => ({ kind: 'evidence', ref: `evidence:${id}:${position}` })),
-      ...this.chunks('text', report.summary),
-    ]
-  }
-
-  private describeEvidence(id: string): unknown[] | undefined {
-    const [reportId, position] = id.split(':')
-    if (!reportId || position === undefined || !/^\d+$/.test(position)) return undefined
-    const entries = this.store.getDoc<unknown[]>('evidence', reportId)
-    const idx = Number(position)
-    if (!entries || idx >= entries.length) return undefined
-    const value = entries[idx]
-    return [
-      {
-        kind: 'evidence',
-        ref: `evidence:${id}`,
-        reportRef: reportRef(reportId),
-        format: typeof value === 'string' ? 'text' : 'json',
-      },
-      ...this.chunks('value', typeof value === 'string' ? value : JSON.stringify(value) ?? 'null'),
-    ]
-  }
-
-  private describeInput(id: string): unknown[] | undefined {
-    const [ticketId, inputId] = id.split(':')
-    const row = ticketId ? this.store.getTicketIndex(ticketId) : undefined
-    if (!row || !inputId) return undefined
-    const input = this.coreTicket(row).inputs.find(item => item.id === inputId)
-    if (input?.kind !== 'text') return undefined
-    return [{ kind: 'input', ticketRef: ticketRef(row.id), at: input.at }, ...this.chunks('text', input.text)]
-  }
-
-  private describeAttention(id: string): unknown[] | undefined {
-    const attention = this.store.getAttention(id)
-    if (!attention) return undefined
-    const onceBinding = this.store.getDoc('approval_once', id)
-    const { kind: attentionKind, ...rest } = attention
-    return [{ kind: 'attention', attentionKind, ref: attentionRef(id), ...rest, ...(onceBinding ? { onceBinding } : {}) }]
+    return canReadReferenceFromReader(this.referenceReaderCtx(), ref, workspace, channel)
   }
 
   getTicketCheckpoint(id: string) {
-    const row = this.store.getTicketIndex(id.toUpperCase())
-    if (!row) return undefined
-    const v = this.view(row)
-    const latestReport = row.latestReportId ? this.getReport(row.latestReportId) : undefined
-    const migrationCheckpoint = this.store.getDoc<MigrationCheckpointDoc>('migration_checkpoint', row.id) ?? null
-    const worktree = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
-    const pendingAtt = this.store.getPendingAttentionForTicket(row.id)
-    return {
-      kind: 'checkpoint',
-      ref: `checkpoint:${row.id}`,
-      ticketId: row.id,
-      title: row.title,
-      status: row.status,
-      surface: row.surface,
-      poolKey: row.poolKey,
-      role: row.role,
-      mode: row.accessMode,
-      gitDeliveryMode: row.gitDeliveryMode,
-      requirementsVersion: row.requirementsVersion,
-      workspace: row.workspaceDir,
-      summary: row.summary,
-      latestReportId: row.latestReportId,
-      latestReportSummary: latestReport?.summary ?? null,
-      verification: v.verification ?? null,
-      migrationCheckpoint,
-      worktree: worktree ? { path: worktree.worktreePath, branchName: worktree.branchName } : null,
-      pendingAttention: pendingAtt ? { id: pendingAtt.id, kind: pendingAtt.kind, prompt: pendingAtt.prompt, options: pendingAtt.options } : null,
-      childBlockers: v.childBlockers ?? [],
-      updatedAt: row.updatedAt,
-    }
+    return getTicketCheckpointFromReader(this.referenceReaderCtx(), id)
   }
 
-  read(ref: string, { offset = 0, limit = 20 }: { offset?: number; limit?: number } = {}): ReadPage | undefined {
-    requiredText(ref, '查询引用')
-    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
-      throw new Error('分页位置须为非负整数，每页须在 1 至 100 项之间')
-    }
-    const address = /^T-\d+$/i.test(ref) ? ticketRef(ref.toUpperCase()) : ref
-    const separator = address.indexOf(':')
-    if (separator < 0) return undefined
-    const kind = address.slice(0, separator)
-    const id = address.slice(separator + 1)
-    let items: unknown[] | undefined
-    switch (kind) {
-      case 'event': items = this.describeEvent(id); break
-      case 'thread': items = this.describeThread(id); break
-      case 'ticket': items = this.describeTicket(id); break
-      case 'assignment': items = this.describeAssignment(id); break
-      case 'report': items = this.describeReport(id); break
-      case 'report-draft': items = this.describeReportDraft(id.toUpperCase()); break
-      case 'evidence': items = this.describeEvidence(id); break
-      case 'trigger': items = this.describeTrigger(id); break
-      case 'input': items = this.describeInput(id); break
-      case 'attention': items = this.describeAttention(id); break
-      case 'checkpoint': {
-        const ck = this.getTicketCheckpoint(id)
-        items = ck ? [ck] : undefined
-        break
-      }
-      case 'reconcile-audit': {
-        const audits = this.getReconcileAudit(id)
-        items = audits.length > 0
-          ? audits.map(audit => ({ kind: 'reconcile_audit', ref: `reconcile-audit:${audit.ticketId}`, ...audit }))
-          : undefined
-        break
-      }
-      case 'delivery': {
-        const audit = getDeliveryAudit(this.store, id)
-        items = audit ? [{ kind: 'delivery', ref: `delivery:${id}`, ...audit }] : undefined
-        break
-      }
-      default: return undefined
-    }
-    if (!items) return undefined
-    return {
-      ref: address,
-      items: items.slice(offset, offset + limit),
-      nextOffset: offset + limit < items.length ? offset + limit : null,
-    }
+  read(ref: string, options: ReferenceReadOptions = {}): ReadPage | undefined {
+    return readReferenceFromReader(this.referenceReaderCtx(), ref, options)
   }
 
   async takeOverExecution(

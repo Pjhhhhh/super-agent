@@ -3,7 +3,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { resolveAgyBrainDirCandidates, resolveAgyTranscriptPath } from './adapters/agy-result.ts'
-import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
+import { inspectTranscriptExecutionHealth, parseCodexToolOutput, resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
+export { inspectTranscriptExecutionHealth }
 import type { AdapterKind, HostWorkerAdapter } from './contracts.ts'
 import type { Domain } from './domain.ts'
 import type { SuperAgentPaths } from './paths.ts'
@@ -62,6 +63,7 @@ const WRITE_TOOLS = new Set([
 ])
 const FATAL_ENV_ERROR_RE = /(?:Command failed to run:|Encountered error in step execution:|failed to create PTY|operation not permitted|\bEPERM\b|sandbox-exec:[^\n]*deny)/i
 const READ_BODY_PREFIX_RE = /^(?:Created At:[^\n]*\n(?:Completed At:[^\n]*\n)?)?(?:Showing lines |Partial read |Showing binary file )/i
+const EMBEDDED_WRITE_RE = /\btools\.(?:apply_patch|write_file|edit_file)\s*\(/
 
 interface StoredReportDoc {
   readonly assignmentId?: string
@@ -288,28 +290,14 @@ export function extractTranscriptStepInfo(row: Record<string, unknown>): {
     const pType = typeof payload.type === 'string' ? payload.type : ''
     if (pType === 'function_call' || pType === 'custom_tool_call') {
       const name = typeof payload.name === 'string' ? payload.name : 'tool'
-      const writeToolCount = WRITE_TOOLS.has(name) ? 1 : 0
+      const writeToolCount = WRITE_TOOLS.has(name) || (name === 'exec' && typeof payload.input === 'string' && EMBEDDED_WRITE_RE.test(payload.input)) ? 1 : 0
       return { isStep: true, summary: truncateText(`call:${name}`, MAX_STEP_CHARS), errorText: null, fatalEnv: false, writeToolCount, readTargets: [], tokens: 0, nonCachedTokens: 0 }
     }
     if (pType === 'function_call_output' || pType === 'custom_tool_call_output') {
-      const out = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '')
-      let jsonZeroExit = false
-      if (out.trimStart().startsWith('{')) {
-        try { jsonZeroExit = asRecord(asRecord(JSON.parse(out))?.metadata)?.exit_code === 0 } catch {}
-      }
-      const zeroExit = jsonZeroExit || /(?:^|\n)(?:Exit code|Process exited with code):\s*0\b/i.test(out)
+      const { text: out, zeroExit } = parseCodexToolOutput(payload.output)
       const isFatalEnv = !zeroExit && FATAL_ENV_ERROR_RE.test(out)
       const isErr = !zeroExit && (isFatalEnv || /(?:Error:|exit code [1-9]|failed|denied|rejected|FAIL\b)/i.test(out))
-      return {
-        isStep: false,
-        summary: truncateText(`${isErr ? 'error' : 'result'}:${out}`, MAX_STEP_CHARS),
-        errorText: isErr ? out : null,
-        fatalEnv: isFatalEnv,
-        writeToolCount: 0,
-        readTargets: [],
-        tokens: 0,
-        nonCachedTokens: 0,
-      }
+      return { isStep: false, summary: truncateText(`${isErr ? 'error' : 'result'}:${out}`, MAX_STEP_CHARS), errorText: isErr ? out : null, fatalEnv: isFatalEnv, writeToolCount: 0, readTargets: [], tokens: 0, nonCachedTokens: 0 }
     }
   }
 

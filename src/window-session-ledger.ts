@@ -30,7 +30,7 @@ import { outboxWorkspace } from './store.ts'
 import { aggregateWatchdogTokenUsage } from './watchdog-semantic.ts'
 
 export const ACTIVE_ROUTER_SESSION_TTL_MS = 5 * 60 * 1000
-export const INTERNAL_ROUTER_PROMPT_PREFIX = '你是 Super Agent 全局常驻轻量只读 Router。'
+export const INTERNAL_ROUTER_PROMPT_PREFIX = '你是 Super Agent 全局常驻轻量只读 Router'
 export const ROUTER_EMPTY_CWD_SUFFIX = '/router-empty-cwd'
 
 export function isPollutedInternalRouterSessionRow(row: {

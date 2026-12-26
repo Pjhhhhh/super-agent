@@ -17,7 +17,8 @@ import {
   type TokenUsageSummary,
 } from './contracts.ts'
 import type { Domain } from './domain.ts'
-import { agyModelsMatch, extractEffortFromModelName } from './model-evidence.ts'
+import { extractEffortFromModelName } from './model-evidence.ts'
+import { evaluateAgyRuntimeEvidence, evaluateCodexRuntimeEvidence } from './model-proof.ts'
 import { ensureIsolatedAgyWatchdogHome, type SuperAgentPaths } from './paths.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 import {
@@ -459,16 +460,16 @@ function collectAgyInvokeProof(
   if (hostSessionId) {
     for (const brainDir of brainCandidates) {
       const ev = readAgyTranscriptModelEvidence({ brainDir, conversationId: hostSessionId })
-      if (ev && ev.plannerStepCount > 0 && ev.latestModel) {
-        confirmedModel = ev.latestModel
-        modelEvidenceSource = 'agy_transcript'
-        if (requestedModel) {
-          const matched = agyModelsMatch(ev.latestModel, requestedModel)
-          runtimeModelConfirmed = matched
-          modelMismatch = !matched
-        } else {
-          runtimeModelConfirmed = true
-        }
+      if (ev && ev.plannerStepCount > 0) {
+        const verdict = evaluateAgyRuntimeEvidence({
+          transcript: ev,
+          requestedModel,
+          requireRuntimeEffortProof: false,
+        })
+        confirmedModel = verdict.confirmedModel
+        modelEvidenceSource = verdict.evidenceSource === 'agy_transcript' ? 'agy_transcript' : null
+        runtimeModelConfirmed = requestedModel ? verdict.runtimeVerified : Boolean(ev.latestModel)
+        modelMismatch = verdict.mismatch
       }
       const trUsage = readAgyTranscriptUsage({ brainDir, conversationId: hostSessionId, source: 'agy-cli' })
       if (trUsage && trUsage.totalTokens > 0) {
@@ -519,6 +520,8 @@ function collectCodexInvokeProof(
 
   let confirmedModel: string | null = eventModel
   let modelEvidenceSource: SemanticModelEvidenceSource | null = eventModel ? 'codex_event' : null
+  let runtimeModelConfirmed = false
+  let modelMismatch = Boolean(eventModel && requestedModel && eventModel !== requestedModel)
   let usageFromRollout: TokenUsageSummary | null = null
   if (hostSessionId) {
     const rolloutPath = resolveCodexRolloutPath({
@@ -532,9 +535,17 @@ function collectCodexInvokeProof(
         threadId: hostSessionId,
         codexHomeDir,
       })
-      if (rolloutEv && rolloutEv.latestModel) {
-        confirmedModel = rolloutEv.latestModel
-        modelEvidenceSource = 'codex_rollout'
+      if (rolloutEv && rolloutEv.turnContextCount > 0) {
+        const verdict = evaluateCodexRuntimeEvidence({
+          rollout: rolloutEv,
+          requestedModel,
+          requestedReasoningEffort: null,
+          turnModel: eventModel,
+        })
+        confirmedModel = verdict.confirmedModel
+        modelEvidenceSource = verdict.evidenceSource === 'codex_rollout' ? 'codex_rollout' : modelEvidenceSource
+        runtimeModelConfirmed = requestedModel ? verdict.runtimeVerified : Boolean(rolloutEv.latestModel)
+        modelMismatch = verdict.mismatch
       }
       const rUsage = readCodexRolloutUsage({
         transcriptPath: rolloutPath,
@@ -545,8 +556,6 @@ function collectCodexInvokeProof(
     }
   }
 
-  const runtimeModelConfirmed = Boolean(confirmedModel && (!requestedModel || confirmedModel === requestedModel))
-  const modelMismatch = Boolean(confirmedModel && requestedModel && confirmedModel !== requestedModel)
   return {
     requestedModel,
     confirmedModel,
@@ -706,7 +715,8 @@ export function createWatchdogSemanticDiagnoseHook(options: {
     const requestedModel = raw.requestedModel ?? ctx.roleModel.model ?? null
     const confirmedModel = raw.confirmedModel ?? raw.modelUsed ?? null
     const verdict = parseSemanticVerdict(raw.text, confirmedModel)
-    const shouldNotify = verdict.verdict !== 'on_track' && verdict.confidence !== 'low'
+    const modelMismatch = raw.modelMismatch === true
+    const shouldNotify = !modelMismatch && verdict.verdict !== 'on_track' && verdict.confidence !== 'low'
     const diagnosedAt = nowIso()
     const advisoryId = key('watchdog-semantic', ctx.ticketId, ctx.assignmentId, String(ctx.generation), ctx.fingerprint)
     const invocationToken = raw.hostSessionId?.trim() || randomUUID()
@@ -743,7 +753,8 @@ export function createWatchdogSemanticDiagnoseHook(options: {
       advisorySent: shouldNotify,
     }
     options.domain.store.saveDoc(WATCHDOG_DIAGNOSIS_DOC_KIND, recordId, record)
-    const autoStopRecommended = verdict.confidence === 'high'
+    const autoStopRecommended = !modelMismatch
+      && verdict.confidence === 'high'
       && (verdict.verdict === 'looping' || verdict.verdict === 'stalled')
       && (verdict.suggestedAction === 'pause' || verdict.suggestedAction === 'cancel')
     if (shouldNotify && !autoStopRecommended) {

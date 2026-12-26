@@ -77,6 +77,7 @@ import {
   type BackupConfigFileInput,
   type BackupMetadata,
 } from './backup.ts'
+import { isAttentionDeferredForChannel } from './event-attention-gate.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
 import { OutboxRelay, type AgyAppPushTransport, type DesktopNotificationEvent, type HeartbeatOutboxItem } from './outbox-relay.ts'
 import { sanitizeCompactSummary } from './privacy-guard.ts'
@@ -148,10 +149,12 @@ type WaitWakeReason = 'settled' | 'attention' | 'blocked' | 'timeout' | 'empty' 
 interface WaitRegistration {
   readonly workspace?: string | undefined
   readonly ticketIds: readonly string[] | null
+  readonly trackedTicketIds?: ReadonlySet<string> | null
   readonly surface?: PoolKey
   readonly clientSessionId?: string
   readonly resolve: (result: Record<string, unknown>) => void
   readonly timer: ReturnType<typeof setTimeout>
+  cleanup?: () => void
   settled: boolean
 }
 
@@ -903,14 +906,7 @@ export class CoordinatorServer {
       initialAdapters = { ...options.adapters }
     } else {
       const recordUsage = (assignmentId: string, generation: number, usage: TokenUsageSummary) => {
-        const updated = this.domain.recordTokenUsage(assignmentId, generation, usage)
-        if (updated) {
-          this.notifyChange('worker.usage', updated)
-          this.drainOutbox()
-          if (updated.status === 'pause_requested') {
-            void this.supervisor.scheduleControls().catch(() => {})
-          }
-        }
+        this.supervisor.recordWorkerUsage(assignmentId, generation, usage)
       }
       this.ownedCodexAdapter = new CodexAppServerAdapter({
         superAgentHome: this.paths.homeDir,
@@ -2416,7 +2412,7 @@ export class CoordinatorServer {
   }
 
   private evaluateWaitTargets(
-    reg: Pick<WaitRegistration, 'ticketIds' | 'surface' | 'clientSessionId' | 'workspace'>,
+    reg: Pick<WaitRegistration, 'ticketIds' | 'trackedTicketIds' | 'surface' | 'clientSessionId' | 'workspace'>,
   ): {
     readonly wake: boolean
     readonly wokenBy: WaitWakeReason
@@ -2434,7 +2430,7 @@ export class CoordinatorServer {
       if (reg.surface && t.surface !== reg.surface) return false
       if (reg.clientSessionId && t.clientSessionId !== reg.clientSessionId) return false
       if (reg.workspace && t.workspace !== reg.workspace) return false
-      return idSet ? idSet.has(t.id) : !terminalOrPaused.has(t.status)
+      return idSet ? idSet.has(t.id) : (!terminalOrPaused.has(t.status) || Boolean(reg.trackedTicketIds?.has(t.id)))
     })
 
 
@@ -2450,12 +2446,7 @@ export class CoordinatorServer {
     for (const att of this.domain.store.listPendingAttentions()) {
       if (att.assignmentId.startsWith('ambiguous-event:')) {
         if (seenWaitAmbig.has(att.assignmentId)) continue
-        const resp = att.response as { deferred?: boolean; deferredChannels?: readonly string[] } | null
-        const waitChanKey = waitChannel ? `${waitChannel.surface}:${waitChannel.clientSessionId}` : null
-        const isDeferredForWaiter = Array.isArray(resp?.deferredChannels)
-          ? (resp.deferredChannels.includes('*') || (waitChanKey ? resp.deferredChannels.includes(waitChanKey) : resp?.deferred === true))
-          : resp?.deferred === true
-        if (isDeferredForWaiter) continue
+        if (isAttentionDeferredForChannel(att, waitChannel)) continue
         const projected = projectAttentionForView(att, {
           domain: this.domain,
           ticketById: targetById,
@@ -2516,6 +2507,7 @@ export class CoordinatorServer {
     if (reg.settled) return
     reg.settled = true
     clearTimeout(reg.timer)
+    reg.cleanup?.()
     this.waitQueue.delete(reg)
     const snapshot = evaluated ?? this.evaluateWaitTargets(reg)
     const payload = {
@@ -3154,6 +3146,7 @@ export class CoordinatorServer {
         const reg: WaitRegistration = {
           workspace,
           ticketIds,
+          trackedTicketIds: ticketIds?.length ? null : new Set(initial.tickets.map(t => t.id)),
           surface,
           clientSessionId,
           resolve,
@@ -3165,6 +3158,9 @@ export class CoordinatorServer {
         this.waitQueue.add(reg)
         const onClose = () => {
           this.resolveWaiter(reg, 'cancelled')
+        }
+        reg.cleanup = () => {
+          req?.off('close', onClose)
         }
         req?.once('close', onClose)
       })
@@ -3386,95 +3382,16 @@ export class CoordinatorServer {
 
     if (name === 'sa_read') {
       const refStr = String(args.ref ?? '').trim()
-      const serializeOutboxItem = (rec: OutboxRecord, audit?: unknown) => {
-        const ticketId = rec.ticketId ? (this.domain.store.getTicketIndex(rec.ticketId)?.id ?? rec.ticketId) : null
-        const pendingAtt = ticketId ? this.domain.store.getPendingAttentionForTicket(ticketId) : undefined
-        return {
-          id: rec.id,
-          kind: rec.kind,
-          ticketId,
-          workspace: rec.channel.address.workspace ?? null,
-          text: rec.text,
-          status: rec.status,
-          createdAt: rec.createdAt,
-          ...(audit !== undefined ? { updatedAt: rec.updatedAt, audit } : {}),
-          pendingAttention: pendingAtt
-            ? {
-                id: pendingAtt.id,
-                kind: pendingAtt.kind,
-                prompt: pendingAtt.prompt,
-                options: pendingAtt.options,
-                status: pendingAtt.status,
-              }
-            : null,
-        }
-      }
-      if (refStr === 'outbox:pending') {
-        if (session.residentRouter && !session.channel) {
-          throw new Error('external_source 信封禁止读取用户窗口 Outbox 回执')
-        }
-        const wsScope = session.defaultWorkspace ?? NO_WORKSPACE_SCOPE
-        let pending: OutboxRecord[]
-        if (session.channel) {
-          pending = this.domain.store.pendingOutbox({
-            source: 'local:' + session.channel.surface,
-            thread: session.channel.clientSessionId,
-            workspace: wsScope,
-          }).filter(rec => {
-            if (!rec.ticketId) return true
-            const row = this.domain.store.getTicketIndex(rec.ticketId)
-            if (!row) return false
-            return row.surface === session.channel!.surface
-              && row.clientSessionId === session.channel!.clientSessionId
-              && row.workspaceDir === wsScope
-          })
-        } else if (session.pendingClientSessionId || (session.workspaceBound && session.defaultWorkspace && isNoWorkspace(session.defaultWorkspace))) {
-          pending = []
-        } else {
-          const allPending = this.domain.store.listOutbox('pending')
-          pending = session.workspaceBound && session.defaultWorkspace
-            ? allPending.filter(rec => {
-                const ws = rec.channel.address.workspace
-                return Boolean(ws && this.domain.normalizeWorkspaceScope(ws) === session.defaultWorkspace)
-              })
-            : allPending
-        }
-        const items = pending.map(item => serializeOutboxItem(item))
-        const payload = { ref: refStr, items, nextOffset: null }
-        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
-      }
-      if (refStr.startsWith('outbox:')) {
-        if (session.residentRouter && !session.channel) {
-          throw new Error('external_source 信封禁止读取用户窗口 Outbox 回执')
-        }
-        const outboxId = refStr.slice('outbox:'.length).trim()
-        const rec = this.domain.store.getOutboxById(outboxId)
-        if (!rec) throw new Error(`找不到引用 ${refStr}`)
-        if (session.workspaceBound && session.defaultWorkspace && rec.channel.address.workspace
-            && this.domain.normalizeWorkspaceScope(rec.channel.address.workspace) !== session.defaultWorkspace) {
-          throw new Error('找不到当前工作区内的引用')
-        }
-        if (session.channel && (
-          rec.channel.source !== 'local:' + session.channel.surface
-          || rec.channel.thread !== session.channel.clientSessionId
-        )) {
-          throw new Error('无权读取非当前持有窗口的 Outbox 消息')
-        }
-        const audit = this.domain.store.getDoc('delivery_audit', rec.id) ?? null
-        const payload = {
-          ref: refStr,
-          items: [serializeOutboxItem(rec, audit)],
-          nextOffset: null,
-        }
-        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload }
-      }
-      if (session.workspaceBound && session.defaultWorkspace &&
-          !this.domain.canReadReference(refStr, session.defaultWorkspace, session.channel)) {
-        throw new Error('找不到当前工作区内的引用')
-      }
       const page = this.domain.read(refStr, {
         offset: typeof args.offset === 'number' ? args.offset : 0,
         limit: typeof args.limit === 'number' ? args.limit : 20,
+        scope: {
+          workspace: session.defaultWorkspace,
+          workspaceBound: session.workspaceBound,
+          channel: session.channel,
+          pendingClientSessionId: Boolean(session.pendingClientSessionId),
+          forbidWindowOutbox: Boolean(session.residentRouter && !session.channel),
+        },
       })
       if (!page) throw new Error(`找不到引用 ${refStr}`)
       return {
@@ -3766,14 +3683,7 @@ export class CoordinatorServer {
       if (toolName === 'sa_worker_progress') {
         const parsedUsage = parseTokenUsage(args.tokenUsage, 'worker-report')
         if (parsedUsage) {
-          const updatedUsage = this.domain.recordTokenUsage(tokenRecord.assignmentId, tokenRecord.generation, parsedUsage)
-          if (updatedUsage) {
-            this.notifyChange('worker.usage', updatedUsage)
-            this.drainOutbox()
-            if (updatedUsage.status === 'pause_requested') {
-              void this.supervisor.scheduleControls().catch(() => {})
-            }
-          }
+          this.supervisor.recordWorkerUsage(tokenRecord.assignmentId, tokenRecord.generation, parsedUsage)
         }
         const view = this.domain.progress(tokenRecord.ticketId, {
           assignmentId: tokenRecord.assignmentId,
@@ -3815,33 +3725,12 @@ export class CoordinatorServer {
         if (typeof args.accepted !== 'boolean') throw new Error('sa_worker_report 需要 accepted 布尔值，请补充后重试')
         const parsedUsage = parseTokenUsage(args.tokenUsage, 'worker-report')
         if (parsedUsage) {
-          const updatedUsage = this.domain.recordTokenUsage(tokenRecord.assignmentId, tokenRecord.generation, parsedUsage)
-          if (updatedUsage) {
-            this.notifyChange('worker.usage', updatedUsage)
-            this.drainOutbox()
-            if (updatedUsage.status === 'pause_requested') {
-              void this.supervisor.scheduleControls().catch(() => {})
-            }
-          }
+          this.supervisor.recordWorkerUsage(tokenRecord.assignmentId, tokenRecord.generation, parsedUsage)
         }
         const ticket = this.domain.get(tokenRecord.ticketId)
         if ((ticket?.requirementsVersion !== 1 || args.requirementsVersion !== undefined)
             && !Number.isSafeInteger(args.requirementsVersion)) {
           throw new Error('请明确回报已处理的 requirementsVersion，不得推定最新版')
-        }
-        if (args.accepted === true) {
-          const ticketRow = this.domain.store.getTicketIndex(tokenRecord.ticketId)
-          const worktreeDoc = this.domain.store.getDoc<AllocatedWorktree>('worktree', tokenRecord.ticketId)
-          const workerHandle = this.domain.store.getWorkerHandle(tokenRecord.assignmentId)
-          if (ticketRow?.accessMode === 'write' && worktreeDoc) {
-            const prepared = this.workspaces.prepareIsolatedWriteReport({
-              tree: worktreeDoc,
-              title: ticketRow.title,
-              adapter: workerHandle?.adapter,
-              reportSource: 'report',
-            })
-            if (!prepared.ok) throw new Error(prepared.error)
-          }
         }
         const reportInput: ReportInput = {
           assignmentId: tokenRecord.assignmentId,
@@ -3872,6 +3761,20 @@ export class CoordinatorServer {
           triggerRef: String(args.triggerRef ?? ''),
           reason: String(args.reason ?? ''),
         })
+        if (resPayload.queuedForEval) {
+          await this.supervisor.scheduleDispatch()
+          const policy = this.domain.getAutoRoutePolicy()
+          const autoRouteEnabled = policy.defaultMode === 'auto-route' || POOL_KEYS.some(s => policy.surfaces[s] === 'auto-route')
+          if (resPayload.eventRef && resPayload.eventSource === 'event' && !resPayload.precheck && (this.residentRouter.hasCustomHandler() || autoRouteEnabled)) {
+            void this.residentRouter.evaluateExternalEvent({
+              sourceScope: `${resPayload.source}:${resPayload.threadKey}`,
+              workspace: resPayload.workspace,
+              eventRefs: [resPayload.eventRef],
+              text: resPayload.text,
+            }).catch(() => {})
+          }
+          this.drainOutbox()
+        }
         this.notifyChange('worker.handback', { ticketId: tokenRecord.ticketId, ...resPayload })
         sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(resPayload) }], structuredContent: resPayload }))
         return

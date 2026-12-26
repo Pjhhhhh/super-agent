@@ -8,6 +8,7 @@ import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
 import type { PoolKey } from './contracts.ts'
 import { listenInbox } from './inbox.ts'
 import { resolvePaths } from './paths.ts'
+import { inspectTranscriptExecutionHealth } from './adapters/codex-transcript.ts'
 
 export interface CanaryCheckResult {
   readonly id: 'readonly' | 'isolated_write' | 'pause_then_cancel'
@@ -62,9 +63,6 @@ interface WorkerHandleRow {
   readonly assignmentId: string | null
   readonly generation: number | null
 }
-
-const PTY_ERROR_PATTERN = /failed to create pty|operation not permitted|sandbox-exec:.*deny/i
-const SHELL_TOOL_PATTERN = /"name"\s*:\s*"(?:run_command|exec_command|shell_command|shell|Bash)"|"(?:run_command|exec_command|shell_command)"|"type"\s*:\s*"local_shell_call"|tools\.(?:exec_command|shell_command|shell)\s*\(/i
 
 function initCanaryRepo(repoDir: string): string {
   mkdirSync(repoDir, { recursive: true })
@@ -141,22 +139,7 @@ function findWorkerTranscriptPath(homeDir: string, handle: WorkerHandleRow, code
 }
 
 function inspectTranscriptHealth(transcriptPath: string | null): { readonly ptyErrorCount: number; readonly shellExecuted: boolean } {
-  if (!transcriptPath || !existsSync(transcriptPath)) {
-    return { ptyErrorCount: 0, shellExecuted: false }
-  }
-  try {
-    const content = readFileSync(transcriptPath, 'utf8')
-    let ptyErrorCount = 0
-    let shellExecuted = false
-    for (const line of content.split(/\r?\n/)) {
-      if (!line) continue
-      if (PTY_ERROR_PATTERN.test(line)) ptyErrorCount++
-      if (!shellExecuted && SHELL_TOOL_PATTERN.test(line)) shellExecuted = true
-    }
-    return { ptyErrorCount, shellExecuted }
-  } catch {
-    return { ptyErrorCount: 0, shellExecuted: false }
-  }
+  return inspectTranscriptExecutionHealth(transcriptPath)
 }
 
 function verifyWriteArtifact(repoDir: string, _workerWs: string | null): boolean {
