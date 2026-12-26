@@ -177,3 +177,12 @@ test('repo-invariants: verification/ 禁止无参 new WorkspaceManager() 泄漏�
   }
   assert.deepEqual(hits, [], `发现未隔离 paths 的 new WorkspaceManager(): ${hits.join(', ')}`)
 })
+
+test('repo-invariants: verification/e2e.ts 必须覆盖全部 verification/*.test.ts 文件', () => {
+  const e2eText = readFileSync(join(REPO_ROOT, 'verification/e2e.ts'), 'utf8')
+  const testFiles = readdirSync(join(REPO_ROOT, 'verification'))
+    .filter(name => name.endsWith('.test.ts'))
+    .sort()
+  const missing = testFiles.filter(name => !e2eText.includes(`./${name}`))
+  assert.deepEqual(missing, [], `以下测试文件未在 verification/e2e.ts 中注册，会被全量回归漏跑: ${missing.join(', ')}`)
+})

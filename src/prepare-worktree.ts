@@ -16,7 +16,14 @@ function prepare(request: PrepareWriteRequest, manager: WorkspaceManager) {
   if (!existing && request.requireCleanBase && manager.inspectWorktreeStatus(workspaceDir).dirty) {
     throw new Error('原工作树有未提交内容，无法保证独立工作树包含这些输入')
   }
-  const tree = existing ?? manager.allocateWorktree(workspaceDir, request)
+  let tree = existing ?? manager.allocateWorktree(workspaceDir, request)
+  if (existing && !manager.inspectWorktreeStatus(existing.worktreePath).dirty) {
+    const wtCommit = manager.currentCommit(existing.worktreePath)
+    const mainHead = manager.currentCommit(workspaceDir)
+    if (wtCommit && existing.baseCommit && wtCommit === existing.baseCommit && mainHead && mainHead !== existing.baseCommit) {
+      tree = manager.fastForwardCleanWorktree(existing, mainHead)
+    }
+  }
   const target = realpathSync(join(tree.worktreePath, relative(topLevelDir, workspaceDir)))
   if (tree.repoCommonDir !== repoCommonDir || (target !== tree.worktreePath && !target.startsWith(tree.worktreePath + sep))
       || manager.inspectWorkspace(target).repoCommonDir !== repoCommonDir) {

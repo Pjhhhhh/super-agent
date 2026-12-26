@@ -15,7 +15,7 @@ import {
 } from './contracts.ts'
 import { isProcessGroupAlive } from './adapters/process-group.ts'
 import type { Domain } from './domain.ts'
-import { handleAutoStopSuspect } from './watchdog-anomaly.ts'
+import { handleAutoStopSuspect, normalizeWatchdogErrorSignature } from './watchdog-anomaly.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 
 export const DEFAULT_HARD_TIMEOUT_MS = 30 * 60 * 1000
@@ -265,13 +265,7 @@ export async function readMacOsWakeTimeMsAsync(): Promise<number | null> {
 export const isProcessGroupAliveDefault = isProcessGroupAlive
 
 export function buildErrorFingerprint(anomaly: WatchdogAnomalyKind, detail: string): string {
-  const normalized = detail
-    .toLowerCase()
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<uuid>')
-    .replace(/\b\d+(?:\.\d+)?(ms|s|m|h|k|tokens?|tok|%)?\b/gi, (_m, unit?: string) => (unit ? `<n>${unit}` : '<n>'))
-    .replace(/\s+/g, ' ')
-    .trim()
-  return `${anomaly}:${normalized}`
+  return `${anomaly}:${normalizeWatchdogErrorSignature(detail)}`
 }
 
 function parseIsoMs(iso: string | null | undefined): number | null {
@@ -1008,7 +1002,9 @@ export class Watchdog {
       const req = pendingDiagnoses[i]
       if (!outcome || !req || outcome.status !== 'executed' || outcome.result.autoStopRecommended !== true) continue
       await handleAutoStopSuspect({ domain: this.domain, adapters: this.adapters, ticketId: req.ticketId, assignmentId: req.assignmentId, generation: req.generation, kind: 'semantic_transcript_spin', reason: outcome.result.summary, fingerprint: req.fingerprint })
-      recovered.push(req.ticketId)
+      const after = this.domain.store.getTicketIndex(req.ticketId)
+      if (after && (after.stopTarget === 'paused' || after.status === 'paused' || after.status === 'pause_requested')) recovered.push(req.ticketId)
+      else if (after) this.domain.store.enqueueOutbox({ id: key('watchdog-semantic-fb', req.ticketId, req.assignmentId, String(req.generation), req.fingerprint), channel: { source: `local:${after.surface}`, thread: after.clientSessionId, address: { surface: after.surface, clientSessionId: after.clientSessionId, workspace: after.workspaceDir } }, kind: 'notice', ticketId: req.ticketId, text: `[Watchdog 偏离提醒] ${after.title ? `「${after.title}」` : req.ticketId}：${outcome.result.summary}（自动暂停未生效，请人工核查）` }, true)
     }
 
     return {

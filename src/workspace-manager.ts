@@ -973,6 +973,16 @@ export class WorkspaceManager {
     return { ok: true, headCommit }
   }
 
+  fastForwardCleanWorktree(existing: AllocatedWorktree, targetCommit: string): AllocatedWorktree {
+    if (this.inspectWorktreeStatus(existing.worktreePath).dirty) return existing
+    const cur = this.currentCommit(existing.worktreePath)
+    if (!cur || !existing.baseCommit || cur !== existing.baseCommit || targetCommit === existing.baseCommit) return existing
+    const res = this.tryExecGit(['-C', existing.worktreePath, 'merge', '--ff-only', targetCommit])
+    if (!res.ok) return existing
+    const nextCommit = this.currentCommit(existing.worktreePath) ?? targetCommit
+    return { ...existing, baseCommit: nextCommit }
+  }
+
   tryFastForwardLocalOnly(
     mainWorkspaceDir: string,
     tree: AllocatedWorktree,

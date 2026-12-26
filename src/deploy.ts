@@ -206,10 +206,6 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
   const healthTimeoutMs = options.healthTimeoutMs ?? 10_000
   const nowIso = (options.now ?? (() => new Date().toISOString()))()
 
-  if (!options.skipChecks) {
-    execFileSync('npm', ['run', 'verify:isolated'], { cwd: sourceRepoDir, stdio: 'inherit', timeout: 600_000 })
-  }
-
   const fullSha = resolveGitRev(sourceRepoDir, ref, false)
   const shortSha = resolveGitRev(sourceRepoDir, fullSha, true)
 
@@ -232,6 +228,10 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
     )
     if (!options.skipInstall) {
       execFileSync('npm', ['ci'], { cwd: stagingDir, stdio: 'inherit', timeout: 300_000 })
+    }
+    if (!options.skipChecks) {
+      execFileSync('npm', ['run', 'check'], { cwd: stagingDir, stdio: 'inherit', timeout: 300_000 })
+      execFileSync('npm', ['run', 'verify:isolated'], { cwd: stagingDir, stdio: 'inherit', timeout: 1_500_000 })
     }
     renameSync(stagingDir, targetReleaseDir)
   } catch (err) {

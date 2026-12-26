@@ -452,6 +452,7 @@ export class Domain {
   private readonly activeTakeoverOps = new Map<string, Promise<TakeoverBatchResult>>()
   private readonly manualPoolBackoff = new Map<PoolKey, number>()
   private readonly verifyingInFlight = new Set<string>()
+  private readonly deferredInputUntilMs = new Map<string, number>()
   private settings: HostRoutingSettings
   private policy: Policy
 
@@ -989,15 +990,18 @@ export class Domain {
 
   private computeDeliveryStage(row: TicketIndexRow): DeliveryStage {
     if (row.status === 'needs_reconcile') return 'needs_reconcile'
-    if (row.status === 'completed') return 'delivered'
-    if (row.status === 'waiting') return 'verified'
-    if (row.status === 'verifying') {
-      if (row.gitDeliveryMode !== 'local_only' && row.activeAssignmentId) {
-        const key = `${row.activeAssignmentId}:${row.activeGeneration}`
-        if (this.store.getDoc('forge_requested', key) && !this.store.getDoc('forge_result', key)) {
-          return 'pending_delivery'
-        }
+    if (row.status === 'failed' || row.status === 'cancelled') return 'aborted'
+    if (row.status === 'completed') {
+      if (row.gitDeliveryMode === 'local_only' && row.accessMode === 'write') {
+        const local = this.store.getDoc<{ merged?: boolean }>('local_delivery', row.id)
+        if (local && local.merged === false) return 'committed_unmerged'
       }
+      return 'delivered'
+    }
+    if (row.status === 'waiting') return this.store.getDoc('parent_join', row.id) ? 'verified' : 'working'
+    if (row.status === 'verifying' && row.gitDeliveryMode !== 'local_only' && row.activeAssignmentId) {
+      const key = `${row.activeAssignmentId}:${row.activeGeneration}`
+      if (this.store.getDoc('forge_requested', key) && !this.store.getDoc('forge_result', key)) return 'pending_delivery'
     }
     return 'working'
   }
@@ -2591,7 +2595,7 @@ export class Domain {
   ): TicketView | null {
     return this.store.atomic(() => {
       const row = this.store.getTicketIndex(ticketId)
-      if (!row || row.stopTarget !== null || !['running', 'waiting'].includes(row.status)) return row ? this.view(row) : null
+      if (!row || row.stopTarget !== null || !['running', 'waiting', 'needs_reconcile'].includes(row.status)) return row ? this.view(row) : null
       if (row.activeAssignmentId !== assignmentId || row.activeGeneration !== generation) return this.view(row)
       const at = this.now()
       const displayTitle = row.title || row.id
@@ -2648,7 +2652,7 @@ export class Domain {
   ): TicketView | null {
     return this.store.atomic(() => {
       const row = this.store.getTicketIndex(ticketId)
-      if (!row || row.stopTarget !== null || !['running', 'waiting'].includes(row.status)) return row ? this.view(row) : null
+      if (!row || row.stopTarget !== null || !['running', 'waiting', 'needs_reconcile'].includes(row.status)) return row ? this.view(row) : null
       if (row.activeAssignmentId !== assignmentId || row.activeGeneration !== generation) return this.view(row)
       const at = this.now()
       const kindLabel = breach.kind === 'tokens' ? '非缓存 Token' : breach.kind === 'duration' ? '运行时长(ms)' : '步数'
@@ -4511,7 +4515,7 @@ export class Domain {
           return ticketId
         }
         this.ensurePendingAssignmentForResume(this.coreTicket(advanced), '人工恢复工单')
-        this.recordGenerationBoundary(advanced, { clearMigration: false })
+        this.recordGenerationBoundary(advanced, { clearMigration: false, ...(advanced.waitReason ? { stopReason: advanced.waitReason } : {}) })
         this.store.updateTicketIndex({
           ...advanced,
           status: 'queued',
@@ -5460,17 +5464,12 @@ export class Domain {
             modelProofReason: baseFailureReason,
           })
         } else {
+          if (report.summary.trim() && !stillVerifying.latestReportId) {
+            this.store.saveDoc('report_draft', stillVerifying.id, { accepted: report.accepted, summary: report.summary, deniedReason: baseFailureReason, evidence: report.evidence, assignmentId: handle.assignmentId, generation: handle.generation, hostSessionId: handle.hostSessionId, savedAt: this.now() })
+          }
           const draft = this.captureReportDraftOnFailure(stillVerifying, handle)
-          const failureReason = draft
-            ? this.appendDraftHintToReason(stillVerifying.id, baseFailureReason, draft)
-            : baseFailureReason
-          return this.fail(
-            stillVerifying.id,
-            failureReason,
-            handle.assignmentId,
-            handle.generation,
-            { confirmedQuiescent: true },
-          )
+          const failureReason = draft ? this.appendDraftHintToReason(stillVerifying.id, baseFailureReason, draft) : baseFailureReason
+          return this.fail(stillVerifying.id, failureReason, handle.assignmentId, handle.generation, { confirmedQuiescent: true })
         }
       }
     }
@@ -5583,17 +5582,19 @@ export class Domain {
           const ff = this.workspaces.tryFastForwardLocalOnly(fresh.workspaceDir, tree)
           fastForwardedLocal = ff.merged
           if (ff.merged && ff.rebased && ff.commit) landedRebasedCommit = ff.commit
-          localDeliveryLine = ff.merged
-            ? ff.reason
-            : `${ff.reason}${ff.hintCommand ? `（可手动执行: ${ff.hintCommand}）` : ''}`
+          localDeliveryLine = ff.merged ? ff.reason : `${ff.reason}${ff.hintCommand ? `（可手动执行: ${ff.hintCommand}）` : ''}`
         } else {
           const wtCommit = this.workspaces.currentCommit(tree.worktreePath)
           localDeliveryLine = `主工作区当前被其他工单占用，已保留分支 ${tree.branchName}${wtCommit ? ` (${wtCommit.slice(0, 12)})` : ''}（可手动执行: git merge ${tree.branchName}）`
         }
+        const wtCommit = this.workspaces.currentCommit(tree.worktreePath)
+        const hasUnmergedCommit = !fastForwardedLocal && Boolean(wtCommit && tree.baseCommit && wtCommit !== tree.baseCommit)
+        this.store.saveDoc('local_delivery', fresh.id, { merged: !hasUnmergedCommit, branchName: tree.branchName, commit: landedRebasedCommit ?? wtCommit ?? null, at })
       }
       const gateLine = gate.passed && gate.summary === '工作区一致性与验收检查通过' ? '' : (gate.summary ?? '')
+      const hasUnmergedLocalNote = Boolean(tree && !fastForwardedLocal && this.store.getDoc<{ merged?: boolean }>('local_delivery', fresh.id)?.merged === false)
       const deliveryNote = localDeliveryLine
-        ? `> ${tree && !fastForwardedLocal && !localDeliveryLine.includes(tree.branchName) ? `分支 \`${tree.branchName}\`：` : ''}${localDeliveryLine}`
+        ? `> ${hasUnmergedLocalNote ? `⚠️ 已提交到隔离分支 \`${tree?.branchName ?? ''}\`，尚未合入主工作区：` : ''}${localDeliveryLine}`
         : ''
       const finalSummary = [report.summary, gateLine, deliveryNote].filter(Boolean).join('\n\n')
       const reportId = key('report', currentHandle.assignmentId, String(currentHandle.generation), report.threadId ?? currentHandle.hostSessionId, report.turnId ?? currentHandle.hostTurnId ?? '', String(report.requirementsVersion), finalSummary, String(gate.passed))
@@ -5895,21 +5896,12 @@ export class Domain {
   }
 
   private captureReportDraftOnFailure(row: TicketIndexRow, handle: WorkerHandleRow): ExtractedReportDraft | null {
-    if (handle.adapter !== 'agy-cli' || row.latestReportId) return null
-    const existing = this.store.getDoc<{
-      summary?: string
-      accepted?: boolean
-      deniedReason?: string | null
-      assignmentId?: string
-      generation?: number
-    }>('report_draft', row.id)
+    if (row.latestReportId) return null
+    const existing = this.store.getDoc<{ summary?: string; accepted?: boolean; deniedReason?: string | null; assignmentId?: string; generation?: number }>('report_draft', row.id)
     if (existing?.summary && existing.assignmentId === handle.assignmentId && existing.generation === handle.generation) {
-      return {
-        accepted: existing.accepted !== false,
-        summary: existing.summary,
-        ...(existing.deniedReason ? { deniedReason: existing.deniedReason } : {}),
-      }
+      return { accepted: existing.accepted !== false, summary: existing.summary, ...(existing.deniedReason ? { deniedReason: existing.deniedReason } : {}) }
     }
+    if (handle.adapter !== 'agy-cli') return null
     const brainDirs = this.agyBrainDirs && this.agyBrainDirs.length > 0
       ? this.agyBrainDirs
       : [
@@ -7040,6 +7032,11 @@ export class Domain {
           this.store.atomic(() => this.store.delivered(handle.assignmentId))
           return
         }
+        const deferKey = `${handle.assignmentId}:${handle.generation}`
+        const hasInterrupt = batch.some(item => item.kind === 'follow' && item.interrupt !== false)
+        const deferUntil = this.deferredInputUntilMs.get(deferKey) ?? 0
+        if (!hasInterrupt && deferUntil > Date.now()) return
+        if (hasInterrupt) this.deferredInputUntilMs.delete(deferKey)
         const batchIds = new Set(batch.map(item => item.id))
         const attemptId = batch[0]!.attemptId
         const sendAt = this.now()
@@ -7123,6 +7120,7 @@ export class Domain {
           return
         }
         if (ack.accepted) {
+          this.deferredInputUntilMs.delete(deferKey)
           const existing = this.getStoredInputDeliveries(row.id)
           const at = this.now()
           this.saveStoredInputDeliveries(
@@ -7142,6 +7140,7 @@ export class Domain {
           )
           if (updated) delivered.push(row.id)
         } else {
+          if (ack.unavailable !== true) this.deferredInputUntilMs.set(deferKey, Date.now() + 15_000)
           const existing = this.getStoredInputDeliveries(row.id)
           const at = this.now()
           this.saveStoredInputDeliveries(

@@ -75,7 +75,7 @@ Super Agent 是面向 macOS 的异步多代理协调器，核心围绕**连续�
   - `formatReceiptBody` 剥离内部机器前缀、脱敏残留工作树绝对路径、消除重复标题，并在非代码块区域规范化为 `\n\n` 分段防 CommonMark 折叠，自动附带应用内快捷指引。
   - `formatCompactReceiptFooter` 将模型与有效非缓存 Token 遥测压缩为单行弱化页脚，对外默认隐藏裸 `T-` 编号与正常通过验收套话。
   - 常规进展按 `ChannelRef` 合并 2 秒；单批 `<=6` 条内联保留全文，超 6 条通过 `sa_read`（`outbox:pending` / `outbox:<id>`）按需找回。
-  - `DeliveryLedger` 强制校验 6 级 `DeliveryProof`（`stdout_sink`、`hook_injected`、`sse_ack`、`native_turn_verified`、`foreground_rendered`、`user_read`），禁止越级伪造与跨工作区确认，每条确认使用独立 `SAVEPOINT` 保证幂等。普通客户端 5 秒、`inbox` 120 秒未确认则释放批次保持 `pending`。
+  - `DeliveryLedger` 定义 6 级 `DeliveryProof`（`stdout_sink`、`hook_injected`、`sse_ack`、`native_turn_verified`、`foreground_rendered`、`user_read`）并校验单调升级与工作区归属，每条确认使用独立 `SAVEPOINT` 保证幂等；当前生产链路最高落盘至传输层证据（`stdout_sink` / `sse_ack` / `heartbeat`），尚未采集宿主 GUI 像素级 `foreground_rendered` / `user_read` 确认。普通客户端 5 秒、`inbox` 120 秒未确认则释放批次保持 `pending`。
 - **权威租约与三态 `git worktree`**：
   - SQLite `sa_lease` 是全机目录 `AccessMode` 租约的唯一权威真源；工作区按 `(repoCommonDir, worktreePath)` 识别。提交后异步写入 `<repoCommonDir>/sa-lease.json`（非 Git 目录写入 `$SUPER_AGENT_HOME/leases/<sha256>.json`）作为只读诊断镜像。
   - `isolateWorktree` 未指定时遇同仓并发占用自动分配独立 `git worktree`（语义分支 slug + 6 位短哈希，不含 `t-\d+`）；`true` 强制隔离；`false` 冲突时排队。
@@ -117,7 +117,7 @@ Super Agent 是面向 macOS 的异步多代理协调器，核心围绕**连续�
 
 - **`AgyCliAdapter`（`agy-cli` 池）**：以独立进程组拉起 `agy acp --dangerously-skip-permissions`。默认 `useSeatbelt: false`（按真实 `seatbeltActive` 报告 `capabilities.isolation: 'seatbelt' | 'process_group'`）；仅在 Opt-In 开启内核 Seatbelt 且 macOS 存在 `sandbox-exec` 时，才注入 `ARCHIFY_CHROME_NO_SANDBOX=1` 并双重封禁受管 `socketDir`。支持 90 秒 Warm Keep-Alive、跨 chunk `429` 止损、ACP 权限兜底校验（[workspace-guard.ts](../src/workspace-guard.ts)）、`[sa-input]` 信封核对、只读补收、`agy --conversation <id>` 接管及父子 Subagent Token 归集。
 - **无目录会话（`sa:no-workspace`）**：仅对 `agy-cli` 执行池开放（`codex-cli` 禁止创建或跨池接管无目录单），锁定 `live_read` 与 `local_only`，免写 `sa_lease`。
-- **`CodexAppServerAdapter`（`codex-cli` 池）**：托管私有 `codex app-server`（短路径 `codex.sock`），禁用外部可写 MCP；默认启用宿主级 deny-only Seatbelt（[seatbelt.ts](../src/adapters/seatbelt.ts)），固定注入 `SA_ASSIGNMENT_ID` 与 `ARCHIFY_CHROME_NO_SANDBOX=1`。支持异步 `/bin/ps` 扫描、rollout 负缓存、`[sa-input]` 信封核对、补收、`attentionBridge` 原生审批与 `codex resume <threadId>` 接管。
+- **`CodexAppServerAdapter`（`codex-cli` 池）**：托管私有 `codex app-server`（短路径 `codex.sock`），禁用外部可写 MCP；默认依赖 Codex 内置 `workspaceWrite`/`readOnly` 沙箱与敏感路径只读映射（外层 `useHostSeatbelt` 默认 `false`，按需开启 deny-only Seatbelt），固定注入 `SA_ASSIGNMENT_ID` 与 `ARCHIFY_CHROME_NO_SANDBOX=1`。支持异步 `/bin/ps` 扫描、rollout 负缓存、`[sa-input]` 信封核对、补收、`attentionBridge` 原生审批与 `codex resume <threadId>` 接管。
 - **监督与运维模块**：[assignment-supervisor.ts](../src/assignment-supervisor.ts) 统一收口适配器回调绑定、Worker 令牌签发与吊销、串行审批桥接、分泳道派单、单通道完工验收与停机排空；跨适配器进程组探测收敛至 [process-group.ts](../src/adapters/process-group.ts)。运维模块包含 [deploy.ts](../src/deploy.ts)、[backup.ts](../src/backup.ts)、[canary.ts](../src/canary.ts)、[report.ts](../src/report.ts) 与 [host-version.ts](../src/host-version.ts)。
 
 ### 3.5 `Watchdog`（休眠鲁棒、零 LLM 异常检测与 L2 只读语义诊断）
