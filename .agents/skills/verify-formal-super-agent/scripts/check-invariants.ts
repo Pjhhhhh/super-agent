@@ -33,7 +33,9 @@ import {
   type RouterHostTurnContext,
 } from '../../../../src/resident-router.ts'
 import { getTicketMeta } from '../../../../src/subtasks.ts'
-import { inspectTranscriptForAnomalies } from '../../../../src/watchdog-anomaly.ts'
+import { formatReceiptBody } from '../../../../src/receipt-format.ts'
+import { classifyFailureReason, computeNonCachedTokens, isLostReadOnlyResult } from '../../../../src/report-metrics.ts'
+import { detectWatchdogAnomaly, inspectTranscriptForAnomalies } from '../../../../src/watchdog-anomaly.ts'
 import { createWatchdogSemanticDiagnoseHook } from '../../../../src/watchdog-semantic.ts'
 import { Watchdog } from '../../../../src/watchdog.ts'
 import { isPollutedInternalRouterSessionRow } from '../../../../src/window-session-ledger.ts'
@@ -1234,6 +1236,120 @@ async function checkHandbackTranscriptHealthAndWatchdogProofInvariant(): Promise
   return cases
 }
 
+async function checkDeliveryStageDraftWatchdogAndReceiptIntegrityInvariant(): Promise<number> {
+  let cases = 0
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-inv11-')))
+  const repo = join(dir, 'repo')
+  mkdirSync(repo, { recursive: true })
+  const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { stdio: 'pipe' })
+  git('init', '-b', 'main')
+  writeFileSync(join(repo, 'README.md'), 'init\n', 'utf8')
+  git('add', 'README.md')
+  git('-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'commit', '-m', 'init')
+  const paths = resolvePaths({ homeDir: join(dir, 'home') })
+  ensurePaths(paths)
+  const wm = new WorkspaceManager({ paths })
+  let nowMs = Date.parse('2026-12-26T00:00:00.000Z')
+  const domain = new Domain({
+    dbPath: paths.dbPath,
+    settings: DEFAULT_HOST_ROUTING_SETTINGS,
+    workspaces: wm,
+    clock: () => new Date(nowMs).toISOString(),
+  })
+  const makeAliveAdapter = (adapter: 'agy-cli' | 'codex-app-server', modelId?: string): HostWorkerAdapter => ({
+    adapter,
+    capabilities: { canSteerInFlight: false, canDeliverWhenIdle: true, canStopHard: true, canResume: false, canCollectMissedResult: false, supportsAttentionBridge: true, isolation: 'process_group', canEnforceReadOnly: true },
+    async startAssignment(ctx) {
+      return {
+        adapter,
+        assignmentId: ctx.assignmentId,
+        generation: ctx.generation,
+        hostSessionId: `${adapter}-${ctx.ticketId}-g${ctx.generation}`,
+        hostTurnId: `turn-${ctx.generation}`,
+        ...(modelId ? { confirmedModel: modelId, runtimeModelConfirmed: true, modelEvidenceSource: adapter === 'codex-app-server' ? 'codex_rollout' as const : 'agy_transcript' as const } : {}),
+      }
+    },
+    async deliverInput(handle, batch) { return { attemptId: batch[0]?.attemptId ?? 'a', accepted: true, ...(handle.hostTurnId ? { hostTurnId: handle.hostTurnId } : {}) } },
+    async requestStop() {},
+    async confirmQuiescence() { return { quiescent: true, unknown: false, reason: 'ok' } },
+    async probeQuiescenceOnce() { return { quiescent: true, unknown: false, reason: 'ok' } },
+  })
+  try {
+    const cAdapter = makeAliveAdapter('codex-app-server', 'gpt-wrong')
+    const aAdapter = makeAliveAdapter('agy-cli', 'gemini-wrong')
+    const [tc] = domain.submit({ opId: 'i11-c', workspace: repo, channel: { surface: 'codex-cli', clientSessionId: 'c1' }, message: 'c', tasks: [{ title: 'c', instructions: 'i', mode: 'live_read', role: 'worker', model: 'gpt-6.2-sol' }] })
+    const [ta] = domain.submit({ opId: 'i11-a', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'a1' }, message: 'a', tasks: [{ title: 'a', instructions: 'i', mode: 'live_read', role: 'worker', model: 'gemini-4-neon-high' }] })
+    await domain.dispatchLaunches({ 'codex-app-server': cAdapter, 'agy-cli': aAdapter })
+    for (const [t, ad, txt, surface, sid] of [[tc!, cAdapter, 'Codex full analysis', 'codex-cli', 'c1'], [ta!, aAdapter, 'AGY full analysis', 'agy-cli', 'a1']] as const) {
+      const h = domain.store.getWorkerHandle(domain.get(t.id)!.assignmentId!)!
+      const rep = { assignmentId: h.assignmentId, generation: h.generation, requirementsVersion: 1, summary: txt, accepted: true, evidence: [] }
+      const res = await domain.finishVerification(domain.prepareVerification(t.id, rep), rep, { [ad.adapter]: ad })
+      if (res.status !== 'failed' || res.deliveryStage !== 'aborted') throw new Error(`Invariant 11a violated: unexpected status/stage ${res.status}/${res.deliveryStage}`)
+      const draft = domain.read(`report-draft:${t.id}`, { scope: { channel: { surface, clientSessionId: sid }, workspace: repo } })
+      if (!JSON.stringify(draft).includes(txt)) throw new Error(`Invariant 11a violated: ${ad.adapter} lost report.summary on model mismatch`)
+      cases += 1
+    }
+
+    const cleanA = makeAliveAdapter('agy-cli')
+    const [tw] = domain.submit({ opId: 'i11-w', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'w1' }, message: 'w', tasks: [{ title: 'w', instructions: 'i', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }] })
+    await domain.dispatchLaunches({ 'agy-cli': cleanA })
+    const wh = domain.store.getWorkerHandle(domain.get(tw!.id)!.assignmentId!)!
+    domain.raiseAttention({ id: tw!.id, assignmentId: wh.assignmentId, generation: wh.generation, kind: 'approval', prompt: 'ok?', options: ['批准', '拒绝'] })
+    if (domain.get(tw!.id)?.deliveryStage !== 'working') throw new Error('Invariant 11b violated: attention wait falsely marked verified')
+    cases += 1
+    domain.resolveAttention({ opId: 'i11-att', attentionId: domain.store.getPendingAttentionForTicket(tw!.id)!.id, allow: true })
+    await domain.dispatchDeliveries({ 'agy-cli': cleanA })
+    writeFileSync(join(wh.workspaceDir, 'UNMERGED.txt'), 'hi\n', 'utf8')
+    execFileSync('git', ['-C', wh.workspaceDir, 'add', 'UNMERGED.txt'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', wh.workspaceDir, '-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'commit', '-m', 'feat'], { stdio: 'pipe' })
+    writeFileSync(join(repo, 'README.md'), 'dirty\n', 'utf8')
+    const wr = { assignmentId: wh.assignmentId, generation: wh.generation, requirementsVersion: 1, summary: 'done', accepted: true, evidence: [] }
+    const wDone = await domain.finishVerification(domain.prepareVerification(tw!.id, wr, { preflightIsolatedWrite: true }), wr, { 'agy-cli': cleanA })
+    if (wDone.status !== 'completed' || wDone.deliveryStage !== 'committed_unmerged') throw new Error(`Invariant 11b violated: unmerged commit reported ${wDone.deliveryStage}`)
+    cases += 1
+
+    const [tr] = domain.submit({ opId: 'i11-r', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'r1' }, message: 'r', tasks: [{ title: 'r', instructions: 'i', mode: 'live_read', role: 'worker' }] })
+    await domain.dispatchLaunches({ 'agy-cli': cleanA })
+    const rh = domain.store.getWorkerHandle(domain.get(tr!.id)!.assignmentId!)!
+    for (let i = 0; i < 5; i++) domain.progress(tr!.id, { assignmentId: rh.assignmentId, generation: rh.generation, checkpoint: 'same', evidence: [] })
+    const anom = detectWatchdogAnomaly({ store: domain.store, paths, hardTimeoutMs: 600_000, hasDiagnoseHook: true }, domain.store.getTicketIndex(tr!.id)!, rh, nowMs)
+    if (anom?.kind !== 'semantic_repeated_progress' || anom.autoStop !== true) throw new Error('Invariant 11c violated: 5x identical progress did not force autoStop')
+    cases += 1
+    const busyA: HostWorkerAdapter = {
+      ...cleanA,
+      async probeQuiescenceOnce() { return { quiescent: false, unknown: false, reason: 'busy' } },
+      async confirmQuiescence() { return { quiescent: false, unknown: false, reason: 'busy' } },
+    }
+    nowMs += 40 * 60_000
+    const wd = new Watchdog({ domain, adapters: { 'agy-cli': busyA }, hardTimeoutMs: 1_000, diagnose: async () => ({ summary: 'loop', recommendation: 'pause', autoStopRecommended: true }), wakeTimeProvider: () => null, clock: () => new Date(nowMs).toISOString(), clockMs: () => nowMs })
+    await wd.inspectOnce()
+    if (domain.get(tr!.id)?.stopTarget !== 'paused' || !domain.store.listOutbox('pending').some(o => o.text.includes('Watchdog'))) {
+      throw new Error('Invariant 11c violated: needs_reconcile + autoStopRecommended deadlocked or dropped alert')
+    }
+    cases += 1
+
+    for (const blk of ['```py\nx  =  1  # T-36\n```', '~~~sh\necho   "T-99"\n~~~']) {
+      const out = formatReceiptBody(`前置 (T-36)\n${blk}\n后置 T-36`, '标题').text
+      if (!out.includes(blk)) throw new Error(`Invariant 11d violated: fenced code block mutated: ${out}`)
+      cases += 1
+    }
+    if (classifyFailureReason('实际推理模型 a 与要求模型 b 不一致') !== 'model_unconfirmed') throw new Error('Invariant 11d violated: Chinese mismatch misclassified')
+    if (!isLostReadOnlyResult({ accessMode: 'live_read', reasonClass: 'model_unconfirmed', latestReportId: null, hasReportDraft: false })) throw new Error('Invariant 11d violated: lost read-only result missed')
+    if (computeNonCachedTokens({ totalTokens: 100, inputTokens: 80, cachedInputTokens: 50, outputTokens: 20 }) !== 50) throw new Error('Invariant 11d violated: nonCachedTokens wrong')
+    cases += 3
+
+    const e2eSrc = readFileSync(join(repoRoot, 'verification/e2e.ts'), 'utf8')
+    const { readdirSync } = await import('node:fs')
+    const missing = readdirSync(join(repoRoot, 'verification')).filter(f => f.endsWith('.test.ts') && !e2eSrc.includes(`./${f}`))
+    if (missing.length > 0) throw new Error(`Invariant 11e violated: e2e.ts missing ${missing.join(', ')}`)
+    cases += 1
+  } finally {
+    domain.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
 const c1 = checkSubmodelLockInvariant()
 const c2 = await checkWriteLeaseQuiescenceInvariant()
 const c3 = await checkApprovalAndTakeoverFastPathInvariant()
@@ -1244,4 +1360,5 @@ const c7 = await checkReceiptHygieneAndMigrationExemptionInvariant()
 const c8 = await checkRouterRotationContinuityAndControlSafetyInvariant()
 const c9 = await checkReportAdmissionReferenceAndReconcileIdempotencyInvariant()
 const c10 = await checkHandbackTranscriptHealthAndWatchdogProofInvariant()
-process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5, pathAndCredentialIsolation: c6, receiptHygieneAndMigrationExemption: c7, routerRotationAndControlSafety: c8, reportAdmissionReferenceAndReconcileIdempotency: c9, handbackTranscriptHealthAndWatchdogProof: c10 } })}\n`)
+const c11 = await checkDeliveryStageDraftWatchdogAndReceiptIntegrityInvariant()
+process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5, pathAndCredentialIsolation: c6, receiptHygieneAndMigrationExemption: c7, routerRotationAndControlSafety: c8, reportAdmissionReferenceAndReconcileIdempotency: c9, handbackTranscriptHealthAndWatchdogProof: c10, deliveryStageDraftWatchdogAndReceiptIntegrity: c11 } })}\n`)

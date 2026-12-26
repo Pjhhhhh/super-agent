@@ -106,4 +106,5 @@ Proof standards:
 - `scripts/control-super-agent.mjs`: Isolated daemon controller (`launch`, `doctor`, `cli`, `hook`, `mcp`, `panel`, `seatbelt-probe`, `teardown`).
 - `scripts/run-scenario.mjs`: Orchestrates scenarios `01`–`10` or `all` with `--live-hosts` and `--evidence-dir`.
 - `scripts/doctor.mjs`: Read-only health check wrapping `control-super-agent.mjs doctor`.
-- `scripts/verify-release-canary.mjs`: Runs `doctor` + strict `canary` (`--surface agy-cli | codex-cli | all`) + `report` (isolated by default unless `--home` or `--production` is passed).
+- Single-scenario runs write `summary-<id>.json`; only `--scenario all` writes `summary.json`. Each scenario reports `status: 'PASS' | 'FAIL' | 'SKIP' | 'BLOCKED'`, and skipping `--live-hosts` sets `hasSkipped: true, releaseReady: false`.
+- `scripts/verify-release-canary.mjs`: Runs `doctor` + strict `canary` (`--surface agy-cli | codex-cli | all`) + `report` (isolated by default unless `--home` or `--production` is passed), explicitly separating `technicalOk` from `readinessGateStatus`.

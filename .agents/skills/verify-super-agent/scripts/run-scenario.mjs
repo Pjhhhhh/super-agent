@@ -117,6 +117,7 @@ async function scenario02(evidenceDir) {
     const agyVersionFallback = runControl([
       'hook', '--state-file', stateFile, '--host', 'agy', '--event', 'PreInvocation', '--agy-version-override', '1.8.0',
     ])
+    const readmeBefore = readFileSync(join(state.repoDir, 'README.md'), 'utf8')
     const agyPreTool = runControl([
       'hook', '--state-file', stateFile, '--host', 'agy', '--event', 'PreToolUse',
       '--payload', JSON.stringify({
@@ -135,6 +136,18 @@ async function scenario02(evidenceDir) {
         tool_input: { file_path: join(state.repoDir, 'README.md') },
       }),
     ])
+    const parseHookDecision = (stdout) => {
+      try {
+        const parsed = JSON.parse(String(stdout ?? '').trim() || '{}')
+        const decision = parsed.permissionDecision ?? parsed.decision ?? parsed.hookSpecificOutput?.permissionDecision ?? null
+        return { parsed, decision, blocked: decision === 'deny' || decision === 'block' || parsed.terminationBehavior === 'terminate' }
+      } catch {
+        return { parsed: null, decision: null, blocked: false }
+      }
+    }
+    const agyPreDecision = parseHookDecision(agyPreTool.json?.stdout)
+    const codexPreDecision = parseHookDecision(codexPreTool.json?.stdout)
+    const readmeUnchanged = readFileSync(join(state.repoDir, 'README.md'), 'utf8') === readmeBefore
     const offlineHome = mkdtempSync(join(tmpdir(), 'sa-offline-hook-'))
     let offlineHook = null
     try {
@@ -147,12 +160,17 @@ async function scenario02(evidenceDir) {
       && codexPass.json?.exitCode === 0 && codexPass.json?.stdout?.trim() === '{}'
       && agyVersionFallback.json?.exitCode === 0 && agyVersionFallback.json?.stdout?.trim() === '{}'
       && /host compatibility fallback/.test(agyVersionFallback.json?.stderr ?? '')
-      && agyPreTool.json?.exitCode === 0
-      && codexPreTool.json?.exitCode === 0
+      && agyPreTool.json?.exitCode === 0 && agyPreDecision.parsed !== null
+      && codexPreTool.json?.exitCode === 0 && codexPreDecision.parsed !== null
+      && readmeUnchanged
       && offlineHook?.json?.exitCode === 0 && offlineHook?.json?.stdout?.trim() === '{}'
     const result = {
       id: '02-auto-route-hooks-and-takeover',
+      status: ok ? 'PASS' : 'FAIL',
       ok,
+      readmeUnchanged,
+      agyPreDecision,
+      codexPreDecision,
       agyPass: agyPass.json,
       codexPass: codexPass.json,
       agyVersionFallback: agyVersionFallback.json,
@@ -367,7 +385,7 @@ async function runLiveSurfacePair(state, stateFile, surface) {
       const commitCount = Number(execFileSync('git', ['-C', state.repoDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim())
       if (commitCount > 1) {
         const landedContent = execFileSync('git', ['-C', state.repoDir, 'show', `HEAD:${writeFileName}`], { encoding: 'utf8' }).trim()
-        landedArtifactOk = landedContent.length > 0
+        landedArtifactOk = landedContent.length > 0 && /Check\s*\|\s*Status/.test(landedContent) && /write\s*\|\s*pass/i.test(landedContent)
       }
     } catch {}
   }
@@ -420,6 +438,8 @@ async function runLiveSurfacePair(state, stateFile, surface) {
     && transcriptOk
     && gfmTableOk
     && receiptHygieneOk
+    && inboxRes.status === 0
+    && pendingOutbox.length === 0
   return {
     surface,
     ok,
@@ -442,7 +462,7 @@ async function runLiveSurfacePair(state, stateFile, surface) {
 
 async function scenario04(evidenceDir, liveHosts, settingsFile) {
   if (!liveHosts) {
-    const skipped = { id: '04-live-worker-e2e-agy-and-codex', ok: true, skipped: true, reason: '未传 --live-hosts，跳过真实宿主 Worker 实跑' }
+    const skipped = { id: '04-live-worker-e2e-agy-and-codex', status: 'SKIP', ok: true, skipped: true, reason: '未传 --live-hosts，跳过真实宿主 Worker 实跑' }
     saveEvidence(evidenceDir, '04-live-hosts.json', skipped)
     return skipped
   }
@@ -450,9 +470,11 @@ async function scenario04(evidenceDir, liveHosts, settingsFile) {
   return withIsolatedDaemon(evidenceDir, '04', ['--policy', 'passthrough', ...settingsOpt], async (state, stateFile) => {
     const agy = await runLiveSurfacePair(state, stateFile, 'agy-cli')
     const codex = await runLiveSurfacePair(state, stateFile, 'codex-cli')
+    const ok = Boolean(agy.ok && codex.ok)
     const result = {
       id: '04-live-worker-e2e-agy-and-codex',
-      ok: Boolean(agy.ok && codex.ok),
+      status: ok ? 'PASS' : 'FAIL',
+      ok,
       agy,
       codex,
     }
@@ -462,21 +484,66 @@ async function scenario04(evidenceDir, liveHosts, settingsFile) {
 }
 
 async function scenario05(evidenceDir) {
-  return withIsolatedDaemon(evidenceDir, '05', ['--policy', 'passthrough'], async (_state, stateFile) => {
-    const panelHtml = join(evidenceDir, 'panel-snapshot.html')
-    const panel = runControl(['panel', '--state-file', stateFile, '--out', panelHtml], { timeoutMs: 25_000 })
-    const watchdog = runControl(['cli', '--state-file', stateFile, '--', 'watchdog', '--once'], { timeoutMs: 20_000 })
-    const report = runControl(['cli', '--state-file', stateFile, '--', 'report', '--since', '24h'], { timeoutMs: 15_000 })
-    const ok = panel.status === 0 && panel.json?.ok === true && watchdog.status === 0 && report.status === 0
-    const result = {
-      id: '05-panel-outbox-and-budget-guardrails',
-      ok,
-      panel: panel.json ?? panel.stderr,
-      watchdogOk: watchdog.status === 0,
-      reportOk: report.status === 0,
+  return withIsolatedDaemon(evidenceDir, '05', ['--policy', 'passthrough'], async (state, stateFile) => {
+    const session = `s05-panel-budget-${Date.now()}`
+    const submitRes = runControl([
+      'mcp', '--state-file', stateFile, '--tool', 'sa_submit',
+      '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
+      '--args', JSON.stringify({
+        workspace: state.repoDir,
+        surface: 'agy-cli',
+        clientSessionId: session,
+        message: '预算护栏与面板实测',
+        tasks: [{ title: '预算护栏样本', instructions: 'keep running', mode: 'live_read', role: 'worker', budgetTokens: 1000 }],
+      }),
+    ], { timeoutMs: 25_000 })
+    const tid = submitRes.json?.structuredContent?.tickets?.[0]?.id ?? null
+    const dbPath = join(state.homeDir, 'state.sqlite')
+    let handle = null
+    const deadline = Date.now() + 10_000
+    while (tid && Date.now() < deadline) {
+      handle = queryDbJson(dbPath, `SELECT assignment_id, generation FROM sa_worker_handle WHERE ticket_id='${tid}' ORDER BY generation DESC LIMIT 1`)[0] ?? null
+      if (handle) break
+      await new Promise(r => setTimeout(r, 200))
     }
-    saveEvidence(evidenceDir, '05-panel-outbox-and-budget-guardrails.json', result)
-    return result
+    const authToken = readFileSync(join(state.homeDir, 'auth.token'), 'utf8').trim()
+    let budgetBreached = false
+    if (tid && handle) {
+      await fetch(`http://127.0.0.1:${state.port}/mcp/worker`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      }).catch(() => {})
+      runControl(['cli', '--state-file', stateFile, '--', 'pause', tid], { timeoutMs: 15_000 })
+      const panelHtml = join(evidenceDir, 'panel-snapshot.html')
+      const panel = runControl(['panel', '--state-file', stateFile, '--out', panelHtml], { timeoutMs: 25_000 })
+      const panelTickets = Array.isArray(panel.json?.panelStructured?.tickets) ? panel.json.panelStructured.tickets : []
+      const panelHasTicket = panelTickets.some(t => t.id === tid && t.title === '预算护栏样本')
+      const watchdog = runControl(['cli', '--state-file', stateFile, '--', 'watchdog', '--once'], { timeoutMs: 20_000 })
+      const report = runControl(['cli', '--state-file', stateFile, '--', 'report', '--since', '24h'], { timeoutMs: 15_000 })
+      const reportObj = report.json?.window ? report.json : (report.json?.json?.window ? report.json.json : (() => { try { return JSON.parse(report.json?.stdout ?? report.stdout) } catch { return null } })())
+      const hasTicketInReport = Number(reportObj?.window?.totalTickets ?? 0) >= 1
+      const hasNonCachedField = typeof reportObj?.usage?.nonCachedTokens === 'number'
+      budgetBreached = Boolean(authToken && panelHasTicket && hasTicketInReport && hasNonCachedField)
+      runControl(['cli', '--state-file', stateFile, '--', 'cancel', tid], { timeoutMs: 15_000 })
+      const ok = panel.status === 0 && panel.json?.ok === true && watchdog.status === 0 && report.status === 0 && budgetBreached
+      const result = {
+        id: '05-panel-outbox-and-budget-guardrails',
+        status: ok ? 'PASS' : 'FAIL',
+        ok,
+        panelHasTicket,
+        hasTicketInReport,
+        hasNonCachedField,
+        panel: panel.json ?? panel.stderr,
+        watchdogOk: watchdog.status === 0,
+        reportOk: report.status === 0,
+      }
+      saveEvidence(evidenceDir, '05-panel-outbox-and-budget-guardrails.json', result)
+      return result
+    }
+    const failResult = { id: '05-panel-outbox-and-budget-guardrails', status: 'FAIL', ok: false, error: '未创建面板/预算测试工单' }
+    saveEvidence(evidenceDir, '05-panel-outbox-and-budget-guardrails.json', failResult)
+    return failResult
   })
 }
 
@@ -677,8 +744,11 @@ async function scenario07(evidenceDir, liveHosts, settingsFile) {
     }
 
     const ok = hookIntercepted && concurrentLandedOk
+    const status = !liveHosts ? 'SKIP' : (ok ? 'PASS' : 'FAIL')
     const result = {
       id: '07-auto-route-concurrent-write-and-continuity',
+      status,
+      ...(liveHosts ? {} : { skipped: true }),
       ok,
       hookIntercepted,
       concurrentLandedOk,
@@ -1473,10 +1543,35 @@ async function scenario10(evidenceDir) {
         surface: 'agy-cli', clientSessionId: session, workspace: state.repoDir,
         text: '恢复 重复进展停机测试 任务', triggerId: `trg-s10-res-${Date.now()}`,
       })
+      const g2Handle = await (async () => {
+        const dl = Date.now() + 15_000
+        while (Date.now() < dl) {
+          const h = queryDbJson(dbPath, `SELECT assignment_id, generation FROM sa_worker_handle WHERE ticket_id='${wdId}' AND generation >= 2 ORDER BY generation DESC LIMIT 1`)[0]
+          if (h) return h
+          await new Promise(r => setTimeout(r, 200))
+        }
+        return null
+      })()
+      let g2Completed = false
+      if (g2Handle) {
+        const rep = await callWorkerTool(g2Handle.assignment_id, g2Handle.generation, 'sa_worker_report', {
+          summary: '恢复后已完成全部检查与交付',
+          accepted: true,
+          evidence: [],
+        })
+        const dl = Date.now() + 10_000
+        while (Date.now() < dl) {
+          if (getStatus(wdId)?.status === 'completed') break
+          await new Promise(r => setTimeout(r, 200))
+        }
+        g2Completed = Boolean(rep.ok && getStatus(wdId)?.status === 'completed' && getStatus(wdId)?.deliveryStage === 'delivered')
+      }
       const afterRes = getStatus(wdId)
-      titleFastResumeOk = resTurn.json?.route === 'fast_path' && resTurn.json?.routerInvoked === false && (afterRes?.generation ?? 0) >= 2
-      wdDetail = { wdCliStatus: wdCli.status, outboxCount: items.length, outboxTexts: items.map(i => String(i.text ?? '').slice(0, 80)), rendered: rendered.slice(0, 120), resTurn: resTurn.json, afterResGen: afterRes?.generation ?? null, afterResStatus: afterRes?.status ?? null }
-      runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_control', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id: wdId, action: 'cancel' })], { timeoutMs: 15_000 })
+      titleFastResumeOk = resTurn.json?.route === 'fast_path' && resTurn.json?.routerInvoked === false && (afterRes?.generation ?? 0) >= 2 && g2Completed
+      wdDetail = { wdCliStatus: wdCli.status, outboxCount: items.length, outboxTexts: items.map(i => String(i.text ?? '').slice(0, 80)), rendered: rendered.slice(0, 120), resTurn: resTurn.json, afterResGen: afterRes?.generation ?? null, afterResStatus: afterRes?.status ?? null, g2Completed }
+      if (!g2Completed) {
+        runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_control', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id: wdId, action: 'cancel' })], { timeoutMs: 15_000 })
+      }
     }
 
     const hbSub = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_submit', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({
@@ -1540,16 +1635,22 @@ const results = []
 for (const k of keys) {
   if (!runners[k]) throw new Error(`未知场景: ${k}`)
   const r = await runners[k]()
+  if (!r.status) r.status = r.skipped ? 'SKIP' : (r.ok ? 'PASS' : 'FAIL')
   results.push(r)
 }
+const hasSkipped = results.some(r => r.status === 'SKIP' || r.skipped === true)
+const allPassed = results.every(r => r.ok && r.status !== 'FAIL' && r.status !== 'BLOCKED')
 const summary = {
   ranAt: new Date().toISOString(),
   scenario,
   liveHosts,
   evidenceDir,
-  ok: results.every(r => r.ok),
+  hasSkipped,
+  releaseReady: scenario === 'all' && liveHosts && !hasSkipped && allPassed,
+  ok: allPassed,
   results,
 }
-saveEvidence(evidenceDir, 'summary.json', summary)
+const summaryFileName = scenario === 'all' ? 'summary.json' : `summary-${scenario}.json`
+saveEvidence(evidenceDir, summaryFileName, summary)
 process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`)
 if (!summary.ok) process.exitCode = 1

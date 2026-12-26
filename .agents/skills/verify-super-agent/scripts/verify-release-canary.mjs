@@ -79,6 +79,11 @@ async function runOneSurface(surface) {
     const canaryRes = runCli(['canary', '--surface', surface], activeHome)
     const reportRes = runCli(['report', '--since', since], activeHome)
 
+    const technicalOk = canaryRes.status === 0
+      && Boolean(canaryRes.json?.ok)
+      && Boolean(doctorRes.json?.hostCompatibility?.supported !== false)
+      && reportRes.status === 0
+    const readinessGateStatus = reportRes.json?.readinessGate?.status ?? 'unknown'
     const output = {
       checkedAt: new Date().toISOString(),
       mode: isolated ? 'isolated' : (explicitHome ? 'explicit-home' : 'production'),
@@ -88,10 +93,9 @@ async function runOneSurface(surface) {
       doctor: doctorRes.json,
       canary: canaryRes.json,
       report: reportRes.json,
-      ok: canaryRes.status === 0
-        && Boolean(canaryRes.json?.ok)
-        && Boolean(doctorRes.json?.hostCompatibility?.supported !== false)
-        && reportRes.status === 0,
+      technicalOk,
+      readinessGateStatus,
+      ok: technicalOk,
     }
 
     if (stateFile) {
