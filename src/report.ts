@@ -1,7 +1,8 @@
 import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { isPoolKey, type PoolKey } from './contracts.ts'
-import { classifyFailureReason, computeNonCachedTokens, extractUsageBreakdown, isLostReadOnlyResult, isSystemPauseReason, parseDecisionDenied } from './report-metrics.ts'
+import { deriveCompletedDeliveryStage, extractForgeResultFromEvidence, extractWorkspaceInspectionFromEvidence, type ForgeResultSnapshot, type LocalDeliveryRecord } from './delivery-truth.ts'
+import { classifyFailureReason, computeNonCachedTokens, computePercentile, createEmptySurfaceBucket, extractUsageBreakdown, finalizeSurfaceBucket, isAttentionApprovalDeniedOrExpired, isLostReadOnlyResult, isModelRecordUnconfirmed, isSystemPauseReason, isTempTestWorkspace, parseReportDurationMs } from './report-metrics.ts'
 import { isCanarySessionOrWorkspace } from './worktree-lifecycle.ts'
 
 export interface SurfaceStats {
@@ -13,6 +14,10 @@ export interface SurfaceStats {
   readonly active: number
   readonly completionRate: number | null
   readonly modelUnconfirmedCompletions: number
+  readonly verifiedDeliveries: number
+  readonly committedUnmergedCompletions: number
+  readonly unconfirmedDeliveries: number
+  readonly verifiedDeliveryRate: number | null
 }
 
 export interface ReadinessCheck {
@@ -56,6 +61,9 @@ export interface LedgerReport {
   readonly budgetBreaches: number
   readonly cancelledAfterSystemPause: number
   readonly lostResults: number
+  readonly verifiedDeliveries: number
+  readonly committedUnmergedCompletions: number
+  readonly unconfirmedDeliveries: number
   readonly outbox: {
     readonly pendingCount: number
     readonly globalStalePendingCount: number
@@ -88,80 +96,21 @@ export interface GenerateLedgerReportOptions {
 }
 
 export function parseDurationMs(raw: string): number | null {
-  const trimmed = raw.trim().toLowerCase()
-  if (!trimmed || trimmed === 'all') return null
-  const match = /^(\d+)(ms|s|m|h|d|w)$/.exec(trimmed)
-  if (!match) return null
-  const n = Number(match[1])
-  if (!Number.isFinite(n) || n < 0) return null
-  const unit = match[2]!
-  const factor = unit === 'ms' ? 1
-    : unit === 's' ? 1_000
-      : unit === 'm' ? 60_000
-        : unit === 'h' ? 3_600_000
-          : unit === 'd' ? 86_400_000
-            : 604_800_000
-  return Math.trunc(n * factor)
+  return parseReportDurationMs(raw)
 }
 
 function resolveSinceIso(since: string | undefined, nowMs: number): { readonly label: string; readonly iso: string | null } {
   const trimmed = since?.trim() || 'all'
   if (trimmed.toLowerCase() === 'all') return { label: 'all', iso: null }
-  const durMs = parseDurationMs(trimmed)
-  if (durMs !== null) {
-    return { label: trimmed, iso: new Date(Math.max(0, nowMs - durMs)).toISOString() }
-  }
+  const durMs = parseReportDurationMs(trimmed)
+  if (durMs !== null) return { label: trimmed, iso: new Date(Math.max(0, nowMs - durMs)).toISOString() }
   const parsedMs = Date.parse(trimmed)
-  if (!Number.isNaN(parsedMs)) {
-    return { label: trimmed, iso: new Date(parsedMs).toISOString() }
-  }
+  if (!Number.isNaN(parsedMs)) return { label: trimmed, iso: new Date(parsedMs).toISOString() }
   throw new Error(`无法解析 --since 参数: ${since}（支持 24h、7d、14d、30m、all 或 ISO 时间）`)
 }
 
-function percentile(values: readonly number[], p: number): number | null {
-  if (!values.length) return null
-  const sorted = [...values].sort((a, b) => a - b)
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))
-  return sorted[idx]!
-}
-
 function isCanaryTicket(row: Record<string, unknown>): boolean {
-  return isCanarySessionOrWorkspace(
-    String(row.client_session_id ?? ''),
-    String(row.workspace_dir ?? '').replaceAll('\\', '/'),
-  )
-}
-
-function isTempTestWorkspace(workspaceDir: string): boolean {
-  const norm = workspaceDir.replaceAll('\\', '/')
-  return norm === '/tmp'
-    || norm === '/private/tmp'
-    || norm.startsWith('/tmp/')
-    || norm.startsWith('/private/tmp/')
-    || norm.startsWith('/var/folders/')
-    || norm.startsWith('/private/var/folders/')
-    || norm.includes('/.codex/tmp/')
-    || norm.includes('/.gemini/tmp/')
-}
-
-function emptyStats(): {
-  total: number
-  completed: number
-  failed: number
-  cancelled: number
-  paused: number
-  active: number
-  modelUnconfirmedCompletions: number
-} {
-  return { total: 0, completed: 0, failed: 0, cancelled: 0, paused: 0, active: 0, modelUnconfirmedCompletions: 0 }
-}
-
-function finalizeStats(raw: ReturnType<typeof emptyStats>): SurfaceStats {
-  const terminal = raw.completed + raw.failed + raw.cancelled
-  return {
-    ...raw,
-    completionRate: terminal > 0 ? Number((raw.completed / terminal).toFixed(4)) : null,
-  }
+  return isCanarySessionOrWorkspace(String(row.client_session_id ?? ''), String(row.workspace_dir ?? '').replaceAll('\\', '/'))
 }
 
 function tableExists(db: DatabaseSync, tableName: string): boolean {
@@ -202,6 +151,9 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
       budgetBreaches: 0,
       cancelledAfterSystemPause: 0,
       lostResults: 0,
+      verifiedDeliveries: 0,
+      committedUnmergedCompletions: 0,
+      unconfirmedDeliveries: 0,
       outbox: { pendingCount: 0, globalStalePendingCount: 0, expiredCount: 0, oldestPendingAgeMs: null, medianFirstReceiptLatencyMs: null, p95FirstReceiptLatencyMs: null },
       hygiene: { testSessionPollutionCount: 0, excludedCanaryTickets: 0 },
       readinessGate: { status: 'insufficient_data', minSamples, checks: [] },
@@ -212,6 +164,7 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
   try {
     db.exec('PRAGMA busy_timeout = 3000;')
     const hasTickets = tableExists(db, 'sa_ticket_index')
+    if (!hasTickets) throw new Error(`账本库缺少核心表 sa_ticket_index: ${options.dbPath}`)
     const hasHandles = tableExists(db, 'sa_worker_handle')
     const hasAttentions = tableExists(db, 'sa_attention')
     const hasOutbox = tableExists(db, 'sa_outbox')
@@ -233,14 +186,14 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
     const hasClientSessionCol = ticketCols.some(c => c.name === 'client_session_id')
     const hasCoreIdCol = ticketCols.some(c => c.name === 'core_id')
     const hasIsolateCol = ticketCols.some(c => c.name === 'isolate_worktree')
+    const hasGitModeCol = ticketCols.some(c => c.name === 'git_delivery_mode')
     const hasLatestReportCol = ticketCols.some(c => c.name === 'latest_report_id')
     const extraClient = hasClientSessionCol ? ', client_session_id' : ''
     const extraCore = hasCoreIdCol ? ', core_id' : ''
     const extraIsolate = hasIsolateCol ? ', isolate_worktree' : ''
+    const extraGitMode = hasGitModeCol ? ', git_delivery_mode' : ''
     const extraLatestReport = hasLatestReportCol ? ', latest_report_id' : ''
-    const rawTickets = hasTickets
-      ? (db.prepare(`SELECT id, surface, access_mode, workspace_dir, status, wait_reason, summary, created_at, updated_at, active_assignment_id, active_generation${extraClient}${extraCore}${extraIsolate}${extraLatestReport} FROM sa_ticket_index ${ticketWhere}`).all(...ticketParams) as Array<Record<string, unknown>>)
-      : []
+    const rawTickets = db.prepare(`SELECT id, surface, access_mode, workspace_dir, status, wait_reason, summary, created_at, updated_at, active_assignment_id, active_generation${extraClient}${extraCore}${extraIsolate}${extraGitMode}${extraLatestReport} FROM sa_ticket_index ${ticketWhere}`).all(...ticketParams) as Array<Record<string, unknown>>
     const excludedCanaryTickets = new Set<string>()
     const canaryOutboxRefs = new Set<string>()
     const recordCanaryRef = (row: Record<string, unknown>): void => {
@@ -274,31 +227,32 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
     const watchdogAnomalyTickets = new Set<string>()
     const reportDraftTickets = new Set<string>()
     const deliveryAuditByOutbox = new Map<string, Record<string, unknown>>()
+    const localDeliveryByTicket = new Map<string, LocalDeliveryRecord>()
+    const worktreeBaseByTicket = new Map<string, string | null>()
+    const forgeResultByKey = new Map<string, ForgeResultSnapshot>()
+    const reportDocById = new Map<string, { accepted?: boolean; summary?: string }>()
+    const evidenceByReportId = new Map<string, unknown>()
     if (hasAggregate) {
-      for (const row of db.prepare("SELECT id, value FROM sa_aggregate WHERE kind='assignment_model'").all() as Array<{ id: string; value: string }>) {
+      for (const row of db.prepare("SELECT kind, id, value FROM sa_aggregate WHERE kind IN ('assignment_model','budget_breach','watchdog_anomaly','report_draft','delivery_audit','local_delivery','worktree','forge_result','report','evidence')").all() as Array<{ kind: string; id: string; value: string }>) {
+        if (row.kind === 'budget_breach') { if (ticketIds.has(row.id)) budgetBreachTickets.add(row.id); continue }
         const parsed = parseJsonSafe(row.value)
-        if (parsed) modelProofByKey.set(row.id, parsed)
-      }
-      for (const row of db.prepare("SELECT id FROM sa_aggregate WHERE kind='budget_breach'").all() as Array<{ id: string }>) {
-        if (ticketIds.has(row.id)) budgetBreachTickets.add(row.id)
-      }
-      for (const row of db.prepare("SELECT id, value FROM sa_aggregate WHERE kind='watchdog_anomaly'").all() as Array<{ id: string; value: string }>) {
-        const parsed = parseJsonSafe(row.value)
-        const tid = typeof parsed?.ticketId === 'string' ? parsed.ticketId : row.id.split(':')[0] ?? ''
-        if (tid && ticketIds.has(tid)) watchdogAnomalyTickets.add(tid)
-      }
-      for (const row of db.prepare("SELECT id, value FROM sa_aggregate WHERE kind='report_draft'").all() as Array<{ id: string; value: string }>) {
-        const parsed = parseJsonSafe(row.value)
-        if (typeof parsed?.summary === 'string' && parsed.summary.trim().length > 0) reportDraftTickets.add(row.id)
-      }
-      for (const row of db.prepare("SELECT id, value FROM sa_aggregate WHERE kind='delivery_audit'").all() as Array<{ id: string; value: string }>) {
-        const parsed = parseJsonSafe(row.value)
-        if (parsed) deliveryAuditByOutbox.set(row.id, parsed)
+        if (!parsed && row.kind !== 'evidence') continue
+        if (row.kind === 'assignment_model' && parsed) modelProofByKey.set(row.id, parsed)
+        else if (row.kind === 'watchdog_anomaly' && parsed) { const tid = typeof parsed.ticketId === 'string' ? parsed.ticketId : row.id.split(':')[0] ?? ''; if (tid && ticketIds.has(tid)) watchdogAnomalyTickets.add(tid) }
+        else if (row.kind === 'report_draft' && parsed && typeof parsed.summary === 'string' && parsed.summary.trim()) reportDraftTickets.add(row.id)
+        else if (row.kind === 'delivery_audit' && parsed) deliveryAuditByOutbox.set(row.id, parsed)
+        else if (row.kind === 'local_delivery' && parsed) localDeliveryByTicket.set(row.id, parsed as unknown as LocalDeliveryRecord)
+        else if (row.kind === 'worktree' && parsed) worktreeBaseByTicket.set(row.id, typeof parsed.baseCommit === 'string' ? parsed.baseCommit : null)
+        else if (row.kind === 'forge_result' && parsed) forgeResultByKey.set(row.id, parsed as unknown as ForgeResultSnapshot)
+        else if (row.kind === 'report' && parsed) reportDocById.set(row.id, { accepted: typeof parsed.accepted === 'boolean' ? parsed.accepted : undefined, summary: typeof parsed.summary === 'string' ? parsed.summary : undefined })
+        else if (row.kind === 'evidence') { try { evidenceByReportId.set(row.id, JSON.parse(row.value)) } catch {} }
       }
     }
 
+    const handleCols = hasHandles ? (db.prepare('PRAGMA table_info(sa_worker_handle)').all() as Array<{ name?: string }>) : []
+    const hasUsageCol = handleCols.some(c => c.name === 'usage_json')
     const handles = hasHandles
-      ? (db.prepare('SELECT assignment_id, ticket_id, generation, workspace_dir, usage_json, started_at, ended_at FROM sa_worker_handle').all() as Array<Record<string, unknown>>)
+      ? (db.prepare(`SELECT assignment_id, ticket_id, generation, workspace_dir${hasUsageCol ? ', usage_json' : ''}, started_at, ended_at FROM sa_worker_handle`).all() as Array<Record<string, unknown>>)
       : []
     const tokensByTicket = new Map<string, number>()
     const nonCachedByTicket = new Map<string, number>()
@@ -318,7 +272,7 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
       const hs = Date.parse(String(h.started_at ?? ''))
       const he = Date.parse(String(h.ended_at ?? ''))
       if (!Number.isNaN(hs) && !Number.isNaN(he) && he >= hs) activeDurations.push(he - hs)
-      if (String(ticket.access_mode) === 'write' && ticket.isolate_worktree !== 0 && ticket.isolate_worktree !== false) {
+      if (String(ticket.access_mode) === 'write') {
         const handleWs = String(h.workspace_dir ?? '')
         const ticketWs = String(ticket.workspace_dir ?? '')
         if (handleWs && ticketWs && handleWs === ticketWs && !handleWs.includes('/worktrees/')) {
@@ -327,8 +281,8 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
       }
     }
 
-    const bySurfaceRaw: Record<string, ReturnType<typeof emptyStats>> = {}
-    const bySurfaceModeRaw: Record<string, ReturnType<typeof emptyStats>> = {}
+    const bySurfaceRaw: Record<string, ReturnType<typeof createEmptySurfaceBucket>> = {}
+    const bySurfaceModeRaw: Record<string, ReturnType<typeof createEmptySurfaceBucket>> = {}
     const failureReasons: Record<string, number> = {}
     const durations: number[] = []
     let readonlyDirtyCount = 0
@@ -336,6 +290,9 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
     let cancelledAfterSystemPause = 0
     let totalCompleted = 0
     let totalTerminal = 0
+    let totalVerifiedDeliveries = 0
+    let totalCommittedUnmerged = 0
+    let totalUnconfirmedDeliveries = 0
 
     for (const t of tickets) {
       const tid = String(t.id)
@@ -345,8 +302,8 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
       const waitReason = typeof t.wait_reason === 'string' ? t.wait_reason : ''
       const summary = typeof t.summary === 'string' ? t.summary : ''
       const keySM = `${surface}:${mode}`
-      const sBucket = (bySurfaceRaw[surface] ??= emptyStats())
-      const smBucket = (bySurfaceModeRaw[keySM] ??= emptyStats())
+      const sBucket = (bySurfaceRaw[surface] ??= createEmptySurfaceBucket())
+      const smBucket = (bySurfaceModeRaw[keySM] ??= createEmptySurfaceBucket())
       sBucket.total++
       smBucket.total++
 
@@ -358,9 +315,35 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
         const activeAsgn = typeof t.active_assignment_id === 'string' ? t.active_assignment_id : ''
         const gen = Number(t.active_generation ?? 0)
         const modelRec = activeAsgn ? modelProofByKey.get(`${activeAsgn}:${gen}`) : undefined
-        if (modelRec?.modelProof === 'unconfirmed' || modelRec?.modelUnconfirmed === true) {
+        const unconfirmedModel = isModelRecordUnconfirmed(modelRec)
+        if (unconfirmedModel) {
           sBucket.modelUnconfirmedCompletions++
           smBucket.modelUnconfirmedCompletions++
+        }
+        const repId = typeof t.latest_report_id === 'string' ? t.latest_report_id : null
+        const repDoc = repId ? reportDocById.get(repId) : undefined
+        const repEv = repId ? evidenceByReportId.get(repId) : undefined
+        const forgeDoc = activeAsgn ? forgeResultByKey.get(`${activeAsgn}:${gen}`) : undefined
+        const stage = deriveCompletedDeliveryStage({
+          accessMode: mode,
+          gitDeliveryMode: typeof t.git_delivery_mode === 'string' ? t.git_delivery_mode : 'local_only',
+          isolateWorktree: t.isolate_worktree === 1 || t.isolate_worktree === true,
+          latestReportId: repId,
+          reportAccepted: repDoc?.accepted,
+          reportSummary: repDoc?.summary,
+          ticketSummary: summary,
+          hasWorktree: worktreeBaseByTicket.has(tid),
+          worktreeBaseCommit: worktreeBaseByTicket.get(tid) ?? null,
+          localDelivery: localDeliveryByTicket.get(tid) ?? null,
+          forgeResult: forgeDoc ?? extractForgeResultFromEvidence(repEv),
+          workspaceInspection: extractWorkspaceInspectionFromEvidence(repEv),
+        })
+        if (stage === 'committed_unmerged') {
+          sBucket.committedUnmergedCompletions++; smBucket.committedUnmergedCompletions++; totalCommittedUnmerged++
+        } else if (stage === 'delivery_unconfirmed') {
+          sBucket.unconfirmedDeliveries++; smBucket.unconfirmedDeliveries++; totalUnconfirmedDeliveries++
+        } else if (!unconfirmedModel) {
+          sBucket.verifiedDeliveries++; smBucket.verifiedDeliveries++; totalVerifiedDeliveries++
         }
       } else if (status === 'failed') {
         sBucket.failed++
@@ -392,22 +375,24 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
     }
 
     const bySurface: Record<string, SurfaceStats> = {}
-    for (const [k, v] of Object.entries(bySurfaceRaw)) bySurface[k] = finalizeStats(v)
+    for (const [k, v] of Object.entries(bySurfaceRaw)) bySurface[k] = finalizeSurfaceBucket(v)
     const bySurfaceAndMode: Record<string, SurfaceStats> = {}
-    for (const [k, v] of Object.entries(bySurfaceModeRaw)) bySurfaceAndMode[k] = finalizeStats(v)
+    for (const [k, v] of Object.entries(bySurfaceModeRaw)) bySurfaceAndMode[k] = finalizeSurfaceBucket(v)
 
     let totalAttentions = 0
     let approvalCount = 0
     let deniedOrExpiredCount = 0
     if (hasAttentions) {
       const attCols = db.prepare('PRAGMA table_info(sa_attention)').all() as Array<{ name?: string }>
+      const hasResponseCol = attCols.some(c => c.name === 'response_json')
       const hasDecisionCol = attCols.some(c => c.name === 'decision_json')
-      const attRows = db.prepare(`SELECT ticket_id, kind, status${hasDecisionCol ? ', decision_json' : ''} FROM sa_attention`).all() as Array<Record<string, unknown>>
+      const extraAttCols = `${hasResponseCol ? ', response_json' : ''}${hasDecisionCol ? ', decision_json' : ''}`
+      const attRows = db.prepare(`SELECT ticket_id, kind, status${extraAttCols} FROM sa_attention`).all() as Array<Record<string, unknown>>
       for (const a of attRows) {
         if (!ticketIds.has(String(a.ticket_id))) continue
         totalAttentions++
         if (String(a.kind) === 'approval') approvalCount++
-        if (String(a.status) === 'denied' || String(a.status) === 'expired' || parseDecisionDenied(a.decision_json)) deniedOrExpiredCount++
+        if (isAttentionApprovalDeniedOrExpired(a)) deniedOrExpiredCount++
       }
     }
 
@@ -421,7 +406,7 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
     const avgTokensPerTicket = tickets.length ? Math.round(totalTokens / tickets.length) : 0
     const avgDurationMs = durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : null
     const avgActiveDurationMs = activeDurations.length ? Math.round(activeDurations.reduce((a, b) => a + b, 0) / activeDurations.length) : null
-    const p95DurationMs = percentile(durations, 0.95)
+    const p95DurationMs = computePercentile(durations, 0.95)
     const maxDurationMs = durations.length ? Math.max(...durations) : null
 
     let pendingCount = 0
@@ -440,8 +425,8 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
         const tid = typeof o.ticket_id === 'string' ? o.ticket_id : null
         if (!options.includeCanary && tid && canaryOutboxRefs.has(tid)) continue
         const status = String(o.status)
-        if (status === 'pending') globalStalePendingCount++
         if (surfaceFilter && hasChannelSrc && String(o.channel_source ?? '') !== `local:${surfaceFilter}`) continue
+        if (status === 'pending') globalStalePendingCount++
         const createdMs = Date.parse(String(o.created_at))
         const updatedMs = Date.parse(String(o.updated_at ?? ''))
         const inCreatedWindow = Number.isNaN(sinceMs) || (!Number.isNaN(createdMs) && createdMs >= sinceMs)
@@ -552,7 +537,10 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
       budgetBreaches: budgetBreachTickets.size,
       cancelledAfterSystemPause,
       lostResults,
-      outbox: { pendingCount, globalStalePendingCount, expiredCount, oldestPendingAgeMs, medianFirstReceiptLatencyMs: percentile(receiptLatencies, 0.5), p95FirstReceiptLatencyMs: percentile(receiptLatencies, 0.95) },
+      verifiedDeliveries: totalVerifiedDeliveries,
+      committedUnmergedCompletions: totalCommittedUnmerged,
+      unconfirmedDeliveries: totalUnconfirmedDeliveries,
+      outbox: { pendingCount, globalStalePendingCount, expiredCount, oldestPendingAgeMs, medianFirstReceiptLatencyMs: computePercentile(receiptLatencies, 0.5), p95FirstReceiptLatencyMs: computePercentile(receiptLatencies, 0.95) },
       hygiene: {
         testSessionPollutionCount,
         excludedCanaryTickets: excludedCanaryTickets.size,

@@ -595,7 +595,7 @@ export interface HostWorkerAdapter {
   close?(): Promise<void> | void
 }
 
-export type DeliveryStage = 'working' | 'verified' | 'pending_delivery' | 'committed_unmerged' | 'delivered' | 'needs_reconcile' | 'aborted'
+export type DeliveryStage = 'working' | 'verified' | 'pending_delivery' | 'committed_unmerged' | 'delivery_unconfirmed' | 'delivered' | 'needs_reconcile' | 'aborted'
 
 export function parseOptionalReasoningEffort(value: unknown, field = 'reasoningEffort'): ReasoningEffort | undefined {
   if (value === undefined || value === null) return undefined

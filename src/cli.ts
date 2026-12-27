@@ -1,5 +1,5 @@
 /** @author Pjh */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
@@ -127,6 +127,7 @@ const VALUE_FLAGS = new Set([
   '--timeout-ms',
   '--agy-hooks',
   '--codex-hooks',
+  '--canary-surface',
   '--workspace',
   '--surface',
   '--offset',
@@ -1104,23 +1105,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     const paths = resolvePaths({ homeDir: homeOverride })
     const conn = loadDaemonConnection(homeOverride)
     if (!conn) throw new Error('Coordinator 守护进程未在线，无法执行 canary')
-    const surfaceRaw = parsed.flags.get('--surface')
-    const surface: PoolKey = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : 'agy-cli'
-    const timeoutRaw = parsed.flags.get('--timeout-ms')
-    const timeoutMs = timeoutRaw ? parseIntFlag(timeoutRaw, '--timeout-ms', { min: 1_000, max: 600_000 }) : 90_000
-    const res = await runCanarySuite({
-      homeDir: paths.homeDir,
-      surface,
-      timeoutMs,
-      verifyRealExecution: true,
-      drainOutbox: args => drainCanaryOutboxViaInbox(conn, args),
-      caller: {
-        callTool: (toolName, args, s, sid, ws) =>
-          callRouterMcpTool(conn, toolName, args, s, sid, ws) as Promise<Record<string, unknown>>,
-      },
-    })
-    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`)
-    if (!res.ok) process.exitCode = 1
+    const raw = parsed.flags.get('--surface')?.trim()
+    const targets: PoolKey[] = raw === 'all' ? ['agy-cli', 'codex-cli'] : [raw ? parsePoolKey(raw, 'surface') : 'agy-cli']
+    const tRaw = parsed.flags.get('--timeout-ms')
+    const timeoutMs = tRaw ? parseIntFlag(tRaw, '--timeout-ms', { min: 1_000, max: 600_000 }) : 90_000
+    const results = []
+    for (const s of targets) results.push(await runCanarySuite({ homeDir: paths.homeDir, surface: s, timeoutMs, verifyRealExecution: true, drainOutbox: args => drainCanaryOutboxViaInbox(conn, args), caller: { callTool: (n, a, sv, sid, ws) => callRouterMcpTool(conn, n, a, sv, sid, ws) as Promise<Record<string, unknown>> } }))
+    const out = targets.length === 1 ? results[0]! : { ok: results.every(r => r.ok), results }
+    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`)
+    if (!out.ok) process.exitCode = 1
     return
   }
 
@@ -1174,17 +1167,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
               if (!conn) return { ok: false, error: '金丝雀阶段守护进程不可达' }
               const canaryTimeoutRaw = parsed.flags.get('--timeout-ms')
               const canaryTimeoutMs = canaryTimeoutRaw ? parseIntFlag(canaryTimeoutRaw, '--timeout-ms', { min: 1_000, max: 600_000 }) : 180_000
-              const c = await runCanarySuite({
-                homeDir: paths.homeDir,
-                timeoutMs: canaryTimeoutMs,
-                verifyRealExecution: true,
-                drainOutbox: args => drainCanaryOutboxViaInbox(conn, args),
-                caller: {
-                  callTool: (toolName, args, s, sid, ws) =>
-                    callRouterMcpTool(conn, toolName, args, s, sid, ws) as Promise<Record<string, unknown>>,
-                },
-              })
-              return { ok: c.ok, ...(c.ok ? {} : { error: c.checks.filter(x => !x.ok).map(x => x.error ?? x.id).join('；') }) }
+              const cRaw = parsed.flags.get('--canary-surface')?.trim()
+              const avail: PoolKey[] = (['agy', 'codex'] as const).flatMap((b, i) => spawnSync('which', [b], { stdio: 'ignore' }).status === 0 ? [i === 0 ? 'agy-cli' : 'codex-cli'] : [])
+              const canaryTargets: PoolKey[] = cRaw === 'all' ? ['agy-cli', 'codex-cli'] : cRaw ? [parsePoolKey(cRaw, 'canary-surface')] : (avail.length ? avail : ['agy-cli'])
+              const failures: string[] = []
+              for (const s of canaryTargets) {
+                const c = await runCanarySuite({ homeDir: paths.homeDir, surface: s, timeoutMs: canaryTimeoutMs, verifyRealExecution: true, drainOutbox: args => drainCanaryOutboxViaInbox(conn, args), caller: { callTool: (n, a, sv, sid, ws) => callRouterMcpTool(conn, n, a, sv, sid, ws) as Promise<Record<string, unknown>> } })
+                if (!c.ok) failures.push(`[${s}] ${c.checks.filter(x => !x.ok).map(x => x.error ?? x.id).join('；')}`)
+              }
+              return { ok: failures.length === 0, ...(failures.length ? { error: failures.join(' | ') } : {}) }
             },
           }
         : {}),
@@ -2408,7 +2399,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       const id = String(t.id ?? '')
       const status = String(t.status ?? '')
       const stage = typeof t.deliveryStage === 'string'
-        && (t.deliveryStage === 'pending_delivery' || t.deliveryStage === 'needs_reconcile' || t.deliveryStage === 'committed_unmerged')
+        && (t.deliveryStage === 'pending_delivery' || t.deliveryStage === 'needs_reconcile' || t.deliveryStage === 'committed_unmerged' || t.deliveryStage === 'delivery_unconfirmed')
         ? `/${t.deliveryStage}`
         : ''
       const ws = String(t.workspace ?? '')

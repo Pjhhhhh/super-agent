@@ -2,6 +2,7 @@ export interface ReportAttentionRow {
   readonly ticket_id?: unknown
   readonly kind?: unknown
   readonly status?: unknown
+  readonly response_json?: unknown
   readonly decision_json?: unknown
 }
 
@@ -68,6 +69,94 @@ export function parseDecisionDenied(decisionJson: unknown): boolean {
   } catch {
     return false
   }
+}
+
+export function isAttentionApprovalDeniedOrExpired(row: ReportAttentionRow): boolean {
+  if (String(row.kind) !== 'approval') return false
+  const status = String(row.status ?? '')
+  if (status === 'expired' || status === 'denied') return true
+  if (status !== 'resolved') return false
+  return parseDecisionDenied(row.response_json ?? row.decision_json)
+}
+
+export function isModelRecordUnconfirmed(modelRec: Record<string, unknown> | undefined): boolean {
+  return modelRec?.modelProof === 'unconfirmed'
+    || modelRec?.modelProof === 'mismatch'
+    || modelRec?.modelUnconfirmed === true
+    || modelRec?.modelMismatch === true
+}
+
+export interface RawSurfaceBucket {
+  total: number
+  completed: number
+  failed: number
+  cancelled: number
+  paused: number
+  active: number
+  modelUnconfirmedCompletions: number
+  verifiedDeliveries: number
+  committedUnmergedCompletions: number
+  unconfirmedDeliveries: number
+}
+
+export function createEmptySurfaceBucket(): RawSurfaceBucket {
+  return {
+    total: 0,
+    completed: 0,
+    failed: 0,
+    cancelled: 0,
+    paused: 0,
+    active: 0,
+    modelUnconfirmedCompletions: 0,
+    verifiedDeliveries: 0,
+    committedUnmergedCompletions: 0,
+    unconfirmedDeliveries: 0,
+  }
+}
+
+export function finalizeSurfaceBucket(raw: RawSurfaceBucket) {
+  const terminal = raw.completed + raw.failed + raw.cancelled
+  return {
+    ...raw,
+    completionRate: terminal > 0 ? Number((raw.completed / terminal).toFixed(4)) : null,
+    verifiedDeliveryRate: terminal > 0 ? Number((raw.verifiedDeliveries / terminal).toFixed(4)) : null,
+  }
+}
+
+export function isTempTestWorkspace(workspaceDir: string): boolean {
+  const norm = workspaceDir.replaceAll('\\', '/')
+  return norm === '/tmp'
+    || norm === '/private/tmp'
+    || norm.startsWith('/tmp/')
+    || norm.startsWith('/private/tmp/')
+    || norm.startsWith('/var/folders/')
+    || norm.startsWith('/private/var/folders/')
+    || norm.includes('/.codex/tmp/')
+    || norm.includes('/.gemini/tmp/')
+}
+
+export function parseReportDurationMs(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase()
+  if (!trimmed || trimmed === 'all') return null
+  const match = /^(\d+)(ms|s|m|h|d|w)$/.exec(trimmed)
+  if (!match) return null
+  const n = Number(match[1])
+  if (!Number.isFinite(n) || n < 0) return null
+  const unit = match[2]!
+  const factor = unit === 'ms' ? 1
+    : unit === 's' ? 1_000
+      : unit === 'm' ? 60_000
+        : unit === 'h' ? 3_600_000
+          : unit === 'd' ? 86_400_000
+            : 604_800_000
+  return Math.trunc(n * factor)
+}
+
+export function computePercentile(values: readonly number[], p: number): number | null {
+  if (!values.length) return null
+  const sorted = [...values].sort((a, b) => a - b)
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))
+  return sorted[idx]!
 }
 
 export function isLostReadOnlyResult(input: {

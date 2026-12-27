@@ -887,11 +887,15 @@ export class Store implements Repositories {
   updateTicketIndex(row: TicketIndexRow): void {
     this.db.prepare(`
       UPDATE sa_ticket_index SET
+        pool_key=?, repo_common_dir=?, isolate_worktree=?,
         access_mode=?, status=?, requirements_version=?, active_assignment_id=?, active_generation=?,
         launch_attempt_id=?, gate_retries=?, stop_target=?, wait_reason=?, summary=?,
         latest_report_id=?, checkpoint_at=?, updated_at=?
       WHERE id=?
     `).run(
+      row.poolKey,
+      row.repoCommonDir,
+      row.isolateWorktree ? 1 : 0,
       row.accessMode,
       row.status,
       row.requirementsVersion,
@@ -1031,6 +1035,7 @@ export class Store implements Repositories {
         title=COALESCE(excluded.title, sa_router_session.title),
         baseline_usage_json=COALESCE(sa_router_session.baseline_usage_json, excluded.baseline_usage_json),
         usage_json=COALESCE(excluded.usage_json, sa_router_session.usage_json),
+        archived_at=NULL,
         updated_at=excluded.updated_at
     `).run(
       row.surface,
