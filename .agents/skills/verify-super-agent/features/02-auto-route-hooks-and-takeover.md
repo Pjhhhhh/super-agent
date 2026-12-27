@@ -4,7 +4,7 @@
 - Dual-host hook entrypoint (`bin/auto-route-hook.mjs`) for AGY (`PreInvocation`, `PreToolUse`) and Codex (`UserPromptSubmit`, `PreToolUse`).
 - Passthrough mode returning `{}` immediately with exit code `0` for both hosts.
 - AGY host version compatibility fallback when `SA_AGY_VERSION_OVERRIDE` reports an unsupported version (e.g. `1.8.0`): outputs `{}` and writes `host compatibility fallback` to `stderr`.
-- Write-tool `PreToolUse` interception when `auto-route` is enabled.
+- Write-tool `PreToolUse` interception when `auto-route` is enabled (must return AGY `deny` / Codex `block`, paired with passthrough `blocked: false`).
 - Offline fail-open behavior when the referenced `--home` has no running daemon (`exitCode === 0`, stdout `{}`).
 
 ## How to get to it (user POV)

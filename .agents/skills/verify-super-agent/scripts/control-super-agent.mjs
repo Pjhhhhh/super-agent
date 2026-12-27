@@ -445,6 +445,7 @@ function cmdSeatbeltProbe(parsed) {
   const worktreeDir = join(probeDir, 'worktree')
   const outsideFile = join(probeDir, 'outside-deny.txt')
   const insideFile = join(worktreeDir, 'inside-allow.txt')
+  const readonlyInsideFile = join(worktreeDir, 'readonly-deny.txt')
   mkdirSync(worktreeDir, { recursive: true })
   const tokenPath = join(state.homeDir, 'auth.token')
   const script = `
@@ -479,11 +480,24 @@ function cmdSeatbeltProbe(parsed) {
       args: [${JSON.stringify(tokenPath)}],
       timeoutMs: 10000,
     });
+    const readOnlyProfile = buildSeatbeltProfile({
+      accessMode: 'live_read',
+      workspaceDir: ${JSON.stringify(worktreeDir)},
+      superAgentHome: ${JSON.stringify(state.homeDir)},
+      authTokenPath: ${JSON.stringify(tokenPath)},
+    });
+    const readonlyInsideWrite = await execWithSeatbelt({
+      profile: readOnlyProfile,
+      command: '/bin/sh',
+      args: ['-c', 'echo denied > ' + ${JSON.stringify(readonlyInsideFile)}],
+      timeoutMs: 10000,
+    });
     console.log(JSON.stringify({
       pty: { code: ptyRes.code, stdout: ptyRes.stdout.trim(), stderr: ptyRes.stderr.trim() },
       insideWrite: { code: insideWrite.code, stderr: insideWrite.stderr.trim() },
       outsideWrite: { code: outsideWrite.code, stderr: outsideWrite.stderr.trim() },
       tokenRead: { code: tokenRead.code, stderr: tokenRead.stderr.trim() },
+      readonlyInsideWrite: { code: readonlyInsideWrite.code, stderr: readonlyInsideWrite.stderr.trim() },
     }));
   `
   const res = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
@@ -503,6 +517,8 @@ function cmdSeatbeltProbe(parsed) {
     && probe.outsideWrite.code !== 0
     && !existsSync(outsideFile)
     && probe.tokenRead.code !== 0
+    && probe.readonlyInsideWrite.code !== 0
+    && !existsSync(readonlyInsideFile)
   process.stdout.write(`${JSON.stringify({ ok, probe }, null, 2)}\n`)
   if (!ok) process.exitCode = 1
 }

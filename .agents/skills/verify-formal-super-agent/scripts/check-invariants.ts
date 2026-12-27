@@ -7,8 +7,10 @@ import { join, resolve } from 'node:path'
 import { inspectTranscriptExecutionHealth } from '../../../../src/adapters/codex-transcript.ts'
 import { scanAssignmentProcessTreeAsync } from '../../../../src/adapters/process-group.ts'
 import { buildSeatbeltProfile } from '../../../../src/adapters/seatbelt.ts'
+import { runCanarySuite } from '../../../../src/canary.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostWorkerAdapter } from '../../../../src/contracts.ts'
 import { CoordinatorControlPlane } from '../../../../src/control-plane-ops.ts'
+import { buildLocalDeliveryRecord, deriveCompletedDeliveryStage } from '../../../../src/delivery-truth.ts'
 import { Domain } from '../../../../src/domain.ts'
 import { isAttentionDeferredForChannel } from '../../../../src/event-attention-gate.ts'
 import { checkAdminIsolationBlock } from '../../../../src/hooks/admin-isolation.ts'
@@ -34,6 +36,7 @@ import {
 } from '../../../../src/resident-router.ts'
 import { getTicketMeta } from '../../../../src/subtasks.ts'
 import { formatReceiptBody } from '../../../../src/receipt-format.ts'
+import { generateLedgerReport } from '../../../../src/report.ts'
 import { classifyFailureReason, computeNonCachedTokens, isLostReadOnlyResult } from '../../../../src/report-metrics.ts'
 import { detectWatchdogAnomaly, inspectTranscriptForAnomalies } from '../../../../src/watchdog-anomaly.ts'
 import { createWatchdogSemanticDiagnoseHook } from '../../../../src/watchdog-semantic.ts'
@@ -1342,6 +1345,80 @@ async function checkDeliveryStageDraftWatchdogAndReceiptIntegrityInvariant(): Pr
     const { readdirSync } = await import('node:fs')
     const missing = readdirSync(join(repoRoot, 'verification')).filter(f => f.endsWith('.test.ts') && !e2eSrc.includes(`./${f}`))
     if (missing.length > 0) throw new Error(`Invariant 11e violated: e2e.ts missing ${missing.join(', ')}`)
+    cases += 1
+
+    const zeroLocal = buildLocalDeliveryRecord({ fastForwardedLocal: false, branchName: 'feat/z', baseCommit: 'aaa', wtCommit: 'aaa', at: new Date(nowMs).toISOString() })
+    if (zeroLocal.merged !== false || zeroLocal.noNewCommit !== true) throw new Error('Invariant 11f violated: zero-commit local_delivery double negation')
+    if (deriveCompletedDeliveryStage({ accessMode: 'write', gitDeliveryMode: 'local_only', isolateWorktree: true, latestReportId: 'r1', hasWorktree: true, worktreeBaseCommit: 'aaa', localDelivery: zeroLocal }) !== 'delivery_unconfirmed') {
+      throw new Error('Invariant 11f violated: zero-commit local_delivery reported delivered')
+    }
+    if (deriveCompletedDeliveryStage({ accessMode: 'write', gitDeliveryMode: 'local_only', isolateWorktree: true, latestReportId: 'r1', reportSummary: '独立工作树未产生新提交', hasWorktree: false }) !== 'delivery_unconfirmed') {
+      throw new Error('Invariant 11f violated: historical zero-commit reported delivered')
+    }
+    if (deriveCompletedDeliveryStage({ accessMode: 'write', gitDeliveryMode: 'local_only', isolateWorktree: true, latestReportId: 'r1', reportSummary: '已快进合入主工作区分支 main (9aaa36f)', hasWorktree: false }) !== 'delivered') {
+      throw new Error('Invariant 11f violated: historical merged commit misclassified')
+    }
+    cases += 4
+
+    const sqlRepo = join(dir, 'sql-repo')
+    mkdirSync(sqlRepo, { recursive: true })
+    execFileSync('git', ['-C', sqlRepo, 'init', '-b', 'main'], { stdio: 'pipe' })
+    writeFileSync(join(sqlRepo, 'README.md'), 'clean\n', 'utf8')
+    execFileSync('git', ['-C', sqlRepo, 'add', 'README.md'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', sqlRepo, '-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'commit', '-m', 'init'], { stdio: 'pipe' })
+    const [tSql] = domain.submit({ opId: 'i11-sql', workspace: sqlRepo, channel: { surface: 'agy-cli', clientSessionId: 'sql1' }, message: 'sql', tasks: [{ title: 'sql', instructions: 'i', mode: 'write', role: 'worker', isolateWorktree: false }] })
+    const idx0 = domain.store.getTicketIndex(tSql!.id)!
+    domain.store.updateTicketIndex({ ...idx0, poolKey: 'codex-cli', repoCommonDir: '/tmp/common', isolateWorktree: true })
+    const idx1 = domain.store.getTicketIndex(tSql!.id)!
+    if (idx1.poolKey !== 'codex-cli' || idx1.repoCommonDir !== '/tmp/common' || idx1.isolateWorktree !== true) {
+      throw new Error('Invariant 11g violated: Store.updateTicketIndex dropped poolKey/repoCommonDir/isolateWorktree')
+    }
+    domain.store.updateTicketIndex({ ...idx1, poolKey: 'agy-cli', repoCommonDir: idx0.repoCommonDir, isolateWorktree: false })
+    const oldIso = '2026-12-01T00:00:00.000Z'
+    domain.store.upsertRouterSession({ surface: 'agy-cli', clientSessionId: 'i11-stale', workspaceDir: repo, status: 'idle', transcriptPath: null, title: 's', baselineUsage: null, tokenUsage: null, createdAt: oldIso, updatedAt: oldIso })
+    domain.store.archiveStaleRouterSessions(1)
+    domain.store.upsertRouterSession({ surface: 'agy-cli', clientSessionId: 'i11-stale', workspaceDir: repo, status: 'active', transcriptPath: null, title: 's', baselineUsage: null, tokenUsage: null, createdAt: oldIso, updatedAt: new Date(nowMs).toISOString() })
+    if (!domain.store.listRouterSessions().some(s => s.clientSessionId === 'i11-stale')) {
+      throw new Error('Invariant 11g violated: Store.upsertRouterSession failed to clear archived_at')
+    }
+    await domain.dispatchLaunches({ 'agy-cli': cleanA })
+    const sh = domain.store.getWorkerHandle(domain.get(tSql!.id)!.assignmentId!)!
+    const aDeny = domain.raiseAttention({ id: tSql!.id, assignmentId: sh.assignmentId, generation: sh.generation, kind: 'approval', prompt: 'deny?', options: ['ok', 'no'] })
+    domain.resolveAttention({ opId: 'i11-deny', attentionId: aDeny.id, allow: false })
+    const aQ = domain.raiseAttention({ id: tSql!.id, assignmentId: sh.assignmentId, generation: sh.generation, kind: 'question', prompt: 'q?', options: ['no'] })
+    domain.resolveAttention({ opId: 'i11-q', attentionId: aQ.id, allow: false, reply: '忽略' })
+    const aW = domain.raiseAttention({ id: tSql!.id, assignmentId: sh.assignmentId, generation: sh.generation, kind: 'approval', prompt: 'w?', options: ['ok', 'no'] })
+    domain.store.saveAttention({ ...aW, status: 'withdrawn', response: { allow: false, reply: 'withdrawn' }, resolvedAt: new Date(nowMs).toISOString() })
+    const rep = generateLedgerReport({ dbPath: paths.dbPath, since: 'all' })
+    if (rep.approvals.deniedOrExpiredCount !== 1) {
+      throw new Error(`Invariant 11g violated: report denied=${rep.approvals.deniedOrExpiredCount}`)
+    }
+    const directDb = join(dir, 'direct.sqlite')
+    const directDomain = new Domain({ dbPath: directDb, settings: DEFAULT_HOST_ROUTING_SETTINGS })
+    try {
+      directDomain.submit({ opId: 'i11-direct', workspace: sqlRepo, channel: { surface: 'agy-cli', clientSessionId: 'd1' }, message: 'd', tasks: [{ title: 'd', instructions: 'i', mode: 'write', role: 'worker', isolateWorktree: false }] })
+      await directDomain.dispatchLaunches({ 'agy-cli': cleanA })
+      const directRep = generateLedgerReport({ dbPath: directDb, since: 'all' })
+      if (directRep.mainDirWrites !== 1) {
+        throw new Error(`Invariant 11g violated: direct mainDirWrites=${directRep.mainDirWrites}`)
+      }
+    } finally {
+      directDomain.close()
+    }
+    cases += 4
+
+    const emptyCanaryHome = join(dir, 'empty-canary')
+    mkdirSync(emptyCanaryHome, { recursive: true })
+    const badCanary = await runCanarySuite({
+      homeDir: emptyCanaryHome,
+      surface: 'agy-cli',
+      verifyRealExecution: true,
+      drainOutbox: async () => 0,
+      caller: { callTool: async n => n === 'sa_submit' ? { tickets: [{ id: 'T-1' }] } : n === 'sa_status' ? { tickets: [{ id: 'T-1', status: 'completed' }] } : {} },
+    })
+    if (badCanary.ok || badCanary.checks.find(c => c.id === 'readonly')?.ok !== false || badCanary.checks.find(c => c.id === 'isolated_write')?.ok !== false) {
+      throw new Error('Invariant 11h violated: canary failed open without sqlite DB')
+    }
     cases += 1
   } finally {
     domain.close()

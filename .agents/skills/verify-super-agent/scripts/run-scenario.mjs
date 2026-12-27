@@ -57,17 +57,43 @@ async function withIsolatedDaemon(evidenceDir, label, launchOpts, fn) {
   }
 }
 
+function getRepoBuildMeta() {
+  try {
+    const repoGitSha = execFileSync('git', ['-C', REPO_ROOT, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8', timeout: 5_000 }).trim()
+    const repoDirty = execFileSync('git', ['-C', REPO_ROOT, 'status', '--porcelain'], { encoding: 'utf8', timeout: 5_000 }).trim() !== ''
+    return { repoGitSha, repoDirty }
+  } catch {
+    return { repoGitSha: null, repoDirty: null }
+  }
+}
+
 function saveEvidence(evidenceDir, name, data) {
   mkdirSync(evidenceDir, { recursive: true })
-  writeFileSync(join(evidenceDir, name), `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+  const payload = (data && typeof data === 'object' && !Array.isArray(data))
+    ? { ...getRepoBuildMeta(), ...data }
+    : data
+  writeFileSync(join(evidenceDir, name), `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
 }
 
 async function scenario01(evidenceDir) {
   return withIsolatedDaemon(evidenceDir, '01', ['--policy', 'passthrough'], async (_state, stateFile) => {
     const doctor = runControl(['doctor', '--state-file', stateFile])
     const onRes = runControl(['cli', '--state-file', stateFile, '--', 'on'])
-    const policyRes = runControl(['cli', '--state-file', stateFile, '--', 'policy', 'status'])
+    const policyOn = runControl(['cli', '--state-file', stateFile, '--', 'policy', 'status'])
     const offRes = runControl(['cli', '--state-file', stateFile, '--', 'off'])
+    const policyOff = runControl(['cli', '--state-file', stateFile, '--', 'policy', 'status'])
+    const extractPolicyMode = res => {
+      try {
+        const inner = typeof res.json?.stdout === 'string' ? JSON.parse(res.json.stdout) : (res.json?.json ?? res.json)
+        return inner?.policy?.defaultMode ?? inner?.defaultMode ?? null
+      } catch {
+        return null
+      }
+    }
+    const modeAfterOn = extractPolicyMode(policyOn)
+    const modeAfterOff = extractPolicyMode(policyOff)
+    const hookSkew = doctor.json?.doctor?.hooks?.hookTargetSkew === true
+    const settingsIssues = doctor.json?.doctor?.settingsHealth?.issues ?? []
 
     const guardDir = mkdtempSync(join(tmpdir(), 'sa-port-guard-'))
     let forbiddenBlocked = false
@@ -90,14 +116,24 @@ async function scenario01(evidenceDir) {
 
     const ok = doctor.status === 0
       && doctor.json?.doctor?.daemon?.online === true
+      && !hookSkew
+      && (!Array.isArray(settingsIssues) || settingsIssues.length === 0)
       && onRes.status === 0
-      && policyRes.status === 0
+      && policyOn.status === 0
+      && modeAfterOn === 'auto-route'
       && offRes.status === 0
+      && policyOff.status === 0
+      && modeAfterOff === 'passthrough'
       && forbiddenBlocked
     const result = {
       id: '01-daemon-cli-and-doctor',
       ok,
       daemonOnline: doctor.json?.doctor?.daemon?.online ?? false,
+      daemonBuildSha: doctor.json?.doctor?.daemon?.buildInfo?.gitSha ?? null,
+      modeAfterOn,
+      modeAfterOff,
+      hookSkew,
+      settingsIssues,
       forbiddenBlocked,
       forbiddenMsg,
       hooksDiag: doctor.json?.doctor?.hooks ?? null,
@@ -160,8 +196,10 @@ async function scenario02(evidenceDir) {
       && codexPass.json?.exitCode === 0 && codexPass.json?.stdout?.trim() === '{}'
       && agyVersionFallback.json?.exitCode === 0 && agyVersionFallback.json?.stdout?.trim() === '{}'
       && /host compatibility fallback/.test(agyVersionFallback.json?.stderr ?? '')
-      && agyPreTool.json?.exitCode === 0 && agyPreDecision.parsed !== null
-      && codexPreTool.json?.exitCode === 0 && codexPreDecision.parsed !== null
+      && agyPreTool.json?.exitCode === 0 && agyPreDecision.blocked === true
+      && codexPreTool.json?.exitCode === 0 && codexPreDecision.blocked === true
+      && !parseHookDecision(agyPass.json?.stdout).blocked
+      && !parseHookDecision(codexPass.json?.stdout).blocked
       && readmeUnchanged
       && offlineHook?.json?.exitCode === 0 && offlineHook?.json?.stdout?.trim() === '{}'
     const result = {
@@ -307,9 +345,9 @@ function inspectTranscript(transcriptPath) {
 }
 
 function queryDbJson(dbPath, sql) {
-  const res = spawnSync('sqlite3', ['-json', dbPath, sql], { encoding: 'utf8', timeout: 5_000 })
-  if (res.status !== 0) return []
-  try { return JSON.parse((res.stdout ?? '').trim() || '[]') } catch { return [] }
+  const res = spawnSync('sqlite3', ['-json', dbPath, `.timeout 5000`, sql], { encoding: 'utf8', timeout: 7_000 })
+  if (res.status !== 0) throw new Error(`queryDbJson 失败 (${res.status}): ${res.stderr || res.stdout}`)
+  return JSON.parse((res.stdout ?? '').trim() || '[]')
 }
 
 async function runLiveSurfacePair(state, stateFile, surface) {
@@ -494,7 +532,7 @@ async function scenario05(evidenceDir) {
         surface: 'agy-cli',
         clientSessionId: session,
         message: '预算护栏与面板实测',
-        tasks: [{ title: '预算护栏样本', instructions: 'keep running', mode: 'live_read', role: 'worker', budgetTokens: 1000 }],
+        tasks: [{ title: '预算护栏样本', instructions: 'keep running', mode: 'live_read', role: 'worker', budgetTokens: 50000 }],
       }),
     ], { timeoutMs: 25_000 })
     const tid = submitRes.json?.structuredContent?.tickets?.[0]?.id ?? null
@@ -509,34 +547,95 @@ async function scenario05(evidenceDir) {
     const authToken = readFileSync(join(state.homeDir, 'auth.token'), 'utf8').trim()
     let budgetBreached = false
     if (tid && handle) {
-      await fetch(`http://127.0.0.1:${state.port}/mcp/worker`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({}),
-      }).catch(() => {})
-      runControl(['cli', '--state-file', stateFile, '--', 'pause', tid], { timeoutMs: 15_000 })
+      const tokenDir = join(state.homeDir, 'worker-tokens')
+      const findWorkerToken = () => {
+        if (!existsSync(tokenDir)) return ''
+        for (const f of readdirSync(tokenDir)) {
+          if (f === `${handle.assignment_id}-g${handle.generation}.token` || f.endsWith(`-${handle.assignment_id}-g${handle.generation}.token`)) {
+            return readFileSync(join(tokenDir, f), 'utf8').trim()
+          }
+        }
+        return ''
+      }
+      const tokDeadline = Date.now() + 8_000
+      let workerToken = findWorkerToken()
+      while (!workerToken && Date.now() < tokDeadline) {
+        await new Promise(r => setTimeout(r, 150))
+        workerToken = findWorkerToken()
+      }
+      const sendProgress = async (id, inputTokens, cachedInputTokens, outputTokens) => {
+        const res = await fetch(`http://127.0.0.1:${state.port}/mcp/worker`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${workerToken}` },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method: 'tools/call',
+            params: {
+              name: 'sa_worker_progress',
+              arguments: { checkpoint: `usage-${id}`, tokenUsage: { inputTokens, cachedInputTokens, outputTokens, totalTokens: inputTokens + outputTokens } },
+            },
+          }),
+        })
+        return { status: res.status, json: await res.json().catch(() => null) }
+      }
+      const getStatus = () => {
+        const st = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_status', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id: tid })], { timeoutMs: 15_000 })
+        return st.json?.structuredContent?.tickets?.[0] ?? null
+      }
+      const belowRes = workerToken ? await sendProgress(1, 200000, 190000, 1000) : { status: 0, json: null }
+      const stAfterBelow = getStatus()
+      const noFalseTrip = belowRes.status === 200 && stAfterBelow?.status === 'running'
+      const overRes = workerToken ? await sendProgress(2, 250000, 190000, 2000) : { status: 0, json: null }
+      let stAfterOver = null
+      const pauseDeadline = Date.now() + 10_000
+      while (Date.now() < pauseDeadline) {
+        stAfterOver = getStatus()
+        if (stAfterOver?.status === 'paused' || stAfterOver?.status === 'pause_requested') break
+        await new Promise(r => setTimeout(r, 200))
+      }
       const panelHtml = join(evidenceDir, 'panel-snapshot.html')
       const panel = runControl(['panel', '--state-file', stateFile, '--out', panelHtml], { timeoutMs: 25_000 })
       const panelTickets = Array.isArray(panel.json?.panelStructured?.tickets) ? panel.json.panelStructured.tickets : []
       const panelHasTicket = panelTickets.some(t => t.id === tid && t.title === '预算护栏样本')
       const watchdog = runControl(['cli', '--state-file', stateFile, '--', 'watchdog', '--once'], { timeoutMs: 20_000 })
-      const report = runControl(['cli', '--state-file', stateFile, '--', 'report', '--since', '24h'], { timeoutMs: 15_000 })
-      const reportObj = report.json?.window ? report.json : (report.json?.json?.window ? report.json.json : (() => { try { return JSON.parse(report.json?.stdout ?? report.stdout) } catch { return null } })())
-      const hasTicketInReport = Number(reportObj?.window?.totalTickets ?? 0) >= 1
-      const hasNonCachedField = typeof reportObj?.usage?.nonCachedTokens === 'number'
-      budgetBreached = Boolean(authToken && panelHasTicket && hasTicketInReport && hasNonCachedField)
+      const reportBeforeCancel = runControl(['cli', '--state-file', stateFile, '--', 'report', '--since', '24h'], { timeoutMs: 15_000 })
+      const parseReport = res => res.json?.window ? res.json : (res.json?.json?.window ? res.json.json : (() => { try { return JSON.parse(res.json?.stdout ?? res.stdout) } catch { return null } })())
+      const repBefore = parseReport(reportBeforeCancel)
+      const hasTicketInReport = Number(repBefore?.window?.totalTickets ?? 0) >= 1
+      const nonCached = Number(repBefore?.usage?.nonCachedTokens ?? 0)
+      const breachCount = Number(repBefore?.budgetBreaches ?? 0)
+      const autoPausedReason = String(stAfterOver?.waitReason ?? '')
       runControl(['cli', '--state-file', stateFile, '--', 'cancel', tid], { timeoutMs: 15_000 })
-      const ok = panel.status === 0 && panel.json?.ok === true && watchdog.status === 0 && report.status === 0 && budgetBreached
+      const reportAfterCancel = runControl(['cli', '--state-file', stateFile, '--', 'report', '--since', '24h'], { timeoutMs: 15_000 })
+      const repAfter = parseReport(reportAfterCancel)
+      const cancelledAfterPause = Number(repAfter?.cancelledAfterSystemPause ?? 0)
+      budgetBreached = Boolean(
+        authToken && workerToken && noFalseTrip
+        && overRes.status === 200
+        && (stAfterOver?.status === 'paused' || stAfterOver?.status === 'pause_requested')
+        && autoPausedReason.includes('预算熔断')
+        && panelHasTicket && hasTicketInReport
+        && breachCount >= 1 && nonCached >= 50000
+        && cancelledAfterPause >= 1,
+      )
+      const ok = panel.status === 0 && panel.json?.ok === true && watchdog.status === 0 && reportBeforeCancel.status === 0 && reportAfterCancel.status === 0 && budgetBreached
       const result = {
         id: '05-panel-outbox-and-budget-guardrails',
         status: ok ? 'PASS' : 'FAIL',
         ok,
+        noFalseTrip,
+        stAfterBelowStatus: stAfterBelow?.status ?? null,
+        stAfterOverStatus: stAfterOver?.status ?? null,
+        autoPausedReason,
+        breachCount,
+        nonCachedTokens: nonCached,
+        cancelledAfterPause,
         panelHasTicket,
         hasTicketInReport,
-        hasNonCachedField,
         panel: panel.json ?? panel.stderr,
         watchdogOk: watchdog.status === 0,
-        reportOk: report.status === 0,
+        reportOk: reportBeforeCancel.status === 0 && reportAfterCancel.status === 0,
       }
       saveEvidence(evidenceDir, '05-panel-outbox-and-budget-guardrails.json', result)
       return result
@@ -667,7 +766,9 @@ async function scenario07(evidenceDir, liveHosts, settingsFile) {
         }
         await new Promise(r => setTimeout(r, 2_000))
       }
-      bothFilesExist = existsSync(join(state.repoDir, 'CONCURRENT_A.md')) && existsSync(join(state.repoDir, 'CONCURRENT_B.md'))
+      const fileAContent = existsSync(join(state.repoDir, 'CONCURRENT_A.md')) ? readFileSync(join(state.repoDir, 'CONCURRENT_A.md'), 'utf8').trim() : ''
+      const fileBContent = existsSync(join(state.repoDir, 'CONCURRENT_B.md')) ? readFileSync(join(state.repoDir, 'CONCURRENT_B.md'), 'utf8').trim() : ''
+      bothFilesExist = fileAContent === 'A-ok' && fileBContent === 'B-ok'
       finalCommitCount = Number(execFileSync('git', ['-C', state.repoDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim())
       mainClean = execFileSync('git', ['-C', state.repoDir, 'status', '--porcelain'], { encoding: 'utf8' }).trim() === ''
       const followHookRes = runControl([
@@ -681,12 +782,18 @@ async function scenario07(evidenceDir, liveHosts, settingsFile) {
         }),
       ], { timeoutMs: 35_000 })
       const dbPath = join(state.homeDir, 'state.sqlite')
+      const distinctWorktrees = new Set(queryDbJson(dbPath, "SELECT DISTINCT workspace_dir FROM sa_worker_handle WHERE workspace_dir LIKE '%/worktrees/%'").map(r => r.workspace_dir))
+      const afterFollowCount = queryDbJson(dbPath, 'SELECT COUNT(*) AS cnt FROM sa_ticket_index')[0]?.cnt ?? 0
       const pendingOutbox = queryDbJson(dbPath, `SELECT id, kind, ticket_id, substr(text, 1, 80) AS preview FROM sa_outbox WHERE status='pending' AND channel_thread='${session}'`)
       const outboxDrainedOk = pendingOutbox.length === 0
-      concurrentLandedOk = tickets.length >= 2 && tickets.every(t => t.status === 'completed') && bothFilesExist && finalCommitCount >= initialCommitCount + 2 && mainClean && outboxDrainedOk
+      concurrentLandedOk = tickets.length === 2 && Number(afterFollowCount) === 2 && distinctWorktrees.size >= 2 && tickets.every(t => t.status === 'completed') && bothFilesExist && finalCommitCount >= initialCommitCount + 2 && mainClean && outboxDrainedOk
       detail = {
         mode: 'live-hosts',
         ticketCount: tickets.length,
+        afterFollowCount: Number(afterFollowCount),
+        distinctWorktreeCount: distinctWorktrees.size,
+        fileAContent,
+        fileBContent,
         statuses: tickets.map(t => ({ id: t.id, status: t.status })),
         hookExitCode: hookRes.json?.exitCode ?? null,
         followHookExitCode: followHookRes.json?.exitCode ?? null,
@@ -1030,9 +1137,13 @@ async function scenario08(evidenceDir) {
         ? readFileSync(join(evidenceDir, 'panel-snapshot-08.html'), 'utf8')
         : ''
       const panelTicketCount = panelRes.json?.panelStructured?.tickets?.length ?? 0
+      const t2After = ticket2Id
+        ? queryDbJson(dbPath, `SELECT surface, client_session_id FROM sa_ticket_index WHERE id='${ticket2Id}' LIMIT 1`)[0] ?? null
+        : null
       const takeoverAndPanelOk = Boolean(
         ticket2Id
         && takeoverRes.status === 0
+        && t2After?.client_session_id === 'cli-takeover-win'
         && panelRes.status === 0
         && panelTicketCount >= 1
         && !/\[\s*T-\d+\s*\|/i.test(panelHtml),
@@ -1294,11 +1405,13 @@ async function scenario09(evidenceDir) {
           getTicketStatus(targetTicketId)?.status === 'running'
           && missingVerReport.json?.error,
         )
-        const verDeadline = Date.now() + 10_000
+        const verDeadline = Date.now() + 25_000
+        let hReqVer = 0
         while (Date.now() < verDeadline) {
           const hRow = queryDbJson(dbPath, `SELECT requirements_version FROM sa_worker_handle WHERE assignment_id='${targetHandle.assignment_id}' AND generation=${targetHandle.generation} LIMIT 1`)[0]
-          if (Number(hRow?.requirements_version) === 2) break
-          await new Promise(r => setTimeout(r, 150))
+          hReqVer = Number(hRow?.requirements_version ?? 0)
+          if (hReqVer === 2) break
+          await new Promise(r => setTimeout(r, 200))
         }
 
         const diagRes = runControl([
@@ -1306,7 +1419,11 @@ async function scenario09(evidenceDir) {
           '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir,
           '--args', JSON.stringify({ id: targetTicketId }),
         ], { timeoutMs: 20_000 })
-        diagnoseOk = diagRes.status === 0 && Boolean(diagRes.json?.structuredContent && Object.keys(diagRes.json.structuredContent).length > 0)
+        diagnoseOk = diagRes.status === 0
+          && Boolean(diagRes.json?.structuredContent && diagRes.json.structuredContent.found !== false && Object.keys(diagRes.json.structuredContent).length > 0)
+        const s09Rep = runControl(['cli', '--state-file', stateFile, '--', 'report', '--since', '24h'], { timeoutMs: 15_000 })
+        const s09RepObj = s09Rep.json?.window ? s09Rep.json : (s09Rep.json?.json?.window ? s09Rep.json.json : (() => { try { return JSON.parse(s09Rep.json?.stdout ?? s09Rep.stdout) } catch { return null } })())
+        attentionLoopOk = attentionLoopOk && Number(s09RepObj?.approvals?.deniedOrExpiredCount ?? 0) >= 1
 
         const memTopic = `s09-policy-${Date.now()}`
         const propRes = runControl([
@@ -1358,7 +1475,7 @@ async function scenario09(evidenceDir) {
           body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'sa_wait', arguments: { surface: 'agy-cli', clientSessionId: session, workspace: state.repoDir, timeoutMs: 8000 } } }),
         }).then(r => r.json()).catch(() => ({}))
         await new Promise(r => setTimeout(r, 150))
-        await callWorkerTool(targetHandle.assignment_id, targetHandle.generation, 'sa_worker_report', {
+        const finalReportRes = await callWorkerTool(targetHandle.assignment_id, targetHandle.generation, 'sa_worker_report', {
           summary: `已完成摘要与首行说明核验 (${targetTicketId})`,
           accepted: true,
           requirementsVersion: 2,
@@ -1416,6 +1533,8 @@ async function scenario09(evidenceDir) {
           confErr: confirmRes.stderr || confirmRes.stdout.slice(0, 120),
           afterCount: recallAfterConfirm.json?.structuredContent?.items?.length ?? -1,
           waitOk,
+          hReqVer,
+          finalReportRes: finalReportRes.json,
           waitPayload,
         }
       }
@@ -1593,8 +1712,13 @@ async function scenario10(evidenceDir) {
         tasks: [{ title: '重构权限模型', instructions: '重构权限', mode: 'live_read', role: 'worker' }],
       })], { timeoutMs: 20_000 })
       const reclaimId = reclaim.json?.structuredContent?.tickets?.[0]?.id ?? null
-      handbackOk = Boolean(hbCall.ok && hbCall.json?.result?.structuredContent?.queuedForEval === true && outboxRow?.text && reclaim.status === 0)
-      hbDetail = { subStatus: subRes.status, subErr: subRes.stderr || '', evt: evtRes.json, hbCall: hbCall.json, hasOutbox: Boolean(outboxRow?.text), reclaimStatus: reclaim.status, reclaimErr: reclaim.stderr || '' }
+      const reclaimDup = runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_submit', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({
+        workspace: state.repoDir, surface: 'agy-cli', clientSessionId: session, eventRef: evtRef, message: '重复认领同事件',
+        tasks: [{ title: '重复认领', instructions: 'dup', mode: 'live_read', role: 'worker' }],
+      })], { timeoutMs: 20_000 })
+      const dupRejected = reclaimDup.status !== 0 || reclaimDup.json?.isError === true || /已处理|已被|重复|already|claimed/i.test(`${reclaimDup.stdout}\n${reclaimDup.stderr}`)
+      handbackOk = Boolean(hbCall.ok && hbCall.json?.result?.structuredContent?.queuedForEval === true && outboxRow?.text && reclaim.status === 0 && reclaimId && dupRejected)
+      hbDetail = { subStatus: subRes.status, subErr: subRes.stderr || '', evt: evtRes.json, hbCall: hbCall.json, hasOutbox: Boolean(outboxRow?.text), reclaimStatus: reclaim.status, reclaimId, dupRejected, reclaimErr: reclaim.stderr || '' }
       runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_control', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id: hbId, action: 'cancel' })], { timeoutMs: 15_000 })
       if (reclaimId) {
         runControl(['mcp', '--state-file', stateFile, '--tool', 'sa_control', '--surface', 'agy-cli', '--session', session, '--workspace', state.repoDir, '--args', JSON.stringify({ id: reclaimId, action: 'cancel' })], { timeoutMs: 15_000 })
@@ -1642,6 +1766,7 @@ const hasSkipped = results.some(r => r.status === 'SKIP' || r.skipped === true)
 const allPassed = results.every(r => r.ok && r.status !== 'FAIL' && r.status !== 'BLOCKED')
 const summary = {
   ranAt: new Date().toISOString(),
+  ...getRepoBuildMeta(),
   scenario,
   liveHosts,
   evidenceDir,
