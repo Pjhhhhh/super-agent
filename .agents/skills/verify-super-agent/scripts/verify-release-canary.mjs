@@ -19,6 +19,7 @@ const evidenceIdx = args.indexOf('--evidence-dir')
 const evidenceDir = evidenceIdx >= 0 && args[evidenceIdx + 1]
   ? resolve(args[evidenceIdx + 1])
   : join(REPO_ROOT, '.gemini', 'tmp', 'verify-evidence')
+const requireReadiness = args.includes('--require-readiness')
 const isolated = explicitHome === null && !args.includes('--production')
 
 function runCli(cliArgs, homeDir) {
@@ -79,9 +80,14 @@ async function runOneSurface(surface) {
     const canaryRes = runCli(['canary', '--surface', surface], activeHome)
     const reportRes = runCli(['report', '--since', since], activeHome)
 
+    const doctorOk = doctorRes.status === 0
+      && doctorRes.json !== null
+      && doctorRes.json.hostCompatibility?.supported === true
+      && doctorRes.json.versionSkew !== true
+      && doctorRes.json.hookTargetSkew !== true
     const technicalOk = canaryRes.status === 0
       && Boolean(canaryRes.json?.ok)
-      && Boolean(doctorRes.json?.hostCompatibility?.supported !== false)
+      && doctorOk
       && reportRes.status === 0
     const readinessGateStatus = reportRes.json?.readinessGate?.status ?? 'unknown'
     const output = {
@@ -93,9 +99,10 @@ async function runOneSurface(surface) {
       doctor: doctorRes.json,
       canary: canaryRes.json,
       report: reportRes.json,
+      doctorOk,
       technicalOk,
       readinessGateStatus,
-      ok: technicalOk,
+      ok: requireReadiness ? (technicalOk && readinessGateStatus === 'pass') : technicalOk,
     }
 
     if (stateFile) {

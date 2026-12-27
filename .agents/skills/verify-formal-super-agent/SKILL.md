@@ -17,11 +17,11 @@ description: "Exhaustive property-based invariant checks for Super Agent's highe
 8. **常驻路由轮换连续性、Codex 自动放行安全与进程排除不变量**：`ResidentRouter` 在达到 `maxSessionTurns` 或 `maxSessionCachedTokens` 阈值轮换会话时，触发轮换的该回合必须重新注入前序滚动摘要、会话内续轮不重复注入、旧会话凭证立即失效且累计 Token 无损归档；`isCodexWriteCommandAutoApproved` 在原始与 `/bin/zsh -lc` / `/bin/sh -c` 包裹 × 工作区内/外矩阵下仅放行安全本地测试/提交，全部拒绝 `rm`、`git push/reset`、网络访问与越界 `cwd`；`scanAssignmentProcessTreeAsync` 永不返回 `process.pid` 或 `excludePids`；`resolvePoolRoleModel` 按复杂度与 `reviewer` 角色精确路由。
 9. **回报准入预检、引用完整性与核销取消重放幂等不变量**：`Domain.prepareVerification(..., { preflightIsolatedWrite: true })` 在旧代次、旧版本、`stopTarget` 或迁移冻结矩阵下绝不触发隔离写工作树 `git commit`，合法零提交在进入 `verifying` 前抛错拦截；`ReferenceReader` 经 `Domain.canReadReference` 放行的引用（含 `router-turn:`、`outbox:pending`、`outbox:<id>`）必可经 `Domain.read` 解析；`isAttentionDeferredForChannel` 与 `isPollutedInternalRouterSessionRow`（对照真实 `buildResidentRouterPrompt`）无语义漂移；`CoordinatorControlPlane.controlOrReconcile` 在 `unknown`/`active` 下 `:cancel-intent` 同 `opId` 重放幂等且保锁，跨动作复用 `opId` 必拒。
 10. **事件退回闭环、Codex 0.180.0 转录健康与 Watchdog 模型证明不变量**：`Domain.handbackTrigger` 拒绝错代次与重复退回，`queuedForEval: true` 时清除 `event_handled` 且支持经 `Domain.submit({ eventRef })` 重新认领；真实脱敏 `verification/fixtures/codex-0.180.0-rollout.jsonl` 下 `inspectTranscriptExecutionHealth` 仅将实际执行记为 `shellExecuted: true`（`additional_tools`-only 为 `false`），`inspectTranscriptForAnomalies` 对 `exit_code: 0` 数组输出零误报且计入 `tools.apply_patch`；`createWatchdogSemanticDiagnoseHook` 在 `modelMismatch: true` 时阻断通知与 `autoStopRecommended`，`reconcileRouterTurnModelStatus` 对缺运行时记录回合强制置 `modelUnconfirmed: true`。
-11. **交付四态、成果草稿保留、Watchdog 死锁防护、回执代码块保真与测试覆盖不变量**：`finishVerification` 在模型证明拒收时对 `agy-cli` 与 `codex-app-server` 均将 `report.summary` 落盘 `report_draft`；`DeliveryStage` 如实区分 `waiting`（无 `parent_join` 为 `working`）、未合入主工作区提交（`committed_unmerged`）与终态中止（`aborted`）；连续 5 次相同进度在 `hasDiagnoseHook: true` 下强制 `autoStop: true`，`needs_reconcile` 存活句柄命中 L2 `autoStopRecommended` 时 `tripAnomalyPause` 生效并入队告警；`formatReceiptBody` 对 fenced code block 字节级无损；`report-metrics.ts` 正确归因中文模型不一致与 `nonCachedTokens`；`verification/e2e.ts` 100% 覆盖全部 `verification/*.test.ts`。
+11. **交付四态、成果草稿保留、Watchdog 死锁防护、回执代码块保真、SQLite 真契约与测试覆盖不变量**：`finishVerification` 在模型证明拒收时对 `agy-cli` 与 `codex-app-server` 均将 `report.summary` 落盘 `report_draft`；`DeliveryStage` 如实区分 `waiting`（无 `parent_join` 为 `working`）、未合入主工作区提交（`committed_unmerged`）、零提交/缺证据（`delivery_unconfirmed`）与终态中止（`aborted`）；`buildLocalDeliveryRecord` 禁止零提交反算 `merged: true`；`Store.updateTicketIndex` 完整写回 `pool_key`/`repo_common_dir`/`isolate_worktree`，`Store.upsertRouterSession` 冲突更新必重置 `archived_at=NULL`；`generateLedgerReport` 真库读取 `response_json`（仅 `kind='approval' && status='resolved'` 计拒绝）且不豁免主目录直写；`runCanarySuite({ verifyRealExecution: true })` 缺库必 Fail-Closed；连续 5 次相同进度在 `hasDiagnoseHook: true` 下强制 `autoStop: true`，`needs_reconcile` 存活句柄命中 L2 `autoStopRecommended` 时 `tripAnomalyPause` 生效并入队告警；`formatReceiptBody` 对 fenced code block 字节级无损；`report-metrics.ts` 正确归因中文模型不一致与 `nonCachedTokens`；`verification/e2e.ts` 100% 覆盖全部 `verification/*.test.ts`。
 
 ## Coverage & Sync Record
 
-- `sync_commit`: `af6fcf5`
+- `sync_commit`: `0f45081`
 - 覆盖文件与被验证符号（在 `scripts/check-invariants.ts` 中直接导入，或经真实公开方法与源码常量断言）：
   - `src/model-proof.ts`：`evaluateAgyRuntimeEvidence`、`evaluateCompletionModelProof`、`reconcileRouterTurnModelStatus`
   - `src/model-router.ts`：`resolvePoolRoleModel`
@@ -43,6 +43,10 @@ description: "Exhaustive property-based invariant checks for Super Agent's highe
   - `src/watchdog.ts`：`Watchdog.isNormalWaitExempt`
   - `src/watchdog-anomaly.ts`：`detectWatchdogAnomaly`、`inspectTranscriptForAnomalies`
   - `src/receipt-format.ts`：`formatReceiptBody`
+  - `src/delivery-truth.ts`：`buildLocalDeliveryRecord`、`deriveCompletedDeliveryStage`
+  - `src/store.ts`：`updateTicketIndex`、`upsertRouterSession`、`archiveStaleRouterSessions`
+  - `src/report.ts`：`generateLedgerReport`
+  - `src/canary.ts`：`runCanarySuite`
   - `src/report-metrics.ts`：`classifyFailureReason`、`computeNonCachedTokens`、`isLostReadOnlyResult`
   - `src/watchdog-semantic.ts`：`createWatchdogSemanticDiagnoseHook`
   - `src/outbox-relay.ts`：`OutboxRelay.consumeForHeartbeat`

@@ -5,6 +5,7 @@
 - PTY allocation proof inside Seatbelt (`pty.openpty()` succeeds, preventing `failed to create PTY: operation not permitted`).
 - Worktree write boundary: writing inside the assigned `workspaceDir` succeeds.
 - Outside write denial: writing outside `workspaceDir` exits non-zero and leaves no file.
+- Read-only write denial: under `accessMode: 'live_read'`, writing inside `workspaceDir` exits non-zero and leaves no file.
 - Secret protection: reading `auth.token` inside the sandbox exits non-zero.
 
 ## How to get to it (user POV)
