@@ -137,6 +137,7 @@ async function waitForReleaseHealth(
   expectedSha: string | null,
   timeoutMs: number,
   portOverride?: number | (() => number | null),
+  rejectedSha?: string | null,
 ): Promise<{ readonly ok: boolean; readonly error?: string }> {
   const deadline = Date.now() + Math.max(100, timeoutMs)
   let lastError = '守护进程健康检查超时'
@@ -150,10 +151,12 @@ async function waitForReleaseHealth(
         if (res.ok) {
           const body = await res.json() as { ok?: unknown; buildInfo?: { gitSha?: string | null } }
           const actualSha = body.buildInfo?.gitSha ?? null
-          if (body.ok === true && (!expectedSha || actualSha === expectedSha)) {
+          if (body.ok === true && (!expectedSha || actualSha === expectedSha) && (!rejectedSha || actualSha !== rejectedSha)) {
             return { ok: true }
           }
-          lastError = `健康检查版本不匹配（期望 ${expectedSha ?? 'any'}，实际 ${actualSha ?? 'null'}）`
+          lastError = rejectedSha && actualSha === rejectedSha
+            ? `回滚后仍运行故障版本 ${actualSha}`
+            : `健康检查版本不匹配（期望 ${expectedSha ?? 'any'}，实际 ${actualSha ?? 'null'}）`
         } else {
           lastError = `健康检查 HTTP ${res.status}`
         }
@@ -314,6 +317,14 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
       prevSha = typeof meta.gitSha === 'string' ? meta.gitSha : null
     } catch {}
     await applyRuntime(previousReleaseDir, prevSha, true)
+    const shouldVerifyRollback = Boolean(options.loadLaunchd || options.restartFn || options.healthPort !== undefined)
+    let rollbackOk = true
+    let rollbackErr = ''
+    if (shouldVerifyRollback) {
+      const rbHealth = await waitForReleaseHealth(options.paths, prevSha, healthTimeoutMs, options.healthPort, shortSha)
+      rollbackOk = rbHealth.ok
+      if (!rbHealth.ok) rollbackErr = `；回滚健康检查失败: ${rbHealth.error ?? '未知错误'}`
+    }
     return {
       ok: false,
       gitSha: shortSha,
@@ -322,12 +333,12 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
       currentLink,
       previousReleaseDir,
       activeReleaseDir: previousReleaseDir,
-      rolledBack: true,
+      rolledBack: rollbackOk,
       backupCreated,
       healthOk: false,
       canaryOk: null,
       hooksSynced,
-      error: reason,
+      error: `${reason}${rollbackErr}`,
     }
   }
 
@@ -387,6 +398,13 @@ export async function rollbackRelease(options: RollbackReleaseOptions): Promise<
     }
   }
   const priorCurrent = readLinkTargetSafe(currentLink)
+  let failedSha: string | null = null
+  if (priorCurrent && existsSync(priorCurrent)) {
+    try {
+      const failedMeta = JSON.parse(readFileSync(join(priorCurrent, '.release-meta.json'), 'utf8')) as { gitSha?: unknown }
+      failedSha = typeof failedMeta.gitSha === 'string' ? failedMeta.gitSha : null
+    } catch {}
+  }
   atomicSwitchSymlink(currentLink, previousReleaseDir)
   if (priorCurrent && priorCurrent !== previousReleaseDir && existsSync(priorCurrent)) {
     atomicSwitchSymlink(previousLink, priorCurrent)
@@ -437,6 +455,7 @@ export async function rollbackRelease(options: RollbackReleaseOptions): Promise<
       targetSha,
       options.healthTimeoutMs ?? 10_000,
       options.healthPort,
+      failedSha,
     )
     if (!health.ok) {
       return {

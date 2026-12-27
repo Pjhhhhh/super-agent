@@ -183,6 +183,10 @@ test('W2-06 统一验收与漏报补收：只读与写任务漏报补收通过�
         1,
       )
 
+      const wHandle = domain.store.getWorkerHandle(wView.assignmentId!)!
+      writeFileSync(join(wHandle.workspaceDir, 'MISSED_FIX.txt'), 'recovered-ok\n', 'utf8')
+      execFileSync('git', ['-C', wHandle.workspaceDir, 'add', 'MISSED_FIX.txt'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', wHandle.workspaceDir, '-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'commit', '-m', 'chore: missed recovery write'], { stdio: 'pipe' })
       const wDone = await domain.verifyMissedResult(writeTicket.id, {
         assignmentId: wView.assignmentId!,
         generation: wView.generation,
@@ -260,7 +264,7 @@ test('W2-07 父子工单汇聚与资源释放：maxWorkers=1 同仓不死锁、�
           summary: ctx.skipRemoteDelivery ? '本地验收通过' : '远程交付完成',
           verifiedCommit: workspaces.currentCommit(ctx.workspaceDir),
           satisfied: ['验收通过'],
-          evidence: [{ ok: true }],
+          evidence: [ctx.skipRemoteDelivery ? { ok: true } : { ok: true, pushed: true, prCreated: true, prNumber: 1, merged: false }],
         }
       },
     })
@@ -640,6 +644,10 @@ process.exit(0);
       })
       await domain.dispatchLaunches(adapters)
       const lView = domain.get(localTicket.id)!
+      const lHandle = domain.store.getWorkerHandle(lView.assignmentId!)!
+      writeFileSync(join(lHandle.workspaceDir, 'LOCAL_ONLY.txt'), 'local-ok\n', 'utf8')
+      execFileSync('git', ['-C', lHandle.workspaceDir, 'add', 'LOCAL_ONLY.txt'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', lHandle.workspaceDir, '-c', 'user.email=t@e.invalid', '-c', 'user.name=T', 'commit', '-m', 'chore: local only change'], { stdio: 'pipe' })
       adapter.markExited(lView.assignmentId!)
 
       const lReport = {

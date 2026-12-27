@@ -62,6 +62,14 @@ interface WorkerHandleRow {
   readonly adapter: string | null
   readonly assignmentId: string | null
   readonly generation: number | null
+  readonly dbError?: string
+}
+
+function openReadOnlyDb(dbPath: string): DatabaseSync {
+  if (!existsSync(dbPath)) throw new Error(`missing db: ${dbPath}`)
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  db.exec('PRAGMA busy_timeout = 5000;')
+  return db
 }
 
 function initCanaryRepo(repoDir: string): string {
@@ -81,11 +89,9 @@ function isRepoClean(repoDir: string): boolean {
 
 function readWorkerHandleFromDb(dbPath: string, ticketId: string): WorkerHandleRow {
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true })
+    const db = openReadOnlyDb(dbPath)
     try {
-      const row = db.prepare(
-        'SELECT workspace_dir, host_session_id, adapter, assignment_id, generation FROM sa_worker_handle WHERE ticket_id = ? ORDER BY generation DESC LIMIT 1',
-      ).get(ticketId) as Record<string, unknown> | undefined
+      const row = db.prepare('SELECT workspace_dir, host_session_id, adapter, assignment_id, generation FROM sa_worker_handle WHERE ticket_id = ? ORDER BY generation DESC LIMIT 1').get(ticketId) as Record<string, unknown> | undefined
       return {
         workspaceDir: typeof row?.workspace_dir === 'string' ? row.workspace_dir : null,
         hostSessionId: typeof row?.host_session_id === 'string' ? row.host_session_id : null,
@@ -93,26 +99,20 @@ function readWorkerHandleFromDb(dbPath: string, ticketId: string): WorkerHandleR
         assignmentId: typeof row?.assignment_id === 'string' ? row.assignment_id : null,
         generation: typeof row?.generation === 'number' ? row.generation : null,
       }
-    } finally {
-      db.close()
-    }
-  } catch {
-    return { workspaceDir: null, hostSessionId: null, adapter: null, assignmentId: null, generation: null }
+    } finally { db.close() }
+  } catch (err) {
+    return { workspaceDir: null, hostSessionId: null, adapter: null, assignmentId: null, generation: null, dbError: err instanceof Error ? err.message : String(err) }
   }
 }
 
 function countTicketApprovalsFromDb(dbPath: string, ticketId: string): number {
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true })
+    const db = openReadOnlyDb(dbPath)
     try {
       const row = db.prepare("SELECT COUNT(*) AS cnt FROM sa_attention WHERE ticket_id = ? AND kind = 'approval'").get(ticketId) as { cnt?: unknown } | undefined
-      return typeof row?.cnt === 'number' && Number.isFinite(row.cnt) ? row.cnt : 0
-    } finally {
-      db.close()
-    }
-  } catch {
-    return 0
-  }
+      return typeof row?.cnt === 'number' && Number.isFinite(row.cnt) ? row.cnt : -1
+    } finally { db.close() }
+  } catch { return -1 }
 }
 
 function findWorkerTranscriptPath(homeDir: string, handle: WorkerHandleRow, codexHomeDir?: string): string | null {
@@ -142,39 +142,44 @@ function inspectTranscriptHealth(transcriptPath: string | null): { readonly ptyE
   return inspectTranscriptExecutionHealth(transcriptPath)
 }
 
-function readAssignmentModelProofOk(dbPath: string, assignmentId: string | null, generation: number | null): { readonly ok: boolean; readonly status: string | null } {
-  if (!assignmentId || generation === null) return { ok: true, status: null }
+function readAssignmentModelProofOk(dbPath: string, assignmentId: string | null, generation: number | null, strictReal: boolean, isRealAdapter: boolean): { readonly ok: boolean; readonly status: string | null } {
+  const mustVerify = strictReal && isRealAdapter
+  if (!assignmentId || generation === null) return mustVerify ? { ok: false, status: 'missing_handle' } : { ok: true, status: null }
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true })
+    const db = openReadOnlyDb(dbPath)
     try {
       const row = db.prepare("SELECT value FROM sa_aggregate WHERE kind='assignment_model' AND id=?").get(`${assignmentId}:${generation}`) as { value?: string } | undefined
-      if (!row?.value) return { ok: true, status: null }
+      if (!row?.value) return mustVerify ? { ok: false, status: 'missing_assignment_model' } : { ok: true, status: null }
       const parsed = JSON.parse(row.value) as Record<string, unknown>
       const proof = typeof parsed.modelProof === 'string' ? parsed.modelProof : null
       const bad = proof === 'unconfirmed' || proof === 'mismatch' || parsed.modelUnconfirmed === true || parsed.modelMismatch === true
-      return { ok: !bad, status: proof ?? (bad ? 'unconfirmed' : 'ok') }
+      if (bad) return { ok: false, status: proof ?? 'unconfirmed' }
+      const hasTarget = Boolean(parsed.specifiedModel || parsed.requestedModel || parsed.specifiedReasoningEffort)
+      if (!hasTarget) return { ok: true, status: proof ?? 'host_default' }
+      if (mustVerify && proof !== 'confirmed' && parsed.modelConfirmed !== true) return { ok: false, status: proof ?? 'unconfirmed' }
+      return { ok: true, status: proof ?? 'confirmed' }
     } finally { db.close() }
-  } catch { return { ok: true, status: null } }
+  } catch { return mustVerify ? { ok: false, status: 'db_error' } : { ok: true, status: null } }
 }
 
 function countPendingOutboxForSession(dbPath: string, sessionId: string): number {
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true })
+    const db = openReadOnlyDb(dbPath)
     try {
       const row = db.prepare("SELECT COUNT(*) AS cnt FROM sa_outbox WHERE status='pending' AND channel_thread=?").get(sessionId) as { cnt?: unknown } | undefined
-      return typeof row?.cnt === 'number' && Number.isFinite(row.cnt) ? row.cnt : 0
+      return typeof row?.cnt === 'number' && Number.isFinite(row.cnt) ? row.cnt : -1
     } finally { db.close() }
-  } catch { return 0 }
+  } catch { return -1 }
 }
 
 function countActiveLeaseForTicket(dbPath: string, ticketId: string): number {
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true })
+    const db = openReadOnlyDb(dbPath)
     try {
       const row = db.prepare('SELECT COUNT(*) AS cnt FROM sa_lease WHERE ticket_id=?').get(ticketId) as { cnt?: unknown } | undefined
-      return typeof row?.cnt === 'number' && Number.isFinite(row.cnt) ? row.cnt : 0
+      return typeof row?.cnt === 'number' && Number.isFinite(row.cnt) ? row.cnt : -1
     } finally { db.close() }
-  } catch { return 0 }
+  } catch { return -1 }
 }
 
 function verifyWriteArtifact(repoDir: string, _workerWs: string | null): boolean {
@@ -256,11 +261,12 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const health = inspectTranscriptHealth(transcriptPath)
       const approvalCount = countTicketApprovalsFromDb(paths.dbPath, ticketId)
       const strictReal = options.verifyRealExecution === true
+      const handleExists = !handle.dbError && handle.adapter !== null && handle.assignmentId !== null
       const isRealAdapter = Boolean(handle.adapter && handle.adapter !== 'memory')
       const shellOk = !strictReal || !isRealAdapter || (transcriptPath !== null && health.shellExecuted)
       const approvalOk = !strictReal || approvalCount === 0
-      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation)
-      const modelProofOk = !strictReal || !isRealAdapter || proof.ok
+      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation, strictReal, isRealAdapter)
+      const modelProofOk = !strictReal || (handleExists && (!isRealAdapter || proof.ok))
       const ok = status === 'completed' && mainClean && health.ptyErrorCount === 0 && shellOk && approvalOk && modelProofOk
       checks.push({
         id: 'readonly',
@@ -308,13 +314,14 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const approvalCount = countTicketApprovalsFromDb(paths.dbPath, ticketId)
       const writeArtifactVerified = verifyWriteArtifact(repoDir, workerWs)
       const strictReal = options.verifyRealExecution === true
+      const handleExists = !handle.dbError && handle.adapter !== null && handle.assignmentId !== null
       const isRealAdapter = Boolean(handle.adapter && handle.adapter !== 'memory')
       const artifactOk = !strictReal || writeArtifactVerified
       const shellOk = !strictReal || !isRealAdapter || (transcriptPath !== null && health.shellExecuted)
       const worktreeReclaimed = !strictReal || !isRealAdapter || !workerWs || !existsSync(workerWs)
       const approvalOk = !strictReal || approvalCount === 0
-      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation)
-      const modelProofOk = !strictReal || !isRealAdapter || proof.ok
+      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation, strictReal, isRealAdapter)
+      const modelProofOk = !strictReal || (handleExists && (!isRealAdapter || proof.ok))
       const ok = status === 'completed' && isolated && (!strictReal || mainClean) && health.ptyErrorCount === 0 && artifactOk && shellOk && worktreeReclaimed && approvalOk && modelProofOk
       checks.push({
         id: 'isolated_write',
@@ -439,8 +446,9 @@ export async function drainCanaryOutboxViaInbox(
           drained += items.length
         },
       })
-    } catch {
-      break
+    } catch (err) {
+      if (abort.signal.aborted) break
+      throw err
     } finally {
       clearTimeout(timer)
     }

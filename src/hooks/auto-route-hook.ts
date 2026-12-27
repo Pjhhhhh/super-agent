@@ -265,7 +265,7 @@ async function runHook(): Promise<Record<string, unknown>> {
           clientSessionId: sessionId,
           workspace: targetWs,
           ackOutbox: [...ackSet],
-          deliveryProof: { kind: 'stdout_sink', at: new Date().toISOString() },
+          deliveryProof: { kind: 'hook_injected', at: new Date().toISOString() },
         }, 1_000)),
       )
     }
@@ -558,7 +558,11 @@ async function runHook(): Promise<Record<string, unknown>> {
       if (acksByWorkspace.size > 0) {
         confirmOutbox = () => Promise.allSettled(
           [...acksByWorkspace.entries()].map(([targetWs, ackSet]) => postCoordinator(daemon, '/router/heartbeat', {
-            surface, clientSessionId: sessionId, workspace: targetWs, ackOutbox: [...ackSet],
+            surface,
+            clientSessionId: sessionId,
+            workspace: targetWs,
+            ackOutbox: [...ackSet],
+            deliveryProof: { kind: 'hook_injected', at: new Date().toISOString() },
           }, 800)),
         )
       }

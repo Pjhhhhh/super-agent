@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
+import { buildLocalDeliveryRecord, deriveCompletedDeliveryStage, extractForgeResultFromEvidence, extractWorkspaceInspectionFromEvidence, type ForgeResultSnapshot, type LocalDeliveryRecord } from './delivery-truth.ts'
 import { type AllocatedWorktree, type WorktreeCleanupResult, type WorkspaceManager } from './workspace-manager.ts'
 import { resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -855,7 +856,7 @@ export class Domain {
   }
 
   private makeTrigger({
-    id, threads, text, eventId, human, channel,
+    id, threads, text, eventId, human, channel, meta,
   }: {
     id: string
     threads: ThreadRef[]
@@ -863,6 +864,7 @@ export class Domain {
     eventId: string
     human: boolean
     channel?: ChannelRef
+    meta?: Record<string, unknown>
   }): Trigger {
     const source = human ? (channel?.source ?? `local:${this.settings.defaultSurface}`) : 'local-event'
     return {
@@ -875,7 +877,7 @@ export class Domain {
       actor: { source, id: human ? 'owner' : 'local-source' },
       ...(human ? { addressed: 'direct' as const } : {}),
       ...(channel ? { channel } : {}),
-      meta: { eventId },
+      meta: { ...(meta ?? {}), eventId },
     }
   }
 
@@ -992,11 +994,19 @@ export class Domain {
     if (row.status === 'needs_reconcile') return 'needs_reconcile'
     if (row.status === 'failed' || row.status === 'cancelled') return 'aborted'
     if (row.status === 'completed') {
-      if (row.gitDeliveryMode === 'local_only' && row.accessMode === 'write') {
-        const local = this.store.getDoc<{ merged?: boolean }>('local_delivery', row.id)
-        if (local && local.merged === false) return 'committed_unmerged'
-      }
-      return 'delivered'
+      const report = row.latestReportId ? this.getReport(row.latestReportId) : undefined
+      const wt = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
+      const forgeKey = row.activeAssignmentId ? `${row.activeAssignmentId}:${row.activeGeneration}` : ''
+      const ev = row.latestReportId ? this.store.getDoc<unknown>('evidence', row.latestReportId) : undefined
+      return deriveCompletedDeliveryStage({
+        accessMode: row.accessMode, gitDeliveryMode: row.gitDeliveryMode, isolateWorktree: row.isolateWorktree,
+        latestReportId: row.latestReportId, reportAccepted: report?.accepted, reportSummary: report?.summary, ticketSummary: row.summary,
+        hasWorktree: Boolean(wt), worktreeBaseCommit: wt?.baseCommit,
+        localDelivery: this.store.getDoc<LocalDeliveryRecord>('local_delivery', row.id),
+        forgeResult: (forgeKey ? this.store.getDoc<ForgeResultSnapshot>('forge_result', forgeKey) : null) ?? extractForgeResultFromEvidence(ev),
+        workspaceInspection: extractWorkspaceInspectionFromEvidence(ev),
+        isAncestorInMain: commit => { const head = this.workspaces?.currentCommit(row.workspaceDir); return Boolean(head && this.workspaces?.isAncestorCommit(row.workspaceDir, commit, head)) },
+      })
     }
     if (row.status === 'waiting') return this.store.getDoc('parent_join', row.id) ? 'verified' : 'working'
     if (row.status === 'verifying' && row.gitDeliveryMode !== 'local_only' && row.activeAssignmentId) {
@@ -5588,11 +5598,11 @@ export class Domain {
           localDeliveryLine = `主工作区当前被其他工单占用，已保留分支 ${tree.branchName}${wtCommit ? ` (${wtCommit.slice(0, 12)})` : ''}（可手动执行: git merge ${tree.branchName}）`
         }
         const wtCommit = this.workspaces.currentCommit(tree.worktreePath)
-        const hasUnmergedCommit = !fastForwardedLocal && Boolean(wtCommit && tree.baseCommit && wtCommit !== tree.baseCommit)
-        this.store.saveDoc('local_delivery', fresh.id, { merged: !hasUnmergedCommit, branchName: tree.branchName, commit: landedRebasedCommit ?? wtCommit ?? null, at })
+        this.store.saveDoc('local_delivery', fresh.id, buildLocalDeliveryRecord({ fastForwardedLocal, branchName: tree.branchName, baseCommit: tree.baseCommit, wtCommit, landedRebasedCommit, at }))
       }
       const gateLine = gate.passed && gate.summary === '工作区一致性与验收检查通过' ? '' : (gate.summary ?? '')
-      const hasUnmergedLocalNote = Boolean(tree && !fastForwardedLocal && this.store.getDoc<{ merged?: boolean }>('local_delivery', fresh.id)?.merged === false)
+      const localDoc = tree && !fastForwardedLocal ? this.store.getDoc<LocalDeliveryRecord>('local_delivery', fresh.id) : undefined
+      const hasUnmergedLocalNote = Boolean(localDoc && localDoc.merged === false && !localDoc.noNewCommit)
       const deliveryNote = localDeliveryLine
         ? `> ${hasUnmergedLocalNote ? `⚠️ 已提交到隔离分支 \`${tree?.branchName ?? ''}\`，尚未合入主工作区：` : ''}${localDeliveryLine}`
         : ''
@@ -5865,7 +5875,7 @@ export class Domain {
         this.store.updateTicketIndex({ ...row, status: 'running', waitReason: null, updatedAt: this.now() })
       }
       this.store.saveDoc('report_source', handle.assignmentId, 'missed_recovery')
-      return this.prepareVerification(row.id, report)
+      return this.prepareVerification(row.id, report, { preflightIsolatedWrite: true })
     })
     if (!prepared.proceed || !prepared.handle) return prepared.view
     return this.finishVerification(prepared, report, adapters)
