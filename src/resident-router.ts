@@ -35,12 +35,11 @@ import {
   type RoleModel,
   type TokenUsageSummary,
 } from './contracts.ts'
-import { buildRouterContinuityLines, recordRouterTurnDigest } from './router-context-cache.ts'
+import { recordRouterTurnDigest } from './router-context-cache.ts'
 import { createDisabledRouterHostDriver, isFeatureEnabled } from './features.ts'
 import { tryRouterFastPath } from './router/fast-path.ts'
 import {
   applyTurnEnvelopeToToolArgs,
-  buildLocalChannelRef,
   buildResidentRouterPrompt,
   extractOpMetadata,
   extractUsageCandidate,
@@ -52,6 +51,11 @@ import {
   timingSafeHexEqual,
   turnEnvelopeKey,
 } from './router/helpers.ts'
+import {
+  enqueueRouterAsyncReplyFallback,
+  executeWithRouterHostSession,
+  reconcileRouterStartup,
+} from './router/host-session.ts'
 import type {
   AppliedRouterOp,
   FastPathMatch,
@@ -655,77 +659,14 @@ export class ResidentRouter {
   }
 
   reconcileStartup(): RouterReconcileSummary {
-    const docs = this.options.domain.store.listDocs<PersistedRouterTriggerDoc>('router_trigger')
-    let requeued = 0
-    let reconciled = 0
-    let needsReconcile = 0
-    const queuedIds = new Set(this.queue.map(item => item.triggerId))
-    for (const { id, value } of docs) {
-      if (!value || value.envelope?.kind !== 'window') continue
-      const triggerId = value.triggerId || id
-      if (this.reconciledTriggerIds.has(triggerId) || queuedIds.has(triggerId)) continue
-      const appliedOps = Array.isArray(value.appliedOps) ? value.appliedOps : []
-      if (value.status === 'received' || value.status === 'queued' || value.status === 'accepted_async') {
-        if (appliedOps.length > 0) {
-          this.reconciledTriggerIds.add(triggerId)
-          const opsSummary = appliedOps.map(op => op.ticketId ? `${op.toolName}(${op.ticketId})` : op.toolName).join(', ')
-          const receipt = `服务重启后已完成对账，以下操作已生效（未重复执行）：${opsSummary}。`
-          this.persistTrigger(triggerId, value.envelope, value.text, 'reconciled_after_restart', {
-            appliedOps,
-            reply: receipt,
-          })
-          this.enqueueAsyncReplyFallback(value.envelope, triggerId, receipt, appliedOps.find(op => op.ticketId)?.ticketId)
-          reconciled += 1
-          continue
-        }
-        this.reconciledTriggerIds.add(triggerId)
-        this.queue.push({
-          envelope: value.envelope,
-          envelopeKey: turnEnvelopeKey(value.envelope),
-          triggerId,
-          text: value.text,
-          receivedAt: value.updatedAt || new Date().toISOString(),
-          snapshot: { activeTickets: [], recentTerminalTickets: [], pendingAttentions: [] },
-          resolve: () => {},
-          reject: () => {},
-          timedOut: true,
-        })
-        queuedIds.add(triggerId)
-        requeued += 1
-        continue
-      }
-      if (value.status === 'in_progress') {
-        this.reconciledTriggerIds.add(triggerId)
-        if (appliedOps.length > 0) {
-          const opsSummary = appliedOps.map(op => {
-            const parts = [op.toolName]
-            if (op.ticketId) parts.push(op.ticketId)
-            if (op.attentionId) parts.push(op.attentionId)
-            if (op.opId) parts.push(`opId=${op.opId}`)
-            return parts.join(' ')
-          }).join('; ')
-          const receipt = `服务重启后已对账：先前请求已有生效操作（${opsSummary}），未重复派单。`
-          this.persistTrigger(triggerId, value.envelope, value.text, 'reconciled_after_restart', {
-            appliedOps,
-            reply: receipt,
-          })
-          this.enqueueAsyncReplyFallback(value.envelope, triggerId, receipt, appliedOps.find(op => op.ticketId)?.ticketId)
-          reconciled += 1
-        } else {
-          const notice = '服务重启时该请求正在处理中且无已确认操作记录，已暂停自动重派；请核对状态后按需重发。'
-          this.persistTrigger(triggerId, value.envelope, value.text, 'needs_reconcile', {
-            appliedOps: [],
-            reply: notice,
-          })
-          this.enqueueAsyncReplyFallback(value.envelope, triggerId, notice)
-          needsReconcile += 1
-        }
-      }
-    }
-    if (requeued > 0) {
-      void this.drain()
-    }
-    return { requeued, reconciled, needsReconcile }
+    return reconcileRouterStartup({
+      domain: this.options.domain,
+      queue: this.queue,
+      reconciledTriggerIds: this.reconciledTriggerIds,
+      persistTrigger: (triggerId, envelope, text, status, extra) => this.persistTrigger(triggerId, envelope, text, status, extra),
+      enqueueAsyncReplyFallback: (envelope, triggerId, reply, ticketId) => this.enqueueAsyncReplyFallback(envelope, triggerId, reply, ticketId),
+      triggerDrain: () => { void this.drain() },
+    })
   }
 
   async evaluateExternalEvent(input: {
@@ -938,101 +879,24 @@ export class ResidentRouter {
   }
 
   private enqueueAsyncReplyFallback(envelope: TurnEnvelope, triggerId: string, reply: string, ticketId?: string): void {
-    if (this.options.onAsyncReply) {
-      this.options.onAsyncReply(envelope, triggerId, reply, ticketId)
-      return
-    }
-    if (envelope.kind !== 'window') return
-    this.options.domain.store.enqueueOutbox({
-      id: `router-async:${triggerId}`,
-      channel: buildLocalChannelRef({ surface: envelope.surface, clientSessionId: envelope.clientSessionId }, envelope.workspace),
-      kind: 'reply',
-      ...(ticketId ? { ticketId } : {}),
-      text: reply,
-    }, true)
-  }
-
-  private shouldRotateSession(slot: LiveRouterHostSlot): boolean {
-    return slot.sessionTurnCount >= this.maxSessionTurns
-      || slot.sessionCachedTokens >= this.maxSessionCachedTokens
+    enqueueRouterAsyncReplyFallback(this.options, envelope, triggerId, reply, ticketId)
   }
 
   private async executeWithHostSession(input: ResidentRouterHandlerInput, slot: LiveRouterHostSlot): Promise<ResidentRouterHandlerResult> {
-    if (slot.driver.isLive() && this.shouldRotateSession(slot)) {
-      await this.terminateLiveProcess(slot)
-      slot.rotationCount += 1
-      this.persistState()
-    }
-    const previousClientSessionId = slot.lastClientSessionId
-    const includeTurnDigest = !slot.driver.isLive() || slot.sessionTurnCount === 0
-    const continuityLines = buildRouterContinuityLines({
+    return executeWithRouterHostSession({
       domain: this.options.domain,
-      envelope: input.envelope,
-      includeTurnDigest,
-    })
-    const prompt = buildResidentRouterPrompt({
-      envelope: input.envelope,
-      items: input.items,
-      snapshot: input.snapshot,
-      routerHost: slot.host,
-      previousClientSessionId,
-      continuityLines,
-    })
-    if (input.envelope.kind === 'window') {
-      slot.lastClientSessionId = input.envelope.clientSessionId
-    }
-    slot.latestAgyTurnUsage = null
-    try {
-      const result: RouterHostTurnOutput = await slot.driver.executeTurn({
-        mcpUrl: input.mcpUrl,
-        prompt,
-        model: slot.model,
-        hardTimeoutMs: this.hardTimeoutMs,
-        emptyCwd: this.ensureEmptyCwd(),
-        rotateSessionToken: () => this.rotateSessionToken(slot),
-        onSessionSpawned: (sessionId, modelStatus) => {
-          slot.hostSessionId = sessionId
-          slot.modelStatus = modelStatus
-          this.persistState()
-        },
-        onModelStatusChange: modelStatus => {
-          slot.modelStatus = modelStatus
-          this.persistState()
-        },
-        onUsagePayload: (payload, source, inFlight) => {
-          this.recordUsageFromPayload(slot, payload, source, inFlight)
-        },
-        onUnexpectedExit: () => {
-          this.archiveCurrentSessionUsage(slot)
-          this.invalidateSessionToken(slot)
-          slot.hostSessionId = null
-          slot.sessionTurnCount = 0
-          slot.sessionCachedTokens = 0
-          this.persistState()
-        },
-      })
-      slot.hostSessionId = result.hostSessionId
-      slot.modelStatus = result.modelStatus
-      slot.sessionTurnCount += 1
-      if (slot.host === 'codex-cli') {
-        slot.sessionCachedTokens = slot.currentSessionTokenUsage?.cachedInputTokens ?? slot.sessionCachedTokens
-      } else {
-        const readLatestAgyUsage = (): TokenUsageSummary | null => slot.latestAgyTurnUsage
-        const cachedDelta = readLatestAgyUsage()?.cachedInputTokens ?? 0
-        slot.sessionCachedTokens = Math.max(slot.sessionCachedTokens, slot.currentSessionTokenUsage?.cachedInputTokens ?? 0) + cachedDelta
-      }
-      this.persistState()
-      return { reply: result.reply || '已完成处理。' }
-    } catch (error) {
-      await this.terminateLiveProcess(slot)
-      throw error
-    } finally {
-      if (slot.latestAgyTurnUsage) {
-        const usage = slot.latestAgyTurnUsage
-        slot.latestAgyTurnUsage = null
-        this.recordTokenUsage(usage)
-      }
-    }
+      hardTimeoutMs: this.hardTimeoutMs,
+      maxSessionTurns: this.maxSessionTurns,
+      maxSessionCachedTokens: this.maxSessionCachedTokens,
+      ensureEmptyCwd: () => this.ensureEmptyCwd(),
+      rotateSessionToken: s => this.rotateSessionToken(s),
+      invalidateSessionToken: s => this.invalidateSessionToken(s),
+      archiveCurrentSessionUsage: s => this.archiveCurrentSessionUsage(s),
+      recordUsageFromPayload: (s, payload, source, inFlight) => this.recordUsageFromPayload(s, payload, source, inFlight),
+      recordTokenUsage: usage => this.recordTokenUsage(usage),
+      terminateLiveProcess: s => this.terminateLiveProcess(s),
+      persistState: () => this.persistState(),
+    }, input, slot)
   }
 
   private async terminateLiveProcess(slot: LiveRouterHostSlot): Promise<void> {
