@@ -1,6 +1,5 @@
-/** @author Pjh */
-import { randomUUID, } from 'node:crypto'
-import { chmodSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+
+import { unlinkSync, } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join, } from 'node:path'
@@ -14,49 +13,30 @@ import {
 import {
   WindowSessionLedger,
 } from './window-session-ledger.ts'
-import { WorkspaceManager, createWorkspaceLandingGate, } from './workspace-manager.ts'
-import { ForgeChannel, type DeliverResult, } from './forge-channel.ts'
-import { clearMissingWorktreeDocs, runForgeDeliveryWithReconcile } from './forge-delivery-runner.ts'
-import { pruneExpiredCompletedWorktrees } from './worktree-lifecycle.ts'
+import { WorkspaceManager, } from './workspace-manager.ts'
+import { ForgeChannel, } from './forge-channel.ts'
 import {
-  parsePoolKey,
-  POOL_KEYS,
   type AdapterKind,
-  type AutoRouteDecisionMode,
-  type AutoRouteMode,
-  type AutoRoutePolicy,
-  type ChannelContext,
   type HostRoutingSettings,
   type HostWorkerAdapter,
-  type OutboxRecord,
-  type PoolKey,
   type RateLimitEvidenceProvider,
-  type TicketSummaryView,
-  type TicketView,
   type TokenUsageSummary,
-  type WorkerHandle,
 } from './contracts.ts'
 import { Domain, type DispatchSummary, } from './domain.ts'
 import {
   createConsistencyBackup,
   inspectExistingSqliteStartupSha,
-  type BackupConfigFileInput,
-  type BackupMetadata,
 } from './backup.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
 import { OutboxRelay, type AgyAppPushTransport, type DesktopNotificationEvent, } from './outbox-relay.ts'
-import { sanitizeCompactSummary } from './privacy-guard.ts'
 import { renderPanelHtml } from './panel.ts'
 import { SourcePoller, type SourcePollFetcher, type SourcePollerReport } from './source-poller.ts'
 import {
   computeDaemonBuildInfo,
   ensurePaths,
-  loadAutoRoutePolicyFile,
   loadOrCreateAdminToken,
   loadOrCreateAuthToken,
   resolvePaths,
-  saveAutoRoutePolicyFile,
-  saveWorkerSessionsFile,
   type DaemonBuildInfo,
   type SuperAgentPaths,
 } from './paths.ts'
@@ -66,74 +46,90 @@ import { outboxWorkspace } from './store.ts'
 import {
   ResidentRouter,
   type ResidentRouterHandler,
-  type TurnEnvelope,
 } from './resident-router.ts'
-import { getDeliveryAudit } from './delivery-audit.ts'
 import {
   createWatchdogSemanticDiagnoseHook,
   detectSemanticSuspect,
   listRecentWatchdogDiagnoses,
   type SemanticModelInvoker,
 } from './watchdog-semantic.ts'
-import { getActiveWatchdogPolicy, IndependentWatchdog } from './independent-watchdog.ts'
+import { getActiveWatchdogPolicy, } from './independent-watchdog.ts'
 import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.ts'
 
 import {
-  asObj,
-  isPidAlive,
   normalizeLocalOrigins,
   readBearerToken,
   sendJson,
   sha256Hex,
   timingSafeHexEqual,
-  truncateText,
   type RouterSession,
   type WaitRegistration,
-  type WaitWakeReason,
 } from './http/protocol.ts'
 import { ROUTER_TOOLS } from './http/tool-schemas.ts'
 import { executeRouterTool as executeRouterToolFlow } from './http/router-tools-control.ts'
 import type { RouterToolsContext } from './http/router-tools-query.ts'
-import { handleWorkerEndpoint as handleWorkerEndpointFlow } from './http/worker-mcp.ts'
-import { handleRouterPushClaim as handleRouterPushClaimFlow } from './http/push-claim.ts'
+import { handleRouterPushClaim } from './http/push-claim.ts'
+import { handleWorkerEndpoint } from './http/worker-mcp.ts'
 import {
-  handleAdminReconcileCancel as handleAdminReconcileCancelFlow,
-  handleBackupEndpoint as handleBackupEndpointFlow,
+  acquireDaemonLock,
+  applyAutoRoutePolicyPatch,
+  collectStateBackupConfigFiles,
+  createCoordinatorLandingGate,
+  createStateBackup,
+  notifyAttentionDesktop,
+  notifyPendingAttentions,
+  notifyTerminalDesktop,
+  reconcileAutoRoutePolicyFromDisk,
+  reconcileStartupWorktrees,
+  syncWorkerSessionsMirror,
+  writeDaemonInfo,
+  type DaemonStateContext,
+} from './http/daemon-state.ts'
+import {
+  handleRouterDeliveryAudit,
+  handleSourcesPoll,
+  handleWatchdogExplain,
+  handleWatchdogOnce,
+  type OpsRoutesContext,
+} from './http/ops-routes.ts'
+import {
+  handleAdminReconcileCancel,
+  handleBackupEndpoint,
+  type AdminRoutesContext,
 } from './http/admin-routes.ts'
 import {
-  assertChannelConsistent as assertChannelConsistentFlow,
-  handleRouterEndpoint as handleRouterEndpointFlow,
-  parseChannelArgs as parseChannelArgsFlow,
-  peekSubmitChannel as peekSubmitChannelFlow,
-  resolveSessionChannel as resolveSessionChannelFlow,
+  assertChannelConsistent,
+  handleRouterEndpoint,
+  parseChannelArgs,
+  peekSubmitChannel,
+  resolveSessionChannel,
 } from './http/router-mcp-transport.ts'
 import {
-  buildPanelStructuredContent as buildPanelStructuredContentFlow,
-  buildPools as buildPoolsFlow,
-  recentOutbox as recentOutboxFlow,
+  buildPanelStructuredContent,
+  buildPools,
+  recentOutbox,
 } from './http/panel-data.ts'
 import {
-  evaluateWaiters as evaluateWaitersFlow,
-  evaluateWaitTargets as evaluateWaitTargetsFlow,
-  resolveWaiter as resolveWaiterFlow,
-  wakeAllWaiters as wakeAllWaitersFlow,
-  type WaitTargetEvaluation,
+  evaluateWaiters,
+  evaluateWaitTargets,
+  resolveWaiter,
+  wakeAllWaiters,
 } from './http/wait-queue.ts'
 import {
-  checkForeground as checkForegroundFlow,
-  handleForeground as handleForegroundFlow,
+  checkForeground,
+  handleForeground,
 } from './http/foreground-routes.ts'
 import {
-  executeResidentRouterTool as executeResidentRouterToolFlow,
-  handleEventsEndpoint as handleEventsEndpointFlow,
-  handlePolicyEndpoint as handlePolicyEndpointFlow,
-  handleRouterHeartbeat as handleRouterHeartbeatFlow,
-  handleRouterTurn as handleRouterTurnFlow,
-  handleThreadLifecycleEndpoint as handleThreadLifecycleEndpointFlow,
-  invokeToolForResidentRouter as invokeToolForResidentRouterFlow,
-  resolveAmbiguousCallerIdentity as resolveAmbiguousCallerIdentityFlow,
-  resolveBoundForegroundHolder as resolveBoundForegroundHolderFlow,
-  resolveExplicitCallerIdentity as resolveExplicitCallerIdentityFlow,
+  executeResidentRouterTool,
+  handleEventsEndpoint,
+  handlePolicyEndpoint,
+  handleRouterHeartbeat,
+  handleRouterTurn,
+  handleThreadLifecycleEndpoint,
+  invokeToolForResidentRouter,
+  resolveAmbiguousCallerIdentity,
+  resolveBoundForegroundHolder,
+  resolveExplicitCallerIdentity,
   type RouterRoutesContext,
 } from './http/router-routes.ts'
 
@@ -246,7 +242,7 @@ export class CoordinatorServer {
     this.onTicketChanged = options.onTicketChanged
     this.eventStream = new EventStreamServer({
       socketPath: this.paths.eventsSockPath,
-      snapshotProvider: () => this.buildPanelStructuredContent({ all: true }),
+      snapshotProvider: () => buildPanelStructuredContent({ domain: this.domain, windowLedger: this.windowLedger }, { all: true }),
       ...(options.clock ? { clock: options.clock } : {}),
     })
     this.requestedPort = options.port
@@ -266,7 +262,7 @@ export class CoordinatorServer {
         reason: 'upgrade',
         gitSha: currentGitSha,
         dbPath: this.paths.dbPath,
-        configFiles: this.collectStateBackupConfigFiles(),
+        configFiles: collectStateBackupConfigFiles(this.paths),
         now: this.clockFn,
       })
     }
@@ -280,74 +276,25 @@ export class CoordinatorServer {
         join(homedir(), '.gemini', 'antigravity', 'brain'),
       ],
       rateLimitEvidence: options.rateLimitEvidence,
-      landingGate: async ctx => {
-        if (ctx.accessMode === 'live_read') return { passed: true, satisfied: ['只读任务无需工作区交付'] }
-        const remote = ctx.gitDeliveryMode !== 'local_only' && !ctx.skipRemoteDelivery
-        if (remote && !this.features.forgeDelivery) return { passed: false, summary: featureDisabledMessage('forgeDelivery'), evidence: [] }
-        const isIsolatedWrite = ctx.accessMode === 'write' && Boolean(this.domain.store.getDoc('worktree', ctx.ticketId))
-        const requireClean = ctx.requireCleanWorktree ?? (remote || isIsolatedWrite)
-        const verify = createWorkspaceLandingGate({ workspaceManager: workspaces, requireCleanWorktree: requireClean,
-          verification: settings.verification, originalWorkspaceDir: this.domain.store.getTicketIndex(ctx.ticketId)?.workspaceDir })
-        if (!remote || !forge) return await verify(ctx)
-        const deliveryKey = ctx.assignmentId + ':' + ctx.generation
-        const existingResult = this.domain.store.getDoc<DeliverResult>('forge_result', deliveryKey)
-        const existingRequested = this.domain.store.getDoc<{ readonly commit?: string; readonly ticketId?: string; readonly verificationEvidence?: readonly unknown[] }>('forge_requested', deliveryKey)
-        if (existingResult?.pushed && existingResult.prCreated && existingResult.prNumber
-          && (ctx.gitDeliveryMode !== 'auto_merge_authorized' || existingResult.merged)) {
-          return {
-            passed: true,
-            verifiedCommit: existingResult.verifiedCommit ?? existingRequested?.commit,
-            summary: existingResult.summary,
-            evidence: [...(existingRequested?.verificationEvidence ?? []), existingResult],
-          }
-        }
-        const current = () => {
-          const row = this.domain.store.getTicketIndex(ctx.ticketId)
-          if (!row || row.status !== 'verifying' || row.activeAssignmentId !== ctx.assignmentId || row.stopTarget
-              || row.activeGeneration !== ctx.generation || row.requirementsVersion !== ctx.requirementsVersion
-              || this.domain.isEventRetracted(row.eventId)
-              || !this.domain.dependenciesCurrent(ctx.ticketId)) throw new Error('验收已过期或原事件已撤回，跳过远端交付')
-          return row
-        }
-        return await runForgeDeliveryWithReconcile({
-          ctx, deliveryKey, remote, store: this.domain.store, forge,
-          inspectRepoCommonDir: dir => workspaces.inspectWorkspace(dir).repoCommonDir, current, verify,
-        })
-      },
+      landingGate: createCoordinatorLandingGate({
+        getDomain: () => this.domain,
+        workspaces,
+        settings,
+        features: this.features,
+        ...(forge ? { forge } : {}),
+      }),
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       workerMcpUrl: `http://127.0.0.1:${initialPort}/mcp/worker`,
       tokenDir: this.paths.workerTokenDir,
       onLaunchPrepared: ctx => this.supervisor?.issueWorkerToken(ctx),
-      onWorkerHandleSaved: handle => this.syncWorkerSessionsMirror(handle),
+      onWorkerHandleSaved: handle => syncWorkerSessionsMirror(this.daemonStateCtx(), handle),
       onGenerationEnded: (assignmentId, generation) => {
         this.domain.store.onAfterCommit(() => this.supervisor?.revokeWorkerToken(assignmentId, generation))
       },
     })
     if (this.paths.dbPath !== ':memory:') {
-      this.domain.store.saveDoc('runtime_meta', 'startup_git_sha', {
-        gitSha: currentGitSha,
-        updatedAt: this.clockFn(),
-      })
-      const activeIds = new Set(
-        this.domain.store.listTicketIndices()
-          .filter(row => !['completed', 'cancelled', 'failed'].includes(row.status))
-          .map(row => row.id.toUpperCase()),
-      )
-      try { this.workspaces.pruneDanglingWorktrees(activeIds) } catch {}
-      try {
-        pruneExpiredCompletedWorktrees({
-          store: this.domain.store,
-          manager: this.workspaces,
-          retentionMs: this.domain.getArchiveRetentionDays() * 86_400_000,
-          nowMs: Date.now(),
-          nowIso: this.clockFn(),
-        })
-      } catch {}
-      clearMissingWorktreeDocs(
-        this.domain.store,
-        () => this.domain.store.listTicketIndices().filter(row => ['completed', 'cancelled', 'failed'].includes(row.status)),
-      )
+      reconcileStartupWorktrees(this.domain, this.workspaces, currentGitSha, this.clockFn)
     }
     this.domain.store.expireStaleOutbox((settings.outboxRetentionDays ?? 7) * 86_400_000)
     this.domain.store.archiveStaleRouterSessions((settings.routerSessionArchiveDays ?? 7) * 86_400_000)
@@ -357,8 +304,8 @@ export class CoordinatorServer {
       adapters: initialAdapters,
       onDrainOutbox: () => this.drainOutbox(),
       onNotifyChange: (type, data) => this.notifyChange(type, data),
-      onNotifyTerminalDesktop: view => this.notifyTerminalDesktop(view),
-      onNotifyAttentionDesktop: (record, ticket) => this.notifyAttentionDesktop(record, ticket),
+      onNotifyTerminalDesktop: view => notifyTerminalDesktop(this.daemonStateCtx(), view),
+      onNotifyAttentionDesktop: (record, ticket) => notifyAttentionDesktop(this.daemonStateCtx(), record, ticket),
     })
     this.watchdog = new Watchdog({
       domain: this.domain,
@@ -408,7 +355,7 @@ export class CoordinatorServer {
       outboxRelay: this.outboxRelay,
       drainOutbox: () => this.drainOutbox(),
       notifyChange: (type, data) => this.notifyChange(type, data),
-      notifyPendingAttentions: ticketIds => this.notifyPendingAttentions(ticketIds),
+      notifyPendingAttentions: ticketIds => notifyPendingAttentions(this.daemonStateCtx(), ticketIds),
     })
     const routerHost = settings.routerHost ?? 'agy-cli'
     const routerModel = settings.pools[routerHost].roles.router
@@ -427,7 +374,7 @@ export class CoordinatorServer {
       ...(options.residentRouterAgyBin ? { agyBin: options.residentRouterAgyBin } : {}),
       ...(options.residentRouterCodexBin ? { codexBin: options.residentRouterCodexBin } : {}),
       getMcpUrl: () => (this.boundPort ? `http://127.0.0.1:${this.boundPort}/mcp` : ''),
-      invokeTool: async (name, args, envelope) => await this.invokeToolForResidentRouter(name, args, envelope),
+      invokeTool: async (name, args, envelope) => await invokeToolForResidentRouter(this.routerRoutesCtx(), name, args, envelope),
       registerWindow: req => this.windowLedger.registerWindowForRouterTurn(req),
       onWindowTurnSettled: (surface, clientSessionId) => this.windowLedger.markWindowRouterSessionIdle(surface, clientSessionId),
       onAfterFastPath: async info => {
@@ -516,7 +463,7 @@ export class CoordinatorServer {
       isStopped: () => this.stopped,
       drainOutbox: () => this.drainOutbox(),
       notifyChange: (type, data) => this.notifyChange(type, data),
-      recordAgyAppEndpoint: (surface, clientSessionId, lsEndpoint) => this.recordAgyAppEndpoint(surface, clientSessionId, lsEndpoint),
+      recordAgyAppEndpoint: (surface, clientSessionId, lsEndpoint) => this.outboxRelay.recordAgyAppEndpoint(surface, clientSessionId, lsEndpoint),
       flushIdleSseSessions: (surface, clientSessionId, workspaces) => {
         const flushWorkspaces = new Set(workspaces)
         for (const session of this.sessions.values()) {
@@ -542,58 +489,44 @@ export class CoordinatorServer {
   get nativeRequests() { return this.supervisor.nativeRequests }
   private requestCodexAttention(request: CodexApprovalBridgeRequest) { return this.supervisor.requestNativeAttention(request) }
 
-  private notifyOnce(dedupeKey: string, title: string, subtitle: string, message: string): void {
-    if (this.notifiedDesktopKeys.has(dedupeKey)) return
-    this.notifiedDesktopKeys.add(dedupeKey)
-    if (this.notifiedDesktopKeys.size > 2000) {
-      const oldest = this.notifiedDesktopKeys.values().next().value
-      if (oldest !== undefined) this.notifiedDesktopKeys.delete(oldest)
+  private daemonStateCtx(): DaemonStateContext {
+    return {
+      paths: this.paths,
+      domain: this.domain,
+      outboxRelay: this.outboxRelay,
+      notifiedDesktopKeys: this.notifiedDesktopKeys,
+      buildInfo: this.buildInfo,
+      hostCompatibility: this.hostCompatibility,
+      features: this.features,
+      clockFn: this.clockFn,
+      setOwnsDaemonInfo: owns => { this.ownsDaemonInfo = owns },
+      notifyChange: (type, data) => this.notifyChange(type, data),
     }
-    this.outboxRelay.notifyDesktop(title, subtitle, message)
   }
 
-  private notifyTerminalDesktop(view: TicketView): void {
-    const isAutoPaused = view.status === 'paused'
-      && Boolean(view.waitReason && /^(?:\[Watchdog|\[预算熔断)/.test(view.waitReason))
-    if (!isAutoPaused && view.status !== 'completed' && view.status !== 'failed' && view.status !== 'needs_reconcile') return
-    if (view.status === 'completed') {
-      if (view.role === 'watchdog' || view.role === 'router') return
-      if (view.parentTicketId && view.role === 'reviewer') return
+  private adminRoutesCtx(): AdminRoutesContext {
+    return {
+      domain: this.domain,
+      paths: this.paths,
+      supervisor: this.supervisor,
+      isStopped: () => this.stopped,
+      verifyAdminAuth: (r, w) => this.verifyAdminAuth(r, w),
+      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
+      createStateBackup: reason => createStateBackup(this.daemonStateCtx(), reason),
+      notifyChange: (type, data) => this.notifyChange(type, data),
     }
-    const dedupeKey = `terminal:${view.id}:${view.status}:${view.assignmentId ?? ''}:${view.generation}:${view.refs.report ?? ''}`
-    const headline = isAutoPaused
-      ? 'Super Agent 工作已自动暂停'
-      : view.status === 'completed'
-        ? (view.deliveryStage === 'committed_unmerged'
-            ? 'Super Agent 工作已提交待合入'
-            : view.deliveryStage === 'delivery_unconfirmed'
-              ? 'Super Agent 工作交付待核实'
-              : 'Super Agent 工作已完成')
-        : view.status === 'failed'
-          ? 'Super Agent 工作失败需关注'
-          : 'Super Agent 工作需人工核对'
-    const subtitle = truncateText(view.title || view.id, 60)
-    const fallback = isAutoPaused ? '已自动暂停并保留现场' : view.status === 'completed' ? '已完成验收' : view.status === 'failed' ? '执行失败' : '需要人工核对'
-    const body = sanitizeCompactSummary(isAutoPaused ? (view.waitReason ?? fallback) : (view.summary ?? view.waitReason ?? fallback), 120) || fallback
-    this.notifyOnce(dedupeKey, headline, subtitle, body)
   }
 
-  private notifyAttentionDesktop(
-    record: { readonly id: string; readonly ticketId: string; readonly kind: string; readonly prompt: string },
-    ticket?: TicketSummaryView,
-  ): void {
-    const dedupeKey = `attention:${record.id}`
-    const kindLabel = record.kind === 'approval' ? '待审批' : '待答复'
-    const subtitle = `${truncateText(ticket?.title || record.ticketId, 52)} · ${kindLabel}`
-    const body = sanitizeCompactSummary(record.prompt, 120) || '需要你的确认'
-    this.notifyOnce(dedupeKey, 'Super Agent 需要你决定', subtitle, body)
-  }
-
-  private notifyPendingAttentions(ticketIds?: Iterable<string>): void {
-    const filter = ticketIds ? new Set(ticketIds) : undefined
-    for (const att of this.domain.store.listPendingAttentions()) {
-      if (filter && !filter.has(att.ticketId)) continue
-      this.notifyAttentionDesktop(att, this.domain.get(att.ticketId))
+  private opsRoutesCtx(): OpsRoutesContext {
+    return {
+      domain: this.domain,
+      paths: this.paths,
+      features: this.features,
+      isStopped: () => this.stopped,
+      getBoundPort: () => this.boundPort,
+      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
+      runSourcePollOnce: () => this.runSourcePollOnce(),
+      runWatchdogTick: () => this.runWatchdogTick(),
     }
   }
 
@@ -605,135 +538,9 @@ export class CoordinatorServer {
     await this.supervisor.waitForPendingVerifications()
   }
 
-  private collectStateBackupConfigFiles(): BackupConfigFileInput[] {
-    const files: BackupConfigFileInput[] = []
-    if (existsSync(this.paths.autoRoutePolicyPath)) {
-      files.push({ name: 'auto-route-policy.json', sourcePath: this.paths.autoRoutePolicyPath })
-    }
-    return files
-  }
-
-  private createStateBackup(reason: string): BackupMetadata {
-    return createConsistencyBackup({
-      backupsDir: this.paths.backupsDir,
-      reason,
-      gitSha: this.buildInfo.gitSha ?? 'unknown',
-      db: this.domain.db,
-      configFiles: this.collectStateBackupConfigFiles(),
-      now: this.clockFn,
-    })
-  }
-
-  private applyAutoRoutePolicyPatch(patch: {
-    defaultMode?: AutoRouteDecisionMode
-    surface?: PoolKey
-    mode?: AutoRouteMode
-    resetSurfaces?: boolean
-  }): { readonly policy: AutoRoutePolicy; readonly backup: BackupMetadata } {
-    const backup = this.createStateBackup('policy-change')
-    const next = this.domain.setAutoRoutePolicy(patch)
-    this.syncAutoRoutePolicyMirror()
-    this.notifyChange('policy.updated', { policy: next })
-    return { policy: next, backup }
-  }
-
-  private acquireDaemonLock(): void {
-    const placeholder = JSON.stringify({
-      pid: process.pid,
-      port: 0,
-      startedAt: new Date().toISOString(),
-      socketDir: this.paths.socketDir,
-    }, null, 2)
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        writeFileSync(this.paths.daemonInfoPath, placeholder, { flag: 'wx', mode: 0o600 })
-        chmodSync(this.paths.daemonInfoPath, 0o600)
-        this.ownsDaemonInfo = true
-        return
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-        let existingPid = 0
-        let existingPort = 0
-        try {
-          const parsed = asObj(JSON.parse(readFileSync(this.paths.daemonInfoPath, 'utf8')))
-          existingPid = typeof parsed.pid === 'number' ? parsed.pid : Number(parsed.pid ?? 0)
-          existingPort = typeof parsed.port === 'number' ? parsed.port : Number(parsed.port ?? 0)
-        } catch {
-          existingPid = 0
-        }
-        if (isPidAlive(existingPid)) {
-          throw new Error(`Coordinator 守护进程已在运行 (pid=${existingPid}, port=${existingPort})，拒绝重复启动`)
-        }
-        try { unlinkSync(this.paths.daemonInfoPath) } catch {}
-      }
-    }
-    throw new Error(`无法获取 Coordinator 单例锁: ${this.paths.daemonInfoPath}`)
-  }
-
-  private writeDaemonInfo(port: number): void {
-    const tmpPath = `${this.paths.daemonInfoPath}.${process.pid}.${randomUUID()}.tmp`
-    writeFileSync(tmpPath, JSON.stringify({
-      pid: process.pid,
-      port,
-      startedAt: this.buildInfo.startedAt,
-      socketDir: this.paths.socketDir,
-      buildInfo: this.buildInfo,
-      hostCompatibility: this.hostCompatibility,
-      features: this.features,
-    }, null, 2), { mode: 0o600 })
-    chmodSync(tmpPath, 0o600)
-    renameSync(tmpPath, this.paths.daemonInfoPath)
-  }
-
-  private syncAutoRoutePolicyMirror(): AutoRoutePolicy {
-    const policy = this.domain.getAutoRoutePolicy()
-    try {
-      saveAutoRoutePolicyFile(this.paths.autoRoutePolicyPath, policy)
-    } catch {}
-    return policy
-  }
-
-  private reconcileAutoRoutePolicyFromDisk(): AutoRoutePolicy {
-    const dbPolicy = this.domain.getAutoRoutePolicy()
-    const diskPolicy = loadAutoRoutePolicyFile(this.paths.autoRoutePolicyPath)
-    if (
-      existsSync(this.paths.autoRoutePolicyPath)
-      && (diskPolicy.version > dbPolicy.version || diskPolicy.updatedAt > dbPolicy.updatedAt)
-    ) {
-      this.createStateBackup('policy-change')
-      let current = this.domain.setAutoRoutePolicy({
-        defaultMode: diskPolicy.defaultMode,
-        resetSurfaces: true,
-      })
-      for (const s of POOL_KEYS) {
-        if (diskPolicy.surfaces[s] !== 'inherit') {
-          current = this.domain.setAutoRoutePolicy({ surface: s, mode: diskPolicy.surfaces[s] })
-        }
-      }
-      saveAutoRoutePolicyFile(this.paths.autoRoutePolicyPath, current)
-      return current
-    }
-    saveAutoRoutePolicyFile(this.paths.autoRoutePolicyPath, dbPolicy)
-    return dbPolicy
-  }
-
-  private syncWorkerSessionsMirror(newHandle?: WorkerHandle): void {
-    try {
-      const ids = this.domain.store.listAllWorkerHostSessionIds(5000)
-      saveWorkerSessionsFile(this.paths.workerSessionsPath, ids)
-      if (newHandle?.hostSessionId) {
-        const claimPath = join(this.paths.workerClaimsDir, `${sha256Hex(newHandle.hostSessionId)}.json`)
-        if (existsSync(claimPath)) {
-          try { unlinkSync(claimPath) } catch {}
-        }
-      }
-    } catch {}
-  }
-
   async start(): Promise<number> {
     if (this.server) return this.boundPort
-    this.acquireDaemonLock()
+    acquireDaemonLock(this.daemonStateCtx())
     const targetPort = this.requestedPort ?? this.domain.getSettings().listenPort ?? 0
     const server = createServer((req, res) => {
       void this.handleHttp(req, res)
@@ -751,9 +558,9 @@ export class CoordinatorServer {
       this.server = server
       this.boundPort = addr.port
       this.domain.setWorkerEndpoint(`http://127.0.0.1:${this.boundPort}/mcp/worker`)
-      this.writeDaemonInfo(this.boundPort)
-      this.reconcileAutoRoutePolicyFromDisk()
-      this.syncWorkerSessionsMirror()
+      writeDaemonInfo(this.daemonStateCtx(), this.boundPort)
+      reconcileAutoRoutePolicyFromDisk(this.daemonStateCtx())
+      syncWorkerSessionsMirror(this.daemonStateCtx())
       await this.eventStream.start()
       this.stopped = false
       this.supervisor.markRunning()
@@ -765,7 +572,7 @@ export class CoordinatorServer {
         if (this.domain.store.getDoc('native_request',item.id)) this.domain.expireAttention(item.id)
       }
       this.supervisor.restoreActiveWorkerTokens()
-      this.syncWorkerSessionsMirror()
+      syncWorkerSessionsMirror(this.daemonStateCtx())
       if (this.watchdogIntervalMs !== null && this.watchdogIntervalMs > 0) {
         this.watchdogTimer = setInterval(() => {
           void this.runWatchdogTick().catch(() => {})
@@ -803,7 +610,7 @@ export class CoordinatorServer {
   async stop(): Promise<void> {
     this.stopped = true
     this.supervisor.beginStop()
-    this.wakeAllWaiters('daemon_stopping')
+    wakeAllWaiters({ domain: this.domain, waitQueue: this.waitQueue }, 'daemon_stopping')
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer)
       this.watchdogTimer = null
@@ -845,7 +652,7 @@ export class CoordinatorServer {
   }
 
   private notifyChange(type: string, data: unknown): void {
-    this.evaluateWaiters()
+    evaluateWaiters({ domain: this.domain, waitQueue: this.waitQueue })
     if ((STREAM_EVENT_TYPES as readonly string[]).includes(type)) {
       if (this.eventStream.clientCount > 0) {
         const base = typeof data === 'object' && data !== null && !Array.isArray(data) ? data : { value: data }
@@ -865,8 +672,8 @@ export class CoordinatorServer {
           totalTokenUsage: routerData.totalTokenUsage,
           ...(watchdogTokenUsage ? { watchdogTokenUsage } : {}),
           ...(recentWatchdogDiagnoses.length > 0 ? { recentWatchdogDiagnoses } : {}),
-          pools: this.buildPools(allTickets),
-          outbox: this.recentOutbox(allTickets),
+          pools: buildPools({ domain: this.domain }, allTickets),
+          outbox: recentOutbox({ domain: this.domain }, allTickets),
         })
       } else {
         this.eventStream.advanceSeq()
@@ -903,7 +710,7 @@ export class CoordinatorServer {
           for (const entry of report.reconciled) {
             if (!entry.applied) continue
             const view = this.domain.get(entry.ticketId)
-            if (view) this.notifyTerminalDesktop(view)
+            if (view) notifyTerminalDesktop(this.daemonStateCtx(), view)
           }
           this.notifyChange('watchdog.reconciled', report)
         }
@@ -942,138 +749,91 @@ export class CoordinatorServer {
     const urlPath = (req.url ?? '/').split('?')[0] ?? '/'
 
     if (urlPath === '/mcp/worker') {
-      await this.handleWorkerEndpoint(req, res)
+      await handleWorkerEndpoint({
+        domain: this.domain,
+        supervisor: this.supervisor,
+        residentRouter: this.residentRouter,
+        drainOutbox: () => this.drainOutbox(),
+        notifyChange: (type, data) => this.notifyChange(type, data),
+        notifyAttentionDesktop: (record, ticket) => notifyAttentionDesktop(this.daemonStateCtx(), record, ticket),
+      }, req, res)
       return
     }
     if (urlPath === '/mcp') {
-      await this.handleRouterEndpoint(req, res)
+      await handleRouterEndpoint({
+        domain: this.domain,
+        paths: this.paths,
+        features: this.features,
+        residentRouter: this.residentRouter,
+        outboxRelay: this.outboxRelay,
+        sessions: this.sessions,
+        panelHtmlProvider: this.panelHtmlProvider,
+        verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
+        executeResidentRouterTool: (params, r) => executeResidentRouterTool(this.routerRoutesCtx(), params, r),
+        executeRouterTool: (session, params, r) => this.executeRouterTool(session, params, r),
+      }, req, res)
       return
     }
     if (urlPath === '/admin/reconcile-cancel') {
-      await this.handleAdminReconcileCancel(req, res)
+      await handleAdminReconcileCancel(this.adminRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/backup') {
-      await this.handleBackupEndpoint(req, res)
+      await handleBackupEndpoint(this.adminRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/router/foreground') {
       if (!this.features.crossSurfaceTakeover) return sendJson(res, 403, { error: featureDisabledMessage('crossSurfaceTakeover') })
-      return this.handleForeground(req, res)
+      return handleForeground({
+        domain: this.domain,
+        controlPlane: this.controlPlane,
+        verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
+      }, req, res)
     }
     if (urlPath === '/router/turn') {
-      await this.handleRouterTurn(req, res)
+      await handleRouterTurn(this.routerRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/router/heartbeat') {
-      await this.handleRouterHeartbeat(req, res)
+      await handleRouterHeartbeat(this.routerRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/router/push-claim') {
-      await this.handleRouterPushClaim(req, res)
+      await handleRouterPushClaim({
+        outboxRelay: this.outboxRelay,
+        windowLedger: this.windowLedger,
+        verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
+        isStopped: () => this.stopped,
+      }, req, res)
       return
     }
     if (urlPath === '/policy') {
-      await this.handlePolicyEndpoint(req, res)
+      await handlePolicyEndpoint(this.routerRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/events') {
-      await this.handleEventsEndpoint(req, res)
+      await handleEventsEndpoint(this.routerRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/threads/lifecycle') {
       if (!this.features.sourcePolling) return sendJson(res, 403, { error: featureDisabledMessage('sourcePolling') })
-      await this.handleThreadLifecycleEndpoint(req, res)
+      await handleThreadLifecycleEndpoint(this.routerRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/sources/poll') {
-      if (!this.features.sourcePolling) return sendJson(res, 403, { error: featureDisabledMessage('sourcePolling') })
-      if (req.method !== 'POST') {
-        sendJson(res, 405, { error: 'Sources poll 端点仅接受 POST' })
-        return
-      }
-      if (!this.verifyRouterAuth(req, res)) return
-      if (this.stopped) {
-        sendJson(res, 503, { error: 'Coordinator 正在停机' })
-        return
-      }
-      try {
-        const report = await this.runSourcePollOnce()
-        sendJson(res, 200, report)
-      } catch (error) {
-        sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
-      }
+      await handleSourcesPoll(this.opsRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/watchdog/once') {
-      if (req.method !== 'POST') {
-        sendJson(res, 405, { error: 'Watchdog 端点仅接受 POST' })
-        return
-      }
-      if (!this.verifyRouterAuth(req, res)) return
-      if (this.stopped) {
-        sendJson(res, 503, { error: 'Coordinator 正在停机' })
-        return
-      }
-      try {
-        const report = await this.runWatchdogTick()
-        sendJson(res, 200, { mode: 'daemon', port: this.boundPort, ...report })
-      } catch (error) {
-        sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
-      }
+      await handleWatchdogOnce(this.opsRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/watchdog/explain' && req.method === 'GET') {
-      if (!this.verifyRouterAuth(req, res)) return
-      if (!this.features.independentWatchdog) return sendJson(res, 403, { error: featureDisabledMessage('independentWatchdog') })
-      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
-      const ticketId = reqUrl.searchParams.get('ticket')?.trim() ?? ''
-      if (!ticketId) {
-        sendJson(res, 400, { error: '缺少 ticket 参数' })
-        return
-      }
-      const workspace = reqUrl.searchParams.get('workspace')?.trim()
-      if (workspace) {
-        const rawSurface = reqUrl.searchParams.get('surface')?.trim()
-        const rawSession = reqUrl.searchParams.get('clientSessionId')?.trim()
-        const channel = rawSurface && rawSession
-          ? { surface: parsePoolKey(rawSurface, 'surface'), clientSessionId: rawSession }
-          : undefined
-        if (!this.domain.canReadReference(ticketId.toUpperCase(), workspace, channel)) {
-          sendJson(res, 403, { error: '目标不属于当前工作区' })
-          return
-        }
-      }
-      const explanation = await new IndependentWatchdog(this.paths).explainTicket(ticketId)
-      sendJson(res, 200, explanation)
+      await handleWatchdogExplain(this.opsRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/router/delivery-audit' && req.method === 'GET') {
-      if (!this.verifyRouterAuth(req, res)) return
-      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
-      const outboxId = reqUrl.searchParams.get('outboxId')?.trim() ?? ''
-      if (!outboxId) {
-        sendJson(res, 400, { error: '缺少 outboxId 参数' })
-        return
-      }
-      const workspace = reqUrl.searchParams.get('workspace')?.trim()
-      if (workspace) {
-        const rawSurface = reqUrl.searchParams.get('surface')?.trim()
-        const rawSession = reqUrl.searchParams.get('clientSessionId')?.trim()
-        const channel = rawSurface && rawSession
-          ? { surface: parsePoolKey(rawSurface, 'surface'), clientSessionId: rawSession }
-          : undefined
-        if (!this.domain.canReadReference(`delivery:${outboxId}`, workspace, channel)) {
-          sendJson(res, 403, { error: '目标不属于当前工作区' })
-          return
-        }
-      }
-      const audit = getDeliveryAudit(this.domain.store, outboxId)
-      if (!audit) {
-        sendJson(res, 404, { error: '未找到投递审计记录' })
-        return
-      }
-      sendJson(res, 200, audit)
+      handleRouterDeliveryAudit(this.opsRoutesCtx(), req, res)
       return
     }
     if (urlPath === '/healthz' && req.method === 'GET') {
@@ -1105,79 +865,6 @@ export class CoordinatorServer {
     return true
   }
 
-  private async handleAdminReconcileCancel(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleAdminReconcileCancelFlow({
-      domain: this.domain,
-      paths: this.paths,
-      supervisor: this.supervisor,
-      isStopped: () => this.stopped,
-      verifyAdminAuth: (r, w) => this.verifyAdminAuth(r, w),
-      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
-      createStateBackup: reason => this.createStateBackup(reason),
-      notifyChange: (type, data) => this.notifyChange(type, data),
-    }, req, res)
-  }
-
-  private async handleBackupEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleBackupEndpointFlow({
-      domain: this.domain,
-      paths: this.paths,
-      supervisor: this.supervisor,
-      isStopped: () => this.stopped,
-      verifyAdminAuth: (r, w) => this.verifyAdminAuth(r, w),
-      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
-      createStateBackup: reason => this.createStateBackup(reason),
-      notifyChange: (type, data) => this.notifyChange(type, data),
-    }, req, res)
-  }
-
-  private async handleRouterEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleRouterEndpointFlow({
-      domain: this.domain,
-      paths: this.paths,
-      features: this.features,
-      residentRouter: this.residentRouter,
-      outboxRelay: this.outboxRelay,
-      sessions: this.sessions,
-      panelHtmlProvider: this.panelHtmlProvider,
-      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
-      executeResidentRouterTool: (params, r) => this.executeResidentRouterTool(params, r),
-      executeRouterTool: (session, params, r) => this.executeRouterTool(session, params, r),
-    }, req, res)
-  }
-
-  private parseChannelArgs(args: Record<string, unknown>): {
-    requestedSurface?: PoolKey
-    requestedClient?: string
-  } {
-    return parseChannelArgsFlow(args)
-  }
-
-  private assertChannelConsistent(
-    bound: ChannelContext,
-    requestedSurface?: PoolKey,
-    requestedClient?: string,
-  ): void {
-    assertChannelConsistentFlow(bound, requestedSurface, requestedClient)
-  }
-
-  private resolveSessionChannel(
-    session: RouterSession,
-    args: Record<string, unknown>,
-  ): ChannelContext | undefined {
-    return resolveSessionChannelFlow({ outboxRelay: this.outboxRelay }, session, args)
-  }
-
-  private peekSubmitChannel(session: RouterSession, args: Record<string, unknown>): ChannelContext {
-    return peekSubmitChannelFlow(session, args)
-  }
-
-  private refreshTranscriptUsagesThrottled(): void {
-    this.windowLedger.refreshTranscriptUsagesThrottled(() => {
-      void this.supervisor.scheduleControls().catch(() => {})
-    })
-  }
-
   async runSourcePollOnce(): Promise<SourcePollerReport> {
     if (this.sourcePollerInFlight) return this.sourcePollerInFlight
     this.sourcePollerInFlight = (async () => {
@@ -1193,48 +880,6 @@ export class CoordinatorServer {
     return this.sourcePollerInFlight
   }
 
-  private buildPanelStructuredContent(args: Record<string, unknown>, sessionChannel?: ChannelContext) {
-    return buildPanelStructuredContentFlow({ domain: this.domain, windowLedger: this.windowLedger }, args, sessionChannel)
-  }
-
-  private buildPools(allTickets: readonly TicketSummaryView[] = this.domain.listSummaries({ all: true })) {
-    return buildPoolsFlow({ domain: this.domain }, allTickets)
-  }
-
-  private recentOutbox(allTickets: readonly TicketSummaryView[] = this.domain.listSummaries({ all: true })): OutboxRecord[] {
-    return recentOutboxFlow({ domain: this.domain }, allTickets)
-  }
-
-  private evaluateWaitTargets(
-    reg: Pick<WaitRegistration, 'ticketIds' | 'trackedTicketIds' | 'surface' | 'clientSessionId' | 'workspace'>,
-  ): WaitTargetEvaluation {
-    return evaluateWaitTargetsFlow({ domain: this.domain }, reg)
-  }
-
-  private resolveWaiter(reg: WaitRegistration, wokenBy: WaitWakeReason, evaluated?: WaitTargetEvaluation): void {
-    resolveWaiterFlow({ domain: this.domain, waitQueue: this.waitQueue }, reg, wokenBy, evaluated)
-  }
-
-  private evaluateWaiters(): void {
-    evaluateWaitersFlow({ domain: this.domain, waitQueue: this.waitQueue })
-  }
-
-  private wakeAllWaiters(reason: WaitWakeReason): void {
-    wakeAllWaitersFlow({ domain: this.domain, waitQueue: this.waitQueue }, reason)
-  }
-
-  private async handleForeground(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleForegroundFlow({
-      domain: this.domain,
-      controlPlane: this.controlPlane,
-      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
-    }, req, res)
-  }
-
-  private checkForeground(id: string, channel: ChannelContext | undefined, expected: unknown): void {
-    checkForegroundFlow({ domain: this.domain }, id, channel, expected)
-  }
-
   private routerRoutesCtx(): RouterRoutesContext {
     return {
       domain: this.domain,
@@ -1245,65 +890,19 @@ export class CoordinatorServer {
       isStopped: () => this.stopped,
       verifyRouterAuth: (req, res) => this.verifyRouterAuth(req, res),
       executeRouterTool: (session, params, req) => this.executeRouterTool(session, params, req),
-      recordAgyAppEndpoint: (surface, clientSessionId, raw) => this.recordAgyAppEndpoint(surface, clientSessionId, raw),
-      checkForeground: (id, channel, expected) => this.checkForeground(id, channel, expected),
+      recordAgyAppEndpoint: (surface, clientSessionId, raw) => this.outboxRelay.recordAgyAppEndpoint(surface, clientSessionId, raw),
+      checkForeground: (id, channel, expected) => checkForeground({ domain: this.domain }, id, channel, expected),
       drainOutbox: () => this.drainOutbox(),
-      notifyPendingAttentions: ticketIds => this.notifyPendingAttentions(ticketIds),
+      notifyPendingAttentions: ticketIds => notifyPendingAttentions(this.daemonStateCtx(), ticketIds),
       notifyChange: (type, data) => this.notifyChange(type, data),
-      applyAutoRoutePolicyPatch: patch => this.applyAutoRoutePolicyPatch(patch),
-      parseChannelArgs: args => this.parseChannelArgs(args),
-      assertChannelConsistent: (bound, requestedSurface, requestedClient) => this.assertChannelConsistent(bound, requestedSurface, requestedClient),
+      applyAutoRoutePolicyPatch: patch => applyAutoRoutePolicyPatch(this.daemonStateCtx(), patch),
+      parseChannelArgs: args => parseChannelArgs(args),
+      assertChannelConsistent: (bound, requestedSurface, requestedClient) => assertChannelConsistent(bound, requestedSurface, requestedClient),
     }
   }
 
-  private async executeResidentRouterTool(params: Record<string, unknown>, req?: IncomingMessage) {
-    return await executeResidentRouterToolFlow(this.routerRoutesCtx(), params, req)
-  }
-
-  private async invokeToolForResidentRouter(name: string, args: Record<string, unknown>, envelope: TurnEnvelope) {
-    return await invokeToolForResidentRouterFlow(this.routerRoutesCtx(), name, args, envelope)
-  }
-
-  private async handleRouterTurn(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleRouterTurnFlow(this.routerRoutesCtx(), req, res)
-  }
-
-  private async handleRouterHeartbeat(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleRouterHeartbeatFlow(this.routerRoutesCtx(), req, res)
-  }
-
-  private async handleEventsEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleEventsEndpointFlow(this.routerRoutesCtx(), req, res)
-  }
-
-  private async handleThreadLifecycleEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleThreadLifecycleEndpointFlow(this.routerRoutesCtx(), req, res)
-  }
-
-  private async handlePolicyEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handlePolicyEndpointFlow(this.routerRoutesCtx(), req, res)
-  }
-
-  private resolveBoundForegroundHolder(session: RouterSession, channel: ChannelContext | undefined): ChannelContext | undefined {
-    return resolveBoundForegroundHolderFlow(session, channel)
-  }
-
-  private resolveExplicitCallerIdentity(
-    session: RouterSession,
-    args: Record<string, unknown>,
-    purpose: string,
-  ): { readonly channel: ChannelContext; readonly workspace?: string } {
-    return resolveExplicitCallerIdentityFlow(this.routerRoutesCtx(), session, args, purpose)
-  }
-
-  private resolveAmbiguousCallerIdentity(
-    session: RouterSession,
-    args: Record<string, unknown>,
-  ): { readonly channel: ChannelContext; readonly workspace?: string } {
-    return resolveAmbiguousCallerIdentityFlow(this.routerRoutesCtx(), session, args)
-  }
-
   private routerToolsCtx(): RouterToolsContext {
+    const routesCtx = this.routerRoutesCtx()
     return {
       domain: this.domain,
       paths: this.paths,
@@ -1313,47 +912,25 @@ export class CoordinatorServer {
       controlPlane: this.controlPlane,
       waitQueue: this.waitQueue,
       isStopped: () => this.stopped,
-      applyAutoRoutePolicyPatch: patch => this.applyAutoRoutePolicyPatch(patch),
-      resolveSessionChannel: (session, args) => this.resolveSessionChannel(session, args),
-      resolveBoundForegroundHolder: (session, channel) => this.resolveBoundForegroundHolder(session, channel),
-      resolveExplicitCallerIdentity: (session, args, label) => this.resolveExplicitCallerIdentity(session, args, label),
-      resolveAmbiguousCallerIdentity: (session, args) => this.resolveAmbiguousCallerIdentity(session, args),
-      peekSubmitChannel: (session, args) => this.peekSubmitChannel(session, args),
-      checkForeground: (id, channel, expected) => this.checkForeground(id, channel, expected),
-      refreshTranscriptUsagesThrottled: () => this.refreshTranscriptUsagesThrottled(),
-      buildPanelStructuredContent: (args, sessionChannel) => this.buildPanelStructuredContent(args, sessionChannel),
-      evaluateWaitTargets: reg => this.evaluateWaitTargets(reg),
-      resolveWaiter: (reg, wokenBy) => this.resolveWaiter(reg, wokenBy),
+      applyAutoRoutePolicyPatch: patch => applyAutoRoutePolicyPatch(this.daemonStateCtx(), patch),
+      resolveSessionChannel: (session, args) => resolveSessionChannel({ outboxRelay: this.outboxRelay }, session, args),
+      resolveBoundForegroundHolder: (session, channel) => resolveBoundForegroundHolder(session, channel),
+      resolveExplicitCallerIdentity: (session, args, label) => resolveExplicitCallerIdentity(routesCtx, session, args, label),
+      resolveAmbiguousCallerIdentity: (session, args) => resolveAmbiguousCallerIdentity(routesCtx, session, args),
+      peekSubmitChannel: (session, args) => peekSubmitChannel(session, args),
+      checkForeground: (id, channel, expected) => checkForeground({ domain: this.domain }, id, channel, expected),
+      refreshTranscriptUsagesThrottled: () => this.windowLedger.refreshTranscriptUsagesThrottled(() => {
+        void this.supervisor.scheduleControls().catch(() => {})
+      }),
+      buildPanelStructuredContent: (args, sessionChannel) => buildPanelStructuredContent({ domain: this.domain, windowLedger: this.windowLedger }, args, sessionChannel),
+      evaluateWaitTargets: reg => evaluateWaitTargets({ domain: this.domain }, reg),
+      resolveWaiter: (reg, wokenBy) => resolveWaiter({ domain: this.domain, waitQueue: this.waitQueue }, reg, wokenBy),
       notifyChange: (type, data) => this.notifyChange(type, data),
     }
   }
 
   private async executeRouterTool(session: RouterSession, params: Record<string, unknown>, req?: IncomingMessage) {
     return await executeRouterToolFlow(this.routerToolsCtx(), session, params, req)
-  }
-
-  private async handleWorkerEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleWorkerEndpointFlow({
-      domain: this.domain,
-      supervisor: this.supervisor,
-      residentRouter: this.residentRouter,
-      drainOutbox: () => this.drainOutbox(),
-      notifyChange: (type, data) => this.notifyChange(type, data),
-      notifyAttentionDesktop: (record, ticket) => this.notifyAttentionDesktop(record, ticket),
-    }, req, res)
-  }
-
-  private recordAgyAppEndpoint(surface: PoolKey, clientSessionId: string, raw: unknown): void {
-    this.outboxRelay.recordAgyAppEndpoint(surface, clientSessionId, raw)
-  }
-
-  private async handleRouterPushClaim(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    return await handleRouterPushClaimFlow({
-      outboxRelay: this.outboxRelay,
-      windowLedger: this.windowLedger,
-      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
-      isStopped: () => this.stopped,
-    }, req, res)
   }
 
   drainOutbox(): void {
