@@ -39,18 +39,18 @@ L3 以后的任务卡在进入该层时再写，不提前展开。
 
 ## 4. 模块分类
 
-下表是初版分类，由 L0 测绘（任务 T0.2）核实后定稿，并由用户确认“默认关闭”的部分。
+下表已由 L0 测绘（任务 T0.2，见 [module-map.md](roadmap/module-map.md)）核实修订并经用户确认定稿。
 
-| 分类 | 含义 | 模块（初版） |
+| 分类 | 含义 | 模块（T0.2 测绘修订版） |
 |---|---|---|
-| **A 核心** | AGY App 主线必需，当前层可以修改 | `domain`、`store`、`contracts`、`http-mcp`、`cli`、`resident-router`、`adapters/agy-router-driver`、`adapters/agy-cli`、`adapters/agy-model-session`、`adapters/agy-result`、`adapters/agy-report-draft`、`adapters/agy-transcript`、`adapters/process-group`、`assignment-supervisor`、`execution-admission`、`outbox-relay`、`receipt-format`、`delivery-ledger`、`delivery-truth`、`event-attention-gate`、`input-evidence`、`window-session-ledger`、`reference-reader`、`router-context-cache`、`subtasks`、`control-plane-ops`、`workspace-manager`、`worktree-lifecycle`、`prepare-worktree`、`workspace-guard`、`path-isolation`、`hooks/*`、`hooks-config`、`bridges/*`、`watchdog`（仅静默探测与重启对账） |
-| **D 基础设施** | 共用底座，必要时可以修改 | `settings`、`paths`、`launchd`、`event-stream`、`store`、`privacy-guard`、`host-version`、`backup`、`read-only-pipe`、`cli-contracts` |
-| **F 冻结** | 保持开启，回归必须通过，不改、不扩展 | `panel`、`deploy`、`delivery-audit`、`model-router` |
-| **B 后置入口** | 默认关闭，L4/L5 再接回 | `adapters/codex-app-server`、`adapters/codex-router-driver`、`adapters/codex-transcript`、`codex-result`、`codex-inbox`、`inbox`、`adapters/seatbelt`，以及 `super-agent agy`、`super-agent codex` 包装器 |
-| **C 暂缓** | 默认关闭，L6 以后按需接回 | `watchdog-semantic`（语义巡检）、`watchdog-anomaly`（自动暂停）、`independent-watchdog`、`canary`、`report`、`report-metrics`、`decision-memory`、`source-poller`、`local-source`、`forge-channel`、`forge-providers`、`forge-delivery-runner`、`rex-observer`、`model-proof` 与 `model-evidence` 的结单强制门禁、硬预算 |
+| **A 核心** | AGY App 主线必需，当前层可以修改 | `domain`（不含 B/C 子簇）、`contracts`、`http-mcp`、`cli`、`resident-router`、`adapters/agy-router-driver`、`adapters/agy-cli`、`adapters/agy-model-session`、`adapters/agy-result`、`adapters/agy-report-draft`、`adapters/agy-transcript`、`adapters/process-group`、`assignment-supervisor`、`execution-admission`、`outbox-relay`、`receipt-format`、`delivery-truth`、`event-attention-gate`、`input-evidence`、`window-session-ledger`、`reference-reader`、`router-context-cache`、`subtasks`、`control-plane-ops`、`workspace-manager`、`worktree-lifecycle`、`prepare-worktree`、`workspace-guard`、`path-isolation`、`hooks/*`、`hooks-config`、`bridges/*`、`watchdog`（仅静默探测与重启对账） |
+| **D 基础设施** | 共用底座，必要时可以修改 | `settings`、`paths`、`launchd`、`event-stream`、`store`、`privacy-guard`、`host-version`、`backup`、`read-only-pipe`、`cli-contracts`、`model-evidence`（基础模型与推理强度检查） |
+| **F 冻结** | 保持开启，回归必须通过，不改、不扩展 | `panel`、`deploy`、`delivery-audit`、`delivery-ledger`、`model-router` |
+| **B 后置入口** | 默认关闭，L4/L5 再接回 | `adapters/codex-app-server`、`adapters/codex-router-driver`、`adapters/codex-transcript`、`codex-result`、`codex-inbox`、`inbox`、`adapters/seatbelt`、`domain` 跨窗/跨池接管迁移（`takeOverExecution`、`sa_takeover`、`/router/foreground`），以及 `super-agent agy`、`super-agent codex`、`super-agent inbox`、`super-agent await-outbox` 包装器 |
+| **C 暂缓** | 默认关闭，L6 以后按需接回 | `watchdog-semantic`（语义巡检）、`watchdog-anomaly`（自动暂停）、`independent-watchdog`、`canary`、`report`、`report-metrics`、`decision-memory`、`source-poller`、`local-source`、`forge-channel`、`forge-providers`、`forge-delivery-runner`、`rex-observer`、`model-proof`（三级模型证明结单强制门禁）、硬预算 |
 
 > [!NOTE]
-> 关闭 C 类功能时只关“自动触发”和“结单门禁”，数据记录可以保留。哪些模块必须保留数据记录，以 T0.2 测绘结论为准。
+> T0.2 测绘定稿：关闭 C 类功能时只关“自动触发”和“结单门禁”，保留 `assignment_model`/Token、`delivery_audit`/`outbox_ack`、`watchdog` 确定性状态与 `local_delivery` 四类记录；其余（`decision_memory`、`source_cursor`、`forge_*`、`watchdog_diagnosis`、`canary` 状态）可随对应开关停止写入。完整依据见 [module-map.md](roadmap/module-map.md)。
 
 ## 5. 核心闭环 10 步验收清单（AGY App）
 
