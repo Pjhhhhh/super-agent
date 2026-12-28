@@ -1,10 +1,8 @@
 /** @author Pjh */
-import { spawn, spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { spawn, } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath, } from 'node:url'
+import { dirname, join, } from 'node:path'
 import {
   NO_WORKSPACE_SCOPE,
   parseAutoRouteDecisionMode,
@@ -17,16 +15,9 @@ import {
   type PoolKey,
 } from './contracts.ts'
 import { Domain } from './domain.ts'
-import { createConsistencyBackup, inspectExistingSqliteStartupSha, listBackups } from './backup.ts'
-import { installHostHooks } from './hooks-config.ts'
+import { createConsistencyBackup, inspectExistingSqliteStartupSha, } from './backup.ts'
 import { CoordinatorServer } from './http-mcp.ts'
-import { installLaunchdAgents, uninstallLaunchdAgents } from './launchd.ts'
-import { deployRelease, rollbackRelease } from './deploy.ts'
-import { formatReportText, generateLedgerReport } from './report.ts'
-import type { DoctorOutput, PolicyStatusOutput } from './cli-contracts.ts'
-import { drainCanaryOutboxViaInbox, inspectDoctorDiagnostics, runCanarySuite } from './canary.ts'
-import { probeAgyHostCompatibility } from './host-version.ts'
-import { readReleaseMeta, resolveDefaultReleasesRoot } from './paths.ts'
+import type { PolicyStatusOutput } from './cli-contracts.ts'
 import {
   isLoopbackLsAddress,
   resolvePaths,
@@ -35,16 +26,9 @@ import {
   saveAutoRoutePolicyFile,
   type DaemonBuildInfo,
 } from './paths.ts'
-import { launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
-import { disabledFeatureForCliCommand, featureDisabledMessage, readFeaturesSafe, resolveRuntimeFeatureFlags } from './features.ts'
+import { disabledFeatureForCliCommand, featureDisabledMessage, resolveRuntimeFeatureFlags } from './features.ts'
 import { SourcePoller } from './source-poller.ts'
-import {
-  IndependentWatchdog,
-  applyWatchdogPolicyAdjustment,
-  listWatchdogPolicyHistory,
-  rollbackWatchdogPolicy,
-} from './independent-watchdog.ts'
 import { runAwaitOutboxCommand } from './cli/await-outbox.ts'
 import {
   assertNotBackgroundWorkerEnvironment,
@@ -58,9 +42,10 @@ import {
   parseEvidenceFlag,
   parseIntFlag,
   readAutoRoutePolicyReadOnly,
-  runWatchdogOnce,
   type ParsedCliArgs,
 } from './cli/client.ts'
+import { runInstallDeployCommand } from './cli/install-deploy.ts'
+import { runOpsObserveCommand } from './cli/ops-observe.ts'
 import { runForegroundSurfaceWrapperCommand, runInboxCommand } from './cli/surface-wrappers.ts'
 import { runAdminCancelReconcileIfRequested, runTicketCommand } from './cli/ticket-commands.ts'
 
@@ -481,388 +466,8 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     return
   }
 
-  if (command === 'watchdog') {
-    const paths = resolvePaths({ homeDir: homeOverride })
-    const explainId = parsed.flags.get('--explain')
-    if (explainId) {
-      const result = await new IndependentWatchdog(paths).explainTicket(explainId)
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
-      return
-    }
-    if (parsed.booleans.has('--policy-history')) {
-      process.stdout.write(`${JSON.stringify(listWatchdogPolicyHistory(paths), null, 2)}\n`)
-      return
-    }
-    const rollbackVer = parsed.flags.get('--rollback')
-    if (rollbackVer !== undefined) {
-      const target = parseIntFlag(rollbackVer, '--rollback', { min: 1 })
-      process.stdout.write(`${JSON.stringify(rollbackWatchdogPolicy(paths, target), null, 2)}\n`)
-      return
-    }
-    if (parsed.booleans.has('--policy-apply')) {
-      const reason = parsed.flags.get('--reason')?.trim() ?? ''
-      if (!reason) throw new Error('watchdog --policy-apply 需要 --reason')
-      const hardTimeoutRaw = parsed.flags.get('--hard-timeout')
-      const hardTimeoutMs = hardTimeoutRaw !== undefined
-        ? parseIntFlag(hardTimeoutRaw, '--hard-timeout', { min: 1000 })
-        : undefined
-      const entry = applyWatchdogPolicyAdjustment(paths, {
-        opId: randomUUID(),
-        author: 'user',
-        reason,
-        ...(hardTimeoutMs !== undefined ? { hardTimeoutMs } : {}),
-      })
-      process.stdout.write(`${JSON.stringify(entry, null, 2)}\n`)
-      return
-    }
-    const observer = parsed.booleans.has('--observe') ? new IndependentWatchdog(paths) : null
-    const inspect = () => observer ? observer.inspectOnce(parsed.flags.get('--ticket')) : runWatchdogOnce(homeOverride)
-    const once = parsed.booleans.has('--once')
-    if (once) {
-      const report = await inspect()
-      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
-      return
-    }
-    let running = false
-    const runTick = async () => {
-      if (running) return
-      running = true
-      try {
-        const report = await inspect()
-        process.stdout.write(`${JSON.stringify(report)}\n`)
-      } finally {
-        running = false
-      }
-    }
-    await runTick()
-    const timer = setInterval(() => {
-      void runTick().catch(error => {
-        process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
-      })
-    }, 60_000)
-    const shutdown = () => {
-      clearInterval(timer)
-      process.exit(0)
-    }
-    process.on('SIGINT', shutdown)
-    process.on('SIGTERM', shutdown)
-    await new Promise(() => {})
-    return
-  }
-
-  if (command === 'rex') {
-    const launch = await launchRexObserver({
-      ...(homeOverride !== undefined ? { homeDir: homeOverride } : {}),
-      dryRun: parsed.booleans.has('--dry-run'),
-      ...(process.env.SUPER_AGENT_REX_BIN?.trim() ? { rexBin: process.env.SUPER_AGENT_REX_BIN.trim() } : {}),
-    })
-    process.stdout.write(`${JSON.stringify(launch)}\n`)
-    return
-  }
-
-  if (command === 'watch') {
-    const noWorkspace = parsed.booleans.has('--no-workspace')
-    const rawWorkspace = parsed.flags.get('--workspace')
-    const surfaceRaw = parsed.flags.get('--surface')
-    if (noWorkspace && rawWorkspace !== undefined) {
-      throw new Error('--no-workspace 与 --workspace 不能同时指定')
-    }
-    const workspace = noWorkspace ? NO_WORKSPACE_SCOPE : rawWorkspace !== undefined ? normalizeWatchWorkspace(rawWorkspace) : undefined
-    const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : undefined
-    const controller = new AbortController()
-    process.on('SIGINT', () => controller.abort())
-    process.on('SIGTERM', () => controller.abort())
-    await runWatchObserver({
-      socketPath: resolvePaths({ homeDir: homeOverride }).eventsSockPath,
-      once: parsed.booleans.has('--once'),
-      filter: {
-        ...(workspace !== undefined ? { workspace } : {}),
-        ...(surface !== undefined ? { surface } : {}),
-      },
-      signal: controller.signal,
-    })
-    return
-  }
-
-  if (command === 'report') {
-    const paths = resolvePaths({ homeDir: homeOverride })
-    const since = parsed.flags.get('--since') ?? '24h'
-    const surfaceRaw = parsed.flags.get('--surface')
-    const surface = surfaceRaw ? parsePoolKey(surfaceRaw, 'surface') : null
-    const format = (parsed.flags.get('--format') ?? 'json').toLowerCase()
-    const report = generateLedgerReport({
-      dbPath: paths.dbPath,
-      since,
-      surface,
-      includeCanary: parsed.booleans.has('--include-canary'),
-    })
-    if (format === 'text') {
-      process.stdout.write(`${formatReportText(report)}\n`)
-    } else {
-      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
-    }
-    return
-  }
-
-  if (command === 'doctor') {
-    const paths = resolvePaths({ homeDir: homeOverride })
-    const hostCompatibility = probeAgyHostCompatibility()
-    const plistDir = parsed.flags.get('--plist-dir') ?? join(homedir(), 'Library', 'LaunchAgents')
-    const daemonPlist = join(plistDir, 'io.super-agent.coordinator.plist')
-    let launchdPointsToRelease = false
-    let launchdWorkingDir: string | null = null
-    if (existsSync(daemonPlist)) {
-      const xml = readFileSync(daemonPlist, 'utf8')
-      const m = /<key>WorkingDirectory<\/key>\s*<string>([^<]+)<\/string>/.exec(xml)
-      launchdWorkingDir = m ? m[1]!.trim() : null
-      launchdPointsToRelease = Boolean(launchdWorkingDir && launchdWorkingDir.includes('/releases/'))
-    }
-    const localMeta = readReleaseMeta()
-    const localGitSha = resolveRepoGitSha()
-    const settingsFile = settingsOverride ?? defaultSettingsPath(homeOverride)
-    const diag = inspectDoctorDiagnostics({
-      agyHooksPath: parsed.flags.get('--agy-hooks') ?? join(homedir(), '.gemini', 'config', 'hooks.json'),
-      codexHooksPath: parsed.flags.get('--codex-hooks') ?? join(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'), 'hooks.json'),
-      settingsFile,
-      launchdPointsToRelease,
-    })
-    const conn = (() => { try { return loadDaemonConnection(homeOverride) } catch { return null } })()
-    let daemon: DoctorOutput['daemon'] = { online: false }
-    if (conn) {
-      try {
-        const hz = await fetch(`http://127.0.0.1:${conn.port}/healthz`, { signal: AbortSignal.timeout(2_000) })
-        if (hz.ok) {
-          const body = await hz.json() as { pid?: number; port?: number; buildInfo?: DaemonBuildInfo }
-          const runningSha = body.buildInfo?.gitSha ?? null
-          daemon = {
-            online: true,
-            pid: body.pid ?? null,
-            port: body.port ?? conn.port,
-            buildInfo: body.buildInfo ?? null,
-            localGitSha,
-            versionSkew: Boolean(runningSha && localGitSha && runningSha !== localGitSha),
-          }
-        }
-      } catch (err) {
-        daemon = { online: false, error: err instanceof Error ? err.message : String(err) }
-      }
-    }
-    const doctorPayload = {
-      checkedAt: new Date().toISOString(),
-      homeDir: paths.homeDir,
-      daemon,
-      release: {
-        releasesRoot: resolveDefaultReleasesRoot(parsed.flags.get('--releases-dir')),
-        localReleaseMeta: localMeta,
-        launchdPlistPath: daemonPlist,
-        launchdWorkingDir,
-        launchdPointsToRelease,
-      },
-      hooks: diag.hooks,
-      settingsHealth: diag.settingsHealth,
-      hostCompatibility,
-      features: readFeaturesSafe(settingsFile),
-    } satisfies DoctorOutput
-    process.stdout.write(`${JSON.stringify(doctorPayload, null, 2)}\n`)
-    return
-  }
-
-  if (command === 'canary') {
-    const paths = resolvePaths({ homeDir: homeOverride })
-    const conn = loadDaemonConnection(homeOverride)
-    if (!conn) throw new Error('Coordinator 守护进程未在线，无法执行 canary')
-    const raw = parsed.flags.get('--surface')?.trim()
-    const targets: PoolKey[] = raw === 'all' ? ['agy-cli', 'codex-cli'] : [raw ? parsePoolKey(raw, 'surface') : 'agy-cli']
-    const tRaw = parsed.flags.get('--timeout-ms')
-    const timeoutMs = tRaw ? parseIntFlag(tRaw, '--timeout-ms', { min: 1_000, max: 600_000 }) : 90_000
-    const results = []
-    for (const s of targets) results.push(await runCanarySuite({ homeDir: paths.homeDir, surface: s, timeoutMs, verifyRealExecution: true, drainOutbox: args => drainCanaryOutboxViaInbox(conn, args), caller: { callTool: (n, a, sv, sid, ws) => callRouterMcpTool(conn, n, a, sv, sid, ws) as Promise<Record<string, unknown>> } }))
-    const out = targets.length === 1 ? results[0]! : { ok: results.every(r => r.ok), results }
-    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`)
-    if (!out.ok) process.exitCode = 1
-    return
-  }
-
-  if (command === 'deploy') {
-    const paths = resolvePaths({ homeDir: homeOverride })
-    const sourceRepoDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-    const releasesRoot = parsed.flags.get('--releases-dir')
-    const plistDir = parsed.flags.get('--plist-dir')
-    const loadLaunchd = !parsed.booleans.has('--no-load')
-    const explicitSyncHooks = parsed.booleans.has('--sync-hooks')
-    const noSyncHooks = parsed.booleans.has('--no-sync-hooks')
-    const syncHooks = noSyncHooks ? false : (explicitSyncHooks || (loadLaunchd && !releasesRoot && !plistDir))
-    const agyHooksPath = parsed.flags.get('--agy-hooks')
-    const codexHooksPath = parsed.flags.get('--codex-hooks')
-    const healthTimeoutRaw = parsed.flags.get('--health-timeout-ms')
-    const healthTimeoutMs = healthTimeoutRaw ? parseIntFlag(healthTimeoutRaw, '--health-timeout-ms', { min: 200, max: 120_000 }) : 10_000
-    if (parsed.booleans.has('--rollback-release') || parsed.positionals[0] === 'rollback') {
-      const rolled = await rollbackRelease({
-        releasesRoot,
-        paths,
-        plistDir,
-        loadLaunchd,
-        syncHooks,
-        agyHooksPath,
-        codexHooksPath,
-        sourceRepoDir,
-        healthTimeoutMs,
-      })
-      process.stdout.write(`${JSON.stringify(rolled, null, 2)}\n`)
-      if (!rolled.ok) process.exitCode = 1
-      return
-    }
-    const wantCanary = parsed.booleans.has('--canary') && !parsed.booleans.has('--no-canary')
-    const result = await deployRelease({
-      sourceRepoDir,
-      ref: parsed.flags.get('--ref'),
-      releasesRoot,
-      paths,
-      plistDir,
-      loadLaunchd,
-      syncHooks,
-      agyHooksPath,
-      codexHooksPath,
-      skipChecks: parsed.booleans.has('--skip-checks'),
-      skipInstall: parsed.booleans.has('--skip-install'),
-      healthTimeoutMs,
-      ...(wantCanary
-        ? {
-            canaryFn: async () => {
-              const conn = loadDaemonConnection(homeOverride)
-              if (!conn) return { ok: false, error: '金丝雀阶段守护进程不可达' }
-              const canaryTimeoutRaw = parsed.flags.get('--timeout-ms')
-              const canaryTimeoutMs = canaryTimeoutRaw ? parseIntFlag(canaryTimeoutRaw, '--timeout-ms', { min: 1_000, max: 600_000 }) : 180_000
-              const cRaw = parsed.flags.get('--canary-surface')?.trim()
-              const avail: PoolKey[] = (['agy', 'codex'] as const).flatMap((b, i) => spawnSync('which', [b], { stdio: 'ignore' }).status === 0 ? [i === 0 ? 'agy-cli' : 'codex-cli'] : [])
-              const canaryTargets: PoolKey[] = cRaw === 'all' ? ['agy-cli', 'codex-cli'] : cRaw ? [parsePoolKey(cRaw, 'canary-surface')] : (avail.length ? avail : ['agy-cli'])
-              const failures: string[] = []
-              for (const s of canaryTargets) {
-                const c = await runCanarySuite({ homeDir: paths.homeDir, surface: s, timeoutMs: canaryTimeoutMs, verifyRealExecution: true, drainOutbox: args => drainCanaryOutboxViaInbox(conn, args), caller: { callTool: (n, a, sv, sid, ws) => callRouterMcpTool(conn, n, a, sv, sid, ws) as Promise<Record<string, unknown>> } })
-                if (!c.ok) failures.push(`[${s}] ${c.checks.filter(x => !x.ok).map(x => x.error ?? x.id).join('；')}`)
-              }
-              return { ok: failures.length === 0, ...(failures.length ? { error: failures.join(' | ') } : {}) }
-            },
-          }
-        : {}),
-    })
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
-    if (!result.ok) process.exitCode = 1
-    return
-  }
-
-  if (command === 'install-launchd') {
-    const plistDir = parsed.flags.get('--plist-dir')
-    const load = !parsed.booleans.has('--no-load')
-    if (parsed.booleans.has('--uninstall')) {
-      const res = uninstallLaunchdAgents({ plistDir, unload: load })
-      process.stdout.write(`${JSON.stringify(res)}\n`)
-      return
-    }
-    const paths = resolvePaths({ homeDir: homeOverride })
-    const cliEntry = fileURLToPath(import.meta.url)
-    const res = installLaunchdAgents({ paths, cliEntry, plistDir, load })
-    process.stdout.write(`${JSON.stringify(res)}\n`)
-    return
-  }
-
-  if (command === 'install-hooks') {
-    assertNotBackgroundWorkerEnvironment('install-hooks')
-    if (parsed.flags.has('--home') && !homeOverride?.trim()) {
-      throw new Error('--home 不能为空')
-    }
-    const res = installHostHooks({
-      ...(homeOverride ? { homeDir: homeOverride } : {}),
-      agyHooksPath: parsed.flags.get('--agy-hooks'),
-      codexHooksPath: parsed.flags.get('--codex-hooks'),
-      uninstall: parsed.booleans.has('--uninstall'),
-      dryRun: parsed.booleans.has('--dry-run'),
-    })
-    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`)
-    return
-  }
-
-  if (command === 'backup') {
-    if (parsed.flags.has('--home') && !homeOverride?.trim()) {
-      throw new Error('--home 不能为空')
-    }
-    assertNotBackgroundWorkerEnvironment('backup')
-    if (parsed.positionals.length > 0) {
-      throw new Error(`backup 不接受位置参数: ${parsed.positionals.join(' ')}`)
-    }
-    for (const flag of parsed.flags.keys()) {
-      if (flag !== '--reason' && flag !== '--home') {
-        throw new Error(`backup 不支持选项: ${flag}`)
-      }
-    }
-    for (const flag of parsed.booleans) {
-      if (flag !== '--list') {
-        throw new Error(`backup 不支持布尔选项: ${flag}`)
-      }
-    }
-    const isList = parsed.booleans.has('--list')
-    const rawReason = parsed.flags.get('--reason')
-    if (isList && rawReason !== undefined) {
-      throw new Error('backup --list 与 --reason 不能同时指定')
-    }
-    if (rawReason !== undefined && !rawReason.trim()) {
-      throw new Error('--reason 不能为空')
-    }
-    const reason = rawReason?.trim() || 'manual'
-    const paths = resolvePaths({ homeDir: homeOverride })
-    const daemonState = inspectCoordinatorState(paths)
-
-    if (daemonState.state === 'unknown') {
-      throw new Error(`${daemonState.reason}，禁止本地回退备份`)
-    }
-    if (daemonState.state === 'online') {
-      const envTimeout = Number(process.env.SA_BACKUP_HTTP_TIMEOUT_MS)
-      const timeoutMs = Number.isFinite(envTimeout) && envTimeout >= 50 && envTimeout <= 60_000
-        ? Math.trunc(envTimeout)
-        : 15_000
-      const res = await fetch(`http://127.0.0.1:${daemonState.conn.port}/backup`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${daemonState.conn.authToken}`,
-        },
-        body: JSON.stringify(isList ? { list: true } : { reason }),
-      })
-      if (!res.ok) {
-        const text = (await res.text().catch(() => '')).trim()
-        let detail = text
-        if (text) {
-          try {
-            const errBody = JSON.parse(text) as { error?: unknown }
-            if (typeof errBody.error === 'string' && errBody.error.trim()) detail = errBody.error.trim()
-          } catch {}
-        }
-        throw new Error(detail ? `在线备份请求失败 (HTTP ${res.status}): ${detail}` : `在线备份请求失败 (HTTP ${res.status})`)
-      }
-      const payload = await res.json()
-      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
-      return
-    }
-
-    if (isList) {
-      process.stdout.write(`${JSON.stringify({ ok: true, backups: listBackups(paths.backupsDir) }, null, 2)}\n`)
-      return
-    }
-    const dbNonEmpty = inspectExistingSqliteStartupSha(paths.dbPath).nonEmpty
-    const configFiles = existsSync(paths.autoRoutePolicyPath)
-      ? [{ name: 'auto-route-policy.json', sourcePath: paths.autoRoutePolicyPath }]
-      : []
-    const backup = createConsistencyBackup({
-      backupsDir: paths.backupsDir,
-      reason,
-      gitSha: resolveRepoGitSha() ?? 'unknown',
-      ...(dbNonEmpty ? { dbPath: paths.dbPath } : {}),
-      configFiles,
-    })
-    process.stdout.write(`${JSON.stringify(backup, null, 2)}\n`)
-    return
-  }
+  if (await runOpsObserveCommand(command, parsed, homeOverride, settingsOverride)) return
+  if (await runInstallDeployCommand(command, parsed, homeOverride)) return
 
   if (command === 'on' || command === 'off' || command === 'policy') {
     const paths = resolvePaths({ homeDir: homeOverride })
