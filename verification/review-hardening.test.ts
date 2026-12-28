@@ -11,6 +11,7 @@ import { applyWatchdogPolicyAdjustment, IndependentWatchdog } from '../src/indep
 import { ingestLocalSource } from '../src/local-source.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
+import { withFeatures } from './test-features.ts'
 
 test('审查修复 P0-1：预算超限暂停自身，不击穿 dispatchLaunches 且不阻塞同池其他工单', async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-rv-budget-')))
@@ -19,7 +20,7 @@ test('审查修复 P0-1：预算超限暂停自身，不击穿 dispatchLaunches 
   const paths = resolvePaths({ homeDir: join(root, 'home') })
   const adapter = new InMemoryExecutorAdapter()
   const c = new CoordinatorServer({
-    paths, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS, adapters: { memory: adapter }, watchdogIntervalMs: null,
+    paths, port: 0, settings: withFeatures(['hardBudget', 'independentWatchdog', 'sourcePolling', 'crossSurfaceTakeover']), adapters: { memory: adapter }, watchdogIntervalMs: null,
   })
   await c.start()
   t.after(() => c.stop())
@@ -59,7 +60,7 @@ test('审查修复 P0-2：/watchdog/explain 与 /router/delivery-audit 拒绝跨
   const paths = resolvePaths({ homeDir: join(root, 'home') })
   const adapter = new InMemoryExecutorAdapter()
   const c = new CoordinatorServer({
-    paths, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS, adapters: { memory: adapter }, watchdogIntervalMs: null,
+    paths, port: 0, settings: withFeatures(['hardBudget', 'independentWatchdog', 'sourcePolling', 'crossSurfaceTakeover']), adapters: { memory: adapter }, watchdogIntervalMs: null,
   })
   await c.start()
   t.after(() => c.stop())
@@ -166,7 +167,7 @@ test('审查修复 P1：Watchdog 策略生效与 worktree 精准匹配', async t
   const ws = join(root, 'repo')
   mkdirSync(ws)
   const pathsA = resolvePaths({ homeDir: homeA })
-  const cA = new CoordinatorServer({ paths: pathsA, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS, adapters: { memory: new InMemoryExecutorAdapter() }, watchdogIntervalMs: null })
+  const cA = new CoordinatorServer({ paths: pathsA, port: 0, settings: withFeatures(['independentWatchdog', 'hardBudget']), adapters: { memory: new InMemoryExecutorAdapter() }, watchdogIntervalMs: null })
   await cA.start()
   t.after(async () => { await cA.stop() })
 
@@ -188,6 +189,7 @@ test('审查修复 P1/P2：Outbox 脱敏、local-source 撤回重放返回 retra
   const settingsPath = join(root, 'settings.json')
   writeFileSync(settingsPath, JSON.stringify({
     sources: { enabled: true, local: [{ kind: 'email', instance: 'm.test', account: 'u', workspace: ws, allowedAuthors: ['u'] }] },
+    features: { sourcePolling: true, independentWatchdog: true, hardBudget: true },
     pools: {
       'codex-cli': {
         roles: { worker: { model: 'primary-m', fallbacks: [{ model: 'fallback-m', reasoningEffort: 'low' }] } },

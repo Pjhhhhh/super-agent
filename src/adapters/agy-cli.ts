@@ -31,15 +31,10 @@ import {
   type WorkerInput,
 } from '../contracts.ts'
 import { evaluateHostInputHistory } from '../input-evidence.ts'
-import {
-  assertModelAndEffortConsistent,
-  extractModelConfigFromOptions,
-  extractModelConfigFromUpdate,
-  isAgyOrchestratorModel,
-  type AgyObservedModelConfig,
-} from '../model-evidence.ts'
+import { assertModelAndEffortConsistent, extractModelConfigFromOptions, extractModelConfigFromUpdate, isAgyOrchestratorModel, type AgyObservedModelConfig } from '../model-evidence.ts'
 import { applyAgySessionModel } from './agy-model-session.ts'
 import { evaluateAgyRuntimeEvidence } from '../model-proof.ts'
+import { resolveRuntimeFeatureFlags } from '../features.ts'
 import {
   ensureIsolatedAgyGeminiDir,
   ensureIsolatedAgyWorkerGeminiDir, resolveWorkerBrainTarget,
@@ -133,6 +128,7 @@ export interface AgyCliAdapterOptions {
   readonly onAsyncError?: (info: AgyCliAsyncError) => void
   readonly onAsyncEvent?: (event: WorkerAsyncEvent) => void
   readonly useSeatbelt?: boolean
+  readonly seatbeltFeatureEnabled?: boolean
   /** session/prompt 未设超时时使用。0 表示不限时。 */
   readonly promptTimeoutMs?: number
 }
@@ -350,7 +346,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   constructor(private readonly options: AgyCliAdapterOptions) {
     this.agyBin = options.agyBin ?? 'agy'
     this.usesDefaultBaseArgs = !options.baseArgs
-    this.useSeatbelt = options.useSeatbelt ?? false
+    this.useSeatbelt = Boolean(options.useSeatbelt && (options.seatbeltFeatureEnabled ?? resolveRuntimeFeatureFlags({ homeDir: options.paths.homeDir }).seatbelt))
     this.seatbeltActive = this.usesDefaultBaseArgs && this.useSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)
     this.capabilities = { canSteerInFlight: false, canDeliverWhenIdle: true, canStopHard: true, canResume: true, canCollectMissedResult: true, supportsAttentionBridge: true, isolation: this.seatbeltActive ? 'seatbelt' : 'process_group', canEnforceReadOnly: true }
     this.baseArgs = options.baseArgs ? [...options.baseArgs] : [...DEFAULT_AGY_CLI_ARGS]

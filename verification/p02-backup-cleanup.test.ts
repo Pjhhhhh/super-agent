@@ -30,6 +30,7 @@ import { installHostHooks } from '../src/hooks-config.ts'
 import { buildResidentRouterPrompt } from '../src/resident-router.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
+import { withFeatures, writeFeaturesSettings } from './test-features.ts'
 import { ensurePaths, resolvePaths, saveAutoRoutePolicyFile } from '../src/paths.ts'
 import { Store } from '../src/store.ts'
 import { WorkspaceManager, type AllocatedWorktree, type WorktreeCleanupResult } from '../src/workspace-manager.ts'
@@ -47,7 +48,7 @@ function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
 
 function makeMemorySettings(): HostRoutingSettings {
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['codexSurface', 'agyCliSurface']),
     pools: {
       'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], maxWorkers: 4 },
       'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], maxWorkers: 4 },
@@ -310,12 +311,12 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
     writeFileSync(agyHooksPath, initialAgyHook, 'utf8')
     writeFileSync(codexHooksPath, initialCodexHook, 'utf8')
 
-    const dryRes = installHostHooks({ agyHooksPath, codexHooksPath, homeDir, dryRun: true })
+    const dryRes = installHostHooks({ agyHooksPath, codexHooksPath, homeDir, dryRun: true, codexSurfaceEnabled: true })
     assert.equal(dryRes.backup, null)
     assert.equal(existsSync(paths.backupsDir), false, 'install-hooks --dry-run 不得生成备份')
     assert.equal(readFileSync(agyHooksPath, 'utf8'), initialAgyHook)
 
-    const isolatedCustomRes = installHostHooks({ agyHooksPath, codexHooksPath })
+    const isolatedCustomRes = installHostHooks({ agyHooksPath, codexHooksPath, codexSurfaceEnabled: true })
     assert.ok(isolatedCustomRes.backup)
     assert.equal(existsSync(join(dir, 'custom-hooks', '.super-agent-backups')), true, '未传 homeDir 的自定义 Hook 路径测试备份仅落入测试临时目录')
     assert.equal(existsSync(paths.backupsDir), false)
@@ -593,6 +594,7 @@ test('P0.2-2 install-hooks、/policy、/admin/reconcile-cancel 变更前自动�
     } finally {
       await server.stop()
     }
+    writeFeaturesSettings(homeDir, ['codexSurface', 'agyCliSurface'])
 
     const offlinePolicyCountBefore = listBackups(paths.backupsDir).length
     await execFile(TRUSTED_NODE, [CLI_SCRIPT, 'policy', 'set', 'passthrough', '--home', homeDir], { encoding: 'utf8' })
@@ -1058,6 +1060,7 @@ test('P0.2-3 super-agent backup 在线/离线边界、Origin 403、严禁离线�
     } finally {
       await server.stop()
     }
+    writeFeaturesSettings(homeDir, ['codexSurface', 'agyCliSurface'])
 
     const hangingServer = createServer(() => {})
     await new Promise<void>(resolveListen => hangingServer.listen(0, '127.0.0.1', () => resolveListen()))
@@ -1562,6 +1565,7 @@ test('P0.2-4 取消工单受管 worktree 与 -d 分支自动回收、保护矩�
     } finally {
       await server.stop()
     }
+    writeFeaturesSettings(homeDir, ['codexSurface', 'agyCliSurface'])
   })
 })
 
@@ -1674,6 +1678,7 @@ test('P0.2-5 Router 与 Worker 按宿主对齐临时/隔离目录及用户显式
     } finally {
       await server.stop()
     }
+    writeFeaturesSettings(homeDir, ['codexSurface', 'agyCliSurface'])
   })
 })
 
@@ -1734,6 +1739,7 @@ test('P0.2-6 越界 PID 三态、纯只读 policy status、跨重启错误唯一
 
     const pidHome = join(dir, 'pid-guard-home')
     mkdirSync(pidHome, { recursive: true })
+    writeFeaturesSettings(pidHome, ['codexSurface', 'agyCliSurface'])
     const pidPaths = resolvePaths({ homeDir: pidHome })
     const pidWorkspace = join(dir, 'pid-repo')
     mkdirSync(pidWorkspace, { recursive: true })

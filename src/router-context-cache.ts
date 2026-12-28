@@ -2,6 +2,7 @@
 import { existsSync, statSync } from 'node:fs'
 import { isNoWorkspace } from './contracts.ts'
 import { callDecisionMemory } from './decision-memory.ts'
+import { isFeatureEnabled } from './features.ts'
 import type { Domain } from './domain.ts'
 import type { AppliedRouterOp, TurnEnvelope } from './resident-router.ts'
 import type { Store } from './store.ts'
@@ -81,7 +82,7 @@ export function buildRouterContinuityLines(input: {
   const { domain, envelope, includeTurnDigest } = input
   if (envelope.kind !== 'window') return []
   const lines: string[] = []
-  if (!isNoWorkspace(envelope.workspace) && existsSync(envelope.workspace)) {
+  if (isFeatureEnabled(domain.getSettings(), 'decisionMemory') && !isNoWorkspace(envelope.workspace) && existsSync(envelope.workspace)) {
     let isDir = false
     try { isDir = statSync(envelope.workspace).isDirectory() } catch {}
     if (isDir) {

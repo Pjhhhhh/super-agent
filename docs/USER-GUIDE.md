@@ -323,7 +323,41 @@ super-agent doctor
 }
 ```
 
-保存后设置权限：`chmod 600 ~/.config/super-agent/settings.json`。如需启用选配非缓存硬预算上限，在 `guardrails` 中增加 `"defaultBudgetTokens": 500000`（按实际需要调整数值）。
+保存后设置权限：`chmod 600 ~/.config/super-agent/settings.json`。如需启用选配非缓存硬预算上限，在 `guardrails` 中增加 `"defaultBudgetTokens": 500000`（按实际需要调整数值），并同时开启 `features.hardBudget`。
+
+### 功能开关（`features`）
+
+在 `settings.json` 顶层使用 `features` 对象控制后置入口（B 类）与暂缓功能（C 类），全部键**默认 `false`**，关闭时不删除代码：
+
+| 键名 | 分类 | 说明 |
+|---|---|---|
+| `codexSurface` | B | `codex-cli` 前台入口、Codex 适配器与 Codex Hook 写入 |
+| `agyCliSurface` | B | `agy-cli` 前台包装器与 Hook（不影响 AGY App 后台 Worker） |
+| `crossSurfaceTakeover` | B | `sa_takeover`、`/router/foreground`、CLI `takeover` 与 `/sa takeover` |
+| `seatbelt` | B | `adapters/seatbelt.ts` 外层宿主沙箱包裹 |
+| `watchdogSemantic` | C | Watchdog 语义探测与 `diagnose` 钩子 |
+| `watchdogAutoStop` | C | Watchdog 自动暂停动作 |
+| `independentWatchdog` | C | `sa_diagnose`、`/watchdog/explain`、CLI `watchdog` 与动态策略 |
+| `canaryGate` | C | CLI `canary`、`deploy --canary` 与金丝雀即时清理特判 |
+| `ledgerReport` | C | CLI `report` |
+| `decisionMemory` | C | `sa_memory` 工具与上下文长期决定召回 |
+| `sourcePolling` | C | `sourcePollerTimer`、`/sources/poll`、`/threads/lifecycle`、`sa_subscribe`、外部 `/events` 与相关 CLI |
+| `forgeDelivery` | C | 远端 PR 创建与自动合入（关闭时仅执行本地校验与快进合入） |
+| `rexObserver` | C | CLI `rex` 分屏观察器 |
+| `modelProofGate` | C | 三级模型证明结单强拒绝门禁（保留 `assignment_model` 记录） |
+| `hardBudget` | C | 硬预算自动熔断（保留 Token 用量累计） |
+
+开启单个功能示例（修改后重启 Coordinator 生效；可通过 `super-agent doctor` 输出的 `features` 字段核对当前状态）：
+
+```json
+{
+  "features": {
+    "decisionMemory": true
+  }
+}
+```
+
+调用已关闭的 CLI 子命令、HTTP 路由或 MCP 工具时，会返回提示 `功能已关闭，见 docs/ROADMAP.md（features.<key>）`。
 
 ---
 

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { createConsistencyBackup, inspectExistingSqliteStartupSha, type BackupConfigFileInput, type BackupMetadata } from './backup.ts'
 import { NO_WORKSPACE_SCOPE, type PoolKey } from './contracts.ts'
 import { resolvePaths, resolveRepoGitSha } from './paths.ts'
+import { resolveRuntimeFeatureFlags } from './features.ts'
 
 export type HookHostKind = 'agy' | 'codex'
 
@@ -19,6 +20,7 @@ export interface InstallHooksOptions {
   readonly gitSha?: string
   readonly uninstall?: boolean
   readonly dryRun?: boolean
+  readonly codexSurfaceEnabled?: boolean
 }
 
 export interface InstallHooksResult {
@@ -166,40 +168,44 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
   }
 
   const codexRoot = { ...readJsonObjectOrEmpty(codexHooksPath) }
-  const existingCodexHooks = (
-    typeof codexRoot.hooks === 'object' && codexRoot.hooks !== null && !Array.isArray(codexRoot.hooks)
-      ? { ...(codexRoot.hooks as Record<string, unknown>) }
-      : {}
-  )
-  const codexEvents: Array<{ readonly event: string; readonly matcher?: string }> = [
-    { event: 'SessionStart', matcher: 'startup|resume|clear|compact' },
-    { event: 'UserPromptSubmit' },
-    { event: 'PreToolUse', matcher: CODEX_WRITE_MATCHER },
-    { event: 'PostToolUse', matcher: POST_SUBMIT_MATCHER },
-    { event: 'Stop' },
-  ]
-  for (const spec of codexEvents) {
-    const prev = Array.isArray(existingCodexHooks[spec.event]) ? existingCodexHooks[spec.event] as unknown[] : []
-    const cleaned = prev.filter(item => !isManagedCodexEntry(item))
-    if (uninstall) {
-      if (cleaned.length > 0) existingCodexHooks[spec.event] = cleaned
-      else delete existingCodexHooks[spec.event]
-    } else {
-      cleaned.push({
-        ...(spec.matcher !== undefined ? { matcher: spec.matcher } : {}),
-        hooks: [
-          {
-            type: 'command',
-            command: buildHookCommand(nodeBin, hookScriptPath, 'codex', spec.event, explicitHome),
-            timeout: spec.event === 'UserPromptSubmit' ? 30 : 5,
-          },
-        ],
-      })
-      existingCodexHooks[spec.event] = cleaned
+  const enableCodexHooks = uninstall || (options.codexSurfaceEnabled ?? resolveRuntimeFeatureFlags({ homeDir: explicitHome }).codexSurface)
+  let codexUpdated = false
+  if (enableCodexHooks) {
+    const existingCodexHooks = (
+      typeof codexRoot.hooks === 'object' && codexRoot.hooks !== null && !Array.isArray(codexRoot.hooks)
+        ? { ...(codexRoot.hooks as Record<string, unknown>) }
+        : {}
+    )
+    const codexEvents: Array<{ readonly event: string; readonly matcher?: string }> = [
+      { event: 'SessionStart', matcher: 'startup|resume|clear|compact' },
+      { event: 'UserPromptSubmit' },
+      { event: 'PreToolUse', matcher: CODEX_WRITE_MATCHER },
+      { event: 'PostToolUse', matcher: POST_SUBMIT_MATCHER },
+      { event: 'Stop' },
+    ]
+    for (const spec of codexEvents) {
+      const prev = Array.isArray(existingCodexHooks[spec.event]) ? existingCodexHooks[spec.event] as unknown[] : []
+      const cleaned = prev.filter(item => !isManagedCodexEntry(item))
+      if (uninstall) {
+        if (cleaned.length > 0) existingCodexHooks[spec.event] = cleaned
+        else delete existingCodexHooks[spec.event]
+      } else {
+        cleaned.push({
+          ...(spec.matcher !== undefined ? { matcher: spec.matcher } : {}),
+          hooks: [
+            {
+              type: 'command',
+              command: buildHookCommand(nodeBin, hookScriptPath, 'codex', spec.event, explicitHome),
+              timeout: spec.event === 'UserPromptSubmit' ? 30 : 5,
+            },
+          ],
+        })
+        existingCodexHooks[spec.event] = cleaned
+      }
     }
+    codexRoot.hooks = existingCodexHooks
+    codexUpdated = true
   }
-  codexRoot.hooks = existingCodexHooks
-  const codexUpdated = true
 
   let backup: BackupMetadata | null = null
   if (!dryRun) {
@@ -238,7 +244,7 @@ export function installHostHooks(options: InstallHooksOptions = {}): InstallHook
       })
     }
     if (agyUpdated) writeJsonAtomic(agyHooksPath, agyRoot)
-    writeJsonAtomic(codexHooksPath, codexRoot)
+    if (codexUpdated) writeJsonAtomic(codexHooksPath, codexRoot)
   }
 
   return {

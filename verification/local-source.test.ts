@@ -22,7 +22,7 @@ function fixture() {
     kind, instance, account, workspace, allowedAuthors: ['user'], precheck: kind === 'ci',
   }))
   const settingsPath = join(root, 'settings.json')
-  writeFileSync(settingsPath, JSON.stringify({ sources: { enabled: true, local } }))
+  writeFileSync(settingsPath, JSON.stringify({ features: { sourcePolling: true }, sources: { enabled: true, local } }))
   const settings = loadHostRoutingSettings(settingsPath)
   const input = { source: 'issue', actorId: 'user', instance, account, workspace, eventId: '1', thread: '42', text: 'review' }
   return { root, workspace, settings, settingsPath, input, local }

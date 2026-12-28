@@ -15,6 +15,7 @@ import { getTicketMeta } from '../src/subtasks.ts'
 import { inspectTranscriptForAnomalies } from '../src/watchdog-anomaly.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
+import { withFeatures } from './test-features.ts'
 
 const HOOK_ENTRY = resolve(import.meta.dirname, '..', 'bin', 'auto-route-hook.mjs')
 
@@ -838,7 +839,7 @@ test('P0-3/P1-1/P1-2/P1-3: .DS_Store 过滤、悬空工作树清理、分页读�
     const hookPaths = resolvePaths({ homeDir: join(root, 'hook-home') })
     const coord = new CoordinatorServer({
       paths: hookPaths,
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['codexSurface']),
       adapters: { memory: new InMemoryExecutorAdapter() },
       watchdogIntervalMs: null,
       coalesceMs: 10,

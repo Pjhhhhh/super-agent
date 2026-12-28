@@ -14,6 +14,7 @@ import { CoordinatorServer } from '../src/http-mcp.ts'
 import { ForegroundBusyError, listenInbox } from '../src/inbox.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { withFeatures } from './test-features.ts'
 
 const exec = promisify(execFile)
 async function setup(t: TestContext, surface: PoolKey) {
@@ -22,7 +23,7 @@ async function setup(t: TestContext, surface: PoolKey) {
   mkdirSync(workspace)
   const adapter = new InMemoryExecutorAdapter()
   const paths = resolvePaths({ homeDir: join(root, 'home') })
-  const c = new CoordinatorServer({ paths, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS,
+  const c = new CoordinatorServer({ paths, port: 0, settings: withFeatures(['crossSurfaceTakeover', 'agyCliSurface', 'codexSurface']),
     adapters: { memory: adapter }, coalesceMs: 10, watchdogIntervalMs: null })
   await c.start()
   t.after(() => c.stop())

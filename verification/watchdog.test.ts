@@ -5,6 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { withFeatures, writeFeaturesSettings } from './test-features.ts'
 import { promisify } from 'node:util'
 import type { HostWorkerAdapter, QuiescenceState, WorkerHandle } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
@@ -576,6 +577,7 @@ test('11. CoordinatorServer 定时确定性 Watchdog 巡检、停机清理与真
 
   await withTempDir(async dir => {
     const offlineHome = join(dir, 'offline-home')
+    writeFeaturesSettings(offlineHome, ['independentWatchdog'])
     const offlinePaths = resolvePaths({ homeDir: offlineHome })
     const pastIso = new Date(Date.now() - 35 * 60 * 1000).toISOString()
     const pastMs = Date.parse(pastIso)
@@ -630,6 +632,7 @@ test('11. CoordinatorServer 定时确定性 Watchdog 巡检、停机清理与真
     const server = new CoordinatorServer({
       paths: livePaths,
       port: 0,
+      settings: withFeatures(['independentWatchdog']),
       adapters: { memory: adapter },
       clock: clock.now,
       clockMs: clock.wallMs,

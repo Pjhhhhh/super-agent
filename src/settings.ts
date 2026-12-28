@@ -24,6 +24,7 @@ import {
   isAgyOrchestratorModel,
   normalizeModelToken,
 } from './model-evidence.ts'
+import { parseFeatureFlags } from './features.ts'
 
 export function defaultSettingsPath(homeDir?: string): string {
   const override = process.env.SUPER_AGENT_SETTINGS?.trim()
@@ -76,6 +77,7 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
   'verification',
   'diagnoseStalls',
   'sources',
+  'features',
   'pools',
 ])
 
@@ -564,6 +566,7 @@ export function loadHostRoutingSettings(settingsPath = defaultSettingsPath()): H
     verification,
     diagnoseStalls: parsed.diagnoseStalls === true,
     ...(sources !== undefined ? { sources } : {}),
+    features: parseFeatureFlags(parsed.features, `${settingsPath}.features`),
     pools,
   }
 }

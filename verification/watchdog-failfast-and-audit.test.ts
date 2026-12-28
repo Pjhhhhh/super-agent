@@ -18,6 +18,7 @@ import { detectWatchdogAnomaly, handleAutoStopSuspect, inspectTranscriptForAnoma
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 import { Watchdog } from '../src/watchdog.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
+import { withFeatures } from './test-features.ts'
 
 const FIXTURE_PATH = resolve(import.meta.dirname, 'fixtures', 'agy-pty-fatal-and-read-loop.jsonl')
 
@@ -59,7 +60,7 @@ test('audit P0-1/P0-2: 零 LLM 消耗识别 GENERIC+DONE 致命 PTY 错误并自
     const adapter = new InMemoryExecutorAdapter()
     const domain = new Domain({
       dbPath: join(root, 'state.sqlite'),
-      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false },
+      settings: { ...withFeatures(['watchdogAutoStop', 'watchdogSemantic', 'hardBudget', 'independentWatchdog']), diagnoseStalls: false },
       clock: () => new Date(nowMs).toISOString(),
       clockMs: () => nowMs,
     })
@@ -141,7 +142,7 @@ test('audit P0-3: write 工单触发硬预算熔断但子进程拒绝退出时�
       reason: 'child process still alive',
       remainingPids: [42424],
     })
-    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: DEFAULT_HOST_ROUTING_SETTINGS })
+    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: withFeatures(['watchdogAutoStop', 'watchdogSemantic', 'hardBudget', 'independentWatchdog']) })
     try {
       const [ticket] = domain.submit({
         opId: 'audit-p0-quiescence',
@@ -214,7 +215,7 @@ rl.on('line', line => {
 })
 `, 'utf8')
     chmodSync(mockAgy, 0o755)
-    const adapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400, useSeatbelt: true })
+    const adapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400, useSeatbelt: true, seatbeltFeatureEnabled: true })
     try {
       const handle: WorkerHandle = {
         adapter: 'agy-cli',
@@ -326,7 +327,7 @@ test('audit P1-2: sa_worker_progress 达 80% 即时推送软提醒且超 100% �
     }
     const coord = new CoordinatorServer({
       paths,
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['watchdogAutoStop', 'watchdogSemantic', 'hardBudget', 'independentWatchdog']),
       adapters: { memory: adapter },
       watchdogIntervalMs: null,
       coalesceMs: 20,
@@ -452,7 +453,7 @@ test('T-51 真样本: exit_code=0 读取失败报告不计致命环境错误，�
     const sessDir = join(brainDir, 't51-partial', '.system_generated', 'logs')
     mkdirSync(sessDir, { recursive: true })
     writeFileSync(join(sessDir, 'transcript.jsonl'), `${rawLines.slice(0, 4).join('\n')}\n`, 'utf8')
-    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false } })
+    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: { ...withFeatures(['watchdogAutoStop', 'watchdogSemantic', 'hardBudget', 'independentWatchdog']), diagnoseStalls: false } })
     try {
       const ws = join(root, 'repo')
       mkdirSync(ws, { recursive: true })
@@ -521,7 +522,7 @@ test('confirmStopped 保留自动暂停与预算熔断原因并向 IndependentWa
     const notifications: Array<{ title: string; subtitle: string; message: string }> = []
     const coord = new CoordinatorServer({
       paths,
-      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false },
+      settings: { ...withFeatures(['watchdogAutoStop', 'watchdogSemantic', 'hardBudget', 'independentWatchdog']), diagnoseStalls: false },
       adapters: { memory: adapter, 'agy-cli': adapter },
       watchdogIntervalMs: null,
       notificationsEnabled: true,
@@ -642,7 +643,7 @@ test('T-52 真样本: 18 步健康多文件审计零错零重复读不误暂停�
     const startIso = new Date(nowMs - 600_000).toISOString()
     const domain = new Domain({
       dbPath: join(root, 'state.sqlite'),
-      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: true },
+      settings: { ...withFeatures(['watchdogAutoStop', 'watchdogSemantic', 'hardBudget', 'independentWatchdog']), diagnoseStalls: true },
       clock: () => startIso,
       clockMs: () => nowMs - 600_000,
     })
@@ -728,7 +729,7 @@ test('handleAutoStopSuspect 过滤受管 node_modules 软链，仅对真实未�
     const paths = resolvePaths({ homeDir: join(root, 'sa') })
     const manager = new WorkspaceManager({ paths })
     const wt = manager.allocateWorktree(repoDir, { ticketId: 'T-77', generation: 1 })
-    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: DEFAULT_HOST_ROUTING_SETTINGS })
+    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: withFeatures(['watchdogAutoStop', 'watchdogSemantic', 'hardBudget', 'independentWatchdog']) })
     const adapter = new InMemoryExecutorAdapter()
     try {
       const [tClean] = domain.submit({

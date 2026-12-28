@@ -18,6 +18,7 @@ import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { OutboxRelay } from '../src/outbox-relay.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { SourcePoller, type SourcePollComment } from '../src/source-poller.ts'
+import { withFeatures } from './test-features.ts'
 
 const execFile = promisify(execFileCb)
 const CLI_BIN = resolve(process.cwd(), 'bin/super-agent.mjs')
@@ -34,7 +35,7 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
 
 function makeMemorySettings(): HostRoutingSettings {
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['agyCliSurface', 'codexSurface', 'sourcePolling', 'decisionMemory', 'crossSurfaceTakeover']),
     pools: {
       'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], adapter: 'memory' as unknown as 'agy-app', maxWorkers: 8 },
       'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], adapter: 'memory' as unknown as 'agy-cli', maxWorkers: 8 },
@@ -166,7 +167,7 @@ test('P2. Watchdog.inspectOnce 对运行中 agy-cli Worker 走 probeQuiescenceOn
       },
     }
     const settings: HostRoutingSettings = {
-      ...DEFAULT_HOST_ROUTING_SETTINGS,
+      ...withFeatures(['agyCliSurface', 'codexSurface', 'sourcePolling']),
       pools: {
         ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
         'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], adapter: 'agy-cli', maxWorkers: 8 },
@@ -490,7 +491,7 @@ test('P6. 外部注入无显式 onTokenUsage 的 AgyCliAdapter 自动绑定回�
     assert.equal(agyCliAdapter.hasExplicitTokenUsageCallback(), false)
 
     const settings: HostRoutingSettings = {
-      ...DEFAULT_HOST_ROUTING_SETTINGS,
+      ...withFeatures(['agyCliSurface', 'codexSurface', 'sourcePolling']),
       pools: {
         ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
         'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], adapter: 'agy-cli', maxWorkers: 4 },
@@ -830,7 +831,7 @@ test('P9. AgyCliAdapter Warm Keep-Alive 复用同一进程热投递第 2 轮并�
       idleKeepAliveMs: 2000,
     })
     const settings: HostRoutingSettings = {
-      ...DEFAULT_HOST_ROUTING_SETTINGS,
+      ...withFeatures(['agyCliSurface', 'codexSurface', 'sourcePolling']),
       pools: {
         ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
         'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], adapter: 'agy-cli', maxWorkers: 4 },

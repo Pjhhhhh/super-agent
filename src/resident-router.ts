@@ -14,10 +14,7 @@ import {
   type RouterHostTurnOutput,
 } from './adapters/agy-router-driver.ts'
 import { CodexRouterHostDriver } from './adapters/codex-router-driver.ts'
-import {
-  classifyApprovalOptionIntent,
-  isRouterPermissionAllowed,
-} from './workspace-guard.ts'
+import { classifyApprovalOptionIntent, isRouterPermissionAllowed } from './workspace-guard.ts'
 import { resolveFastControlTarget } from './receipt-format.ts'
 import { INTERNAL_ROUTER_PROMPT_PREFIX } from './window-session-ledger.ts'
 
@@ -51,6 +48,7 @@ import { IndependentWatchdog } from './independent-watchdog.ts'
 import type { HeartbeatOutboxItem } from './outbox-relay.ts'
 import type { SuperAgentPaths } from './paths.ts'
 import { buildRouterContinuityLines, recordRouterTurnDigest } from './router-context-cache.ts'
+import { createDisabledRouterHostDriver, isFeatureEnabled } from './features.ts'
 
 function buildLocalChannelRef(channel: ChannelContext, workspaceDir: string) {
   return {
@@ -694,7 +692,9 @@ export class ResidentRouter {
     const customDriver = this.options.hostDrivers?.[host]
     const driver: RouterHostDriver = customDriver ?? (
       host === 'codex-cli'
-        ? new CodexRouterHostDriver({ paths: this.options.paths, codexBin: this.options.codexBin, stopGraceMs: this.stopGraceMs, isClosed: () => this.closed })
+        ? (isFeatureEnabled(this.options.domain.getSettings(), 'codexSurface')
+            ? new CodexRouterHostDriver({ paths: this.options.paths, codexBin: this.options.codexBin, stopGraceMs: this.stopGraceMs, isClosed: () => this.closed })
+            : createDisabledRouterHostDriver('codex-cli', 'codexSurface'))
         : new AgyRouterHostDriver({ paths: this.options.paths, agyBin: this.options.agyBin, stopGraceMs: this.stopGraceMs, isClosed: () => this.closed })
     )
     return {
@@ -988,7 +988,7 @@ export class ResidentRouter {
     const channel: ChannelContext = { surface: envelope.surface, clientSessionId: envelope.clientSessionId }
     const domain = this.options.domain
 
-    const explainMatch = /^(为什么卡住|查看原因)\s*(T-\d+)$/i.exec(trimmed)
+    const explainMatch = isFeatureEnabled(domain.getSettings(), 'independentWatchdog') ? /^(为什么卡住|查看原因)\s*(T-\d+)$/i.exec(trimmed) : null
     if (explainMatch) {
       const id = explainMatch[2]!.toUpperCase()
       if (!domain.canReadReference(id, envelope.workspace, channel)) {
@@ -1001,7 +1001,7 @@ export class ResidentRouter {
       return { kind: 'explain', ticketId: id, reply }
     }
 
-    const takeoverMatch = /^\/sa\s+takeover\s+(T-\d+)\s+(\d+)$/i.exec(trimmed)
+    const takeoverMatch = isFeatureEnabled(domain.getSettings(), 'crossSurfaceTakeover') ? /^\/sa\s+takeover\s+(T-\d+)\s+(\d+)$/i.exec(trimmed) : null
     if (takeoverMatch) {
       const id = takeoverMatch[1]!.toUpperCase()
       const expectedRevision = Number(takeoverMatch[2]!)

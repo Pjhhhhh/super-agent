@@ -103,16 +103,12 @@ import {
   type TicketSchedulingMeta,
 } from './subtasks.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
-import {
-  assertModelAndEffortConsistent,
-  formatCompactReceiptFooter,
-  isAgyOrchestratorModel,
-  resolveModelAndEffort,
-} from './model-evidence.ts'
+import { isFeatureEnabled } from './features.ts'
+import { assertModelAndEffortConsistent, formatCompactReceiptFooter, isAgyOrchestratorModel, resolveModelAndEffort } from './model-evidence.ts'
 import { evaluateCompletionModelProof, type AssignmentModelRecord } from './model-proof.ts'
 import type { ModelProofStatus } from './contracts.ts'
-import { resolvePoolRoleModel, selectRoleModel } from './model-router.ts'
 import { fileURLToPath } from 'node:url'
+import { resolvePoolRoleModel, selectRoleModel } from './model-router.ts'
 import { readReleaseMeta } from './paths.ts'
 import { extractLatestReportDraftFromTranscript, type ExtractedReportDraft } from './adapters/agy-cli.ts'
 import { isCanarySessionOrWorkspace, reclaimCancelledTicketWorktree, reclaimMergedTicketWorktree } from './worktree-lifecycle.ts'
@@ -2718,6 +2714,7 @@ export class Domain {
   }
 
   checkAndTripHardBudget(ticketId: string, assignmentId: string, generation: number, observedSteps?: number): TicketView | null {
+    if (!isFeatureEnabled(this.settings, 'hardBudget')) return null
     const row = this.store.getTicketIndex(ticketId)
     const handle = this.store.getWorkerHandle(assignmentId)
     if (!row || !handle || handle.generation !== generation || row.activeAssignmentId !== assignmentId) return null
@@ -5451,7 +5448,7 @@ export class Domain {
       if (runtimeCheck && proof.nextModelMeta) {
         this.store.saveDoc('assignment_model', modelKey, proof.nextModelMeta)
       }
-      if (!proof.ok) {
+      if (!proof.ok && isFeatureEnabled(this.settings, 'modelProofGate')) {
         const baseFailureReason = proof.failReason ?? 'model_unconfirmed: 缺少本次执行的实际推理证据'
         const isPureReadOnly = stillVerifying.accessMode === 'live_read' && stillVerifying.gitDeliveryMode === 'local_only'
         const isUnconfirmedOnly = proof.nextModelMeta?.modelMismatch !== true
@@ -5653,7 +5650,7 @@ export class Domain {
       if (tree && this.workspaces && fastForwardedLocal) {
         const nextTree = landedRebasedCommit ? { ...tree, landedCommit: landedRebasedCommit } : tree
         if (landedRebasedCommit) this.store.saveDoc('worktree', fresh.id, nextTree)
-        if (isCanarySessionOrWorkspace(fresh.clientSessionId, fresh.workspaceDir)) {
+        if (isFeatureEnabled(this.settings, 'canaryGate') && isCanarySessionOrWorkspace(fresh.clientSessionId, fresh.workspaceDir)) {
           reclaimMergedTicketWorktree({ store: this.store, manager: this.workspaces, row: this.requireTicket(fresh.id), tree: nextTree, nowIso: at, isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b) })
         }
       }

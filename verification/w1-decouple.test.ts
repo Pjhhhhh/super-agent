@@ -16,6 +16,7 @@ import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
+import { withFeatures, writeFeaturesSettings } from './test-features.ts'
 
 const REPO_ROOT = realpathSync(fileURLToPath(new URL('../', import.meta.url)))
 const HOOK_BIN = join(REPO_ROOT, 'bin', 'auto-route-hook.mjs')
@@ -83,6 +84,7 @@ test('W1-01: 默认 passthrough、/direct 直通、单端 auto-route 隔离与 W
   await withTempDir(dir => {
     const home = join(dir, 'hook-home')
     mkdirSync(home, { recursive: true })
+    writeFeaturesSettings(home, ['codexSurface', 'agyCliSurface'])
     const out1 = runHook(home, {
       hook_event_name: 'UserPromptSubmit',
       session_id: 's1',
@@ -380,7 +382,7 @@ test('W1-04: 模型与推理强度锁定、账号维度 429 冷却持久化、�
     mkdirSync(repo, { recursive: true })
     const dbPath = join(dir, 'state.sqlite')
     const settings: HostRoutingSettings = {
-      ...twoPoolSettings(1),
+      ...withFeatures(['modelProofGate'], twoPoolSettings(1)),
       pools: {
         ...twoPoolSettings(1).pools,
         'codex-cli': {

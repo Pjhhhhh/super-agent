@@ -11,6 +11,7 @@ import { DEFAULT_HOST_ROUTING_SETTINGS, type TaskInput } from '../src/contracts.
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { readCodexFinal } from '../src/codex-result.ts'
+import { withFeatures } from './test-features.ts'
 
 const execFile = promisify(execCb)
 const task = (title: string, options: Partial<TaskInput> = {}): TaskInput =>
@@ -21,7 +22,7 @@ async function isolated(run: (c: CoordinatorServer, a: InMemoryExecutorAdapter, 
   const work = join(root, 'repo')
   mkdirSync(work)
   const a = new InMemoryExecutorAdapter()
-  const c = new CoordinatorServer({paths:resolvePaths({homeDir:join(root,'state')}), settings:DEFAULT_HOST_ROUTING_SETTINGS,
+  const c = new CoordinatorServer({paths:resolvePaths({homeDir:join(root,'state')}), settings:withFeatures(['agyCliSurface']),
     port:0, adapters:codex ? {'codex-app-server':a} : {memory:a}, watchdogIntervalMs:null,
     residentRouterHandler: async () => ({ reply: '已收到' })})
   try { await c.start(); await run(c,a,work) }

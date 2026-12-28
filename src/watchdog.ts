@@ -16,6 +16,7 @@ import {
 import { isProcessGroupAlive } from './adapters/process-group.ts'
 import type { Domain } from './domain.ts'
 import { handleAutoStopSuspect, normalizeWatchdogErrorSignature } from './watchdog-anomaly.ts'
+import { isFeatureEnabled } from './features.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 
 export const DEFAULT_HARD_TIMEOUT_MS = 30 * 60 * 1000
@@ -781,14 +782,14 @@ export class Watchdog {
           const suspect = this.semanticProbe(row, handle, wallMs)
           if (suspect) {
             const fp = buildErrorFingerprint(suspect.kind, suspect.reason)
-            if (suspect.autoStop === true) {
+            if (suspect.autoStop === true && isFeatureEnabled(this.domain.getSettings(), 'watchdogAutoStop')) {
               reconciled.push(await handleAutoStopSuspect({
                 domain: this.domain, adapters: this.adapters, ticketId: row.id,
                 assignmentId: handle.assignmentId, generation: handle.generation,
                 kind: suspect.kind, reason: suspect.reason, fingerprint: fp, evidence: suspect.evidence,
               }))
               recovered.push(row.id)
-            } else if (this.diagnose) {
+            } else if (suspect.autoStop !== true && this.diagnose) {
               const pool = this.domain.store.getTicketIndex(row.id)?.poolKey ?? row.poolKey
               pendingDiagnoses.push({
                 ticketId: row.id, assignmentId: handle.assignmentId, generation: handle.generation,
@@ -998,9 +999,8 @@ export class Watchdog {
 
     const diagnoses = pendingDiagnoses.length ? await Promise.all(pendingDiagnoses.map(req => this.requestDiagnosis(req))) : []
     for (let i = 0; i < diagnoses.length; i++) {
-      const outcome = diagnoses[i]
-      const req = pendingDiagnoses[i]
-      if (!outcome || !req || outcome.status !== 'executed' || outcome.result.autoStopRecommended !== true) continue
+      const outcome = diagnoses[i], req = pendingDiagnoses[i]
+      if (!outcome || !req || outcome.status !== 'executed' || outcome.result.autoStopRecommended !== true || !isFeatureEnabled(this.domain.getSettings(), 'watchdogAutoStop')) continue
       await handleAutoStopSuspect({ domain: this.domain, adapters: this.adapters, ticketId: req.ticketId, assignmentId: req.assignmentId, generation: req.generation, kind: 'semantic_transcript_spin', reason: outcome.result.summary, fingerprint: req.fingerprint })
       const after = this.domain.store.getTicketIndex(req.ticketId)
       if (after && (after.stopTarget === 'paused' || after.status === 'paused' || after.status === 'pause_requested')) recovered.push(req.ticketId)

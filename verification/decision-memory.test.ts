@@ -9,6 +9,7 @@ import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { withFeatures } from './test-features.ts'
 
 const channel = { surface: 'codex-cli' as const, clientSessionId: 'one' }
 const topic = '本地验收'
@@ -124,7 +125,7 @@ test('真实 HTTP MCP 只允许已绑定前台在原工作区写入与召回，�
   const other = join(root, 'workspace')
   mkdirSync(other)
   const paths = { ...resolvePaths({ homeDir: root }), dbPath: ':memory:' }
-  const server = new CoordinatorServer({ paths, settings: DEFAULT_HOST_ROUTING_SETTINGS, adapters: {},
+  const server = new CoordinatorServer({ paths, settings: withFeatures(['decisionMemory']), adapters: {},
     port: 0, watchdogIntervalMs: null })
   try {
     await server.start()

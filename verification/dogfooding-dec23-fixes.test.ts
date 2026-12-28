@@ -13,6 +13,7 @@ import { resolvePaths } from '../src/paths.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
 import { buildErrorFingerprint, Watchdog } from '../src/watchdog.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
+import { withFeatures } from './test-features.ts'
 
 function withTempRoot(run: (root: string) => Promise<void> | void): Promise<void> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-dec23-fix-')))
@@ -261,7 +262,7 @@ test('Dec23 修复 4: 预算 80% 软提醒去重入队，100% 触发硬熔断暂
     const paths = resolvePaths({ homeDir: join(root, 'home') })
     assert.ok(paths.homeDir.length > 0)
     const adapter = new InMemoryExecutorAdapter()
-    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: DEFAULT_HOST_ROUTING_SETTINGS })
+    const domain = new Domain({ dbPath: join(root, 'state.sqlite'), settings: withFeatures(['hardBudget']) })
     try {
       const [ticket] = domain.submit({
         opId: 'dec23-budget-warn',

@@ -147,7 +147,7 @@ async function scenario01(evidenceDir) {
 }
 
 async function scenario02(evidenceDir) {
-  return withIsolatedDaemon(evidenceDir, '02', ['--policy', 'passthrough'], async (state, stateFile) => {
+  return withIsolatedDaemon(evidenceDir, '02', ['--policy', 'passthrough', '--enable-features', 'codexSurface'], async (state, stateFile) => {
     const agyPass = runControl(['hook', '--state-file', stateFile, '--host', 'agy', '--event', 'PreInvocation'])
     const codexPass = runControl(['hook', '--state-file', stateFile, '--host', 'codex', '--event', 'UserPromptSubmit'])
 
@@ -506,7 +506,7 @@ async function scenario04(evidenceDir, liveHosts, settingsFile) {
     saveEvidence(evidenceDir, '04-live-hosts.json', skipped)
     return skipped
   }
-  const settingsOpt = settingsFile ? ['--settings-file', settingsFile] : ['--settings-mode', 'single-model']
+  const settingsOpt = settingsFile ? ['--settings-file', settingsFile] : ['--settings-mode', 'single-model', '--enable-features', 'codexSurface,agyCliSurface']
   return withIsolatedDaemon(evidenceDir, '04', ['--policy', 'passthrough', ...settingsOpt], async (state, stateFile) => {
     const agy = await runLiveSurfacePair(state, stateFile, 'agy-cli')
     const codex = await runLiveSurfacePair(state, stateFile, 'codex-cli')
@@ -524,7 +524,7 @@ async function scenario04(evidenceDir, liveHosts, settingsFile) {
 }
 
 async function scenario05(evidenceDir) {
-  return withIsolatedDaemon(evidenceDir, '05', ['--policy', 'passthrough'], async (state, stateFile) => {
+  return withIsolatedDaemon(evidenceDir, '05', ['--policy', 'passthrough', '--enable-features', 'hardBudget,ledgerReport,independentWatchdog'], async (state, stateFile) => {
     const session = `s05-panel-budget-${Date.now()}`
     const submitRes = runControl([
       'mcp', '--state-file', stateFile, '--tool', 'sa_submit',
@@ -773,7 +773,7 @@ async function scenario06(evidenceDir) {
 }
 
 async function scenario07(evidenceDir, liveHosts, settingsFile) {
-  const settingsOpt = settingsFile ? ['--settings-file', settingsFile] : ['--settings-mode', 'single-model']
+  const settingsOpt = settingsFile ? ['--settings-file', settingsFile] : ['--settings-mode', 'single-model', '--enable-features', 'agyCliSurface']
   return withIsolatedDaemon(evidenceDir, '07', ['--policy', 'auto-route', ...settingsOpt], async (state, stateFile) => {
     const initialCommitCount = Number(execFileSync('git', ['-C', state.repoDir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf8' }).trim())
     const session = `auto-route-verify-${Date.now()}`
@@ -940,7 +940,7 @@ async function scenario07(evidenceDir, liveHosts, settingsFile) {
 }
 
 async function scenario08(evidenceDir) {
-  return withIsolatedDaemon(evidenceDir, '08', ['--policy', 'auto-route', '--settings-mode', 'single-model'], async (state, stateFile) => {
+  return withIsolatedDaemon(evidenceDir, '08', ['--policy', 'auto-route', '--settings-mode', 'single-model', '--enable-features', 'crossSurfaceTakeover'], async (state, stateFile) => {
     const authToken = readFileSync(join(state.homeDir, 'auth.token'), 'utf8').trim()
     const baseUrl = `http://127.0.0.1:${state.port}`
     const session = `daily-ux-agy-app-${Date.now()}`
@@ -1297,7 +1297,7 @@ async function scenario09(evidenceDir) {
   }
   writeFileSync(tempSettingsPath, JSON.stringify(settings, null, 2), 'utf8')
   try {
-    return await withIsolatedDaemon(evidenceDir, '09', ['--policy', 'auto-route', '--settings-file', tempSettingsPath], async (state, stateFile) => {
+    return await withIsolatedDaemon(evidenceDir, '09', ['--policy', 'auto-route', '--settings-file', tempSettingsPath, '--enable-features', 'independentWatchdog,ledgerReport,decisionMemory'], async (state, stateFile) => {
       const authToken = readFileSync(join(state.homeDir, 'auth.token'), 'utf8').trim()
       const baseUrl = `http://127.0.0.1:${state.port}`
       const dbPath = join(state.homeDir, 'state.sqlite')
@@ -1639,7 +1639,7 @@ async function scenario09(evidenceDir) {
 }
 
 async function scenario10(evidenceDir) {
-  return await withIsolatedDaemon(evidenceDir, '10', ['--policy', 'passthrough', '--settings-mode', 'single-model'], async (state, stateFile) => {
+  return await withIsolatedDaemon(evidenceDir, '10', ['--policy', 'passthrough', '--settings-mode', 'single-model', '--enable-features', 'watchdogSemantic,watchdogAutoStop,independentWatchdog,sourcePolling'], async (state, stateFile) => {
     const authToken = readFileSync(join(state.homeDir, 'auth.token'), 'utf8').trim()
     const dbPath = join(state.homeDir, 'state.sqlite')
     const session = `s10-daily-${Date.now()}`

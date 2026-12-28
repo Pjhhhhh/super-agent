@@ -9,6 +9,7 @@ import { getDeliveryAudit } from '../src/delivery-audit.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { withFeatures } from './test-features.ts'
 
 for (const surface of ['codex-cli', 'agy-cli', 'agy-app'] as const) {
   test(`目标 09/10 [${surface}]：空闲主动回投、忙碌延后普通结果+紧急优先+忙时控制、关闭重开补收与投递审计`, async t => {
@@ -19,7 +20,7 @@ for (const surface of ['codex-cli', 'agy-cli', 'agy-app'] as const) {
     const c = new CoordinatorServer({
       paths: resolvePaths({ homeDir: join(root, 'home') }),
       port: 0,
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['crossSurfaceTakeover']),
       adapters: { memory: adapter },
       coalesceMs: 10,
       watchdogIntervalMs: null,

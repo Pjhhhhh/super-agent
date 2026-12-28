@@ -236,6 +236,8 @@ async function cmdLaunch(parsed) {
   const policyMode = parsed.flags.get('--policy') ?? 'passthrough'
   const settingsMode = parsed.flags.get('--settings-mode') ?? 'single-model'
   const settingsFileArg = parsed.flags.get('--settings-file')
+  const enableFeaturesArg = parsed.flags.get('--enable-features') ?? ''
+  const enabledFeatures = enableFeaturesArg.split(',').map(s => s.trim()).filter(Boolean)
   mkdirSync(dirname(resolve(stateFile)), { recursive: true })
   if (evidenceDir) mkdirSync(resolve(evidenceDir), { recursive: true })
 
@@ -253,6 +255,10 @@ async function cmdLaunch(parsed) {
     settingsPayload = rawSettings
   } else {
     settingsPayload = buildIsolatedSettings(settingsMode)
+  }
+  if (enabledFeatures.length > 0) {
+    const existing = settingsPayload.features && typeof settingsPayload.features === 'object' ? settingsPayload.features : {}
+    settingsPayload.features = { ...existing, ...Object.fromEntries(enabledFeatures.map(k => [k, true])) }
   }
   writeFileSync(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, { mode: 0o600 })
   writeFileSync(join(homeDir, 'auto-route-policy.json'), `${JSON.stringify({

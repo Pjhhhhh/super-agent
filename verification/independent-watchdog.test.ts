@@ -10,6 +10,7 @@ import { Domain } from '../src/domain.ts'
 import { IndependentWatchdog } from '../src/independent-watchdog.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { DEFAULT_HARD_TIMEOUT_MS } from '../src/watchdog.ts'
+import { writeFeaturesSettings } from './test-features.ts'
 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-observe-')))
@@ -17,7 +18,7 @@ function fixture() {
   function close() {
     assert.equal(realpathSync(root), root)
     for (const file of [paths.dbPath, paths.dbPath + '-shm', paths.dbPath + '-wal', paths.authTokenPath,
-      paths.adminTokenPath, paths.autoRoutePolicyPath, paths.workerSessionsPath, paths.agyAppEndpointPath]) {
+      paths.adminTokenPath, paths.autoRoutePolicyPath, paths.workerSessionsPath, paths.agyAppEndpointPath, join(root, 'settings.json')]) {
       if (existsSync(file)) unlinkSync(file)
     }
     for (const dir of [paths.adminDir, paths.workerClaimsDir, paths.workerTokenDir, paths.leaseDir, paths.worktreeDir,
@@ -93,9 +94,10 @@ test('主进程被挂起时独立巡检仍能查回原执行，恢复后仍是�
     import { CoordinatorServer } from './src/http-mcp.ts'
     import { resolvePaths } from './src/paths.ts'
     import { DEFAULT_HOST_ROUTING_SETTINGS } from './src/contracts.ts'
+    import { DEFAULT_FEATURE_FLAGS } from './src/features.ts'
     const paths = resolvePaths({ homeDir: process.argv[1] })
     const server = new CoordinatorServer({ paths, port: 0, adapters: {},
-      settings: DEFAULT_HOST_ROUTING_SETTINGS, watchdogIntervalMs: null })
+      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, features: { ...DEFAULT_FEATURE_FLAGS, independentWatchdog: true } }, watchdogIntervalMs: null })
     await server.start()
     server.domain.setLaunchLifecycleHandlers({})
     server.domain.submit({ opId: 'suspend', workspace: paths.homeDir, message: 'test',
@@ -138,6 +140,7 @@ test('主进程被挂起时独立巡检仍能查回原执行，恢复后仍是�
 
 test('watchdog --observe --once --ticket 从真实 CLI 读取账本，未产生认证配置或写入', async () => {
   const { paths, root, close } = fixture()
+  writeFeaturesSettings(root, ['independentWatchdog'])
   const domain = new Domain({ dbPath: paths.dbPath })
   try {
     domain.submit({ opId: 'cli', workspace: root, message: 'test',

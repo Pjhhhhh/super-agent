@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
+import { withFeatures } from './test-features.ts'
 import { AgyCliAdapter } from '../src/adapters/agy-cli.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, NO_WORKSPACE_SCOPE } from '../src/contracts.ts'
 import { getDeliveryAudit } from '../src/delivery-audit.ts'
@@ -120,7 +121,7 @@ test('实机修复 1：super-agent inbox 支持 --no-workspace 与 sa:no-workspa
   const paths = resolvePaths({ homeDir: join(root, 'home') })
   const adapter = new InMemoryExecutorAdapter()
   const c = new CoordinatorServer({
-    paths, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS, adapters: { memory: adapter }, watchdogIntervalMs: null,
+    paths, port: 0, settings: withFeatures(['agyCliSurface', 'codexSurface']), adapters: { memory: adapter }, watchdogIntervalMs: null,
   })
   await c.start()
   t.after(() => c.stop())

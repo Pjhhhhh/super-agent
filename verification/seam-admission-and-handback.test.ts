@@ -28,6 +28,7 @@ import { inspectTranscriptForAnomalies } from '../src/watchdog-anomaly.ts'
 import { createWatchdogSemanticDiagnoseHook } from '../src/watchdog-semantic.ts'
 import { isPollutedInternalRouterSessionRow } from '../src/window-session-ledger.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
+import { withFeatures } from './test-features.ts'
 
 function makeTempDir(prefix: string): string {
   return realpathSync(mkdtempSync(join(tmpdir(), prefix)))
@@ -346,6 +347,7 @@ test('seam: sa_worker_handback 清除 event_handled 并投递待重评通知，�
   const coord = new CoordinatorServer({
     paths,
     port: 0,
+    settings: withFeatures(['sourcePolling']),
     adapters: { 'codex-app-server': makeFakeCodexAdapter(ctx => launches.push(ctx)) },
   })
   const port = await coord.start()
