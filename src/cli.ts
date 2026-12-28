@@ -40,6 +40,7 @@ import { CoordinatorServer } from './http-mcp.ts'
 import { installLaunchdAgents, uninstallLaunchdAgents } from './launchd.ts'
 import { deployRelease, rollbackRelease } from './deploy.ts'
 import { formatReportText, generateLedgerReport } from './report.ts'
+import type { DoctorOutput, PolicyStatusOutput } from './cli-contracts.ts'
 import { drainCanaryOutboxViaInbox, inspectDoctorDiagnostics, runCanarySuite } from './canary.ts'
 import { probeAgyHostCompatibility } from './host-version.ts'
 import { readReleaseMeta, resolveDefaultReleasesRoot } from './paths.ts'
@@ -1063,7 +1064,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       launchdPointsToRelease,
     })
     const conn = (() => { try { return loadDaemonConnection(homeOverride) } catch { return null } })()
-    let daemon: Record<string, unknown> = { online: false }
+    let daemon: DoctorOutput['daemon'] = { online: false }
     if (conn) {
       try {
         const hz = await fetch(`http://127.0.0.1:${conn.port}/healthz`, { signal: AbortSignal.timeout(2_000) })
@@ -1083,7 +1084,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         daemon = { online: false, error: err instanceof Error ? err.message : String(err) }
       }
     }
-    process.stdout.write(`${JSON.stringify({
+    const doctorPayload = {
       checkedAt: new Date().toISOString(),
       homeDir: paths.homeDir,
       daemon,
@@ -1097,7 +1098,8 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       hooks: diag.hooks,
       settingsHealth: diag.settingsHealth,
       hostCompatibility,
-    }, null, 2)}\n`)
+    } satisfies DoctorOutput
+    process.stdout.write(`${JSON.stringify(doctorPayload, null, 2)}\n`)
     return
   }
 
@@ -1338,11 +1340,14 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         domain.close()
       }
     }
-    const formatPolicySummary = (policy: AutoRoutePolicy) => {
-      const effective: Record<string, unknown> = {}
-      for (const s of POOL_KEYS) effective[s] = resolveSurfaceAutoRoute(policy, s)
-      return { policy, effective }
-    }
+    const formatPolicySummary = (policy: AutoRoutePolicy): PolicyStatusOutput => ({
+      policy,
+      effective: {
+        'agy-app': resolveSurfaceAutoRoute(policy, 'agy-app'),
+        'agy-cli': resolveSurfaceAutoRoute(policy, 'agy-cli'),
+        'codex-cli': resolveSurfaceAutoRoute(policy, 'codex-cli'),
+      },
+    })
 
     if (command === 'policy') {
       const sub = parsed.positionals[0]

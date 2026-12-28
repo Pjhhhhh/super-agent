@@ -1284,31 +1284,16 @@ const PANEL_SCRIPT = String.raw`
     });
     const activeRouters = routers;
     const turningRouters = routers.filter(function (s) { return s.status === 'active'; });
-    const doneCount = tickets.filter(function (t) { return t.status === 'completed'; }).length;
+    const doneCount = tickets.filter(function (t) { return t.status === 'completed' && (!t.deliveryStage || t.deliveryStage === 'delivered'); }).length;
+    const pendingDeliveryCount = tickets.filter(function (t) { return t.status === 'completed' && Boolean(t.deliveryStage && t.deliveryStage !== 'delivered'); }).length;
     const activeCount = tickets.filter(function (t) { return !INACTIVE[t.status]; }).length;
-    const heldSlots = tickets.filter(function (t) {
-      return typeof t.holdsSlot === 'boolean' ? t.holdsSlot : Boolean(SLOT_HOLDING[t.status]);
-    }).length;
+    const heldSlots = tickets.filter(function (t) { return typeof t.holdsSlot === 'boolean' ? t.holdsSlot : Boolean(SLOT_HOLDING[t.status]); }).length;
     const reconcileCount = tickets.filter(function (t) { return t.status === 'needs_reconcile'; }).length;
     const usedSlots = pools.reduce(function (acc, p) { return acc + Number(p.activeSlots || 0); }, 0);
     const totalSlots = pools.reduce(function (acc, p) { return acc + Number(p.maxWorkers || 0); }, 0);
     const queuedSlots = pools.reduce(function (acc, p) { return acc + Number(p.queuedCount || 0); }, 0);
     const sentCount = receipts.filter(function (r) { return r.status === 'sent'; }).length;
-    return {
-      tickets: tickets,
-      pools: pools,
-      routers: routers,
-      activeRouters: activeRouters,
-      turningRouters: turningRouters,
-      doneCount: doneCount,
-      activeCount: activeCount,
-      heldSlots: heldSlots,
-      reconcileCount: reconcileCount,
-      usedSlots: usedSlots,
-      totalSlots: totalSlots,
-      queuedSlots: queuedSlots,
-      sentCount: sentCount
-    };
+    return { tickets: tickets, pools: pools, routers: routers, activeRouters: activeRouters, turningRouters: turningRouters, doneCount: doneCount, pendingDeliveryCount: pendingDeliveryCount, activeCount: activeCount, heldSlots: heldSlots, reconcileCount: reconcileCount, usedSlots: usedSlots, totalSlots: totalSlots, queuedSlots: queuedSlots, sentCount: sentCount };
   }
 
   function renderHeader() {
@@ -1476,6 +1461,7 @@ const PANEL_SCRIPT = String.raw`
     if (m.tickets.length > 0) {
       if (m.activeCount > 0) summaryHead = '运行中 ' + m.activeCount + ' · 已完成 ' + m.doneCount + ' / ' + m.tickets.length + ' 工单';
       else summaryHead = m.doneCount + ' / ' + m.tickets.length + ' 工单已完成';
+      if (m.pendingDeliveryCount > 0) summaryHead += ' · 待合入/核实 ' + m.pendingDeliveryCount;
     }
     const summaryMeta = '槽位 ' + m.usedSlots + '/' + m.totalSlots + ' · 总消耗 ' + formatCompactTokens(data.totalTokenUsage);
 
@@ -2272,7 +2258,7 @@ const PANEL_SCRIPT = String.raw`
       tickets: metrics.tickets.length,
       sessions: metrics.routers.length,
       outbox: receipts.length
-    }, attentions.length, metrics.activeCount, metrics.reconcileCount));
+    }, attentions.length, metrics.activeCount, metrics.reconcileCount + metrics.pendingDeliveryCount));
 
     const overviewPanel = h('div', {
       className: 'tab-panel',

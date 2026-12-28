@@ -85,7 +85,7 @@ function checkMeeting(domain: Domain, scope: string, meeting: Omit<Meeting, 'eve
 function draft(domain: Domain, receipt: Receipt, ticketId: string, kind: LocalSourceConfig['kind'], workspace: string) {
   const t = domain.get(ticketId)
   const eventId = receipt.eventRef.slice('event:'.length)
-  if (!t || t.workspace !== workspace || t.status !== 'completed' || t.mode !== 'live_read'
+  if (!t || t.workspace !== workspace || t.status !== 'completed' || t.deliveryStage !== 'delivered' || t.mode !== 'live_read'
       || t.gitDeliveryMode !== 'local_only' || !t.summary || !t.refs.report
       || (t.refs.event !== receipt.eventRef && !receipt.fanoutTicketIds.includes(t.id)
         && domain.store.getDoc<string>('assessment_review', eventId) !== t.id)) {
