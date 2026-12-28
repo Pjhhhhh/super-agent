@@ -57,11 +57,29 @@ Status: todo
 
 验收同 T1.2。
 
-## T1.5 层验收
+## T1.5 拆分其余核心大文件
+
+Status: todo（依赖 T1.2～T1.4）
+
+A 类中超过 1000 行的文件也要拆。先按 T0.2 的格式，把这些文件的职责簇补测绘到 `docs/roadmap/module-map.md`，再按簇纯搬移拆分，一个簇一个 PR：
+
+| 文件 | 当前 | L1 结束时 |
+|---|---|---|
+| `src/workspace-guard.ts` | 2119 | ≤ 1000 |
+| `src/resident-router.ts` | 1866 | ≤ 1000 |
+| `src/adapters/agy-cli.ts` | 1634 | ≤ 1000 |
+| `src/workspace-manager.ts` | 1254 | ≤ 1000 |
+| `src/store.ts` | 1174 | ≤ 1000 |
+
+F 类和 B 类大文件（`panel.ts`、`codex-app-server.ts`）处于冻结状态，本层不拆。
+
+验收同 T1.2。
+
+## T1.6 层验收
 
 Status: todo
 
-- 三个文件都达到行数目标。
+- T1.2～T1.5 中的所有文件都达到行数目标。
 - 完整运行 `npm run verify:isolated`（后台运行，或超时设置 ≥ 1200 秒），记录 `tests`、`pass`、`fail` 汇总。
 - 按 `AGENTS.md` 加跑 `run-scenario.mjs --scenario 03` 和 `--scenario 04 --live-hosts`。
 - 用户确认后进入 L2。
