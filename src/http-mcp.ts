@@ -36,11 +36,10 @@ import {
   type TokenUsageSummary,
   type WorkerHandle,
 } from './contracts.ts'
-import { Domain, ReconcileError, type DispatchSummary, } from './domain.ts'
+import { Domain, type DispatchSummary, } from './domain.ts'
 import {
   createConsistencyBackup,
   inspectExistingSqliteStartupSha,
-  listBackups,
   type BackupConfigFileInput,
   type BackupMetadata,
 } from './backup.ts'
@@ -52,12 +51,10 @@ import { SourcePoller, type SourcePollFetcher, type SourcePollerReport } from '.
 import {
   computeDaemonBuildInfo,
   ensurePaths,
-  isLoopbackLsAddress,
   loadAutoRoutePolicyFile,
   loadOrCreateAdminToken,
   loadOrCreateAuthToken,
   resolvePaths,
-  saveAgyAppEndpointInfo,
   saveAutoRoutePolicyFile,
   saveWorkerSessionsFile,
   type DaemonBuildInfo,
@@ -68,7 +65,6 @@ import { probeAgyHostCompatibility, type HostCompatibilityReport } from './host-
 import { outboxWorkspace } from './store.ts'
 import {
   ResidentRouter,
-  RESIDENT_ROUTER_TOKEN_HEADER,
   type ResidentRouterHandler,
   type TurnEnvelope,
 } from './resident-router.ts'
@@ -83,21 +79,14 @@ import { getActiveWatchdogPolicy, IndependentWatchdog } from './independent-watc
 import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.ts'
 
 import {
-  AdminBackupAbortError,
   asObj,
-  compactTicketForRouter,
   isPidAlive,
   normalizeLocalOrigins,
-  parseOptionalNonNegativeInt,
   readBearerToken,
-  readJsonBody,
-  rpcErr,
-  rpcOk,
   sendJson,
   sha256Hex,
   timingSafeHexEqual,
   truncateText,
-  type JsonRpcRequest,
   type RouterSession,
   type WaitRegistration,
   type WaitWakeReason,
@@ -107,6 +96,17 @@ import { executeRouterTool as executeRouterToolFlow } from './http/router-tools-
 import type { RouterToolsContext } from './http/router-tools-query.ts'
 import { handleWorkerEndpoint as handleWorkerEndpointFlow } from './http/worker-mcp.ts'
 import { handleRouterPushClaim as handleRouterPushClaimFlow } from './http/push-claim.ts'
+import {
+  handleAdminReconcileCancel as handleAdminReconcileCancelFlow,
+  handleBackupEndpoint as handleBackupEndpointFlow,
+} from './http/admin-routes.ts'
+import {
+  assertChannelConsistent as assertChannelConsistentFlow,
+  handleRouterEndpoint as handleRouterEndpointFlow,
+  parseChannelArgs as parseChannelArgsFlow,
+  peekSubmitChannel as peekSubmitChannelFlow,
+  resolveSessionChannel as resolveSessionChannelFlow,
+} from './http/router-mcp-transport.ts'
 import {
   buildPanelStructuredContent as buildPanelStructuredContentFlow,
   buildPools as buildPoolsFlow,
@@ -1106,420 +1106,51 @@ export class CoordinatorServer {
   }
 
   private async handleAdminReconcileCancel(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.headers.origin !== undefined) {
-      sendJson(res, 403, { error: '管理员核销端点禁止携带 Origin 头的浏览器或面板跨源请求' })
-      return
-    }
-    if (req.method !== 'POST') {
-      sendJson(res, 405, { error: '管理员核销端点仅接受 POST' })
-      return
-    }
-    if (!this.verifyAdminAuth(req, res)) return
-    if (this.stopped) {
-      sendJson(res, 503, { error: 'Coordinator 正在停机' })
-      return
-    }
-    let body: Record<string, unknown>
-    try {
-      body = asObj(await readJsonBody(req))
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    try {
-      if (body.confirmNoActiveExecution !== true) {
-        throw new Error('人工核销通道必须显式传入 confirmNoActiveExecution: true')
-      }
-      const rawId = typeof body.id === 'string' ? body.id.trim() : ''
-      const ticketId = /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
-      if (!ticketId) throw new Error('缺少有效的工单编号')
-      const opId = typeof body.opId === 'string' && body.opId.trim() ? body.opId.trim() : randomUUID()
-      if (body.assignmentId !== undefined && typeof body.assignmentId !== 'string') {
-        throw new Error('assignmentId 必须为字符串')
-      }
-      const expectedAssignmentId = typeof body.assignmentId === 'string' ? body.assignmentId.trim() : undefined
-      if (body.assignmentId !== undefined && !expectedAssignmentId) {
-        throw new Error('assignmentId 不能为空字符串')
-      }
-      let expectedGeneration: number | undefined
-      if (body.generation !== undefined) {
-        if (typeof body.generation !== 'number' || !Number.isSafeInteger(body.generation) || body.generation < 1) {
-          throw new Error('generation 必须为正整数')
-        }
-        expectedGeneration = body.generation
-      }
-      if (body.ackDirtyLease !== undefined && typeof body.ackDirtyLease !== 'boolean') {
-        throw new Error('ackDirtyLease 必须为布尔值')
-      }
-      const ackDirtyLease = body.ackDirtyLease === true
-      if (body.reason !== undefined && typeof body.reason !== 'string') {
-        throw new Error('reason 必须为字符串')
-      }
-      const reason = typeof body.reason === 'string' ? body.reason.trim() : undefined
-      if (body.reason !== undefined && !reason) {
-        throw new Error('reason 不能为空字符串')
-      }
-      let expectedChannel: ChannelContext | undefined
-      const hasSurface = body.surface !== undefined
-      const hasClient = body.clientSessionId !== undefined
-      if (hasSurface !== hasClient) {
-        throw new Error('surface 与 clientSessionId 必须同时提供或同时省略')
-      }
-      if (hasSurface && hasClient) {
-        const surface = parsePoolKey(body.surface, 'surface')
-        const clientSessionId = typeof body.clientSessionId === 'string' ? body.clientSessionId.trim() : ''
-        if (!clientSessionId) throw new Error('clientSessionId 不能为空')
-        if (this.domain.store.isKnownWorkerHostSessionId(clientSessionId)) {
-          throw new Error('禁止使用后台 Worker 会话身份')
-        }
-        expectedChannel = { surface, clientSessionId }
-      }
-      const expectedRevision = parseOptionalNonNegativeInt(body.foregroundRevision)
-      if (body.workspace !== undefined && (typeof body.workspace !== 'string' || !body.workspace.trim())) {
-        throw new Error('工作目录 不能为空')
-      }
-      const expectedWorkspace = typeof body.workspace === 'string' ? body.workspace.trim() : undefined
-
-      const existing = this.domain.get(ticketId)
-      const expectedScope = existing ? `reconcile:${existing.id}:cancel` : null
-      const priorOp = expectedScope ? this.domain.store.getDoc<{ scope: string }>('op', opId) : undefined
-      const isReplay = Boolean(priorOp && expectedScope && priorOp.scope === expectedScope)
-      if (!existing) throw new Error('工单不存在')
-      if (existing.status !== 'needs_reconcile' && !isReplay) {
-        throw new ReconcileError('precondition_failed', null, `工单 ${existing.id} 当前状态为 ${existing.status}，仅 needs_reconcile 状态允许使用 confirmNoActiveExecution`)
-      }
-
-      let backup: BackupMetadata | null = null
-      const controlled = await this.domain.reconcile({
-        opId,
-        id: ticketId,
-        action: 'cancel',
-        adapters: this.supervisor.getAdapters(),
-        confirmNoActiveExecution: true,
-        adminAuthorized: true,
-        ...(expectedAssignmentId !== undefined ? { expectedAssignmentId } : {}),
-        ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
-        ackDirtyLease,
-        ...(expectedChannel ? { expectedChannel, actor: expectedChannel } : {}),
-        ...(expectedWorkspace !== undefined ? { expectedWorkspace } : {}),
-        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-        ...(reason !== undefined ? { reason } : {}),
-        beforeCommit: () => {
-          try {
-            backup = this.createStateBackup('admin-reconcile-cancel')
-          } catch (error) {
-            throw new AdminBackupAbortError(
-              `核销前自动备份失败，已中止核销: ${error instanceof Error ? error.message : String(error)}`,
-            )
-          }
-        },
-      })
-      const dispatch = await this.supervisor.scheduleControls()
-      const ticket = this.domain.get(controlled.id) ?? controlled
-      this.notifyChange('ticket.controlled', { ticket, dispatch })
-      const audit = this.domain.getReconcileAudit(ticket.id).at(-1) ?? null
-      sendJson(res, 200, { ticket: compactTicketForRouter(ticket), dispatch, audit, ...(backup ? { backup } : {}) })
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      const statusCode = error instanceof AdminBackupAbortError
-        ? 500
-        : (error instanceof ReconcileError ? 409 : 400)
-      sendJson(res, statusCode, { error: msg })
-    }
+    return await handleAdminReconcileCancelFlow({
+      domain: this.domain,
+      paths: this.paths,
+      supervisor: this.supervisor,
+      isStopped: () => this.stopped,
+      verifyAdminAuth: (r, w) => this.verifyAdminAuth(r, w),
+      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
+      createStateBackup: reason => this.createStateBackup(reason),
+      notifyChange: (type, data) => this.notifyChange(type, data),
+    }, req, res)
   }
 
   private async handleBackupEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.headers.origin !== undefined) {
-      sendJson(res, 403, { error: '备份端点禁止携带 Origin 头的浏览器或面板跨源请求' })
-      return
-    }
-    if (req.method !== 'POST') {
-      sendJson(res, 405, { error: '备份端点仅接受 POST' })
-      return
-    }
-    if (!this.verifyRouterAuth(req, res)) return
-    if (this.stopped) {
-      sendJson(res, 503, { error: 'Coordinator 正在停机' })
-      return
-    }
-    let body: Record<string, unknown>
-    try {
-      body = asObj(await readJsonBody(req))
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    if (body.list !== undefined && typeof body.list !== 'boolean') {
-      sendJson(res, 400, { error: 'list 必须为布尔值' })
-      return
-    }
-    if (body.reason !== undefined && (typeof body.reason !== 'string' || !body.reason.trim())) {
-      sendJson(res, 400, { error: 'reason 必须为非空字符串' })
-      return
-    }
-    if (body.list === true && body.reason !== undefined) {
-      sendJson(res, 400, { error: 'list 与 reason 不能同时指定' })
-      return
-    }
-    try {
-      if (body.list === true) {
-        sendJson(res, 200, { ok: true, backups: listBackups(this.paths.backupsDir) })
-        return
-      }
-      const reason = typeof body.reason === 'string' ? body.reason.trim() : 'manual'
-      const backup = this.createStateBackup(reason)
-      sendJson(res, 200, backup)
-    } catch (error) {
-      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
-    }
+    return await handleBackupEndpointFlow({
+      domain: this.domain,
+      paths: this.paths,
+      supervisor: this.supervisor,
+      isStopped: () => this.stopped,
+      verifyAdminAuth: (r, w) => this.verifyAdminAuth(r, w),
+      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
+      createStateBackup: reason => this.createStateBackup(reason),
+      notifyChange: (type, data) => this.notifyChange(type, data),
+    }, req, res)
   }
 
   private async handleRouterEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const residentTokenHeader = typeof req.headers[RESIDENT_ROUTER_TOKEN_HEADER] === 'string'
-      ? req.headers[RESIDENT_ROUTER_TOKEN_HEADER].trim()
-      : ''
-    const isResidentTokenPresent = residentTokenHeader.length > 0
-    const isResidentTokenValid = isResidentTokenPresent && this.residentRouter.verifyToken(residentTokenHeader)
-    if (isResidentTokenPresent && !isResidentTokenValid) {
-      sendJson(res, 401, { error: 'Resident Router Token 无效' })
-      return
-    }
-    if (!isResidentTokenValid && !this.verifyRouterAuth(req, res)) return
-    const sessionHeader = typeof req.headers['mcp-session-id'] === 'string'
-      ? req.headers['mcp-session-id'].trim()
-      : undefined
-
-    if (req.method === 'GET') {
-      if (!sessionHeader) {
-        sendJson(res, 400, { error: 'SSE 订阅缺少 Mcp-Session-Id 头' })
-        return
-      }
-      const session = this.sessions.get(sessionHeader)
-      if (!session) {
-        sendJson(res, 404, { error: 'Mcp-Session-Id 不存在或守护进程已重启' })
-        return
-      }
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-        'Mcp-Session-Id': session.id,
-      })
-      const removeClient = () => { session.sseClients.delete(res) }
-      req.on('close', removeClient)
-      res.on('close', removeClient)
-      res.on('error', removeClient)
-      try {
-        res.write(': connected\n\n')
-      } catch {
-        removeClient()
-        return
-      }
-      session.sseClients.add(res)
-      this.outboxRelay.flushPendingForSession(session)
-      return
-    }
-
-    if (req.method === 'DELETE') {
-      if (!sessionHeader || !this.sessions.has(sessionHeader)) {
-        sendJson(res, 404, { error: 'Mcp-Session-Id 不存在' })
-        return
-      }
-      const session = this.sessions.get(sessionHeader)!
-      for (const sse of session.sseClients) sse.end()
-      this.sessions.delete(sessionHeader)
-      res.writeHead(204).end()
-      return
-    }
-
-    if (req.method !== 'POST') {
-      sendJson(res, 405, { error: 'Method not allowed' })
-      return
-    }
-
-    let body: unknown
-    try {
-      body = await readJsonBody(req)
-    } catch (error) {
-      sendJson(res, 400, rpcErr(null, -32700, error instanceof Error ? error.message : String(error)))
-      return
-    }
-
-    const reqObj = asObj(body)
-    const method = typeof reqObj.method === 'string' ? reqObj.method : ''
-    const rpcReq: JsonRpcRequest = {
-      id: typeof reqObj.id === 'string' || typeof reqObj.id === 'number' || reqObj.id === null ? reqObj.id : undefined,
-      method,
-      params: asObj(reqObj.params),
-    }
-
-    if (method === 'initialize') {
-      const lsAddr = typeof req.headers['x-antigravity-ls-address'] === 'string'
-        ? req.headers['x-antigravity-ls-address'].trim()
-        : ''
-      const lsCsrf = typeof req.headers['x-antigravity-csrf-token'] === 'string'
-        ? req.headers['x-antigravity-csrf-token'].trim()
-        : ''
-      const lsProjectId = typeof req.headers['x-antigravity-project-id'] === 'string'
-        ? req.headers['x-antigravity-project-id'].trim()
-        : undefined
-      if (lsAddr && lsCsrf && isLoopbackLsAddress(lsAddr)) {
-        try {
-          saveAgyAppEndpointInfo(this.paths.agyAppEndpointPath, {
-            address: lsAddr,
-            csrfToken: lsCsrf,
-            ...(lsProjectId ? { projectId: lsProjectId } : {}),
-          })
-        } catch {}
-      }
-
-      const sessionId = randomUUID()
-      const headerSurface = req.headers['x-super-agent-surface']
-      const headerClientId = req.headers['x-super-agent-client-session']
-      const headerMultiplexed = req.headers['x-super-agent-multiplexed'] === '1'
-      const encoded = req.headers['x-super-agent-workspace-encoded']
-      let headerWorkspace = String(req.headers['x-super-agent-workspace'] ?? '').trim()
-      if (typeof encoded === 'string') {
-        try { headerWorkspace = decodeURIComponent(encoded) } catch {
-          sendJson(res, 400, rpcErr(rpcReq.id, -32602, '无效的工作区路径编码'))
-          return
-        }
-      }
-      if (/^\/+$/.test(headerWorkspace)) {
-        headerWorkspace = ''
-      }
-      let boundChannel: ChannelContext | undefined
-      let pendingClientSessionId: string | undefined
-      let multiplexed = headerMultiplexed
-      let explicitClientSession = false
-      let boundSurface: PoolKey | undefined
-      if (headerSurface !== undefined) {
-        let surface: PoolKey
-        try {
-          surface = parsePoolKey(headerSurface, 'x-super-agent-surface')
-        } catch (error) {
-          sendJson(res, 400, rpcErr(rpcReq.id, -32602, error instanceof Error ? error.message : String(error)))
-          return
-        }
-        boundSurface = surface
-        if (typeof headerClientId === 'string' && headerClientId.trim() && !headerMultiplexed) {
-          boundChannel = { surface, clientSessionId: headerClientId.trim() }
-          explicitClientSession = true
-          multiplexed = false
-        } else {
-          boundChannel = { surface, clientSessionId: sessionId }
-        }
-      } else if (typeof headerClientId === 'string' && headerClientId.trim() && !headerMultiplexed) {
-        pendingClientSessionId = headerClientId.trim()
-        multiplexed = false
-      }
-      if (req.headers['x-super-agent-inbox'] === 'idle' &&
-          (!boundChannel || !headerWorkspace || multiplexed || this.domain.store.isKnownWorkerHostSessionId(boundChannel.clientSessionId))) {
-        sendJson(res, 400, rpcErr(rpcReq.id, -32602, '回投需要独立前台与真实目录'))
-        return
-      }
-      this.sessions.set(sessionId, {
-        id: sessionId,
-        multiplexed,
-        explicitClientSession,
-        ...(boundSurface !== undefined ? { boundSurface } : {}),
-        requireOutboxAck: req.headers['x-super-agent-outbox-ack'] === '1',
-        workspaceBound: Boolean(headerWorkspace),
-        whenIdle: req.headers['x-super-agent-inbox'] === 'idle',
-        ...(isResidentTokenValid ? { residentRouter: true } : {}),
-        channel: boundChannel,
-        ...(headerWorkspace ? { defaultWorkspace: this.domain.normalizeWorkspaceScope(headerWorkspace) } : {}),
-        pendingClientSessionId,
-        sseClients: new Set(),
-      })
-      sendJson(res, 200, rpcOk(rpcReq.id, {
-        protocolVersion: '2025-03-26',
-        capabilities: { tools: { listChanged: true }, resources: { listChanged: true } },
-        serverInfo: { name: 'super-agent', version: '0.1.0' },
-      }), { 'Mcp-Session-Id': sessionId })
-      return
-    }
-
-    if (!sessionHeader) {
-      sendJson(res, 400, rpcErr(rpcReq.id, -32600, '缺少 Mcp-Session-Id 头'))
-      return
-    }
-    const session = this.sessions.get(sessionHeader)
-    if (!session) {
-      sendJson(res, 404, rpcErr(rpcReq.id, -32001, 'Unknown or expired Mcp-Session-Id'))
-      return
-    }
-
-    if (method === 'notifications/initialized') {
-      res.writeHead(202).end()
-      return
-    }
-    if (method === 'ping') {
-      sendJson(res, 200, rpcOk(rpcReq.id, {}))
-      return
-    }
-    if (method === 'tools/list') {
-      sendJson(res, 200, rpcOk(rpcReq.id, { tools: filterEnabledRouterTools(ROUTER_TOOLS, this.features) }))
-      return
-    }
-    if (method === 'resources/list') {
-      sendJson(res, 200, rpcOk(rpcReq.id, {
-        resources: [{
-          uri: 'ui://super-agent/panel.html',
-          name: 'Super Agent 控制台面板',
-          mimeType: 'text/html;profile=mcp-app',
-          _meta: { ui: { prefersBorder: false } },
-        }],
-      }))
-      return
-    }
-    if (method === 'resources/read') {
-      const uri = typeof rpcReq.params?.uri === 'string' ? rpcReq.params.uri : ''
-      if (uri !== 'ui://super-agent/panel.html') {
-        sendJson(res, 200, rpcErr(rpcReq.id, -32002, `未知面板资源: ${uri}`))
-        return
-      }
-      sendJson(res, 200, rpcOk(rpcReq.id, {
-        contents: [{
-          uri,
-          mimeType: 'text/html;profile=mcp-app',
-          text: this.panelHtmlProvider(),
-          _meta: { ui: { prefersBorder: false } },
-        }],
-      }))
-      return
-    }
-    if (method === 'tools/call') {
-      if (isResidentTokenPresent && !this.residentRouter.verifyActiveTurnToken(residentTokenHeader)) {
-        sendJson(res, 401, { error: 'Resident Router 回合凭证已失效或不在活跃回合中' })
-        return
-      }
-      try {
-        const result = isResidentTokenValid || session.residentRouter
-          ? await this.executeResidentRouterTool(rpcReq.params ?? {}, req)
-          : await this.executeRouterTool(session, rpcReq.params ?? {}, req)
-        sendJson(res, 200, rpcOk(rpcReq.id, result))
-      } catch (error) {
-        sendJson(res, 200, rpcErr(rpcReq.id, -32000, error instanceof Error ? error.message : String(error)))
-      }
-      return
-    }
-    sendJson(res, 200, rpcErr(rpcReq.id, -32601, `未知 MCP 方法: ${method}`))
+    return await handleRouterEndpointFlow({
+      domain: this.domain,
+      paths: this.paths,
+      features: this.features,
+      residentRouter: this.residentRouter,
+      outboxRelay: this.outboxRelay,
+      sessions: this.sessions,
+      panelHtmlProvider: this.panelHtmlProvider,
+      verifyRouterAuth: (r, w) => this.verifyRouterAuth(r, w),
+      executeResidentRouterTool: (params, r) => this.executeResidentRouterTool(params, r),
+      executeRouterTool: (session, params, r) => this.executeRouterTool(session, params, r),
+    }, req, res)
   }
 
   private parseChannelArgs(args: Record<string, unknown>): {
     requestedSurface?: PoolKey
     requestedClient?: string
   } {
-    const requestedSurface = args.surface !== undefined ? parsePoolKey(args.surface, 'surface') : undefined
-    let requestedClient: string | undefined
-    if (args.clientSessionId !== undefined) {
-      if (typeof args.clientSessionId !== 'string' || !args.clientSessionId.trim()) {
-        throw new Error('clientSessionId 必须为非空字符串')
-      }
-      requestedClient = args.clientSessionId.trim()
-    }
-    return { requestedSurface, requestedClient }
+    return parseChannelArgsFlow(args)
   }
 
   private assertChannelConsistent(
@@ -1527,77 +1158,18 @@ export class CoordinatorServer {
     requestedSurface?: PoolKey,
     requestedClient?: string,
   ): void {
-    if (requestedSurface !== undefined && requestedSurface !== bound.surface) {
-      throw new Error(`会话已绑定 ${bound.surface}，禁止伪造切换至 ${requestedSurface}`)
-    }
-    if (requestedClient !== undefined && requestedClient !== bound.clientSessionId) {
-      throw new Error('会话已绑定 clientSessionId，禁止在同一 MCP 会话内冒用其他窗口标识')
-    }
+    assertChannelConsistentFlow(bound, requestedSurface, requestedClient)
   }
 
   private resolveSessionChannel(
     session: RouterSession,
     args: Record<string, unknown>,
   ): ChannelContext | undefined {
-    const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
-    if (session.multiplexed) {
-      const surface = requestedSurface ?? session.channel?.surface
-      if (surface === undefined) {
-        if (requestedClient !== undefined) {
-          session.pendingClientSessionId = requestedClient
-        }
-        return undefined
-      }
-      return {
-        surface,
-        clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.channel?.clientSessionId ?? session.id,
-      }
-    }
-    if (session.channel) {
-      this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
-      return session.channel
-    }
-    if (requestedSurface === undefined) {
-      if (requestedClient !== undefined) {
-        session.pendingClientSessionId = requestedClient
-      }
-      return undefined
-    }
-    session.channel = {
-      surface: requestedSurface,
-      clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.id,
-    }
-    this.outboxRelay.flushPendingForSession(session)
-    return session.channel
+    return resolveSessionChannelFlow({ outboxRelay: this.outboxRelay }, session, args)
   }
 
   private peekSubmitChannel(session: RouterSession, args: Record<string, unknown>): ChannelContext {
-    const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
-    if (session.multiplexed) {
-      const surface = requestedSurface ?? session.channel?.surface
-      if (surface === undefined) {
-        throw new Error(
-          '当前 MCP 会话未绑定接入端（surface）；请在 sa_submit 参数中显式传入 surface（agy-app | agy-cli | codex-cli），或在请求头设置 x-super-agent-surface',
-        )
-      }
-      return {
-        surface,
-        clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.channel?.clientSessionId ?? session.id,
-      }
-    }
-    if (session.channel) {
-      this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
-      return session.channel
-    }
-    if (requestedSurface === undefined) {
-      throw new Error(
-        '当前 MCP 会话未绑定接入端（surface）；请在 sa_submit 参数中显式传入 surface（agy-app | agy-cli | codex-cli），或在请求头设置 x-super-agent-surface',
-      )
-    }
-    return {
-      surface: requestedSurface,
-      clientSessionId: requestedClient ?? session.pendingClientSessionId ?? session.id,
-    }
+    return peekSubmitChannelFlow(session, args)
   }
 
   private refreshTranscriptUsagesThrottled(): void {
