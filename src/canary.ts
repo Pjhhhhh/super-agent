@@ -192,7 +192,7 @@ function verifyWriteArtifact(repoDir: string, _workerWs: string | null): boolean
   }
 }
 
-async function pollTicketStatus(
+async function pollTicketSnapshot(
   caller: CanaryMcpCaller,
   surface: PoolKey,
   sessionId: string,
@@ -201,23 +201,26 @@ async function pollTicketStatus(
   terminalStatuses: ReadonlySet<string>,
   timeoutMs: number,
   pollIntervalMs: number,
-): Promise<string | null> {
+): Promise<{ readonly status: string | null; readonly deliveryStage: string | null }> {
   const deadline = Date.now() + timeoutMs
   let lastStatus: string | null = null
+  let lastStage: string | null = null
   while (Date.now() < deadline) {
     const res = await caller.callTool('sa_status', { workspace, surface, includeArchived: true }, surface, sessionId, workspace)
     const tickets = Array.isArray(res.tickets) ? (res.tickets as Array<Record<string, unknown>>) : []
     const found = tickets.find(t => String(t.id ?? '') === ticketId)
     if (found && typeof found.status === 'string') {
       lastStatus = found.status
-      if (terminalStatuses.has(lastStatus)) return lastStatus
+      lastStage = typeof found.deliveryStage === 'string' ? found.deliveryStage : null
+      if (terminalStatuses.has(lastStatus)) return { status: lastStatus, deliveryStage: lastStage }
     }
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
     await new Promise(r => setTimeout(r, Math.min(pollIntervalMs, remaining)))
   }
-  return lastStatus
+  return { status: lastStatus, deliveryStage: lastStage }
 }
+async function pollTicketStatus(c: CanaryMcpCaller, s: PoolKey, sid: string, ws: string, tid: string, ts: ReadonlySet<string>, tm: number, pi: number): Promise<string | null> { return (await pollTicketSnapshot(c, s, sid, ws, tid, ts, tm, pi)).status }
 
 function extractFirstTicketId(submitResult: Record<string, unknown>): string | null {
   const tickets = Array.isArray(submitResult.tickets) ? (submitResult.tickets as Array<Record<string, unknown>>) : []
@@ -254,7 +257,8 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       }, surface, sessionId, repoDir)
       const ticketId = extractFirstTicketId(submitRes)
       if (!ticketId) throw new Error('未返回只读金丝雀工单 ID')
-      const status = await pollTicketStatus(options.caller, surface, sessionId, repoDir, ticketId, new Set(['completed', 'failed', 'cancelled']), timeoutMs, pollIntervalMs)
+      const snap = await pollTicketSnapshot(options.caller, surface, sessionId, repoDir, ticketId, new Set(['completed', 'failed', 'cancelled']), timeoutMs, pollIntervalMs)
+      const status = snap.status
       const mainClean = isRepoClean(repoDir)
       const handle = readWorkerHandleFromDb(paths.dbPath, ticketId)
       const transcriptPath = findWorkerTranscriptPath(paths.homeDir, handle, options.codexHomeDir)
@@ -265,9 +269,10 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const isRealAdapter = Boolean(handle.adapter && handle.adapter !== 'memory')
       const shellOk = !strictReal || !isRealAdapter || (transcriptPath !== null && health.shellExecuted)
       const approvalOk = !strictReal || approvalCount === 0
-      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation, strictReal, isRealAdapter)
+      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation, strictReal, isRealAdapter || handle.adapter === null)
       const modelProofOk = !strictReal || (handleExists && (!isRealAdapter || proof.ok))
-      const ok = status === 'completed' && mainClean && health.ptyErrorCount === 0 && shellOk && approvalOk && modelProofOk
+      const stageOk = !strictReal || snap.deliveryStage === null || snap.deliveryStage === 'delivered'
+      const ok = status === 'completed' && stageOk && mainClean && health.ptyErrorCount === 0 && shellOk && approvalOk && modelProofOk
       checks.push({
         id: 'readonly',
         ok,
@@ -303,7 +308,8 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       }, surface, sessionId, repoDir)
       const ticketId = extractFirstTicketId(submitRes)
       if (!ticketId) throw new Error('未返回写金丝雀工单 ID')
-      const status = await pollTicketStatus(options.caller, surface, sessionId, repoDir, ticketId, new Set(['completed', 'failed', 'cancelled']), timeoutMs, pollIntervalMs)
+      const snap = await pollTicketSnapshot(options.caller, surface, sessionId, repoDir, ticketId, new Set(['completed', 'failed', 'cancelled']), timeoutMs, pollIntervalMs)
+      const status = snap.status
       const handle = readWorkerHandleFromDb(paths.dbPath, ticketId)
       const workerWs = handle.workspaceDir
       const isolated = Boolean(workerWs && workerWs !== repoDir && workerWs.includes('/worktrees/'))
@@ -320,9 +326,10 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const shellOk = !strictReal || !isRealAdapter || (transcriptPath !== null && health.shellExecuted)
       const worktreeReclaimed = !strictReal || !isRealAdapter || !workerWs || !existsSync(workerWs)
       const approvalOk = !strictReal || approvalCount === 0
-      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation, strictReal, isRealAdapter)
+      const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation, strictReal, isRealAdapter || handle.adapter === null)
       const modelProofOk = !strictReal || (handleExists && (!isRealAdapter || proof.ok))
-      const ok = status === 'completed' && isolated && (!strictReal || mainClean) && health.ptyErrorCount === 0 && artifactOk && shellOk && worktreeReclaimed && approvalOk && modelProofOk
+      const stageOk = !strictReal || snap.deliveryStage === null || snap.deliveryStage === 'delivered'
+      const ok = status === 'completed' && stageOk && isolated && (!strictReal || mainClean) && health.ptyErrorCount === 0 && artifactOk && shellOk && worktreeReclaimed && approvalOk && modelProofOk
       checks.push({
         id: 'isolated_write',
         ok,
@@ -392,14 +399,10 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         outboxDrainError = err instanceof Error ? err.message : String(err)
       }
       pendingRemaining = countPendingOutboxForSession(paths.dbPath, sessionId)
-      if (outboxDrainError || pendingRemaining > 0) {
+      if (outboxDrainError || pendingRemaining !== 0) {
         checks.push({
-          id: 'outbox_drain',
-          ok: false,
-          durationMs: 0,
-          error: outboxDrainError
-            ? `金丝雀回执排空失败: ${outboxDrainError}`
-            : `金丝雀回执排空后仍滞留 ${pendingRemaining} 条 pending`,
+          id: 'outbox_drain', ok: false, durationMs: 0,
+          error: outboxDrainError ? `金丝雀回执排空失败: ${outboxDrainError}` : pendingRemaining < 0 ? '金丝雀回执账本查询失败' : `金丝雀回执排空后仍滞留 ${pendingRemaining} 条 pending`,
         })
       }
     }

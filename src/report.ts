@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { isPoolKey, type PoolKey } from './contracts.ts'
 import { deriveCompletedDeliveryStage, extractForgeResultFromEvidence, extractWorkspaceInspectionFromEvidence, type ForgeResultSnapshot, type LocalDeliveryRecord } from './delivery-truth.ts'
-import { classifyFailureReason, computeNonCachedTokens, computePercentile, createEmptySurfaceBucket, extractUsageBreakdown, finalizeSurfaceBucket, isAttentionApprovalDeniedOrExpired, isLostReadOnlyResult, isModelRecordUnconfirmed, isSystemPauseReason, isTempTestWorkspace, parseReportDurationMs } from './report-metrics.ts'
+import { buildReadinessChecks, classifyFailureReason, computeNonCachedTokens, computePercentile, createEmptySurfaceBucket, extractUsageBreakdown, finalizeSurfaceBucket, isAttentionApprovalDeniedOrExpired, isLostReadOnlyResult, isModelRecordUnconfirmed, isSystemPauseReason, isTempTestWorkspace, parseReportDurationMs } from './report-metrics.ts'
 import { isCanarySessionOrWorkspace } from './worktree-lifecycle.ts'
 
 export interface SurfaceStats {
@@ -241,7 +241,14 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
         else if (row.kind === 'watchdog_anomaly' && parsed) { const tid = typeof parsed.ticketId === 'string' ? parsed.ticketId : row.id.split(':')[0] ?? ''; if (tid && ticketIds.has(tid)) watchdogAnomalyTickets.add(tid) }
         else if (row.kind === 'report_draft' && parsed && typeof parsed.summary === 'string' && parsed.summary.trim()) reportDraftTickets.add(row.id)
         else if (row.kind === 'delivery_audit' && parsed) deliveryAuditByOutbox.set(row.id, parsed)
-        else if (row.kind === 'local_delivery' && parsed) localDeliveryByTicket.set(row.id, parsed as unknown as LocalDeliveryRecord)
+        else if (row.kind === 'local_delivery' && parsed) {
+          localDeliveryByTicket.set(row.id, {
+            merged: typeof parsed.merged === 'boolean' ? parsed.merged : undefined,
+            noNewCommit: typeof parsed.noNewCommit === 'boolean' ? parsed.noNewCommit : undefined,
+            baseCommit: typeof parsed.baseCommit === 'string' ? parsed.baseCommit : null,
+            commit: typeof parsed.commit === 'string' ? parsed.commit : null,
+          } as LocalDeliveryRecord)
+        }
         else if (row.kind === 'worktree' && parsed) worktreeBaseByTicket.set(row.id, typeof parsed.baseCommit === 'string' ? parsed.baseCommit : null)
         else if (row.kind === 'forge_result' && parsed) forgeResultByKey.set(row.id, parsed as unknown as ForgeResultSnapshot)
         else if (row.kind === 'report' && parsed) reportDocById.set(row.id, { accepted: typeof parsed.accepted === 'boolean' ? parsed.accepted : undefined, summary: typeof parsed.summary === 'string' ? parsed.summary : undefined })
@@ -469,44 +476,20 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
     }
 
     const avgApprovalsPerTicket = tickets.length ? Number((approvalCount / tickets.length).toFixed(3)) : 0
-    const completionRate = totalTerminal > 0 ? totalCompleted / totalTerminal : null
-    const checks: ReadinessCheck[] = [
-      {
-        id: 'samples',
-        label: '最小样本量',
-        passed: totalTerminal >= minSamples,
-        actual: String(totalTerminal),
-        threshold: `>= ${minSamples}`,
-      },
-      {
-        id: 'completion_rate',
-        label: '完成率',
-        passed: completionRate !== null && completionRate >= minCompletionRate,
-        actual: completionRate === null ? 'n/a' : `${(completionRate * 100).toFixed(1)}%`,
-        threshold: `>= ${(minCompletionRate * 100).toFixed(0)}%`,
-      },
-      {
-        id: 'main_dir_writes',
-        label: '主目录写入',
-        passed: mainDirWriteTickets.size <= maxMainDirWrites,
-        actual: String(mainDirWriteTickets.size),
-        threshold: `<= ${maxMainDirWrites}`,
-      },
-      {
-        id: 'avg_approvals',
-        label: '平均每单审批',
-        passed: avgApprovalsPerTicket <= maxAvgApprovalsPerTicket,
-        actual: String(avgApprovalsPerTicket),
-        threshold: `<= ${maxAvgApprovalsPerTicket}`,
-      },
-      {
-        id: 'lost_results',
-        label: '只读结果丢失',
-        passed: lostResults === 0,
-        actual: String(lostResults),
-        threshold: '== 0',
-      },
-    ]
+    const checks: ReadinessCheck[] = [...buildReadinessChecks({
+      totalTerminal,
+      totalCompleted,
+      totalVerifiedDeliveries,
+      totalUnconfirmedDeliveries,
+      mainDirWrites: mainDirWriteTickets.size,
+      avgApprovalsPerTicket,
+      lostResults,
+      minSamples,
+      minCompletionRate,
+      minVerifiedDeliveryRate: minCompletionRate,
+      maxMainDirWrites,
+      maxAvgApprovalsPerTicket,
+    })]
 
     const readinessStatus: LedgerReport['readinessGate']['status'] = totalTerminal < minSamples
       ? 'insufficient_data'
@@ -561,6 +544,7 @@ export function formatReportText(report: LedgerReport): string {
   const lines = [
     `Super Agent 账本报告（窗口: ${report.window.since}, 工单总数: ${report.window.totalTickets}）`,
     `就绪门禁: ${report.readinessGate.status}`,
+    `交付三态: 已证实交付 ${report.verifiedDeliveries} | 待合入提交 ${report.committedUnmergedCompletions} | 交付未证实 ${report.unconfirmedDeliveries}`,
     `主目录写入: ${report.mainDirWrites} | 只读脏异常: ${report.readonlyDirtyCount} | 预算熔断: ${report.budgetBreaches} | 结果丢失: ${report.lostResults}`,
     `审批: 总计 ${report.approvals.approvalCount} 次（拒/过期 ${report.approvals.deniedOrExpiredCount}，均单 ${report.approvals.avgApprovalsPerTicket}）`,
     `消耗: 总 Token ${report.usage.totalTokens}（均单 ${report.usage.avgTokensPerTicket}，峰值 ${report.usage.maxTokensPerTicket}）`,

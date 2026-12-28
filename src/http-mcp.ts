@@ -1259,7 +1259,11 @@ export class CoordinatorServer {
     const headline = isAutoPaused
       ? 'Super Agent 工作已自动暂停'
       : view.status === 'completed'
-        ? 'Super Agent 工作已完成'
+        ? (view.deliveryStage === 'committed_unmerged'
+            ? 'Super Agent 工作已提交待合入'
+            : view.deliveryStage === 'delivery_unconfirmed'
+              ? 'Super Agent 工作交付待核实'
+              : 'Super Agent 工作已完成')
         : view.status === 'failed'
           ? 'Super Agent 工作失败需关注'
           : 'Super Agent 工作需人工核对'
@@ -2495,7 +2499,7 @@ export class CoordinatorServer {
       .filter(t => !terminalOrPaused.has(t.status))
       .every(t => t.dependencies.some(depId => {
         const upstream = ticketById.get(depId)
-        return upstream !== undefined && blockedUpstream.has(upstream.status)
+        return upstream !== undefined && (blockedUpstream.has(upstream.status) || (upstream.status === 'completed' && upstream.deliveryStage !== 'delivered'))
       }))
     if (anyFailedOrReconcile || allRemainingDepBlocked) {
       return { wake: true, wokenBy: 'blocked', settled: false, ...basePayload }
