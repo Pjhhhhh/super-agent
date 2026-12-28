@@ -1,5 +1,7 @@
 # 09 — Daily UX: Attention Approval, Complexity Routing, Non-Disruptive Follow & Diagnose
 
+> 状态：已关闭，不跑（覆盖已关闭功能 `features.decisionMemory` / `features.independentWatchdog`，脚本保留）。
+
 ## Sub-features
 - Task-complexity automatic Worker model selection via isolated `taskModels` settings (`complexity: "simple"` resolves to `gemini-helium-low`; `role: "reviewer"` resolves to `analysis` model `gemini-helium-medium`).
 - Interactive `Attention` loop driven through real `POST /mcp/worker` (`sa_worker_attention`), `POST /router/heartbeat` (`hasBlockingAttention: true`), and `POST /router/turn` Fast Path:
