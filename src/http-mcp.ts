@@ -1,17 +1,15 @@
 /** @author Pjh */
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
-import { chmodSync, realpathSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomUUID, } from 'node:crypto'
+import { chmodSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { join, resolve as resolvePath } from 'node:path'
+import { join, } from 'node:path'
 import { AgyCliAdapter } from './adapters/agy-cli.ts'
-import { readAgySessionTreeUsage, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest } from './adapters/codex-app-server.ts'
 import { featureDisabledMessage, filterEnabledRouterTools, getRouterToolFeature, resolveFeatureFlags, type FeatureFlags } from './features.ts'
 import { AssignmentSupervisor } from './assignment-supervisor.ts'
 import {
   CoordinatorControlPlane,
-  collectHeartbeatAttentions,
   parseTakeoverScope,
   parseTakeoverTicketIds,
   projectAttentionForView,
@@ -19,35 +17,26 @@ import {
 import {
   WindowSessionLedger,
 } from './window-session-ledger.ts'
-import { WorkspaceManager, createWorkspaceLandingGate, type AllocatedWorktree } from './workspace-manager.ts'
-import { ForgeChannel, type DeliverResult, type ForgeStepRecord } from './forge-channel.ts'
+import { WorkspaceManager, createWorkspaceLandingGate, } from './workspace-manager.ts'
+import { ForgeChannel, type DeliverResult, } from './forge-channel.ts'
 import { clearMissingWorktreeDocs, runForgeDeliveryWithReconcile } from './forge-delivery-runner.ts'
 import { pruneExpiredCompletedWorktrees } from './worktree-lifecycle.ts'
-import { collectCodexResult } from './codex-result.ts'
-import { parseDeliveryProof, type DeliveryProof } from './delivery-ledger.ts'
-import { readCodexRolloutUsage } from './adapters/codex-transcript.ts'
 import {
   aggregateTokenUsage,
   EXECUTION_POOL_KEYS,
   isNoWorkspace,
   isPoolKey,
-  isSameTokenUsage,
   NO_WORKSPACE_SCOPE,
   parseAccessMode,
   parseAgentRole,
-  parseAmbiguousAttentionAction,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
   parseExecutionPoolKey,
   parseGitDeliveryMode,
-  parseOptionalReasoningEffort,
   parsePoolKey,
   parseTokenUsage,
   POOL_KEYS,
   resolveEffectiveExecutionPool,
-  resolveSurfaceAutoRoute,
-  subtractTokenUsage,
-  type AccessMode,
   type AdapterKind,
   type AutoRouteDecisionMode,
   type AutoRouteMode,
@@ -60,17 +49,13 @@ import {
   type OutboxRecord,
   type PoolKey,
   type RateLimitEvidenceProvider,
-  type ReasoningEffort,
-  type RouterSessionView,
-  type TaskInput,
   type TicketStatus,
   type TicketSummaryView,
   type TicketView,
   type TokenUsageSummary,
-  type WorkerAsyncEvent,
   type WorkerHandle,
 } from './contracts.ts'
-import { Domain, ReconcileError, type AmbiguousEventDoc, type DispatchSummary, type ReportInput } from './domain.ts'
+import { Domain, ReconcileError, type DispatchSummary, type ReportInput } from './domain.ts'
 import {
   createConsistencyBackup,
   inspectExistingSqliteStartupSha,
@@ -80,7 +65,7 @@ import {
 } from './backup.ts'
 import { isAttentionDeferredForChannel } from './event-attention-gate.ts'
 import { EventStreamServer, STREAM_EVENT_TYPES, type StreamEventType } from './event-stream.ts'
-import { OutboxRelay, type AgyAppPushTransport, type DesktopNotificationEvent, type HeartbeatOutboxItem } from './outbox-relay.ts'
+import { OutboxRelay, type AgyAppPushTransport, type DesktopNotificationEvent, } from './outbox-relay.ts'
 import { sanitizeCompactSummary } from './privacy-guard.ts'
 import { renderPanelHtml } from './panel.ts'
 import { SourcePoller, type SourcePollFetcher, type SourcePollerReport } from './source-poller.ts'
@@ -107,14 +92,11 @@ import {
   applyTurnEnvelopeToToolArgs,
   ResidentRouter,
   RESIDENT_ROUTER_TOKEN_HEADER,
-  type ResidentRouterContextSnapshot,
   type ResidentRouterHandler,
-  type ResidentRouterTurnRequest,
   type TurnEnvelope,
 } from './resident-router.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
 import {
-  aggregateWatchdogTokenUsage,
   createWatchdogSemanticDiagnoseHook,
   detectSemanticSuspect,
   listRecentWatchdogDiagnoses,
@@ -123,41 +105,34 @@ import {
 import { getActiveWatchdogPolicy, IndependentWatchdog } from './independent-watchdog.ts'
 import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.ts'
 
-interface JsonRpcRequest {
-  readonly jsonrpc?: string
-  readonly id?: string | number | null
-  readonly method: string
-  readonly params?: Record<string, unknown>
-}
-
-interface RouterSession {
-  readonly id: string
-  readonly multiplexed: boolean
-  readonly explicitClientSession: boolean
-  readonly boundSurface?: PoolKey
-  readonly requireOutboxAck?: boolean
-  readonly workspaceBound: boolean
-  readonly whenIdle?: boolean
-  readonly residentRouter?: boolean
-  channel?: ChannelContext
-  defaultWorkspace?: string
-  pendingClientSessionId?: string
-  readonly sseClients: Set<ServerResponse>
-}
-
-type WaitWakeReason = 'settled' | 'attention' | 'blocked' | 'timeout' | 'empty' | 'cancelled' | 'daemon_stopping'
-
-interface WaitRegistration {
-  readonly workspace?: string | undefined
-  readonly ticketIds: readonly string[] | null
-  readonly trackedTicketIds?: ReadonlySet<string> | null
-  readonly surface?: PoolKey
-  readonly clientSessionId?: string
-  readonly resolve: (result: Record<string, unknown>) => void
-  readonly timer: ReturnType<typeof setTimeout>
-  cleanup?: () => void
-  settled: boolean
-}
+import {
+  AdminBackupAbortError,
+  asObj,
+  assertNoRemovedReviewModeFields,
+  compactOutboxForRouter,
+  compactTicketForRouter,
+  DEFAULT_WAIT_TIMEOUT_MS,
+  isPidAlive,
+  normalizeLocalOrigins,
+  parseOptionalEffort,
+  parseOptionalModel,
+  parseOptionalNonNegativeInt,
+  parseTaskInputs,
+  readBearerToken,
+  readJsonBody,
+  RECENT_OUTBOX_LIMIT,
+  rpcErr,
+  rpcOk,
+  sendJson,
+  sha256Hex,
+  timingSafeHexEqual,
+  truncateText,
+  type JsonRpcRequest,
+  type RouterSession,
+  type WaitRegistration,
+  type WaitWakeReason,
+} from './http/protocol.ts'
+import { MAX_WAIT_TIMEOUT_MS, ROUTER_TOOLS, WORKER_TOOLS } from './http/tool-schemas.ts'
 
 export type CoordinatorWatchdogOptions = Omit<
   WatchdogOptions,
@@ -192,666 +167,6 @@ export interface CoordinatorServerOptions {
   readonly residentRouterCodexBin?: string
   readonly agyAppPushTransport?: AgyAppPushTransport
   readonly watchdogSemanticInvoker?: SemanticModelInvoker
-}
-
-const RECENT_OUTBOX_LIMIT = 20
-const DEFAULT_WAIT_TIMEOUT_MS = 45_000
-const MAX_WAIT_TIMEOUT_MS = 120_000
-
-const ROUTER_TOOLS = [
-  decisionMemoryTool,
-  {
-    name: 'sa_submit',
-    description: '向 Coordinator 提交新工单并按来源入口分池拆单。',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      required: ['message', 'tasks'],
-      properties: {
-        opId: { type: 'string' },
-        workspace: {
-          type: 'string',
-          description: '目标工作目录路径；涉及改文件时必须传目标物理目录路径，无目录会话 "sa:no-workspace" 仅限 mode="live_read"',
-        },
-        repoCommonDir: { type: 'string' },
-        message: { type: 'string' },
-        surface: {
-          type: 'string',
-          enum: ['agy-app', 'agy-cli', 'codex-cli'],
-          description: '发起端标识（未设置 x-super-agent-surface 头时必传）',
-        },
-        clientSessionId: { type: 'string' },
-        eventRef: { type: 'string', description: '可选：关联的本机待评估事件引用（event:<id>）' },
-        threads: {
-          type: 'array',
-          items: { type: 'string' },
-          description: '可选：建单并自动订阅的 Thread 列表（如 github:owner/repo#42、topic:auth），后续同 Thread 事件将 Fast Path 直通该 Worker',
-        },
-        tasks: {
-          type: 'array',
-          description: '待派发的子任务列表',
-          items: {
-            type: 'object',
-            required: ['title', 'instructions'],
-            properties: {
-              key: { type: 'string', description: '可选批内依赖键（供同批其他任务 dependencies 引用）' },
-              title: { type: 'string', description: '简短工作目标标题（动作+对象+预期结果，保留用户给定标题，禁止放入敏感正文或整段提示）' },
-              instructions: { type: 'string', description: '交给 Worker 的完整执行要求' },
-              mode: {
-                type: 'string',
-                enum: ['live_read', 'exclusive_exec', 'write'],
-                description: '默认 live_read；无目录 sa:no-workspace 仅允许 live_read，改文件必须传具体物理目录 workspace 并设 write',
-              },
-              role: { type: 'string', enum: ['worker', 'reviewer'], description: '默认 worker' },
-              complexity: { type: 'string', enum: ['simple', 'standard', 'complex'], description: '任务复杂度：simple(简单查询/小改)、standard(常规开发)、complex(复杂重构/架构)' },
-              dependencies: {
-                type: 'array',
-                items: { type: 'string' },
-                description: '依赖的同批 key 或已有 ticketId',
-              },
-              targetPool: {
-                type: 'string',
-                enum: ['agy-cli', 'codex-cli'],
-                description: '显式指定执行池（默认跟随入口所属体系；仅支持 agy-cli | codex-cli）',
-              },
-              model: { type: 'string', description: '可选：显式指定并锁定的模型' },
-              provider: { type: 'string', description: '可选：指定模型提供方' },
-              reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
-              modelLocked: { type: 'boolean', description: '是否锁定指定模型禁止降级' },
-              account: { type: 'string', description: '可选：指定账号标识用于配额冷却隔离' },
-              allowSubagents: { type: 'boolean', description: '可选：仅当用户明确要求子代理或指定子 Agent 协作时设为 true，默认禁止' },
-        isolateWorktree: { type: 'boolean', description: 'Git 写工单始终在独立 git worktree 隔离执行并在主分支干净时自动变基/快进合入；false 仅适用于非 Git 目录' },
-              gitDeliveryMode: {
-                type: 'string',
-                enum: ['local_only', 'push_pr', 'auto_merge_authorized'],
-                description: 'Git 交付策略',
-              },
-              threads: {
-                type: 'array',
-                items: { type: 'string' },
-                description: '可选：该子任务单独订阅的 Thread 列表（source:id）',
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-  {
-    name: 'sa_follow',
-    description: '向已有工单追加补充要求或切换访问模式',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      required: ['id', 'text'],
-      properties: {
-        opId: { type: 'string' },
-        foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
-        id: { type: 'string' },
-        text: { type: 'string' },
-        mode: { type: 'string', enum: ['live_read', 'exclusive_exec', 'write', 'read'] },
-        interrupt: { type: 'boolean', description: '为 false 时排队待当前执行轮结束后无损续跑，不发送 session/cancel 中断在途执行；默认 true' },
-        reauthorize: { type: 'boolean', description: '超出原 Mandate 授权时为 true，保留原工单并重新 Eval 新建工单' },
-        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
-        clientSessionId: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'sa_subscribe',
-    description: '为工单订阅或退订外部/话题 Thread（如 github:owner/repo#42、topic:auth），支持后续同 Thread 事件 Fast Path 直通 Worker',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      required: ['action', 'thread'],
-      properties: {
-        opId: { type: 'string' },
-        foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
-        action: { type: 'string', enum: ['subscribe', 'unsubscribe'] },
-        ticketId: { type: 'string', description: 'subscribe 时必传；unsubscribe 时可选（省略则退订该 Thread 下全部工单）' },
-        thread: { type: 'string', description: 'Thread 标识（source:id 格式）' },
-        contextOnly: { type: 'boolean', description: 'subscribe 时可选：仅作只读上下文订阅（默认 false）' },
-        trackLifecycle: { type: 'boolean', description: 'subscribe 时可选：是否绑定生命周期跟踪（默认 true；false 为普通订阅）' },
-        reason: { type: 'string', description: 'unsubscribe 时可选退订原因' },
-      },
-    },
-  },
-  {
-    name: 'sa_status',
-    description: '查询当前工作区与接入端（或全局 --all）的工单和并发池态势',
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    _meta: { ui: { visibility: ['model', 'app'] } },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspace: { type: 'string' },
-        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
-        clientSessionId: { type: 'string' },
-        all: { type: 'boolean' },
-        includeArchived: { type: 'boolean' },
-      },
-    },
-  },
-  {
-    name: 'sa_read',
-    description: '按引用链分页读取 Event / Thread / Ticket / Assignment / Report / Evidence / Attention 详情',
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    _meta: { ui: { visibility: ['model', 'app'] } },
-    inputSchema: {
-      type: 'object',
-      required: ['ref'],
-      properties: {
-        ref: { type: 'string' },
-        offset: { type: 'integer', minimum: 0 },
-        limit: { type: 'integer', minimum: 1, maximum: 100 },
-      },
-    },
-  },
-  {
-    name: 'sa_spawn_subtask',
-    description: '在父工单作用域内派生权限单调收敛的子工单（Subagent / Agent Team）',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      required: ['parentTicketId', 'title', 'instructions'],
-      properties: {
-        opId: { type: 'string' },
-        parentTicketId: { type: 'string' },
-        title: { type: 'string' },
-        instructions: { type: 'string' },
-        mode: { type: 'string', enum: ['live_read', 'exclusive_exec', 'write'] },
-        role: { type: 'string', enum: ['worker', 'reviewer'] },
-        workspace: { type: 'string' },
-        gitDeliveryMode: { type: 'string', enum: ['local_only', 'push_pr', 'auto_merge_authorized'] },
-        isolateWorktree: { type: 'boolean' },
-        targetPool: { type: 'string', enum: ['agy-cli', 'codex-cli'] },
-        priority: { type: 'integer' },
-        budgetTokens: { type: 'integer', minimum: 1 },
-        complexity: { type: 'string', enum: ['simple', 'standard', 'complex'] },
-        model: { type: 'string' },
-        reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
-        modelLocked: { type: 'boolean' },
-        foregroundRevision: { type: 'integer', minimum: 0 },
-      },
-    },
-  },
-  {
-    name: 'sa_control',
-    description: '暂停、取消或恢复指定工单',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    _meta: { ui: { visibility: ['model', 'app'] } },
-    inputSchema: {
-      type: 'object',
-      required: ['id', 'action'],
-      properties: {
-        opId: { type: 'string' },
-        foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
-        id: { type: 'string' },
-        action: { type: 'string', enum: ['pause', 'cancel', 'resume'] },
-        confirmNoActiveExecution: {
-          type: 'boolean',
-          description: '仅用于解除无句柄 needs_reconcile 占用（有外部句柄的未知执行须通过独立管理员 CLI 核销）',
-        },
-        reason: {
-          type: 'string',
-          description: '配合无句柄 confirmNoActiveExecution 使用的人工核实说明（写入核销审计）',
-        },
-        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
-        clientSessionId: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'sa_takeover',
-    description: '主动接管工单、项目或执行池未完任务并迁移至当前入口所属执行体系',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        opId: { type: 'string' },
-        id: { type: 'string' },
-        ticketIds: { type: 'array', items: { type: 'string' } },
-        scope: { type: 'string', enum: ['ticket', 'project', 'pool'] },
-        sourcePool: { type: 'string', enum: ['agy-cli', 'codex-cli'] },
-        workspace: { type: 'string' },
-        allowAllWorkspaces: { type: 'boolean' },
-        foregroundRevision: { type: 'integer', minimum: 0 },
-        newModel: { type: 'string' },
-        newReasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] },
-        lockNewModel: { type: 'boolean' },
-        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
-        clientSessionId: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'sa_resolve_attention',
-    description: '回复工单挂起的 Attention 提问或安全审批',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    _meta: { ui: { visibility: ['model', 'app'] } },
-    inputSchema: {
-      type: 'object',
-      required: ['attentionId'],
-      properties: {
-        opId: { type: 'string' },
-        foregroundRevision: { type: 'integer', minimum: 0, description: '已接管时传 sa_status 返回的前台版本' },
-        attentionId: { type: 'string' },
-        allow: { type: 'boolean' },
-        defer: { type: 'boolean', description: '仅用于多义事件：暂缓处理并保留待办' },
-        scope: { type: 'string', enum: ['once'] },
-        targetTicketId: { type: 'string', description: '多义事件路由时显式指定接手工单编号' },
-        reply: { type: 'string' },
-        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
-        clientSessionId: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'sa_diagnose',
-    description: '只读调用独立 Watchdog 解释指定工单卡住原因与纠偏建议',
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      required: ['id'],
-      properties: {
-        id: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'sa_wait',
-    description: '阻塞等待指定工单收敛或触发 Attention（仅在用户明确要求同步等待时调用，常规异步派单严禁使用）',
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        ticketIds: { type: 'array', items: { type: 'string' } },
-        timeoutMs: { type: 'integer', minimum: 100, maximum: MAX_WAIT_TIMEOUT_MS },
-        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
-        clientSessionId: { type: 'string' },
-      },
-    },
-  },
-  {
-    name: 'sa_policy',
-    description: '查询或更新本地三端 Auto-Route Policy 自动路由门控（不撤销既有运行中工单 Mandate）',
-    _meta: { ui: { visibility: ['model', 'app'] } },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        opId: { type: 'string' },
-        action: { type: 'string', enum: ['get', 'set'] },
-        defaultMode: { type: 'string', enum: ['auto-route', 'passthrough'] },
-        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
-        mode: { type: 'string', enum: ['inherit', 'auto-route', 'passthrough'] },
-        resetSurfaces: { type: 'boolean' },
-      },
-    },
-  },
-  {
-    name: 'sa_open_panel',
-    description: '打开 Super Agent 实时分池队列与 Attention 交互面板',
-    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    _meta: {
-      ui: { resourceUri: 'ui://super-agent/panel.html', visibility: ['model', 'app'] },
-      'com.google.antigravity/ui': {
-        entrypoints: [
-          { type: 'aux_pane', title: 'Super Agent' },
-          { type: 'global', title: 'Super Agent' },
-        ],
-      },
-    },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspace: { type: 'string' },
-        surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
-        clientSessionId: { type: 'string' },
-        all: { type: 'boolean' },
-        focusAttentionId: { type: 'string' },
-      },
-    },
-  },
-] as const
-
-const WORKER_TOOLS = [
-  {
-    name: 'sa_worker_progress',
-    description: '向 Coordinator 上报当前执行代次的进展检查点或证据',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        checkpoint: { type: 'string' },
-        evidence: {},
-        tokenUsage: { type: 'object' },
-      },
-    },
-  },
-  {
-    name: 'sa_worker_attention',
-    description: '挂起当前执行轮并创建需要人类答复或审批的 Attention 阻塞项',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      required: ['kind', 'prompt'],
-      properties: {
-        kind: { type: 'string', enum: ['question', 'approval'] },
-        prompt: { type: 'string' },
-        options: { type: 'array', items: { type: 'string' } },
-        dirtyWorktree: { type: 'boolean' },
-      },
-    },
-  },
-  {
-    name: 'sa_worker_report',
-    description: '提交当前执行代次的结构化完工报告触发有序静默与门禁验收',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      required: ['summary', 'accepted'],
-      properties: {
-        summary: { type: 'string' },
-        accepted: { type: 'boolean' },
-        requirementsVersion: { type: 'integer' },
-        turnId: { type: 'string' },
-        evidence: {},
-        tokenUsage: { type: 'object' },
-      },
-    },
-  },
-  {
-    name: 'sa_worker_handback',
-    description: '将误投递给当前工单的订阅直通事件退回 Router 重新评估',
-    annotations: { destructiveHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      required: ['triggerRef', 'reason'],
-      properties: {
-        triggerRef: { type: 'string', description: '事件引用（trigger:<id> 或 event:<id>）' },
-        reason: { type: 'string', description: '退回理由' },
-      },
-    },
-  },
-] as const
-
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex')
-}
-
-function timingSafeHexEqual(aHex: string, bHex: string): boolean {
-  const a = Buffer.from(aHex, 'utf8')
-  const b = Buffer.from(bHex, 'utf8')
-  return a.length === b.length && timingSafeEqual(a, b)
-}
-
-function asObj(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
-  return value as Record<string, unknown>
-}
-
-function readBearerToken(req: IncomingMessage): string | null {
-  const header = req.headers.authorization
-  if (typeof header !== 'string') return null
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim())
-  return match ? match[1]!.trim() : null
-}
-
-function normalizeLocalOrigins(origins?: readonly string[]): ReadonlySet<string> {
-  const allowed = new Set<string>()
-  if (!origins) return allowed
-  for (const raw of origins) {
-    const trimmed = raw.trim()
-    let parsed: URL
-    try {
-      parsed = new URL(trimmed)
-    } catch {
-      throw new Error(`allowOrigins 包含非法 Origin: ${raw}`)
-    }
-    const host = parsed.hostname.toLowerCase()
-    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !isLoopback) {
-      throw new Error(`allowOrigins 仅允许本机环回 Origin: ${raw}`)
-    }
-    allowed.add(parsed.origin)
-  }
-  return allowed
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
-function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    let bytes = 0
-    let settled = false
-    const fail = (error: Error) => {
-      if (settled) return
-      settled = true
-      reject(error)
-    }
-    req.on('data', (chunk: Buffer) => {
-      if (settled) return
-      bytes += chunk.length
-      if (bytes > 4 * 1024 * 1024) {
-        fail(new Error('请求体超过 4 MiB 上限'))
-        req.destroy()
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => {
-      if (settled) return
-      settled = true
-      const raw = Buffer.concat(chunks).toString('utf8').trim()
-      if (!raw) {
-        resolve({})
-        return
-      }
-      try {
-        resolve(JSON.parse(raw))
-      } catch {
-        reject(new Error('JSON 请求体解析失败'))
-      }
-    })
-    req.on('error', err => fail(err instanceof Error ? err : new Error(String(err))))
-  })
-}
-
-function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
-  if (res.writableEnded || res.destroyed) return
-  const payload = JSON.stringify(body)
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    ...headers,
-  })
-  res.end(payload)
-}
-
-function rpcOk(id: string | number | null | undefined, result: unknown) {
-  return { jsonrpc: '2.0', id: id ?? null, result }
-}
-
-function rpcErr(id: string | number | null | undefined, code: number, message: string) {
-  return { jsonrpc: '2.0', id: id ?? null, error: { code, message } }
-}
-
-function truncateText(value: string, maxChars: number): string {
-  return value.length > maxChars ? `${value.slice(0, maxChars - 1)}…` : value
-}
-
-function parseOptionalEffort(value: unknown): ReasoningEffort | undefined {
-  return parseOptionalReasoningEffort(value)
-}
-
-function parseOptionalModel(value: unknown, field = 'newModel'): string | undefined {
-  if (value === undefined || value === null) return undefined
-  if (typeof value === 'string' && value.trim()) return value.trim()
-  throw new Error(`${field} 必须为非空字符串`)
-}
-
-function parseOptionalNonNegativeInt(value: unknown, field = 'foregroundRevision'): number | undefined {
-  if (value === undefined || value === null) return undefined
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value
-  throw new Error(`${field} 必须为非负整数`)
-}
-
-function compactTicketForRouter(ticket: TicketSummaryView) {
-  return {
-    id: ticket.id,
-    coreId: ticket.coreId,
-    surface: ticket.surface,
-    ...(ticket.originSurface !== undefined ? { originSurface: ticket.originSurface } : {}),
-    poolKey: ticket.poolKey,
-    clientSessionId: ticket.clientSessionId,
-    foregroundRevision: ticket.foregroundRevision ?? 0,
-    workspace: ticket.workspace,
-    repoCommonDir: ticket.repoCommonDir,
-    isolateWorktree: ticket.isolateWorktree,
-    title: ticket.title,
-    role: ticket.role,
-    mode: ticket.mode,
-    gitDeliveryMode: ticket.gitDeliveryMode,
-    status: ticket.status,
-    requirementsVersion: ticket.requirementsVersion,
-    assignmentId: ticket.assignmentId,
-    generation: ticket.generation,
-    threadId: ticket.threadId,
-    holdsSlot: ticket.holdsSlot,
-    dependencies: ticket.dependencies,
-    waitReason: ticket.waitReason,
-    ...(ticket.rateLimit ? { rateLimit: ticket.rateLimit } : {}),
-    ...(ticket.queueReason !== undefined ? { queueReason: ticket.queueReason } : {}),
-    ...(ticket.specifiedModel !== undefined ? { specifiedModel: ticket.specifiedModel } : {}),
-    ...(ticket.specifiedReasoningEffort !== undefined ? { specifiedReasoningEffort: ticket.specifiedReasoningEffort } : {}),
-    ...(ticket.modelLocked !== undefined ? { modelLocked: ticket.modelLocked } : {}),
-    ...(ticket.requestedModel !== undefined ? { requestedModel: ticket.requestedModel } : {}),
-    ...(ticket.selectedModel !== undefined ? { selectedModel: ticket.selectedModel } : {}),
-    ...(ticket.resolvedModelId !== undefined ? { resolvedModelId: ticket.resolvedModelId } : {}),
-    ...(ticket.hostModelName !== undefined ? { hostModelName: ticket.hostModelName } : {}),
-    ...(ticket.confirmedModel !== undefined ? { confirmedModel: ticket.confirmedModel } : {}),
-    ...(ticket.modelConfirmed !== undefined ? { modelConfirmed: ticket.modelConfirmed } : {}),
-    ...(ticket.modelMismatch !== undefined ? { modelMismatch: ticket.modelMismatch } : {}),
-    ...(ticket.modelUnconfirmed !== undefined ? { modelUnconfirmed: ticket.modelUnconfirmed } : {}),
-    ...(ticket.modelEvidenceSource !== undefined ? { modelEvidenceSource: ticket.modelEvidenceSource } : {}),
-    ...(ticket.modelEvidenceAt !== undefined ? { modelEvidenceAt: ticket.modelEvidenceAt } : {}),
-    ...(ticket.acpVersion !== undefined ? { acpVersion: ticket.acpVersion } : {}),
-    ...(ticket.modelEvidenceLogPath !== undefined ? { modelEvidenceLogPath: ticket.modelEvidenceLogPath } : {}),
-    ...(ticket.runtimeModelConfirmed !== undefined ? { runtimeModelConfirmed: ticket.runtimeModelConfirmed } : {}),
-    ...(ticket.runtimeConfirmedModel !== undefined ? { runtimeConfirmedModel: ticket.runtimeConfirmedModel } : {}),
-    ...(ticket.requestedReasoningEffort !== undefined ? { requestedReasoningEffort: ticket.requestedReasoningEffort } : {}),
-    ...(ticket.confirmedReasoningEffort !== undefined ? { confirmedReasoningEffort: ticket.confirmedReasoningEffort } : {}),
-    ...(ticket.reasoningConfirmed !== undefined ? { reasoningConfirmed: ticket.reasoningConfirmed } : {}),
-    ...(ticket.reasoningMismatch !== undefined ? { reasoningMismatch: ticket.reasoningMismatch } : {}),
-    ...(ticket.reasoningEvidenceSource !== undefined ? { reasoningEvidenceSource: ticket.reasoningEvidenceSource } : {}),
-    ...(ticket.orchestratorConfig !== undefined ? { orchestratorConfig: ticket.orchestratorConfig } : {}),
-    ...(ticket.orchestratorProof !== undefined ? { orchestratorProof: ticket.orchestratorProof } : {}),
-    ...(ticket.modelWarning !== undefined ? { modelWarning: ticket.modelWarning } : {}),
-    ...(ticket.retryAt !== undefined ? { retryAt: ticket.retryAt } : {}),
-    ...(ticket.retryAtKnown !== undefined ? { retryAtKnown: ticket.retryAtKnown } : {}),
-    ...(ticket.account !== undefined ? { account: ticket.account } : {}),
-    ...(ticket.priority !== undefined ? { priority: ticket.priority } : {}),
-    ...(ticket.parentTicketId !== undefined ? { parentTicketId: ticket.parentTicketId } : {}),
-    ...(ticket.childTicketIds !== undefined ? { childTicketIds: ticket.childTicketIds } : {}),
-    deliveryStage: ticket.deliveryStage,
-    ...(ticket.childBlockers?.length ? { childBlockers: ticket.childBlockers } : {}),
-    ...(ticket.verification ? { verification: ticket.verification } : {}),
-    ...(ticket.stopState && ticket.stopState !== 'none' ? { stopState: ticket.stopState } : {}),
-    ...(ticket.retainedServices?.length ? { retainedServices: ticket.retainedServices } : {}),
-    ...(ticket.inputDeliveries?.length ? { inputDeliveries: ticket.inputDeliveries } : {}),
-    ...(ticket.explicitPool ? { explicitPool: ticket.explicitPool } : {}),
-    ...(ticket.migrationFrozen ? { migrationFrozen: true } : {}),
-    summary: ticket.summary ? truncateText(ticket.summary, 300) : null,
-    tokenUsage: ticket.tokenUsage,
-    updatedAt: ticket.updatedAt,
-    ref: ticket.ref,
-    refs: ticket.refs,
-  }
-}
-
-function compactOutboxForRouter(items: readonly OutboxRecord[], limit = 6) {
-  return items.slice(-limit).map(item => ({
-    id: item.id,
-    kind: item.kind,
-    ticketId: item.ticketId ?? null,
-    status: item.status,
-    immediate: item.immediate,
-    text: truncateText(item.text, 260),
-  }))
-}
-
-function assertNoRemovedReviewModeFields(obj: Record<string, unknown>): void {
-  for (const field of ['autoReview', 'reviewerCount', 'maxReworkRounds', 'reviewRequired', 'reviewTargetTicketId'] as const) {
-    if (Object.prototype.hasOwnProperty.call(obj, field) && obj[field] !== undefined) {
-      throw new Error(`参数 ${field} 已移除：Super Agent 不再提供内置复核或双审状态机`)
-    }
-  }
-}
-
-function parseTaskInputs(rawTasks: unknown): TaskInput[] {
-  if (!Array.isArray(rawTasks)) throw new Error('tasks 必须为数组')
-  return rawTasks.map(item => {
-    const obj = asObj(item)
-    const deps = Array.isArray(obj.dependencies)
-      ? obj.dependencies.filter((d): d is string => typeof d === 'string')
-      : undefined
-    const targetPool = obj.targetPool !== undefined ? parseExecutionPoolKey(obj.targetPool, 'targetPool') : undefined
-    if (obj.isolateWorktree !== undefined && typeof obj.isolateWorktree !== 'boolean') {
-      throw new Error('isolateWorktree 必须为布尔值')
-    }
-    const mode: AccessMode | 'read' = obj.mode === 'read' ? 'read' : parseAccessMode(obj.mode ?? 'live_read')
-    const role = obj.role === 'analysis' ? 'analysis' : parseAgentRole(obj.role ?? 'worker')
-    const gitDeliveryMode = obj.gitDeliveryMode !== undefined ? parseGitDeliveryMode(obj.gitDeliveryMode) : undefined
-    const threads = Array.isArray(obj.threads)
-      ? obj.threads.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-      : undefined
-    const model = parseOptionalModel(obj.model, 'model')
-    const provider = typeof obj.provider === 'string' && obj.provider.trim() ? obj.provider.trim() : undefined
-    const reasoningEffort = parseOptionalEffort(obj.reasoningEffort)
-    const account = typeof obj.account === 'string' && obj.account.trim() ? obj.account.trim() : undefined
-    assertNoRemovedReviewModeFields(obj)
-    if (obj.allowSubagents !== undefined && typeof obj.allowSubagents !== 'boolean') {
-      throw new Error('allowSubagents 必须为布尔值')
-    }
-    return {
-      ...(typeof obj.key === 'string' ? { key: obj.key } : {}),
-      title: typeof obj.title === 'string' ? obj.title : '',
-      instructions: String(obj.instructions ?? ''),
-      mode,
-      role,
-      ...(deps !== undefined ? { dependencies: deps } : {}),
-      ...(targetPool !== undefined ? { targetPool } : {}),
-      ...(obj.isolateWorktree !== undefined ? { isolateWorktree: obj.isolateWorktree } : {}),
-      ...(gitDeliveryMode !== undefined ? { gitDeliveryMode } : {}),
-      ...(threads !== undefined ? { threads } : {}),
-      ...(typeof obj.priority === 'number' && Number.isFinite(obj.priority) ? { priority: obj.priority } : {}),
-      ...(typeof obj.budgetTokens === 'number' && Number.isFinite(obj.budgetTokens) ? { budgetTokens: obj.budgetTokens } : {}),
-      ...(obj.complexity === 'simple' || obj.complexity === 'standard' || obj.complexity === 'complex'
-        ? { complexity: obj.complexity } : {}),
-      ...(model !== undefined ? { model } : {}),
-      ...(provider !== undefined ? { provider } : {}),
-      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-      ...(typeof obj.modelLocked === 'boolean' ? { modelLocked: obj.modelLocked } : {}),
-      ...(account !== undefined ? { account } : {}),
-      ...(obj.allowSubagents === true ? { allowSubagents: true } : {}),
-    }
-  })
-}
-
-class AdminBackupAbortError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'AdminBackupAbortError'
-  }
 }
 
 export class CoordinatorServer {
