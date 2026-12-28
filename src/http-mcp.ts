@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { join, } from 'node:path'
 import { AgyCliAdapter } from './adapters/agy-cli.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest } from './adapters/codex-app-server.ts'
-import { featureDisabledMessage, filterEnabledRouterTools, getRouterToolFeature, resolveFeatureFlags, type FeatureFlags } from './features.ts'
+import { featureDisabledMessage, filterEnabledRouterTools, resolveFeatureFlags, type FeatureFlags } from './features.ts'
 import { AssignmentSupervisor } from './assignment-supervisor.ts'
 import {
   CoordinatorControlPlane,
@@ -24,15 +24,11 @@ import { pruneExpiredCompletedWorktrees } from './worktree-lifecycle.ts'
 import {
   aggregateTokenUsage,
   EXECUTION_POOL_KEYS,
-  isNoWorkspace,
   isPoolKey,
   NO_WORKSPACE_SCOPE,
-  parseAccessMode,
-  parseAgentRole,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
   parseExecutionPoolKey,
-  parseGitDeliveryMode,
   parsePoolKey,
   parseTokenUsage,
   POOL_KEYS,
@@ -42,7 +38,6 @@ import {
   type AutoRouteMode,
   type AutoRoutePolicy,
   type ChannelContext,
-  type ControlAction,
   type ExecutionPoolKey,
   type HostRoutingSettings,
   type HostWorkerAdapter,
@@ -86,7 +81,6 @@ import {
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { probeAgyHostCompatibility, type HostCompatibilityReport } from './host-version.ts'
 import { ingestLocalSource } from './local-source.ts'
-import { decisionMemoryTool, callDecisionMemory } from './decision-memory.ts'
 import { outboxWorkspace } from './store.ts'
 import {
   applyTurnEnvelopeToToolArgs,
@@ -108,16 +102,13 @@ import { Watchdog, type WatchdogOptions, type WatchdogReport } from './watchdog.
 import {
   AdminBackupAbortError,
   asObj,
-  assertNoRemovedReviewModeFields,
   compactOutboxForRouter,
   compactTicketForRouter,
-  DEFAULT_WAIT_TIMEOUT_MS,
   isPidAlive,
   normalizeLocalOrigins,
   parseOptionalEffort,
   parseOptionalModel,
   parseOptionalNonNegativeInt,
-  parseTaskInputs,
   readBearerToken,
   readJsonBody,
   RECENT_OUTBOX_LIMIT,
@@ -132,7 +123,9 @@ import {
   type WaitRegistration,
   type WaitWakeReason,
 } from './http/protocol.ts'
-import { MAX_WAIT_TIMEOUT_MS, ROUTER_TOOLS, WORKER_TOOLS } from './http/tool-schemas.ts'
+import { ROUTER_TOOLS, WORKER_TOOLS } from './http/tool-schemas.ts'
+import { executeRouterTool as executeRouterToolFlow } from './http/router-tools-control.ts'
+import type { RouterToolsContext } from './http/router-tools-query.ts'
 
 export type CoordinatorWatchdogOptions = Omit<
   WatchdogOptions,
@@ -2322,614 +2315,33 @@ export class CoordinatorServer {
     return this.resolveExplicitCallerIdentity(session, args, '处理多义事件')
   }
 
+  private routerToolsCtx(): RouterToolsContext {
+    return {
+      domain: this.domain,
+      paths: this.paths,
+      features: this.features,
+      supervisor: this.supervisor,
+      outboxRelay: this.outboxRelay,
+      controlPlane: this.controlPlane,
+      waitQueue: this.waitQueue,
+      isStopped: () => this.stopped,
+      applyAutoRoutePolicyPatch: patch => this.applyAutoRoutePolicyPatch(patch),
+      resolveSessionChannel: (session, args) => this.resolveSessionChannel(session, args),
+      resolveBoundForegroundHolder: (session, channel) => this.resolveBoundForegroundHolder(session, channel),
+      resolveExplicitCallerIdentity: (session, args, label) => this.resolveExplicitCallerIdentity(session, args, label),
+      resolveAmbiguousCallerIdentity: (session, args) => this.resolveAmbiguousCallerIdentity(session, args),
+      peekSubmitChannel: (session, args) => this.peekSubmitChannel(session, args),
+      checkForeground: (id, channel, expected) => this.checkForeground(id, channel, expected),
+      refreshTranscriptUsagesThrottled: () => this.refreshTranscriptUsagesThrottled(),
+      buildPanelStructuredContent: (args, sessionChannel) => this.buildPanelStructuredContent(args, sessionChannel),
+      evaluateWaitTargets: reg => this.evaluateWaitTargets(reg),
+      resolveWaiter: (reg, wokenBy) => this.resolveWaiter(reg, wokenBy),
+      notifyChange: (type, data) => this.notifyChange(type, data),
+    }
+  }
+
   private async executeRouterTool(session: RouterSession, params: Record<string, unknown>, req?: IncomingMessage) {
-    const name = typeof params.name === 'string' ? params.name : ''
-    const disabledToolFeature = getRouterToolFeature(name)
-    if (disabledToolFeature && !this.features[disabledToolFeature]) throw new Error(featureDisabledMessage(disabledToolFeature))
-    const args = asObj(params.arguments)
-
-    if ((name === 'sa_status' || name === 'sa_open_panel') && args.workspace !== undefined &&
-        args.workspace !== null && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
-      throw new Error('工作目录 不能为空')
-    }
-    if (['sa_control', 'sa_follow', 'sa_subscribe', 'sa_resolve_attention', 'sa_spawn_subtask'].includes(name)) {
-      const resolveAtt = name === 'sa_resolve_attention'
-        ? this.domain.store.getAttention(String(args.attentionId ?? ''))
-        : undefined
-      if (resolveAtt?.assignmentId.startsWith('ambiguous-event:')) {
-        this.resolveAmbiguousCallerIdentity(session, args)
-      } else if (name === 'sa_control' && args.confirmNoActiveExecution === true) {
-        const caller = this.resolveExplicitCallerIdentity(session, args, '人工核销')
-        const rawId = String(args.id ?? '').trim()
-        const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
-        if (!id) throw new Error('sa_control 需要提供有效的工单编号')
-        if (session.workspaceBound && session.defaultWorkspace && !this.domain.canReadReference(id, session.defaultWorkspace, caller.channel)) {
-          throw new Error('目标不属于当前工作区')
-        }
-        this.checkForeground(id, caller.channel, args.foregroundRevision)
-      } else {
-        const channel = this.resolveSessionChannel(session, args)
-        const holder = this.resolveBoundForegroundHolder(session, channel)
-        const rawId = name === 'sa_resolve_attention'
-          ? resolveAtt?.ticketId
-          : String((name === 'sa_subscribe' ? args.ticketId : name === 'sa_spawn_subtask' ? args.parentTicketId : args.id) ?? '').trim()
-        const id = rawId && /^T-\d+$/i.test(rawId) ? rawId.toUpperCase() : rawId
-        if (session.workspaceBound && session.defaultWorkspace && (!id || !this.domain.canReadReference(id, session.defaultWorkspace, channel))) {
-          throw new Error('目标不属于当前工作区')
-        }
-        if (id) this.checkForeground(id, holder, args.foregroundRevision)
-        else if (channel && name === 'sa_subscribe') throw new Error('前台退订必须指定工单')
-      }
-    }
-
-    if (name === decisionMemoryTool.name) {
-      if (session.multiplexed) {
-        const ws = session.defaultWorkspace
-        const activeInWs = ws
-          ? this.domain.store.listRouterSessions().filter(s => s.status === 'active' && s.workspaceDir === ws)
-          : []
-        if (activeInWs.length === 1) {
-          const only = activeInWs[0]!
-          return callDecisionMemory(
-            this.domain,
-            { workspace: ws, channel: { surface: only.surface, clientSessionId: only.clientSessionId } },
-            args,
-          )
-        }
-        throw new Error('长期决定需要独立绑定的前台会话')
-      }
-      return callDecisionMemory(this.domain, { workspace: session.defaultWorkspace, channel: session.channel }, args)
-    }
-
-    if (name === 'sa_policy') {
-      const action = typeof args.action === 'string' ? args.action : 'get'
-      if (action === 'set') {
-        if (session.residentRouter) {
-          throw new Error('常驻 Router 禁止修改 Auto-Route Policy，请使用 super-agent on/off 切换')
-        }
-        const patch = {
-          ...(args.defaultMode !== undefined ? { defaultMode: parseAutoRouteDecisionMode(args.defaultMode) } : {}),
-          ...(args.surface !== undefined ? { surface: parsePoolKey(args.surface, 'surface') } : {}),
-          ...(args.mode !== undefined ? { mode: parseAutoRouteMode(args.mode) } : {}),
-          ...(typeof args.resetSurfaces === 'boolean' ? { resetSurfaces: args.resetSurfaces } : {}),
-        }
-        const { policy: next, backup } = this.applyAutoRoutePolicyPatch(patch)
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ policy: next, backup }) }],
-          structuredContent: { policy: next, backup },
-        }
-      }
-      const policy = this.domain.getAutoRoutePolicy()
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ policy }) }],
-        structuredContent: { policy },
-      }
-    }
-
-    if (name === 'sa_wait') {
-      const channel = this.resolveSessionChannel(session, args)
-      const ticketIds = Array.isArray(args.ticketIds)
-        ? args.ticketIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map(id => id.trim())
-        : null
-      const rawTimeout = typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs)
-        ? Math.trunc(args.timeoutMs)
-        : DEFAULT_WAIT_TIMEOUT_MS
-      const timeoutMs = Math.max(100, Math.min(MAX_WAIT_TIMEOUT_MS, rawTimeout))
-      const surface = args.surface !== undefined ? parsePoolKey(args.surface, 'surface') : channel?.surface
-      const clientSessionId = typeof args.clientSessionId === 'string' && args.clientSessionId.trim()
-        ? args.clientSessionId.trim()
-        : channel?.clientSessionId
-
-      const workspace = session.workspaceBound ? session.defaultWorkspace : undefined
-      const initial = this.evaluateWaitTargets({ ticketIds, surface, clientSessionId, workspace })
-      if (initial.wake) {
-        const payload = {
-          wokenBy: initial.wokenBy,
-          settled: initial.settled,
-          remainingActiveIds: initial.remainingActiveIds,
-          attentions: initial.attentions,
-          tickets: initial.tickets.map(compactTicketForRouter),
-          outbox: compactOutboxForRouter(initial.outbox, 6),
-        }
-        return {
-          content: [{ type: 'text', text: JSON.stringify(payload) }],
-          structuredContent: payload,
-        }
-      }
-
-      if (this.stopped) {
-        const payload = {
-          wokenBy: 'daemon_stopping' as const,
-          settled: false,
-          remainingActiveIds: initial.remainingActiveIds,
-          attentions: initial.attentions,
-          tickets: initial.tickets.map(compactTicketForRouter),
-          outbox: compactOutboxForRouter(initial.outbox, 6),
-        }
-        return {
-          content: [{ type: 'text', text: JSON.stringify(payload) }],
-          structuredContent: payload,
-        }
-      }
-
-      return await new Promise<Record<string, unknown>>(resolve => {
-        const reg: WaitRegistration = {
-          workspace,
-          ticketIds,
-          trackedTicketIds: ticketIds?.length ? null : new Set(initial.tickets.map(t => t.id)),
-          surface,
-          clientSessionId,
-          resolve,
-          settled: false,
-          timer: setTimeout(() => {
-            this.resolveWaiter(reg, 'timeout')
-          }, timeoutMs),
-        }
-        this.waitQueue.add(reg)
-        const onClose = () => {
-          this.resolveWaiter(reg, 'cancelled')
-        }
-        reg.cleanup = () => {
-          req?.off('close', onClose)
-        }
-        req?.once('close', onClose)
-      })
-    }
-
-    if (name === 'sa_submit') {
-      if (args.workspace !== undefined && args.workspace !== null && typeof args.workspace !== 'string') {
-        throw new Error('workspace 必须为字符串')
-      }
-      if (args.repoCommonDir !== undefined && args.repoCommonDir !== null && typeof args.repoCommonDir !== 'string') {
-        throw new Error('repoCommonDir 必须为字符串')
-      }
-      const candidateChannel = this.peekSubmitChannel(session, args)
-      const explicitRaw = typeof args.workspace === 'string' ? args.workspace.trim() : undefined
-      let resolvedWorkspace: string | null | undefined = explicitRaw === undefined || explicitRaw === '.' || explicitRaw === './'
-        ? undefined
-        : explicitRaw
-      if (explicitRaw === undefined || explicitRaw === '.' || explicitRaw === './') {
-        const routerRow = this.domain.store.getRouterSession(candidateChannel.surface, candidateChannel.clientSessionId)
-        if (routerRow?.workspaceDir && !isNoWorkspace(routerRow.workspaceDir)) {
-          resolvedWorkspace = routerRow.workspaceDir
-        } else if (session.defaultWorkspace && !isNoWorkspace(session.defaultWorkspace)) {
-          resolvedWorkspace = session.defaultWorkspace
-        }
-      }
-      if (session.workspaceBound && session.defaultWorkspace) {
-        const normalizedTarget = this.domain.normalizeWorkspaceScope(resolvedWorkspace ?? 'sa:no-workspace')
-        if (normalizedTarget !== session.defaultWorkspace) {
-          throw new Error('目标工作区与当前会话绑定目录不一致')
-        }
-      }
-      const tasks = parseTaskInputs(args.tasks)
-      const threads = Array.isArray(args.threads)
-        ? args.threads.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-        : undefined
-      const eventRefArg = typeof args.eventRef === 'string' && args.eventRef.trim() ? args.eventRef.trim() : undefined
-      const submitted = this.domain.submit({
-        opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
-        workspace: resolvedWorkspace,
-        ...(args.repoCommonDir !== undefined && args.repoCommonDir !== null
-          ? { repoCommonDir: args.repoCommonDir as string }
-          : {}),
-        ...(eventRefArg ? { eventRef: eventRefArg } : {}),
-        ...(threads && threads.length ? { threads } : {}),
-        message: String(args.message ?? ''),
-        tasks,
-        channel: candidateChannel,
-      })
-      if (!session.multiplexed) {
-        session.channel ??= candidateChannel
-        session.defaultWorkspace ??= submitted[0]!.workspace
-        this.outboxRelay.flushPendingForSession(session)
-      }
-      const dispatch = await this.supervisor.scheduleDispatch()
-      const tickets = submitted.map(t => this.domain.get(t.id) ?? t)
-      this.notifyChange('ticket.submitted', { tickets, dispatch })
-      const compactTickets = tickets.map(compactTicketForRouter)
-      const effectiveWorkspace = compactTickets[0]?.workspace ?? resolvedWorkspace ?? 'sa:no-workspace'
-      const goalSummary = compactTickets.map(t => `「${t.title}」`).join('、')
-      const notice = compactTickets.length > 1
-        ? `已在后台安排 ${compactTickets.length} 项工作：${goalSummary}，你可以继续交流。`
-        : `已在后台安排工作：${goalSummary}，你可以继续交流。`
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch }) }],
-        structuredContent: { workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch },
-      }
-    }
-
-    if (name === 'sa_follow') {
-      const channel = this.resolveSessionChannel(session, args)
-      const mode = args.mode !== undefined ? parseAccessMode(args.mode) : undefined
-      const opId = typeof args.opId === 'string' && args.opId ? args.opId : randomUUID()
-      const id = String(args.id ?? '')
-      const text = String(args.text ?? '')
-      if (args.reauthorize === true) {
-        if (mode === undefined) throw new Error('reauthorize 需要明确指定目标 mode')
-        const escalated = this.domain.escalateFollow({ opId, id, text, mode, channel })
-        const dispatch = await this.supervisor.scheduleDispatch()
-        const ticket = this.domain.get(escalated.ticket.id) ?? escalated.ticket
-        this.notifyChange('ticket.submitted', { tickets: [ticket], escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch })
-        const compactTicket = compactTicketForRouter(ticket)
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch }) }],
-          structuredContent: { ticket: compactTicket, escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch },
-        }
-      }
-      const followed = this.domain.follow({
-        opId,
-        id,
-        text,
-        ...(mode !== undefined ? { mode } : {}),
-        ...(typeof args.interrupt === 'boolean' ? { interrupt: args.interrupt } : {}),
-      })
-      const dispatch = await this.supervisor.scheduleDispatch()
-      const ticket = this.domain.get(followed.id) ?? followed
-      this.notifyChange('ticket.followed', { ticket, dispatch })
-      const compactTicket = compactTicketForRouter(ticket)
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
-        structuredContent: { ticket: compactTicket, dispatch },
-      }
-    }
-
-    if (name === 'sa_subscribe') {
-      this.resolveSessionChannel(session, args)
-      const action = String(args.action ?? 'subscribe').trim()
-      const opId = typeof args.opId === 'string' && args.opId ? args.opId : randomUUID()
-      const thread = String(args.thread ?? '')
-      if (action === 'unsubscribe') {
-        const result = this.domain.unsubscribeThread({
-          opId,
-          thread,
-          ...(typeof args.ticketId === 'string' && args.ticketId.trim() ? { ticketId: args.ticketId.trim() } : {}),
-          ...(typeof args.reason === 'string' && args.reason.trim() ? { reason: args.reason.trim() } : {}),
-        })
-        this.notifyChange('ticket.followed', result)
-        return {
-          content: [{ type: 'text', text: JSON.stringify(result) }],
-          structuredContent: result,
-        }
-      }
-      if (action !== 'subscribe') {
-        throw new Error(`无效的 sa_subscribe action: ${action}`)
-      }
-      const ticketId = String(args.ticketId ?? '').trim()
-      if (!ticketId) throw new Error('subscribe 操作必须传入 ticketId')
-      const result = this.domain.subscribeThread({
-        opId,
-        ticketId,
-        thread,
-        contextOnly: args.contextOnly === true,
-        trackLifecycle: args.trackLifecycle !== false,
-      })
-      this.notifyChange('ticket.followed', result)
-      return {
-        content: [{ type: 'text', text: JSON.stringify(result) }],
-        structuredContent: result,
-      }
-    }
-
-    if (name === 'sa_status') {
-      this.refreshTranscriptUsagesThrottled()
-      const channel = this.resolveSessionChannel(session, args)
-      const scoped = session.workspaceBound && session.defaultWorkspace
-        ? {...args, workspace:session.defaultWorkspace, all:false} : args
-      const structured = this.buildPanelStructuredContent(scoped, channel)
-      const requestedId = typeof args.id === 'string' && /^T-\d+$/i.test(args.id.trim())
-        ? args.id.trim().toUpperCase() : undefined
-      const subtaskTree = requestedId && structured.tickets.some(t => t.id === requestedId)
-        ? (() => {
-            const tree = this.domain.getSubtaskTree(requestedId)
-            return tree.children.length > 0 || tree.parent.parentTicketId
-              ? {
-                  parentId: tree.parent.parentTicketId ?? null,
-                  childIds: tree.children.map(c => c.id),
-                  activeCount: tree.activeCount,
-                  failed: tree.failed,
-                  reports: tree.reports,
-                  tokenUsage: tree.tokenUsage,
-                }
-              : undefined
-          })()
-        : undefined
-      if (session.residentRouter) {
-        const slimTicket = (t: ReturnType<typeof compactTicketForRouter>) => ({
-          id: t.id,
-          title: t.title,
-          status: t.status,
-          mode: t.mode,
-          poolKey: t.poolKey,
-          generation: t.generation,
-          workspace: t.workspace,
-          holdsSlot: t.holdsSlot,
-          waitReason: t.waitReason ?? null,
-          requestedModel: t.requestedModel ?? null,
-          confirmedModel: t.confirmedModel ?? null,
-          updatedAt: t.updatedAt,
-          ...(typeof t.summary === 'string' && t.summary ? { summary: truncateText(t.summary, 200) } : {}),
-        })
-        const activeTickets = structured.tickets
-          .filter(t => !['completed', 'failed', 'cancelled'].includes(t.status))
-          .map(compactTicketForRouter)
-        const recentTerminal = structured.tickets
-          .filter(t => ['completed', 'failed', 'cancelled'].includes(t.status))
-          .slice(-5)
-          .map(compactTicketForRouter)
-        const routerPayload = {
-          policy: structured.policy,
-          pools: structured.pools.map(p => ({
-            poolKey: p.poolKey,
-            maxWorkers: p.maxWorkers,
-            activeSlots: p.activeSlots,
-            queuedCount: p.queuedCount,
-            rateLimited: p.rateLimited,
-          })),
-          activeCount: activeTickets.length,
-          terminalShown: recentTerminal.length,
-          tickets: [...activeTickets.map(slimTicket), ...recentTerminal.map(slimTicket)],
-          attentions: structured.attentions,
-          outbox: compactOutboxForRouter(structured.outbox, 5),
-          ...(subtaskTree ? { subtaskTree } : {}),
-        }
-        return {
-          content: [{ type: 'text', text: JSON.stringify(routerPayload) }],
-          structuredContent: routerPayload,
-        }
-      }
-      const compactTextPayload = {
-        ...structured,
-        ...(subtaskTree ? { subtaskTree } : {}),
-        tickets: structured.tickets.map(compactTicketForRouter),
-        outbox: compactOutboxForRouter(structured.outbox, RECENT_OUTBOX_LIMIT),
-      }
-      return {
-        content: [{ type: 'text', text: JSON.stringify(compactTextPayload) }],
-        structuredContent: subtaskTree ? { ...structured, subtaskTree } : structured,
-      }
-    }
-
-    if (name === 'sa_read') {
-      const refStr = String(args.ref ?? '').trim()
-      const page = this.domain.read(refStr, {
-        offset: typeof args.offset === 'number' ? args.offset : 0,
-        limit: typeof args.limit === 'number' ? args.limit : 20,
-        scope: {
-          workspace: session.defaultWorkspace,
-          workspaceBound: session.workspaceBound,
-          channel: session.channel,
-          pendingClientSessionId: Boolean(session.pendingClientSessionId),
-          forbidWindowOutbox: Boolean(session.residentRouter && !session.channel),
-        },
-      })
-      if (!page) throw new Error(`找不到引用 ${refStr}`)
-      return {
-        content: [{ type: 'text', text: JSON.stringify(page) }],
-        structuredContent: page,
-      }
-    }
-
-    if (name === 'sa_takeover') {
-      const ch = this.resolveSessionChannel(session, args)
-      if (!ch) throw new Error('接管需要指定 surface 与 clientSessionId')
-      const opId = typeof args.opId === 'string' && args.opId.trim() ? args.opId.trim() : randomUUID()
-      const scope = parseTakeoverScope(args.scope)
-      const ticketIds = parseTakeoverTicketIds(args.ticketIds, args.id)
-      if (args.allowAllWorkspaces !== undefined && typeof args.allowAllWorkspaces !== 'boolean') {
-        throw new Error('allowAllWorkspaces 必须为布尔值')
-      }
-      if (args.workspace !== undefined && args.workspace !== null && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
-        throw new Error('工作目录 不能为空')
-      }
-      const explicitWorkspace = typeof args.workspace === 'string' && args.workspace.trim()
-        ? args.workspace.trim()
-        : undefined
-      let workspace: string | undefined
-      if (session.workspaceBound && session.defaultWorkspace) {
-        if (args.allowAllWorkspaces === true) {
-          throw new Error('当前工作区绑定会话禁止跨全工作区接管')
-        }
-        if (explicitWorkspace && this.domain.normalizeWorkspaceScope(explicitWorkspace) !== session.defaultWorkspace) {
-          throw new Error('目标工作区与当前会话绑定目录不一致')
-        }
-        workspace = session.defaultWorkspace
-      } else {
-        workspace = explicitWorkspace ?? (args.allowAllWorkspaces === true || scope === 'ticket' ? undefined : session.defaultWorkspace)
-      }
-      const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
-      const newModel = parseOptionalModel(args.newModel)
-      const newReasoningEffort = parseOptionalEffort(args.newReasoningEffort)
-      const batch = await this.controlPlane.takeover({
-        opId,
-        targetSurface: ch.surface,
-        targetSessionId: ch.clientSessionId,
-        ...(workspace ? { workspace } : {}),
-        ...(scope !== undefined ? { scope } : {}),
-        ...(ticketIds !== undefined ? { ticketIds } : {}),
-        ...(args.sourcePool !== undefined ? { sourcePool: parseExecutionPoolKey(args.sourcePool, 'sourcePool') } : {}),
-        ...(args.allowAllWorkspaces === true ? { allowAllWorkspaces: true } : {}),
-        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-        ...(newModel !== undefined ? { newModel } : {}),
-        ...(newReasoningEffort !== undefined ? { newReasoningEffort } : {}),
-        ...(typeof args.lockNewModel === 'boolean' ? { lockNewModel: args.lockNewModel } : {}),
-      })
-      return {
-        content: [{ type: 'text', text: JSON.stringify(batch) }],
-        structuredContent: batch,
-      }
-    }
-
-    if (name === 'sa_spawn_subtask') {
-      const childModel = parseOptionalModel(args.model, 'model')
-      const childEffort = parseOptionalEffort(args.reasoningEffort)
-      assertNoRemovedReviewModeFields(args)
-      if (args.isolateWorktree !== undefined && typeof args.isolateWorktree !== 'boolean') {
-        throw new Error('isolateWorktree 必须为布尔值')
-      }
-      const child = this.domain.spawnChildTicket({
-        opId: typeof args.opId === 'string' && args.opId.trim() ? args.opId.trim() : randomUUID(),
-        parentTicketId: String(args.parentTicketId ?? '').trim().toUpperCase(),
-        title: String(args.title ?? ''),
-        instructions: String(args.instructions ?? ''),
-        ...(args.mode !== undefined ? { mode: parseAccessMode(args.mode) } : {}),
-        ...(args.role !== undefined ? { role: parseAgentRole(args.role) } : {}),
-        ...(typeof args.workspace === 'string' && args.workspace.trim() ? { workspace: args.workspace.trim() } : {}),
-        ...(args.gitDeliveryMode !== undefined ? { gitDeliveryMode: parseGitDeliveryMode(args.gitDeliveryMode) } : {}),
-        ...(args.isolateWorktree !== undefined ? { isolateWorktree: args.isolateWorktree } : {}),
-        ...(typeof args.priority === 'number' ? { priority: args.priority } : {}),
-        ...(typeof args.budgetTokens === 'number' ? { budgetTokens: args.budgetTokens } : {}),
-        ...(args.complexity === 'simple' || args.complexity === 'standard' || args.complexity === 'complex'
-          ? { complexity: args.complexity } : {}),
-        ...(childModel !== undefined ? { model: childModel } : {}),
-        ...(childEffort !== undefined ? { reasoningEffort: childEffort } : {}),
-        ...(typeof args.modelLocked === 'boolean' ? { modelLocked: args.modelLocked } : {}),
-        ...(args.targetPool !== undefined ? { targetPool: parseExecutionPoolKey(args.targetPool, 'targetPool') } : {}),
-      })
-      void this.supervisor.scheduleDispatch()
-      this.notifyChange('ticket.submitted', { tickets: [child] })
-      const payload = compactTicketForRouter(child)
-      return {
-        content: [{ type: 'text', text: JSON.stringify(payload) }],
-        structuredContent: payload,
-      }
-    }
-
-    if (name === 'sa_control') {
-      if (args.assignmentId !== undefined || args.ackDirtyLease !== undefined || args.generation !== undefined) {
-        throw new Error('人工核销参数（assignmentId / ackDirtyLease / generation）仅允许通过独立管理员通道使用')
-      }
-      if (args.confirmNoActiveExecution !== undefined && typeof args.confirmNoActiveExecution !== 'boolean') {
-        throw new Error('confirmNoActiveExecution 必须为布尔值')
-      }
-      if (args.reason !== undefined && typeof args.reason !== 'string') {
-        throw new Error('reason 必须为字符串')
-      }
-      const confirmNoActiveExecution = args.confirmNoActiveExecution === true
-      const rawReason = typeof args.reason === 'string' ? args.reason : undefined
-      const reason = rawReason !== undefined ? rawReason.trim() : undefined
-      if (rawReason !== undefined && !reason) {
-        throw new Error('reason 不能为空字符串')
-      }
-      if (reason !== undefined && !confirmNoActiveExecution) {
-        throw new Error('reason 仅可配合 confirmNoActiveExecution: true 使用')
-      }
-      const actorChannel = confirmNoActiveExecution
-        ? this.resolveExplicitCallerIdentity(session, args, '人工核销').channel
-        : this.resolveSessionChannel(session, args)
-      const actionRaw = String(args.action ?? '')
-      if (actionRaw !== 'pause' && actionRaw !== 'cancel' && actionRaw !== 'resume') {
-        throw new Error(`无效的控制动作: ${actionRaw}`)
-      }
-      const action: ControlAction = actionRaw
-      if (confirmNoActiveExecution && action === 'pause') {
-        throw new Error('pause 不支持 confirmNoActiveExecution，人工核销仅适用于 cancel（以及无句柄 needs_reconcile 的 resume）')
-      }
-      const opId = typeof args.opId === 'string' && args.opId ? args.opId : randomUUID()
-      const rawTicketId = String(args.id ?? '').trim()
-      const ticketId = /^T-\d+$/i.test(rawTicketId) ? rawTicketId.toUpperCase() : rawTicketId
-      const existing = this.domain.get(ticketId)
-      const expectedReconcileScope = existing && (action === 'cancel' || action === 'resume')
-        ? `reconcile:${existing.id}:${action === 'resume' ? 'retry' : 'cancel'}`
-        : null
-      const priorReconcileOp = expectedReconcileScope
-        ? this.domain.store.getDoc<{ scope: string }>('op', opId)
-        : undefined
-      const isReconcileReplay = Boolean(priorReconcileOp && expectedReconcileScope && priorReconcileOp.scope === expectedReconcileScope)
-      if (confirmNoActiveExecution) {
-        if (!existing) throw new Error('工单不存在')
-        if (existing.status !== 'needs_reconcile' && !isReconcileReplay) {
-          throw new Error(`工单 ${existing.id} 当前状态为 ${existing.status}，仅 needs_reconcile 状态允许使用 confirmNoActiveExecution`)
-        }
-      }
-      const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
-      const boundHolder = !confirmNoActiveExecution && action === 'cancel'
-        ? this.resolveBoundForegroundHolder(session, actorChannel)
-        : actorChannel
-      const { ticket, dispatch } = await this.controlPlane.controlOrReconcile({
-        opId,
-        id: ticketId,
-        action,
-        confirmNoActiveExecution,
-        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-        ...(boundHolder ? { expectedChannel: boundHolder } : {}),
-        ...(session.workspaceBound && session.defaultWorkspace ? { expectedWorkspace: session.defaultWorkspace } : {}),
-        ...(reason !== undefined ? { reason } : {}),
-        ...(actorChannel ? { actor: actorChannel } : {}),
-      })
-      const compactTicket = compactTicketForRouter(ticket)
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
-        structuredContent: { ticket: compactTicket, dispatch },
-      }
-    }
-
-    if (name === 'sa_diagnose') {
-      const channel = this.resolveSessionChannel(session, args)
-      const id = String(args.id ?? '').trim().toUpperCase()
-      if (!/^T-\d+$/.test(id)) throw new Error('sa_diagnose 需要有效的工单编号')
-      if (session.workspaceBound && session.defaultWorkspace && !this.domain.canReadReference(id, session.defaultWorkspace, channel)) {
-        throw new Error('目标不属于当前工作区')
-      }
-      const explanation = await new IndependentWatchdog(this.paths).explainTicket(id)
-      return {
-        content: [{ type: 'text', text: JSON.stringify(explanation) }],
-        structuredContent: explanation,
-      }
-    }
-
-    if (name === 'sa_resolve_attention') {
-      const attentionId = String(args.attentionId ?? '')
-      const resolveAtt = this.domain.store.getAttention(attentionId)
-      const isAmbiguous = resolveAtt?.assignmentId.startsWith('ambiguous-event:') ?? false
-      const ambigCaller = isAmbiguous ? this.resolveAmbiguousCallerIdentity(session, args) : undefined
-      const ch = isAmbiguous ? ambigCaller!.channel : this.resolveSessionChannel(session, args)
-      const holder = isAmbiguous ? ambigCaller!.channel : this.resolveBoundForegroundHolder(session, ch)
-      if (args.defer !== undefined && typeof args.defer !== 'boolean') {
-        throw new Error('defer 必须为布尔值')
-      }
-      const expectedRevision = parseOptionalNonNegativeInt(args.foregroundRevision)
-      const targetTicketId = typeof args.targetTicketId === 'string' && args.targetTicketId.trim()
-        ? args.targetTicketId.trim().toUpperCase()
-        : undefined
-      const { ticket, dispatch } = await this.controlPlane.resolveAttention({
-        opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
-        attentionId,
-        ...(typeof args.allow === 'boolean' ? { allow: args.allow } : {}),
-        ...(typeof args.defer === 'boolean' ? { defer: args.defer } : {}),
-        ...(args.scope === 'once' ? { scope: 'once' as const } : {}),
-        ...(typeof args.reply === 'string' ? { reply: args.reply } : {}),
-        ...(targetTicketId !== undefined ? { targetTicketId } : {}),
-        ...(holder ? { callerChannel: holder } : {}),
-        ...(ambigCaller?.workspace !== undefined
-          ? { callerWorkspace: ambigCaller.workspace }
-          : (session.workspaceBound && session.defaultWorkspace ? { callerWorkspace: session.defaultWorkspace } : {})),
-        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-      })
-      const compactTicket = compactTicketForRouter(ticket)
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
-        structuredContent: { ticket: compactTicket, dispatch },
-      }
-    }
-
-    if (name === 'sa_open_panel') {
-      this.refreshTranscriptUsagesThrottled()
-      const channel = this.resolveSessionChannel(session, args)
-      const scoped = session.workspaceBound && session.defaultWorkspace
-        ? {...args, workspace:session.defaultWorkspace, all:false} : args
-      const structured = this.buildPanelStructuredContent(scoped, channel)
-      const focusAttentionId = typeof args.focusAttentionId === 'string' && args.focusAttentionId.trim()
-        ? args.focusAttentionId.trim()
-        : undefined
-      const out = focusAttentionId ? { ...structured, focusAttentionId } : structured
-      return {
-        content: [{ type: 'text', text: `Super Agent 当前工单数: ${structured.tickets.length}` }],
-        structuredContent: out,
-      }
-    }
-
-    throw new Error(`未知 Router 工具: ${name}`)
+    return await executeRouterToolFlow(this.routerToolsCtx(), session, params, req)
   }
 
   private async handleWorkerEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
