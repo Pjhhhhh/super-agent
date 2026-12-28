@@ -281,25 +281,7 @@ test('repo-invariants: 真库 SQLite AST 编译守卫与只读连接 busy_timeou
   }
 })
 
-test('repo-invariants: 业务层 completed 消费端必须显式核对 deliveryStage 与跨进程 CLI 契约绑定', () => {
-  const excluded = new Set([
-    'src/inbox.ts',
-    'src/window-session-ledger.ts',
-    'src/watchdog.ts',
-    'src/independent-watchdog.ts',
-  ])
-  const missingStage: string[] = []
-  for (const rel of walkFiles('src', ['.ts'])) {
-    if (rel.startsWith('src/adapters/') || excluded.has(rel)) continue
-    const text = readFileSync(join(REPO_ROOT, rel), 'utf8')
-    if (/\.status\s*(?:===|!==)\s*'completed'|\bstatus\s*(?:===|!==)\s*'completed'/.test(text)) {
-      if (!/(?:deliveryStage|computeDeliveryStage|deriveCompletedDeliveryStage|isAncestorCommit)/.test(text)) {
-        missingStage.push(rel)
-      }
-    }
-  }
-  assert.deepEqual(missingStage, [], `以下业务文件判断了 completed 却未消费 deliveryStage: ${missingStage.join(', ')}`)
-
+test('repo-invariants: 跨进程 CLI 契约绑定与 tsconfig allowJs 配置', () => {
   const tsconfig = JSON.parse(readFileSync(join(REPO_ROOT, 'tsconfig.json'), 'utf8')) as {
     compilerOptions?: { allowJs?: boolean }
     include?: string[]

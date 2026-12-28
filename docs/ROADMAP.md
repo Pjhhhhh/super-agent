@@ -2,7 +2,7 @@
 
 本文件是唯一开发计划。任何 Agent（Gemini、Codex、Claude）动手前必须先读本文件和“当前层”任务卡，只做当前层任务卡里列出的事。
 
-**当前层：L0 冻结、测绘与开关**（任务卡：[L0](roadmap/L0-freeze-and-switches.md)）
+**当前层：L1 定框架与拆分**（任务卡：[L1](roadmap/L1-framework-and-split.md)）
 
 ## 1. 目标
 

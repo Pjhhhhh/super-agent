@@ -615,6 +615,9 @@ export interface VerificationFinding {
   readonly missing: readonly string[]
   readonly at: string
 }
+export interface TicketStateProjection {
+  readonly status: TicketStatus; readonly verification?: VerificationFinding | null; readonly deliveryStage: DeliveryStage
+}
 
 export interface ChildBlockerView {
   readonly id: string
@@ -764,7 +767,7 @@ export interface OutboxRecord {
   readonly updatedAt: string
 }
 
-export interface TicketSummaryView extends ModelEvidenceFields {
+export interface TicketSummaryView extends ModelEvidenceFields, TicketStateProjection {
   readonly id: string
   readonly coreId: string
   readonly surface: PoolKey
@@ -779,7 +782,6 @@ export interface TicketSummaryView extends ModelEvidenceFields {
   readonly mode: AccessMode
   readonly role: AgentRole
   readonly gitDeliveryMode: GitDeliveryMode
-  readonly status: TicketStatus
   readonly holdsSlot: boolean
   readonly requirementsVersion: number
   readonly executionRequirementsVersion: number | null
@@ -813,8 +815,6 @@ export interface TicketSummaryView extends ModelEvidenceFields {
   readonly parentTicketId?: string | null
   readonly childTicketIds?: readonly string[]
   readonly childBlockers?: readonly ChildBlockerView[]
-  readonly verification?: VerificationFinding | null
-  readonly deliveryStage?: DeliveryStage
   readonly dependencies: readonly string[]
   readonly checkpointAt: string | null
   readonly stopTarget: 'paused' | 'cancelled' | 'queued' | null
