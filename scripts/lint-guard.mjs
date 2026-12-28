@@ -74,7 +74,7 @@ const SRC_FILE_LINE_ALLOWLIST = new Map([
   ['src/outbox-relay.ts', 866],
   ['src/panel.ts', 2333],
   ['src/resident-router.ts', 1866],
-  ['src/store.ts', 1174],
+  ['src/store.ts', 966],
   ['src/watchdog-semantic.ts', 790],
   ['src/watchdog.ts', 1026],
   ['src/workspace-guard.ts', 2119],
