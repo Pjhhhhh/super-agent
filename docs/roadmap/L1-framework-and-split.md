@@ -59,7 +59,7 @@ Status: done
 
 ## T1.5 拆分其余核心大文件
 
-Status: todo（依赖 T1.2～T1.4）
+Status: doing（依赖 T1.2～T1.4）
 
 A 类中超过 1000 行的文件也要拆。先按 T0.2 的格式，把这些文件的职责簇补测绘到 `docs/roadmap/module-map.md`，再按簇纯搬移拆分，一个簇一个 PR：
 

@@ -115,6 +115,64 @@
   - `takeover` 命令同样被拆成**两处独立 `if` 块**（`src/cli.ts:L726-L813` 直连宿主会话，`src/cli.ts:L2013-L2096` 调协调面 `sa_takeover`）。
   - `isPidAlive`（`src/cli.ts:L267-L270`）与 `src/http-mcp.ts:L620`、`src/hooks/state.ts:L414` 重复。
 
+### 1.4 `src/store.ts`（总计 1174 行，目标 ≤ 1000 行）
+
+| 职责簇名称 | 行号范围 | 约行数 | 主要符号 | 分类 | 来源 | 建议拆出的目标文件 | 耦合风险 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 行类型定义、SQLite 列解码器与 `Outbox` 作用域归一化 | L21-L255 | 235 | `TicketIndexRow`、`WorkerHandleRow`、`RouterSessionRow`、`EngineEffectRow`、`AfterCommitErrorRecord`、`OutboxScope`、`outboxWorkspace`、`textCol`/`nullableTextCol`/`numCol`/`nullableNumCol`/`parseJson`、`toTicketIndexRow`/`toRouterSessionRow`/`toWorkerHandleRow`/`toAttentionRecord`/`toLeaseRecord`/`toOutboxRecord` | D | 本项目新增 | `src/store/rows.ts` | 纯函数与类型；`src/store.ts` 保留全部对外 re-export |
+
+- **建议拆分顺序（面向 L1 T1.5）**：
+  1. 簇 1 行类型与解码器（预计 -220 行）→ 约 955 行（1 PR 达标 ≤1000 行）。
+
+### 1.5 `src/workspace-manager.ts`（总计 1254 行，目标 ≤ 1000 行）
+
+| 职责簇名称 | 行号范围 | 约行数 | 主要符号 | 分类 | 来源 | 建议拆出的目标文件 | 耦合风险 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 验证命令解析与默认 `LandingGate` | L139-L154、L999-L1254 | 270 | `CommandRunResult`、`WorkspaceLandingGateOptions`、`defaultRunCommand`、`assertValidVerifyCommand`、`verificationCommands`、`resolveVerificationCommands`、`createWorkspaceLandingGate` | A | 原稿 §5 + 本项目新增 | `src/workspace/landing-gate.ts` | 通过回调工厂注入默认 `WorkspaceManager` 实例，避免反向 runtime import |
+| 路径/分支名规范化、原子写 JSON 与 porcelain 解析 | L155-L274 | 120 | `normalizeExistingOrResolved`、`sha256Hex`、`sanitizeSegment`、`sanitizeBranchSlug`、`validateBranchName`、`atomicWriteJson`、`extractStderrText`、`parsePorcelainStatus`、`parsePorcelainPath`、`isManagedWorktreeNodeModulesSymlink`、`filterManagedPorcelainFiles`、`countUserDirtyWorktreeFiles` | A | 原稿 §5 + 本项目新增 | `src/workspace/git-helpers.ts` | 无类状态；`src/workspace-manager.ts` 保留 `countUserDirtyWorktreeFiles` re-export |
+
+- **建议拆分顺序（面向 L1 T1.5）**：
+  1. 簇 1 `LandingGate` 与验证命令解析（预计 -250 行）→ 约 1005 行
+  2. 簇 2 路径/分支/porcelain 辅助（预计 -125 行）→ 约 880 行（达标 ≤1000 行）。
+
+### 1.6 `src/workspace-guard.ts`（总计 2119 行，目标 ≤ 1000 行）
+
+| 职责簇名称 | 行号范围 | 约行数 | 主要符号 | 分类 | 来源 | 建议拆出的目标文件 | 耦合风险 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Shell 分词、语法校验与路径/测试参数守卫辅助 | L335-L680 | 346 | `stripHarmlessStderrRedirect`、`detectUnsupportedShellSyntax`、`splitAndTokens`、`isTokenSafeInsideWorkspace`、`isRelativeSafeWorkspacePath`、`isSafeGitRev`/`isSafeGitRevRange`、`stripSafeGitLeadingC`、`isAllowedNodeLoaderSpec`、`isSafePytestArgs`、`isSafeGoPackageArg`、`hasRecursiveRmCommand`、`isExactWorkerCallbackTool`、`isAllowedNodeTestArg`、`isSafeLocalScriptArg` | A | 原稿 §8.4 + 本项目新增 | `src/workspace-guard/shell-helpers.ts` | 纯函数，零类状态 |
+| Git 段命令白名单规则 | L681-L987 | 307 | `isAllowedGitSegment` | A | 原稿 §8.4 + 本项目新增 | `src/workspace-guard/git-rules.ts` | 依赖 `shell-helpers.ts` |
+| 只读命令段与 Codex 写命令自动放行规则 | L988-L1237 | 250 | `isSafeReadOnlyPathArg`、`isAllowedReadOnlySegment`、`isScopedReadOnlyWorkspaceCommandAllowed`、`isCodexWriteCommandAutoApproved` | A | 原稿 §8.4 + 本项目新增 | `src/workspace-guard/readonly-commands.ts` | 依赖 `shell-helpers.ts` 与 `git-rules.ts` |
+| 本地 worktree 写命令白名单 | L1238-L1653 | 416 | `isScopedLocalWorktreeCommandAllowed` | A | 原稿 §8.4 + 本项目新增 | `src/workspace-guard/worktree-commands.ts` | 依赖 `shell-helpers.ts`、`git-rules.ts`、`readonly-commands.ts` |
+
+- **建议拆分顺序（面向 L1 T1.5）**：
+  1. 簇 1 Shell 与参数守卫辅助（预计 -340 行）→ 约 1780 行
+  2. 簇 4 本地 worktree 写命令白名单（预计 -410 行）→ 约 1370 行
+  3. 簇 2 Git 段规则 + 簇 3 只读与自动放行规则（预计 -550 行）→ 约 820 行（达标 ≤1000 行）。
+
+### 1.7 `src/resident-router.ts`（总计 1866 行，目标 ≤ 1000 行）
+
+| 职责簇名称 | 行号范围 | 约行数 | 主要符号 | 分类 | 来源 | 建议拆出的目标文件 | 耦合风险 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 公开与内部类型接口 | L84-L339 | 256 | `TurnEnvelope`、`ResidentRouterModelStatus`、`AppliedRouterOp`、`RouterTurnBinding`、`PersistedRouterTriggerDoc`、`RouterReconcileSummary`、`ResidentRouterContextSnapshot`、`ResidentRouterTurnRequest`/`Response`、`ResidentRouterHandler*`、`ResidentRouterOptions`、`QueuedTurnItem`、`PersistedResidentRouterState`、`LiveRouterHostSlot`、`FastPathMatch` | A | 原稿 §2.1 + 本项目新增 | `src/router/types.ts` | 纯类型定义；`src/resident-router.ts` 保留全部对外类型 re-export |
+| Prompt 构造、信封参数注入与纯辅助函数 | L53-L83、L340-L609 | 300 | `buildLocalChannelRef`、`sha256Hex`、`timingSafeHexEqual`、`isMutatingToolCall`、`extractOpMetadata`、`parseSoftTimeoutEnv`、`extractUsageCandidate`、`turnEnvelopeKey`、`applyTurnEnvelopeToToolArgs`、`buildResidentRouterPrompt` | A | 原稿 §2.1 + 本项目新增 | `src/router/helpers.ts` | 纯函数；保留 `turnEnvelopeKey`/`applyTurnEnvelopeToToolArgs`/`buildResidentRouterPrompt` re-export |
+| 零模型 Fast Path 判定 | L979-L1264 | 286 | `tryFastPath` | A | 原稿 §3.2 + 本项目新增 | `src/router/fast-path.ts` | 通过上下文对象注入只读查询与控制回调 |
+
+- **建议拆分顺序（面向 L1 T1.5）**：
+  1. 簇 1 类型接口（预计 -240 行）→ 约 1625 行
+  2. 簇 2 Prompt 构造与纯辅助（预计 -290 行）→ 约 1335 行
+  3. 簇 3 零模型 Fast Path（预计 -280 行）→ 约 1055 行（含少量 `export` 收敛预计降至 ~970 行达标 ≤1000 行）。
+
+### 1.8 `src/adapters/agy-cli.ts`（总计 1630 行，目标 ≤ 1000 行）
+
+| 职责簇名称 | 行号范围 | 约行数 | 主要符号 | 分类 | 来源 | 建议拆出的目标文件 | 耦合风险 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 接口类型、环境清理、429 判定与 Worker Prompt 构造 | L89-L322 | 234 | `AgyCliAsyncError`、`AgyCliAttentionBridge*`、`AgyCliAdapterOptions`、`PendingRpc`、`ManagedAgyCliSession`、`stripInheritedHostEnv`、`isRateLimitSignal`、`withStatus429`、`validateRelativeDirFlags`、`buildAgyCliResumeCommand`、`buildAgyCliWorkerPrompt` | A | 原稿 §2.2 + 本项目新增 | `src/adapters/agy-cli-helpers.ts` | 纯函数与类型；保留公开导出 re-export |
+| ACP 权限桥接、入站行协议分发、模型切换与异步提示流 | L491-L540、L674-L876、L965-L1103 | 390 | `handlePermissionRequest`、`handleInboundLine`、`tryApplyRoleModel`、`startAsyncPrompt` | A | 原稿 §2.2 + 本项目新增 | `src/adapters/agy-cli-protocol.ts` | 通过上下文接口回调 `AgyCliAdapter` 的 RPC/状态/事件方法；排在 T1.5 最后以便衔接 T1.6 实跑宿主验收 |
+
+- **建议拆分顺序（面向 L1 T1.5）**：
+  1. 簇 1 类型与纯辅助（预计 -220 行）→ 约 1410 行
+  2. 簇 2 ACP 协议与异步提示流（预计 -380 行）→ 约 1030 行（按需外提 `resolveAgyLogDirCandidates`/timer/usage 同步辅助降至 ~940 行达标 ≤1000 行）。
+
 ---
 
 ## 2. AGY App 主线调用链
