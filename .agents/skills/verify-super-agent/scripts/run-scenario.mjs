@@ -687,7 +687,7 @@ async function scenario06(evidenceDir) {
       await new Promise(r => healthSrv.listen(0, '127.0.0.1', r));
       const healthPort = healthSrv.address().port;
       const restartFn = async ({ gitSha }) => { if (gitSha) servedSha = gitSha; };
-      let r1, r2, r3, rb;
+      let r1, r2, r3, r4, rb;
       try {
         r1 = await deployRelease({
           sourceRepoDir: repoDir, ref: 'HEAD~1', releasesRoot, paths, plistDir,
@@ -721,11 +721,21 @@ async function scenario06(evidenceDir) {
         assert.equal(r3.canaryOk, false);
         assert.equal(servedSha, r1.gitSha);
 
+        r4 = await deployRelease({
+          sourceRepoDir: repoDir, ref: 'HEAD', releasesRoot, paths, plistDir,
+          loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath, skipChecks: true, skipInstall: true,
+          healthPort, healthTimeoutMs: 1000, restartFn,
+        });
+        assert.equal(r4.ok, true);
+        assert.equal(servedSha, r4.gitSha);
+        assert.notEqual(r4.gitSha, r1.gitSha);
+
         rb = await rollbackRelease({
           releasesRoot, paths, plistDir, loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath,
           healthPort, healthTimeoutMs: 1000, restartFn,
         });
         assert.equal(rb.ok, true);
+        assert.equal(servedSha, r1.gitSha);
       } finally {
         await new Promise(r => healthSrv.close(r));
       }
