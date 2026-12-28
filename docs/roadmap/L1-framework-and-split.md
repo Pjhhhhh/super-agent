@@ -32,7 +32,7 @@ Status: done
 
 ## T1.2 拆分 `domain.ts`
 
-Status: todo（依赖 T1.1）
+Status: doing
 
 - 按 module-map 给出的拆分顺序，**一个职责簇一个 PR**，纯搬移：函数体不改，只调整导入导出。
 - 每个 PR 合入后，把 `SRC_FILE_LINE_ALLOWLIST` 中 `src/domain.ts` 的上限下调到实际行数。
