@@ -25,9 +25,6 @@ import {
   aggregateTokenUsage,
   EXECUTION_POOL_KEYS,
   isPoolKey,
-  NO_WORKSPACE_SCOPE,
-  parseAutoRouteDecisionMode,
-  parseAutoRouteMode,
   parseExecutionPoolKey,
   parsePoolKey,
   POOL_KEYS,
@@ -79,10 +76,8 @@ import {
 } from './paths.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
 import { probeAgyHostCompatibility, type HostCompatibilityReport } from './host-version.ts'
-import { ingestLocalSource } from './local-source.ts'
 import { outboxWorkspace } from './store.ts'
 import {
-  applyTurnEnvelopeToToolArgs,
   ResidentRouter,
   RESIDENT_ROUTER_TOKEN_HEADER,
   type ResidentRouterHandler,
@@ -127,6 +122,19 @@ import { executeRouterTool as executeRouterToolFlow } from './http/router-tools-
 import type { RouterToolsContext } from './http/router-tools-query.ts'
 import { handleWorkerEndpoint as handleWorkerEndpointFlow } from './http/worker-mcp.ts'
 import { handleRouterPushClaim as handleRouterPushClaimFlow } from './http/push-claim.ts'
+import {
+  executeResidentRouterTool as executeResidentRouterToolFlow,
+  handleEventsEndpoint as handleEventsEndpointFlow,
+  handlePolicyEndpoint as handlePolicyEndpointFlow,
+  handleRouterHeartbeat as handleRouterHeartbeatFlow,
+  handleRouterTurn as handleRouterTurnFlow,
+  handleThreadLifecycleEndpoint as handleThreadLifecycleEndpointFlow,
+  invokeToolForResidentRouter as invokeToolForResidentRouterFlow,
+  resolveAmbiguousCallerIdentity as resolveAmbiguousCallerIdentityFlow,
+  resolveBoundForegroundHolder as resolveBoundForegroundHolderFlow,
+  resolveExplicitCallerIdentity as resolveExplicitCallerIdentityFlow,
+  type RouterRoutesContext,
+} from './http/router-routes.ts'
 
 export type CoordinatorWatchdogOptions = Omit<
   WatchdogOptions,
@@ -1969,305 +1977,57 @@ export class CoordinatorServer {
     if ((revision > 0 || expected !== undefined) && (!channel || expected !== revision)) throw new Error('前台版本已变化，请核对当前持有者')
   }
 
-  private buildResidentRouterSession(envelope: TurnEnvelope): RouterSession {
-    if (envelope.kind === 'external_source') {
-      return {
-        id: 'resident-router-external',
-        multiplexed: false,
-        explicitClientSession: false,
-        workspaceBound: true,
-        residentRouter: true,
-        defaultWorkspace: envelope.workspace,
-        sseClients: new Set(),
-      }
-    }
+  private routerRoutesCtx(): RouterRoutesContext {
     return {
-      id: `resident-router:${envelope.surface}:${envelope.clientSessionId}`,
-      multiplexed: false,
-      explicitClientSession: true,
-      boundSurface: envelope.surface,
-      workspaceBound: true,
-      residentRouter: true,
-      channel: { surface: envelope.surface, clientSessionId: envelope.clientSessionId },
-      defaultWorkspace: envelope.workspace,
-      sseClients: new Set(),
+      domain: this.domain,
+      features: this.features,
+      residentRouter: this.residentRouter,
+      supervisor: this.supervisor,
+      windowLedger: this.windowLedger,
+      isStopped: () => this.stopped,
+      verifyRouterAuth: (req, res) => this.verifyRouterAuth(req, res),
+      executeRouterTool: (session, params, req) => this.executeRouterTool(session, params, req),
+      recordAgyAppEndpoint: (surface, clientSessionId, raw) => this.recordAgyAppEndpoint(surface, clientSessionId, raw),
+      checkForeground: (id, channel, expected) => this.checkForeground(id, channel, expected),
+      drainOutbox: () => this.drainOutbox(),
+      notifyPendingAttentions: ticketIds => this.notifyPendingAttentions(ticketIds),
+      notifyChange: (type, data) => this.notifyChange(type, data),
+      applyAutoRoutePolicyPatch: patch => this.applyAutoRoutePolicyPatch(patch),
+      parseChannelArgs: args => this.parseChannelArgs(args),
+      assertChannelConsistent: (bound, requestedSurface, requestedClient) => this.assertChannelConsistent(bound, requestedSurface, requestedClient),
     }
   }
 
   private async executeResidentRouterTool(params: Record<string, unknown>, req?: IncomingMessage) {
-    const tokenHeader = typeof req?.headers[RESIDENT_ROUTER_TOKEN_HEADER] === 'string'
-      ? req.headers[RESIDENT_ROUTER_TOKEN_HEADER].trim()
-      : ''
-    if (tokenHeader && !this.residentRouter.verifyActiveTurnToken(tokenHeader)) {
-      throw new Error('Resident Router 回合凭证已失效或不在活跃回合中')
-    }
-    const boundTurn = this.residentRouter.getActiveTurnBinding()
-    if (!boundTurn) {
-      throw new Error('当前没有活跃的 Resident Router 单轮信封')
-    }
-    const name = typeof params.name === 'string' ? params.name : ''
-    const rawArgs = asObj(params.arguments)
-    const enforcedArgs = applyTurnEnvelopeToToolArgs(boundTurn.envelope, name, rawArgs, boundTurn.text, boundTurn.triggerIds.at(-1))
-    const session = this.buildResidentRouterSession(boundTurn.envelope)
-    const res = await this.executeRouterTool(session, { ...params, name, arguments: enforcedArgs }, req)
-    this.residentRouter.recordAppliedToolOp(name, enforcedArgs, res, boundTurn)
-    return res
+    return await executeResidentRouterToolFlow(this.routerRoutesCtx(), params, req)
   }
 
   private async invokeToolForResidentRouter(name: string, args: Record<string, unknown>, envelope: TurnEnvelope) {
-    const enforcedArgs = applyTurnEnvelopeToToolArgs(envelope, name, args, this.residentRouter.getActiveTurnText(), this.residentRouter.getActiveTurnBinding()?.triggerIds.at(-1))
-    const session = this.buildResidentRouterSession(envelope)
-    return await this.executeRouterTool(session, { name, arguments: enforcedArgs })
+    return await invokeToolForResidentRouterFlow(this.routerRoutesCtx(), name, args, envelope)
   }
 
   private async handleRouterTurn(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.method !== 'POST') {
-      sendJson(res, 405, { error: 'Router turn 端点仅接受 POST' })
-      return
-    }
-    if (!this.verifyRouterAuth(req, res)) return
-    if (this.stopped) {
-      sendJson(res, 503, { error: 'Coordinator 正在停机' })
-      return
-    }
-    let body: unknown
-    try {
-      body = await readJsonBody(req)
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    const obj = asObj(body)
-    let surface: PoolKey
-    try {
-      surface = parsePoolKey(obj.surface, 'surface')
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    const clientSessionId = typeof obj.clientSessionId === 'string' ? obj.clientSessionId.trim() : ''
-    if (!clientSessionId) {
-      sendJson(res, 400, { error: 'clientSessionId 不能为空' })
-      return
-    }
-    const text = typeof obj.text === 'string' ? obj.text : ''
-    const workspace = typeof obj.workspace === 'string' && obj.workspace.trim()
-      ? obj.workspace.trim()
-      : NO_WORKSPACE_SCOPE
-    const workspaces = Array.isArray(obj.workspaces)
-      ? obj.workspaces.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
-      : undefined
-    const softTimeoutMs = typeof obj.softTimeoutMs === 'number' && Number.isFinite(obj.softTimeoutMs) && obj.softTimeoutMs >= 20
-      ? Math.min(25_000, Math.trunc(obj.softTimeoutMs))
-      : undefined
-    this.recordAgyAppEndpoint(surface, clientSessionId, obj.lsEndpoint)
-    const result = await this.residentRouter.handleTurn({
-      surface,
-      clientSessionId,
-      workspace,
-      ...(workspaces ? { workspaces } : {}),
-      text,
-      ...(typeof obj.transcriptPath === 'string' && obj.transcriptPath.trim() ? { transcriptPath: obj.transcriptPath.trim() } : {}),
-      ...(typeof obj.triggerId === 'string' && obj.triggerId.trim() ? { triggerId: obj.triggerId.trim() } : {}),
-      ...(obj.requireOutboxAck === true ? { requireOutboxAck: true } : {}),
-      ...(softTimeoutMs !== undefined ? { softTimeoutMs } : {}),
-    })
-    sendJson(res, 200, result)
+    return await handleRouterTurnFlow(this.routerRoutesCtx(), req, res)
   }
 
   private async handleRouterHeartbeat(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.method !== 'POST') {
-      sendJson(res, 405, { error: 'Heartbeat 端点仅接受 POST' })
-      return
-    }
-    if (!this.verifyRouterAuth(req, res)) return
-    let body: unknown
-    try {
-      body = await readJsonBody(req)
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    const obj = asObj(body)
-    let surface: PoolKey
-    try {
-      surface = parsePoolKey(obj.surface, 'surface')
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    const clientSessionId = typeof obj.clientSessionId === 'string' ? obj.clientSessionId.trim() : ''
-    if (!clientSessionId) {
-      sendJson(res, 400, { error: 'clientSessionId 不能为空' })
-      return
-    }
-    const result = this.windowLedger.handleHeartbeatRequest(surface, clientSessionId, obj, res)
-    sendJson(res, result.statusCode, result.body)
+    return await handleRouterHeartbeatFlow(this.routerRoutesCtx(), req, res)
   }
 
   private async handleEventsEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!this.verifyRouterAuth(req, res)) return
-    if (req.method !== 'POST') {
-      sendJson(res, 405, { error: 'Events 端点仅接受 POST' })
-      return
-    }
-    let body: unknown
-    try {
-      body = await readJsonBody(req)
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    const obj = asObj(body)
-    try {
-      const direct = typeof obj.thread === 'string' && /^local:T-\d+$/i.test(obj.thread.trim())
-      if (!direct && !this.features.sourcePolling) return sendJson(res, 403, { error: featureDisabledMessage('sourcePolling') })
-      if (direct) {
-        const ticketId = String(obj.thread).trim().slice(6).toUpperCase()
-        const ticket = this.domain.store.getTicketIndex(ticketId)
-        if (ticket) {
-          const channel = { surface: parsePoolKey(obj.surface, 'surface'), clientSessionId: String(obj.clientSessionId ?? '') }
-          this.checkForeground(ticket.id, channel, obj.foregroundRevision)
-        }
-      }
-      const result = ingestLocalSource(this.domain, obj) ?? this.domain.ingestEvent({
-        opId: typeof obj.opId === 'string' && obj.opId.trim() ? obj.opId.trim() : randomUUID(),
-        source: String(obj.source ?? ''),
-        thread: String(obj.thread ?? ''),
-        ...(typeof obj.workspace === 'string' ? { workspace: obj.workspace } : {}),
-        text: String(obj.text ?? ''),
-        ...(typeof obj.human === 'boolean' ? { human: obj.human } : {}),
-        ...(typeof obj.actorId === 'string' ? { actorId: obj.actorId } : {}),
-        ...(typeof obj.precheck === 'boolean' ? { precheck: obj.precheck } : {}),
-        ...(typeof obj.offlineRouter === 'boolean' ? { offlineRouter: obj.offlineRouter } : {}),
-        ...(obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)
-          ? { metadata: obj.metadata as Record<string, unknown> }
-          : {}),
-      })
-      if (obj.threadLifecycle && typeof obj.threadLifecycle === 'object' && !Array.isArray(obj.threadLifecycle)) {
-        const lc = obj.threadLifecycle as Record<string, unknown>
-        if (lc.outcome === 'merged' || lc.outcome === 'closed') {
-          this.domain.threadClosed({
-            opId: typeof lc.opId === 'string' && lc.opId.trim() ? lc.opId.trim() : `${result.eventRef}:lifecycle`,
-            thread: result.threadKey,
-            outcome: lc.outcome,
-            at: typeof lc.at === 'string' && lc.at.trim() ? lc.at.trim() : new Date().toISOString(),
-          })
-        }
-      }
-      if (result.route === 'fast_path_direct' || this.domain.hasPendingReconcileWork()) {
-        await this.supervisor.scheduleDispatch()
-      } else if (result.route === 'slow_path_router') {
-        const policy = this.domain.getAutoRoutePolicy()
-        const autoRouteEnabled = policy.defaultMode === 'auto-route'
-          || POOL_KEYS.some(s => policy.surfaces[s] === 'auto-route')
-        if (this.residentRouter.hasCustomHandler() || autoRouteEnabled) {
-          void this.residentRouter.evaluateExternalEvent({
-            sourceScope: `${String(obj.source ?? 'external')}:${result.threadKey}`,
-            workspace: typeof obj.workspace === 'string' && obj.workspace.trim() ? obj.workspace.trim() : NO_WORKSPACE_SCOPE,
-            eventRefs: [result.eventRef],
-            text: String(obj.text ?? ''),
-          }).catch(() => {})
-        }
-        this.drainOutbox()
-      }
-      this.notifyPendingAttentions(result.fanoutTicketIds.length ? result.fanoutTicketIds : undefined)
-      const { eventRef, route, threadKey, fanoutTicketIds } = result
-      this.notifyChange('event.ingested', { eventRef, route, threadKey, fanoutTicketIds })
-      sendJson(res, 200, result)
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-    }
+    return await handleEventsEndpointFlow(this.routerRoutesCtx(), req, res)
   }
 
   private async handleThreadLifecycleEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!this.verifyRouterAuth(req, res)) return
-    if (req.method !== 'POST') {
-      sendJson(res, 405, { error: 'Thread lifecycle 端点仅接受 POST' })
-      return
-    }
-    let body: unknown
-    try {
-      body = await readJsonBody(req)
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    const obj = asObj(body)
-    const action = typeof obj.action === 'string' ? obj.action.trim() : ''
-    const thread = typeof obj.thread === 'string' ? obj.thread.trim() : ''
-    const opId = typeof obj.opId === 'string' && obj.opId.trim() ? obj.opId.trim() : randomUUID()
-    const at = typeof obj.at === 'string' && obj.at.trim() ? obj.at.trim() : new Date().toISOString()
-    if (!thread) {
-      sendJson(res, 400, { error: '缺少 thread 参数' })
-      return
-    }
-    try {
-      if (action === 'closed' || action === 'merged') {
-        this.domain.threadClosed({ opId, thread, outcome: action, at })
-        this.drainOutbox()
-        await this.supervisor.scheduleDispatch()
-        this.notifyChange('thread.lifecycle', { thread, action, at })
-        sendJson(res, 200, { ok: true, thread, action, at })
-        return
-      }
-      if (action === 'reopened') {
-        this.notifyChange('thread.lifecycle', { thread, action, at })
-        sendJson(res, 200, { ok: true, thread, action, at })
-        return
-      }
-      sendJson(res, 400, { error: `不支持的生命周期动作: ${action}` })
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-    }
+    return await handleThreadLifecycleEndpointFlow(this.routerRoutesCtx(), req, res)
   }
 
   private async handlePolicyEndpoint(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!this.verifyRouterAuth(req, res)) return
-    if (req.method === 'GET') {
-      sendJson(res, 200, { policy: this.domain.getAutoRoutePolicy() })
-      return
-    }
-    if (req.method !== 'POST') {
-      sendJson(res, 405, { error: 'Policy 端点仅接受 GET/POST' })
-      return
-    }
-    let body: unknown
-    try {
-      body = await readJsonBody(req)
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    const obj = asObj(body)
-    let patch: {
-      defaultMode?: AutoRouteDecisionMode
-      surface?: PoolKey
-      mode?: AutoRouteMode
-      resetSurfaces?: boolean
-    }
-    try {
-      patch = {
-        ...(obj.defaultMode !== undefined ? { defaultMode: parseAutoRouteDecisionMode(obj.defaultMode) } : {}),
-        ...(obj.surface !== undefined ? { surface: parsePoolKey(obj.surface, 'surface') } : {}),
-        ...(obj.mode !== undefined ? { mode: parseAutoRouteMode(obj.mode) } : {}),
-        ...(typeof obj.resetSurfaces === 'boolean' ? { resetSurfaces: obj.resetSurfaces } : {}),
-      }
-    } catch (error) {
-      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    try {
-      const { policy: next, backup } = this.applyAutoRoutePolicyPatch(patch)
-      sendJson(res, 200, { policy: next, backup })
-    } catch (error) {
-      sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
-    }
+    return await handlePolicyEndpointFlow(this.routerRoutesCtx(), req, res)
   }
 
   private resolveBoundForegroundHolder(session: RouterSession, channel: ChannelContext | undefined): ChannelContext | undefined {
-    const isSurfaceOnlyFilter = channel?.clientSessionId === session.id && !session.defaultWorkspace
-    return isSurfaceOnlyFilter ? undefined : channel
+    return resolveBoundForegroundHolderFlow(session, channel)
   }
 
   private resolveExplicitCallerIdentity(
@@ -2275,45 +2035,14 @@ export class CoordinatorServer {
     args: Record<string, unknown>,
     purpose: string,
   ): { readonly channel: ChannelContext; readonly workspace?: string } {
-    const { requestedSurface, requestedClient } = this.parseChannelArgs(args)
-    const workspace = session.workspaceBound && session.defaultWorkspace ? session.defaultWorkspace : undefined
-    if (session.multiplexed) {
-      if (session.boundSurface !== undefined && requestedSurface !== undefined && requestedSurface !== session.boundSurface) {
-        throw new Error(`会话已绑定 ${session.boundSurface}，禁止伪造切换至 ${requestedSurface}`)
-      }
-      const surface = requestedSurface ?? session.boundSurface
-      if (!surface) {
-        throw new Error(`多路复用会话${purpose}时必须显式提供 surface 与 clientSessionId`)
-      }
-      if (!requestedClient) {
-        throw new Error(`多路复用会话${purpose}时必须显式提供 clientSessionId，禁止使用合成会话 ID`)
-      }
-      if (this.domain.store.isKnownWorkerHostSessionId(requestedClient)) {
-        throw new Error(`${purpose}禁止使用后台 Worker 会话身份`)
-      }
-      return {
-        channel: { surface, clientSessionId: requestedClient },
-        ...(workspace !== undefined ? { workspace } : {}),
-      }
-    }
-    if (!session.explicitClientSession || !session.channel) {
-      throw new Error(`${purpose}必须使用已明确绑定 surface 与 clientSessionId 的前台会话，拒绝未绑定或仅 surface 会话`)
-    }
-    this.assertChannelConsistent(session.channel, requestedSurface, requestedClient)
-    if (this.domain.store.isKnownWorkerHostSessionId(session.channel.clientSessionId)) {
-      throw new Error(`${purpose}禁止使用后台 Worker 会话身份`)
-    }
-    return {
-      channel: session.channel,
-      ...(workspace !== undefined ? { workspace } : {}),
-    }
+    return resolveExplicitCallerIdentityFlow(this.routerRoutesCtx(), session, args, purpose)
   }
 
   private resolveAmbiguousCallerIdentity(
     session: RouterSession,
     args: Record<string, unknown>,
   ): { readonly channel: ChannelContext; readonly workspace?: string } {
-    return this.resolveExplicitCallerIdentity(session, args, '处理多义事件')
+    return resolveAmbiguousCallerIdentityFlow(this.routerRoutesCtx(), session, args)
   }
 
   private routerToolsCtx(): RouterToolsContext {
