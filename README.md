@@ -81,7 +81,7 @@ npm run verify:isolated         # 在隔离环境执行全量回归
 | --- | --- |
 | 安装、开关、日常命令、配置与排障 | [用户操作手册](docs/USER-GUIDE.md) |
 | 完整系统架构、模块职责与接口契约 | [架构设计说明书](docs/ARCHITECTURE.md) |
-| 本机可靠性目标、体验分级与验收顺序 | [本机可靠性方案](docs/LOCAL-RELIABILITY-PLAN.md) |
+| 开发路线、分层任务与核心验收清单 | [开发路线](docs/ROADMAP.md) |
 | 任务派发策略与权限规格 | [Assignment 与 Policy 规格](docs/ASSIGNMENT-POLICY.md) |
 | 核心不变量与安全边界 | [核心不变量与边界](docs/INVARIANTS-AND-BOUNDARIES.md) |
 | 实现状态与本机可靠性验收 | [实现与验收状态](docs/IMPLEMENTATION-STATUS.md) · [本机可靠性验收指南](docs/LOCAL-ACCEPTANCE.md) |

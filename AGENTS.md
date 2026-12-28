@@ -11,6 +11,7 @@
 
 ## 硬边界
 
+- **开发路线**：动手前必须先读 [docs/ROADMAP.md](docs/ROADMAP.md) 及其中“当前层”任务卡，只做当前层任务卡列出的事；新功能或范围变化须先写入路线并经用户确认。主入口为 AGY App，暂缓功能经 `features` 开关关闭而不删除。
 - **术语真源**：所有代码、接口、看板与文档必须沿用 [GLOSSARY.md](GLOSSARY.md) 原生术语，禁止另造同义词。
 - **内核禁区**：禁止修改 `vendor/deepseek/core/`。
 - **并发与交付**：同仓并发写必须隔离 `git worktree`；需要远端 PR 交付时按 `origin` 自动路由 `gh` 或 `tea` 创建 PR。
@@ -27,4 +28,4 @@
 ## 领域与跟踪索引
 
 - 词汇与架构决策：[GLOSSARY.md](GLOSSARY.md)、[docs/adr/](docs/adr/)（约定见 [docs/agents/domain.md](docs/agents/domain.md)）
-- 本地 Issue 跟踪：[docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)（`.scratch/`）与 [docs/agents/triage-labels.md](docs/agents/triage-labels.md)
+- 任务卡跟踪：[docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)（`docs/roadmap/`）与 [docs/agents/triage-labels.md](docs/agents/triage-labels.md)

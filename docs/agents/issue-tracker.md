@@ -1,15 +1,8 @@
-# Issue Tracker: Local Markdown
+# Issue Tracker
 
-本仓库的规格与工单文件存放在 `.scratch/`。
+本仓库的计划与任务卡纳入版本库管理，所有会话和 worktree 都能读到。
 
-## 常规 Issue 约定
-
-- 每个特性目录为 `.scratch/<feature-slug>/`，规格文件为 `.scratch/<feature-slug>/spec.md`。
-- 拆分子工单按文件存放在 `.scratch/<feature-slug>/issues/<NN>-<slug>.md`（从 `01` 编号，不合并为单文件）。
-- 每个 Issue 顶部记录 `Status:`（标签见 [triage-labels.md](triage-labels.md)），讨论记录追加至文末 `## Comments`。
-
-## Wayfinding 约定（`/wayfinder`）
-
-- **Map**：`.scratch/<effort>/map.md`。
-- **Child ticket**：`.scratch/<effort>/issues/NN-<slug>.md`，顶部标注 `Type:`（`research`/`prototype`/`grilling`/`task`）、`Status:`（`claimed`/`resolved`）与可选 `Blocked by: NN, NN`。
-- **Claim / Resolve**：接单前先置 `Status: claimed`；完成后在 `## Answer` 写清结论，置 `Status: resolved`，并将摘要指针追加到 `map.md`。
+- **开发路线（唯一计划）**：[docs/ROADMAP.md](../ROADMAP.md)，包含硬规则、分层路线、模块分类和核心验收清单。
+- **任务卡**：放在 `docs/roadmap/L<层号>-<slug>.md`，一层一个文件。每张卡以 `## T<层>.<序号> 标题` 开头，下一行写 `Status:`，取值为 `todo`、`doing`、`done` 或 `blocked`（`blocked` 须写明原因）。分类标签见 [triage-labels.md](triage-labels.md)。
+- **遗留问题**：写在当前层文件末尾的 `## 遗留` 中，不另开文件。
+- **`.scratch/`**：只放单次会话的临时草稿，不纳入版本库，不能当作计划依据。
