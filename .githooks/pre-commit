@@ -4,7 +4,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 if ! command -v node >/dev/null 2>&1 && [ -x "${HOME}/.gemini/hooks/nvm-env.sh" ]; then
   exec /bin/sh "${HOME}/.gemini/hooks/nvm-env.sh" bash "$0" "$@"
 fi
-npm run lint:guard
+npm run lint:guard -- --check-allowlist-ratchet
 if command -v biome >/dev/null 2>&1; then
   npm run lint
 else

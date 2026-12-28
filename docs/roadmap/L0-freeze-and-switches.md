@@ -49,7 +49,7 @@ Status: done
 
 ## T0.4 收紧巨型文件棘轮
 
-Status: todo
+Status: done
 
 1. 在 `scripts/lint-guard.mjs` 中，把 `SRC_FILE_LINE_ALLOWLIST` 每一项的上限下调为当前实际行数。
 2. 在 `.githooks/` 的提交前检查中加一条：与 `origin/main` 的版本对比，`SRC_FILE_LINE_ALLOWLIST` 中任一数值上调即失败。
