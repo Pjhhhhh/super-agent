@@ -77,7 +77,7 @@ const SRC_FILE_LINE_ALLOWLIST = new Map([
   ['src/store.ts', 966],
   ['src/watchdog-semantic.ts', 790],
   ['src/watchdog.ts', 1026],
-  ['src/workspace-guard.ts', 1748],
+  ['src/workspace-guard.ts', 1191],
   ['src/workspace-manager.ts', 886],
 ])
 
