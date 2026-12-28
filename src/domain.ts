@@ -159,6 +159,24 @@ import {
   type StartupReconcileContext,
 } from './domain/startup-reconcile.ts'
 import {
+  getReconcileAudit as getReconcileAuditInStore,
+  persistReconcileProbeReason as persistReconcileProbeReasonInStore,
+  reconcile as reconcileFlow,
+  ReconcileError,
+  type ReconcileContext,
+  type ReconcileErrorCode,
+  type ReconcileInput,
+  type ReconcileSnapshot,
+} from './domain/reconcile.ts'
+import {
+  handbackTrigger as handbackTriggerFlow,
+  maybeAutoReclaimCancelledWorktree as maybeAutoReclaimCancelledWorktreeInStore,
+  needsReconcile as needsReconcileFlow,
+  safeAutoRecoverOrphan as safeAutoRecoverOrphanFlow,
+  type HandbackAutoRecoverContext,
+} from './domain/handback-autorecover.ts'
+export { ReconcileError, type ReconcileErrorCode }
+import {
   budgetUsageSinceReset as budgetUsageSinceResetInStore,
   checkAndTripHardBudget as checkAndTripHardBudgetFlow,
   resolveEffectiveBudget as resolveEffectiveBudgetFlow,
@@ -178,7 +196,7 @@ interface AssessmentRef {
   readonly triggerIds?: readonly string[]
 }
 
-interface EventRecord {
+export interface EventRecord {
   readonly precheckChannel?: ChannelContext
   readonly id: string
   readonly workspace: string
@@ -238,25 +256,6 @@ export interface DispatchHandle {
   readonly roleModel: RoleModel
 }
 
-export type ReconcileErrorCode =
-  | 'active_execution'
-  | 'quiescence_conflict'
-  | 'quiescence_unconfirmed'
-  | 'no_handle'
-  | 'state_drift'
-  | 'precondition_failed'
-
-export class ReconcileError extends Error {
-  readonly code: ReconcileErrorCode
-  readonly probeState: ReconcileProbeState | null
-  constructor(code: ReconcileErrorCode, probeState: ReconcileProbeState | null, message: string) {
-    super(message)
-    this.name = 'ReconcileError'
-    this.code = code
-    this.probeState = probeState
-  }
-}
-
 export interface ControlExpectedState {
   readonly surface?: PoolKey
   readonly clientSessionId?: string
@@ -265,18 +264,6 @@ export interface ControlExpectedState {
   readonly activeAssignmentId?: string | null
   readonly activeGeneration?: number
   readonly status?: TicketStatus
-}
-
-interface ReconcileSnapshot {
-  readonly ticketId: string
-  readonly surface: PoolKey
-  readonly clientSessionId: string
-  readonly workspaceDir: string
-  readonly foregroundRevision: number
-  readonly activeAssignmentId: string | null
-  readonly activeGeneration: number
-  readonly stopTarget: TicketIndexRow['stopTarget']
-  readonly requirementsVersion: number
 }
 
 export interface DispatchSummary {
@@ -4449,6 +4436,59 @@ export class Domain {
     }
   }
 
+  private reconcileCtx(): ReconcileContext {
+    return {
+      store: this.store,
+      engine: this.engine,
+      now: () => this.now(),
+      onGenerationEnded: this.onGenerationEnded,
+      requireTicket: id => this.requireTicket(id),
+      coreTicket: row => this.coreTicket(row),
+      view: row => this.view(row),
+      isMigrationFrozen: id => this.isMigrationFrozen(id),
+      normalizeWorkspaceScope: ws => this.normalizeWorkspaceScope(ws),
+      intentFingerprint: intent => this.intentFingerprint(intent),
+      operation: (id, scope, apply, intent) => this.operation(id, scope, apply, intent),
+      recordGenerationBoundary: (row, options) => this.recordGenerationBoundary(row, options),
+      setManualPause: (id, paused) => this.setManualPause(id, paused),
+      withdrawAllAttentions: (row, status, includeAmbiguous) => this.withdrawAllAttentions(row, status, includeAmbiguous),
+      getPendingExternalInputs: id => this.getPendingExternalInputs(id),
+      savePendingExternalInputs: (id, items) => this.savePendingExternalInputs(id, items),
+      control: input => this.control(input),
+      finishAssessment: (row, summary) => this.finishAssessment(row, summary),
+      endCoreAssignmentAndRetry: (coreId, handle, status, reason, retry) => this.endCoreAssignmentAndRetry(coreId, handle, status, reason, retry),
+      ensurePendingAssignmentForResume: (core, reason) => this.ensurePendingAssignmentForResume(core, reason),
+      advanceApprovedExternalInputs: (id, at) => this.advanceApprovedExternalInputs(id, at),
+      scheduleCancelledWorktreeReclaim: id => this.scheduleCancelledWorktreeReclaim(id),
+    }
+  }
+
+  private handbackAutoRecoverCtx(): HandbackAutoRecoverContext {
+    return {
+      store: this.store,
+      engine: this.engine,
+      policy: this.policy,
+      workspaces: this.workspaces,
+      now: () => this.now(),
+      onGenerationEnded: this.onGenerationEnded,
+      requireTicket: id => this.requireTicket(id),
+      coreTicket: row => this.coreTicket(row),
+      activeHandle: row => this.activeHandle(row),
+      view: row => this.view(row),
+      captureReportDraftOnFailure: (row, handle) => this.captureReportDraftOnFailure(row, handle),
+      appendDraftHintToReason: (id, baseReason, draft) => this.appendDraftHintToReason(id, baseReason, draft),
+      withdrawAttention: (row, status) => this.withdrawAttention(row, status),
+      getEventRecord: id => this.getEventRecord(id),
+      isEventRetracted: id => this.isEventRetracted(id),
+      deferEvent: event => this.deferEvent(event),
+      isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b),
+      isRateLimited: row => this.isRateLimited(row),
+      hasPendingExternalInputs: id => this.hasPendingExternalInputs(id),
+      endCoreAssignmentAndRetry: (coreId, handle, status, reason, retry) => this.endCoreAssignmentAndRetry(coreId, handle, status, reason, retry),
+      recordGenerationBoundary: (row, options) => this.recordGenerationBoundary(row, options),
+    }
+  }
+
   private getPendingExternalInputs(ticketId: string): PendingExternalInputDoc[] {
     return getPendingExternalInputsStore(this.store, ticketId)
   }
@@ -5559,563 +5599,19 @@ export class Domain {
     generation: number,
     opts?: { readonly confirmedQuiescent?: boolean },
   ): TicketView {
-    return this.store.atomic(() => {
-      const row = this.requireTicket(id)
-      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-      if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused') return this.view(row)
-      if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
-      const draft = this.captureReportDraftOnFailure(row, handle)
-      const finalReason = draft ? this.appendDraftHintToReason(row.id, reason, draft) : reason
-      this.withdrawAttention(row)
-      if (row.accessMode === 'write') {
-        let treatAsDirty = true
-        const canTrustClean = opts?.confirmedQuiescent === true
-          || handle.status === 'stopped'
-          || handle.status === 'completed'
-          || handle.status === 'failed'
-          || handle.status === 'interrupted'
-        if (canTrustClean && this.workspaces && !isNoWorkspace(handle.workspaceDir)) {
-          try {
-            const tree = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
-            const status = this.workspaces.inspectWorktreeStatus(handle.workspaceDir)
-            const headCommit = this.workspaces.currentCommit(handle.workspaceDir)
-            const baseCommit = tree?.baseCommit ?? this.store.getDoc<string>('launch_base_commit', handle.launchAttemptId)
-            if (!status.dirty && baseCommit && headCommit === baseCommit) {
-              treatAsDirty = false
-            }
-          } catch {}
-        }
-        if (treatAsDirty) {
-          this.store.markLeaseDirty(row.id, assignmentId, generation, true)
-        } else {
-          this.store.releaseLease(row.id, assignmentId)
-        }
-      }
-      this.onGenerationEnded?.(assignmentId, generation)
-      this.store.updateTicketIndex({
-        ...row,
-        status: 'needs_reconcile',
-        waitReason: finalReason,
-        updatedAt: this.now(),
-      })
-      const reconcileLabel = row.title ? `「${row.title}」` : `工单 ${row.id}`
-      this.store.enqueueOutbox({
-        id: key('reconcile-alert', row.id, assignmentId, String(generation)),
-        channel: buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir),
-        kind: 'notice',
-        ticketId: row.id,
-        text: `${reconcileLabel} 需人工核对 (${finalReason})`,
-      }, true)
-      return this.view(this.requireTicket(row.id))
-    })
-  }
-
-  private isReconcileSnapshotCurrent(row: TicketIndexRow | undefined, snapshot: ReconcileSnapshot): boolean {
-    if (!row || row.status !== 'needs_reconcile' || this.isMigrationFrozen(row.id)) return false
-    return (
-      row.surface === snapshot.surface
-      && row.clientSessionId === snapshot.clientSessionId
-      && row.workspaceDir === snapshot.workspaceDir
-      && this.store.foregroundRevision(row.id) === snapshot.foregroundRevision
-      && row.activeAssignmentId === snapshot.activeAssignmentId
-      && row.activeGeneration === snapshot.activeGeneration
-      && row.stopTarget === snapshot.stopTarget
-      && row.requirementsVersion === snapshot.requirementsVersion
-    )
-  }
-
-  private persistReconcileProbeReason(snapshot: ReconcileSnapshot, reason: string): boolean {
-    const trimmed = bounded(reason.trim(), 500)
-    return this.store.atomic(() => {
-      const fresh = this.store.getTicketIndex(snapshot.ticketId)
-      if (!this.isReconcileSnapshotCurrent(fresh, snapshot)) return false
-      if (!trimmed || fresh!.waitReason === trimmed) return true
-      this.store.updateTicketIndex({
-        ...fresh!,
-        waitReason: trimmed,
-        updatedAt: this.now(),
-      })
-      return true
-    })
-  }
-
-  private failReconcileWithSnapshotGuard(
-    snapshot: ReconcileSnapshot,
-    code: ReconcileErrorCode,
-    probeState: ReconcileProbeState | null,
-    persistReason: string,
-    errorMessage: string,
-  ): never {
-    const stillCurrent = this.persistReconcileProbeReason(snapshot, persistReason)
-    if (!stillCurrent) {
-      throw new ReconcileError('state_drift', probeState, '核对期间工单持有者、工作区、前台版本或执行状态已变更')
-    }
-    throw new ReconcileError(code, probeState, errorMessage)
-  }
-
-  private verifyExecutionAndLeaseConsistency(
-    row: TicketIndexRow,
-    handle: WorkerHandleRow | undefined,
-    lease: LeaseRecord | undefined,
-  ): string | null {
-    if (handle && (handle.assignmentId !== row.activeAssignmentId || handle.generation !== row.activeGeneration)) {
-      return `工单 ${row.id} 当前执行句柄与工单活动执行代次不一致，拒绝核销`
-    }
-    if (lease) {
-      if (handle && (lease.assignmentId !== handle.assignmentId || lease.generation !== handle.generation)) {
-        return `工单 ${row.id} 租约归属或代次与当前执行句柄不一致，拒绝释放`
-      }
-      if (!handle && !row.activeAssignmentId) {
-        return `工单 ${row.id} 缺少可核实的活动执行编号，拒绝释放租约`
-      }
-      if (!handle && row.activeAssignmentId && (lease.assignmentId !== row.activeAssignmentId || lease.generation !== row.activeGeneration)) {
-        return `工单 ${row.id} 无句柄但租约归属或代次与当前活动执行不一致，拒绝释放`
-      }
-    }
-    return null
-  }
-
-  private releaseVerifiedLease(
-    row: TicketIndexRow,
-    handle: WorkerHandleRow | undefined,
-    lease: LeaseRecord | undefined,
-  ): void {
-    if (!lease) return
-    const expectedAssignmentId = handle?.assignmentId ?? row.activeAssignmentId
-    if (!expectedAssignmentId) {
-      throw new ReconcileError('precondition_failed', null, `工单 ${row.id} 缺少可核实的活动执行编号，拒绝释放租约`)
-    }
-    this.store.releaseLease(row.id, expectedAssignmentId)
+    return needsReconcileFlow(this.handbackAutoRecoverCtx(), id, reason, assignmentId, generation, opts)
   }
 
   getReconcileAudit(ticketId: string): readonly ReconcileAuditRecord[] {
-    const row = this.store.getTicketIndex(ticketId.trim().toUpperCase())
-    if (!row) return []
-    return this.store.getDoc<ReconcileAuditRecord[]>('reconcile_audit', row.id) ?? []
+    return getReconcileAuditInStore(this.store, ticketId)
   }
 
-  async reconcile({
-    opId,
-    id,
-    action,
-    adapters = {},
-    confirmNoActiveExecution = false,
-    adminAuthorized = false,
-    expectedAssignmentId,
-    expectedGeneration,
-    ackDirtyLease = false,
-    expectedChannel,
-    expectedWorkspace,
-    expectedRevision,
-    reason,
-    actor,
-    beforeCommit,
-  }: {
-    opId: string
-    id: string
-    action: 'retry' | 'cancel'
-    adapters?: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>
-    confirmNoActiveExecution?: boolean
-    adminAuthorized?: boolean
-    expectedAssignmentId?: string
-    expectedGeneration?: number
-    ackDirtyLease?: boolean
-    expectedChannel?: ChannelContext
-    expectedWorkspace?: string
-    expectedRevision?: number
-    reason?: string
-    actor?: Partial<ChannelContext>
-    beforeCommit?: () => void
-  }): Promise<TicketView> {
-    requiredText(opId, '操作编号')
-    const initial = this.requireTicket(id)
-    const scope = `reconcile:${initial.id}:${action}`
-    const normalizedNote = typeof reason === 'string' && reason.trim() ? bounded(reason.trim(), 300) : null
-    const normalizedExpectedAsgn = expectedAssignmentId?.trim() || null
-    const normalizedExpectedWs = expectedWorkspace ? this.normalizeWorkspaceScope(expectedWorkspace) : null
-    const intent = {
-      confirmNoActiveExecution: confirmNoActiveExecution === true,
-      adminAuthorized: adminAuthorized === true,
-      expectedAssignmentId: normalizedExpectedAsgn,
-      expectedGeneration: expectedGeneration ?? null,
-      ackDirtyLease: ackDirtyLease === true,
-      expectedSurface: expectedChannel?.surface ?? null,
-      expectedClientSessionId: expectedChannel?.clientSessionId ?? null,
-      expectedWorkspace: normalizedExpectedWs,
-      expectedRevision: expectedRevision ?? null,
-      note: normalizedNote,
-    }
-    const priorOp = this.store.getDoc<{ scope: string; value: TicketView; fingerprint?: string }>('op', opId)
-    if (priorOp) {
-      const expectedFingerprint = this.intentFingerprint(intent)
-      if (priorOp.scope !== scope || priorOp.fingerprint !== expectedFingerprint) {
-        throw new Error(`操作编号 ${opId} 已用于其他请求`)
-      }
-      return priorOp.value
-    }
-    if (this.isMigrationFrozen(initial.id)) {
-      throw new ReconcileError('precondition_failed', null, `工单 ${initial.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
-    }
-    if (initial.status !== 'needs_reconcile') {
-      throw new ReconcileError('precondition_failed', null, `工单 ${initial.id} 当前状态为 ${initial.status}，无需核对`)
-    }
-    const initialRevision = this.store.foregroundRevision(initial.id)
-    const snapshot: ReconcileSnapshot = {
-      ticketId: initial.id,
-      surface: initial.surface,
-      clientSessionId: initial.clientSessionId,
-      workspaceDir: initial.workspaceDir,
-      foregroundRevision: initialRevision,
-      activeAssignmentId: initial.activeAssignmentId,
-      activeGeneration: initial.activeGeneration,
-      stopTarget: initial.stopTarget,
-      requirementsVersion: initial.requirementsVersion,
-    }
-    if (expectedChannel && (expectedChannel.surface !== initial.surface || expectedChannel.clientSessionId !== initial.clientSessionId)) {
-      throw new ReconcileError('precondition_failed', null, '当前前台不持有该工单，持有者不匹配')
-    }
-    if (normalizedExpectedWs !== null && normalizedExpectedWs !== initial.workspaceDir) {
-      throw new ReconcileError('precondition_failed', null, '目标工单工作区与指定目录不匹配')
-    }
-    if (expectedRevision !== undefined && expectedRevision !== initialRevision) {
-      throw new ReconcileError('precondition_failed', null, '前台版本已变化，请核对当前持有者')
-    }
-    if (confirmNoActiveExecution === true && initialRevision > 0 && expectedRevision !== initialRevision) {
-      throw new ReconcileError('precondition_failed', null, '前台版本已变化，人工核销必须传入当前 foregroundRevision')
-    }
-    const handle = this.store.getWorkerHandle(initial.activeAssignmentId)
-    const initialLease = this.store.listLeases().find(l => l.ticketId === initial.id)
-    if (confirmNoActiveExecution === true && adminAuthorized === true && handle && normalizedExpectedAsgn !== handle.assignmentId) {
-      throw new ReconcileError('precondition_failed', null, `工单 ${initial.id} 人工核销有句柄工单必须通过 --assignment 明确绑定当前 assignmentId (${handle.assignmentId})`)
-    }
-    if (normalizedExpectedAsgn !== null && (!handle || handle.assignmentId !== normalizedExpectedAsgn)) {
-      throw new ReconcileError('precondition_failed', null, '指定 assignmentId 与工单当前执行句柄不匹配')
-    }
-    if (expectedGeneration !== undefined && ((handle && handle.generation !== expectedGeneration) || initial.activeGeneration !== expectedGeneration)) {
-      throw new ReconcileError('precondition_failed', null, '指定代次与工单当前执行代次不匹配')
-    }
-    const initialConsistencyErr = this.verifyExecutionAndLeaseConsistency(initial, handle, initialLease)
-    if (initialConsistencyErr) {
-      this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', null, initialConsistencyErr, initialConsistencyErr)
-    }
-    if (action === 'retry' && initial.stopTarget === 'cancelled') {
-      throw new ReconcileError('precondition_failed', null, '已撤回执行授权')
-    }
-    if (action === 'retry' && handle && this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) {
-      throw new ReconcileError('precondition_failed', null, '已发出远端交付请求，需先核对远端结果，禁止直接重试')
-    }
-
-    let probeState: ReconcileProbeState
-    let probeReason: string
-    let auditMode: ReconcileAuditMode
-
-    if (!handle) {
-      probeState = 'no_handle'
-      probeReason = '缺少外部句柄，无法确认原执行已退出'
-      if (confirmNoActiveExecution !== true) {
-        this.failReconcileWithSnapshotGuard(
-          snapshot,
-          'no_handle',
-          probeState,
-          probeReason,
-          '缺少外部句柄，无法确认原执行已退出（请核实无残留宿主执行后传入 confirmNoActiveExecution: true）',
-        )
-      }
-      if (adminAuthorized === true && initialLease?.dirty === true && ackDirtyLease !== true) {
-        const dirtyErr = '当前工单持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销'
-        this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, dirtyErr, dirtyErr)
-      }
-      auditMode = 'manual_no_handle'
-    } else {
-      const adapter = adapters[handle.adapter]
-      if (!adapter) {
-        probeState = 'adapter_missing'
-        probeReason = `缺少执行端 (${handle.adapter})，无法确认静默`
-      } else {
-        let q: QuiescenceState
-        try {
-          q = await adapter.confirmQuiescence({
-            adapter: handle.adapter,
-            assignmentId: handle.assignmentId,
-            generation: handle.generation,
-            hostSessionId: handle.hostSessionId,
-            hostTurnId: handle.hostTurnId,
-            pgid: handle.pgid,
-          }, { allowOfflineHistory: true })
-        } catch (error) {
-          q = {
-            quiescent: false,
-            unknown: true,
-            conflict: true,
-            reason: error instanceof Error ? error.message : String(error),
-          }
-        }
-        if (Array.isArray(q.remainingPids) && q.remainingPids.length > 0) {
-          probeState = 'active'
-          probeReason = q.reason?.trim() || `仍存在残留进程 (${q.remainingPids.join(',')})`
-        } else if (q.conflict === true) {
-          probeState = 'conflict'
-          probeReason = q.reason?.trim() || '静默探测返回不可人工覆盖的冲突状态'
-        } else if (q.quiescent === true && q.unknown !== true) {
-          probeState = 'quiescent'
-          probeReason = q.reason?.trim() || '执行端已确认静默'
-        } else if (q.unknown === true) {
-          probeState = 'unknown'
-          probeReason = q.reason?.trim() || '执行端无法确认静默状态'
-        } else {
-          probeState = 'active'
-          probeReason = q.reason?.trim() || '执行端确认仍在运行'
-        }
-      }
-
-      if (probeState === 'active') {
-        this.failReconcileWithSnapshotGuard(
-          snapshot,
-          'active_execution',
-          probeState,
-          probeReason,
-          `工单 ${initial.id} 仍未静默（已确认存在活跃执行：${probeReason}），即使传入 confirmNoActiveExecution 也禁止强制核销或释放租约`,
-        )
-      }
-      if (probeState === 'conflict') {
-        this.failReconcileWithSnapshotGuard(
-          snapshot,
-          'quiescence_conflict',
-          probeState,
-          probeReason,
-          `工单 ${initial.id} 存在不可人工覆盖的静默冲突（${probeReason}），禁止核销或释放租约`,
-        )
-      }
-      if (probeState === 'unknown' || probeState === 'adapter_missing') {
-        if (action === 'retry') {
-          this.failReconcileWithSnapshotGuard(
-            snapshot,
-            'quiescence_unconfirmed',
-            probeState,
-            probeReason,
-            `工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止自动重试；如已人工核实无残留执行，请通过独立管理员 CLI 使用 cancel 配合 --confirm-no-active-execution 执行受控核销`,
-          )
-        }
-        if (confirmNoActiveExecution !== true) {
-          this.failReconcileWithSnapshotGuard(
-            snapshot,
-            'quiescence_unconfirmed',
-            probeState,
-            probeReason,
-            `工单 ${initial.id} 外部执行状态不可确认（${probeReason}），禁止恢复释放；如已人工核实无残留宿主执行，请通过独立管理员 CLI 传入 --confirm-no-active-execution --assignment ${handle.assignmentId} 执行受控取消核销`,
-          )
-        }
-        if (adminAuthorized !== true) {
-          this.failReconcileWithSnapshotGuard(
-            snapshot,
-            'precondition_failed',
-            probeState,
-            probeReason,
-            `工单 ${initial.id} 有外部句柄的未知执行禁止通过普通 Router MCP 核销，请使用独立管理员 CLI（super-agent cancel ${initial.id} --confirm-no-active-execution --assignment ${handle.assignmentId}）`,
-          )
-        }
-        if (initial.stopTarget !== 'cancelled') {
-          const stopErr = `工单 ${initial.id} 人工核销已有未知句柄前必须先发起取消意图（stopTarget 须为 cancelled）`
-          this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, stopErr, stopErr)
-        }
-        if (this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) {
-          const forgeErr = `工单 ${initial.id} 已发出远端交付请求（forge_requested），须先核对远端结果，禁止人工核销`
-          this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, forgeErr, forgeErr)
-        }
-        if (normalizedExpectedAsgn !== handle.assignmentId) {
-          const asgnErr = `工单 ${initial.id} 人工核销有句柄工单必须通过 --assignment 明确绑定当前 assignmentId (${handle.assignmentId})`
-          this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, asgnErr, asgnErr)
-        }
-        if (initialLease?.dirty === true && ackDirtyLease !== true) {
-          const dirtyErr = `工单 ${initial.id} 当前持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销`
-          this.failReconcileWithSnapshotGuard(snapshot, 'precondition_failed', probeState, dirtyErr, dirtyErr)
-        }
-        auditMode = 'manual_unknown_handle'
-      } else {
-        auditMode = 'quiescent_verified'
-      }
-    }
-
-    beforeCommit?.()
-
-    const reconciledView = this.operation(opId, scope, () => {
-      const row = this.requireTicket(initial.id)
-      if (this.isMigrationFrozen(row.id)) {
-        throw new ReconcileError('state_drift', probeState, `工单 ${row.id} 正在执行体系迁移中，冻结期间禁止执行核对操作`)
-      }
-      if (row.status !== 'needs_reconcile') {
-        throw new ReconcileError('state_drift', probeState, '核对期间工单状态已变更')
-      }
-      if (
-        row.surface !== initial.surface
-        || row.clientSessionId !== initial.clientSessionId
-        || row.workspaceDir !== initial.workspaceDir
-        || this.store.foregroundRevision(row.id) !== initialRevision
-      ) {
-        throw new ReconcileError('state_drift', probeState, '核对期间工单持有者、工作区或前台版本已变更')
-      }
-      if (
-        row.activeAssignmentId !== initial.activeAssignmentId
-        || row.activeGeneration !== initial.activeGeneration
-        || row.stopTarget !== initial.stopTarget
-        || row.requirementsVersion !== initial.requirementsVersion
-      ) {
-        throw new ReconcileError('state_drift', probeState, '核对期间工单已变更')
-      }
-      if (auditMode === 'manual_unknown_handle' && row.stopTarget !== 'cancelled') {
-        throw new ReconcileError('precondition_failed', probeState, '人工核销已有未知句柄前必须先发起取消意图（stopTarget 须为 cancelled）')
-      }
-      const currentHandle = this.store.getWorkerHandle(row.activeAssignmentId)
-      if (Boolean(currentHandle) !== Boolean(handle)) {
-        throw new ReconcileError('state_drift', probeState, '核对期间执行句柄状态已变更')
-      }
-      if (currentHandle && handle && (
-        currentHandle.assignmentId !== handle.assignmentId
-        || currentHandle.generation !== handle.generation
-        || currentHandle.adapter !== handle.adapter
-        || currentHandle.hostSessionId !== handle.hostSessionId
-        || currentHandle.hostTurnId !== handle.hostTurnId
-        || currentHandle.pgid !== handle.pgid
-        || currentHandle.status !== handle.status
-      )) {
-        throw new ReconcileError('state_drift', probeState, '核对期间执行句柄已变更')
-      }
-      if (auditMode === 'manual_unknown_handle') {
-        if (!currentHandle || currentHandle.assignmentId !== normalizedExpectedAsgn) {
-          throw new ReconcileError('state_drift', probeState, '核对期间执行句柄已变更')
-        }
-        if (this.store.getDoc('forge_requested', currentHandle.assignmentId + ':' + currentHandle.generation)) {
-          throw new ReconcileError('precondition_failed', probeState, '核对期间出现远端交付请求（forge_requested），禁止人工核销')
-        }
-      }
-      if (!currentHandle && confirmNoActiveExecution !== true) {
-        throw new ReconcileError('no_handle', probeState, '缺少外部句柄，无法确认原执行已退出')
-      }
-      const currentLease = this.store.listLeases().find(l => l.ticketId === row.id)
-      if (Boolean(currentLease) !== Boolean(initialLease)) {
-        throw new ReconcileError('state_drift', probeState, '核对期间租约状态已变更')
-      }
-      if (currentLease && initialLease && (
-        currentLease.assignmentId !== initialLease.assignmentId
-        || currentLease.generation !== initialLease.generation
-        || currentLease.mode !== initialLease.mode
-        || currentLease.dirty !== initialLease.dirty
-        || currentLease.workspaceDir !== initialLease.workspaceDir
-      )) {
-        throw new ReconcileError('state_drift', probeState, '核对期间租约状态或归属已变更')
-      }
-      const consistencyErr = this.verifyExecutionAndLeaseConsistency(row, currentHandle, currentLease)
-      if (consistencyErr) {
-        throw new ReconcileError('precondition_failed', probeState, consistencyErr)
-      }
-      if (currentLease?.dirty === true && (auditMode === 'manual_unknown_handle' || adminAuthorized === true) && ackDirtyLease !== true) {
-        throw new ReconcileError('precondition_failed', probeState, '当前工单持有脏写租约（dirty=true），必须显式传入 --ack-dirty-lease 确认写租约风险后方可核销')
-      }
-      const nowAt = this.now()
-      const handleFinalStatus: 'stopped' | 'interrupted' | null = currentHandle
-        ? (action === 'cancel'
-            ? (auditMode === 'manual_unknown_handle' ? 'interrupted' : 'stopped')
-            : 'interrupted')
-        : null
-      const auditRecord: ReconcileAuditRecord = {
-        id: key('reconcile-audit', row.id, opId),
-        opId,
-        ticketId: row.id,
-        action,
-        mode: auditMode,
-        assignmentId: currentHandle?.assignmentId ?? row.activeAssignmentId ?? null,
-        generation: currentHandle?.generation ?? row.activeGeneration,
-        adapter: currentHandle?.adapter ?? null,
-        hostSessionId: currentHandle?.hostSessionId ?? null,
-        hostTurnId: currentHandle?.hostTurnId ?? null,
-        leaseMode: currentLease?.mode ?? null,
-        leaseDirty: currentLease?.dirty ?? false,
-        ackDirtyLease: ackDirtyLease === true,
-        adminAuthorized: adminAuthorized === true,
-        handleFinalStatus,
-        probeState,
-        probeReason,
-        confirmNoActiveExecution: confirmNoActiveExecution === true,
-        actorSurface: actor?.surface ?? null,
-        actorSessionId: actor?.clientSessionId ?? null,
-        note: normalizedNote,
-        at: nowAt,
-      }
-      const prevAudits = this.store.getDoc<ReconcileAuditRecord[]>('reconcile_audit', row.id) ?? []
-      this.store.saveDoc('reconcile_audit', row.id, [...prevAudits, auditRecord])
-
-      if (action === 'cancel') {
-        this.recordGenerationBoundary(row)
-        this.setManualPause(row.id, false)
-        this.withdrawAllAttentions(row, 'withdrawn', false)
-        const extItems = this.getPendingExternalInputs(row.id)
-        if (extItems.some(i => i.status === 'pending' || i.status === 'approved_pending_stop')) {
-          this.savePendingExternalInputs(
-            row.id,
-            extItems.map(i => (i.status === 'pending' || i.status === 'approved_pending_stop'
-              ? { ...i, status: 'rejected' as const, decidedAt: i.decidedAt ?? nowAt }
-              : i)),
-          )
-        }
-        for (const child of listActiveChildren(this.store, row.id)) {
-          this.control({ opId: key('cascade', opId, child.id, 'cancel'), id: child.id, action: 'cancel' })
-        }
-        if (currentHandle) {
-          this.store.saveWorkerHandle({ ...currentHandle, status: handleFinalStatus!, endedAt: nowAt })
-          this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
-        } else if (row.activeAssignmentId) {
-          this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
-        }
-        this.finishAssessment(row, '')
-        const stopReason = auditMode === 'quiescent_verified'
-          ? '人工核对后取消'
-          : auditMode === 'manual_unknown_handle'
-            ? '管理员核实无残留执行后核销取消'
-            : '人工核实无残留执行后取消'
-        this.engine.stopTicket(row.coreId, stopReason)
-        this.releaseVerifiedLease(row, currentHandle, currentLease)
-        this.store.updateTicketIndex({
-          ...row,
-          status: 'cancelled',
-          activeAssignmentId: currentHandle ? row.activeAssignmentId : null,
-          launchAttemptId: null,
-          stopTarget: null,
-          waitReason: null,
-          updatedAt: nowAt,
-        })
-        return this.view(this.requireTicket(row.id))
-      }
-      if (currentHandle) {
-        this.endCoreAssignmentAndRetry(row.coreId, currentHandle, 'interrupted', '人工核对后重试')
-        this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
-      } else {
-        if (row.activeAssignmentId) {
-          this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
-        }
-        this.ensurePendingAssignmentForResume(this.coreTicket(row), '人工核实无残留执行后重试')
-      }
-      this.recordGenerationBoundary(row)
-      this.releaseVerifiedLease(row, currentHandle, currentLease)
-      this.store.updateTicketIndex({
-        ...row,
-        status: 'queued',
-        activeAssignmentId: currentHandle ? row.activeAssignmentId : null,
-        launchAttemptId: null,
-        stopTarget: null,
-        waitReason: null,
-        updatedAt: nowAt,
-      })
-      this.advanceApprovedExternalInputs(row.id)
-      return this.view(this.requireTicket(row.id))
-    }, intent)
-    if (reconciledView.status === 'cancelled') {
-      this.scheduleCancelledWorktreeReclaim(reconciledView.id)
-    }
-    return reconciledView
+  reconcile(input: ReconcileInput): Promise<TicketView> {
+    return reconcileFlow(this.reconcileCtx(), input)
   }
 
   private scheduleCancelledWorktreeReclaim(ticketId: string): void {
-    this.store.onAfterCommit(() => this.maybeAutoReclaimCancelledWorktree(ticketId))
+    this.store.onAfterCommit(() => maybeAutoReclaimCancelledWorktreeInStore(this.handbackAutoRecoverCtx(), ticketId))
   }
 
   private isSameOrSubpath(candidatePath: string, containerPath: string): boolean {
@@ -6126,183 +5622,22 @@ export class Domain {
   }
 
   handbackTrigger(input: { readonly ticketId: string; readonly assignmentId: string; readonly generation: number; readonly triggerRef: string; readonly reason: string }): {
-    readonly queuedForEval: boolean
-    readonly triggerId: string
-    readonly eventRef: string | null
-    readonly eventSource: EventRecord['source'] | null
-    readonly precheck: boolean
-    readonly threadKey: string
-    readonly source: string
-    readonly workspace: string
-    readonly text: string
+    readonly queuedForEval: boolean; readonly triggerId: string; readonly eventRef: string | null
+    readonly eventSource: EventRecord['source'] | null; readonly precheck: boolean
+    readonly threadKey: string; readonly source: string; readonly workspace: string; readonly text: string
   } {
-    return this.store.atomic(() => {
-      const row = this.requireTicket(input.ticketId)
-      const handle = this.activeHandle(row)
-      if (!handle || handle.assignmentId !== input.assignmentId || handle.generation !== input.generation) throw new Error('仅当前活跃执行代次可退回误投递事件')
-      requiredText(input.triggerRef, 'triggerRef')
-      requiredText(input.reason, 'reason')
-      const rawRef = input.triggerRef.trim()
-      const matchedTrigger = rawRef.startsWith('event:')
-        ? this.coreTicket(row).inputs.find(i => i.kind === 'trigger' && this.store.triggers.get(i.triggerId)?.meta.eventId === rawRef.slice(6))
-        : undefined
-      const resolvedId = rawRef.startsWith('trigger:') ? rawRef.slice(8)
-        : rawRef.startsWith('event:') ? (matchedTrigger?.kind === 'trigger' ? matchedTrigger.triggerId : '') : rawRef
-      if (!resolvedId) throw new Error(`未找到可退回的事件引用: ${rawRef}`)
-      const trimmedReason = input.reason.trim()
-      const queuedForEval = this.engine.handback(row.coreId, resolvedId, trimmedReason)
-      const trigger = this.store.triggers.get(resolvedId)
-      const rawEventId = typeof trigger?.meta.eventId === 'string' ? trigger.meta.eventId : ''
-      const event = rawEventId ? this.getEventRecord(rawEventId) : undefined
-      const tKey = trigger?.threads[0] ? threadKey(trigger.threads[0]) : row.threadKey
-      const ws = event?.workspace ?? row.workspaceDir
-      const text = event?.text ?? trigger?.text ?? ''
-      if (queuedForEval && rawEventId && !this.isEventRetracted(rawEventId)) {
-        this.store.deleteDoc('event_handled', rawEventId)
-        if (!event?.precheckChannel) {
-          const sessions = this.store.listRouterSessions()
-            .filter(s => s.workspaceDir === ws)
-            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-          const activeRouter = sessions.find(s => s.status === 'active' && s.surface === row.surface && s.clientSessionId === row.clientSessionId)
-            ?? sessions.find(s => s.status === 'active')
-            ?? null
-          const targetChannel = activeRouter
-            ? buildChannelRef({ surface: activeRouter.surface, clientSessionId: activeRouter.clientSessionId }, ws)
-            : buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir)
-          this.store.enqueueOutbox({
-            id: key('handback-event', row.id, resolvedId),
-            channel: targetChannel,
-            kind: 'notice',
-            text: `[事件退回待重评] ${eventRef(rawEventId)} (${tKey})（原任务「${row.title}」退回：${bounded(trimmedReason, 120)}）：${bounded(text, 120)}（可调用 sa_submit 关联 eventRef 或 sa_read 展开）`,
-          }, true)
-          if (!activeRouter && event) {
-            this.deferEvent(event)
-          }
-        }
-      }
-      return {
-        queuedForEval,
-        triggerId: resolvedId,
-        eventRef: rawEventId ? eventRef(rawEventId) : null,
-        eventSource: event?.source ?? null,
-        precheck: Boolean(event?.precheckChannel),
-        threadKey: tKey,
-        source: trigger?.source ?? 'local',
-        workspace: ws,
-        text,
-      }
-    })
+    return handbackTriggerFlow(this.handbackAutoRecoverCtx(), input)
   }
 
-  private maybeAutoReclaimCancelledWorktree(ticketId: string): void {
-    const row = this.workspaces ? this.store.getTicketIndex(ticketId) : undefined
-    if (this.workspaces && row) reclaimCancelledTicketWorktree({ store: this.store, manager: this.workspaces, row, hasActiveHandle: Boolean(this.activeHandle(row)), isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b), nowIso: this.now() })
-  }
-
-  private canSafelyAutoRecoverRow(row: TicketIndexRow, handle: WorkerHandleRow | undefined): boolean {
-    if (
-      row.status !== 'running'
-      || TERMINAL_STATUSES.has(row.status)
-      || row.role === 'watchdog'
-      || row.accessMode !== 'live_read'
-      || row.gitDeliveryMode !== 'local_only'
-      || row.stopTarget !== null
-      || !handle
-      || handle.assignmentId !== row.activeAssignmentId
-      || handle.generation !== row.activeGeneration
-    ) {
-      return false
-    }
-    if (this.store.getDoc<{ frozen?: boolean }>('takeover_migration', row.id)?.frozen === true) return false
-    if (this.store.getDoc('parent_join', row.id)) return false
-    if (this.store.getDoc('forge_requested', handle.assignmentId + ':' + handle.generation)) return false
-    if (this.isRateLimited(row)) return false
-    if (this.hasPendingExternalInputs(row.id) || this.store.getPendingAttentionForTicket(row.id)) return false
-    const core = this.coreTicket(row)
-    if (core.ended || !this.policy.revalidate(core.mandate) || core.mandate.scope !== row.accessMode) return false
-    return true
-  }
-
-  async safeAutoRecoverOrphan({
-    ticketId,
-    assignmentId,
-    generation,
-    reason,
-    adapters = {},
-    beforeApplyInTx,
-    afterApplyInTx,
-  }: {
-    readonly ticketId: string
-    readonly assignmentId: string
-    readonly generation: number
-    readonly reason: string
+  safeAutoRecoverOrphan(input: {
+    readonly ticketId: string; readonly assignmentId: string; readonly generation: number; readonly reason: string
     readonly adapters?: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>
     readonly beforeApplyInTx?: () => boolean
     readonly afterApplyInTx?: (recoveredRow: TicketIndexRow) => void
   }): Promise<{ readonly applied: boolean; readonly reason?: string; readonly ticket?: TicketView }> {
-    const initial = this.store.getTicketIndex(ticketId)
-    if (!initial || initial.activeAssignmentId !== assignmentId || initial.activeGeneration !== generation) {
-      return { applied: false, reason: '安全恢复目标已变更或失效' }
-    }
-    const handle = this.store.getWorkerHandle(initial.activeAssignmentId)
-    if (!this.canSafelyAutoRecoverRow(initial, handle) || !handle) {
-      return { applied: false, reason: '工单当前状态或授权不满足安全自动恢复条件' }
-    }
-    const adapter = adapters[handle.adapter]
-    if (!adapter) {
-      return { applied: false, reason: '缺少执行端，无法确认原执行已静默' }
-    }
-    const q = await adapter.confirmQuiescence({
-      adapter: handle.adapter,
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-      hostSessionId: handle.hostSessionId,
-      hostTurnId: handle.hostTurnId,
-      pgid: handle.pgid,
-    })
-    if (q.unknown || !q.quiescent) {
-      return { applied: false, reason: q.reason ?? '原执行未确认静默，禁止自动恢复' }
-    }
-    return this.store.atomic(() => {
-      const fresh = this.store.getTicketIndex(ticketId)
-      if (
-        !fresh
-        || fresh.updatedAt !== initial.updatedAt
-        || fresh.requirementsVersion !== initial.requirementsVersion
-        || fresh.activeAssignmentId !== assignmentId
-        || fresh.activeGeneration !== generation
-      ) {
-        return { applied: false, reason: '确认静默期间工单状态已变更' }
-      }
-      const currentHandle = this.store.getWorkerHandle(fresh.activeAssignmentId)
-      if (!this.canSafelyAutoRecoverRow(fresh, currentHandle) || !currentHandle) {
-        return { applied: false, reason: '确认静默期间恢复门禁已失效' }
-      }
-      if (beforeApplyInTx && !beforeApplyInTx()) {
-        return { applied: false, reason: '安全自动恢复预算已在事务内耗尽或失效' }
-      }
-      this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'interrupted', 'Watchdog 安全自动恢复: ' + reason)
-      this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
-      this.store.releaseLease(fresh.id, currentHandle.assignmentId)
-      this.recordGenerationBoundary(fresh, {
-        clearMigration: false,
-        preserveHumanPriority: true,
-        stopReason: 'Watchdog 安全自动恢复: ' + reason,
-      })
-      this.store.updateTicketIndex({
-        ...fresh,
-        status: 'queued',
-        activeAssignmentId: null,
-        launchAttemptId: null,
-        stopTarget: null,
-        waitReason: 'Watchdog 安全自动恢复: ' + reason,
-        updatedAt: this.now(),
-      })
-      const recoveredRow = this.requireTicket(fresh.id)
-      afterApplyInTx?.(recoveredRow)
-      return { applied: true, ticket: this.view(recoveredRow) }
-    })
+    return safeAutoRecoverOrphanFlow(this.handbackAutoRecoverCtx(), input)
   }
+
   private async prepareExecution(
     ctx: LaunchContext,
     row: TicketIndexRow,
@@ -6847,7 +6182,7 @@ export class Domain {
           this.needsReconcile(row.id, message, id, handle.generation)
           errors.push({ticketId:row.id, message})
         } else if (latest.status === 'needs_reconcile') {
-          this.persistReconcileProbeReason(stopSnapshot, message)
+          persistReconcileProbeReasonInStore(this.reconcileCtx(), stopSnapshot, message)
           errors.push({ticketId:row.id, message})
         }
       }).finally(()=>this.stopping.delete(id))
