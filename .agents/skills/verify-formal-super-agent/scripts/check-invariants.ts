@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { inspectTranscriptExecutionHealth } from '../../../../src/adapters/codex-transcript.ts'
 import { scanAssignmentProcessTreeAsync } from '../../../../src/adapters/process-group.ts'
 import { buildSeatbeltProfile } from '../../../../src/adapters/seatbelt.ts'
@@ -11,6 +13,7 @@ import { runCanarySuite } from '../../../../src/canary.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostWorkerAdapter } from '../../../../src/contracts.ts'
 import { CoordinatorControlPlane } from '../../../../src/control-plane-ops.ts'
 import { buildLocalDeliveryRecord, deriveCompletedDeliveryStage } from '../../../../src/delivery-truth.ts'
+import { deployRelease } from '../../../../src/deploy.ts'
 import { Domain } from '../../../../src/domain.ts'
 import { isAttentionDeferredForChannel } from '../../../../src/event-attention-gate.ts'
 import { checkAdminIsolationBlock } from '../../../../src/hooks/admin-isolation.ts'
@@ -1437,5 +1440,204 @@ const c7 = await checkReceiptHygieneAndMigrationExemptionInvariant()
 const c8 = await checkRouterRotationContinuityAndControlSafetyInvariant()
 const c9 = await checkReportAdmissionReferenceAndReconcileIdempotencyInvariant()
 const c10 = await checkHandbackTranscriptHealthAndWatchdogProofInvariant()
+async function checkCrossModuleDeliveryReadinessAndDeployClosureInvariant(): Promise<number> {
+  let cases = 0
+  for (const reportAccepted of [undefined, false, true] as const) {
+    for (const merged of [undefined, false, true] as const) {
+      const stage = deriveCompletedDeliveryStage({
+        accessMode: 'write',
+        gitDeliveryMode: 'local_only',
+        isolateWorktree: true,
+        latestReportId: 'r-m',
+        reportAccepted,
+        hasWorktree: true,
+        worktreeBaseCommit: 'aaa',
+        localDelivery: { commit: 'bbb', baseCommit: 'aaa', ...(merged !== undefined ? { merged } : {}) },
+      })
+      const expected = reportAccepted !== true
+        ? 'delivery_unconfirmed'
+        : merged === true
+          ? 'delivered'
+          : merged === false
+            ? 'committed_unmerged'
+            : 'delivery_unconfirmed'
+      if (stage !== expected) {
+        throw new Error(`Invariant 12a violated: accepted=${String(reportAccepted)} merged=${String(merged)} got=${stage} want=${expected}`)
+      }
+      cases += 1
+    }
+  }
+  const spoof = deriveCompletedDeliveryStage({
+    accessMode: 'write',
+    gitDeliveryMode: 'local_only',
+    isolateWorktree: true,
+    latestReportId: 'r-s',
+    reportAccepted: true,
+    reportSummary: '已快进合入主工作区分支 main (9aaa36f9e1e2)',
+    hasWorktree: false,
+  })
+  if (spoof !== 'delivery_unconfirmed') throw new Error(`Invariant 12a violated: spoofed text got=${spoof}`)
+  cases += 1
+
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-inv12-')))
+  const repo = join(dir, 'repo')
+  mkdirSync(repo, { recursive: true })
+  const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { stdio: 'pipe' })
+  git('init', '-b', 'main')
+  git('config', 'user.email', 'inv@example.invalid')
+  git('config', 'user.name', 'Inv')
+  writeFileSync(join(repo, 'README.md'), 'init\n', 'utf8')
+  git('add', 'README.md')
+  git('commit', '-m', 'init')
+  const commitIn = (ws: string, f: string) => {
+    writeFileSync(join(ws, f), `${f}\n`, 'utf8')
+    execFileSync('git', ['-C', ws, 'add', f], { stdio: 'pipe' })
+    execFileSync('git', ['-C', ws, '-c', 'user.email=inv@example.invalid', '-c', 'user.name=Inv', 'commit', '-m', f], { stdio: 'pipe' })
+  }
+  const fakeAdapter: HostWorkerAdapter = {
+    adapter: 'agy-cli',
+    capabilities: { canSteerInFlight: false, canDeliverWhenIdle: true, canStopHard: true, canResume: false, canCollectMissedResult: false, supportsAttentionBridge: true, isolation: 'process_group', canEnforceReadOnly: true },
+    async startAssignment(ctx) { return { adapter: 'agy-cli', assignmentId: ctx.assignmentId, generation: ctx.generation, hostSessionId: `s-${ctx.ticketId}-g${ctx.generation}`, hostTurnId: `t-${ctx.generation}` } },
+    async deliverInput(h, batch) { return { attemptId: batch[0]?.attemptId ?? 'ack', accepted: true, ...(h.hostTurnId ? { hostTurnId: h.hostTurnId } : {}) } },
+    async requestStop() {},
+    async confirmQuiescence() { return { quiescent: true, unknown: false, reason: 'inv12' } },
+    async probeQuiescenceOnce() { return { quiescent: true, unknown: false, reason: 'inv12' } },
+  }
+  const paths = resolvePaths({ homeDir: join(dir, 'home') })
+  ensurePaths(paths)
+  const server = new CoordinatorServer({ paths, port: 0, watchdogIntervalMs: null, notificationsEnabled: false, adapters: { 'agy-cli': fakeAdapter } })
+  await server.start()
+  try {
+    const d = server.domain
+    const [p] = d.submit({ opId: 'i12-p', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'i12-c' }, message: 'p', tasks: [{ title: 'p', instructions: 'i', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }] })
+    const c = d.spawnChildTicket({ opId: 'i12-child', parentTicketId: p!.id, title: 'c', instructions: 'i', mode: 'write', isolateWorktree: true, gitDeliveryMode: 'local_only' })
+    writeFileSync(join(repo, 'DIRTY.tmp'), 'dirty\n', 'utf8')
+    await d.dispatchLaunches({ 'agy-cli': fakeAdapter })
+    const pc = d.get(p!.id)!; const ph = d.store.getWorkerHandle(pc.assignmentId!)!
+    const cc = d.get(c.id)!; const ch = d.store.getWorkerHandle(cc.assignmentId!)!
+    commitIn(ch.workspaceDir, 'c.txt')
+    const cDone = await d.complete(c.id, { assignmentId: ch.assignmentId, generation: ch.generation, requirementsVersion: 1, summary: 'c', accepted: true }, fakeAdapter)
+    if (cDone.deliveryStage !== 'committed_unmerged') throw new Error('Invariant 12b violated: child should be committed_unmerged')
+    commitIn(ph.workspaceDir, 'p.txt')
+    const pDone = await d.complete(p!.id, { assignmentId: ph.assignmentId, generation: ph.generation, requirementsVersion: 1, summary: 'p', accepted: true }, fakeAdapter)
+    if (pDone.status !== 'needs_reconcile') throw new Error(`Invariant 12b violated: parent completed with unmerged child (${pDone.status})`)
+    cases += 1
+
+    const [pt] = d.submit({ opId: 'i12-pt', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'i12-t' }, message: 'pt', tasks: [{ title: 'pt', instructions: 'i', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }] })
+    d.subscribeThread({ opId: 'i12-sub', ticketId: pt!.id, thread: 'github:pr-12' })
+    const ct = d.spawnChildTicket({ opId: 'i12-ct', parentTicketId: pt!.id, title: 'ct', instructions: 'i', mode: 'write', isolateWorktree: true, gitDeliveryMode: 'local_only' })
+    await d.dispatchLaunches({ 'agy-cli': fakeAdapter })
+    const ptc = d.get(pt!.id)!; const pth = d.store.getWorkerHandle(ptc.assignmentId!)!
+    const ctc = d.get(ct.id)!; const cth = d.store.getWorkerHandle(ctc.assignmentId!)!
+    commitIn(cth.workspaceDir, 'ct.txt')
+    await d.complete(ct.id, { assignmentId: cth.assignmentId, generation: cth.generation, requirementsVersion: 1, summary: 'ct', accepted: true }, fakeAdapter)
+    commitIn(pth.workspaceDir, 'pt.txt')
+    await d.complete(pt!.id, { assignmentId: pth.assignmentId, generation: pth.generation, requirementsVersion: 1, summary: 'pt', accepted: true }, fakeAdapter)
+    let threadBlocked = false
+    try { d.threadClosed({ opId: 'i12-close', thread: 'github:pr-12', outcome: 'merged', at: new Date().toISOString() }) } catch { threadBlocked = true }
+    if (!threadBlocked) throw new Error('Invariant 12b violated: threadClosed allowed unmerged child')
+    cases += 1
+
+    const [up, dw] = d.submit({
+      opId: 'i12-dep', workspace: repo, channel: { surface: 'agy-cli', clientSessionId: 'i12-dep-s' }, message: 'dep',
+      tasks: [
+        { key: 'u', title: 'u', instructions: 'i', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' },
+        { title: 'dw', instructions: 'i', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only', dependencies: ['u'] },
+      ],
+    })
+    await d.dispatchLaunches({ 'agy-cli': fakeAdapter })
+    const upc = d.get(up!.id)!; const uph = d.store.getWorkerHandle(upc.assignmentId!)!
+    commitIn(uph.workspaceDir, 'u.txt')
+    await d.complete(up!.id, { assignmentId: uph.assignmentId, generation: uph.generation, requirementsVersion: 1, summary: 'u', accepted: true }, fakeAdapter)
+    const tick = await d.dispatchTick({ 'agy-cli': fakeAdapter })
+    if (tick.launched.length > 0 || d.dependenciesCurrent(dw!.id)) throw new Error('Invariant 12c violated: downstream launched on unmerged upstream')
+    const post = async (method: string, params: unknown, sid?: string) => fetch(`http://127.0.0.1:${server.port}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${server.authToken}`, 'Content-Type': 'application/json', 'x-super-agent-workspace': repo, 'x-super-agent-surface': 'agy-cli', 'x-super-agent-client-session': 'i12-dep-s', ...(sid ? { 'Mcp-Session-Id': sid } : {}) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    })
+    const sid = (await post('initialize', {})).headers.get('mcp-session-id')!
+    const wr = await (await post('tools/call', { name: 'sa_wait', arguments: { ticketIds: [dw!.id], timeoutMs: 1500 } }, sid)).json() as { result?: { structuredContent?: { wokenBy?: string } } }
+    if (wr.result?.structuredContent?.wokenBy !== 'blocked') throw new Error(`Invariant 12c violated: sa_wait wokenBy=${String(wr.result?.structuredContent?.wokenBy)}`)
+    cases += 1
+
+    for (const mode of ['unconfirmed', 'unmerged', 'delivered'] as const) {
+      const mRepo = join(dir, `r-${mode}`)
+      mkdirSync(mRepo, { recursive: true })
+      execFileSync('git', ['-C', mRepo, 'init', '-b', 'main'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', mRepo, 'config', 'user.email', 'inv@example.invalid'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', mRepo, 'config', 'user.name', 'Inv'], { stdio: 'pipe' })
+      writeFileSync(join(mRepo, 'README.md'), 'init\n', 'utf8')
+      execFileSync('git', ['-C', mRepo, 'add', 'README.md'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', mRepo, 'commit', '-m', 'init'], { stdio: 'pipe' })
+      if (mode === 'unmerged') writeFileSync(join(mRepo, 'D.tmp'), 'd\n', 'utf8')
+      const mp = resolvePaths({ homeDir: join(dir, `h-${mode}`) })
+      ensurePaths(mp)
+      const md = new Domain({ dbPath: mp.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS, workspaces: new WorkspaceManager({ paths: mp }) })
+      const tids: string[] = []
+      try {
+        for (let i = 0; i < 10; i++) {
+          const [t] = md.submit({ opId: `${mode}-${i}`, workspace: mRepo, channel: { surface: 'agy-cli', clientSessionId: `ms-${mode}` }, message: 'm', tasks: [{ title: `t-${i}`, instructions: 'i', mode: 'write', role: 'worker', isolateWorktree: true, gitDeliveryMode: 'local_only' }] })
+          tids.push(t!.id)
+          await md.dispatchLaunches({ 'agy-cli': fakeAdapter })
+          const cur = md.get(t!.id)!; const h = md.store.getWorkerHandle(cur.assignmentId!)!
+          commitIn(h.workspaceDir, `f-${i}.txt`)
+          await md.complete(t!.id, { assignmentId: h.assignmentId, generation: h.generation, requirementsVersion: 1, summary: 'ok', accepted: true }, fakeAdapter)
+        }
+      } finally { md.close() }
+      if (mode === 'unconfirmed') {
+        const db = new DatabaseSync(mp.dbPath)
+        try { for (const tid of tids) db.prepare("DELETE FROM sa_aggregate WHERE kind='local_delivery' AND id=?").run(tid) } finally { db.close() }
+      }
+      const rep = generateLedgerReport({ dbPath: mp.dbPath, since: 'all' })
+      const expectStatus = mode === 'delivered' ? 'pass' : 'fail'
+      if (rep.readinessGate.status !== expectStatus) throw new Error(`Invariant 12d violated: mode=${mode} readiness=${rep.readinessGate.status} want=${expectStatus}`)
+      cases += 1
+    }
+
+    const emptyCanary = join(dir, 'empty-c12')
+    mkdirSync(emptyCanary, { recursive: true })
+    const cRes = await runCanarySuite({
+      homeDir: emptyCanary,
+      surface: 'agy-cli',
+      verifyRealExecution: true,
+      drainOutbox: async () => 0,
+      caller: { callTool: async n => n === 'sa_submit' ? { tickets: [{ id: 'T-1' }] } : n === 'sa_status' ? { tickets: [{ id: 'T-1', status: 'completed', deliveryStage: 'delivered' }] } : {} },
+    })
+    if (cRes.checks.find(x => x.id === 'outbox_drain')?.ok !== false) throw new Error('Invariant 12e violated: missing-db outbox_drain did not fail')
+    const depRepo = join(dir, 'dep-r12')
+    mkdirSync(depRepo, { recursive: true })
+    execFileSync('git', ['-C', depRepo, 'init', '-b', 'main'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', depRepo, 'config', 'user.email', 'inv@example.invalid'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', depRepo, 'config', 'user.name', 'Inv'], { stdio: 'pipe' })
+    writeFileSync(join(depRepo, 'a.txt'), 'v1\n', 'utf8')
+    execFileSync('git', ['-C', depRepo, 'add', 'a.txt'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', depRepo, 'commit', '-m', 'v1'], { stdio: 'pipe' })
+    const sha1 = execFileSync('git', ['-C', depRepo, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
+    commitIn(depRepo, 'v2.txt')
+    const sha2 = execFileSync('git', ['-C', depRepo, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim()
+    let servedSha = sha1
+    const srv = createServer((_req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, buildInfo: { gitSha: servedSha } })) })
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', () => r()))
+    try {
+      const hp = (srv.address() as { port: number }).port
+      const dr = join(dir, 'rel12'); const dp = resolvePaths({ homeDir: join(dir, 'dh12') }); const pl = join(dir, 'pl12')
+      const r1 = await deployRelease({ sourceRepoDir: depRepo, ref: sha1, releasesRoot: dr, paths: dp, plistDir: pl, loadLaunchd: false, skipChecks: true, skipInstall: true, healthPort: hp, healthTimeoutMs: 500, restartFn: async ({ gitSha }) => { if (gitSha) servedSha = gitSha } })
+      const r2 = await deployRelease({ sourceRepoDir: depRepo, ref: sha2, releasesRoot: dr, paths: dp, plistDir: pl, loadLaunchd: false, skipChecks: true, skipInstall: true, healthPort: hp, healthTimeoutMs: 500, restartFn: async ({ gitSha }) => { if (gitSha) servedSha = gitSha }, canaryFn: async () => { throw new Error('boom') } })
+      if (!r1.ok || r2.ok || !r2.rolledBack || r2.canaryOk !== false || servedSha !== sha1) {
+        throw new Error(`Invariant 12e violated: deploy rollback r1=${r1.ok} r2=${JSON.stringify({ ok: r2.ok, rolledBack: r2.rolledBack, canaryOk: r2.canaryOk, servedSha })}`)
+      }
+      cases += 1
+    } finally {
+      await new Promise<void>(r => srv.close(() => r()))
+    }
+  } finally {
+    await server.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return cases
+}
+
 const c11 = await checkDeliveryStageDraftWatchdogAndReceiptIntegrityInvariant()
-process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5, pathAndCredentialIsolation: c6, receiptHygieneAndMigrationExemption: c7, routerRotationAndControlSafety: c8, reportAdmissionReferenceAndReconcileIdempotency: c9, handbackTranscriptHealthAndWatchdogProof: c10, deliveryStageDraftWatchdogAndReceiptIntegrity: c11 } })}\n`)
+const c12 = await checkCrossModuleDeliveryReadinessAndDeployClosureInvariant()
+process.stdout.write(`${JSON.stringify({ ok: true, invariants: { submodelLock: c1, writeLeaseQuiescence: c2, approvalAndFastPath: c3, generationBoundary: c4, timeoutAndLanding: c5, pathAndCredentialIsolation: c6, receiptHygieneAndMigrationExemption: c7, routerRotationAndControlSafety: c8, reportAdmissionReferenceAndReconcileIdempotency: c9, handbackTranscriptHealthAndWatchdogProof: c10, deliveryStageDraftWatchdogAndReceiptIntegrity: c11, crossModuleDeliveryReadinessAndDeployClosure: c12 } })}\n`)
