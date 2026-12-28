@@ -1,15 +1,13 @@
 /** @author Pjh */
 import { randomUUID } from 'node:crypto'
-import { existsSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { realpathSync } from 'node:fs'
 import { basename, dirname, join, sep } from 'node:path'
-import { buildLocalDeliveryRecord, deriveCompletedDeliveryStage, describeIncompleteDeliveryReason, extractForgeResultFromEvidence, extractWorkspaceInspectionFromEvidence, type ForgeResultSnapshot, type LocalDeliveryRecord } from './delivery-truth.ts'
-import { type AllocatedWorktree, type WorktreeCleanupResult, type WorkspaceManager } from './workspace-manager.ts'
+import { deriveCompletedDeliveryStage, describeIncompleteDeliveryReason, extractForgeResultFromEvidence, extractWorkspaceInspectionFromEvidence, type ForgeResultSnapshot, type LocalDeliveryRecord } from './delivery-truth.ts'
+import { type AllocatedWorktree, type WorkspaceManager } from './workspace-manager.ts'
 import { resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
-  Engine, key, latestAssignment, runningAssignment, threadKey,
-  type Assignment, type ChannelRef, type EngineOptions, type Policy, type ThreadRef, type Ticket, type Trigger,
+  Engine, key, latestAssignment, runningAssignment, threadKey,type ChannelRef, type EngineOptions, type Policy, type ThreadRef, type Ticket, type Trigger,
 } from '../vendor/deepseek/core/index.ts'
 import { Tickets } from '../vendor/deepseek/core/tickets.ts'
 import { Replies } from '../vendor/deepseek/core/replies.ts'
@@ -20,65 +18,43 @@ import {
   executionPoolSupportsNoWorkspace,
   isNoWorkspace,
   isSameTokenUsage,
-  isSurfaceKey,
   NO_WORKSPACE_SCOPE,
   nonCachedTokenCount,
-  parseAccessMode,
-  parseAgentRole,
-  parseAmbiguousAttentionAction,
   parseAutoRouteDecisionMode,
   parseAutoRouteMode,
   parseAutoRoutePolicy,
-  parseExecutionPoolKey,
-  parseGitDeliveryMode,
   parsePoolKey,
-  resolveDefaultExecutionPool,
   resolveEffectiveExecutionPool,
   type AccessMode,
-  type AgentRole,
   type AssignmentRateLimit,
   type RateLimitContext,
   type RateLimitEvidenceProvider,
   type AssignmentStatus,
   type AssignmentView,
-  type AttentionKind,
   type AttentionRecord,
   type AutoRouteDecisionMode,
   type AutoRouteMode,
   type AutoRoutePolicy,
   type ChannelContext,
   type ChildBlockerView,
-  type ControlAction,
   type DeliveryStage,
-  type ExecutionPoolKey,
-  type GitDeliveryMode,
   type HostRoutingSettings,
   type HostWorkerAdapter,
   type InputDeliveryView,
   type LandingGateCheck,
-  type LandingGateContext,
-  type LandingGateResult,
   type LaunchContext,
   type LeaseRecord,
-  type ModelEvidenceSource,
   type OrchestratorModelProof,
-  type OutboxRecord,
   type PoolKey,
   type QuiescenceState,
   type ReadPage,
   type ReasoningEffort,
-  type ReconcileAuditMode,
   type ReconcileAuditRecord,
-  type ReconcileProbeState,
   type ResolvedOrchestratorSnapshot,
   type RetainedServiceRecord,
   type RoleModel,
   type StopState,
-  type SurfaceKey,
   type TakeoverBatchResult,
-  type TakeoverItemResult,
-  type TakeoverScope,
-  type TaskInput,
   type TicketStatus,
   type TicketSummaryView,
   type TicketView,
@@ -90,27 +66,14 @@ import {
 } from './contracts.ts'
 import { Store, type TicketIndexRow, type WorkerHandleRow } from './store.ts'
 import {
-  assertCanSpawnChild,
-  assertNoDependencyCycle,
   getParentTicketId,
   getTicketMeta,
-  isDescendantOf,
-  linkChildTicket,
   listChildTicketIds,
-  normalizePriority,
   saveTicketMeta,
-  type TicketSchedulingMeta,
 } from './subtasks.ts'
-import { getDeliveryAudit } from './delivery-audit.ts'
-import { isFeatureEnabled } from './features.ts'
-import { assertModelAndEffortConsistent, formatCompactReceiptFooter, isAgyOrchestratorModel, resolveModelAndEffort } from './model-evidence.ts'
-import { evaluateCompletionModelProof, type AssignmentModelRecord } from './model-proof.ts'
+import { assertModelAndEffortConsistent, isAgyOrchestratorModel, resolveModelAndEffort } from './model-evidence.ts'
 import type { ModelProofStatus } from './contracts.ts'
-import { fileURLToPath } from 'node:url'
 import { resolvePoolRoleModel, selectRoleModel } from './model-router.ts'
-import { readReleaseMeta } from './paths.ts'
-import { extractLatestReportDraftFromTranscript, type ExtractedReportDraft } from './adapters/agy-cli.ts'
-import { isCanarySessionOrWorkspace, reclaimCancelledTicketWorktree, reclaimMergedTicketWorktree } from './worktree-lifecycle.ts'
 import { resolveOrchestratorSnapshot } from './settings.ts'
 import {
   advanceApprovedExternalInputs as advanceApprovedExternalInputsGate,
@@ -133,7 +96,7 @@ import {
   type ReferenceReadOptions,
 } from './reference-reader.ts'
 export type { AmbiguousEventDoc }
-import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
+import { scanAndRedactSecrets } from './privacy-guard.ts'
 import {
   buildAdmissionKey,
   getActiveCooldown,
@@ -269,6 +232,27 @@ import {
   type IngestEventInput,
   type IngestEventResult,
 } from './domain/event-ingest.ts'
+import {
+  effectiveLeaseWorkspace as effectiveLeaseWorkspaceFlow,
+  explainQueueReason as explainQueueReasonFlow,
+  findRepoOccupations as findRepoOccupationsFlow,
+  resolveIsolateWorktreeMode as resolveIsolateWorktreeModeFlow,
+  runnable as runnableFlow,
+  selectRunnable as selectRunnableFlow,
+  type SchedulingContext,
+} from './domain/scheduling.ts'
+import {
+  createTickets as createTicketsFlow,
+  submit as submitFlow,
+  type SubmitContext,
+  type SubmitInput,
+} from './domain/submit.ts'
+import {
+  getSubtaskTree as getSubtaskTreeFlow,
+  spawnChildTicket as spawnChildTicketFlow,
+  type SpawnChildTicketInput,
+  type SubtasksContext,
+} from './domain/subtasks.ts'
 export { parseThreadRef }
 
 export interface AssessmentRef {
@@ -400,12 +384,6 @@ const waitingForThreads = (row: TicketIndexRow) => row.status === 'waiting' && r
 const TERMINAL_STATUSES = new Set<TicketStatus>(['cancelled', 'completed', 'failed'])
 const STOP_REQUESTED_STATUSES = new Set<TicketStatus>(['pause_requested', 'cancel_requested'])
 
-const localThread = (id: string): ThreadRef => ({ source: 'local', id })
-const topicThread = (workspace: string, topic: string): ThreadRef => ({
-  source: 'local-event',
-  id: key(workspace, topic),
-})
-
 const ticketRef = (id: string) => `ticket:${id}`
 const eventRef = (id: string) => `event:${id}`
 const reportRef = (id: string) => `report:${id}`
@@ -416,24 +394,8 @@ function rateLimitReason(limit: AssignmentRateLimit, detail: string): string {
 }
 
 const bounded = (text: string, length = 360): string => text.length > length ? `${text.slice(0, length)}…` : text
-const evidenceList = (value: unknown): unknown[] => value === undefined || value === null
-  ? []
-  : (Array.isArray(value) ? value : [value])
-
 function requiredText(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} 不能为空`)
-}
-
-function buildChannelRef(channel: ChannelContext, workspaceDir: string): ChannelRef {
-  return {
-    source: `local:${channel.surface}`,
-    thread: channel.clientSessionId,
-    address: {
-      surface: channel.surface,
-      clientSessionId: channel.clientSessionId,
-      workspace: workspaceDir,
-    },
-  }
 }
 
 function defaultPolicy(): Policy {
@@ -1512,772 +1474,24 @@ export class Domain {
     return this.projectRows(this.queryTicketRows(filter), false)
   }
 
-  submit(input: {
-    opId: string
-    workspace?: string | null
-    repoCommonDir?: string | null
-    message: string
-    tasks: readonly TaskInput[]
-    channel?: ChannelContext
-    eventRef?: string
-    threads?: readonly string[]
-  }): TicketView[] {
-    const surface = input.channel ? parsePoolKey(input.channel.surface, 'surface') : this.settings.defaultSurface
-    const workspaceDir = this.resolveSubmitWorkspace(input.workspace)
-    let repoCommonDir: string
-    if (isNoWorkspace(workspaceDir)) {
-      const defaultExecPool = resolveDefaultExecutionPool(surface)
-      const allExplicitSupported = input.tasks.length > 0 && input.tasks.every(t =>
-        t.targetPool !== undefined && executionPoolSupportsNoWorkspace(parseExecutionPoolKey(t.targetPool, 'targetPool')))
-      if (!executionPoolSupportsNoWorkspace(defaultExecPool) && !allExplicitSupported) {
-        throw new Error(`无目录会话仅支持 AGY CLI 只读执行，当前执行体系 ${defaultExecPool} 不支持无目录工单`)
-      }
-      if (
-        input.repoCommonDir !== undefined
-        && input.repoCommonDir !== null
-        && !(typeof input.repoCommonDir === 'string' && isNoWorkspace(input.repoCommonDir.trim()))
-      ) {
-        throw new Error('无目录工单禁止指定物理 repoCommonDir')
-      }
-      if (input.eventRef !== undefined) {
-        throw new Error('无目录工单不支持关联本机目录事件 eventRef')
-      }
-      repoCommonDir = NO_WORKSPACE_SCOPE
-    } else if (input.repoCommonDir !== undefined && input.repoCommonDir !== null) {
-      requiredText(input.repoCommonDir, 'repoCommonDir')
-      if (isNoWorkspace(input.repoCommonDir.trim())) {
-        throw new Error('有目录工单的 repoCommonDir 不能为 sa:no-workspace')
-      }
-      repoCommonDir = this.normalizeWorkspace(input.repoCommonDir)
-    } else {
-      repoCommonDir = this.workspaces ? this.workspaces.inspectWorkspace(workspaceDir).repoCommonDir : workspaceDir
-    }
-    const clientSessionId = input.channel?.clientSessionId?.trim() || 'default'
-    const channelRef = buildChannelRef({ surface, clientSessionId }, workspaceDir)
-
-    const ids = this.operation(input.opId, `submit:${workspaceDir}:${surface}:${clientSessionId}`, () => {
-      const eventId = input.eventRef ? input.eventRef.replace(/^event:/, '') : key('message', input.opId)
-      const event = input.eventRef ? this.getEventRecord(eventId) : undefined
-      if (input.eventRef && this.isEventRetracted(eventId)) {
-        throw new Error(`事件 ${input.eventRef} 已撤回，禁止建单`)
-      }
-      if (input.eventRef && (event?.source !== 'event' || event.workspace !== workspaceDir)) {
-        throw new Error('预查工单需要关联同目录的本机事件')
-      }
-      if (event) {
-        const disp = event.triggerId ? this.store.triggers.disposition(event.triggerId) : undefined
-        const returned = new Set(disp?.handbacks?.map(item => item.ticketId) ?? [])
-        const subscribed = Boolean(disp?.fanout.some(cid => !returned.has(cid) && !(disp.context ?? []).includes(cid)))
-        if (subscribed) throw new Error('事件已交给订阅工单')
-        if (this.isEventHandled(event.id)) {
-          throw new Error(`事件 ${input.eventRef} 已处理，禁止重复建单`)
-        }
-        const existing = this.store.listTicketIndices()
-          .filter(row => row.eventId === eventId)
-          .map(row => row.id)
-        if (existing.length) return existing
-        if (!this.markEventHandled(event.id, `foreground_submit:${surface}:${clientSessionId}`)) {
-          throw new Error(`事件 ${input.eventRef} 已处理，禁止重复建单`)
-        }
-        if (event.triggerId && returned.size > 0) {
-          const trig = this.store.triggers.get(event.triggerId)
-          if (trig) {
-            const cand = this.engine.candidate(trig.id)
-            if (cand) {
-              this.engine.decide(trig.id, { evalId: cand.evalId, kind: 'ignore', reason: '已由前台关联 eventRef 另建工单认领' })
-            } else {
-              const th = trig.threads[0] ? this.store.threads.get(threadKey(trig.threads[0])) : undefined
-              if (th?.pending.includes(trig.id)) {
-                this.store.threads.save({ ...th, pending: th.pending.filter(id => id !== trig.id) })
-              }
-            }
-          }
-        }
-      } else {
-        requiredText(input.message, '原始消息')
-        this.saveEventRecord({
-          id: eventId,
-          workspace: workspaceDir,
-          source: 'user',
-          summary: bounded(input.message),
-          text: input.message,
-          at: this.now(),
-        }, [])
-      }
-      const submitThreads = (input.threads ?? []).map(parseThreadRef)
-      return this.createTickets({
-        workspaceDir,
-        repoCommonDir,
-        eventId,
-        tasks: input.tasks,
-        origin: { kind: event ? 'precheck' : 'user' },
-        surface,
-        clientSessionId,
-        channelRef,
-        extraThreads: submitThreads,
-      })
-    }, {message:input.message, tasks:input.tasks, eventRef:input.eventRef, threads:input.threads, repoCommonDir})
-    return ids.map(id => this.view(this.requireTicket(id)))
-  }
-
-  private resolveTargetPool(
-    surface: PoolKey,
-    _role: AgentRole,
-    _accessMode: AccessMode,
-    targetPool?: PoolKey,
-    _allowExplicitCrossPool = false,
-  ): ExecutionPoolKey {
-    const defaultPool = resolveDefaultExecutionPool(surface)
-    if (!targetPool) return defaultPool
-    const requested = parseExecutionPoolKey(targetPool, 'targetPool')
-    if (requested !== defaultPool) {
-      throw new Error(`当前前台 ${surface} 仅允许使用 ${defaultPool} 后台执行池，禁止跨体系混用 ${requested}`)
-    }
-    return requested
-  }
-
-  private createTickets({
-    workspaceDir,
-    repoCommonDir,
-    eventId,
-    tasks,
-    origin,
-    surface,
-    clientSessionId,
-    channelRef,
-    extraThreads = [],
-  }: {
-    workspaceDir: string
-    repoCommonDir: string
-    eventId: string
-    tasks: readonly TaskInput[]
-    origin: { readonly kind: 'user' | 'precheck' | 'assessment' }
-      | { readonly kind: 'review'; readonly assessment: AssessmentRef }
-    surface: PoolKey
-    clientSessionId: string
-    channelRef: ChannelRef
-    extraThreads?: readonly ThreadRef[]
-  }): string[] {
-    if (!Array.isArray(tasks) || !tasks.length) throw new Error('至少需要一项工作')
-    const precheck = origin.kind === 'precheck' || origin.kind === 'review'
-    const assessment = origin.kind === 'review' ? origin.assessment : undefined
-    const human = origin.kind === 'user'
-    const firstSeq = this.store.nextTicketSeq()
-    const ids = tasks.map((_task, index) => `T-${String(firstSeq + index).padStart(2, '0')}`)
-    const aliases = new Map<string, string>()
-    const noWorkspace = isNoWorkspace(workspaceDir)
-    const parsedTasks = tasks.map((task, index) => {
-      requiredText(task.instructions, '工单要求')
-      const normalizedTitle = normalizeWorkTitle(task.title, task.instructions)
-      requiredText(normalizedTitle, '工单标题')
-      const accessMode = parseAccessMode(task.mode)
-      const requestedRole = parseAgentRole(task.role)
-      const role: AgentRole = precheck ? 'reviewer' : requestedRole
-      if ((precheck || role === 'reviewer' || role === 'router' || role === 'watchdog') && accessMode !== 'live_read') {
-        throw new Error('只读角色仅允许创建 live_read 工单')
-      }
-      const poolKey = this.resolveTargetPool(surface, role, accessMode, task.targetPool, origin.kind === 'user')
-      let gitDeliveryMode: GitDeliveryMode
-      let isolateWorktree: boolean
-      let isolateWorktreeMode: 'auto' | 'always' | 'never'
-      if (noWorkspace) {
-        if (!executionPoolSupportsNoWorkspace(poolKey)) {
-          throw new Error(`执行池 ${poolKey} 不支持无目录会话（仅支持 agy-cli）`)
-        }
-        if (accessMode !== 'live_read') {
-          throw new Error('无目录工单仅支持 live_read 访问模式')
-        }
-        if (task.isolateWorktree === true) {
-          throw new Error('无目录工单不支持 isolateWorktree')
-        }
-        gitDeliveryMode = task.gitDeliveryMode === undefined
-          ? 'local_only'
-          : parseGitDeliveryMode(task.gitDeliveryMode)
-        if (gitDeliveryMode !== 'local_only') {
-          throw new Error('无目录工单仅支持 local_only 交付模式')
-        }
-        isolateWorktree = false
-        isolateWorktreeMode = 'never'
-      } else {
-        gitDeliveryMode = task.gitDeliveryMode === undefined ? 'local_only' : parseGitDeliveryMode(task.gitDeliveryMode)
-        if (gitDeliveryMode !== 'local_only' && accessMode !== 'write') throw new Error('远端交付需要 write 权限')
-        if (accessMode === 'write' && task.isolateWorktree === false && this.isSelfCoordinatorRepo(workspaceDir)) {
-          throw new Error('禁止对 Super Agent 自身仓库设置 isolateWorktree: false，写工单必须在隔离 worktree 中执行')
-        }
-        const isGitWorkspace = Boolean(this.workspaces?.inspectWorkspace(workspaceDir).isGitRepo)
-        if (accessMode === 'write' && isGitWorkspace) {
-          isolateWorktreeMode = 'always'
-          isolateWorktree = true
-        } else {
-          isolateWorktreeMode = task.isolateWorktree === true ? 'always' : task.isolateWorktree === false ? 'never' : 'auto'
-          isolateWorktree = task.isolateWorktree === true
-        }
-      }
-      if (task.key !== undefined) {
-        requiredText(task.key, '批内工单标识')
-        if (/^T-\d+$/i.test(task.key) || aliases.has(task.key)) throw new Error(`不可用的批内工单标识 ${task.key}`)
-        aliases.set(task.key, ids[index]!)
-      }
-      const deps = task.dependencies
-      if (deps !== undefined && (!Array.isArray(deps) || deps.some((depId: unknown) => typeof depId !== 'string'))) {
-        throw new Error('工单依赖应为工单标识数组')
-      }
-      const rawDependencies: string[] = deps ? [...deps] : []
-      return {
-        normalizedTitle,
-        task,
-        accessMode,
-        role,
-        poolKey,
-        gitDeliveryMode,
-        isolateWorktree,
-        isolateWorktreeMode,
-        rawDependencies,
-      }
-    })
-
-    const dependencies: string[][] = parsedTasks.map(({ rawDependencies }) => [...new Set(rawDependencies.map((dependency: string) => {
-      const depId = aliases.get(dependency) ?? dependency.toUpperCase()
-      if (ids.includes(depId)) return depId
-      const existing = this.requireTicket(depId)
-      if (noWorkspace !== isNoWorkspace(existing.workspaceDir)) {
-        throw new Error(`禁止跨无目录会话与物理工作区建立工单依赖 (${depId})`)
-      }
-      if (!noWorkspace && existing.repoCommonDir !== repoCommonDir && existing.workspaceDir !== workspaceDir) {
-        throw new Error(`依赖 ${depId} 属于其他仓库工作区`)
-      }
-      return depId
-    }))])
-
-    const incoming = new Map(ids.map((id, index) => [id, dependencies[index]!]))
-    const visited = new Set<string>()
-    const visiting = new Set<string>()
-    const visit = (id: string) => {
-      if (visiting.has(id)) throw new Error(`工单依赖形成循环 ${id}`)
-      if (visited.has(id) || !incoming.has(id)) return
-      visiting.add(id)
-      for (const dependency of incoming.get(id)!) visit(dependency)
-      visiting.delete(id)
-      visited.add(id)
-    }
-    for (const id of ids) visit(id)
-
-    const event = this.getEventRecord(eventId)
-    for (const [index, entry] of parsedTasks.entries()) {
-      const id = ids[index]!
-      const thread = localThread(id)
-      const taskThreads = (entry.task.threads ?? []).map(parseThreadRef)
-      const allThreads = [thread, ...extraThreads, ...taskThreads].filter((ref, pos, arr) =>
-        arr.findIndex(item => item.source === ref.source && item.id === ref.id) === pos,
-      )
-      const text = entry.task.instructions === event?.text ? '' : entry.task.instructions
-      const trigger = this.makeTrigger({
-        id: key('split', eventId, id),
-        threads: allThreads,
-        text,
-        eventId,
-        human,
-        channel: channelRef,
-      })
-      const existingThreads = this.store.getDoc<string[]>('event_threads', eventId) ?? []
-      const updatedThreads = [...existingThreads]
-      for (const ref of allThreads) {
-        const tk = threadKey(ref)
-        if (!updatedThreads.includes(tk)) updatedThreads.push(tk)
-      }
-      if (updatedThreads.length !== existingThreads.length) {
-        this.store.saveDoc('event_threads', eventId, updatedThreads)
-      }
-      if (assessment) this.store.triggers.save(trigger)
-      else this.engine.receive(trigger)
-      const decision = this.engine.decide(assessment?.triggerId ?? trigger.id, {
-        ...(assessment ? {evalId: assessment.evalId} : {}),
-        kind: 'accept',
-        title: entry.normalizedTitle,
-        scope: entry.accessMode,
-        reason: human ? '用户明确派工' : precheck ? '本机事件预查' : '后台事件评估',
-        ...(!human ? { rules: ['local-precheck'] } : {}),
-      })
-      if (!decision.ticketId) throw new Error(`Engine 未创建工单 ${id}`)
-      if (assessment) this.engine.attach(decision.ticketId, trigger.id)
-      const at = this.now()
-      this.store.insertTicketIndex({
-        seq: firstSeq + index,
-        id,
-        coreId: decision.ticketId,
-        surface,
-        poolKey: entry.poolKey,
-        clientSessionId,
-        repoCommonDir,
-        workspaceDir,
-        isolateWorktree: entry.isolateWorktree,
-        title: entry.normalizedTitle,
-        role: entry.role,
-        accessMode: entry.accessMode,
-        gitDeliveryMode: entry.gitDeliveryMode,
-        status: 'queued',
-        requirementsVersion: 1,
-        activeAssignmentId: null,
-        activeGeneration: 0,
-        launchAttemptId: null,
-        gateRetries: 0,
-        dependencies: dependencies[index]!,
-        stopTarget: null,
-        waitReason: null,
-        summary: null,
-        latestReportId: null,
-        eventId,
-        threadKey: threadKey(thread),
-        checkpointAt: null,
-        createdAt: at,
-        updatedAt: at,
-      })
-      const specifiedModel = entry.task.model?.trim() || null
-      const specifiedProvider = entry.task.provider?.trim() || null
-      const specifiedReasoningEffort = entry.task.reasoningEffort ?? null
-      assertModelAndEffortConsistent(specifiedModel, specifiedReasoningEffort)
-      const entryRoles = this.settings.pools[entry.poolKey].roles
-      const entryPoolBase = entry.role === 'router' ? entryRoles.router
-        : entry.role === 'reviewer' ? (entryRoles.reviewer ?? entryRoles.worker)
-        : entry.role === 'watchdog' ? entryRoles.watchdog
-        : entryRoles.worker
-      resolveModelAndEffort({
-        explicitModel: specifiedModel,
-        explicitEffort: specifiedReasoningEffort,
-        fallbackModel: entryPoolBase.model,
-        fallbackEffort: entryPoolBase.reasoningEffort,
-      })
-      const modelLocked = entry.task.modelLocked ?? Boolean(specifiedModel)
-      const account = entry.task.account?.trim() || this.settings.pools[entry.poolKey].account?.trim() || null
-      assertNoDependencyCycle(this.store, id, dependencies[index]!)
-      saveTicketMeta(this.store, id, {
-        originSurface: surface,
-        ...(entry.task.priority !== undefined ? { priority: entry.task.priority } : {}),
-        ...(entry.task.budgetTokens !== undefined ? { budgetTokens: entry.task.budgetTokens } : {}),
-        ...(entry.task.maxDurationMs !== undefined ? { maxDurationMs: entry.task.maxDurationMs } : {}),
-        ...(entry.task.maxSteps !== undefined ? { maxSteps: entry.task.maxSteps } : {}),
-        ...(entry.task.complexity !== undefined ? { complexity: entry.task.complexity } : {}),
-        ...(specifiedModel !== null ? { specifiedModel } : {}),
-        ...(specifiedProvider !== null ? { specifiedProvider } : {}),
-        ...(specifiedReasoningEffort !== null ? { specifiedReasoningEffort } : {}),
-        ...(modelLocked ? { modelLocked: true } : {}),
-        ...(account !== null ? { account } : {}),
-        ...(entry.task.allowSubagents === true ? { allowSubagents: true } : {}),
-        isolateWorktreeMode: entry.isolateWorktreeMode,
-        ...(entry.task.targetPool !== undefined ? { explicitPool: parseExecutionPoolKey(entry.task.targetPool, 'targetPool') } : {}),
-      })
-      this.appendRequirement(id, { version: 1, triggerId: trigger.id, mode: entry.accessMode })
-    }
-    return ids
-  }
-
-  private countPoolSlots(poolKey: PoolKey, rows: readonly TicketIndexRow[]): number {
-    const execPool = resolveEffectiveExecutionPool(poolKey)
-    return rows.filter(row => resolveEffectiveExecutionPool(row.poolKey) === execPool && this.ticketHoldsSlot(row)).length
-  }
-
-  private countExclusiveExec(rows: readonly TicketIndexRow[]): number {
-    return rows.filter(row =>
-      (row.status === 'verifying' && !this.waitingForChildren(row))
-      || (this.ticketHoldsSlot(row) && row.accessMode === 'exclusive_exec'),
-    ).length
-  }
-
-  private resolveIsolateWorktreeMode(
-    row: TicketIndexRow,
-    meta: TicketSchedulingMeta = getTicketMeta(this.store, row.id),
-  ): 'auto' | 'always' | 'never' {
-    if (meta.isolateWorktreeMode === 'auto' || meta.isolateWorktreeMode === 'always' || meta.isolateWorktreeMode === 'never') {
-      return meta.isolateWorktreeMode
-    }
-    return row.isolateWorktree ? 'always' : 'auto'
-  }
-
-  private ticketTransitivelyDependsOn(candidateId: string, targetId: string): boolean {
-    if (candidateId === targetId) return false
-    const visited = new Set<string>()
-    const stack = [candidateId]
-    while (stack.length > 0) {
-      const currentId = stack.pop()!
-      if (visited.has(currentId)) continue
-      visited.add(currentId)
-      const current = this.store.getTicketIndex(currentId)
-      if (!current) continue
-      for (const depId of current.dependencies) {
-        if (depId === targetId) return true
-        if (!visited.has(depId)) stack.push(depId)
-      }
-    }
-    return false
-  }
-
-  private findRepoOccupations(row: TicketIndexRow): { workspaceDir: string; repoCommonDir: string; accessMode: AccessMode }[] {
-    if (!this.workspaces || isNoWorkspace(row.workspaceDir)) return []
-    const inspection = this.workspaces.inspectWorkspace(row.workspaceDir)
-    if (!inspection.isGitRepo) return []
-    const matchesRepo = (otherWorkspaceDir: string, otherRepoCommonDir: string): boolean => {
-      if (isNoWorkspace(otherWorkspaceDir)) return false
-      if (otherRepoCommonDir === row.repoCommonDir || otherRepoCommonDir === inspection.repoCommonDir) return true
-      if (this.isSameOrSubpath(otherWorkspaceDir, row.workspaceDir)) return true
-      if (inspection.topLevelDir && (otherWorkspaceDir === inspection.topLevelDir || otherWorkspaceDir.startsWith(inspection.topLevelDir + sep))) {
-        return true
-      }
-      return false
-    }
-    const occupations: { workspaceDir: string; repoCommonDir: string; accessMode: AccessMode }[] = []
-    const activeStatuses = new Set<TicketStatus>([
-      'queued',
-      'launching',
-      'running',
-      'waiting',
-      'verifying',
-      'pause_requested',
-      'cancel_requested',
-      'needs_reconcile',
-    ])
-    for (const other of this.store.listTicketIndices()) {
-      if (other.id === row.id) continue
-      if (!activeStatuses.has(other.status)) continue
-      if (this.ticketTransitivelyDependsOn(other.id, row.id)) continue
-      if (matchesRepo(other.workspaceDir, other.repoCommonDir)) {
-        occupations.push({ workspaceDir: other.workspaceDir, repoCommonDir: other.repoCommonDir, accessMode: other.accessMode })
-      }
-    }
-    for (const lease of this.store.listLeases()) {
-      if (lease.ticketId === row.id) continue
-      const owner = this.store.getTicketIndex(lease.ticketId)
-      if (owner && this.ticketTransitivelyDependsOn(owner.id, row.id)) continue
-      if (matchesRepo(lease.workspaceDir, lease.repoCommonDir)) {
-        occupations.push({ workspaceDir: lease.workspaceDir, repoCommonDir: lease.repoCommonDir, accessMode: lease.mode })
-      }
-    }
-    return occupations
-  }
-
-  private isSelfCoordinatorRepo(workspaceDir: string): boolean {
-    if (!this.workspaces || isNoWorkspace(workspaceDir)) return false
-    const target = this.workspaces.inspectWorkspace(workspaceDir)
-    if (!target.isGitRepo) return false
-    const meta = readReleaseMeta()
-    const candidates = [
-      ...this.selfRepoDirs,
-      ...(process.env.SUPER_AGENT_SOURCE_REPO?.trim() ? [process.env.SUPER_AGENT_SOURCE_REPO.trim()] : []),
-      ...(meta?.sourceRepoDir ? [meta.sourceRepoDir] : []),
-      resolve(dirname(fileURLToPath(import.meta.url)), '..'),
-    ]
-    for (const candidate of candidates) {
-      const info = this.workspaces.inspectWorkspace(candidate)
-      if (info.isGitRepo && info.repoCommonDir === target.repoCommonDir) return true
-    }
-    return false
-  }
-
-  private shouldUseIsolatedWorktree(row: TicketIndexRow): boolean {
-    if (isNoWorkspace(row.workspaceDir) || row.accessMode !== 'write' || !this.workspaces) return false
-    if (this.store.getDoc<AllocatedWorktree>('worktree', row.id)) return true
-    if (this.workspaces.inspectWorkspace(row.workspaceDir).isGitRepo) return true
-    const mode = this.resolveIsolateWorktreeMode(row)
-    if (mode === 'always') return true
-    if (mode === 'never') return false
-    return this.findRepoOccupations(row).length > 0
-  }
-
-  private effectiveLeaseWorkspace(row: TicketIndexRow): string {
-    if (this.shouldUseIsolatedWorktree(row)) {
-      const existing = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
-      if (existing) return existing.worktreePath
-      return `sa:worktree-pending:${row.id}`
-    }
-    return row.workspaceDir
-  }
-
-  private canAcquireLease(
-    candidate: TicketIndexRow,
-    currentLeases: readonly LeaseRecord[],
-    pendingExclusiveQueue: readonly TicketIndexRow[],
-    reservedWorkspaces: ReadonlyMap<string, Set<AccessMode>>,
-  ): boolean {
-    if (isNoWorkspace(candidate.workspaceDir)) return true
-    const base = this.effectiveLeaseWorkspace(candidate)
-    const pathsOverlap = (a: string, b: string) => (
-      a === b || a.startsWith(b === '/' ? '/' : b + '/') || b.startsWith(a === '/' ? '/' : a + '/')
-    )
-    const overlaps = (dir: string) => pathsOverlap(base, dir)
-    const previous = currentLeases.find(lease => lease.ticketId === candidate.id)
-    if (previous && this.store.getWorkerHandle(previous.assignmentId)?.status !== 'failed') return false
-
-    for (const parentRow of this.store.listTicketIndices({ status: 'verifying' })) {
-      if (parentRow.id === candidate.id) continue
-      const join = this.store.getDoc<{ workspaceDir?: string; workspaceProtected?: boolean }>('parent_join', parentRow.id)
-      if (join?.workspaceProtected && join.workspaceDir && overlaps(join.workspaceDir) && !isDescendantOf(this.store, candidate.id, parentRow.id)) {
-        return false
-      }
-    }
-    const activeOnWorkspace = currentLeases.filter(lease => overlaps(lease.workspaceDir) && lease.ticketId !== candidate.id)
-    const batchModes = new Set<AccessMode>()
-    for (const [dir, modes] of reservedWorkspaces) if (overlaps(dir)) for (const mode of modes) batchModes.add(mode)
-    const hasWriteOrExclusive = activeOnWorkspace.some(lease => lease.mode !== 'live_read')
-      || (batchModes?.has('write') ?? false)
-      || (batchModes?.has('exclusive_exec') ?? false)
-
-    if (candidate.accessMode === 'live_read') {
-      if (hasWriteOrExclusive) return false
-      const olderWriterWaiting = pendingExclusiveQueue.some(other => {
-        if (other.seq >= candidate.seq) return false
-        const otherDir = this.effectiveLeaseWorkspace(other)
-        return overlaps(otherDir)
-      })
-      return !olderWriterWaiting
-    }
-    const anyLeaseActive = activeOnWorkspace.length > 0 || (batchModes !== undefined && batchModes.size > 0)
-    return !anyLeaseActive
-  }
-
-  private selectRunnable(): TicketIndexRow[] {
-    const allRows = this.store.listTicketIndices()
-    const currentLeases = this.store.listLeases()
-    const nowMs = this.clockMs()
-
-    const poolFree: Record<ExecutionPoolKey, number> = {
-      'agy-cli': this.settings.pools['agy-cli'].maxWorkers - this.countPoolSlots('agy-cli', allRows),
-      'codex-cli': this.settings.pools['codex-cli'].maxWorkers - this.countPoolSlots('codex-cli', allRows),
-    }
-    let exclusiveExecFree = this.settings.guardrails.maxExclusiveExec - this.countExclusiveExec(allRows)
-
-    const queued = allRows.filter(row => row.status === 'queued')
-    const unblocked = queued.filter(row => !this.blockedReason(row) && !this.isRateLimited(row)
-      && nowMs >= (this.manualPoolBackoff.get(resolveEffectiveExecutionPool(row.poolKey)) ?? 0))
-    const metas = new Map(unblocked.map(row => [row.id, getTicketMeta(this.store, row.id)]))
-    const runnableUnblocked = unblocked.sort((a, b) => {
-      const metaA = metas.get(a.id)
-      const metaB = metas.get(b.id)
-      const humanDiff = (metaB?.humanPriority ?? 0) - (metaA?.humanPriority ?? 0)
-      if (humanDiff !== 0) return humanDiff
-      const ageA = Math.max(0, (nowMs - Date.parse(a.createdAt)) / 60_000)
-      const ageB = Math.max(0, (nowMs - Date.parse(b.createdAt)) / 60_000)
-      const scoreA = (metaA?.priority ?? 0) + ageA
-      const scoreB = (metaB?.priority ?? 0) + ageB
-      if (scoreB !== scoreA) return scoreB - scoreA
-      return a.seq - b.seq
-    })
-    const pendingExclusiveQueue = runnableUnblocked.filter(row => row.accessMode !== 'live_read')
-
-    const waitingParentRows = this.store.listTicketIndices({ status: 'verifying' })
-      .filter(parentRow => {
-        if (!parentRow.activeAssignmentId) return false
-        const join = this.store.getDoc<{ assignmentId: string; generation: number }>('parent_join', parentRow.id)
-        return Boolean(join && join.assignmentId === parentRow.activeAssignmentId && join.generation === parentRow.activeGeneration)
-      })
-    const unblocksWaitingParent = (candidate: TicketIndexRow) =>
-      waitingParentRows.some(parentRow => isDescendantOf(this.store, candidate.id, parentRow.id))
-    const reservedWorkspaces = new Map<string, Set<AccessMode>>()
-    const selected: TicketIndexRow[] = []
-    const hasAdmissibleWriter = (poolKey: ExecutionPoolKey) => runnableUnblocked.some(other =>
-      resolveEffectiveExecutionPool(other.poolKey) === poolKey && other.accessMode !== 'live_read' && !selected.includes(other)
-        && this.canAcquireLease(other, currentLeases, pendingExclusiveQueue, reservedWorkspaces))
-
-    for (const candidate of runnableUnblocked) {
-      const execPool = resolveEffectiveExecutionPool(candidate.poolKey)
-      if (poolFree[execPool] <= 0) continue
-      if (candidate.accessMode === 'live_read' && poolFree[execPool] <= 1
-        && !unblocksWaitingParent(candidate) && hasAdmissibleWriter(execPool)) continue
-      if (candidate.accessMode === 'exclusive_exec' && exclusiveExecFree <= 0) continue
-      if (!this.canAcquireLease(candidate, currentLeases, pendingExclusiveQueue, reservedWorkspaces)) continue
-
-      selected.push(candidate)
-      poolFree[execPool]--
-      if (candidate.accessMode === 'exclusive_exec') exclusiveExecFree--
-      if (!isNoWorkspace(candidate.workspaceDir)) {
-        const leaseKey = this.effectiveLeaseWorkspace(candidate)
-        const modes = reservedWorkspaces.get(leaseKey) ?? new Set<AccessMode>()
-        modes.add(candidate.accessMode)
-        reservedWorkspaces.set(leaseKey, modes)
-      }
-    }
-    return selected
+  submit(input: SubmitInput): TicketView[] {
+    return submitFlow(this.submitCtx(), input)
   }
 
   runnable(): TicketView[] {
-    return this.selectRunnable().map(row => this.view(row))
+    return runnableFlow(this.schedulingCtx())
   }
 
   explainQueueReason(row: TicketIndexRow): string | null {
-    if (row.status !== 'queued') return null
-    const blocked = this.blockedReason(row)
-    if (blocked) return blocked
-    const nowMs = this.clockMs()
-    const execPool = resolveEffectiveExecutionPool(row.poolKey)
-    const req = this.modelRequest(row)
-    const admission = selectModelForDispatch(this.store, {
-      ticketId: row.id,
-      adapter: this.settings.pools[execPool].adapter,
-      account: this.ticketAccount(row),
-      roleModel: req.baseModel,
-      locked: req.locked,
-      nowMs,
-      commit: false,
-    })
-    if (!admission.admitted) return admission.reason
-    const limit = this.rateLimit(row)
-    if (limit?.kind === 'backoff' && nowMs < limit.retryAtMs) {
-      return `429 ${limit.reason}`
-    }
-    const backoffUntil = this.manualPoolBackoff.get(execPool) ?? 0
-    if (nowMs < backoffUntil) {
-      return `执行池 ${execPool} 限流退避中（429），等待至 ${new Date(backoffUntil).toISOString()}`
-    }
-    const allRows = this.store.listTicketIndices()
-    const poolLimit = this.settings.pools[execPool].maxWorkers
-    if (this.countPoolSlots(execPool, allRows) >= poolLimit) {
-      return `执行池 ${execPool} 并发已满 (${poolLimit}/${poolLimit})`
-    }
-    if (row.accessMode === 'exclusive_exec' && this.countExclusiveExec(allRows) >= this.settings.guardrails.maxExclusiveExec) {
-      return `全机 exclusive_exec 护栏已满 (${this.settings.guardrails.maxExclusiveExec})`
-    }
-    const currentLeases = this.store.listLeases()
-    const runnableUnblocked = allRows.filter(r => r.status === 'queued' && !this.blockedReason(r) && !this.isRateLimited(r))
-    const pendingExclusiveQueue = runnableUnblocked.filter(r => r.accessMode !== 'live_read')
-    if (!this.canAcquireLease(row, currentLeases, pendingExclusiveQueue, new Map())) {
-      return '等待目录或父子目录租约占用释放'
-    }
-    return '就绪待派发'
+    return explainQueueReasonFlow(this.schedulingCtx(), row)
   }
 
-  spawnChildTicket(input: {
-    opId: string
-    parentTicketId: string
-    title: string
-    instructions: string
-    mode?: AccessMode | 'read'
-    role?: AgentRole | 'analysis'
-    workspace?: string
-    gitDeliveryMode?: GitDeliveryMode
-    isolateWorktree?: boolean
-    priority?: number
-    budgetTokens?: number
-    complexity?: 'simple' | 'standard' | 'complex'
-    model?: string | null
-    reasoningEffort?: ReasoningEffort
-    modelLocked?: boolean
-    dependencies?: readonly string[]
-    targetPool?: ExecutionPoolKey
-    threads?: readonly string[]
-  }): TicketView {
-    requiredText(input.opId, '操作编号')
-    requiredText(input.parentTicketId, '父工单编号')
-    requiredText(input.instructions, '子工单要求')
-    const normalizedTitle = normalizeWorkTitle(input.title, input.instructions)
-    requiredText(normalizedTitle, '子工单标题')
-    const parentRow = this.requireTicket(input.parentTicketId)
-    if (this.isMigrationFrozen(parentRow.id)) {
-      throw new Error(`工单 ${parentRow.id} 正在执行体系迁移中，冻结期间禁止旧代派生子工单`)
-    }
-    const parentMeta = getTicketMeta(this.store, parentRow.id)
-    const accessMode: AccessMode = parseAccessMode(input.mode ?? parentRow.accessMode)
-    const role: AgentRole = parseAgentRole(input.role ?? (accessMode === 'live_read' ? 'reviewer' : 'worker'))
-    const gitDeliveryMode: GitDeliveryMode = input.gitDeliveryMode !== undefined
-      ? parseGitDeliveryMode(input.gitDeliveryMode)
-      : (accessMode === 'write' ? parentRow.gitDeliveryMode : 'local_only')
-    const workspace = input.workspace ? this.normalizeWorkspace(input.workspace) : parentRow.workspaceDir
-    const priority = input.priority !== undefined ? normalizePriority(input.priority) : parentMeta.priority
-    const budgetTokens = input.budgetTokens !== undefined ? Math.trunc(input.budgetTokens) : parentMeta.budgetTokens
-    const clearingParentModel = input.model !== undefined && !(input.model?.trim() ?? '')
-    const resolvedChild = resolveModelAndEffort({
-      explicitModel: input.model !== undefined ? (input.model?.trim() || null) : null,
-      explicitEffort: input.reasoningEffort ?? null,
-      fallbackModel: clearingParentModel ? null : (parentMeta.specifiedModel ?? null),
-      fallbackEffort: clearingParentModel ? null : (parentMeta.specifiedReasoningEffort ?? null),
-    })
-    const inheritedModel = resolvedChild.model
-    const inheritedProvider = parentMeta.specifiedProvider ?? undefined
-    const inheritedEffort = resolvedChild.reasoningEffort
-    const inheritedLocked = input.modelLocked ?? parentMeta.modelLocked ?? false
-    const inheritedAccount = parentMeta.account ?? undefined
-    const dependencies = (input.dependencies ?? []).map(d => d.trim()).filter(Boolean)
-    const childId = this.operation(input.opId, `spawn-child:${parentRow.id}`, () => {
-      const freshParent = this.requireTicket(parentRow.id)
-      this.assertNotAssessment(freshParent.id)
-      if (this.isMigrationFrozen(freshParent.id)) {
-        throw new Error(`工单 ${freshParent.id} 正在执行体系迁移中，冻结期间禁止旧代派生子工单`)
-      }
-      if (waitingForThreads(freshParent)) {
-        throw new Error(`父工单 ${freshParent.id} 正在等待工作 Thread 关闭，不允许派生子工单`)
-      }
-      assertCanSpawnChild(
-        freshParent,
-        { workspace, accessMode, gitDeliveryMode, budgetTokens },
-        parentMeta,
-      )
-      for (const depId of dependencies) this.requireTicket(depId)
-      const eventId = key('subtask-event', freshParent.id, input.opId)
-      this.saveEventRecord({
-        id: eventId,
-        workspace,
-        source: 'user',
-        summary: bounded(input.instructions),
-        text: input.instructions,
-        at: this.now(),
-      }, [])
-      const parentPool = resolveEffectiveExecutionPool(freshParent.poolKey)
-      if (input.targetPool !== undefined && input.targetPool !== parentPool) {
-        throw new Error(`子工单禁止跨体系混用执行池（父工单为 ${parentPool}，请求为 ${input.targetPool}）`)
-      }
-      const effectiveTargetPool = input.targetPool ?? parentPool
-      const parentIsolateMode = this.resolveIsolateWorktreeMode(freshParent, parentMeta)
-      const isolateOpt = input.isolateWorktree !== undefined
-        ? input.isolateWorktree
-        : (parentIsolateMode === 'always' ? true : parentIsolateMode === 'never' ? false : undefined)
-      const [id] = this.createTickets({
-        surface: freshParent.surface,
-        clientSessionId: freshParent.clientSessionId,
-        workspaceDir: workspace,
-        repoCommonDir: freshParent.repoCommonDir,
-        channelRef: buildChannelRef({ surface: freshParent.surface, clientSessionId: freshParent.clientSessionId }, workspace),
-        eventId,
-        origin: { kind: 'user' },
-        tasks: [{
-          title: normalizedTitle,
-          instructions: input.instructions,
-          mode: accessMode,
-          role,
-          targetPool: effectiveTargetPool,
-          gitDeliveryMode,
-          ...(isolateOpt !== undefined ? { isolateWorktree: isolateOpt } : {}),
-          priority,
-          ...(dependencies.length > 0 ? { dependencies } : {}),
-          ...(budgetTokens !== null && budgetTokens !== undefined ? { budgetTokens } : {}),
-          ...(input.complexity ? { complexity: input.complexity } : {}),
-          ...(inheritedModel !== null ? { model: inheritedModel } : {}),
-          ...(inheritedProvider ? { provider: inheritedProvider } : {}),
-          ...(inheritedEffort !== undefined ? { reasoningEffort: inheritedEffort } : {}),
-          ...(inheritedLocked ? { modelLocked: true } : {}),
-          ...(inheritedAccount ? { account: inheritedAccount } : {}),
-          ...(parentMeta.allowSubagents === true ? { allowSubagents: true } : {}),
-          ...(input.threads ? { threads: input.threads } : {}),
-        }],
-      })
-      assertNoDependencyCycle(this.store, id!, dependencies, freshParent.id)
-      if (input.targetPool === undefined) {
-        saveTicketMeta(this.store, id!, { explicitPool: null })
-      }
-      linkChildTicket(this.store, freshParent.id, id!)
-      return id!
-    }, { parentId: parentRow.id, title: input.title, instructions: input.instructions, accessMode, workspace, gitDeliveryMode })
-    return this.view(this.requireTicket(childId))
+  spawnChildTicket(input: SpawnChildTicketInput): TicketView {
+    return spawnChildTicketFlow(this.subtasksCtx(), input)
   }
 
   getSubtaskTree(parentId: string) {
-    const parent = this.view(this.requireTicket(parentId))
-    const children = listChildTicketIds(this.store, parent.id)
-      .map(id => this.store.getTicketIndex(id))
-      .filter((row): row is TicketIndexRow => row !== undefined)
-      .map(row => this.view(row))
-    const activeCount = children.filter(c => !TERMINAL_STATUSES.has(c.status)).length
-    const failed = children.filter(c => c.status === 'failed').map(c => ({ id: c.id, reason: c.waitReason ?? c.summary ?? '失败' }))
-    const childBlockers = this.evaluateChildBlockers(parent.id).blockers
-    const reports = children.flatMap(c => c.refs.report ? [{ id: c.id, reportRef: c.refs.report, summary: c.summary }] : [])
-    const tokenUsage = aggregateTokenUsage([parent.tokenUsage, ...children.map(c => c.tokenUsage)])
-    return { parent, children, activeCount, failed, childBlockers, reports, tokenUsage }
+    return getSubtaskTreeFlow(this.subtasksCtx(), parentId)
   }
 
   private modelRequest(row: TicketIndexRow) {
@@ -2406,7 +1620,7 @@ export class Domain {
   beginLaunch(ticketId: string): DispatchHandle | null {
     return this.store.atomic(() => {
       const row = this.requireTicket(ticketId)
-      if (!this.selectRunnable().some(candidate => candidate.id === row.id)) return null
+      if (!selectRunnableFlow(this.schedulingCtx()).some(candidate => candidate.id === row.id)) return null
       const execPool = resolveEffectiveExecutionPool(row.poolKey)
       const limit = this.rateLimit(row)
       const adapterName = this.settings.pools[execPool].adapter
@@ -2507,7 +1721,7 @@ export class Domain {
       const at = this.now()
       if (!isNoWorkspace(row.workspaceDir)) {
         this.store.acquireLease({
-          workspaceDir: this.effectiveLeaseWorkspace(row),
+          workspaceDir: effectiveLeaseWorkspaceFlow(this.schedulingCtx(), row),
           ticketId: row.id,
           repoCommonDir: row.repoCommonDir,
           assignmentId: assignment.id,
@@ -3335,14 +2549,14 @@ export class Domain {
       requireTicket: id => this.requireTicket(id),
       activeHandle: row => this.activeHandle(row),
       ticketAccount: row => this.ticketAccount(row),
-      resolveIsolateWorktreeMode: row => this.resolveIsolateWorktreeMode(row),
-      findRepoOccupations: row => this.findRepoOccupations(row),
+      resolveIsolateWorktreeMode: row => resolveIsolateWorktreeModeFlow(this.schedulingCtx(), row),
+      findRepoOccupations: row => findRepoOccupationsFlow(this.schedulingCtx(), row),
       isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b),
       evaluateChildBlockers: id => this.evaluateChildBlockers(id),
       isRateLimited: row => this.isRateLimited(row),
       rateLimit: row => this.rateLimit(row),
       recordRateLimit: (t, a, g) => this.recordRateLimit(t, a, g),
-      selectRunnable: () => this.selectRunnable(),
+      selectRunnable: () => selectRunnableFlow(this.schedulingCtx()),
       isMigrationFrozen: id => this.isMigrationFrozen(id),
       beginLaunch: id => this.beginLaunch(id),
       recordWorkerHandle: (h, c) => this.recordWorkerHandle(h, c),
@@ -3384,7 +2598,7 @@ export class Domain {
       saveStoredInputDeliveries: (id, recs) => this.saveStoredInputDeliveries(id, recs),
       isMigrationFrozen: id => this.isMigrationFrozen(id),
       assertNotAssessment: id => this.assertNotAssessment(id),
-      createTickets: input => this.createTickets(input),
+      createTickets: input => createTicketsFlow(this.submitCtx(), input),
     }
   }
 
@@ -3403,7 +2617,7 @@ export class Domain {
       invalidateAmbiguousEvent: (eid, reason, nextStatus) => this.invalidateAmbiguousEvent(eid, reason, nextStatus),
       getEventRecord: id => this.getEventRecord(id),
       saveEventRecord: (e, threads) => this.saveEventRecord(e, threads),
-      createTickets: input => this.createTickets(input),
+      createTickets: input => createTicketsFlow(this.submitCtx(), input),
     }
   }
 
@@ -3426,6 +2640,50 @@ export class Domain {
       emitExternalEventApproval: (row, eid, tk, at) => this.emitExternalEventApproval(row, eid, tk, at),
       markEventHandled: (eid, by) => this.markEventHandled(eid, by),
       deferEvent: event => this.deferEvent(event),
+    }
+  }
+
+  private schedulingCtx(): SchedulingContext {
+    return {
+      store: this.store, workspaces: this.workspaces, selfRepoDirs: this.selfRepoDirs,
+      settings: this.settings, clockMs: () => this.clockMs(), manualPoolBackoff: this.manualPoolBackoff,
+      ticketHoldsSlot: row => this.ticketHoldsSlot(row),
+      waitingForChildren: row => this.waitingForChildren(row),
+      isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b),
+      blockedReason: row => this.blockedReason(row),
+      isRateLimited: row => this.isRateLimited(row),
+      view: row => this.view(row),
+      modelRequest: row => this.modelRequest(row),
+      ticketAccount: row => this.ticketAccount(row),
+      rateLimit: row => this.rateLimit(row),
+    }
+  }
+
+  private submitCtx(): SubmitContext {
+    return {
+      store: this.store, engine: this.engine, workspaces: this.workspaces,
+      selfRepoDirs: this.selfRepoDirs, settings: this.settings, now: () => this.now(),
+      resolveSubmitWorkspace: raw => this.resolveSubmitWorkspace(raw),
+      normalizeWorkspace: p => this.normalizeWorkspace(p),
+      operation: (id, scope, apply, intent) => this.operation(id, scope, apply, intent),
+      getEventRecord: id => this.getEventRecord(id),
+      saveEventRecord: (e, threads) => this.saveEventRecord(e, threads),
+      isEventRetracted: id => this.isEventRetracted(id),
+      isEventHandled: id => this.isEventHandled(id),
+      markEventHandled: (id, by) => this.markEventHandled(id, by),
+      requireTicket: id => this.requireTicket(id),
+      makeTrigger: input => this.makeTrigger(input),
+      appendRequirement: (id, rec) => this.appendRequirement(id, rec),
+      view: row => this.view(row),
+    }
+  }
+
+  private subtasksCtx(): SubtasksContext {
+    return {
+      ...this.submitCtx(),
+      isMigrationFrozen: id => this.isMigrationFrozen(id),
+      assertNotAssessment: id => this.assertNotAssessment(id),
+      evaluateChildBlockers: id => this.evaluateChildBlockers(id),
     }
   }
 
