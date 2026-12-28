@@ -59,4 +59,4 @@ node --import tsx --test verification/repo-invariants.test.ts
 - 跨月真实模型长期记忆召回质量与真实付费模型全量对照实验。
 - 涉及真实额度或外发的验证须事先获得授权，受限时保留缺口说明。
 
-相关规范：[本机可靠性方案](LOCAL-RELIABILITY-PLAN.md) · [Assignment 与 Policy 规格](ASSIGNMENT-POLICY.md) · [核心不变量与边界](INVARIANTS-AND-BOUNDARIES.md) · [实现与验收状态](IMPLEMENTATION-STATUS.md)
+相关规范：[开发路线](ROADMAP.md) · [Assignment 与 Policy 规格](ASSIGNMENT-POLICY.md) · [核心不变量与边界](INVARIANTS-AND-BOUNDARIES.md) · [实现与验收状态](IMPLEMENTATION-STATUS.md)

@@ -1,6 +1,6 @@
 # Triage Labels
 
-本仓库本地 Issue（`.scratch/`）使用以下五个分类标签：
+本仓库任务卡（`docs/roadmap/`）使用以下五个分类标签：
 
 | 标签 | 含义 |
 |---|---|

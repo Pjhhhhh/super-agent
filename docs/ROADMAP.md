@@ -1,0 +1,80 @@
+# Super Agent 开发路线
+
+本文件是唯一开发计划。任何 Agent（Gemini、Codex、Claude）动手前必须先读本文件和“当前层”任务卡，只做当前层任务卡里列出的事。
+
+**当前层：L0 冻结、测绘与开关**（任务卡：[L0](roadmap/L0-freeze-and-switches.md)）
+
+## 1. 目标
+
+用户在 **AGY App** 一个窗口里交办多件事：后台并行执行，前台照常聊天；可以对其中一件追问、答复、暂停、恢复；重启后不丢失、不重做；结果回到原窗口，并且与实际产物一致。
+
+做稳这一条主线以后，再按层逐个接回其他入口和外围功能。
+
+## 2. 硬规则
+
+1. **只做当前层**。当前层验收未通过前，不开下一层的任务。新需求、新功能或外围改动，必须先写进本文件并经用户确认，才能开始。
+2. **主入口只有 AGY App**。`agy-cli` 和 `codex-cli` 两个前台入口以及 `codex-cli` 执行池，在接回之前保持现状：不改功能，不加测试。AGY App 的后台 Worker 本来就走 `agy-cli` 执行池（`AgyCliAdapter`），属于核心。
+3. **暂缓功能默认关闭，不删除**。统一用 `settings.json` 的 `features` 开关控制，见 [L0](roadmap/L0-freeze-and-switches.md)。功能接回时只需打开开关、补齐验收。
+4. **一个 PR 对应一张任务卡**。业务逻辑改动净增不超过 400 行。纯搬移拆分不受这个限制，但不得夹带逻辑修改。
+5. **巨型文件只减不增**。凡是 `scripts/lint-guard.mjs` 中 `SRC_FILE_LINE_ALLOWLIST` 列出的文件，PR 合入后行数不得高于合入前。每次拆分完成后，把该文件的上限下调到实际行数。禁止上调上限。
+6. **修复先复现**。修缺陷必须先从真实入口写出失败用例，再修到通过。新测试按功能命名，例如 `delivery.test.ts`，不再按轮次命名。
+7. **不扩充验证工具本身**。除非对应一个已经复现的真实故障，否则不新增形式化不变量、场景脚本或静态守卫。
+8. **验收以用户为准**。Agent 报告“通过”只是前提；用户按任务卡里的大白话清单亲手操作，看到预期结果，才算该层通过。
+9. **提交说明写清三件事**：标题行之后，正文写“根因”“影响范围”“验证方式”各一行。
+10. **同步进度**。每个 PR 合入时，更新对应任务卡的 `Status:`。换层时，同步修改本文件顶部的“当前层”。
+
+## 3. 分层路线
+
+| 层 | 内容 | 完成条件 |
+|---|---|---|
+| **L0 冻结、测绘与开关** | 测绘巨型文件职责和模块接线；加 `features` 开关；关闭暂缓功能和后置入口 | 开关生效；核心回归全绿；用户确认关闭清单 |
+| **L1 定框架与拆分** | 统一工单状态模型（执行、验收、交付分开）；按职责拆分 `domain.ts`、`http-mcp.ts`、`cli.ts` | 达到行数目标，行为不变，回归全绿 |
+| **L2 AGY App 核心闭环** | 按 10 步验收清单实测 AGY App，逐项修复失败 | 用户亲手跑完 10 步并全部通过 |
+| **L3 稳定使用** | 用户日常真实使用 3 天，问题记入任务卡后逐个修复 | 3 天内没有阻断问题 |
+| **L4 接回 AGY CLI** | 打开 `agy-cli` 前台入口（与 AGY App 共用执行池，成本最低） | 同样 10 步在 AGY CLI 通过 |
+| **L5 接回 Codex CLI** | 打开 `codex-cli` 前台入口和 `codex-cli` 执行池 | 同样 10 步在 Codex CLI 通过 |
+| **L6 以后（按需）** | 从暂缓清单中逐个接回，每次一个，单独写任务卡 | 由对应任务卡定义 |
+
+L3 以后的任务卡在进入该层时再写，不提前展开。
+
+## 4. 模块分类
+
+下表是初版分类，由 L0 测绘（任务 T0.2）核实后定稿，并由用户确认“默认关闭”的部分。
+
+| 分类 | 含义 | 模块（初版） |
+|---|---|---|
+| **A 核心** | AGY App 主线必需，当前层可以修改 | `domain`、`store`、`contracts`、`http-mcp`、`cli`、`resident-router`、`adapters/agy-router-driver`、`adapters/agy-cli`、`adapters/agy-model-session`、`adapters/agy-result`、`adapters/agy-report-draft`、`adapters/agy-transcript`、`adapters/process-group`、`assignment-supervisor`、`execution-admission`、`outbox-relay`、`receipt-format`、`delivery-ledger`、`delivery-truth`、`event-attention-gate`、`input-evidence`、`window-session-ledger`、`reference-reader`、`router-context-cache`、`subtasks`、`control-plane-ops`、`workspace-manager`、`worktree-lifecycle`、`prepare-worktree`、`workspace-guard`、`path-isolation`、`hooks/*`、`hooks-config`、`bridges/*`、`watchdog`（仅静默探测与重启对账） |
+| **D 基础设施** | 共用底座，必要时可以修改 | `settings`、`paths`、`launchd`、`event-stream`、`store`、`privacy-guard`、`host-version`、`backup`、`read-only-pipe`、`cli-contracts` |
+| **F 冻结** | 保持开启，回归必须通过，不改、不扩展 | `panel`、`deploy`、`delivery-audit`、`model-router` |
+| **B 后置入口** | 默认关闭，L4/L5 再接回 | `adapters/codex-app-server`、`adapters/codex-router-driver`、`adapters/codex-transcript`、`codex-result`、`codex-inbox`、`inbox`、`adapters/seatbelt`，以及 `super-agent agy`、`super-agent codex` 包装器 |
+| **C 暂缓** | 默认关闭，L6 以后按需接回 | `watchdog-semantic`（语义巡检）、`watchdog-anomaly`（自动暂停）、`independent-watchdog`、`canary`、`report`、`report-metrics`、`decision-memory`、`source-poller`、`local-source`、`forge-channel`、`forge-providers`、`forge-delivery-runner`、`rex-observer`、`model-proof` 与 `model-evidence` 的结单强制门禁、硬预算 |
+
+> [!NOTE]
+> 关闭 C 类功能时只关“自动触发”和“结单门禁”，数据记录可以保留。哪些模块必须保留数据记录，以 T0.2 测绘结论为准。
+
+## 5. 核心闭环 10 步验收清单（AGY App）
+
+L2 的完成条件。在隔离实例中执行（隔离方法见[本机可靠性验收指南](LOCAL-ACCEPTANCE.md)），由用户亲手操作。
+
+| 步骤 | 你做什么 | 应该看到什么 |
+|---|---|---|
+| 1 交办 A | 在 AGY App 说：“统计 `orders.csv` 各颜色数量”（只读任务） | 几秒内收到“已受理”，可以继续输入 |
+| 2 交办 B | 接着说：“写一个汇总脚本 `summarize.mjs` 并加测试”（写任务） | 也收到“已受理”；两项在后台同时运行 |
+| 3 照常聊天 | 问一个普通问题，例如“CSV 是什么缩写” | 直接得到回答，不新增任务 |
+| 4 定向追加 | 说：“汇总结果里加上 total 字段” | 只有任务 B 收到这条要求，A 不受影响 |
+| 5 查进度 | 说：“两项任务进度怎么样” | 准确列出两项各自的状态 |
+| 6 回答提问 | 后台任务提问时（例如“输出 JSON 还是纯文本”），在原窗口直接回答 | 只有提问的那一项继续执行 |
+| 7 暂停 | 说：“暂停汇总脚本那个任务” | 显示“已暂停”，并且真正停下；另一项不受影响 |
+| 8 重启 | 重启 Super Agent 服务 | 已完成的不重做，暂停的仍然暂停，已送达的输入不重发 |
+| 9 恢复 | 说：“恢复汇总脚本那个任务” | 从原工作区继续完成 |
+| 10 收结果 | 等任务完成 | 原窗口收到结果；结果里说的提交、文件和测试与实际一致；没合入的明确标注“未合入” |
+
+原窗口收件按四级评定：**完整可用**（空闲时主动显示）、**基础可用**（下次发话时自动补收）、**部分可用**（只有通知）、**未通过**（必须手动查询）。第 10 步至少达到“基础可用”。
+
+## 6. 交接方式（给执行的 Agent）
+
+1. 先读 `AGENTS.md`、本文件，以及当前层任务卡。
+2. 选当前层第一张 `Status: todo` 的任务卡，改为 `Status: doing` 后开工。
+3. 一张卡对应一个分支、一个 PR。按 `AGENTS.md` 的门禁跑完检查后合入，再把卡改为 `Status: done`。
+4. 遇到任务卡没写到的决定，例如要关闭某个模块、要改变行为，停下来问用户，不自己扩大范围。
+5. 发现当前层以外的问题，只在当前任务卡末尾的“遗留”里记一行，不顺手修。

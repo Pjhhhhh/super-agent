@@ -137,7 +137,7 @@ test('repo-invariants: 正式现状文档与架构图不包含已过时分支、
     'docs/INVARIANTS-AND-BOUNDARIES.md',
     'docs/LOCAL-ACCEPTANCE.md',
     'docs/ASSIGNMENT-POLICY.md',
-    'docs/LOCAL-RELIABILITY-PLAN.md',
+    'docs/ROADMAP.md',
     'docs/assets/architecture.svg',
     'docs/assets/architecture-dark.svg',
   ]
