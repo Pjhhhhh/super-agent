@@ -68,7 +68,7 @@ const SRC_FILE_LINE_ALLOWLIST = new Map([
   ['src/contracts.ts', 1388],
   ['src/domain.ts', 2959],
   ['src/forge-channel.ts', 994],
-  ['src/http-mcp.ts', 3844],
+  ['src/http-mcp.ts', 3159],
   ['src/input-evidence.ts', 729],
   ['src/model-proof.ts', 805],
   ['src/outbox-relay.ts', 866],
