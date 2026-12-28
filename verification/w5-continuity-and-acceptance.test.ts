@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { withFeatures } from './test-features.ts'
 import {
   DEFAULT_HOST_ROUTING_SETTINGS,
   type AdapterKind,
@@ -44,7 +45,7 @@ function makeClock(start = Date.parse('2026-12-15T00:00:00.000Z')) {
 
 function makeSettings(maxWorkers = 10, extra?: Partial<HostRoutingSettings>): HostRoutingSettings {
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['decisionMemory', 'crossSurfaceTakeover', 'forgeDelivery', 'independentWatchdog', 'codexSurface', 'agyCliSurface', 'sourcePolling']),
     ...extra,
     pools: {
       'agy-app': {

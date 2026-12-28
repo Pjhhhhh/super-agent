@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSy
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { withFeatures, writeFeaturesSettings } from './test-features.ts'
 import { CodexAppServerAdapter } from '../src/adapters/codex-app-server.ts'
 import { drainCanaryOutboxViaInbox, inspectDoctorDiagnostics, runCanarySuite } from '../src/canary.ts'
 import type { HostWorkerAdapter, LaunchContext, RoleModel, WorkerHandle } from '../src/contracts.ts'
@@ -46,6 +47,7 @@ test('canary rejects completed tickets whose transcript contains PTY errors', as
     const server = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['canaryGate', 'codexSurface']),
       watchdogIntervalMs: null,
       notificationsEnabled: false,
       adapters: { memory: adapter },
@@ -133,6 +135,7 @@ test('canary strict mode requires worktree artifact and invokes drainOutbox', as
     const server = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['canaryGate', 'codexSurface']),
       watchdogIntervalMs: null,
       notificationsEnabled: false,
       adapters: { memory: adapter },
@@ -242,6 +245,7 @@ test('report excludes canary tickets and their outbox rows by default', async ()
     const server = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['canaryGate', 'codexSurface']),
       watchdogIntervalMs: null,
       notificationsEnabled: false,
       adapters: { memory: adapter },
@@ -326,6 +330,7 @@ test('deploy and rollback sync host hooks to current symlink when enabled', asyn
     const agyHooksPath = join(dir, 'agy', 'hooks.json')
     const codexHooksPath = join(dir, 'codex', 'hooks.json')
     const paths = resolvePaths({ homeDir: join(dir, 'home') })
+    writeFeaturesSettings(paths.homeDir, ['codexSurface'])
 
     const first = await deployRelease({
       sourceRepoDir: repoDir,
@@ -488,6 +493,7 @@ test('canary resolves Codex rollout transcripts and detects shell execution and 
     const server = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['canaryGate', 'codexSurface']),
       watchdogIntervalMs: null,
       notificationsEnabled: false,
       adapters: { 'codex-app-server': codexAdapter, memory: inner },

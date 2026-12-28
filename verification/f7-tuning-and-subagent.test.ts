@@ -20,6 +20,7 @@ import { resolvePaths } from '../src/paths.ts'
 import { buildResidentRouterPrompt } from '../src/resident-router.ts'
 import { formatTokenUsage } from '../src/rex-observer.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
+import { withFeatures } from './test-features.ts'
 
 async function runHookStdin(args: string[], payload: unknown): Promise<string> {
   return await new Promise((resolvePromise, rejectPromise) => {
@@ -50,7 +51,7 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
 
 function makeSettings(model: string): HostRoutingSettings {
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['modelProofGate', 'codexSurface']),
     routerHost: 'agy-cli',
     pools: {
       'agy-app': {

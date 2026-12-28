@@ -22,6 +22,7 @@ import {
   type ResidentRouterHandlerInput,
 } from '../src/resident-router.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
+import { withFeatures } from './test-features.ts'
 
 const HOOK_BIN = resolve(process.cwd(), 'bin/auto-route-hook.mjs')
 
@@ -154,7 +155,7 @@ test('L1.1 配置契约：显式轻量 Router 默认模型、拒绝 agy-app 作�
 
     const agyHooksPath = join(dir, 'agy-hooks.json')
     const codexHooksPath = join(dir, 'codex-hooks.json')
-    installHostHooks({ agyHooksPath, codexHooksPath })
+    installHostHooks({ agyHooksPath, codexHooksPath, codexSurfaceEnabled: true })
     const agy = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as { 'super-agent-auto-route': { PreInvocation: Array<{ timeout: number }> } }
     const codex = JSON.parse(readFileSync(codexHooksPath, 'utf8')) as { hooks: { UserPromptSubmit: Array<{ hooks: Array<{ timeout: number }> }> } }
     assert.equal(agy['super-agent-auto-route'].PreInvocation[0]!.timeout, 30)
@@ -174,7 +175,7 @@ test('L1.1-L1.3 全链路单窗验收 C-01 至 C-10：常驻 Router、并发 wor
     let attentionBId = ''
 
     const settings: HostRoutingSettings = {
-      ...DEFAULT_HOST_ROUTING_SETTINGS,
+      ...withFeatures(['agyCliSurface', 'codexSurface', 'crossSurfaceTakeover']),
       routerHost: 'agy-cli',
       pools: {
         'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], maxWorkers: 4 },
@@ -411,6 +412,7 @@ test('L1 防踩坑专项：软超时快返、跨信封不混批、富媒体引�
     const coordinator = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['agyCliSurface', 'codexSurface', 'crossSurfaceTakeover']),
       adapters: { memory: adapter },
       coalesceMs: 20,
       residentRouterSoftTimeoutMs: 120,
@@ -947,7 +949,7 @@ process.on('SIGTERM', () => { wss.close(); server.close(); process.exit(0) })
       paths: codexPaths,
       port: 0,
       adapters: { memory: new InMemoryExecutorAdapter() },
-      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, routerHost: 'codex-cli' },
+      settings: { ...withFeatures(['codexSurface', 'agyCliSurface']), routerHost: 'codex-cli' },
       residentRouterCodexBin: fakeCodexBin,
     })
     await codexCoord.start()
@@ -1034,7 +1036,7 @@ test('Phase 1 宿主兼容：injectSteps errorMessage、SA_RESIDENT_ROUTER_SELF 
 
     const agyHooksPath = join(dir, 'agy-hooks.json')
     const codexHooksPath = join(dir, 'codex-hooks.json')
-    installHostHooks({ agyHooksPath, codexHooksPath, homeDir })
+    installHostHooks({ agyHooksPath, codexHooksPath, homeDir, codexSurfaceEnabled: true })
     const agyCfg = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as {
       'super-agent-auto-route': { PreInvocation: Array<{ command: string }> }
     }
@@ -1051,7 +1053,7 @@ test('Phase 1 宿主兼容：injectSteps errorMessage、SA_RESIDENT_ROUTER_SELF 
       codexCfg.hooks.UserPromptSubmit[0]!.hooks[0]!.command.endsWith(resolvedHomeArg)
       || codexCfg.hooks.UserPromptSubmit[0]!.hooks[0]!.command.endsWith(expectedHomeArg),
     )
-    installHostHooks({ agyHooksPath, codexHooksPath })
+    installHostHooks({ agyHooksPath, codexHooksPath, codexSurfaceEnabled: true })
     const agyNoHome = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as {
       'super-agent-auto-route': { PreInvocation: Array<{ command: string }> }
     }
@@ -1122,7 +1124,7 @@ rl.on('line', line => {
     const coord = new CoordinatorServer({
       paths,
       settings: {
-        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        ...withFeatures(['agyCliSurface', 'codexSurface', 'crossSurfaceTakeover']),
         routerHost: 'agy-cli',
         pools: {
           ...DEFAULT_HOST_ROUTING_SETTINGS.pools,

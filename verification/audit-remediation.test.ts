@@ -28,6 +28,7 @@ import { Watchdog, buildErrorFingerprint } from '../src/watchdog.ts'
 import { detectWatchdogAnomaly } from '../src/watchdog-anomaly.ts'
 import { isScopedReadOnlyWorkspaceCommandAllowed } from '../src/workspace-guard.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
+import { withFeatures } from './test-features.ts'
 
 function withTempRoot<T>(run: (root: string) => Promise<T> | T): Promise<T> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-audit-rem-')))
@@ -103,7 +104,7 @@ test('audit-remediation 1: 模型证明拒收时 AGY 与 Codex 均保留 report.
     mkdirSync(paths.homeDir, { recursive: true })
     const domain = new Domain({
       dbPath: paths.dbPath,
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['modelProofGate']),
       workspaces: new WorkspaceManager({ paths }),
     })
     const codexAdapter = makeFakeAdapter('codex-app-server', { modelId: 'gpt-wrong' })
@@ -181,7 +182,7 @@ test('audit-remediation 2: DeliveryStage 四态诚实映射（waiting/aborted/co
     mkdirSync(paths.homeDir, { recursive: true })
     const domain = new Domain({
       dbPath: paths.dbPath,
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['modelProofGate']),
       workspaces: new WorkspaceManager({ paths }),
     })
     const adapter = makeFakeAdapter('agy-cli')
@@ -251,7 +252,7 @@ test('audit-remediation 3: Watchdog needs_reconcile 自动暂停、5 次重复�
     let nowMs = Date.parse('2026-12-26T00:00:00.000Z')
     const domain = new Domain({
       dbPath: paths.dbPath,
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['watchdogAutoStop', 'watchdogSemantic']),
       clock: () => new Date(nowMs).toISOString(),
     })
     const adapter = {

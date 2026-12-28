@@ -1,6 +1,7 @@
 /** @author Pjh */
 import type { ChannelRef } from '../vendor/deepseek/core/index.ts'
 import type { ReplyStatus } from '../vendor/deepseek/core/ports.ts'
+import { DEFAULT_FEATURE_FLAGS, type FeatureFlags } from './features.ts'
 
 export const POOL_KEYS = ['agy-app', 'agy-cli', 'codex-cli'] as const
 export type PoolKey = (typeof POOL_KEYS)[number]
@@ -266,24 +267,22 @@ export interface HostRoutingSettings {
   readonly diagnoseStalls?: boolean
   readonly verification?: Readonly<Record<string, readonly (readonly string[])[]>>
   readonly sources?: SourcePollerConfig
+  readonly features?: FeatureFlags
   readonly pools: Record<PoolKey, SurfacePoolConfig>
 }
-
 const DEFAULT_ROLE_MODEL: RoleModel = { model: null }
 export const DEFAULT_AGY_ROUTER_MODEL: RoleModel = { model: 'gemini-helium-low' }
 export const DEFAULT_CODEX_ROUTER_MODEL: RoleModel = { model: 'gpt-6.2-sol', reasoningEffort: 'low' }
-
 export const DEFAULT_HOST_ROUTING_SETTINGS: HostRoutingSettings = {
   schemaVersion: 2,
   defaultSurface: 'codex-cli',
   routerHost: 'agy-cli',
   routing: 'same-surface',
-  guardrails: {
-    maxExclusiveExec: 4,
-  },
+  guardrails: { maxExclusiveExec: 4 },
   archiveRetentionDays: 14,
   outboxRetentionDays: 7,
   routerSessionArchiveDays: 7,
+  features: DEFAULT_FEATURE_FLAGS,
   pools: {
     'agy-app': {
       maxWorkers: 8,

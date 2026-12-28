@@ -10,6 +10,7 @@ import { promisify } from 'node:util'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { loadOrCreateAuthToken, resolvePaths } from '../src/paths.ts'
+import { withFeatures } from './test-features.ts'
 
 const execFile = promisify(execFileCb)
 
@@ -558,7 +559,7 @@ test('7. install-launchd 隔离写入 plist 及 super-agent CLI 真实入口联�
 
     await assert.rejects(() => execFile(cliBin, ['daemon', '--port'], { encoding: 'utf8' }))
 
-    const server = new CoordinatorServer({ paths, port: 0, adapters: { memory: new InMemoryExecutorAdapter() } })
+    const server = new CoordinatorServer({ paths, port: 0, settings: withFeatures(['rexObserver']), adapters: { memory: new InMemoryExecutorAdapter() } })
     await server.start()
     try {
       const repoDir = join(dir, 'cli-repo')

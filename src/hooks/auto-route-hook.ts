@@ -3,6 +3,7 @@ import { readFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { checkAdminIsolationBlock } from './admin-isolation.ts'
+import { resolveRuntimeFeatureFlags } from '../features.ts'
 import {
   cancelAgyCascadeInvocation,
   clearHookInjectedState,
@@ -105,6 +106,10 @@ async function runHook(): Promise<Record<string, unknown>> {
   }
 
   if (isWorker || process.env.SA_RESIDENT_ROUTER_SELF === '1') {
+    return formatHostOutput(host, event, {})
+  }
+  const hookFeatures = resolveRuntimeFeatureFlags({ homeDir })
+  if ((host === 'codex' && !hookFeatures.codexSurface) || (surface === 'agy-cli' && !hookFeatures.agyCliSurface)) {
     return formatHostOutput(host, event, {})
   }
 

@@ -16,6 +16,7 @@ import { CoordinatorControlPlane } from '../../../../src/control-plane-ops.ts'
 import { buildLocalDeliveryRecord, deriveCompletedDeliveryStage } from '../../../../src/delivery-truth.ts'
 import { deployRelease } from '../../../../src/deploy.ts'
 import { Domain } from '../../../../src/domain.ts'
+import { DEFAULT_FEATURE_FLAGS } from '../../../../src/features.ts'
 import { isAttentionDeferredForChannel } from '../../../../src/event-attention-gate.ts'
 import { checkAdminIsolationBlock } from '../../../../src/hooks/admin-isolation.ts'
 import { formatOutboxReceipts } from '../../../../src/hooks/coordinator-client.ts'
@@ -184,6 +185,7 @@ async function checkWriteLeaseQuiescenceInvariant(): Promise<number> {
           workspaces: new WorkspaceManager({ paths }),
           settings: {
             ...DEFAULT_HOST_ROUTING_SETTINGS,
+            features: { ...DEFAULT_FEATURE_FLAGS, hardBudget: true, watchdogAutoStop: true },
             ...(trigger === 'hard_budget'
               ? { guardrails: { ...DEFAULT_HOST_ROUTING_SETTINGS.guardrails, defaultBudgetTokens: 100 } }
               : {}),
@@ -391,6 +393,9 @@ async function checkApprovalAndTakeoverFastPathInvariant(): Promise<number> {
   return cases
 }
 
+const ALL_INVARIANT_FEATURES = { ...DEFAULT_FEATURE_FLAGS, codexSurface: true, agyCliSurface: true, crossSurfaceTakeover: true, seatbelt: true, watchdogSemantic: true, watchdogAutoStop: true, independentWatchdog: true, canaryGate: true, ledgerReport: true, decisionMemory: true, sourcePolling: true, forgeDelivery: true, rexObserver: true, modelProofGate: true, hardBudget: true }
+const INVARIANT_SETTINGS = { ...DEFAULT_HOST_ROUTING_SETTINGS, features: ALL_INVARIANT_FEATURES }
+
 async function checkGenerationBoundaryInvariant(): Promise<number> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sa-formal-gen-')))
   const repoDir = join(dir, 'repo')
@@ -406,7 +411,7 @@ async function checkGenerationBoundaryInvariant(): Promise<number> {
   const adapter = new InMemoryExecutorAdapter()
   const domain = new Domain({
     dbPath: join(dir, 'state.sqlite'),
-    settings: DEFAULT_HOST_ROUTING_SETTINGS,
+    settings: INVARIANT_SETTINGS,
     workspaces,
     maxGateRetries: 2,
     landingGate: async ctx => (ctx.generation === 1 ? { passed: false, summary: 'gate-fail' } : { passed: true }),
@@ -1265,7 +1270,7 @@ async function checkDeliveryStageDraftWatchdogAndReceiptIntegrityInvariant(): Pr
   let nowMs = Date.parse('2026-12-26T00:00:00.000Z')
   const domain = new Domain({
     dbPath: paths.dbPath,
-    settings: DEFAULT_HOST_ROUTING_SETTINGS,
+    settings: INVARIANT_SETTINGS,
     workspaces: wm,
     clock: () => new Date(nowMs).toISOString(),
   })

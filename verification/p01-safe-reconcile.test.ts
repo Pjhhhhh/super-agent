@@ -27,6 +27,7 @@ import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { linkChildTicket } from '../src/subtasks.ts'
 import { evaluateAgyWorkerPermission } from '../src/workspace-guard.ts'
+import { withFeatures } from './test-features.ts'
 
 const execFileAsync = promisify(execFileCb)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -1434,7 +1435,7 @@ test('P0.1-3b 非 Worker 定向放行受管 worktree remove 及对抗反例隔�
     writeFileSync(join(wtTarget, 'file.txt'), 'wt\n', 'utf8')
     symlinkSync(adminDir, symlinkToAdmin)
     symlinkSync(backupsDir, symlinkToBackup)
-    const server = new CoordinatorServer({ paths, port: 0 })
+    const server = new CoordinatorServer({ paths, port: 0, settings: withFeatures(['agyCliSurface', 'codexSurface']) })
     await server.start()
     try {
       const setPolicy = (defaultMode: 'passthrough' | 'auto-route') => {
@@ -1579,7 +1580,7 @@ test('P0.1-4 Shell 权限正向白名单: 拒绝变更与消费回执类命令�
     mkdirSync(homeDir, { recursive: true })
     mkdirSync(workA, { recursive: true })
     const paths = resolvePaths({ homeDir })
-    const server = new CoordinatorServer({ paths, port: 0 })
+    const server = new CoordinatorServer({ paths, port: 0, settings: withFeatures(['agyCliSurface', 'codexSurface']) })
     await server.start()
     try {
       server.domain.setAutoRoutePolicy({ defaultMode: 'auto-route', resetSurfaces: true })
@@ -2570,6 +2571,7 @@ test('P0.1-R2-4 Hook 真实注册: 安装器生成的 AGY/Codex matcher 覆盖�
       agyHooksPath,
       codexHooksPath,
       hookScriptPath: HOOK_BIN,
+      codexSurfaceEnabled: true,
     })
 
     const agyConfig = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as Record<string, { PreToolUse: Array<{ matcher: string }> }>

@@ -14,6 +14,7 @@ import { evaluatePreToolGuard, installHostHooks } from '../src/hooks-config.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { renderPanelHtml } from '../src/panel.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { withFeatures } from './test-features.ts'
 
 const execFile = promisify(execFileCb)
 const CLI_BIN = resolve(process.cwd(), 'bin/super-agent.mjs')
@@ -64,10 +65,10 @@ test('1. install-hooks 双宿主 hooks.json 幂等无损合并与卸载', async 
       },
     }, null, 2))
 
-    const r1 = installHostHooks({ agyHooksPath, codexHooksPath })
+    const r1 = installHostHooks({ agyHooksPath, codexHooksPath, codexSurfaceEnabled: true })
     assert.equal(r1.agyUpdated, true)
     assert.equal(r1.codexUpdated, true)
-    installHostHooks({ agyHooksPath, codexHooksPath })
+    installHostHooks({ agyHooksPath, codexHooksPath, codexSurfaceEnabled: true })
 
     const agy = JSON.parse(readFileSync(agyHooksPath, 'utf8')) as Record<string, any>
     assert.ok(agy['safety-guard'] && agy['orca-status'], '必须保留既有 Antigravity hooks')
@@ -107,6 +108,7 @@ test('2. Hook 实进程 E2E：直通放行、离线 Fail-Open、反环境变量�
     const coordinator = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['codexSurface', 'agyCliSurface']),
       adapters: { memory: adapter },
       coalesceMs: 50,
       residentRouterHandler: async input => ({
@@ -671,6 +673,7 @@ test('7. /router/heartbeat 仅在 active 发话时顺风车回投 pending Outbox
     const coordinator = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['codexSurface', 'agyCliSurface']),
       adapters: { memory: adapter },
       coalesceMs: 20,
       residentRouterHandler: async () => ({ reply: '已收到' }),
@@ -839,6 +842,7 @@ test('9. super-agent worker-progress / worker-report CLI 真实入口与 SSRF �
     const coordinator = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['codexSurface', 'agyCliSurface']),
       adapters: { memory: adapter },
       coalesceMs: 20,
       residentRouterHandler: async () => ({ reply: '已收到' }),

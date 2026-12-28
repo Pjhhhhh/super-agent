@@ -22,6 +22,7 @@ import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { withFeatures } from './test-features.ts'
 
 const execFileAsync = promisify(execFileCb)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -47,7 +48,7 @@ function makeClock(start = Date.parse('2026-12-18T00:00:00.000Z')) {
 
 function makeMemorySettings(): HostRoutingSettings {
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['crossSurfaceTakeover', 'modelProofGate', 'sourcePolling', 'agyCliSurface', 'codexSurface']),
     guardrails: { maxExclusiveExec: 4 },
     pools: {
       'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], adapter: 'memory' as unknown as 'agy-app', maxWorkers: 4 },
@@ -59,7 +60,7 @@ function makeMemorySettings(): HostRoutingSettings {
 
 function makeAgyCliSettings(): HostRoutingSettings {
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['crossSurfaceTakeover', 'modelProofGate', 'sourcePolling', 'agyCliSurface']),
     guardrails: { maxExclusiveExec: 4 },
     pools: {
       'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], maxWorkers: 4 },

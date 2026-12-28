@@ -34,6 +34,7 @@ import { Watchdog } from '../src/watchdog.ts'
 import { agyModelsMatch } from '../src/model-evidence.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
+import { withFeatures } from './test-features.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const HOOK_BIN = join(REPO_ROOT, 'bin', 'auto-route-hook.mjs')
@@ -298,7 +299,7 @@ test('Domain 升代边界单一漏斗: 四条恢复/重试路径全部推进 bud
     const workspaces = new WorkspaceManager({ paths })
     const domain = new Domain({
       dbPath: join(root, 'state.sqlite'),
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['hardBudget']),
       workspaces,
       maxGateRetries: 2,
       landingGate: async ctx => {
@@ -525,7 +526,7 @@ test('WorktreeLifecycle: 并发双写自动变基合入、金丝雀即时回收�
     let nowMs = Date.parse('2026-12-25T10:00:00.000Z')
     const domain = new Domain({
       dbPath: paths.dbPath,
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['canaryGate']),
       workspaces: manager,
       clock: () => new Date(nowMs).toISOString(),
       clockMs: () => nowMs,
@@ -609,7 +610,7 @@ test('RouterContextCache 与 Hook 超时防重: 轮转恢复摘要、未建单�
       watchdogIntervalMs: null,
       notificationsEnabled: false,
       adapters: { memory: new InMemoryExecutorAdapter() },
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['decisionMemory', 'agyCliSurface']),
       residentRouterHandler: async input => {
         const trgId = input.items.at(-1)!.triggerId
         if (input.items.some(i => i.text.includes('Vitest'))) {
@@ -680,6 +681,7 @@ test('RouterContextCache 与 Hook 超时防重: 轮转恢复摘要、未建单�
       socketDir: sockDir,
       startedAt: new Date().toISOString(),
       hostCompatibility: { agyVersion: '1.6.4', supported: true, degradationMode: 'normal', reason: 'ok' },
+      features: { agyCliSurface: true },
     }))
     try {
       const res = await new Promise<{ status: number | null; stdout: string }>(resolveRun => {

@@ -13,6 +13,7 @@ import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { renderPanelHtml } from '../src/panel.ts'
 import { ensurePaths, resolvePaths } from '../src/paths.ts'
+import { withFeatures, writeFeaturesSettings } from './test-features.ts'
 import {
   buildTakeoverCommand,
   formatStatusBoard,
@@ -140,7 +141,7 @@ async function startCoordinator(dir: string, extra: { coalesceMs?: number } = {}
   const homeDir = join(dir, 'home')
   const paths = resolvePaths({ homeDir })
   const adapter = new InMemoryExecutorAdapter()
-  const coordinator = new CoordinatorServer({ paths, port: 0, adapters: { memory: adapter }, coalesceMs: 60, ...extra })
+  const coordinator = new CoordinatorServer({ paths, port: 0, settings: withFeatures(['crossSurfaceTakeover', 'rexObserver']), adapters: { memory: adapter }, coalesceMs: 60, ...extra })
   await coordinator.start()
   return { coordinator, adapter, paths, homeDir }
 }
@@ -669,6 +670,7 @@ test('7. CLI 真实入口：watch --once、status 对齐无目录/接管字段�
 
       const { stdout: usageOut } = await execFile(cliBin, ['--help'], { encoding: 'utf8' })
       assert.ok(usageOut.includes('watch') && usageOut.includes('rex') && !usageOut.includes('待落地'))
+      writeFeaturesSettings(homeDir, ['rexObserver'])
 
       const { stdout: newDry } = await execFile(cliBin, ['rex', '--dry-run', '--home', homeDir], {
         encoding: 'utf8',
@@ -1155,7 +1157,9 @@ test('14. 跨工作区运行中任务计数按 holdsSlot 排除 queued，且 Orc
       assert.ok(evText.includes('宿主记录=gemini-flash-worker-agy · 实际模型=未确认 · 实际档位=未确认'))
 
       const cliBin = resolve(process.cwd(), 'bin/super-agent.mjs')
-      const { stdout: takeoverDry } = await execFile(cliBin, ['takeover', 'sess-dry-123', '--dry-run', '--home', join(dir, 'home-takeover')], { encoding: 'utf8' })
+      const takeoverHome = join(dir, 'home-takeover')
+      writeFeaturesSettings(takeoverHome, ['crossSurfaceTakeover'])
+      const { stdout: takeoverDry } = await execFile(cliBin, ['takeover', 'sess-dry-123', '--dry-run', '--home', takeoverHome], { encoding: 'utf8' })
       const parsedTakeover = JSON.parse(takeoverDry) as { ok?: boolean; poolKey?: string; sessionId?: string; command?: string }
       assert.equal(parsedTakeover.ok, true)
       assert.equal(parsedTakeover.poolKey, 'agy-cli')
@@ -1184,6 +1188,7 @@ test('15. 页签栏隐藏垂直滚动条且 Outbox 拓扑节点仅对 pending �
     const coordinator = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['crossSurfaceTakeover', 'rexObserver']),
       watchdogIntervalMs: null,
       notificationsEnabled: false,
       adapters: { 'agy-cli': new InMemoryExecutorAdapter() },

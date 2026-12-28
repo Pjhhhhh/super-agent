@@ -13,6 +13,7 @@ import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { ingestLocalSource } from '../src/local-source.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
+import { withFeatures } from './test-features.ts'
 
 const exec = promisify(execFile)
 const cliBin = resolve('bin/super-agent.mjs')
@@ -40,7 +41,7 @@ test('真实入口验收 1：CLI spawn-subtask / status / 扩权拒绝 / 父取�
   const paths = resolvePaths({ homeDir: join(root, 'home') })
   const adapter = new InMemoryExecutorAdapter()
   const c = new CoordinatorServer({
-    paths, port: 0, settings: DEFAULT_HOST_ROUTING_SETTINGS, adapters: { memory: adapter }, watchdogIntervalMs: null,
+    paths, port: 0, settings: withFeatures(['codexSurface', 'independentWatchdog', 'decisionMemory', 'hardBudget']), adapters: { memory: adapter }, watchdogIntervalMs: null,
   })
   await c.start()
   t.after(() => c.stop())
@@ -110,6 +111,7 @@ test('真实入口验收 2：inbox 投递阶段审计 + 隐私防泄漏 + 预算
   mkdirSync(ws)
   const settingsPath = join(root, 'settings.json')
   writeFileSync(settingsPath, JSON.stringify({
+    features: { sourcePolling: true, codexSurface: true, hardBudget: true },
     sources: { enabled: true, local: [{ kind: 'email', instance: 'm.test', account: 'u', workspace: ws, allowedAuthors: ['u'] }] },
   }))
   const adapterA = new InMemoryExecutorAdapter()

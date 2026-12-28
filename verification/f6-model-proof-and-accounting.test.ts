@@ -16,6 +16,7 @@ import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { selectRoleModel } from '../src/model-router.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { loadHostRoutingSettings } from '../src/settings.ts'
+import { withFeatures } from './test-features.ts'
 
 const require = createRequire(import.meta.url)
 const { WebSocketServer } = require('ws') as { WebSocketServer: new (opts: { server: unknown }) => { on: (ev: string, cb: (ws: { on: (ev: string, cb: (raw: Buffer) => void) => void; send: (data: string) => void; terminate: () => void }) => void) => void; close: (cb?: () => void) => void; clients: Set<{ terminate: () => void }> } }
@@ -31,7 +32,7 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
 
 function makeSettings(routerModel: string, workerModel: string): HostRoutingSettings {
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['modelProofGate', 'codexSurface']),
     routerHost: 'agy-cli',
     pools: {
       'agy-app': {

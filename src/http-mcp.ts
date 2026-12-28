@@ -7,6 +7,7 @@ import { join, resolve as resolvePath } from 'node:path'
 import { AgyCliAdapter } from './adapters/agy-cli.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest } from './adapters/codex-app-server.ts'
+import { featureDisabledMessage, filterEnabledRouterTools, getRouterToolFeature, resolveFeatureFlags, type FeatureFlags } from './features.ts'
 import { AssignmentSupervisor } from './assignment-supervisor.ts'
 import {
   CoordinatorControlPlane,
@@ -866,6 +867,7 @@ export class CoordinatorServer {
   private readonly panelHtmlProvider: () => string
   private readonly onTicketChanged?: (event: { type: string; data: unknown }) => void
   private readonly eventStream: EventStreamServer
+  private readonly features: FeatureFlags
   private readonly ownedCodexAdapter?: CodexAppServerAdapter
   private readonly sessions = new Map<string, RouterSession>()
   private readonly outboxRelay: OutboxRelay
@@ -893,14 +895,15 @@ export class CoordinatorServer {
     this.paths = options.paths ?? resolvePaths()
     ensurePaths(this.paths)
     this.clockFn = options.clock ?? (() => new Date().toISOString())
-    const computedBuildInfo = computeDaemonBuildInfo(ROUTER_TOOLS.map(t => t.name), this.clockFn())
-    this.buildInfo = options.gitShaOverride?.trim()
-      ? { ...computedBuildInfo, gitSha: options.gitShaOverride.trim() }
-      : computedBuildInfo
     this.hostCompatibility = probeAgyHostCompatibility()
     this.authToken = loadOrCreateAuthToken(this.paths.authTokenPath)
     this.adminToken = loadOrCreateAdminToken(this.paths.adminTokenPath, this.authToken)
     const settings = options.settings ?? loadHostRoutingSettings(options.settingsPath ?? defaultSettingsPath(this.paths.homeDir))
+    this.features = resolveFeatureFlags(settings)
+    const computedBuildInfo = computeDaemonBuildInfo(filterEnabledRouterTools(ROUTER_TOOLS, this.features).map(t => t.name), this.clockFn())
+    this.buildInfo = options.gitShaOverride?.trim()
+      ? { ...computedBuildInfo, gitSha: options.gitShaOverride.trim() }
+      : computedBuildInfo
     let initialAdapters: Partial<Record<AdapterKind, HostWorkerAdapter>>
     if (options.adapters !== undefined) {
       initialAdapters = { ...options.adapters }
@@ -908,16 +911,15 @@ export class CoordinatorServer {
       const recordUsage = (assignmentId: string, generation: number, usage: TokenUsageSummary) => {
         this.supervisor.recordWorkerUsage(assignmentId, generation, usage)
       }
-      this.ownedCodexAdapter = new CodexAppServerAdapter({
-        superAgentHome: this.paths.homeDir,
-        codexSocketPath: this.paths.codexSockPath,
-        authTokenPath: this.paths.authTokenPath,
-        adminTokenPath: this.paths.adminTokenPath,
-        onTokenUsage: recordUsage,
-      })
       initialAdapters = {
-        'agy-cli': new AgyCliAdapter({ paths: this.paths, onTokenUsage: recordUsage }),
-        'codex-app-server': this.ownedCodexAdapter,
+        'agy-cli': new AgyCliAdapter({ paths: this.paths, onTokenUsage: recordUsage, useSeatbelt: this.features.seatbelt, seatbeltFeatureEnabled: this.features.seatbelt }),
+      }
+      if (this.features.codexSurface) {
+        this.ownedCodexAdapter = new CodexAppServerAdapter({
+          superAgentHome: this.paths.homeDir, codexSocketPath: this.paths.codexSockPath,
+          authTokenPath: this.paths.authTokenPath, adminTokenPath: this.paths.adminTokenPath, onTokenUsage: recordUsage,
+        })
+        initialAdapters['codex-app-server'] = this.ownedCodexAdapter
       }
     }
     this.coalesceMs = options.coalesceMs ?? 2000
@@ -935,7 +937,9 @@ export class CoordinatorServer {
     const initialPort = options.port ?? settings.listenPort ?? 0
     const workspaces = new WorkspaceManager({paths:this.paths})
     this.workspaces = workspaces
-    const forge = options.forge ?? new ForgeChannel({settings, workspaceManager:workspaces})
+    const forge = this.features.forgeDelivery
+      ? (options.forge ?? new ForgeChannel({ settings, workspaceManager: workspaces }))
+      : undefined
     const currentGitSha = this.buildInfo.gitSha ?? 'unknown'
     const preOpenSqlite = inspectExistingSqliteStartupSha(this.paths.dbPath)
     if (preOpenSqlite.nonEmpty && preOpenSqlite.recordedGitSha !== currentGitSha) {
@@ -961,24 +965,17 @@ export class CoordinatorServer {
       landingGate: async ctx => {
         if (ctx.accessMode === 'live_read') return { passed: true, satisfied: ['只读任务无需工作区交付'] }
         const remote = ctx.gitDeliveryMode !== 'local_only' && !ctx.skipRemoteDelivery
+        if (remote && !this.features.forgeDelivery) return { passed: false, summary: featureDisabledMessage('forgeDelivery'), evidence: [] }
+        const isIsolatedWrite = ctx.accessMode === 'write' && Boolean(this.domain.store.getDoc('worktree', ctx.ticketId))
+        const requireClean = ctx.requireCleanWorktree ?? (remote || isIsolatedWrite)
+        const verify = createWorkspaceLandingGate({ workspaceManager: workspaces, requireCleanWorktree: requireClean,
+          verification: settings.verification, originalWorkspaceDir: this.domain.store.getTicketIndex(ctx.ticketId)?.workspaceDir })
+        if (!remote || !forge) return await verify(ctx)
         const deliveryKey = ctx.assignmentId + ':' + ctx.generation
-        const existingResult = remote
-          ? this.domain.store.getDoc<DeliverResult>('forge_result', deliveryKey)
-          : undefined
-        const existingRequested = remote
-          ? this.domain.store.getDoc<{ readonly commit?: string; readonly ticketId?: string; readonly verificationEvidence?: readonly unknown[] }>('forge_requested', deliveryKey)
-          : undefined
-        const existingSteps = remote
-          ? (this.domain.store.getDoc<readonly ForgeStepRecord[]>('forge_steps', deliveryKey) ?? [])
-          : []
-        if (
-          remote
-          && existingResult
-          && existingResult.pushed
-          && existingResult.prCreated
-          && existingResult.prNumber
-          && (ctx.gitDeliveryMode !== 'auto_merge_authorized' || existingResult.merged)
-        ) {
+        const existingResult = this.domain.store.getDoc<DeliverResult>('forge_result', deliveryKey)
+        const existingRequested = this.domain.store.getDoc<{ readonly commit?: string; readonly ticketId?: string; readonly verificationEvidence?: readonly unknown[] }>('forge_requested', deliveryKey)
+        if (existingResult?.pushed && existingResult.prCreated && existingResult.prNumber
+          && (ctx.gitDeliveryMode !== 'auto_merge_authorized' || existingResult.merged)) {
           return {
             passed: true,
             verifiedCommit: existingResult.verifiedCommit ?? existingRequested?.commit,
@@ -986,10 +983,6 @@ export class CoordinatorServer {
             evidence: [...(existingRequested?.verificationEvidence ?? []), existingResult],
           }
         }
-        const isIsolatedWrite = ctx.accessMode === 'write' && Boolean(this.domain.store.getDoc('worktree', ctx.ticketId))
-        const requireClean = ctx.requireCleanWorktree ?? (remote || isIsolatedWrite)
-        const verify = createWorkspaceLandingGate({ workspaceManager: workspaces, requireCleanWorktree: requireClean,
-          verification: settings.verification, originalWorkspaceDir: this.domain.store.getTicketIndex(ctx.ticketId)?.workspaceDir })
         const current = () => {
           const row = this.domain.store.getTicketIndex(ctx.ticketId)
           if (!row || row.status !== 'verifying' || row.activeAssignmentId !== ctx.assignmentId || row.stopTarget
@@ -999,14 +992,8 @@ export class CoordinatorServer {
           return row
         }
         return await runForgeDeliveryWithReconcile({
-          ctx,
-          deliveryKey,
-          remote,
-          store: this.domain.store,
-          forge,
-          inspectRepoCommonDir: dir => workspaces.inspectWorkspace(dir).repoCommonDir,
-          current,
-          verify,
+          ctx, deliveryKey, remote, store: this.domain.store, forge,
+          inspectRepoCommonDir: dir => workspaces.inspectWorkspace(dir).repoCommonDir, current, verify,
         })
       },
       ...(options.clock ? { clock: options.clock } : {}),
@@ -1058,24 +1045,24 @@ export class CoordinatorServer {
     this.watchdog = new Watchdog({
       domain: this.domain,
       adapters: this.supervisor.getAdapters(),
-      policyResolver: () => getActiveWatchdogPolicy(this.paths),
+      ...(this.features.independentWatchdog ? { policyResolver: () => getActiveWatchdogPolicy(this.paths) } : {}),
       ...(options.clock ? { clock: options.clock } : {}),
       ...(options.clockMs ? { clockMs: options.clockMs } : {}),
       ...(options.monotonicMs ? { monotonicMs: options.monotonicMs } : {}),
-      semanticProbe: (row, handle, wallMs) => detectSemanticSuspect({
-        store: this.domain.store,
-        paths: this.paths,
-        hardTimeoutMs: getActiveWatchdogPolicy(this.paths).hardTimeoutMs,
-        hasDiagnoseHook: settings.diagnoseStalls === true,
-      }, row, handle, wallMs),
-      ...(settings.diagnoseStalls ? {
-        diagnose: createWatchdogSemanticDiagnoseHook({
-          domain: this.domain,
-          paths: this.paths,
-          ...(options.watchdogSemanticInvoker ? { invoker: options.watchdogSemanticInvoker } : {}),
-          ...(options.clock ? { clock: options.clock } : {}),
-          ...(options.clockMs ? { clockMs: options.clockMs } : {}),
-        }),
+      ...(this.features.watchdogSemantic ? {
+        semanticProbe: (row, handle, wallMs) => detectSemanticSuspect({
+          store: this.domain.store, paths: this.paths,
+          hardTimeoutMs: this.features.independentWatchdog ? getActiveWatchdogPolicy(this.paths).hardTimeoutMs : 30 * 60 * 1000,
+          hasDiagnoseHook: settings.diagnoseStalls === true,
+        }, row, handle, wallMs),
+        ...(settings.diagnoseStalls ? {
+          diagnose: createWatchdogSemanticDiagnoseHook({
+            domain: this.domain, paths: this.paths,
+            ...(options.watchdogSemanticInvoker ? { invoker: options.watchdogSemanticInvoker } : {}),
+            ...(options.clock ? { clock: options.clock } : {}),
+            ...(options.clockMs ? { clockMs: options.clockMs } : {}),
+          }),
+        } : {}),
       } : {}),
       ...options.watchdogOptions,
     })
@@ -1375,6 +1362,7 @@ export class CoordinatorServer {
       socketDir: this.paths.socketDir,
       buildInfo: this.buildInfo,
       hostCompatibility: this.hostCompatibility,
+      features: this.features,
     }, null, 2), { mode: 0o600 })
     chmodSync(tmpPath, 0o600)
     renameSync(tmpPath, this.paths.daemonInfoPath)
@@ -1467,7 +1455,7 @@ export class CoordinatorServer {
         this.watchdogTimer.unref?.()
       }
       const sourcesCfg = this.domain.getSettings().sources
-      if (sourcesCfg?.enabled && sourcesCfg.targets.some(t => t.enabled !== false)) {
+      if (this.features.sourcePolling && sourcesCfg?.enabled && sourcesCfg.targets.some(t => t.enabled !== false)) {
         const pollMs = Math.max(5_000, sourcesCfg.intervalMs ?? 60_000)
         this.sourcePollerTimer = setInterval(() => {
           void this.runSourcePollOnce().catch(() => {})
@@ -1533,9 +1521,6 @@ export class CoordinatorServer {
     if (this.ownsDaemonInfo) {
       this.ownsDaemonInfo = false
       try { unlinkSync(this.paths.daemonInfoPath) } catch {}
-    }
-    if (this.watchdogInFlight) {
-      try { await this.watchdogInFlight } catch {}
     }
     await this.ownedCodexAdapter?.close()
     this.domain.close()
@@ -1654,7 +1639,10 @@ export class CoordinatorServer {
       await this.handleBackupEndpoint(req, res)
       return
     }
-    if (urlPath === '/router/foreground') return this.handleForeground(req, res)
+    if (urlPath === '/router/foreground') {
+      if (!this.features.crossSurfaceTakeover) return sendJson(res, 403, { error: featureDisabledMessage('crossSurfaceTakeover') })
+      return this.handleForeground(req, res)
+    }
     if (urlPath === '/router/turn') {
       await this.handleRouterTurn(req, res)
       return
@@ -1676,10 +1664,12 @@ export class CoordinatorServer {
       return
     }
     if (urlPath === '/threads/lifecycle') {
+      if (!this.features.sourcePolling) return sendJson(res, 403, { error: featureDisabledMessage('sourcePolling') })
       await this.handleThreadLifecycleEndpoint(req, res)
       return
     }
     if (urlPath === '/sources/poll') {
+      if (!this.features.sourcePolling) return sendJson(res, 403, { error: featureDisabledMessage('sourcePolling') })
       if (req.method !== 'POST') {
         sendJson(res, 405, { error: 'Sources poll 端点仅接受 POST' })
         return
@@ -1717,6 +1707,7 @@ export class CoordinatorServer {
     }
     if (urlPath === '/watchdog/explain' && req.method === 'GET') {
       if (!this.verifyRouterAuth(req, res)) return
+      if (!this.features.independentWatchdog) return sendJson(res, 403, { error: featureDisabledMessage('independentWatchdog') })
       const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
       const ticketId = reqUrl.searchParams.get('ticket')?.trim() ?? ''
       if (!ticketId) {
@@ -2150,7 +2141,7 @@ export class CoordinatorServer {
       return
     }
     if (method === 'tools/list') {
-      sendJson(res, 200, rpcOk(rpcReq.id, { tools: ROUTER_TOOLS }))
+      sendJson(res, 200, rpcOk(rpcReq.id, { tools: filterEnabledRouterTools(ROUTER_TOOLS, this.features) }))
       return
     }
     if (method === 'resources/list') {
@@ -2542,9 +2533,6 @@ export class CoordinatorServer {
       this.resolveWaiter(reg, reason)
     }
   }
-
-
-
   private async handleForeground(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!this.verifyRouterAuth(req, res)) return
     if (req.method !== 'POST') return sendJson(res, 405, { error: '前台操作需要 POST' })
@@ -2824,6 +2812,7 @@ export class CoordinatorServer {
     const obj = asObj(body)
     try {
       const direct = typeof obj.thread === 'string' && /^local:T-\d+$/i.test(obj.thread.trim())
+      if (!direct && !this.features.sourcePolling) return sendJson(res, 403, { error: featureDisabledMessage('sourcePolling') })
       if (direct) {
         const ticketId = String(obj.thread).trim().slice(6).toUpperCase()
         const ticket = this.domain.store.getTicketIndex(ticketId)
@@ -3020,6 +3009,8 @@ export class CoordinatorServer {
 
   private async executeRouterTool(session: RouterSession, params: Record<string, unknown>, req?: IncomingMessage) {
     const name = typeof params.name === 'string' ? params.name : ''
+    const disabledToolFeature = getRouterToolFeature(name)
+    if (disabledToolFeature && !this.features[disabledToolFeature]) throw new Error(featureDisabledMessage(disabledToolFeature))
     const args = asObj(params.arguments)
 
     if ((name === 'sa_status' || name === 'sa_open_panel') && args.workspace !== undefined &&

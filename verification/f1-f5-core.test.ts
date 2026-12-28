@@ -25,6 +25,7 @@ import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { ensureIsolatedAgyGeminiDir, ensurePaths, resolvePaths } from '../src/paths.ts'
 import { buildResidentRouterPrompt, isRouterPermissionAllowed, type PersistedRouterTriggerDoc } from '../src/resident-router.ts'
 import { defaultSettingsPath } from '../src/settings.ts'
+import { withFeatures, writeFeaturesSettings } from './test-features.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -250,7 +251,7 @@ server.listen(sock)
         paths: resolvePaths({ homeDir: join(dir, 'home-codex-mismatch') }),
         port: 0,
         adapters: { memory: new InMemoryExecutorAdapter() },
-        settings: makeRouterSettings('gpt-5.6-luna', 'codex-cli'),
+        settings: withFeatures(['codexSurface'], makeRouterSettings('gpt-5.6-luna', 'codex-cli')),
         residentRouterCodexBin: fakeCodex,
       })
       await coordCodex.start()
@@ -641,6 +642,7 @@ test('F4: AGY App push-claim 归属校验/一次性消费/Hook 零模型渲染�
     const coord = new CoordinatorServer({
       paths,
       port: 0,
+      settings: withFeatures(['agyCliSurface', 'codexSurface']),
       adapters: { memory: new InMemoryExecutorAdapter() },
     })
     await coord.start()
@@ -830,6 +832,7 @@ test('V2: 多工单 sa_submit 与写模式 sa_memory 计入 appliedOps，且终�
     const coord = new CoordinatorServer({
       paths: resolvePaths({ homeDir: join(dir, 'home-ops') }),
       port: 0,
+      settings: withFeatures(['decisionMemory']),
       adapters: { memory: new InMemoryExecutorAdapter() },
       residentRouterHandler: async input => {
         calls += 1
@@ -900,6 +903,7 @@ test('V3: pendingPushClaims TTL 不超过 OutboxRelay ackTimeoutMs(30s) 且薄�
     const homeDir = join(dir, 'home-wrap')
     mkdirSync(repo, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
+    writeFeaturesSettings(homeDir, ['agyCliSurface'])
     const argvLog = join(dir, 'agy-argv.jsonl')
     const fakeAgy = join(dir, 'fake-agy-wrap.mjs')
     writeFileSync(fakeAgy, `#!/usr/bin/env node
@@ -1149,6 +1153,7 @@ test('V4: 隔离 settings 路径、AGY ACP 权限白名单与 CLI 薄包装器 H
     const coord = new CoordinatorServer({
       paths: resolvePaths({ homeDir }),
       port: 0,
+      settings: withFeatures(['agyCliSurface', 'codexSurface']),
       adapters: { memory: new InMemoryExecutorAdapter() },
       residentRouterHandler: async input => {
         if (input.envelope.kind === 'window') seenSessions.push(input.envelope.clientSessionId)
@@ -1948,6 +1953,7 @@ rl.on('line', line => {
     const recCoord = new CoordinatorServer({
       paths: recPaths,
       port: 0,
+      settings: withFeatures(['decisionMemory']),
       adapters: { 'agy-cli': recAdapter },
       residentRouterHandler: async () => ({ reply: 'noop' }),
     })
@@ -2018,6 +2024,7 @@ rl.on('line', line => {
       const polCoord = new CoordinatorServer({
         paths: resolvePaths({ homeDir: join(dir, 'home-v8-pol') }),
         port: 0,
+        settings: withFeatures(['decisionMemory']),
         adapters: { 'agy-cli': recAdapter },
         residentRouterHandler: async input => {
           try {
@@ -2121,6 +2128,7 @@ test('V9: AGY App 相同 triggerId 重入硬熔断与 DeleteAgentMessage 排队�
     const daemonDir = join(appData, 'daemon')
     mkdirSync(repo, { recursive: true })
     mkdirSync(homeDir, { recursive: true })
+    writeFeaturesSettings(homeDir, ['agyCliSurface'])
     mkdirSync(logDir, { recursive: true })
     mkdirSync(undelDir, { recursive: true })
     mkdirSync(daemonDir, { recursive: true })
@@ -2178,6 +2186,7 @@ test('V9: AGY App 相同 triggerId 重入硬熔断与 DeleteAgentMessage 排队�
     const coord = new CoordinatorServer({
       paths: resolvePaths({ homeDir }),
       port: 0,
+      settings: withFeatures(['agyCliSurface', 'codexSurface']),
       adapters: { memory: new InMemoryExecutorAdapter() },
       residentRouterHandler: async input => {
         const txt = input.items.map(item => item.text).join('\n')

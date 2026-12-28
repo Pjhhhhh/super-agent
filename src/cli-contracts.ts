@@ -1,6 +1,7 @@
 import type { CanarySuiteResult } from './canary.ts'
 import type { AutoRoutePolicy, PoolKey } from './contracts.ts'
 import type { DeployReleaseResult } from './deploy.ts'
+import type { FeatureFlags } from './features.ts'
 import type { DaemonBuildInfo, ReleaseMeta } from './paths.ts'
 import type { LedgerReport } from './report.ts'
 
@@ -55,6 +56,7 @@ export interface DoctorOutput {
   readonly hooks: DoctorHooksInfo
   readonly settingsHealth: DoctorSettingsHealth
   readonly hostCompatibility: DoctorHostCompatibility
+  readonly features?: FeatureFlags
 }
 
 export interface PolicyStatusOutput {

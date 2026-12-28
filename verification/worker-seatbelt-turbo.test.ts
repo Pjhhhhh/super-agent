@@ -322,7 +322,7 @@ rl.on('line', line => {
     }
 
     process.env.CAPTURE_ENV_FILE = captureOptIn
-    const optInAdapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400, useSeatbelt: true })
+    const optInAdapter = new AgyCliAdapter({ paths, agyBin: mockAgy, homeEnvDir: fakeHome, stopGraceMs: 400, useSeatbelt: true, seatbeltFeatureEnabled: true })
     assert.equal(optInAdapter.capabilities.isolation, 'seatbelt')
     try {
       const h = await optInAdapter.startAssignment({

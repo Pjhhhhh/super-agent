@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { withFeatures } from './test-features.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
@@ -49,7 +50,7 @@ function setupRunningTicket(dir: string, clock: ReturnType<typeof makeClock>, se
   mkdirSync(workspaceDir, { recursive: true })
   const paths = resolvePaths({ homeDir })
   const settings: HostRoutingSettings = {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['watchdogSemantic', 'watchdogAutoStop', 'independentWatchdog', 'modelProofGate']),
     diagnoseStalls: true,
     guardrails: { ...DEFAULT_HOST_ROUTING_SETTINGS.guardrails, defaultMaxDurationMs: 4 * 60 * 60 * 1000 },
     ...settingsOverride,
@@ -330,7 +331,7 @@ test('watchdog-semantic: 多协议裁决解析、证据包截断与 CoordinatorS
     const adapter = new InMemoryExecutorAdapter()
     const coord = new CoordinatorServer({
       paths,
-      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: true },
+      settings: { ...withFeatures(['watchdogSemantic', 'watchdogAutoStop', 'independentWatchdog']), diagnoseStalls: true },
       port: 0,
       adapters: { memory: adapter },
       watchdogIntervalMs: null,
@@ -483,7 +484,7 @@ test('watchdog-semantic: 空输出替身不冒充请求模型，真实转录证�
     const coord = new CoordinatorServer({
       paths,
       settings: {
-        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        ...withFeatures(['watchdogSemantic', 'watchdogAutoStop', 'independentWatchdog']),
         diagnoseStalls: true,
         pools: {
           ...DEFAULT_HOST_ROUTING_SETTINGS.pools,
@@ -573,7 +574,7 @@ test('watchdog-semantic: 冷却期后重复诊断保持提醒去重且独立累�
     const coord = new CoordinatorServer({
       paths,
       settings: {
-        ...DEFAULT_HOST_ROUTING_SETTINGS,
+        ...withFeatures(['watchdogSemantic', 'watchdogAutoStop', 'independentWatchdog']),
         diagnoseStalls: true,
       },
       port: 0,

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { withFeatures } from './test-features.ts'
 import { promisify } from 'node:util'
 import vm from 'node:vm'
 import {
@@ -37,7 +38,7 @@ function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 
 function makeSettings(maxWorkers = 10): HostRoutingSettings {
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['agyCliSurface', 'codexSurface', 'crossSurfaceTakeover', 'sourcePolling']),
     pools: {
       'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], maxWorkers },
       'agy-cli': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-cli'], maxWorkers },

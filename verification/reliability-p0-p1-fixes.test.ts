@@ -14,6 +14,7 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { withFeatures } from './test-features.ts'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings, type HostWorkerAdapter } from '../src/contracts.ts'
 import { runCanarySuite } from '../src/canary.ts'
 import { deployRelease } from '../src/deploy.ts'
@@ -54,7 +55,7 @@ function commitFile(repoDir: string, fileName: string, content: string, message:
 
 function makeBudgetSettings(overrides?: { defaultBudgetTokens?: number; defaultMaxDurationMs?: number; defaultMaxSteps?: number }): HostRoutingSettings {
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['hardBudget', 'canaryGate', 'ledgerReport']),
     guardrails: {
       ...DEFAULT_HOST_ROUTING_SETTINGS.guardrails,
       ...overrides,
@@ -298,7 +299,7 @@ test('P0-3: 只读单模型未证实保留完整结论并标注，写单同条�
       }),
     })
 
-    const domain = new Domain({ dbPath: paths.dbPath, workspaces })
+    const domain = new Domain({ dbPath: paths.dbPath, settings: withFeatures(['modelProofGate']), workspaces })
     const adapter = makeUnconfirmedAdapter()
     try {
       const [roTicket] = domain.submit({
@@ -676,7 +677,7 @@ test('默认配置取消硬 Token/时长/步数熔断（复现高缓存 5.09M �
     const clock = () => new Date(nowMs).toISOString()
     const domain = new Domain({
       dbPath: join(dir, 'state.sqlite'),
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['hardBudget']),
       clock,
       clockMs: () => nowMs,
     })
@@ -724,7 +725,7 @@ test('显式预算按非缓存 Token 核算且人工恢复按新代次重计', a
     const clock = () => new Date(nowMs).toISOString()
     const domain = new Domain({
       dbPath: join(dir, 'state.sqlite'),
-      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      settings: withFeatures(['hardBudget']),
       clock,
       clockMs: () => nowMs,
     })

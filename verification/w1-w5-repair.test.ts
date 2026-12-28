@@ -16,6 +16,7 @@ import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { ingestLocalSource } from '../src/local-source.ts'
 import { selectRoleModel } from '../src/model-router.ts'
 import { resolvePaths } from '../src/paths.ts'
+import { withFeatures } from './test-features.ts'
 
 const exec = promisify(execFile)
 const CLI_BIN = resolve('bin/super-agent.mjs')
@@ -39,7 +40,7 @@ function makeSettings(overrides?: {
 }): HostRoutingSettings {
   const maxWorkers = overrides?.maxPerPool ?? 8
   return {
-    ...DEFAULT_HOST_ROUTING_SETTINGS,
+    ...withFeatures(['sourcePolling', 'decisionMemory', 'crossSurfaceTakeover', 'independentWatchdog']),
     pools: {
       'agy-app': { ...DEFAULT_HOST_ROUTING_SETTINGS.pools['agy-app'], maxWorkers },
       'agy-cli': {

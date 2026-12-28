@@ -55,6 +55,7 @@ import {
 } from './paths.ts'
 import { buildTakeoverCommand, formatTokenUsage, formatWorkspaceLabel, launchRexObserver, runWatchObserver } from './rex-observer.ts'
 import { defaultSettingsPath, loadHostRoutingSettings } from './settings.ts'
+import { disabledFeatureForCliCommand, featureDisabledMessage, readFeaturesSafe, resolveRuntimeFeatureFlags } from './features.ts'
 import { SourcePoller } from './source-poller.ts'
 import { socketDisplay } from './codex-inbox.ts'
 import { formatInboxReceiptLines, listenInbox } from './inbox.ts'
@@ -723,6 +724,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
   const parsed = parseCliArgs(rest)
   const homeOverride = parsed.flags.get('--home')
+  const settingsOverride = parsed.flags.get('--settings')
+  const disabledFeature = disabledFeatureForCliCommand(command, parsed, resolveRuntimeFeatureFlags({ homeDir: homeOverride, settingsPath: settingsOverride }))
+  if (disabledFeature) throw new Error(featureDisabledMessage(disabledFeature))
   if (
     command === 'takeover'
     && parsed.positionals[0]?.trim()
@@ -811,8 +815,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     })
     return
   }
-  const settingsOverride = parsed.flags.get('--settings')
-
   const envLsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
   const envCsrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
   const skipEndpointSync = new Set(['watchdog', 'policy', 'on', 'off', 'backup', 'install-hooks']).has(command)
@@ -1057,10 +1059,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     }
     const localMeta = readReleaseMeta()
     const localGitSha = resolveRepoGitSha()
+    const settingsFile = settingsOverride ?? defaultSettingsPath(homeOverride)
     const diag = inspectDoctorDiagnostics({
       agyHooksPath: parsed.flags.get('--agy-hooks') ?? join(homedir(), '.gemini', 'config', 'hooks.json'),
       codexHooksPath: parsed.flags.get('--codex-hooks') ?? join(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'), 'hooks.json'),
-      settingsFile: parsed.flags.get('--settings') ?? defaultSettingsPath(),
+      settingsFile,
       launchdPointsToRelease,
     })
     const conn = (() => { try { return loadDaemonConnection(homeOverride) } catch { return null } })()
@@ -1098,6 +1101,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       hooks: diag.hooks,
       settingsHealth: diag.settingsHealth,
       hostCompatibility,
+      features: readFeaturesSafe(settingsFile),
     } satisfies DoctorOutput
     process.stdout.write(`${JSON.stringify(doctorPayload, null, 2)}\n`)
     return
@@ -2324,26 +2328,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
       if (deny || defer) throw new Error('--target 不能与 --deny 或 --defer 同时使用')
     }
     const targetTicketId = targetTrim ? targetTrim.toUpperCase() : undefined
-    const reply = parsed.flags.get('--reply')
-    const fg = foreground()
-    const approveWorkspace = parsed.flags.get('--workspace')?.trim() || undefined
-    const result = await callRouterMcpTool(
-      conn,
-      'sa_resolve_attention',
-      {
-        ...fg,
-        opId: randomUUID(),
-        attentionId,
-        ...(allow ? { allow: true } : deny ? { allow: false } : {}),
-        ...(defer ? { defer: true } : {}),
-        ...(targetTicketId !== undefined ? { targetTicketId } : {}),
-        ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
-        ...(reply !== undefined ? { reply } : {}),
-      },
-      fg.surface,
-      fg.clientSessionId,
-      approveWorkspace,
-    )
+    const reply = parsed.flags.get('--reply'), fg = foreground(), approveWorkspace = parsed.flags.get('--workspace')?.trim() || undefined
+    const result = await callRouterMcpTool(conn, 'sa_resolve_attention', {
+      ...fg, opId: randomUUID(), attentionId,
+      ...(allow ? { allow: true } : deny ? { allow: false } : {}),
+      ...(defer ? { defer: true } : {}),
+      ...(targetTicketId !== undefined ? { targetTicketId } : {}),
+      ...(parsed.booleans.has('--once-approval') ? { scope: 'once' } : {}),
+      ...(reply !== undefined ? { reply } : {}),
+    }, fg.surface, fg.clientSessionId, approveWorkspace)
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     return
   }
