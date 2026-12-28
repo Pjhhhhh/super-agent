@@ -4,15 +4,28 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
-function parseRootArg(argv) {
+function parseArgs(argv) {
+  let root = resolve(import.meta.dirname, '..')
+  let checkRatchet = false
+  let ratchetBase = 'origin/main'
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--root' && argv[i + 1]) return resolve(argv[i + 1])
-    if (argv[i].startsWith('--root=')) return resolve(argv[i].slice('--root='.length))
+    const arg = argv[i]
+    if (arg === '--root' && argv[i + 1]) {
+      root = resolve(argv[++i])
+    } else if (arg.startsWith('--root=')) {
+      root = resolve(arg.slice('--root='.length))
+    } else if (arg === '--check-allowlist-ratchet') {
+      checkRatchet = true
+    } else if (arg === '--ratchet-base' && argv[i + 1]) {
+      ratchetBase = argv[++i]
+    } else if (arg.startsWith('--ratchet-base=')) {
+      ratchetBase = arg.slice('--ratchet-base='.length)
+    }
   }
-  return resolve(import.meta.dirname, '..')
+  return { root, checkRatchet, ratchetBase }
 }
 
-const REPO_ROOT = parseRootArg(process.argv.slice(2))
+const { root: REPO_ROOT, checkRatchet: CHECK_ALLOWLIST_RATCHET, ratchetBase: RATCHET_BASE } = parseArgs(process.argv.slice(2))
 const NEW_SRC_FILE_LINE_MAX = 600
 const LEGACY_BATCH_RE = /^(?:w\d+|r\d+|f\d+|p\d+|l\d+)-/
 const SUPPRESSION_RE = /@ts-ignore|@ts-expect-error|eslint-disable|biome-ignore/
@@ -48,24 +61,24 @@ const VERIFICATION_ANY_ALLOWLIST = new Map([
 ])
 
 const SRC_FILE_LINE_ALLOWLIST = new Map([
-  ['src/adapters/agy-cli.ts', 1651],
-  ['src/adapters/codex-app-server.ts', 2016],
-  ['src/assignment-supervisor.ts', 786],
-  ['src/cli.ts', 2800],
-  ['src/contracts.ts', 1400],
-  ['src/domain.ts', 8440],
-  ['src/forge-channel.ts', 1009],
-  ['src/http-mcp.ts', 3865],
+  ['src/adapters/agy-cli.ts', 1630],
+  ['src/adapters/codex-app-server.ts', 2001],
+  ['src/assignment-supervisor.ts', 777],
+  ['src/cli.ts', 2773],
+  ['src/contracts.ts', 1388],
+  ['src/domain.ts', 8420],
+  ['src/forge-channel.ts', 994],
+  ['src/http-mcp.ts', 3844],
   ['src/input-evidence.ts', 729],
-  ['src/model-proof.ts', 820],
-  ['src/outbox-relay.ts', 872],
-  ['src/panel.ts', 2347],
-  ['src/resident-router.ts', 1871],
-  ['src/store.ts', 1184],
-  ['src/watchdog-semantic.ts', 1050],
-  ['src/watchdog.ts', 1030],
-  ['src/workspace-guard.ts', 2123],
-  ['src/workspace-manager.ts', 1259],
+  ['src/model-proof.ts', 805],
+  ['src/outbox-relay.ts', 866],
+  ['src/panel.ts', 2333],
+  ['src/resident-router.ts', 1866],
+  ['src/store.ts', 1174],
+  ['src/watchdog-semantic.ts', 790],
+  ['src/watchdog.ts', 1026],
+  ['src/workspace-guard.ts', 2119],
+  ['src/workspace-manager.ts', 1254],
 ])
 
 const LEGACY_BATCH_TEST_ALLOWLIST = new Set([
@@ -224,11 +237,102 @@ function checkDocsAndAssets() {
   }
 }
 
+function parseSrcFileLineAllowlist(source) {
+  const blockMatch = /const\s+SRC_FILE_LINE_ALLOWLIST\s*=\s*new\s+Map\(\s*\[([\s\S]*?)\]\s*\)/.exec(source)
+  if (!blockMatch) return null
+  const withoutComments = blockMatch[1]
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '')
+  const entryRe = /\[\s*(['"])([^'"]+)\1\s*,\s*(\d+)\s*\]/g
+  const map = new Map()
+  for (const match of withoutComments.matchAll(entryRe)) {
+    const file = match[2]
+    const limit = Number(match[3])
+    if (map.has(file) || !Number.isSafeInteger(limit)) return null
+    map.set(file, limit)
+  }
+  const leftover = withoutComments.replace(entryRe, '').replace(/[\s,]/g, '')
+  if (leftover.length > 0) return null
+  return map
+}
+
+function resolveGitRef(ref) {
+  try {
+    execFileSync('git', ['-C', REPO_ROOT, 'rev-parse', '--verify', '--quiet', ref], {
+      stdio: 'ignore',
+      timeout: 5000,
+    })
+    return ref
+  } catch {
+    return null
+  }
+}
+
+function readGitShow(spec) {
+  try {
+    return execFileSync('git', ['-C', REPO_ROOT, 'show', spec], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    })
+  } catch {
+    return null
+  }
+}
+
+function checkAllowlistRatchet(baseRef) {
+  if (!existsSync(join(REPO_ROOT, '.git'))) {
+    errors.push('SRC_FILE_LINE_ALLOWLIST 棘轮检查失败: 当前目录不是 Git 仓库')
+    return
+  }
+  const resolvedRef = resolveGitRef(baseRef) ?? (baseRef === 'origin/main' ? resolveGitRef('main') : null)
+  if (!resolvedRef) {
+    errors.push(`SRC_FILE_LINE_ALLOWLIST 棘轮检查失败: 找不到基线引用 ${baseRef}`)
+    return
+  }
+  const baseSource = readGitShow(`${resolvedRef}:scripts/lint-guard.mjs`)
+  if (baseSource === null) {
+    errors.push(`SRC_FILE_LINE_ALLOWLIST 棘轮检查失败: 无法读取 ${resolvedRef}:scripts/lint-guard.mjs`)
+    return
+  }
+  const baseMap = parseSrcFileLineAllowlist(baseSource)
+  if (!baseMap) {
+    errors.push(`SRC_FILE_LINE_ALLOWLIST 棘轮检查失败: 无法解析基线 ${resolvedRef}:scripts/lint-guard.mjs`)
+    return
+  }
+  const guardPath = join(REPO_ROOT, 'scripts/lint-guard.mjs')
+  if (!existsSync(guardPath)) {
+    errors.push('SRC_FILE_LINE_ALLOWLIST 棘轮检查失败: 缺少工作区 scripts/lint-guard.mjs')
+    return
+  }
+  const workingSource = readFileSync(guardPath, 'utf8')
+  const candidates = [{ label: 'working tree', source: workingSource }]
+  const stagedSource = readGitShow(':scripts/lint-guard.mjs')
+  if (stagedSource !== null && stagedSource !== workingSource) {
+    candidates.push({ label: 'staged', source: stagedSource })
+  }
+  for (const { label, source } of candidates) {
+    const candMap = parseSrcFileLineAllowlist(source)
+    if (!candMap) {
+      errors.push(`SRC_FILE_LINE_ALLOWLIST 棘轮检查失败: 无法解析 ${label} 的 scripts/lint-guard.mjs`)
+      continue
+    }
+    for (const [file, nextLimit] of candMap) {
+      if (!baseMap.has(file)) {
+        errors.push(`SRC_FILE_LINE_ALLOWLIST 禁止新增豁免文件 (${label}): ${file} (${nextLimit})`)
+      } else if (nextLimit > baseMap.get(file)) {
+        errors.push(`SRC_FILE_LINE_ALLOWLIST 禁止上调上限 (${label}): ${file} (${baseMap.get(file)} -> ${nextLimit})`)
+      }
+    }
+  }
+}
+
 checkVendorImmutable()
 checkSuppressions()
 checkStoreSaveDocAndAny()
 checkSrcFileSizesAndTestNames()
 checkDocsAndAssets()
+if (CHECK_ALLOWLIST_RATCHET) checkAllowlistRatchet(RATCHET_BASE)
 
 if (errors.length > 0) {
   console.error(errors.join('\n'))
