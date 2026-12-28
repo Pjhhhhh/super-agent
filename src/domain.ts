@@ -155,13 +155,11 @@ import {
 } from './domain/startup-reconcile.ts'
 import {
   getReconcileAudit as getReconcileAuditInStore,
-  persistReconcileProbeReason as persistReconcileProbeReasonInStore,
   reconcile as reconcileFlow,
   ReconcileError,
   type ReconcileContext,
   type ReconcileErrorCode,
   type ReconcileInput,
-  type ReconcileSnapshot,
 } from './domain/reconcile.ts'
 import {
   handbackTrigger as handbackTriggerFlow,
@@ -218,6 +216,20 @@ import {
   type ControlContext,
   type ControlInput,
 } from './domain/control.ts'
+import {
+  dispatchLaunches as dispatchLaunchesFlow,
+  evaluateDue as evaluateDueFlow,
+  hasPendingReconcileWork as hasPendingReconcileWorkFlow,
+  listReadyWaitingParents as listReadyWaitingParentsFlow,
+  prepareExecution as prepareExecutionFlow,
+  type DispatchContext,
+} from './domain/dispatch-launches.ts'
+import {
+  dispatchDeliveries as dispatchDeliveriesFlow,
+  dispatchStops as dispatchStopsFlow,
+  dispatchTick as dispatchTickFlow,
+  reconcileUncertainInputs as reconcileUncertainInputsFlow,
+} from './domain/dispatch-tick.ts'
 
 interface AssessmentRef {
   readonly evalId: string
@@ -370,11 +382,6 @@ const ticketRef = (id: string) => `ticket:${id}`
 const eventRef = (id: string) => `event:${id}`
 const reportRef = (id: string) => `report:${id}`
 const attentionRef = (id: string) => `attention:${id}`
-function isRateLimitError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'status' in error
-    && (error.status === 429 || error.status === '429')
-}
-
 function rateLimitReason(limit: AssignmentRateLimit, detail: string): string {
   const action = limit.kind === 'backoff' ? '宿主限流退避' : '宿主限流降级'
   return `${action}: 429 ${limit.reason}。${detail}`
@@ -439,6 +446,8 @@ export class Domain {
   private readonly manualPoolBackoff = new Map<PoolKey, number>()
   private readonly verifyingInFlight = new Set<string>()
   private readonly deferredInputUntilMs = new Map<string, number>()
+  private readonly delivering = new Map<string, Promise<void>>()
+  private readonly stopping = new Map<string, Promise<void>>()
   private settings: HostRoutingSettings
   private policy: Policy
 
@@ -4250,6 +4259,40 @@ export class Domain {
     }
   }
 
+  private dispatchCtx(): DispatchContext {
+    return {
+      store: this.store, engine: this.engine, settings: this.settings, workspaces: this.workspaces,
+      delivering: this.delivering, stopping: this.stopping, deferredInputUntilMs: this.deferredInputUntilMs,
+      now: () => this.now(),
+      requireTicket: id => this.requireTicket(id),
+      activeHandle: row => this.activeHandle(row),
+      ticketAccount: row => this.ticketAccount(row),
+      resolveIsolateWorktreeMode: row => this.resolveIsolateWorktreeMode(row),
+      findRepoOccupations: row => this.findRepoOccupations(row),
+      isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b),
+      evaluateChildBlockers: id => this.evaluateChildBlockers(id),
+      isRateLimited: row => this.isRateLimited(row),
+      rateLimit: row => this.rateLimit(row),
+      recordRateLimit: (t, a, g) => this.recordRateLimit(t, a, g),
+      selectRunnable: () => this.selectRunnable(),
+      isMigrationFrozen: id => this.isMigrationFrozen(id),
+      beginLaunch: id => this.beginLaunch(id),
+      recordWorkerHandle: (h, c) => this.recordWorkerHandle(h, c),
+      confirmLaunch: input => this.confirmLaunch(input),
+      abortLaunch: input => this.abortLaunch(input),
+      getStoredInputDeliveries: id => this.getStoredInputDeliveries(id),
+      saveStoredInputDeliveries: (id, recs) => this.saveStoredInputDeliveries(id, recs),
+      buildCorePendingWorkerInputs: (row, gen) => this.buildCorePendingWorkerInputs(row, gen),
+      pendingInputs: id => this.pendingInputs(id),
+      markInputsDelivered: (id, a, g, ids, turn) => this.markInputsDelivered(id, a, g, ids, turn),
+      needsReconcile: (id, reason, a, g, opts) => this.needsReconcile(id, reason, a, g, opts),
+      confirmInterrupted: (id, a, g, reason) => this.confirmInterrupted(id, a, g, reason),
+      confirmStopped: (id, a, g) => this.confirmStopped(id, a, g),
+      resumeVerification: (id, adapters) => this.resumeVerification(id, adapters),
+      reconcileCtx: () => this.reconcileCtx(),
+    }
+  }
+
   private getPendingExternalInputs(ticketId: string): PendingExternalInputDoc[] {
     return getPendingExternalInputsStore(this.store, ticketId)
   }
@@ -4449,558 +4492,52 @@ export class Domain {
     return safeAutoRecoverOrphanFlow(this.handbackAutoRecoverCtx(), input)
   }
 
-  private async prepareExecution(
+  private prepareExecution(
     ctx: LaunchContext,
     row: TicketIndexRow,
     adapter?: HostWorkerAdapter,
   ): Promise<LaunchContext> {
-    const manager = this.workspaces
-    if (!manager || isNoWorkspace(row.workspaceDir) || ctx.accessMode !== 'write') return ctx
-    const rawIsolateMode = this.resolveIsolateWorktreeMode(row)
-    const hasPendingVirtualLease = this.store.listLeases().some(
-      lease => lease.ticketId === row.id && lease.workspaceDir === `sa:worktree-pending:${row.id}`,
-    )
-    const isolateMode = (
-      hasPendingVirtualLease
-      && rawIsolateMode !== 'never'
-      && manager.inspectWorkspace(row.workspaceDir).isGitRepo
-    )
-      ? 'always'
-      : rawIsolateMode
-    const otherOccupations = this.findRepoOccupations(row)
-    const existing = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
-    this.store.saveDoc('prepare_workspace_started', ctx.launchAttemptId, true)
-    const {tree, workspaceDir, repoCommonDir} = await manager.prepareWrite({
-      workspaceDir: row.workspaceDir,
-      ticketId: row.id,
-      generation: ctx.generation,
-      ...(row.title ? { title: row.title } : {}),
-      isolateMode,
-      ...(existing ? { existing } : {}),
-      otherOccupations,
-    })
-    this.store.atomic(() => {
-      const current = this.requireTicket(row.id)
-      if (current.launchAttemptId !== ctx.launchAttemptId || current.status !== 'launching') throw new Error('工单已变更')
-      if (!tree) {
-        const overlapsWorkspace = (otherDir: string) =>
-          !otherDir.startsWith('sa:worktree-pending:')
-          && (this.isSameOrSubpath(otherDir, workspaceDir) || this.isSameOrSubpath(workspaceDir, otherDir))
-        const overlappingLease = this.store.listLeases().find(
-          lease => lease.ticketId !== row.id && overlapsWorkspace(lease.workspaceDir),
-        )
-        if (overlappingLease) {
-          throw new Error(`回退原工作目录失败：目录 ${workspaceDir} 已被工单 ${overlappingLease.ticketId} 租约占用`)
-        }
-        for (const parentRow of this.store.listTicketIndices({ status: 'verifying' })) {
-          if (parentRow.id === row.id) continue
-          const join = this.store.getDoc<{ workspaceDir?: string; workspaceProtected?: boolean }>('parent_join', parentRow.id)
-          if (join?.workspaceProtected && join.workspaceDir && overlapsWorkspace(join.workspaceDir) && !isDescendantOf(this.store, row.id, parentRow.id)) {
-            throw new Error(`回退原工作目录失败：目录 ${workspaceDir} 受父工单 ${parentRow.id} 汇聚保护`)
-          }
-        }
-      }
-      if (tree) this.store.saveDoc('worktree', row.id, tree)
-      const launchBaseCommit = tree?.baseCommit ?? manager.currentCommit(workspaceDir)
-      if (launchBaseCommit) {
-        this.store.saveDoc('launch_base_commit', ctx.launchAttemptId, launchBaseCommit)
-      }
-      this.store.updateTicketIndex({
-        ...current,
-        repoCommonDir,
-        ...(tree ? { isolateWorktree: true } : {}),
-      })
-      this.store.releaseLease(row.id, ctx.assignmentId)
-      this.store.acquireLease({workspaceDir, repoCommonDir, ticketId: row.id,
-        assignmentId:ctx.assignmentId, generation:ctx.generation, mode:ctx.accessMode, dirty:false, acquiredAt:this.now()})
-    })
-    return {...ctx, repoCommonDir, workspaceDir, instructions: tree
-      ? ctx.instructions + '\n只在隔离目录 ' + workspaceDir + ' 工作（分支 ' + tree.branchName + '）；' + (adapter?.adapter === 'codex-app-server'
-        ? 'Codex 沙箱保护 .git 只读，请勿自行执行 git add/commit/push，修改就绪后直接调用 sa_worker_report 由 Coordinator 统一提交合入。'
-        : '调用 sa_worker_report 前必须精确 git add 目标文件并完成本地 git commit（严禁 git add -A 与 git push）。')
-      : ctx.instructions}
+    return prepareExecutionFlow(this.dispatchCtx(), ctx, row, adapter)
   }
 
   evaluateDue(): void {
-    this.engine.evaluateDue()
+    evaluateDueFlow(this.dispatchCtx())
   }
 
   listReadyWaitingParents(): string[] {
-    const ready: string[] = []
-    for (const row of this.store.listTicketIndices({ status: 'verifying' })) {
-      if (!row.activeAssignmentId) continue
-      const join = this.store.getDoc<{ assignmentId: string; generation: number }>('parent_join', row.id)
-      if (join && join.assignmentId === row.activeAssignmentId && join.generation === row.activeGeneration) {
-        if (this.evaluateChildBlockers(row.id).activeBlockers.length === 0) {
-          ready.push(row.id)
-        }
-      }
-    }
-    return ready
+    return listReadyWaitingParentsFlow(this.dispatchCtx())
   }
 
   hasPendingReconcileWork(): boolean {
-    if (this.store.threads.active().some(t => t.pending.length > 0 || t.evaluating !== undefined)) return true
-    if (this.store.listEffects('delivery').length > 0) return true
-    if (this.listReadyWaitingParents().length > 0) return true
-    return this.store.listTicketIndices().some(t =>
-      (t.status === 'queued' && !this.isRateLimited(t))
-      || t.status === 'pause_requested'
-      || t.status === 'cancel_requested'
-      || (t.status === 'needs_reconcile' && t.stopTarget === 'cancelled'))
+    return hasPendingReconcileWorkFlow(this.dispatchCtx())
   }
 
-  private readonly delivering = new Map<string, Promise<void>>()
-
-  async dispatchLaunches(
+  dispatchLaunches(
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
     poolFilter?: PoolKey,
   ): Promise<DispatchSummary> {
-    this.engine.evaluateDue()
-    const launched: string[] = []
-    const errors: { ticketId: string; message: string }[] = []
-
-    const poolScope = poolFilter ? resolveEffectiveExecutionPool(poolFilter) : undefined
-    const candidates = this.selectRunnable().filter(
-      candidate => (!poolScope || resolveEffectiveExecutionPool(candidate.poolKey) === poolScope)
-        && !this.isMigrationFrozen(candidate.id),
-    )
-    const executorFor = (pool: PoolKey) => adapters[this.settings.pools[resolveEffectiveExecutionPool(pool)].adapter] ?? adapters.memory
-    const executors = new Set(candidates.map(candidate => executorFor(candidate.poolKey)))
-    await Promise.all([...executors].map(async executor => {
-      for (const candidate of candidates.filter(item => executorFor(item.poolKey) === executor)) {
-        let plan: DispatchHandle | null
-        try {
-          plan = this.beginLaunch(candidate.id)
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error)
-          const latest = this.store.getTicketIndex(candidate.id)
-          if (latest && latest.status === 'queued') {
-            this.store.updateTicketIndex({ ...latest, status: 'paused', waitReason: msg, updatedAt: this.now() })
-          }
-          errors.push({ ticketId: candidate.id, message: msg })
-          continue
-        }
-        if (!plan) continue
-        const adapterKind = this.settings.pools[resolveEffectiveExecutionPool(plan.poolKey)].adapter
-        const adapter = adapters[adapterKind] ?? adapters.memory
-        if (!adapter || adapterKind === 'agy-app') {
-          const reason = adapterKind === 'agy-app' ? 'AGY App 已退出后台执行池，禁止启动 App Worker' : `缺少适配器 ${adapterKind}`
-          this.abortLaunch({
-            ticketId: plan.ticketId,
-            poolKey: plan.poolKey,
-            assignmentId: plan.ctx.assignmentId,
-            generation: plan.ctx.generation,
-            launchAttemptId: plan.ctx.launchAttemptId,
-            reason,
-          })
-          errors.push({ ticketId: plan.ticketId, message: reason })
-          continue
-        }
-
-        try {
-          const ctx = await this.prepareExecution(plan.ctx, candidate, adapter)
-          const current = this.requireTicket(plan.ticketId)
-          if (current.status !== 'launching' || current.launchAttemptId !== ctx.launchAttemptId) continue
-          this.store.saveDoc('launch_requested', ctx.launchAttemptId, true)
-          const handle = await adapter.startAssignment(ctx, plan.roleModel)
-          this.recordWorkerHandle(handle, ctx)
-          const confirmed = this.confirmLaunch({
-            ticketId: plan.ticketId,
-            assignmentId: plan.ctx.assignmentId,
-            generation: plan.ctx.generation,
-            launchAttemptId: plan.ctx.launchAttemptId,
-            handle,
-          })
-          if (confirmed) launched.push(plan.ticketId)
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error)
-          const rate429 = isRateLimitError(error)
-          const aborted = this.abortLaunch({
-            ticketId: plan.ticketId,
-            poolKey: plan.poolKey,
-            assignmentId: plan.ctx.assignmentId,
-            generation: plan.ctx.generation,
-            launchAttemptId: plan.ctx.launchAttemptId,
-            reason: msg,
-            isRateLimit429: rate429,
-            retryAfterMs: rate429 ? parseRetryAfterMs(msg) : undefined,
-            model: plan.roleModel.model,
-            account: this.ticketAccount(candidate),
-          })
-          errors.push({ ticketId: plan.ticketId, message: aborted.rateLimit ? aborted.waitReason ?? msg : msg })
-        }
-      }
-    }))
-
-    return { launched, delivered: [], stopped: [], errors }
+    return dispatchLaunchesFlow(this.dispatchCtx(), adapters, poolFilter)
   }
 
-  async reconcileUncertainInputs(
+  reconcileUncertainInputs(
     ticketId: string,
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
   ): Promise<boolean> {
-    const row = this.store.getTicketIndex(ticketId)
-    if (!row || !row.activeAssignmentId) return false
-    const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-    if (!handle || handle.generation !== row.activeGeneration) return false
-    const deliveries = this.getStoredInputDeliveries(row.id)
-    const uncertain = deliveries.filter(d => Boolean(d.inFlightAttemptId))
-    if (uncertain.length === 0) return false
-    const adapter = adapters[handle.adapter]
-    const candidateInputs = this.buildCorePendingWorkerInputs(row, handle.generation).map(item => ({
-      ...item,
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-    }))
-    const workerHandle: WorkerHandle = {
-      adapter: handle.adapter,
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-      hostSessionId: handle.hostSessionId,
-      hostTurnId: handle.hostTurnId,
-      pgid: handle.pgid,
-    }
-    let changed = false
-    let needsHuman = false
-    let canResumeRunning = false
-    const foundIds: string[] = []
-    const nextDeliveries = [...deliveries]
-    for (let i = 0; i < nextDeliveries.length; i += 1) {
-      const rec = nextDeliveries[i]!
-      if (!rec.inFlightAttemptId) continue
-      const baseInput = candidateInputs.find(w => w.id === rec.inputId)
-      const inputItem: WorkerInput | undefined = baseInput
-        ? {
-            ...baseInput,
-            attemptId: rec.inFlightAttemptId ?? rec.attemptId,
-            assignmentId: rec.assignmentId ?? handle.assignmentId,
-            generation: rec.generation ?? handle.generation,
-            sentAt: rec.sentAt ?? rec.updatedAt,
-            hostTurnId: rec.hostTurnId ?? handle.hostTurnId ?? null,
-          }
-        : undefined
-      if (!inputItem || !adapter?.checkInputInHistory) {
-        nextDeliveries[i] = { ...rec, state: 'unknown', updatedAt: this.now() }
-        needsHuman = true
-        changed = true
-        continue
-      }
-      let probe: 'found' | 'missing' | 'unknown'
-      try {
-        probe = await adapter.checkInputInHistory(workerHandle, inputItem)
-      } catch {
-        probe = 'unknown'
-      }
-      if (probe === 'found') {
-        nextDeliveries[i] = { ...rec, state: 'in_history', inFlightAttemptId: null, updatedAt: this.now() }
-        foundIds.push(rec.inputId)
-        canResumeRunning = true
-        changed = true
-      } else if (probe === 'missing') {
-        nextDeliveries[i] = { ...rec, state: 'queued', inFlightAttemptId: null, updatedAt: this.now() }
-        canResumeRunning = true
-        changed = true
-      } else {
-        nextDeliveries[i] = { ...rec, state: 'unknown', updatedAt: this.now() }
-        needsHuman = true
-        changed = true
-      }
-    }
-    this.store.atomic(() => {
-      const fresh = this.store.getTicketIndex(row.id)
-      if (!fresh || fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation) {
-        changed = false
-        return
-      }
-      if (changed) this.saveStoredInputDeliveries(fresh.id, nextDeliveries)
-      if (!needsHuman && canResumeRunning && fresh.status === 'needs_reconcile') {
-        this.store.outbox.withdraw(key('reconcile-alert', fresh.id, handle.assignmentId, String(handle.generation)))
-        this.store.updateTicketIndex({ ...fresh, status: 'running', waitReason: null, updatedAt: this.now() })
-      }
-      if (foundIds.length > 0) {
-        this.markInputsDelivered(fresh.id, handle.assignmentId, handle.generation, foundIds, handle.hostTurnId ?? undefined)
-      }
-      if (needsHuman) {
-        this.needsReconcile(fresh.id, '断连重启后未能确认追加输入是否进入宿主历史，禁止盲目重发', handle.assignmentId, handle.generation)
-      }
-    })
-    return changed
+    return reconcileUncertainInputsFlow(this.dispatchCtx(), ticketId, adapters)
   }
 
-  async dispatchDeliveries(
+  dispatchDeliveries(
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
   ): Promise<DispatchSummary> {
-    const delivered: string[] = []
-    const stopped: string[] = []
-    const errors: { ticketId: string; message: string }[] = []
-
-    const effects = this.store.listEffects('delivery')
-    await Promise.all(effects.map(async effect => {
-      const row = this.store.getTicketIndex(effect.ticketId)
-      if (!row || row.status !== 'running' || row.activeAssignmentId !== effect.id || this.rateLimit(row) || this.isMigrationFrozen(row.id)) return
-      const handle = this.store.getWorkerHandle(effect.id)
-      const adapter = handle ? adapters[handle.adapter] : undefined
-      if (!handle || !adapter) return
-      const previous = this.delivering.get(handle.assignmentId)
-      if (previous) return previous
-
-      const run = (async () => {
-        if (this.getStoredInputDeliveries(row.id).some(d => Boolean(d.inFlightAttemptId))) {
-          await this.reconcileUncertainInputs(row.id, adapters)
-          const refreshed = this.requireTicket(row.id)
-          if (refreshed.status !== 'running' || refreshed.activeAssignmentId !== handle.assignmentId) return
-        }
-        const batch = this.pendingInputs(row.id)
-        if (this.isMigrationFrozen(row.id)) return
-        if (!batch.length) {
-          this.store.atomic(() => this.store.delivered(handle.assignmentId))
-          return
-        }
-        const deferKey = `${handle.assignmentId}:${handle.generation}`
-        const hasInterrupt = batch.some(item => item.kind === 'follow' && item.interrupt !== false)
-        const deferUntil = this.deferredInputUntilMs.get(deferKey) ?? 0
-        if (!hasInterrupt && deferUntil > Date.now()) return
-        if (hasInterrupt) this.deferredInputUntilMs.delete(deferKey)
-        const batchIds = new Set(batch.map(item => item.id))
-        const attemptId = batch[0]!.attemptId
-        const sendAt = this.now()
-        this.store.atomic(() => {
-          const existing = this.getStoredInputDeliveries(row.id)
-          const updated = existing.map(d => (
-            batchIds.has(d.inputId)
-              ? {
-                  ...d,
-                  attemptId: batch.find(item => item.id === d.inputId)?.attemptId ?? d.attemptId,
-                  attempts: d.attempts + 1,
-                  inFlightAttemptId: attemptId,
-                  assignmentId: handle.assignmentId,
-                  generation: handle.generation,
-                  sentAt: sendAt,
-                  updatedAt: sendAt,
-                }
-              : d
-          ))
-          for (const item of batch) {
-            if (!updated.some(d => d.inputId === item.id)) {
-              updated.push({
-                inputId: item.id,
-                attemptId: item.attemptId,
-                kind: item.kind,
-                textPreview: item.text.replace(/\s+/g, ' ').trim().slice(0, 80),
-                state: 'queued',
-                attempts: 1,
-                hostTurnId: null,
-                inFlightAttemptId: attemptId,
-                assignmentId: handle.assignmentId,
-                generation: handle.generation,
-                sentAt: sendAt,
-                updatedAt: sendAt,
-              })
-            }
-          }
-          this.saveStoredInputDeliveries(row.id, updated)
-        })
-        const enrichedBatch = batch.map(item => ({
-          ...item,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          sentAt: sendAt,
-          hostTurnId: handle.hostTurnId ?? null,
-        }))
-        let ack: Awaited<ReturnType<HostWorkerAdapter['deliverInput']>>
-        try {
-          ack = await adapter.deliverInput({
-            adapter: handle.adapter,
-            assignmentId: handle.assignmentId,
-            generation: handle.generation,
-            hostSessionId: handle.hostSessionId,
-            hostTurnId: handle.hostTurnId,
-            pgid: handle.pgid,
-          }, enrichedBatch)
-        } catch (error) {
-          const current = this.requireTicket(row.id)
-          if (current.status === 'running' && current.activeAssignmentId === handle.assignmentId
-            && current.activeGeneration === handle.generation) {
-            const existing = this.getStoredInputDeliveries(row.id)
-            const at = this.now()
-            this.saveStoredInputDeliveries(
-              row.id,
-              existing.map(d => (batchIds.has(d.inputId) ? { ...d, state: 'unknown' as const, updatedAt: at } : d)),
-            )
-            const limit = isRateLimitError(error)
-              ? this.recordRateLimit(row.id, handle.assignmentId, handle.generation) : undefined
-            const detail = '无法确认追加输入是否送达 ' + String(error)
-            const reason = limit ? rateLimitReason(limit, detail) : detail
-            this.needsReconcile(row.id, reason, handle.assignmentId, handle.generation)
-            errors.push({ ticketId: row.id, message: limit ? reason : String(error) })
-          }
-          return
-        }
-        const after = this.requireTicket(row.id)
-        if (after.status !== 'running' || after.activeAssignmentId !== handle.assignmentId ||
-            after.activeGeneration !== handle.generation) return
-        if (ack.attemptId !== batch[0]!.attemptId) {
-          this.needsReconcile(row.id, '追加输入的回执编号不匹配', handle.assignmentId, handle.generation)
-          return
-        }
-        if (ack.accepted) {
-          this.deferredInputUntilMs.delete(deferKey)
-          const existing = this.getStoredInputDeliveries(row.id)
-          const at = this.now()
-          this.saveStoredInputDeliveries(
-            row.id,
-            existing.map(d => (
-              batchIds.has(d.inputId)
-                ? { ...d, state: 'host_accepted' as const, hostTurnId: ack.hostTurnId ?? d.hostTurnId ?? null, inFlightAttemptId: null, updatedAt: at }
-                : d
-            )),
-          )
-          const updated = this.markInputsDelivered(
-            row.id,
-            handle.assignmentId,
-            handle.generation,
-            batch.map(item => item.id),
-            ack.hostTurnId,
-          )
-          if (updated) delivered.push(row.id)
-        } else {
-          if (ack.unavailable !== true) this.deferredInputUntilMs.set(deferKey, Date.now() + 15_000)
-          const existing = this.getStoredInputDeliveries(row.id)
-          const at = this.now()
-          this.saveStoredInputDeliveries(
-            row.id,
-            existing.map(d => (
-              batchIds.has(d.inputId)
-                ? {
-                    ...d,
-                    state: 'queued' as const,
-                    attempts: ack.unavailable === true ? d.attempts : Math.max(0, d.attempts - 1),
-                    inFlightAttemptId: null,
-                    updatedAt: at,
-                  }
-                : d
-            )),
-          )
-          if (ack.unavailable === true) {
-            const fresh = this.requireTicket(row.id)
-            if (fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation
-              || fresh.status !== 'running') return
-            const reason = ack.reason?.trim() || '宿主无法向当前 Assignment 追加输入'
-            if (fresh.accessMode === 'live_read' || adapter.capabilities?.canStopHard === true) {
-              this.store.updateTicketIndex({
-                ...fresh, status: 'pause_requested', stopTarget: 'queued', waitReason: reason, updatedAt: this.now(),
-              })
-            } else {
-              this.needsReconcile(row.id, reason, handle.assignmentId, handle.generation)
-            }
-          } else if (!adapter.capabilities?.canSteerInFlight || adapter.probeQuiescenceOnce) {
-            const q = await (!adapter.capabilities?.canSteerInFlight
-              ? (adapter.probeQuiescenceOnce?.(handle) ?? adapter.confirmQuiescence(handle))
-              : adapter.probeQuiescenceOnce!(handle))
-            const current = this.requireTicket(row.id)
-            if (current.activeAssignmentId !== handle.assignmentId || current.activeGeneration !== handle.generation
-              || current.status !== 'running') return
-            if (q.unknown) {
-              this.needsReconcile(row.id, q.reason ?? '追加时原执行状态未知', handle.assignmentId, handle.generation)
-            } else if (q.quiescent) {
-              this.confirmInterrupted(row.id, handle.assignmentId, handle.generation, '原执行已退出，携带未确认输入重新调度')
-              stopped.push(row.id)
-            } else {
-              this.store.updateTicketIndex({ ...current, waitReason: ack.reason?.trim() || '追加输入等待执行端确认' })
-            }
-          } else {
-            const fresh = this.requireTicket(row.id)
-            if (fresh.status === 'running' && fresh.activeAssignmentId === handle.assignmentId) {
-              this.store.updateTicketIndex({ ...fresh, waitReason: ack.reason?.trim() || '追加输入等待执行端确认' })
-            }
-          }
-        }
-      })().finally(() => this.delivering.delete(handle.assignmentId))
-
-      this.delivering.set(handle.assignmentId, run)
-      return run
-    }))
-
-    return { launched: [], delivered, stopped, errors }
+    return dispatchDeliveriesFlow(this.dispatchCtx(), adapters)
   }
 
-  async dispatchTick(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
-    const launches = await this.dispatchLaunches(adapters)
-    const deliveries = await this.dispatchDeliveries(adapters)
-    const controls = await this.dispatchStops(adapters)
-    for (const parentId of this.listReadyWaitingParents()) {
-      await this.resumeVerification(parentId, adapters).catch(() => {})
-    }
-    return {
-      launched: launches.launched,
-      delivered: deliveries.delivered,
-      stopped: [...deliveries.stopped, ...controls.stopped],
-      errors: [...launches.errors, ...deliveries.errors, ...controls.errors],
-    }
+  dispatchTick(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
+    return dispatchTickFlow(this.dispatchCtx(), adapters)
   }
 
-  private readonly stopping = new Map<string, Promise<void>>()
-
-  async dispatchStops(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
-    const stopped: string[] = []
-    const errors: { ticketId:string; message:string }[] = []
-    const requests = this.store.listTicketIndices().filter(
-      row => !this.isMigrationFrozen(row.id)
-        && (STOP_REQUESTED_STATUSES.has(row.status) || (row.status === 'needs_reconcile' && row.stopTarget === 'cancelled')),
-    )
-    await Promise.all(requests.map(async row => {
-      const handle = this.activeHandle(row)
-      if (!handle || handle.generation !== row.activeGeneration) return
-      const id = handle.assignmentId
-      const previous = this.stopping.get(id)
-      if (previous) return previous
-      const stopSnapshot: ReconcileSnapshot = {
-        ticketId: row.id,
-        surface: row.surface,
-        clientSessionId: row.clientSessionId,
-        workspaceDir: row.workspaceDir,
-        foregroundRevision: this.store.foregroundRevision(row.id),
-        activeAssignmentId: id,
-        activeGeneration: handle.generation,
-        stopTarget: row.stopTarget,
-        requirementsVersion: row.requirementsVersion,
-      }
-      const stop = async () => {
-        const adapter = adapters[handle.adapter]
-        if (!adapter) throw new Error('停止时无法连接执行端')
-        if (!this.store.getDoc('stop_requested', id)) {
-          await adapter.requestStop(handle, row.waitReason ?? (row.stopTarget === 'cancelled' ? 'cancel' : row.status))
-          this.store.saveDoc('stop_requested', id, true)
-        }
-        if (row.status === 'needs_reconcile') return
-        const nonHardStop = adapter.capabilities?.canStopHard === false
-        const q = nonHardStop && adapter.probeQuiescenceOnce
-          ? await adapter.probeQuiescenceOnce(handle) : await adapter.confirmQuiescence(handle)
-        if (q.unknown) throw new Error(q.reason ?? '停止结果未知')
-        if (!q.quiescent && nonHardStop) return
-        if (!q.quiescent) throw new Error(q.reason ?? '仍有残留子进程')
-        const current = this.requireTicket(row.id)
-        if (current.activeAssignmentId !== id || current.activeGeneration !== handle.generation ||
-            !STOP_REQUESTED_STATUSES.has(current.status)) return
-        this.confirmStopped(row.id, id, handle.generation)
-        stopped.push(row.id)
-      }
-      const pending = stop().catch(error => {
-        const message = '停止确认未静默 ' + String(error)
-        const latest = this.requireTicket(row.id)
-        if (STOP_REQUESTED_STATUSES.has(latest.status)) {
-          this.needsReconcile(row.id, message, id, handle.generation)
-          errors.push({ticketId:row.id, message})
-        } else if (latest.status === 'needs_reconcile') {
-          persistReconcileProbeReasonInStore(this.reconcileCtx(), stopSnapshot, message)
-          errors.push({ticketId:row.id, message})
-        }
-      }).finally(()=>this.stopping.delete(id))
-      this.stopping.set(id, pending)
-      return pending
-    }))
-    return {launched:[], delivered:[], stopped, errors}
+  dispatchStops(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {
+    return dispatchStopsFlow(this.dispatchCtx(), adapters)
   }
 
   canReadReference(ref: string, workspace: string, channel?: ChannelContext): boolean {
