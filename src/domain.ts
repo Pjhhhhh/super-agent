@@ -159,6 +159,14 @@ import {
   enforceMigrationStopBarrier as enforceMigrationStopBarrierFlow,
   finalizeStoppedMigration as finalizeStoppedMigrationFlow,
 } from './domain/takeover-barrier.ts'
+import {
+  budgetUsageSinceReset as budgetUsageSinceResetInStore,
+  checkAndTripHardBudget as checkAndTripHardBudgetFlow,
+  resolveEffectiveBudget as resolveEffectiveBudgetFlow,
+  tripAnomalyPause as tripAnomalyPauseFlow,
+  tripBudgetBreaker as tripBudgetBreakerFlow,
+  type BudgetAnomalyContext,
+} from './domain/budget-and-anomaly.ts'
 
 interface AssessmentRef {
   readonly evalId: string
@@ -2252,7 +2260,7 @@ export class Domain {
       ...(keepOrchestrator ? { orchestrator: poolBase.orchestrator } : {}),
       ...(!locked && poolBase.fallbacks ? { fallbacks: poolBase.fallbacks } : {}),
     }
-    const tokenUsage = this.budgetUsageSinceReset(row.id)
+    const tokenUsage = budgetUsageSinceResetInStore(this.store, row.id)
     return {
       role,
       complexity,
@@ -2553,55 +2561,11 @@ export class Domain {
       readonly evidence?: readonly string[]
     },
   ): TicketView | null {
-    return this.store.atomic(() => {
-      const row = this.store.getTicketIndex(ticketId)
-      if (!row || row.stopTarget !== null || !['running', 'waiting', 'needs_reconcile'].includes(row.status)) return row ? this.view(row) : null
-      if (row.activeAssignmentId !== assignmentId || row.activeGeneration !== generation) return this.view(row)
-      const at = this.now()
-      const displayTitle = row.title || row.id
-      const waitReason = `[Watchdog 异常自动暂停] ${anomaly.reason}`
-      this.store.saveDoc('watchdog_anomaly', `${row.id}:${assignmentId}:${generation}`, {
-        ticketId: row.id,
-        assignmentId,
-        generation,
-        kind: anomaly.kind,
-        reason: anomaly.reason,
-        fingerprint: anomaly.fingerprint,
-        ...(anomaly.evidence ? { evidence: anomaly.evidence } : {}),
-        at,
-      })
-      this.store.updateTicketIndex({
-        ...row,
-        status: 'pause_requested',
-        stopTarget: 'paused',
-        waitReason,
-        updatedAt: at,
-      })
-      const core = this.coreTicket(row)
-      if (core.channels[0]) {
-        this.store.enqueueOutbox({
-          id: key('watchdog-autopause', row.id, assignmentId, String(generation), anomaly.fingerprint),
-          channel: core.channels[0],
-          kind: 'notice',
-          ticketId: row.id,
-          text: `[Watchdog 异常自动暂停] ${displayTitle}: ${anomaly.reason}，已自动暂停并保留现场供核查或恢复。`,
-        }, true)
-      }
-      return this.view(this.requireTicket(row.id))
-    })
-  }
-
-  private budgetUsageSinceReset(ticketId: string): TokenUsageSummary | null {
-    const baseGen = getTicketMeta(this.store, ticketId).budgetBaseGeneration ?? 0
-    return aggregateTokenUsage(this.store.listWorkerHandlesByTicket(ticketId).filter(h => h.generation > baseGen).map(h => h.tokenUsage))
+    return tripAnomalyPauseFlow(this.budgetAnomalyCtx(), ticketId, assignmentId, generation, anomaly)
   }
 
   resolveEffectiveBudget(ticketId: string): { readonly budgetTokens: number | null; readonly maxDurationMs: number | null; readonly maxSteps: number | null } {
-    const meta = getTicketMeta(this.store, ticketId)
-    const g = this.settings.guardrails
-    const pick = (a: number | null | undefined, b: number | undefined): number | null =>
-      typeof a === 'number' && a > 0 ? a : (typeof b === 'number' && b > 0 ? b : null)
-    return { budgetTokens: pick(meta.budgetTokens, g.defaultBudgetTokens), maxDurationMs: pick(meta.maxDurationMs, g.defaultMaxDurationMs), maxSteps: pick(meta.maxSteps, g.defaultMaxSteps) }
+    return resolveEffectiveBudgetFlow(this.budgetAnomalyCtx(), ticketId)
   }
 
   tripBudgetBreaker(
@@ -2610,96 +2574,11 @@ export class Domain {
     generation: number,
     breach: { readonly kind: 'tokens' | 'duration' | 'steps'; readonly actual: number; readonly limit: number },
   ): TicketView | null {
-    return this.store.atomic(() => {
-      const row = this.store.getTicketIndex(ticketId)
-      if (!row || row.stopTarget !== null || !['running', 'waiting', 'needs_reconcile'].includes(row.status)) return row ? this.view(row) : null
-      if (row.activeAssignmentId !== assignmentId || row.activeGeneration !== generation) return this.view(row)
-      const at = this.now()
-      const kindLabel = breach.kind === 'tokens' ? '非缓存 Token' : breach.kind === 'duration' ? '运行时长(ms)' : '步数'
-      const reason = `[预算熔断] ${kindLabel} 超限 (${breach.actual}/${breach.limit})，已自动请求暂停`
-      this.store.saveDoc('budget_breach', row.id, {
-        ticketId: row.id,
-        assignmentId,
-        generation,
-        kind: breach.kind,
-        actual: breach.actual,
-        limit: breach.limit,
-        at,
-      })
-      this.store.updateTicketIndex({
-        ...row,
-        status: 'pause_requested',
-        stopTarget: 'paused',
-        waitReason: reason,
-        updatedAt: at,
-      })
-      const core = this.coreTicket(row)
-      if (core.channels[0]) {
-        const displayTitle = row.title || row.id
-        this.store.enqueueOutbox({
-          id: key('budget-breaker', row.id, assignmentId, String(generation)),
-          channel: core.channels[0],
-          kind: 'notice',
-          ticketId: row.id,
-          text: `[预算熔断自动暂停] ${displayTitle}: ${kindLabel} 已达 ${breach.actual}（上限 ${breach.limit}），已触发硬熔断暂停。`,
-        }, true)
-      }
-      return this.view(this.requireTicket(row.id))
-    })
-  }
-
-  private emitBudgetWarningIfNeeded(
-    row: TicketIndexRow,
-    assignmentId: string,
-    generation: number,
-    warning: { readonly kind: 'tokens' | 'duration' | 'steps'; readonly actual: number; readonly limit: number },
-  ): void {
-    const threshold = Math.floor(warning.limit * 0.8)
-    if (warning.limit <= 0 || warning.actual < threshold) return
-    const warnKey = `${row.id}:${assignmentId}:${generation}:${warning.kind}`
-    if (this.store.getDoc('budget_warning', warnKey)) return
-    const kindLabel = warning.kind === 'tokens' ? '非缓存 Token' : warning.kind === 'duration' ? '运行时长(ms)' : '步数'
-    const pct = Math.round((warning.actual / warning.limit) * 100)
-    const displayTitle = row.title || row.id
-    this.store.saveDoc('budget_warning', warnKey, { ...warning, pct, at: this.now() })
-    const core = this.coreTicket(row)
-    if (core.channels[0]) {
-      this.store.enqueueOutbox({
-        id: key('budget-warning', row.id, assignmentId, String(generation), warning.kind),
-        channel: core.channels[0],
-        kind: 'notice',
-        ticketId: row.id,
-        text: `[预算提醒] ${displayTitle}: ${kindLabel} 已达 ${warning.actual}（上限 ${warning.limit} 的 ${pct}%），接近自动熔断阈值。`,
-      }, true)
-    }
+    return tripBudgetBreakerFlow(this.budgetAnomalyCtx(), ticketId, assignmentId, generation, breach)
   }
 
   checkAndTripHardBudget(ticketId: string, assignmentId: string, generation: number, observedSteps?: number): TicketView | null {
-    if (!isFeatureEnabled(this.settings, 'hardBudget')) return null
-    const row = this.store.getTicketIndex(ticketId)
-    const handle = this.store.getWorkerHandle(assignmentId)
-    if (!row || !handle || handle.generation !== generation || row.activeAssignmentId !== assignmentId) return null
-    if (row.stopTarget !== null || !['running', 'waiting'].includes(row.status)) return null
-    const budget = this.resolveEffectiveBudget(ticketId)
-    if (budget.budgetTokens === null && budget.maxDurationMs === null && budget.maxSteps === null) return null
-    const spentTokens = budget.budgetTokens !== null ? nonCachedTokenCount(this.budgetUsageSinceReset(ticketId)) : 0
-    if (budget.budgetTokens !== null && spentTokens > budget.budgetTokens) {
-      return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'tokens', actual: spentTokens, limit: budget.budgetTokens })
-    }
-    const startedMs = Date.parse(handle.startedAt)
-    const elapsedMs = !Number.isNaN(startedMs) ? Math.max(0, this.clockMs() - startedMs) : 0
-    if (budget.maxDurationMs !== null && elapsedMs > budget.maxDurationMs) {
-      return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'duration', actual: elapsedMs, limit: budget.maxDurationMs })
-    }
-    const stepsDoc = this.store.getDoc<{ count: number }>('assignment_steps', `${assignmentId}:${generation}`)
-    const steps = Math.max(stepsDoc?.count ?? 0, observedSteps ?? 0)
-    if (budget.maxSteps !== null && steps > budget.maxSteps) {
-      return this.tripBudgetBreaker(ticketId, assignmentId, generation, { kind: 'steps', actual: steps, limit: budget.maxSteps })
-    }
-    if (budget.budgetTokens !== null) this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'tokens', actual: spentTokens, limit: budget.budgetTokens })
-    if (budget.maxDurationMs !== null) this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'duration', actual: elapsedMs, limit: budget.maxDurationMs })
-    if (budget.maxSteps !== null) this.emitBudgetWarningIfNeeded(row, assignmentId, generation, { kind: 'steps', actual: steps, limit: budget.maxSteps })
-    return null
+    return checkAndTripHardBudgetFlow(this.budgetAnomalyCtx(), ticketId, assignmentId, generation, observedSteps)
   }
 
   recordTokenUsage(assignmentId: string, generation: number, usage: TokenUsageSummary): TicketView | null {
@@ -4858,6 +4737,18 @@ export class Domain {
       hasUnapprovedExternalInputs: id => this.hasUnapprovedExternalInputs(id),
       advanceApprovedExternalInputs: (id, at) => this.advanceApprovedExternalInputs(id, at),
       scheduleCancelledWorktreeReclaim: id => this.scheduleCancelledWorktreeReclaim(id),
+    }
+  }
+
+  private budgetAnomalyCtx(): BudgetAnomalyContext {
+    return {
+      store: this.store,
+      settings: this.settings,
+      now: () => this.now(),
+      clockMs: () => this.clockMs(),
+      view: row => this.view(row),
+      coreTicket: row => this.coreTicket(row),
+      requireTicket: id => this.requireTicket(id),
     }
   }
 
