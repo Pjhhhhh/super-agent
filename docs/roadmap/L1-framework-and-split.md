@@ -77,7 +77,7 @@ F 类和 B 类大文件（`panel.ts`、`codex-app-server.ts`）处于冻结状�
 
 ## T1.6 层验收
 
-Status: todo
+Status: done
 
 - T1.2～T1.5 中的所有文件都达到行数目标。
 - 完整运行 `npm run verify:isolated`（后台运行，或超时设置 ≥ 1200 秒），记录 `tests`、`pass`、`fail` 汇总。
