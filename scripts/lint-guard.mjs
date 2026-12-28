@@ -64,7 +64,7 @@ const SRC_FILE_LINE_ALLOWLIST = new Map([
   ['src/adapters/agy-cli.ts', 1630],
   ['src/adapters/codex-app-server.ts', 2001],
   ['src/assignment-supervisor.ts', 777],
-  ['src/cli.ts', 2362],
+  ['src/cli.ts', 1976],
   ['src/contracts.ts', 1388],
   ['src/domain.ts', 2959],
   ['src/forge-channel.ts', 994],
