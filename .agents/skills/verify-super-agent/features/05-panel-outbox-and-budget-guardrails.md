@@ -1,5 +1,7 @@
 # 05 — Panel, Outbox & Budget Guardrails
 
+> 状态：已关闭，不跑（覆盖已关闭功能 `features.hardBudget` / `features.ledgerReport` / `features.independentWatchdog`，脚本保留）。
+
 ## Sub-features
 - Real MCP panel resource read (`sa_open_panel` + `resources/read` on `ui://super-agent/panel.html`).
 - Exact 4-tab ordering check matching `src/panel.ts`: `总览` -> `Router` -> `Worker` -> `回执`.

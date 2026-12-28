@@ -44,28 +44,31 @@ Checks:
 
 ## Drive
 
-Run all 10 scenarios (add `--live-hosts` to execute real `agy-cli` and `codex-cli` Workers):
+Run scenarios by status (add `--live-hosts` to execute real Workers; pass `--enable-features` when running scenarios that cover disabled B/C flags):
+
+- **核心场景（默认可跑）**：`01`、`02`、`07`、`08`
+- **AGENTS.md 门禁场景（改动沙箱/Hook/适配器必跑，照常可跑）**：`03`、`04 --live-hosts`
+- **已关闭，不跑（脚本保留）**：`05`、`06`、`09`、`10`（及 `verify-release-canary.mjs`），仅在对应 `features.*` 开关接回时恢复
 
 ```bash
 node .agents/skills/verify-super-agent/scripts/run-scenario.mjs \
-  --scenario all \
-  --live-hosts \
+  --scenario 01 \
   --evidence-dir .gemini/tmp/verify-evidence
 ```
 
 Individual scenarios (`--scenario 01`..`10`) map 1:1 to [features/README.md](features/README.md):
-1. `01-daemon-cli-and-doctor`
-2. `02-auto-route-hooks-and-takeover`
-3. `03-seatbelt-pty-and-worktree-isolation`
-4. `04-live-worker-e2e-agy-and-codex`
-5. `05-panel-outbox-and-budget-guardrails`
-6. `06-deploy-rollback-canary-and-report`
-7. `07-auto-route-concurrent-write-and-continuity`
-8. `08-daily-ux-lifecycle-fastpath-pushclaim-and-recovery`
-9. `09-daily-ux-attention-complexity-follow-and-diagnose`
-10. `10-daily-ux-watchdog-autostop-reconcile-and-handback`
+1. `01-daemon-cli-and-doctor`（核心）
+2. `02-auto-route-hooks-and-takeover`（核心；`takeover` 子项随 `features.crossSurfaceTakeover` 关闭）
+3. `03-seatbelt-pty-and-worktree-isolation`（门禁必跑，照常可跑）
+4. `04-live-worker-e2e-agy-and-codex`（门禁必跑 `--live-hosts`，照常可跑）
+5. `05-panel-outbox-and-budget-guardrails`（**已关闭，不跑**：`features.hardBudget` / `features.ledgerReport` / `features.independentWatchdog`）
+6. `06-deploy-rollback-canary-and-report`（**已关闭，不跑**：`features.canaryGate` / `features.ledgerReport`）
+7. `07-auto-route-concurrent-write-and-continuity`（核心）
+8. `08-daily-ux-lifecycle-fastpath-pushclaim-and-recovery`（核心；`takeover` 子项随 `features.crossSurfaceTakeover` 关闭）
+9. `09-daily-ux-attention-complexity-follow-and-diagnose`（**已关闭，不跑**：`features.decisionMemory` / `features.independentWatchdog`）
+10. `10-daily-ux-watchdog-autostop-reconcile-and-handback`（**已关闭，不跑**：`features.watchdogAutoStop` / `features.sourcePolling`）
 
-Isolated release canary check (supports `agy-cli`, `codex-cli`, or `all`; pass `--home <dir>` or `--production` only when explicitly authorized):
+Isolated release canary check（**已关闭，不跑**：随 `features.canaryGate` / `features.ledgerReport` 关闭；脚本保留）:
 
 ```bash
 node .agents/skills/verify-super-agent/scripts/verify-release-canary.mjs \

@@ -1,13 +1,13 @@
 # Super Agent
 
-遵循上游 `dsh-superagent-prototype`（MIT）核心概念的异步多代理协调领域，覆盖连续多任务协调、隔离执行与按需交付。
+遵循上游 `dsh-superagent-prototype`（MIT）核心概念的异步多代理协调领域，当前围绕 **AGY App** 主入口提供连续多任务协调、隔离执行与本地按需交付。
 
 ## Language
 
 ### 来源、评估与授权
 
 **Source**:
-持续产生外部事件的入口实现与实例配置，覆盖本机终端会话（`source:local`）与远端代码托管事件。
+持续产生外部事件的入口实现与实例配置，当前主线使用本机会话入口（`source:local`）；外部代码托管来源轮询已关闭（`features.sourcePolling`）。
 _Avoid_: Webhook 钩子、事件源
 
 **Trigger**:
@@ -19,11 +19,11 @@ _Avoid_: 消息事件、请求包
 _Avoid_: 会话流、聊天窗口
 
 **Channel**:
-对应 **Thread** 的写入与回复通道，承接 **Router** 确认、中间提问、分支推送与合并请求等外部输出。
+对应 **Thread** 的写入与回复通道，承接 **Router** 确认、中间提问与结果回投；远端 PR 推送通道已关闭（`features.forgeDelivery`）。
 _Avoid_: 回调地址、输出端
 
 **Policy**:
-控制谁可发起工作、命中哪些评估规则以及启用何种接受模式的版本化规则集，修改策略版本不撤销既有 **Mandate**。在本地三端入口（`source:local`：`agy-app`、`agy-cli`、`codex-cli`）下，`Policy` 同时承载版本化的自动路由门控（`Auto-Route Gate`，含默认 `passthrough` 与按接入端 `inherit | auto-route | passthrough` 覆盖），仅决定前台宿主新发话是否默认进入只读 **Router** 发起 **Eval**（与暂停待处理评估的 `Policy.paused` 严格区分），切换门控不撤销既有 **Mandate**，也不阻塞显式 `sa_submit`。`/direct` 单回合免检仅签发临时回合租约，不改变 `Policy` 版本。
+控制谁可发起工作、命中哪些评估规则以及启用何种接受模式的版本化规则集，修改策略版本不撤销既有 **Mandate**。在 `source:local`（当前主入口 `agy-app`；`agy-cli` 与 `codex-cli` 前台已关闭）下，`Policy` 同时承载版本化的自动路由门控（`Auto-Route Gate`，默认 `passthrough`），仅决定前台宿主新发话是否默认进入只读 **Router** 发起 **Eval**（与 `Policy.paused` 严格区分），切换门控不撤销既有 **Mandate**，也不阻塞显式 `sa_submit`。`/direct` 单回合免检仅签发临时回合租约，不改变 `Policy` 版本。
 _Avoid_: 全局开关、权限表
 
 **Eval**:
@@ -45,7 +45,7 @@ _Avoid_: 执行令牌、权限票据
 _Avoid_: 任务、子任务、Job
 
 **Subscription**:
-**Ticket** 与某个 **Thread** 之间的订阅关联，通过扇出（`Fan-out`）将后续新消息送达对应工单的 **Executor**。
+**Ticket** 与某个 **Thread** 之间的订阅关联，通过扇出（`Fan-out`）将后续新消息送达对应工单的 **Executor**。当前仅保留 `local:T-*` Fast Path；外部来源订阅工具与 CLI 已关闭（`features.sourcePolling`）。
 _Avoid_: 监听关系、主题绑定
 
 **Input**:
@@ -71,7 +71,7 @@ _Avoid_: 消息回执、回调队列
 ### 角色与工作区隔离
 
 **Router**:
-由 **Coordinator** 持久托管的只读常驻轻量协调会话，按生态隔离维护 `agy-cli`（承接 `agy-app` 与 `agy-cli`）与 `codex-cli` 独立槽位，仅暴露协调工具。生效 **Policy** 为 `auto-route` 或显式调用协调入口时，它承担 **Eval** 研判、拆单与自然语言协调。归属明确的答复与控制优先走零模型 Fast Path；达到软轮转阈值（默认 35 轮或累计缓存 100 万 Token）时自动轮转会话，协调开销与后台 **Worker** 分账核算。
+由 **Coordinator** 持久托管的只读常驻轻量协调会话，当前主线维护 `agy-cli` 槽位（承接 `agy-app` 前台），仅暴露协调工具。生效 **Policy** 为 `auto-route` 或显式调用协调入口时，它承担 **Eval** 研判、拆单与自然语言协调。归属明确的答复与控制优先走零模型 Fast Path；达到软轮转阈值（默认 35 轮或累计缓存 100 万 Token）时自动轮转会话，协调开销与后台 **Worker** 分账核算。
 _Avoid_: 前台助手、ControlSurface
 
 **Coordinator**:
@@ -79,7 +79,7 @@ _Avoid_: 前台助手、ControlSurface
 _Avoid_: OrchestratorLedger、总控网关
 
 **Executor**:
-遵循内核抽象端口（`start` / `deliver` / `stop` / `checkInputInHistory`）、具体拉起并管理后台运行实例的执行端口实现，当前由 `agy-cli` 与 `codex-cli` 双后台执行池（`ExecutionPoolKey`）承接全部后台执行与主动接管迁移。
+遵循内核抽象端口（`start` / `deliver` / `stop` / `checkInputInHistory`）、具体拉起并管理后台运行实例的执行端口实现，当前主线由 `agy-cli` 后台执行池承接（`codex-cli` 池已关闭，`features.codexSurface`）。
 _Avoid_: WorkerRuntime、执行驱动
 
 **Worker**:
@@ -87,7 +87,7 @@ _Avoid_: WorkerRuntime、执行驱动
 _Avoid_: 子代理容器、执行器
 
 **Watchdog**:
-独立运行的只读巡检角色，正常等待与休眠期间保持零模型开销，并识别系统唤醒、长任务检查点、`parent_join` 豁免、健康多文件审计与宿主失联。仅在命中以下条件时触发零模型自动暂停：致命环境/PTY/沙箱错误（`>=2` 次）、完全相同行号区间死循环连读（`>=4` 次）、活跃推理 `>=6` 步且同类错误/拒绝重复 `>=4` 次，或无诊断钩子时连续 3 次进展与证据完全相同。单文件无写连读（`>=20` 次）与高步数写单零编辑仅发软告警。疑似偏离交由只读语义诊断并独立分账，仅在确认停滞或连续失败时发起有限安全恢复。
+独立运行的只读巡检角色，当前主线仅启用确定性静默探测、休眠唤醒宽限与重启对账；异常自动暂停（`features.watchdogAutoStop`）、语义诊断（`features.watchdogSemantic`）与独立观察进程（`features.independentWatchdog`）均已默认关闭。
 _Avoid_: HealthWatchdog、心跳定时器
 
 **Access Mode**:

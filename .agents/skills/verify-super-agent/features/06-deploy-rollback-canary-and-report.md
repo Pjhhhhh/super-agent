@@ -1,5 +1,7 @@
 # 06 — Deploy, Rollback, Canary & Report
 
+> 状态：已关闭，不跑（覆盖已关闭功能 `features.canaryGate` / `features.ledgerReport`，脚本保留）。
+
 ## Sub-features
 - Atomic release deploy (`deployRelease` with `syncHooks: true`) updating `<releasesRoot>/current` and syncing both AGY and Codex `hooks.json` files to `<releasesRoot>/current/bin/auto-route-hook.mjs`.
 - Automatic rollback on canary failure (`canaryFn` returning `{ ok: false }`) and canary crash (`canaryFn` throwing) with temporary local `/healthz` old-SHA health verification, returning `rolledBack: true` and `canaryOk: false`.
