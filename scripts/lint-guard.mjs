@@ -78,7 +78,7 @@ const SRC_FILE_LINE_ALLOWLIST = new Map([
   ['src/watchdog-semantic.ts', 790],
   ['src/watchdog.ts', 1026],
   ['src/workspace-guard.ts', 2119],
-  ['src/workspace-manager.ts', 994],
+  ['src/workspace-manager.ts', 886],
 ])
 
 const LEGACY_BATCH_TEST_ALLOWLIST = new Set([
