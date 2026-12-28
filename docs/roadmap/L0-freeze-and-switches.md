@@ -14,7 +14,7 @@ Status: done
 
 ## T0.2 测绘巨型文件与模块接线
 
-Status: doing
+Status: done
 
 **只读任务，不改代码。** 产出 `docs/roadmap/module-map.md`（新建）。内容如下：
 
@@ -31,7 +31,7 @@ Status: doing
 
 ## T0.3 加 `features` 开关并关闭暂缓功能
 
-Status: todo（依赖：T0.2 分类经用户确认）
+Status: todo
 
 1. 在 `src/settings.ts` 中新增顶层字段 `features`，并加入 `ALLOWED_TOP_LEVEL_KEYS` 白名单。每个 B/C 类功能一个布尔键，默认值为 `false`。键名示例：`codexSurface`、`agyCliSurface`、`watchdogSemantic`、`watchdogAutoStop`、`canaryGate`、`decisionMemory`、`sourcePolling`、`forgeDelivery`、`rexObserver`、`modelProofGate`、`hardBudget`。最终以 T0.2 定稿为准。
 2. 只在 T0.2 列出的**接线点**加判断：关闭时不启动定时器，不注册 MCP 工具、HTTP 路由和 CLI 子命令（调用时返回明确提示“功能已关闭，见 docs/ROADMAP.md”），Hook 不路由到已关闭的入口。**不删除任何模块代码。**

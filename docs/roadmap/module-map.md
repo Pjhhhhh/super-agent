@@ -283,8 +283,8 @@ Hook `POST /router/turn`（`src/hooks/auto-route-hook.ts:L506`）→ `src/reside
 | `modelProofGate` | C | 跳过 `domain.ts:L5443` `evaluateCompletionModelProof` 的结单强制拒绝（保留 `assignment_model` 与 Token 记录） |
 | `hardBudget` | C | 跳过 `domain.ts:L2720` `checkAndTripHardBudget` 自动熔断（保留 Token 用量累计） |
 
-> [!TIP]
-> 若 T0.3 倾向更少开关，可将 `independentWatchdog` 合并进 `watchdogSemantic`（共 14 键）；如需保留更细粒度排查能力，保持以上 15 键。待用户在 T0.2 审阅时拍板。
+> [!NOTE]
+> 已按 15 键方案经用户确认定稿。
 
 ### 4.2 最小接线点表
 
@@ -354,7 +354,7 @@ T0.3 关闭开关后，需在以下测试的配置中显式打开对应 `feature
 
 ## 5. 对 `docs/ROADMAP.md` §4 的分类修订摘要
 
-相对初版分类表，共 5 处修订，已同步更新至 [开发路线 §4](../ROADMAP.md#4-模块分类)，**待用户确认后进入 T0.3**：
+相对初版分类表，共 5 处修订，已同步更新至 [开发路线 §4](../ROADMAP.md#4-模块分类)并经用户确认定稿：
 
 1. **`store`**：从 **A 核心** 移除，仅保留在 **D 基础设施**（消除初版重复列名）。
 2. **`delivery-ledger`**：从 **A 核心** 移入 **F 冻结**（与 `delivery-audit` 同组，对应防丢回执/越级确认故障，保持开启、不改不扩）。
