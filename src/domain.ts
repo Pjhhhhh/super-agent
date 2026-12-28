@@ -184,6 +184,23 @@ import {
   tripBudgetBreaker as tripBudgetBreakerFlow,
   type BudgetAnomalyContext,
 } from './domain/budget-and-anomaly.ts'
+import {
+  finishVerification as finishVerificationFlow,
+  prepareVerification as prepareVerificationFlow,
+} from './domain/completion-gate.ts'
+import {
+  appendDraftHintToReason as appendDraftHintToReasonHelper,
+  captureReportDraftOnFailure as captureReportDraftOnFailureHelper,
+  complete as completeFlow,
+  dependenciesCurrent as dependenciesCurrentInStore,
+  fail as failFlow,
+  recoverCodexAnswer as recoverCodexAnswerFlow,
+  recoverMissedAnswer as recoverMissedAnswerFlow,
+  resumeVerification as resumeVerificationFlow,
+  verifyAndComplete as verifyAndCompleteFlow,
+  verifyMissedResult as verifyMissedResultFlow,
+  type RecoveryFailContext,
+} from './domain/recovery-fail.ts'
 
 interface AssessmentRef {
   readonly evalId: string
@@ -228,7 +245,7 @@ export interface ReportInput {
   readonly accepted: boolean
 }
 
-interface ReportRecord {
+export interface ReportRecord {
   readonly id: string
   readonly ticketId: string
   readonly assignmentId: string
@@ -4475,8 +4492,8 @@ export class Domain {
       coreTicket: row => this.coreTicket(row),
       activeHandle: row => this.activeHandle(row),
       view: row => this.view(row),
-      captureReportDraftOnFailure: (row, handle) => this.captureReportDraftOnFailure(row, handle),
-      appendDraftHintToReason: (id, baseReason, draft) => this.appendDraftHintToReason(id, baseReason, draft),
+      captureReportDraftOnFailure: (row, handle) => captureReportDraftOnFailureHelper(this.recoveryFailCtx(), row, handle),
+      appendDraftHintToReason: (id, baseReason, draft) => appendDraftHintToReasonHelper(id, baseReason, draft),
       withdrawAttention: (row, status) => this.withdrawAttention(row, status),
       getEventRecord: id => this.getEventRecord(id),
       isEventRetracted: id => this.isEventRetracted(id),
@@ -4486,6 +4503,36 @@ export class Domain {
       hasPendingExternalInputs: id => this.hasPendingExternalInputs(id),
       endCoreAssignmentAndRetry: (coreId, handle, status, reason, retry) => this.endCoreAssignmentAndRetry(coreId, handle, status, reason, retry),
       recordGenerationBoundary: (row, options) => this.recordGenerationBoundary(row, options),
+    }
+  }
+
+  private recoveryFailCtx(): RecoveryFailContext {
+    return {
+      store: this.store, engine: this.engine, settings: this.settings, workspaces: this.workspaces,
+      landingGate: this.landingGate, maxGateRetries: this.maxGateRetries, verifyingInFlight: this.verifyingInFlight,
+      agyBrainDirs: this.agyBrainDirs, now: () => this.now(), onGenerationEnded: this.onGenerationEnded,
+      requireTicket: id => this.requireTicket(id), coreTicket: row => this.coreTicket(row),
+      activeHandle: row => this.activeHandle(row), view: row => this.view(row),
+      isMigrationFrozen: id => this.isMigrationFrozen(id),
+      hasPendingWorkerAttention: id => this.hasPendingWorkerAttention(id),
+      getReport: id => this.getReport(id), saveReport: (r, ev) => this.saveReport(r, ev),
+      saveTurnRecord: (a, t, v) => this.saveTurnRecord(a, t, v),
+      saveVerificationFinding: (id, f) => this.saveVerificationFinding(id, f),
+      needsReconcile: (id, reason, a, g, opts) => this.needsReconcile(id, reason, a, g, opts),
+      dependenciesCurrent: id => this.dependenciesCurrent(id),
+      isUpstreamDependencyDelivered: u => this.isUpstreamDependencyDelivered(u),
+      isIncompleteOrProgressOnlySummary: s => this.isIncompleteOrProgressOnlySummary(s),
+      captureReportDraftOnFailure: (r, h) => captureReportDraftOnFailureHelper(this.recoveryFailCtx(), r, h),
+      appendDraftHintToReason: (id, br, d) => appendDraftHintToReasonHelper(id, br, d),
+      fail: (id, reason, a, g, opts) => this.fail(id, reason, a, g, opts),
+      evaluateChildBlockers: id => this.evaluateChildBlockers(id),
+      parkForActiveChildren: (f, h, s, b) => this.parkForActiveChildren(f, h, s, b),
+      endCoreAssignmentAndRetry: (c, h, s, r, retry) => this.endCoreAssignmentAndRetry(c, h, s, r, retry),
+      finishAssessment: (r, s) => this.finishAssessment(r, s),
+      recordGenerationBoundary: (r, opts) => this.recordGenerationBoundary(r, opts),
+      isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b),
+      getStoredInputDeliveries: id => this.getStoredInputDeliveries(id),
+      saveStoredInputDeliveries: (id, recs) => this.saveStoredInputDeliveries(id, recs),
     }
   }
 
@@ -4835,720 +4882,56 @@ export class Domain {
     return this.view(this.requireTicket(resultTicketId))
   }
 
-  private beginVerification(
-    id: string,
-    report: ReportInput,
-    options?: { readonly preflightIsolatedWrite?: boolean },
-  ): {
-    proceed: boolean
-    handle?: WorkerHandleRow
-    row: TicketIndexRow
-  } {
-    requiredText(report.assignmentId, '执行记录')
-    if (!Number.isSafeInteger(report.generation) || report.generation < 1) throw new Error('执行代次无效')
-    if (!Number.isSafeInteger(report.requirementsVersion) || report.requirementsVersion < 1) throw new Error('回报的要求版本无效')
-    requiredText(report.summary, '回报摘要')
-
-    return this.store.atomic(() => {
-      const row = this.requireTicket(id)
-      const handle = this.store.getWorkerHandle(report.assignmentId)
-      if (!handle || handle.ticketId !== row.id) throw new Error(`回报的执行记录不属于工单 ${row.id}`)
-      const evidence = evidenceList(report.evidence)
-      const turnConsistent = !handle.hostTurnId || !report.turnId || report.turnId === handle.hostTurnId
-      const valid = row.status === 'running' && handle.status === 'running'
-        && !this.isMigrationFrozen(row.id)
-        && !this.hasPendingWorkerAttention(row.id)
-        && (report.threadId === undefined || report.threadId === handle.hostSessionId)
-        && row.stopTarget === null
-        && row.activeAssignmentId === handle.assignmentId
-        && report.generation === handle.generation
-        && report.generation === row.activeGeneration
-        && report.requirementsVersion === handle.requirementsVersion
-        && report.requirementsVersion === row.requirementsVersion
-        && turnConsistent
-        && this.coreTicket(row).undelivered.length === 0
-
-      const effectiveTurnId = report.turnId ?? handle.hostTurnId ?? null
-      const effectiveThreadId = report.threadId ?? handle.hostSessionId
-      let reportState: ReportRecord['state'] = 'stale'
-      if (valid) reportState = report.accepted ? 'completed' : 'rejected'
-      const reportId = key(
-        'report',
-        handle.assignmentId,
-        String(handle.generation),
-        effectiveThreadId,
-        effectiveTurnId ?? '',
-        String(report.requirementsVersion),
-        report.summary,
-        JSON.stringify(evidence),
-        String(report.accepted),
-        reportState,
-      )
-      const previous = this.getReport(reportId)
-      if (previous && !(previous.state === 'stale' && valid)) return { proceed: false, row }
-      const storedId = previous ? key('reconciled-report', reportId) : reportId
-
-      if (!valid) {
-        this.saveReport({
-          id: storedId,
-          ticketId: row.id,
-          assignmentId: handle.assignmentId,
-          generation: report.generation,
-          threadId: effectiveThreadId,
-          turnId: effectiveTurnId,
-          requirementsVersion: report.requirementsVersion,
-          summary: report.summary,
-          accepted: false,
-          state: 'stale',
-          at: this.now(),
-        }, evidence)
-        return { proceed: false, row: this.requireTicket(row.id) }
-      }
-
-      if (options?.preflightIsolatedWrite === true && report.accepted === true && row.accessMode === 'write' && this.workspaces) {
-        const worktreeDoc = this.store.getDoc<AllocatedWorktree>('worktree', row.id)
-        if (worktreeDoc) {
-          const prepared = this.workspaces.prepareIsolatedWriteReport({
-            tree: worktreeDoc,
-            title: row.title,
-            adapter: handle.adapter,
-            reportSource: 'report',
-          })
-          if (!prepared.ok) throw new Error(prepared.error)
-        }
-      }
-
-      const processed = this.coreTicket(row).inputs.flatMap(i =>
-        i.kind === 'trigger' && i.deliveredTo === handle.assignmentId && !i.readAt ? [i.id] : [])
-      if (processed.length) this.engine.inputsRead(row.coreId, processed)
-      let updatedHandle = handle
-      if (report.turnId && !handle.hostTurnId) {
-        this.saveTurnRecord(handle.assignmentId, report.turnId, report.requirementsVersion)
-        updatedHandle = { ...handle, hostTurnId: report.turnId }
-        this.store.saveWorkerHandle(updatedHandle)
-      }
-
-      this.store.saveDoc('candidate_report', handle.assignmentId, report)
-      this.store.updateTicketIndex({
-        ...row,
-        status: 'verifying',
-        waitReason: '正在确认进程静默与交付验收门禁',
-        updatedAt: this.now(),
-      })
-      return { proceed: true, handle: updatedHandle, row: this.requireTicket(row.id) }
-    })
-  }
-
   prepareVerification(
     id: string,
     report: ReportInput,
     options?: { readonly preflightIsolatedWrite?: boolean },
   ): PreparedVerification {
-    const start = this.beginVerification(id, report, options)
-    return { ...start, view: this.view(start.row) }
+    return prepareVerificationFlow(this.recoveryFailCtx(), id, report, options)
   }
 
-  async finishVerification(
+  finishVerification(
     prepared: PreparedVerification,
     report: ReportInput,
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
   ): Promise<TicketView> {
-    if (!prepared.proceed || !prepared.handle) return prepared.view
-    const handle = prepared.handle
-    const flightKey = `${prepared.row.id}:${handle.assignmentId}:${handle.generation}`
-    if (this.verifyingInFlight.has(flightKey)) {
-      return this.view(this.requireTicket(prepared.row.id))
-    }
-    this.verifyingInFlight.add(flightKey)
-    try {
-    const adapter = adapters[handle.adapter]
-
-    const quiescence: QuiescenceState = adapter
-      ? await adapter.confirmQuiescence({
-        adapter: handle.adapter,
-        assignmentId: handle.assignmentId,
-        generation: handle.generation,
-        hostSessionId: handle.hostSessionId,
-        hostTurnId: handle.hostTurnId,
-        pgid: handle.pgid,
-      }, { forVerification: true })
-      : { quiescent: false, unknown:true, reason:'执行端缺失，无法确认静默' }
-
-    const stillVerifying = this.requireTicket(prepared.row.id)
-    if (stillVerifying.status !== 'verifying' || stillVerifying.activeAssignmentId !== handle.assignmentId ||
-        stillVerifying.activeGeneration !== handle.generation || stillVerifying.stopTarget
-        || this.isMigrationFrozen(stillVerifying.id)) return this.view(stillVerifying)
-    if (quiescence.unknown) return this.needsReconcile(prepared.row.id, quiescence.reason ?? '无法确认静默', handle.assignmentId, handle.generation)
-    if (!quiescence.quiescent) {
-      if ((adapter?.capabilities?.canStopHard === false && quiescence.reason?.includes('仍在运行'))
-        || quiescence.reason === 'Codex 执行轮仍处于运行态') {
-        return this.view(this.requireTicket(prepared.row.id))
-      }
-      const pidText = quiescence.remainingPids?.length ? ` [${quiescence.remainingPids.join(',')}]` : ''
-      return this.needsReconcile(
-        prepared.row.id,
-        `静默确权未通过: ${quiescence.reason ?? '仍有活跃子进程'}${pidText}`,
-        handle.assignmentId,
-        handle.generation,
-      )
-    }
-
-    if (!this.dependenciesCurrent(stillVerifying.id)) {
-      return this.needsReconcile(stillVerifying.id, '上游报告已失效，需重新验收', handle.assignmentId, handle.generation)
-    }
-    if (report.accepted && stillVerifying.accessMode === 'live_read' && this.workspaces && !isNoWorkspace(handle.workspaceDir)) {
-      const baseline = this.store.getDoc<{ dirtyPaths?: string[]; headCommit?: string | null }>('readonly_baseline', `${handle.assignmentId}:${handle.generation}`)
-      const wsInfo = this.workspaces.inspectWorkspace(handle.workspaceDir)
-      if (baseline && wsInfo.isGitRepo) {
-        const otherWriterOnMain = this.store.listLeases(handle.workspaceDir).some(l => l.ticketId !== stillVerifying.id && l.mode === 'write')
-        if (!otherWriterOnMain) {
-          const currentStatus = this.workspaces.inspectWorktreeStatus(handle.workspaceDir)
-          const currentHead = this.workspaces.currentCommit(handle.workspaceDir) ?? null
-          const baselineSet = new Set(baseline.dirtyPaths ?? [])
-          const newlyDirty = currentStatus.files.filter(file => !baselineSet.has(file))
-          const headChanged = Boolean(baseline.headCommit && currentHead && baseline.headCommit !== currentHead)
-          if (newlyDirty.length > 0 || headChanged) {
-            const detailParts: string[] = []
-            if (newlyDirty.length > 0) detailParts.push(`新增改动文件: ${newlyDirty.slice(0, 8).join(', ')}`)
-            if (headChanged) detailParts.push(`HEAD 变化: ${baseline.headCommit?.slice(0, 7)} -> ${currentHead?.slice(0, 7)}`)
-            const reason = `只读工单期间检测到主目录变更 (${detailParts.join('；')})`
-            this.saveVerificationFinding(stillVerifying.id, {
-              passed: false,
-              source: 'report',
-              satisfied: [],
-              missing: [reason],
-              at: this.now(),
-            })
-            return this.needsReconcile(stillVerifying.id, reason, handle.assignmentId, handle.generation)
-          }
-        }
-      }
-    }
-    if (report.accepted) {
-      const modelKey = `${handle.assignmentId}:${handle.generation}`
-      const modelMeta = this.store.getDoc<AssignmentModelRecord>('assignment_model', modelKey)
-      const ticketMeta = getTicketMeta(this.store, stillVerifying.id)
-      const isLocked = modelMeta?.modelLocked === true || ticketMeta.modelLocked === true
-      const effectiveReqModel = modelMeta?.specifiedModel ?? ticketMeta.specifiedModel ?? modelMeta?.requestedModel ?? modelMeta?.selectedModel ?? null
-      const explicitReqEffort = modelMeta?.specifiedReasoningEffort ?? ticketMeta.specifiedReasoningEffort ?? null
-      const effectiveReqEffort = explicitReqEffort ?? (effectiveReqModel ? (modelMeta?.requestedReasoningEffort ?? null) : null)
-      const runtimeCheck = (effectiveReqModel || explicitReqEffort) && typeof adapter?.verifyRuntimeModelEvidence === 'function'
-        ? adapter.verifyRuntimeModelEvidence({
-            adapter: handle.adapter,
-            assignmentId: handle.assignmentId,
-            generation: handle.generation,
-            hostSessionId: handle.hostSessionId,
-            requestedModel: effectiveReqModel,
-            resolvedModelId: modelMeta?.resolvedModelId ?? null,
-            confirmedModel: modelMeta?.confirmedModel ?? null,
-            hostModelName: modelMeta?.hostModelName ?? null,
-            modelConfirmed: modelMeta?.modelConfirmed,
-            modelMismatch: modelMeta?.modelMismatch,
-            modelEvidenceSource: modelMeta?.modelEvidenceSource ?? null,
-            modelEvidenceAt: modelMeta?.modelEvidenceAt ?? null,
-            requestedReasoningEffort: effectiveReqEffort,
-            confirmedReasoningEffort: modelMeta?.confirmedReasoningEffort ?? null,
-            reasoningConfirmed: modelMeta?.reasoningConfirmed,
-            reasoningMismatch: modelMeta?.reasoningMismatch,
-            orchestratorConfig: modelMeta?.orchestratorConfig ?? null,
-            startedAt: handle.startedAt,
-          })
-        : null
-      const proof = evaluateCompletionModelProof({
-        adapterName: handle.adapter,
-        modelMeta,
-        specifiedModel: ticketMeta.specifiedModel ?? null,
-        specifiedReasoningEffort: ticketMeta.specifiedReasoningEffort ?? null,
-        modelLocked: isLocked,
-        runtimeCheck,
-      })
-      if (runtimeCheck && proof.nextModelMeta) {
-        this.store.saveDoc('assignment_model', modelKey, proof.nextModelMeta)
-      }
-      if (!proof.ok && isFeatureEnabled(this.settings, 'modelProofGate')) {
-        const baseFailureReason = proof.failReason ?? 'model_unconfirmed: 缺少本次执行的实际推理证据'
-        const isPureReadOnly = stillVerifying.accessMode === 'live_read' && stillVerifying.gitDeliveryMode === 'local_only'
-        const isUnconfirmedOnly = proof.nextModelMeta?.modelMismatch !== true
-          && proof.nextModelMeta?.reasoningMismatch !== true
-          && !proof.failReason?.includes('mismatch')
-          && !proof.failReason?.includes('不一致')
-          && !proof.failReason?.includes('不符')
-        if (isPureReadOnly && isUnconfirmedOnly) {
-          const existingMeta = this.store.getDoc<AssignmentModelRecord>('assignment_model', modelKey) ?? {}
-          this.store.saveDoc('assignment_model', modelKey, {
-            ...existingMeta,
-            modelProof: 'unconfirmed' as const,
-            modelUnconfirmed: true,
-            runtimeModelConfirmed: false,
-            modelProofReason: baseFailureReason,
-          })
-        } else {
-          if (report.summary.trim() && !stillVerifying.latestReportId) {
-            this.store.saveDoc('report_draft', stillVerifying.id, { accepted: report.accepted, summary: report.summary, deniedReason: baseFailureReason, evidence: report.evidence, assignmentId: handle.assignmentId, generation: handle.generation, hostSessionId: handle.hostSessionId, savedAt: this.now() })
-          }
-          const draft = this.captureReportDraftOnFailure(stillVerifying, handle)
-          const failureReason = draft ? this.appendDraftHintToReason(stillVerifying.id, baseFailureReason, draft) : baseFailureReason
-          return this.fail(stillVerifying.id, failureReason, handle.assignmentId, handle.generation, { confirmedQuiescent: true })
-        }
-      }
-    }
-    const reportSource = this.store.getDoc<'report' | 'missed_recovery' | 'resume_verification'>('report_source', handle.assignmentId) ?? 'report'
-    const childCheck = this.evaluateChildBlockers(stillVerifying.id)
-    if (childCheck.activeBlockers.length > 0) {
-      this.store.atomic(() => {
-        const fresh = this.requireTicket(stillVerifying.id)
-        if (fresh.status !== 'verifying' || fresh.activeAssignmentId !== handle.assignmentId || fresh.activeGeneration !== handle.generation) return
-        this.parkForActiveChildren(fresh, handle, reportSource, childCheck.activeBlockers)
-      })
-      return this.view(this.requireTicket(stillVerifying.id))
-    }
-    if (childCheck.terminalBlockers.length > 0 && (this.coreTicket(stillVerifying).follows?.length ?? 0) === 0) {
-      const ids = childCheck.terminalBlockers.map(c => `${c.id}(${c.reason})`).join('、')
-      this.saveVerificationFinding(stillVerifying.id, {
-        passed: false,
-        source: reportSource,
-        satisfied: [],
-        missing: childCheck.terminalBlockers.map(b => `${b.id}: ${b.reason}`),
-        at: this.now(),
-      })
-      return this.needsReconcile(
-        stillVerifying.id,
-        `子工单未成功完成，阻止父工单自动结单: ${ids}`,
-        handle.assignmentId,
-        handle.generation,
-      )
-    }
-    const evidence = evidenceList(report.evidence)
-    const allocatedTree = this.store.getDoc<AllocatedWorktree>('worktree', stillVerifying.id)
-    const ctx: LandingGateContext = {
-      ticketId: stillVerifying.id,
-      requirementsVersion: report.requirementsVersion,
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-      accessMode: handle.accessMode,
-      gitDeliveryMode: stillVerifying.gitDeliveryMode,
-      repoCommonDir: allocatedTree?.repoCommonDir ?? stillVerifying.repoCommonDir,
-      workspaceDir: handle.workspaceDir,
-      ...(allocatedTree?.baseCommit ? { baseCommit: allocatedTree.baseCommit } : {}),
-      summary: report.summary,
-      evidence,
-    }
-    let gate: LandingGateResult
-    if (!report.accepted) {
-      gate = { passed: false, summary: '执行方自行报告结果待回修', evidence: [] }
-    } else if (allocatedTree && handle.accessMode === 'write' && handle.adapter === 'codex-app-server' && this.workspaces) {
-      const prepared = this.workspaces.prepareIsolatedWriteReport({
-        tree: allocatedTree,
-        title: stillVerifying.title,
-        adapter: handle.adapter,
-        reportSource,
-      })
-      gate = prepared.ok
-        ? await this.landingGate(ctx)
-        : { passed: false, summary: prepared.error, evidence: [] }
-    } else {
-      gate = await this.landingGate(ctx)
-    }
-
-    return this.store.atomic(() => {
-      const fresh = this.requireTicket(stillVerifying.id)
-      const currentHandle = this.store.getWorkerHandle(handle.assignmentId)
-      if (
-        fresh.status !== 'verifying'
-        || fresh.activeAssignmentId !== handle.assignmentId
-        || fresh.activeGeneration !== handle.generation
-        || fresh.requirementsVersion !== report.requirementsVersion
-        || fresh.stopTarget !== null
-        || this.isMigrationFrozen(fresh.id)
-        || !currentHandle
-      ) {
-        return this.view(fresh)
-      }
-
-      const at = this.now()
-      if (!this.dependenciesCurrent(fresh.id)) {
-        return this.needsReconcile(fresh.id, '验收期间上游报告已失效', handle.assignmentId, handle.generation)
-      }
-      const recheckChildren = this.evaluateChildBlockers(fresh.id)
-      if (recheckChildren.activeBlockers.length > 0) {
-        this.parkForActiveChildren(fresh, currentHandle, reportSource, recheckChildren.activeBlockers)
-        return this.view(this.requireTicket(fresh.id))
-      }
-      if (recheckChildren.terminalBlockers.length > 0 && (this.coreTicket(fresh).follows?.length ?? 0) === 0) {
-        const ids = recheckChildren.terminalBlockers.map(c => `${c.id}(${c.reason})`).join('、')
-        this.saveVerificationFinding(fresh.id, {
-          passed: false,
-          source: reportSource,
-          satisfied: [],
-          missing: recheckChildren.terminalBlockers.map(b => `${b.id}: ${b.reason}`),
-          at,
-        })
-        return this.needsReconcile(
-          fresh.id,
-          `子工单未成功完成，阻止父工单自动结单: ${ids}`,
-          currentHandle.assignmentId,
-          currentHandle.generation,
-        )
-      }
-      const mergedEvidence = [...evidence, ...(gate.evidence ?? [])]
-      const tree = this.store.getDoc<AllocatedWorktree>('worktree', fresh.id)
-      let localDeliveryLine = ''
-      let fastForwardedLocal = false
-      let landedRebasedCommit: string | undefined
-      if (tree && this.workspaces && fresh.gitDeliveryMode === 'local_only' && fresh.accessMode === 'write' && report.accepted && gate.passed) {
-        const hasOtherMainLease = this.store.listLeases().some(l => l.ticketId !== fresh.id && l.workspaceDir === fresh.workspaceDir)
-        if (!hasOtherMainLease) {
-          const ff = this.workspaces.tryFastForwardLocalOnly(fresh.workspaceDir, tree)
-          fastForwardedLocal = ff.merged
-          if (ff.merged && ff.rebased && ff.commit) landedRebasedCommit = ff.commit
-          localDeliveryLine = ff.merged ? ff.reason : `${ff.reason}${ff.hintCommand ? `（可手动执行: ${ff.hintCommand}）` : ''}`
-        } else {
-          const wtCommit = this.workspaces.currentCommit(tree.worktreePath)
-          localDeliveryLine = `主工作区当前被其他工单占用，已保留分支 ${tree.branchName}${wtCommit ? ` (${wtCommit.slice(0, 12)})` : ''}（可手动执行: git merge ${tree.branchName}）`
-        }
-        const wtCommit = this.workspaces.currentCommit(tree.worktreePath)
-        this.store.saveDoc('local_delivery', fresh.id, buildLocalDeliveryRecord({ fastForwardedLocal, branchName: tree.branchName, baseCommit: tree.baseCommit, wtCommit, landedRebasedCommit, at }))
-      }
-      const gateLine = gate.passed && gate.summary === '工作区一致性与验收检查通过' ? '' : (gate.summary ?? '')
-      const localDoc = tree && !fastForwardedLocal ? this.store.getDoc<LocalDeliveryRecord>('local_delivery', fresh.id) : undefined
-      const hasUnmergedLocalNote = Boolean(localDoc && localDoc.merged === false && !localDoc.noNewCommit)
-      const deliveryNote = localDeliveryLine
-        ? `> ${hasUnmergedLocalNote ? `⚠️ 已提交到隔离分支 \`${tree?.branchName ?? ''}\`，尚未合入主工作区：` : ''}${localDeliveryLine}`
-        : ''
-      const finalSummary = [report.summary, gateLine, deliveryNote].filter(Boolean).join('\n\n')
-      const reportId = key('report', currentHandle.assignmentId, String(currentHandle.generation), report.threadId ?? currentHandle.hostSessionId, report.turnId ?? currentHandle.hostTurnId ?? '', String(report.requirementsVersion), finalSummary, String(gate.passed))
-
-      if (!gate.passed) {
-        const missing = gate.missing?.length ? gate.missing : [gate.summary ?? '验收门禁未通过']
-        this.saveVerificationFinding(fresh.id, { passed: false, source: reportSource, satisfied: gate.satisfied ?? [], missing, at })
-        if (gate.needsReconcile === true) return this.needsReconcile(fresh.id, finalSummary, currentHandle.assignmentId, currentHandle.generation)
-        const canAutoRetry = report.accepted && fresh.gateRetries < this.maxGateRetries
-        if (!canAutoRetry && fresh.accessMode === 'write' && this.workspaces?.inspectWorkspace(currentHandle.workspaceDir).isGitRepo && this.workspaces.inspectWorktreeStatus(currentHandle.workspaceDir).dirty) {
-          return this.needsReconcile(fresh.id, `验收门禁未通过: ${finalSummary}`, currentHandle.assignmentId, currentHandle.generation)
-        }
-        this.saveReport({ id: reportId, ticketId: fresh.id, assignmentId: currentHandle.assignmentId, generation: currentHandle.generation, threadId: report.threadId ?? currentHandle.hostSessionId, turnId: report.turnId ?? currentHandle.hostTurnId, requirementsVersion: report.requirementsVersion, summary: finalSummary, accepted: false, state: 'rejected', at }, mergedEvidence)
-        this.endCoreAssignmentAndRetry(fresh.coreId, currentHandle, 'failed', finalSummary, canAutoRetry)
-        this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
-        if (!canAutoRetry) this.finishAssessment(fresh, '')
-        if (fresh.accessMode === 'write' && canAutoRetry) this.store.markLeaseDirty(fresh.id, currentHandle.assignmentId, currentHandle.generation, true)
-        else this.store.releaseLease(fresh.id, currentHandle.assignmentId)
-        if (canAutoRetry) {
-          this.recordGenerationBoundary(fresh, {
-            clearMigration: false,
-            preserveHumanPriority: true,
-            stopReason: `验收门禁未通过: ${finalSummary}`,
-          })
-        }
-        const core = this.coreTicket(fresh)
-        if (!canAutoRetry && core.channels[0]) {
-          this.store.enqueueOutbox({ id: key('gate-failed-alert', fresh.id, currentHandle.assignmentId, String(currentHandle.generation)), channel: core.channels[0], kind: 'notice', ticketId: fresh.id, text: `[验收未通过] ${fresh.title ? `「${fresh.title}」` : fresh.id}: ${missing.join('；')}` }, true)
-        }
-        this.store.updateTicketIndex({
-          ...fresh,
-          status: canAutoRetry ? 'queued' : 'failed',
-          gateRetries: fresh.gateRetries + 1,
-          waitReason: canAutoRetry ? `验收门禁未通过，已安排升代重试: ${finalSummary}` : `验收门禁未通过: ${finalSummary}`,
-          summary: bounded(finalSummary),
-          latestReportId: reportId,
-          checkpointAt: at,
-          updatedAt: at,
-        })
-        return this.view(this.requireTicket(fresh.id))
-      }
-
-      this.saveVerificationFinding(fresh.id, {
-        passed: true,
-        source: reportSource,
-        satisfied: gate.satisfied?.length ? gate.satisfied : [gate.summary ?? '验收门禁通过'],
-        missing: [],
-        at,
-      })
-      const completedView = this.commitResult(fresh, currentHandle, report, reportId, finalSummary, mergedEvidence)
-      if (tree && this.workspaces && fastForwardedLocal) {
-        const nextTree = landedRebasedCommit ? { ...tree, landedCommit: landedRebasedCommit } : tree
-        if (landedRebasedCommit) this.store.saveDoc('worktree', fresh.id, nextTree)
-        if (isFeatureEnabled(this.settings, 'canaryGate') && isCanarySessionOrWorkspace(fresh.clientSessionId, fresh.workspaceDir)) {
-          reclaimMergedTicketWorktree({ store: this.store, manager: this.workspaces, row: this.requireTicket(fresh.id), tree: nextTree, nowIso: at, isSameOrSubpath: (a, b) => this.isSameOrSubpath(a, b) })
-        }
-      }
-      return completedView
-    })
-    } finally {
-      this.verifyingInFlight.delete(flightKey)
-    }
-  }
-
-  private commitResult(fresh: TicketIndexRow, currentHandle: WorkerHandleRow, report: ReportInput,
-    reportId: string, finalSummary: string, mergedEvidence: readonly unknown[]): TicketView {
-    const at = this.now()
-    this.store.deleteDoc('parent_join', fresh.id)
-    this.store.deleteDoc('report_source', currentHandle.assignmentId)
-    const deliveries = this.getStoredInputDeliveries(fresh.id)
-    if (deliveries.some(d => d.state === 'host_accepted')) {
-      this.saveStoredInputDeliveries(
-        fresh.id,
-        deliveries.map(d => (d.state === 'host_accepted' ? { ...d, state: 'in_history' as const, inFlightAttemptId: null, updatedAt: at } : d)),
-      )
-    }
-    this.saveReport({
-      id: reportId,
-      ticketId: fresh.id,
-      assignmentId: currentHandle.assignmentId,
-      generation: currentHandle.generation,
-      threadId: report.threadId ?? currentHandle.hostSessionId,
-      turnId: report.turnId ?? currentHandle.hostTurnId,
-      requirementsVersion: report.requirementsVersion,
-      summary: finalSummary,
-      accepted: true,
-      state: 'completed',
-      at,
-    }, mergedEvidence)
-
-    const core = this.engine.report(fresh.coreId, { state: 'ready', summary: finalSummary })
-    if (!this.finishAssessment(fresh, report.summary) && core.ended?.outcome !== 'closed') {
-      const modelMeta = this.store.getDoc<{
-        requestedModel?: string | null
-        confirmedModel?: string | null
-        modelConfirmed?: boolean
-        runtimeModelConfirmed?: boolean
-        modelMismatch?: boolean
-        modelUnconfirmed?: boolean
-        modelProof?: ModelProofStatus
-        requestedReasoningEffort?: ReasoningEffort | null
-        confirmedReasoningEffort?: ReasoningEffort | null
-        reasoningConfirmed?: boolean
-      }>('assignment_model', `${currentHandle.assignmentId}:${currentHandle.generation}`)
-      const totalUsage = aggregateTokenUsage(this.store.listWorkerHandlesByTicket(fresh.id).map(item => item.tokenUsage))
-      const evidenceLine = (modelMeta?.requestedModel || totalUsage)
-        ? formatCompactReceiptFooter({
-            requestedModel: modelMeta?.requestedModel ?? null,
-            confirmedModel: modelMeta?.confirmedModel ?? null,
-            modelConfirmed: modelMeta?.modelConfirmed,
-            runtimeModelConfirmed: modelMeta?.runtimeModelConfirmed,
-            modelMismatch: modelMeta?.modelMismatch,
-            modelUnconfirmed: modelMeta?.modelUnconfirmed,
-            requestedReasoningEffort: modelMeta?.requestedReasoningEffort ?? null,
-            confirmedReasoningEffort: modelMeta?.confirmedReasoningEffort ?? null,
-            reasoningConfirmed: modelMeta?.reasoningConfirmed,
-            poolKey: fresh.poolKey,
-            tokenUsage: totalUsage,
-          })
-        : ''
-      const baseReply = evidenceLine ? `${finalSummary}\n\n${evidenceLine}` : finalSummary
-      const replyText = modelMeta?.modelProof === 'unconfirmed'
-        ? `[模型未证实] ${baseReply}`
-        : baseReply
-      this.engine.reply({ purpose: 'result', ticketId: core.id, text: replyText })
-    }
-    this.store.saveWorkerHandle({ ...currentHandle, status: 'completed', endedAt: at })
-    this.store.releaseLease(fresh.id)
-    this.onGenerationEnded?.(currentHandle.assignmentId, currentHandle.generation)
-    this.store.updateTicketIndex({
-      ...fresh,
-      status: core.ended ? 'completed' : 'waiting',
-      activeAssignmentId: core.ended ? fresh.activeAssignmentId : null,
-      summary: bounded(finalSummary),
-      waitReason: core.ended ? null : '等待工作 Thread 关闭',
-      latestReportId: reportId,
-      checkpointAt: at,
-      updatedAt: at,
-    })
-    return this.view(this.requireTicket(fresh.id))
+    return finishVerificationFlow(this.recoveryFailCtx(), prepared, report, adapters)
   }
 
   dependenciesCurrent(id: string): boolean {
-    const row = this.requireTicket(id)
-    const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-    return row.dependencies.every(dep => {
-      const upstream = this.requireTicket(dep)
-      return this.isUpstreamDependencyDelivered(upstream) &&
-        handle?.dependencyReports[dep] === reportRef(upstream.latestReportId!)
-    })
+    return dependenciesCurrentInStore(this.recoveryFailCtx(), id)
   }
 
   recoverCodexAnswer(id: string, report: ReportInput): TicketView {
-    return this.recoverMissedAnswer(id, report)
+    return recoverCodexAnswerFlow(this.recoveryFailCtx(), id, report)
   }
 
   recoverMissedAnswer(id: string, report: ReportInput): TicketView {
-    const incompleteReason = this.isIncompleteOrProgressOnlySummary(report.summary)
-    if (incompleteReason) {
-      this.saveVerificationFinding(id, {
-        passed: false,
-        source: 'missed_recovery',
-        satisfied: [],
-        missing: [incompleteReason],
-        at: this.now(),
-      })
-      return this.needsReconcile(id, incompleteReason, report.assignmentId, report.generation)
-    }
-    return this.store.atomic(() => {
-      const row = this.requireTicket(id)
-      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-      if (!handle || handle.accessMode !== 'live_read'
-        || this.isMigrationFrozen(row.id)
-        || row.accessMode !== 'live_read' || row.gitDeliveryMode !== 'local_only'
-        || !['running', 'needs_reconcile'].includes(row.status) || row.stopTarget !== null
-        || handle.status !== 'running' || this.store.getPendingAttentionForTicket(row.id)
-        || handle.assignmentId !== report.assignmentId || row.activeGeneration !== report.generation
-        || handle.generation !== report.generation || handle.hostSessionId !== report.threadId
-        || (handle.hostTurnId && report.turnId && handle.hostTurnId !== report.turnId)
-        || !report.accepted || !report.summary.trim()
-        || handle.requirementsVersion !== report.requirementsVersion || row.requirementsVersion !== report.requirementsVersion
-        || !this.dependenciesCurrent(id) || this.coreTicket(row).undelivered.length
-        || this.coreTicket(row).inputs.some(i=>i.kind==='trigger' && i.deliveredTo===handle.assignmentId && !i.readAt)
-        || (this.store.getDoc<number>('launch_version',handle.launchAttemptId) ?? 1) !== report.requirementsVersion
-      ) throw new Error('无法确认只读执行结果归属')
-      const childCheck = this.evaluateChildBlockers(row.id)
-      if (childCheck.blockers.length > 0) {
-        throw new Error(`子工单未完成，无法直接收尾: ${childCheck.blockers.map(b => b.id).join(', ')}`)
-      }
-      this.store.outbox.withdraw(key('reconcile-alert', row.id, handle.assignmentId, String(handle.generation)))
-      this.saveVerificationFinding(row.id, {
-        passed: true,
-        source: 'missed_recovery',
-        satisfied: ['只读漏报补收通过'],
-        missing: [],
-        at: this.now(),
-      })
-      const reportId = key('recovered-final', handle.assignmentId, report.turnId ?? String(handle.generation))
-      return this.commitResult(row, handle, report, reportId, report.summary, evidenceList(report.evidence))
-    })
+    return recoverMissedAnswerFlow(this.recoveryFailCtx(), id, report)
   }
 
-  async verifyMissedResult(
+  verifyMissedResult(
     id: string,
     report: ReportInput,
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
   ): Promise<TicketView> {
-    const evList = evidenceList(report.evidence)
-    const incompleteEv = evList.find(item => {
-      if (typeof item !== 'object' || item === null) return false
-      const rec = item as Record<string, unknown>
-      if (rec.incomplete === true) return true
-      if (typeof rec.stopReason === 'string' && rec.stopReason && rec.stopReason !== 'end_turn') return true
-      return false
-    }) as Record<string, unknown> | undefined
-    if (report.accepted === false || incompleteEv) {
-      let reason = '漏报候选未获接受或结果不完整，需人工核对'
-      if (typeof incompleteEv?.stopReason === 'string' && incompleteEv.stopReason.trim()) {
-        reason = `执行未正常结束 (${incompleteEv.stopReason.trim()})，残留内容不可直接判为完成`
-      } else if (typeof incompleteEv?.phase === 'string' && incompleteEv.phase.trim()) {
-        reason = `仅捕获到半截输出 (${incompleteEv.phase.trim()})，缺少完整最终回答`
-      }
-      this.saveVerificationFinding(id, {
-        passed: false,
-        source: 'missed_recovery',
-        satisfied: [],
-        missing: [reason],
-        at: this.now(),
-      })
-      return this.needsReconcile(id, reason, report.assignmentId, report.generation)
-    }
-    const incompleteReason = this.isIncompleteOrProgressOnlySummary(report.summary)
-    if (incompleteReason) {
-      this.saveVerificationFinding(id, {
-        passed: false,
-        source: 'missed_recovery',
-        satisfied: [],
-        missing: [incompleteReason],
-        at: this.now(),
-      })
-      return this.needsReconcile(id, incompleteReason, report.assignmentId, report.generation)
-    }
-    const prepared = this.store.atomic(() => {
-      const row = this.requireTicket(id)
-      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-      if (!handle
-        || this.isMigrationFrozen(row.id)
-        || !['running', 'needs_reconcile'].includes(row.status)
-        || row.stopTarget !== null
-        || handle.status !== 'running'
-        || this.hasPendingWorkerAttention(row.id)
-        || handle.assignmentId !== report.assignmentId
-        || row.activeGeneration !== report.generation
-        || handle.generation !== report.generation
-        || (report.threadId !== undefined && handle.hostSessionId !== report.threadId)
-        || (handle.hostTurnId && report.turnId && handle.hostTurnId !== report.turnId)
-        || handle.requirementsVersion !== report.requirementsVersion
-        || row.requirementsVersion !== report.requirementsVersion
-        || !this.dependenciesCurrent(id)
-        || this.coreTicket(row).undelivered.length > 0
-        || this.coreTicket(row).inputs.some(i => i.kind === 'trigger' && i.deliveredTo === handle.assignmentId && !i.readAt)
-        || (this.store.getDoc<number>('launch_version', handle.launchAttemptId) ?? 1) !== report.requirementsVersion
-      ) {
-        return { proceed: false as const, row, view: this.view(row) }
-      }
-      if (row.status === 'needs_reconcile') {
-        this.store.outbox.withdraw(key('reconcile-alert', row.id, handle.assignmentId, String(handle.generation)))
-        this.store.updateTicketIndex({ ...row, status: 'running', waitReason: null, updatedAt: this.now() })
-      }
-      this.store.saveDoc('report_source', handle.assignmentId, 'missed_recovery')
-      return this.prepareVerification(row.id, report, { preflightIsolatedWrite: true })
-    })
-    if (!prepared.proceed || !prepared.handle) return prepared.view
-    return this.finishVerification(prepared, report, adapters)
+    return verifyMissedResultFlow(this.recoveryFailCtx(), id, report, adapters)
   }
 
-  async resumeVerification(id: string, adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>) {
-    const row = this.requireTicket(id)
-    const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-    if (row.status !== 'verifying' || !handle || row.activeGeneration !== handle.generation) return
-    const report = this.store.getDoc<ReportInput>('candidate_report', handle.assignmentId)
-    if (!report || report.generation !== handle.generation || report.requirementsVersion !== row.requirementsVersion) return
-    return this.finishVerification({proceed: true, row, handle, view: this.view(row)}, report, adapters)
+  resumeVerification(id: string, adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>) {
+    return resumeVerificationFlow(this.recoveryFailCtx(), id, adapters)
   }
 
-  async verifyAndComplete(
+  verifyAndComplete(
     id: string,
     report: ReportInput,
     adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
   ): Promise<TicketView> {
-    const prepared = this.prepareVerification(id, report)
-    if (!prepared.proceed || !prepared.handle) return prepared.view
-    return this.finishVerification(prepared, report, adapters)
+    return verifyAndCompleteFlow(this.recoveryFailCtx(), id, report, adapters)
   }
 
-  async complete(id: string, report: ReportInput, adapter?: HostWorkerAdapter): Promise<TicketView> {
-    const adapters = adapter ? { [adapter.adapter]: adapter } : {}
-    return this.verifyAndComplete(id, report, adapters)
-  }
-
-  private captureReportDraftOnFailure(row: TicketIndexRow, handle: WorkerHandleRow): ExtractedReportDraft | null {
-    if (row.latestReportId) return null
-    const existing = this.store.getDoc<{ summary?: string; accepted?: boolean; deniedReason?: string | null; assignmentId?: string; generation?: number }>('report_draft', row.id)
-    if (existing?.summary && existing.assignmentId === handle.assignmentId && existing.generation === handle.generation) {
-      return { accepted: existing.accepted !== false, summary: existing.summary, ...(existing.deniedReason ? { deniedReason: existing.deniedReason } : {}) }
-    }
-    if (handle.adapter !== 'agy-cli') return null
-    const brainDirs = this.agyBrainDirs && this.agyBrainDirs.length > 0
-      ? this.agyBrainDirs
-      : [
-          join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
-          join(homedir(), '.gemini', 'antigravity', 'brain'),
-        ]
-    const draft = extractLatestReportDraftFromTranscript(brainDirs, handle.hostSessionId)
-    if (!draft) return null
-    this.store.saveDoc('report_draft', row.id, {
-      ...draft,
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-      hostSessionId: handle.hostSessionId,
-      savedAt: this.now(),
-    })
-    return draft
-  }
-
-  private appendDraftHintToReason(ticketId: string, baseReason: string, draft: ExtractedReportDraft): string {
-    const refHint = `report-draft:${ticketId}`
-    if (baseReason.includes(refHint)) return baseReason
-    const parts: string[] = []
-    if (draft.deniedReason && !baseReason.includes('报告草稿提交曾被拒')) {
-      parts.push(`报告草稿提交曾被拒(${bounded(draft.deniedReason, 180)})`)
-    }
-    parts.push(baseReason)
-    parts.push(`已保留未验收报告草稿，可通过 sa_read ${refHint} 分页查看全文`)
-    return parts.join('；')
+  complete(id: string, report: ReportInput, adapter?: HostWorkerAdapter): Promise<TicketView> {
+    return completeFlow(this.recoveryFailCtx(), id, report, adapter)
   }
 
   fail(
@@ -5558,38 +4941,7 @@ export class Domain {
     generation: number,
     opts?: { readonly confirmedQuiescent?: boolean },
   ): TicketView {
-    return this.store.atomic(() => {
-      const row = this.requireTicket(id)
-      const handle = this.activeHandle(row)
-      if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused') return this.view(row)
-      if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
-      if (row.stopTarget || row.status === 'needs_reconcile' || this.isMigrationFrozen(row.id)) return this.view(row)
-      if (row.accessMode !== 'live_read') return this.needsReconcile(row.id, reason, assignmentId, generation, opts)
-      const draft = this.captureReportDraftOnFailure(row, handle)
-      const finalReason = draft ? this.appendDraftHintToReason(row.id, reason, draft) : reason
-      this.endCoreAssignmentAndRetry(row.coreId, handle, 'failed', finalReason, false)
-      this.finishAssessment(row, '')
-      this.store.releaseLease(row.id, assignmentId)
-      this.onGenerationEnded?.(assignmentId, generation)
-      const core = this.coreTicket(row)
-      if (core.channels[0]) {
-        const label = row.title ? `「${row.title}」` : `工单 ${row.id}`
-        this.store.enqueueOutbox({
-          id: key('failed-alert', row.id, assignmentId, String(generation)),
-          channel: core.channels[0],
-          kind: 'notice',
-          ticketId: row.id,
-          text: `${label} 执行失败: ${finalReason}`,
-        }, true)
-      }
-      this.store.updateTicketIndex({
-        ...row,
-        status: 'failed',
-        waitReason: finalReason,
-        updatedAt: this.now(),
-      })
-      return this.view(this.requireTicket(row.id))
-    })
+    return failFlow(this.recoveryFailCtx(), id, reason, assignmentId, generation, opts)
   }
 
   needsReconcile(
