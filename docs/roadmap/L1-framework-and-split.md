@@ -43,7 +43,7 @@ Status: done
 
 ## T1.3 拆分 `http-mcp.ts`
 
-Status: doing
+Status: done
 
 按路由分组拆到 `src/http/`：Router 控制面路由、Worker MCP、管理员路由、面板资源、运维路由。`http-mcp.ts` 只保留服务启动、鉴权中间件和路由表。纯搬移，一组一个 PR。
 
