@@ -96,7 +96,6 @@ import {
   getTicketMeta,
   isDescendantOf,
   linkChildTicket,
-  listActiveChildren,
   listChildTicketIds,
   normalizePriority,
   saveTicketMeta,
@@ -208,6 +207,17 @@ import {
   type RaiseAttentionInput,
   type ResolveAttentionInput,
 } from './domain/attention.ts'
+import {
+  confirmInterrupted as confirmInterruptedFlow,
+  confirmStopped as confirmStoppedFlow,
+  control as controlFlow,
+  endCoreAssignmentAndRetry as endCoreAssignmentAndRetryFlow,
+  finishRateLimit as finishRateLimitFlow,
+  observeWorkerEvent as observeWorkerEventFlow,
+  progress as progressFlow,
+  type ControlContext,
+  type ControlInput,
+} from './domain/control.ts'
 
 interface AssessmentRef {
   readonly evalId: string
@@ -3986,378 +3996,32 @@ export class Domain {
     }, {workspace:resolvedWorkspace, text:input.text, actor:input.actorId, human:input.human})
   }
 
-  control({ opId, id, action, expectedState }: {
-    opId: string
-    id: string
-    action: ControlAction
-    expectedState?: ControlExpectedState
-  }): TicketView {
-    const initial = this.requireTicket(id)
-    const ticketId = initial.id
-    this.operation(opId, `control:${ticketId}:${action}`, () => {
-      const row = this.requireTicket(ticketId)
-      if (this.isMigrationFrozen(row.id)) {
-        throw new Error(`工单 ${row.id} 正在执行体系迁移中，冻结期间禁止执行控制操作`)
-      }
-      if (expectedState) {
-        if (
-          (expectedState.surface !== undefined && row.surface !== expectedState.surface)
-          || (expectedState.clientSessionId !== undefined && row.clientSessionId !== expectedState.clientSessionId)
-          || (expectedState.workspaceDir !== undefined && row.workspaceDir !== expectedState.workspaceDir)
-          || (expectedState.foregroundRevision !== undefined && this.store.foregroundRevision(row.id) !== expectedState.foregroundRevision)
-          || (expectedState.activeAssignmentId !== undefined && row.activeAssignmentId !== expectedState.activeAssignmentId)
-          || (expectedState.activeGeneration !== undefined && row.activeGeneration !== expectedState.activeGeneration)
-          || (expectedState.status !== undefined && row.status !== expectedState.status)
-        ) {
-          throw new ReconcileError('state_drift', null, '核对期间工单持有者、工作区、前台版本或执行状态已变更')
-        }
-      }
-      const activeHandle = this.activeHandle(row)
-      if (row.status === 'needs_reconcile') {
-        if (action === 'resume') throw new Error('执行状态待核对，无法直接恢复')
-        for (const child of listActiveChildren(this.store, row.id)) {
-          this.control({ opId: key('cascade', opId, child.id, action), id: child.id, action })
-        }
-        this.store.updateTicketIndex({...row, stopTarget:action === 'cancel' || row.stopTarget === 'cancelled'
-          ? 'cancelled' : 'paused', updatedAt:this.now()})
-        return ticketId
-      }
-      if (action === 'resume') {
-        const pendingAttList = this.store.listAttentions(row.id).filter(a => a.status === 'pending')
-        if (activeHandle || !['paused', 'failed'].includes(row.status)) {
-          if (row.status === 'queued' || row.status === 'running' || row.status === 'launching') return ticketId
-          throw new Error(`工单 ${row.id} 当前无法继续，状态为 ${row.status}`)
-        }
-        const core = this.coreTicket(row)
-        if (!this.policy.revalidate(core.mandate)) {
-          throw new Error(`工单 ${row.id} 的 Mandate 已不再受当前 Policy 授权`)
-        }
-        const pendingAtt = this.store.getPendingAttentionForTicket(row.id)
-        if (
-          this.hasUnapprovedExternalInputs(row.id)
-          || pendingAttList.some(a => a.assignmentId.startsWith('event-approval:'))
-        ) {
-          throw new Error(`工单 ${row.id} 存在未审批的外部输入或待澄清事件，请先通过 Attention 决议后再恢复`)
-        }
-        if (pendingAtt) {
-          this.withdrawAttention(row)
-        }
-        this.setManualPause(row.id, false)
-        const advanced = this.advanceApprovedExternalInputs(row.id)
-        if (advanced.status === 'queued') {
-          return ticketId
-        }
-        this.ensurePendingAssignmentForResume(this.coreTicket(advanced), '人工恢复工单')
-        this.recordGenerationBoundary(advanced, { clearMigration: false, ...(advanced.waitReason ? { stopReason: advanced.waitReason } : {}) })
-        this.store.updateTicketIndex({
-          ...advanced,
-          status: 'queued',
-          waitReason: null,
-          updatedAt: this.now(),
-        })
-        return ticketId
-      }
-
-      if (action === 'pause' || action === 'cancel') {
-        if (
-          ['cancelled', 'completed', 'cancel_requested'].includes(row.status)
-          || (row.status === 'failed' && action === 'pause')
-        ) {
-          return ticketId
-        }
-        const target = action === 'cancel' ? 'cancelled' : 'paused'
-        if (row.stopTarget === 'cancelled') return ticketId
-        const preserveWaitReason = target === 'paused'
-        && Boolean(row.waitReason)
-        && !row.waitReason!.startsWith('等待执行轮中断')
-        && !row.waitReason!.startsWith('正在启动，收到执行句柄后')
-      if (target === 'cancelled') {
-          this.setManualPause(row.id, false)
-          this.withdrawAllAttentions(row, 'withdrawn', false)
-          const extItems = this.getPendingExternalInputs(row.id)
-          if (extItems.some(i => i.status === 'pending' || i.status === 'approved_pending_stop')) {
-            const nowAt = this.now()
-            this.savePendingExternalInputs(
-              row.id,
-              extItems.map(i => (i.status === 'pending' || i.status === 'approved_pending_stop'
-                ? { ...i, status: 'rejected' as const, decidedAt: i.decidedAt ?? nowAt }
-                : i)),
-            )
-          }
-        } else {
-          this.setManualPause(row.id, true)
-          this.withdrawAttention(row)
-        }
-        for (const child of listActiveChildren(this.store, row.id)) {
-          this.control({ opId: key('cascade', opId, child.id, action), id: child.id, action })
-        }
-        if (row.status === 'launching' && row.launchAttemptId && !activeHandle) {
-          if (this.store.getDoc('launch_requested', row.launchAttemptId)) {
-            this.store.updateTicketIndex({...row, stopTarget: target, updatedAt:this.now(),
-              waitReason:'正在启动，收到执行句柄后停止并确认静默'})
-            return ticketId
-          }
-          this.recordGenerationBoundary(row)
-          this.store.releaseLease(row.id)
-          if (row.activeAssignmentId) this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
-        }
-        if (activeHandle) {
-          this.store.updateTicketIndex({
-            ...row,
-            status: action === 'cancel' ? 'cancel_requested' : 'pause_requested',
-            stopTarget: target,
-            waitReason: '等待执行轮中断并确认 Quiescence 后释放租约',
-            updatedAt: this.now(),
-          })
-          return ticketId
-        }
-        if (target === 'cancelled') {
-          this.finishAssessment(row, '')
-          this.engine.stopTicket(row.coreId, '用户取消')
-          this.recordGenerationBoundary(row)
-          this.store.releaseLease(row.id)
-          if (row.activeAssignmentId && row.activeGeneration > 0) {
-            this.onGenerationEnded?.(row.activeAssignmentId, row.activeGeneration)
-          }
-        }
-        this.store.updateTicketIndex({
-          ...row,
-          status: target,
-          stopTarget: null,
-          waitReason: null,
-          updatedAt: this.now(),
-        })
-        return ticketId
-      }
-      throw new Error('工单控制动作无效')
-    })
-    if (action === 'cancel') {
-      this.scheduleCancelledWorktreeReclaim(ticketId)
-    }
-    return this.view(this.requireTicket(ticketId))
+  control(input: ControlInput): TicketView {
+    return controlFlow(this.controlCtx(), input)
   }
 
   private endCoreAssignmentAndRetry(coreId: string, handle: WorkerHandleRow, status: AssignmentStatus, reason: string, retry = true): void {
-    this.store.saveWorkerHandle({ ...handle, status, endedAt: this.now() })
-    const core = this.store.tickets.get(coreId)
-    if (core && !core.ended && runningAssignment(core)?.id === handle.assignmentId) {
-      this.engine.report(coreId, { state: 'failed', summary: reason })
-      if (retry) this.engine.retryTicket(coreId)
-    }
+    endCoreAssignmentAndRetryFlow(this.controlCtx(), coreId, handle, status, reason, retry)
   }
 
   confirmStopped(id: string, assignmentId: string, generation: number): TicketView {
-    const stoppedView = this.store.atomic(() => {
-      const row = this.requireTicket(id)
-      const handle = this.activeHandle(row)
-      const target = row.stopTarget
-      if (this.isMigrationFrozen(row.id)) return this.view(row)
-      if (!STOP_REQUESTED_STATUSES.has(row.status) || !handle ||
-          handle.assignmentId !== assignmentId || handle.generation !== generation || !target) {
-        return this.view(row)
-      }
-      const preserveWaitReason = target === 'paused'
-        && Boolean(row.waitReason)
-        && !row.waitReason!.startsWith('等待执行轮中断')
-        && !row.waitReason!.startsWith('正在启动，收到执行句柄后')
-      if (target === 'cancelled') {
-        this.store.saveWorkerHandle({ ...handle, status: 'stopped', endedAt: this.now() })
-        this.finishAssessment(row, '')
-        this.engine.stopTicket(row.coreId, '用户取消')
-        this.setManualPause(row.id, false)
-        const extItems = this.getPendingExternalInputs(row.id)
-        if (extItems.some(i => i.status === 'pending' || i.status === 'approved_pending_stop')) {
-          const at = this.now()
-          this.savePendingExternalInputs(
-            row.id,
-            extItems.map(i => (i.status === 'pending' || i.status === 'approved_pending_stop'
-              ? { ...i, status: 'rejected' as const, decidedAt: i.decidedAt ?? at }
-              : i)),
-          )
-        }
-      } else {
-        this.endCoreAssignmentAndRetry(
-          row.coreId,
-          handle,
-          'stopped',
-          preserveWaitReason ? row.waitReason! : (target === 'paused' ? '用户暂停' : '访问模式变更重启'),
-        )
-      }
-      this.store.releaseLease(row.id, assignmentId)
-      this.onGenerationEnded?.(assignmentId, generation)
-      this.store.updateTicketIndex({
-        ...row,
-        status: target,
-        activeAssignmentId: target === 'queued' ? null : row.activeAssignmentId,
-        launchAttemptId: null,
-        stopTarget: null,
-        waitReason: preserveWaitReason ? row.waitReason : null,
-        updatedAt: this.now(),
-      })
-      if (target !== 'cancelled') {
-        try {
-          this.advanceApprovedExternalInputs(row.id)
-        } catch (err) {
-          const stoppedRow = this.requireTicket(row.id)
-          this.store.updateTicketIndex({
-            ...stoppedRow,
-            waitReason: err instanceof Error ? err.message : String(err),
-            updatedAt: this.now(),
-          })
-        }
-      }
-      return this.view(this.requireTicket(row.id))
-    })
-    if (stoppedView.status === 'cancelled') {
-      this.scheduleCancelledWorktreeReclaim(stoppedView.id)
-    }
-    return stoppedView
+    return confirmStoppedFlow(this.controlCtx(), id, assignmentId, generation)
   }
 
   observeWorkerEvent(event: WorkerAsyncEvent): TicketView | undefined {
-    if (event.kind === 'rate_limit' || event.kind === 'idle') return this.get(event.ticketId)
-    return this.store.atomic(() => {
-      const row = this.store.getTicketIndex(event.ticketId)
-      if (!row) return undefined
-      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-      if (
-        !handle
-        || handle.ticketId !== event.ticketId
-        || handle.assignmentId !== event.assignmentId
-        || handle.generation !== event.generation
-        || row.activeAssignmentId !== event.assignmentId
-        || row.activeGeneration !== event.generation
-      ) {
-        return this.view(row)
-      }
-      if (TERMINAL_STATUSES.has(row.status) || row.status === 'paused' || row.status === 'needs_reconcile' || this.isMigrationFrozen(row.id)) {
-        return this.view(row)
-      }
-      const baseReason = event.message.trim() || '宿主异步执行失败'
-      let reason = baseReason
-      if (event.stopReason && !baseReason.includes(event.stopReason)) {
-        reason = `${baseReason} (stopReason=${event.stopReason})`
-      } else if (event.errorCategory && !baseReason.includes(event.errorCategory)) {
-        reason = `${baseReason} [${event.errorCategory}]`
-      }
-      if (event.kind === 'exit' && row.accessMode !== 'write' && !row.stopTarget) {
-        this.confirmInterrupted(row.id, event.assignmentId, event.generation, reason)
-        return this.view(this.requireTicket(row.id))
-      }
-      if (event.kind === 'error') {
-        this.saveVerificationFinding(row.id, {
-          passed: false,
-          source: 'report',
-          satisfied: [],
-          missing: [reason],
-          at: this.now(),
-        })
-      }
-      if (row.accessMode === 'live_read' && event.kind === 'error' && !row.stopTarget) {
-        return this.fail(row.id, reason, event.assignmentId, event.generation)
-      }
-      return this.needsReconcile(row.id, reason, event.assignmentId, event.generation)
-    })
+    return observeWorkerEventFlow(this.controlCtx(), event)
   }
 
   finishRateLimit(limit: AssignmentRateLimit, quiescence: QuiescenceState, message: string): TicketView {
-    const { ticketId, assignmentId, generation } = limit
-    return this.store.atomic(() => {
-      const row = this.requireTicket(ticketId)
-      const handle = this.activeHandle(row)
-      if (row.status !== 'running' || !handle || handle.assignmentId !== assignmentId
-        || handle.generation !== generation || !this.rateLimit(row)) return this.view(row)
-      if (quiescence.unknown || quiescence.quiescent !== true) {
-        return this.needsReconcile(ticketId, rateLimitReason(limit, '未能确认静默 ' + (quiescence.reason ?? message)),
-          assignmentId, generation)
-      }
-      this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
-      this.store.releaseLease(ticketId, assignmentId)
-      this.onGenerationEnded?.(assignmentId, generation)
-      this.store.updateTicketIndex({
-        ...row, status: 'queued', waitReason: rateLimitReason(limit, message), updatedAt: this.now(),
-      })
-      return this.view(this.requireTicket(ticketId))
-    })
+    return finishRateLimitFlow(this.controlCtx(), limit, quiescence, message)
   }
 
   confirmInterrupted(id: string, assignmentId: string, generation: number, reason: string): TicketView {
-    return this.store.atomic(() => {
-      const row = this.requireTicket(id)
-      if (row.status === 'needs_reconcile' || this.isMigrationFrozen(row.id)) return this.view(row)
-      if (row.stopTarget) return this.confirmStopped(id, assignmentId, generation)
-      const handle = this.activeHandle(row)
-      if (!handle || handle.assignmentId !== assignmentId || handle.generation !== generation) return this.view(row)
-      this.endCoreAssignmentAndRetry(row.coreId, handle, 'interrupted', reason)
-      this.store.releaseLease(row.id, assignmentId)
-      this.onGenerationEnded?.(assignmentId, generation)
-      this.store.updateTicketIndex({
-        ...row,
-        status: 'queued',
-        activeAssignmentId: null,
-        launchAttemptId: null,
-        waitReason: reason,
-        updatedAt: this.now(),
-      })
-      return this.view(this.requireTicket(row.id))
-    })
+    return confirmInterruptedFlow(this.controlCtx(), id, assignmentId, generation, reason)
   }
 
   progress(id: string, input: ProgressInput): TicketView {
-    return this.store.atomic(() => {
-      const row = this.requireTicket(id)
-      const handle = this.activeHandle(row)
-      if (
-        !handle
-        || handle.assignmentId !== input.assignmentId
-        || handle.generation !== input.generation
-        || STOP_REQUESTED_STATUSES.has(row.status)
-        || ['needs_reconcile', 'verifying'].includes(row.status)
-        || this.isMigrationFrozen(row.id)
-      ) {
-        return this.view(row)
-      }
-      let summary = row.summary
-      let latestReportId = row.latestReportId
-      let checkpointAt = row.checkpointAt
-      if (input.checkpoint !== undefined || input.evidence !== undefined) {
-        checkpointAt = this.now()
-        const stepKey = `${handle.assignmentId}:${handle.generation}`
-        const prevSteps = this.store.getDoc<{ count: number }>('assignment_steps', stepKey)?.count ?? 0
-        this.store.saveDoc('assignment_steps', stepKey, { count: prevSteps + 1 })
-        const fullSummary = input.checkpoint ?? row.summary ?? '执行检查点'
-        const reportId = randomUUID()
-        this.saveReport({
-          id: reportId,
-          ticketId: row.id,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          threadId: handle.hostSessionId,
-          turnId: handle.hostTurnId,
-          requirementsVersion: handle.requirementsVersion,
-          summary: fullSummary,
-          accepted: false,
-          state: 'progress',
-          at: checkpointAt,
-        }, evidenceList(input.evidence))
-        summary = bounded(fullSummary)
-        latestReportId = reportId
-        const core = this.coreTicket(row)
-        if (!core.ended && runningAssignment(core)?.id === handle.assignmentId) {
-          this.engine.report(core.id, { state: 'progress', summary: fullSummary })
-        }
-      }
-      this.store.updateTicketIndex({
-        ...row,
-        summary,
-        latestReportId,
-        checkpointAt,
-        updatedAt: this.now(),
-      })
-      const tripped = this.checkAndTripHardBudget(row.id, handle.assignmentId, handle.generation)
-      if (tripped) return tripped
-      return this.view(this.requireTicket(row.id))
-    })
+    return progressFlow(this.controlCtx(), id, input)
   }
 
   private referenceReaderCtx(): ReferenceReaderContext {
@@ -4555,6 +4219,34 @@ export class Domain {
       saveVerificationFinding: (id, f) => this.saveVerificationFinding(id, f),
       saveEventRecord: (event, threads) => this.saveEventRecord(event, threads),
       needsReconcile: (id, reason, a, g, opts) => this.needsReconcile(id, reason, a, g, opts),
+    }
+  }
+
+  private controlCtx(): ControlContext {
+    return {
+      store: this.store, engine: this.engine, policy: this.policy,
+      now: () => this.now(), onGenerationEnded: this.onGenerationEnded,
+      requireTicket: id => this.requireTicket(id), coreTicket: row => this.coreTicket(row),
+      activeHandle: row => this.activeHandle(row), view: row => this.view(row), get: id => this.get(id),
+      operation: (opId, scope, apply, intent) => this.operation(opId, scope, apply, intent),
+      isMigrationFrozen: id => this.isMigrationFrozen(id),
+      hasUnapprovedExternalInputs: id => this.hasUnapprovedExternalInputs(id),
+      withdrawAttention: (row, status) => this.withdrawAttention(row, status),
+      withdrawAllAttentions: (row, status, includeAmbiguous) => this.withdrawAllAttentions(row, status, includeAmbiguous),
+      setManualPause: (id, paused) => this.setManualPause(id, paused),
+      advanceApprovedExternalInputs: (id, at) => this.advanceApprovedExternalInputs(id, at),
+      ensurePendingAssignmentForResume: (core, reason) => this.ensurePendingAssignmentForResume(core, reason),
+      recordGenerationBoundary: (row, opts) => this.recordGenerationBoundary(row, opts),
+      getPendingExternalInputs: id => this.getPendingExternalInputs(id),
+      savePendingExternalInputs: (id, items) => this.savePendingExternalInputs(id, items),
+      finishAssessment: (row, summary) => this.finishAssessment(row, summary),
+      scheduleCancelledWorktreeReclaim: id => this.scheduleCancelledWorktreeReclaim(id),
+      saveVerificationFinding: (id, f) => this.saveVerificationFinding(id, f),
+      fail: (id, reason, a, g, opts) => this.fail(id, reason, a, g, opts),
+      needsReconcile: (id, reason, a, g, opts) => this.needsReconcile(id, reason, a, g, opts),
+      rateLimit: row => this.rateLimit(row),
+      saveReport: (r, ev) => this.saveReport(r, ev),
+      checkAndTripHardBudget: (id, a, g, steps) => this.checkAndTripHardBudget(id, a, g, steps),
     }
   }
 
