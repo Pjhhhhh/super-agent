@@ -152,13 +152,12 @@ import {
   type MigrationCheckpointDoc,
   type TakeoverContext,
   type TakeoverExecutionInput,
-  type TakeoverMigrationDoc,
-  type TakeoverOpDoc,
 } from './domain/takeover-entry.ts'
 import {
-  enforceMigrationStopBarrier as enforceMigrationStopBarrierFlow,
-  finalizeStoppedMigration as finalizeStoppedMigrationFlow,
-} from './domain/takeover-barrier.ts'
+  reconcileStartup as reconcileStartupFlow,
+  recordTakeoverItem as recordTakeoverItemInStore,
+  type StartupReconcileContext,
+} from './domain/startup-reconcile.ts'
 import {
   budgetUsageSinceReset as budgetUsageSinceResetInStore,
   checkAndTripHardBudget as checkAndTripHardBudgetFlow,
@@ -2904,328 +2903,8 @@ export class Domain {
     return result
   }
 
-  private recordTakeoverItem(opId: string, ticketId: string, item: TakeoverItemResult): void {
-    const existing = this.store.getDoc<TakeoverOpDoc>('takeover_op', opId)
-    if (!existing) return
-    this.store.saveDoc('takeover_op', opId, {
-      ...existing,
-      resolvedItems: { ...(existing.resolvedItems ?? {}), [ticketId]: item },
-      updatedAt: this.now(),
-    })
-  }
-
-  private settleTakeoverOpIfDone(opId: string): void {
-    const op = this.store.getDoc<TakeoverOpDoc>('takeover_op', opId)
-    if (!op || op.status !== 'in_progress') return
-    const remaining = this.store.listDocs<TakeoverMigrationDoc>('takeover_migration')
-      .some(entry => entry.value.opId === opId)
-    if (remaining) return
-    const resolvedMap = op.resolvedItems ?? {}
-    const orderedIds = op.orderedNodeIds ?? Object.keys(resolvedMap)
-    const items = orderedIds
-      .map(id => resolvedMap[id])
-      .filter((item): item is TakeoverItemResult => item !== undefined)
-    if (!items.length) return
-    const first = items[0]!
-    const targetSurface = op.targetSurface ?? first.toSurface
-    const targetPool = op.targetPool ?? resolveEffectiveExecutionPool(targetSurface)
-    const targetSessionId = op.targetSessionId ?? this.requireTicket(first.ticketId).clientSessionId
-    const batchResult: TakeoverBatchResult = {
-      opId: op.opId,
-      targetSurface,
-      targetPool,
-      targetSessionId,
-      items,
-      summary: {
-        takenOver: items.filter(i => i.outcome === 'taken_over').length,
-        blocked: items.filter(i => i.outcome === 'blocked').length,
-        skipped: items.filter(i => i.outcome === 'skipped').length,
-      },
-    }
-    this.store.saveDoc('takeover_op', opId, {
-      ...op,
-      status: 'completed',
-      result: batchResult,
-      updatedAt: this.now(),
-    })
-  }
-
-  async reconcileStartup(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<string[]> {
-    const reconciled: string[] = []
-    const touchedOps = new Set<string>()
-    for (const entry of this.store.listDocs<TakeoverMigrationDoc>('takeover_migration')) {
-      const mig = entry.value
-      touchedOps.add(mig.opId)
-      const current = this.store.getTicketIndex(entry.id)
-      if (!current || TERMINAL_STATUSES.has(current.status)) {
-        if (current) {
-          const curMeta = getTicketMeta(this.store, current.id)
-          this.recordTakeoverItem(mig.opId, current.id, {
-            ticketId: current.id,
-            outcome: 'skipped',
-            migrationState: 'skipped',
-            reason: `工单已处于终态 (${current.status})，保留既有成果`,
-            originSurface: curMeta.originSurface ?? current.surface,
-            fromSurface: current.surface,
-            toSurface: current.surface,
-            fromPool: mig.fromPool,
-            toPool: mig.fromPool,
-            foregroundRevision: this.store.foregroundRevision(current.id),
-            movedOutboxCount: 0,
-            movedOutboxIds: [],
-          })
-        }
-        this.store.deleteDoc('takeover_migration', entry.id)
-        continue
-      }
-      if (mig.phase === 'stopped') {
-        const item = finalizeStoppedMigrationFlow(this.takeoverCtx(), current.id, mig, { hadActiveRun: false, preservedVerifying: false })
-        this.recordTakeoverItem(mig.opId, current.id, item)
-        reconciled.push(current.id)
-        continue
-      }
-      const barrier = await enforceMigrationStopBarrierFlow(
-        this.takeoverCtx(),
-        current.id,
-        adapters,
-        'takeover_migration',
-      )
-      if (barrier.stopped) {
-        const item = finalizeStoppedMigrationFlow(this.takeoverCtx(), current.id, mig, {
-          hadActiveRun: barrier.hadActiveRun,
-          preservedVerifying: barrier.preservedVerifying,
-          handle: barrier.handle,
-        })
-        this.recordTakeoverItem(mig.opId, current.id, item)
-      } else {
-        const latestRow = this.requireTicket(current.id)
-        const curMeta = getTicketMeta(this.store, latestRow.id)
-        this.recordTakeoverItem(mig.opId, current.id, {
-          ticketId: latestRow.id,
-          outcome: 'blocked',
-          migrationState: 'needs_reconcile',
-          reason: barrier.failureReason,
-          originSurface: curMeta.originSurface ?? latestRow.surface,
-          fromSurface: latestRow.surface,
-          toSurface: latestRow.surface,
-          fromPool: mig.fromPool,
-          toPool: mig.fromPool,
-          foregroundRevision: this.store.foregroundRevision(latestRow.id),
-          movedOutboxCount: 0,
-          movedOutboxIds: [],
-        })
-      }
-      reconciled.push(current.id)
-    }
-    for (const opId of touchedOps) {
-      this.settleTakeoverOpIfDone(opId)
-    }
-    const launching = this.store.listTicketIndices({ status: 'launching' })
-    for (const row of launching) {
-      if (!row.activeAssignmentId || !row.launchAttemptId) continue
-      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-      if (!handle) {
-        this.store.atomic(() => {
-          const fresh = this.requireTicket(row.id)
-          if (fresh.status !== 'launching' || fresh.activeAssignmentId !== row.activeAssignmentId) return
-          if (fresh.accessMode !== 'live_read' && fresh.launchAttemptId && this.store.getDoc('launch_requested', fresh.launchAttemptId)) {
-            this.store.markLeaseDirty(fresh.id, row.activeAssignmentId!, fresh.activeGeneration, true)
-            if (fresh.activeAssignmentId && fresh.activeGeneration > 0) {
-              this.onGenerationEnded?.(fresh.activeAssignmentId, fresh.activeGeneration)
-            }
-            this.store.updateTicketIndex({ ...fresh, status: 'needs_reconcile',
-              waitReason: '启动中断，未能确认原执行是否退出，保留租约等待核对', updatedAt: this.now() })
-            reconciled.push(fresh.id)
-            return
-          }
-          this.store.releaseLease(fresh.id, fresh.activeAssignmentId ?? undefined)
-          if (fresh.activeAssignmentId) {
-            this.onGenerationEnded?.(fresh.activeAssignmentId, fresh.activeGeneration)
-          }
-          this.store.updateTicketIndex({
-            ...fresh,
-            status: 'queued',
-            activeAssignmentId: null,
-            launchAttemptId: null,
-            waitReason: '启动恢复：未检测到外部进程句柄，已重置排队',
-            updatedAt: this.now(),
-          })
-          reconciled.push(fresh.id)
-        })
-        continue
-      }
-
-      const adapter = adapters[handle.adapter]
-      const q: QuiescenceState = adapter
-        ? await adapter.confirmQuiescence({
-          adapter: handle.adapter,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          hostSessionId: handle.hostSessionId,
-          hostTurnId: handle.hostTurnId,
-          pgid: handle.pgid,
-        })
-        : { quiescent: false, unknown: true, reason:'执行端缺失' }
-
-      if (q.unknown) {
-        this.needsReconcile(row.id, q.reason ?? '启动恢复无法确认执行状态', handle.assignmentId, handle.generation)
-        reconciled.push(row.id)
-        continue
-      }
-      if (!q.quiescent) {
-        const adopted = this.confirmLaunch({
-          ticketId: row.id,
-          assignmentId: handle.assignmentId,
-          generation: handle.generation,
-          launchAttemptId: row.launchAttemptId,
-          handle: {
-            adapter: handle.adapter,
-            assignmentId: handle.assignmentId,
-            generation: handle.generation,
-            hostSessionId: handle.hostSessionId,
-            hostTurnId: handle.hostTurnId,
-            pgid: handle.pgid,
-          },
-        })
-        if (adopted) reconciled.push(row.id)
-      } else {
-        this.store.atomic(() => {
-          const fresh = this.requireTicket(row.id)
-          if (fresh.status !== 'launching' || fresh.activeAssignmentId !== handle.assignmentId) return
-          if (fresh.accessMode === 'write') {
-            this.store.markLeaseDirty(fresh.id, handle.assignmentId, handle.generation, true)
-            this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
-            this.onGenerationEnded?.(handle.assignmentId, handle.generation)
-            this.store.updateTicketIndex({
-              ...fresh,
-              status: 'needs_reconcile',
-              launchAttemptId: null,
-              waitReason: '启动恢复：write 执行句柄已静默但未完成确权，需人工核对',
-              updatedAt: this.now(),
-            })
-          } else {
-            this.store.releaseLease(fresh.id, handle.assignmentId)
-            this.store.saveWorkerHandle({ ...handle, status: 'interrupted', endedAt: this.now() })
-            this.onGenerationEnded?.(handle.assignmentId, handle.generation)
-            this.store.updateTicketIndex({
-              ...fresh,
-              status: 'queued',
-              activeAssignmentId: null,
-              launchAttemptId: null,
-              waitReason: '启动恢复：已静默清理只读中断句柄并重排',
-              updatedAt: this.now(),
-            })
-          }
-          reconciled.push(fresh.id)
-        })
-      }
-    }
-    const uncertainTouched = new Set<string>()
-    for (const row of [
-      ...this.store.listTicketIndices({ status: 'running' }),
-      ...this.store.listTicketIndices({ status: 'needs_reconcile' }),
-    ]) {
-      if (this.getStoredInputDeliveries(row.id).some(d => Boolean(d.inFlightAttemptId))) {
-        uncertainTouched.add(row.id)
-        const changed = await this.reconcileUncertainInputs(row.id, adapters)
-        if (changed) reconciled.push(row.id)
-      }
-    }
-    for (const row of this.store.listTicketIndices({ status: 'running' })) {
-      if (uncertainTouched.has(row.id) || row.stopTarget || !row.activeAssignmentId) continue
-      const handle = this.store.getWorkerHandle(row.activeAssignmentId)
-      if (!handle || handle.generation !== row.activeGeneration) continue
-      const adapter = adapters[handle.adapter]
-      if (!adapter?.probeQuiescenceOnce) continue
-      const wh: WorkerHandle = {
-        adapter: handle.adapter,
-        assignmentId: handle.assignmentId,
-        generation: handle.generation,
-        hostSessionId: handle.hostSessionId,
-        hostTurnId: handle.hostTurnId,
-        pgid: handle.pgid,
-        startedAt: handle.startedAt,
-      }
-      const q: QuiescenceState = await adapter.probeQuiescenceOnce(wh)
-      if (!q.quiescent || q.unknown) continue
-      let recoveredMissed = false
-      if (adapter.collectMissedResult) {
-        try {
-          const missed = await adapter.collectMissedResult(wh, {
-            ticketId: row.id,
-            accessMode: row.accessMode,
-            gitDeliveryMode: row.gitDeliveryMode,
-            workspaceDir: handle.workspaceDir,
-          })
-          if (
-            missed
-            && missed.assignmentId === handle.assignmentId
-            && missed.generation === handle.generation
-            && missed.accepted === true
-          ) {
-            await this.verifyMissedResult(row.id, {
-              assignmentId: missed.assignmentId,
-              generation: missed.generation,
-              requirementsVersion: missed.requirementsVersion,
-              threadId: missed.threadId,
-              turnId: missed.turnId ?? null,
-              summary: missed.summary,
-              accepted: missed.accepted,
-              evidence: missed.evidence,
-            }, adapters)
-            const afterMissed = this.store.getTicketIndex(row.id)
-            if (afterMissed && afterMissed.status !== 'running') {
-              reconciled.push(row.id)
-              recoveredMissed = true
-            }
-          }
-        } catch {}
-      }
-      if (recoveredMissed) continue
-      this.store.atomic(() => {
-        const fresh = this.requireTicket(row.id)
-        if (
-          fresh.status !== 'running'
-          || fresh.stopTarget
-          || fresh.activeAssignmentId !== handle.assignmentId
-          || fresh.activeGeneration !== handle.generation
-        ) {
-          return
-        }
-        const curHandle = this.store.getWorkerHandle(handle.assignmentId)
-        if (!curHandle || curHandle.generation !== handle.generation) return
-        if (fresh.accessMode === 'live_read') {
-          const reason = '启动恢复：只读执行进程已退出且无完工报告，已自动重排'
-          this.recordGenerationBoundary(fresh, { clearMigration: false, preserveHumanPriority: true, stopReason: reason })
-          this.store.releaseLease(fresh.id, handle.assignmentId)
-          this.store.saveWorkerHandle({ ...curHandle, status: 'interrupted', endedAt: this.now() })
-          this.onGenerationEnded?.(handle.assignmentId, handle.generation)
-          this.ensurePendingAssignmentForResume(this.coreTicket(fresh), reason)
-          this.store.updateTicketIndex({
-            ...fresh,
-            status: 'queued',
-            activeAssignmentId: null,
-            launchAttemptId: null,
-            waitReason: reason,
-            updatedAt: this.now(),
-          })
-          reconciled.push(fresh.id)
-        } else {
-          this.store.markLeaseDirty(fresh.id, handle.assignmentId, handle.generation, true)
-          this.store.saveWorkerHandle({ ...curHandle, status: 'interrupted', endedAt: this.now() })
-          this.onGenerationEnded?.(handle.assignmentId, handle.generation)
-          this.store.updateTicketIndex({
-            ...fresh,
-            status: 'needs_reconcile',
-            launchAttemptId: null,
-            waitReason: '启动恢复：执行进程已退出且无完工报告，保留租约等待核对',
-            updatedAt: this.now(),
-          })
-          reconciled.push(fresh.id)
-        }
-      })
-    }
-    return reconciled
+  reconcileStartup(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<string[]> {
+    return reconcileStartupFlow(this.startupReconcileCtx(), adapters)
   }
 
   start(id: string, { hostSessionId, hostTurnId = null, adapter = 'memory' }: {
@@ -4728,7 +4407,7 @@ export class Domain {
       activeHandle: row => this.activeHandle(row),
       getReport: id => this.getReport(id),
       waitingForChildren: row => this.waitingForChildren(row),
-      recordTakeoverItem: (opId, ticketId, item) => this.recordTakeoverItem(opId, ticketId, item),
+      recordTakeoverItem: (opId, ticketId, item) => recordTakeoverItemInStore(this.store, this.now, opId, ticketId, item),
       recordGenerationBoundary: (row, options) => this.recordGenerationBoundary(row, options),
       needsReconcile: (id, reason, assignmentId, generation, opts) => this.needsReconcile(id, reason, assignmentId, generation, opts),
       withdrawAttention: (row, status) => this.withdrawAttention(row, status),
@@ -4749,6 +4428,24 @@ export class Domain {
       view: row => this.view(row),
       coreTicket: row => this.coreTicket(row),
       requireTicket: id => this.requireTicket(id),
+    }
+  }
+
+  private startupReconcileCtx(): StartupReconcileContext {
+    return {
+      store: this.store,
+      now: () => this.now(),
+      onGenerationEnded: this.onGenerationEnded,
+      requireTicket: id => this.requireTicket(id),
+      coreTicket: row => this.coreTicket(row),
+      takeoverCtx: () => this.takeoverCtx(),
+      needsReconcile: (id, reason, assignmentId, generation, opts) => this.needsReconcile(id, reason, assignmentId, generation, opts),
+      confirmLaunch: input => this.confirmLaunch(input),
+      getStoredInputDeliveries: id => this.getStoredInputDeliveries(id),
+      reconcileUncertainInputs: (id, adapters) => this.reconcileUncertainInputs(id, adapters),
+      verifyMissedResult: (id, report, adapters) => this.verifyMissedResult(id, report, adapters),
+      recordGenerationBoundary: (row, options) => this.recordGenerationBoundary(row, options),
+      ensurePendingAssignmentForResume: (core, reason) => this.ensurePendingAssignmentForResume(core, reason),
     }
   }
 
