@@ -51,7 +51,7 @@ Status: done
 
 ## T1.4 拆分 `cli.ts`
 
-Status: doing
+Status: done
 
 按命令分组拆到 `src/cli/`：安装运维、开关与前台、观察读取、工单控制、事件与回调。`cli.ts` 只保留参数解析和分发表。纯搬移，一组一个 PR。
 
