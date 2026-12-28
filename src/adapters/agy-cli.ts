@@ -1,15 +1,14 @@
 /** @author Pjh */
 import { spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, posix, resolve as resolvePath, sep } from 'node:path'
+import { join, } from 'node:path'
 import {
   aggregateTokenUsage,
   formatWorkerInputEnvelope,
   isNoWorkspace,
   parseTokenUsage,
   type AccessMode,
-  type AttentionKind,
   type DeliveryAck,
   type ExecutorCapabilities,
   type GitDeliveryMode,
@@ -30,15 +29,13 @@ import {
   type WorkerHandle,
   type WorkerInput,
 } from '../contracts.ts'
-import { evaluateHostInputHistory } from '../input-evidence.ts'
-import { assertModelAndEffortConsistent, extractModelConfigFromOptions, extractModelConfigFromUpdate, isAgyOrchestratorModel, type AgyObservedModelConfig } from '../model-evidence.ts'
+import { assertModelAndEffortConsistent, extractModelConfigFromUpdate, isAgyOrchestratorModel, } from '../model-evidence.ts'
 import { applyAgySessionModel } from './agy-model-session.ts'
 import { evaluateAgyRuntimeEvidence } from '../model-proof.ts'
 import { resolveRuntimeFeatureFlags } from '../features.ts'
 import {
   ensureIsolatedAgyGeminiDir,
   ensureIsolatedAgyWorkerGeminiDir, resolveWorkerBrainTarget,
-  type SuperAgentPaths,
 } from '../paths.ts'
 import {
   evaluateAgyWorkerPermission,
@@ -76,248 +73,36 @@ export {
   isScopedReadOnlyWorkspaceCommandAllowed,
 }
 
-export const DEFAULT_AGY_CLI_ARGS = [
-  'acp',
-  '--stdio',
-  '--dangerously-skip-permissions',
-  '--gemini-dir',
-  '.gemini',
-  '--app-data-dir',
-  'antigravity-cli',
-] as const
+import {
+  AGY_QUOTA_WARNING_PATTERN,
+  asRecord,
+  buildAgyCliResumeCommand,
+  buildAgyCliWorkerPrompt,
+  DEFAULT_AGY_CLI_ARGS,
+  firstNonEmptyString,
+  isColdBootModelCatalogError,
+  isRateLimitSignal,
+  sleep,
+  stripInheritedHostEnv,
+  validateRelativeDirFlags,
+  withStatus429,
+  type AgyCliAdapterOptions,
+  type AgyCliAsyncError,
+  type AgyCliAttentionBridge,
+  type AgyCliAttentionBridgeDecision,
+  type AgyCliAttentionBridgeRequest,
+  type ManagedAgyCliSession,
+} from './agy-cli-helpers.ts'
 
-export interface AgyCliAsyncError {
-  readonly ticketId: string
-  readonly assignmentId: string
-  readonly generation: number
-  readonly isRateLimit429: boolean
-  readonly message: string
-  readonly kind?: WorkerAsyncEvent['kind']
-}
-
-export interface AgyCliAttentionBridgeRequest {
-  readonly ticketId: string
-  readonly assignmentId: string
-  readonly generation: number
-  readonly kind: AttentionKind
-  readonly prompt: string
-  readonly options?: readonly string[]
-}
-
-export interface AgyCliAttentionBridgeDecision {
-  readonly allow: boolean
-  readonly reply?: string
-}
-
-export type AgyCliAttentionBridge = (
-  request: AgyCliAttentionBridgeRequest,
-) => Promise<AgyCliAttentionBridgeDecision>
-
-export interface AgyCliAdapterOptions {
-  readonly paths: SuperAgentPaths
-  readonly agyBin?: string
-  readonly baseArgs?: readonly string[]
-  readonly homeEnvDir?: string
-  readonly transcriptBrainDir?: string
-  readonly handshakeTimeoutMs?: number
-  readonly cancelGraceMs?: number
-  readonly stopGraceMs?: number
-  readonly idleKeepAliveMs?: number
-  readonly attentionBridge?: AgyCliAttentionBridge
-  readonly onTokenUsage?: (assignmentId: string, generation: number, usage: TokenUsageSummary) => void
-  readonly onAsyncError?: (info: AgyCliAsyncError) => void
-  readonly onAsyncEvent?: (event: WorkerAsyncEvent) => void
-  readonly useSeatbelt?: boolean
-  readonly seatbeltFeatureEnabled?: boolean
-  /** session/prompt 未设超时时使用。0 表示不限时。 */
-  readonly promptTimeoutMs?: number
-}
-
-interface PendingRpc {
-  readonly resolve: (value: unknown) => void
-  readonly reject: (error: Error) => void
-  readonly timer?: ReturnType<typeof setTimeout>
-}
-
-interface ManagedAgyCliSession {
-  readonly child: ChildProcess
-  readonly pgid: number | null
-  readonly ctx: LaunchContext
-  sessionId: string
-  turnSeq: number
-  promptInFlight: boolean
-  steerCancelRequested: boolean
-  exited: boolean
-  readonly exitPromise: Promise<void>
-  readonly pendingRequests: Map<number, PendingRpc>
-  nextRpcId: number
-  stderrTail: string
-  chunkTail: string
-  protocolUsageReported: boolean
-  quotaWarning: string | null
-  quotaReported: boolean
-  requestedModel: string | null
-  resolvedModelId: string | null
-  confirmedModel: string | null
-  hostModelName: string | null
-  modelApplied: boolean
-  modelConfirmed: boolean
-  modelMismatch: boolean
-  modelUnconfirmed: boolean
-  modelEvidenceSource: ModelEvidenceSource | null
-  modelEvidenceAt: string | null
-  acpVersion: string | null
-  modelEvidenceLogPath: string | null
-  isolatedGeminiDir: string | null
-  seatbeltProfile: SeatbeltProfile | null
-  orchestratorConfig: ResolvedOrchestratorSnapshot | null
-  observedModelConfig: AgyObservedModelConfig | null
-  archivedTurnUsage: TokenUsageSummary | null
-  activeTurnUsage: TokenUsageSummary | null
-  reasoningApplied: boolean
-  expectedModelName: string | null
-  modelsObj: Record<string, unknown>
-  lastStopReason: string | null
-  lastExitCode: number | null
-  lastSignal: NodeJS.Signals | null
-  lastPermissionDenial: string | null
-  consecutivePermissionDenials: number
-  recoveryNudgesUsed: number
-  closingIntentionally: boolean
-  idleTimer?: ReturnType<typeof setTimeout>
-}
-
-const AGY_QUOTA_WARNING_PATTERN = /(?:⚠\s*.*(?:quota reached|rate[- ]?limit|resource_exhausted|too many requests|429)|(?:individual|third-party)\s+quota\s+reached\.)/i
-
-function asRecord(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
-  return value as Record<string, unknown>
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function isColdBootModelCatalogError(msg: string): boolean {
-  return /(?:Unknown model ID|plan model not specified|model catalog unavailable|loadCodeAssist|failed to get model config)/i.test(msg)
-}
-
-function stripInheritedHostEnv(env: NodeJS.ProcessEnv): void {
-  for (const key of Object.keys(env)) {
-    if (key.startsWith('ANTIGRAVITY_')) {
-      delete env[key]
-    } else if (key.startsWith('CODEX_') && key !== 'CODEX_HOME' && key !== 'CODEX_API_KEY') {
-      delete env[key]
-    }
-  }
-  delete env.SA_WRAPPER_CLIENT_SESSION_ID
-  delete env.SA_SURFACE
-}
-
-function isRateLimitSignal(code: unknown, message: string): boolean {
-  if (code === 429) return true
-  const upper = message.toUpperCase()
-  return upper.includes('429') || upper.includes('RATE_LIMIT') || upper.includes('RESOURCE_EXHAUSTED')
-}
-
-function withStatus429(message: string): Error & { status: number } {
-  const err = new Error(message) as Error & { status: number }
-  err.status = 429
-  return err
-}
-
-function validateRelativeDirFlags(args: readonly string[]): void {
-  const flags = ['--gemini-dir', '--app-data-dir']
-  for (let i = 0; i < args.length; i++) {
-    const current = args[i]!
-    for (const flag of flags) {
-      let value: string | undefined
-      if (current === flag) {
-        value = args[i + 1]
-      } else if (current.startsWith(`${flag}=`)) {
-        value = current.slice(flag.length + 1)
-      }
-      if (value !== undefined) {
-        const trimmed = value.trim()
-        if (!trimmed || isAbsolute(trimmed) || trimmed.startsWith('~')) {
-          throw new Error(`agy acp 参数 ${flag} 必须为非绝对相对目录名: ${value}`)
-        }
-      }
-    }
-  }
-}
-
-const UNSAFE_SESSION_ID_PATTERN = /[\s"'`$&|;<>\\\u0000-\u001f\u007f]/
-
-export function buildAgyCliResumeCommand(hostSessionId: string): string {
-  if (typeof hostSessionId !== 'string' || !hostSessionId || UNSAFE_SESSION_ID_PATTERN.test(hostSessionId)) {
-    throw new Error('无效的 hostSessionId：必须非空且不得包含空白、控制字符或 Shell 元字符')
-  }
-  return `agy --conversation ${hostSessionId}`
-}
-
-export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly useSeatbelt?: boolean }): string {
-  const noWs = isNoWorkspace(ctx.workspaceDir)
-  const seatbeltActive = options?.useSeatbelt === true
-  const workspaceSection = noWs
-    ? '无目录只读会话（sa:no-workspace，accessMode=live_read），严禁创建、修改或删除任何本地文件，严禁执行写命令。'
-    : [
-        `workspaceDir: ${ctx.workspaceDir}`,
-        `repoCommonDir: ${ctx.repoCommonDir}`,
-        `accessMode: ${ctx.accessMode}`,
-      ].join('\n')
-
-  const modeRules = ctx.accessMode === 'live_read'
-    ? [
-        noWs
-          ? '- 当前为无目录只读模式（sa:no-workspace，accessMode=live_read），禁止修改任何本地文件，完成后调用 sa_worker_report 提交结果。'
-          : seatbeltActive
-            ? '- 当前为只读模式（accessMode=live_read），工作区写入与凭据访问已由 OS 内核沙箱强制隔离；当前在授权范围内以 Turbo 全自动权限自由运行只读检查命令，仅在需求歧义或需人工决策时调用 sa_worker_attention，完成后调用 sa_worker_report 提交完整结果。'
-            : '- 当前为只读模式（accessMode=live_read），受工作区隔离与凭据护栏约束；当前在授权范围内以 Turbo 全自动权限自由运行只读检查命令，仅在需求歧义或需人工决策时调用 sa_worker_attention，完成后调用 sa_worker_report 提交完整结果。',
-      ]
-    : [
-        seatbeltActive
-          ? '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。'
-          : '- 当前为写模式（accessMode=write），受独立 worktree 工作区隔离与凭据护栏约束；当前在授权目录内以 Turbo 全自动权限执行（优先使用内置读写/搜索工具与 && 串联的简单命令；若触发权限询问，含管道/重定向/子命令替换的命令会被兜底策略拒绝）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。',
-      ]
-
-  return [
-    '[Super Agent Worker Assignment]',
-    `ticketId: ${ctx.ticketId}`,
-    `assignmentId: ${ctx.assignmentId}`,
-    `generation: ${ctx.generation}`,
-    `requirementsVersion: ${ctx.requirementsVersion ?? 1}`,
-    `role: ${ctx.role}`,
-    '',
-    '[执行纪律]',
-    '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion（summary 直接面向用户展示，严禁写入内部 ticketId 如 T-xx、assignmentId 或 worktree 物理路径）。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
-    '- 长任务或多文件审计在阶段完成或每 2–3 分钟调用 sa_worker_progress 上报检查点。',
-    ctx.allowSubagents === true
-      ? '- 本工单已按用户要求显式授权子代理（allowSubagents=true）：可按需调用 invoke_subagent / define_subagent / manage_subagents 协作，但必须等待所有子代理结束并清理后再调用 sa_worker_report；严禁越权触碰敏感路径。'
-      : '- 禁止调用 invoke_subagent、define_subagent、run_workflow 或 swarm 委派子代理（会导致当前执行轮在子代理返回前提前结束）；所有目录检查、文件读写、测试与 sa_worker_report 必须在当前会话内直接完成。',
-    ...modeRules,
-    '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
-    `- 请通过已挂载的 super-agent-worker MCP 工具向 ${ctx.workerMcpUrl} 上报（无需先读 schema）：sa_worker_progress({ checkpoint, evidence? })、sa_worker_attention({ kind: "question"|"approval", prompt, options? })、sa_worker_report({ summary, accepted: boolean, requirementsVersion, evidence? })。`,
-    '',
-    '[工作区边界]',
-    workspaceSection,
-    '',
-    '[工单指令]',
-    ctx.instructions,
-  ].join('\n')
-}
-
-function firstNonEmptyString(...candidates: readonly unknown[]): string {
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.trim()) {
-      return candidate.trim()
-    }
-  }
-  return ''
+export {
+  buildAgyCliResumeCommand,
+  buildAgyCliWorkerPrompt,
+  DEFAULT_AGY_CLI_ARGS,
+  type AgyCliAdapterOptions,
+  type AgyCliAsyncError,
+  type AgyCliAttentionBridge,
+  type AgyCliAttentionBridgeDecision,
+  type AgyCliAttentionBridgeRequest,
 }
 
 export class AgyCliAdapter implements HostWorkerAdapter {
