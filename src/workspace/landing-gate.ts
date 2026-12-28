@@ -10,8 +10,8 @@ import {
   type LandingGateContext,
   type LandingGateResult,
 } from '../contracts.ts'
-import { resolveCanonicalPath } from '../path-isolation.ts'
 import type { WorkspaceInspection, WorkspaceManager } from '../workspace-manager.ts'
+import { normalizeExistingOrResolved } from './git-helpers.ts'
 
 const execFileAsync = promisify(execFileCb)
 
@@ -29,12 +29,6 @@ export interface WorkspaceLandingGateOptions {
   readonly originalWorkspaceDir?: string | undefined
   readonly commandTimeoutMs?: number
   readonly runCommand?: (command: readonly string[], cwd: string, timeoutMs: number) => Promise<CommandRunResult>
-}
-
-function normalizeExistingOrResolved(targetPath: string): string {
-  const trimmed = targetPath.trim()
-  if (!trimmed) throw new Error('工作目录不能为空')
-  return resolveCanonicalPath(trimmed, process.cwd(), { throwNonEnoent: true })
 }
 
 async function defaultRunCommand(

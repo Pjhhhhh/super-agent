@@ -1,7 +1,6 @@
 /** @author Pjh */
 import { execFile as execFileCb, execFileSync } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, unlinkSync, } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -16,8 +15,22 @@ import {
   type TicketStatus,
 } from './contracts.ts'
 import { resolvePaths, type SuperAgentPaths } from './paths.ts'
-import { isPathStrictlyInsideDir, resolveCanonicalPath } from './path-isolation.ts'
+import { isPathStrictlyInsideDir, } from './path-isolation.ts'
 import { landLocalOnlyWorktree, type LocalWorktreeLandingResult } from './worktree-lifecycle.ts'
+import {
+  CONFLICT_PORCELAIN_CODES,
+  atomicWriteJson,
+  countUserDirtyWorktreeFiles,
+  extractStderrText,
+  filterManagedPorcelainFiles,
+  isManagedWorktreeNodeModulesSymlink,
+  normalizeExistingOrResolved,
+  parsePorcelainStatus,
+  sanitizeBranchSlug,
+  sanitizeSegment,
+  sha256Hex,
+  validateBranchName,
+} from './workspace/git-helpers.ts'
 import {
   createWorkspaceLandingGateWithManager,
   resolveVerificationCommands,
@@ -26,6 +39,7 @@ import {
 } from './workspace/landing-gate.ts'
 
 export {
+  countUserDirtyWorktreeFiles,
   resolveVerificationCommands,
   type CommandRunResult,
   type WorkspaceLandingGateOptions,
@@ -37,9 +51,7 @@ export { NO_WORKSPACE_SCOPE, isNoWorkspace, type NoWorkspaceScope }
 
 export type SemanticBranchType = 'feat' | 'fix' | 'docs' | 'refactor' | 'chore' | 'test'
 
-const SEMANTIC_BRANCH_PREFIX_RE = /^(feat|fix|docs|refactor|chore|test)\/[a-z0-9][a-z0-9._/-]*$/i
 const INACTIVE_TICKET_STATUSES = new Set<TicketStatus>(['completed', 'failed', 'cancelled', 'paused'])
-const CONFLICT_PORCELAIN_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'])
 
 export interface WorkspaceInspection {
   readonly isNoWorkspace: boolean
@@ -143,126 +155,6 @@ export interface WorkspaceManagerOptions {
   readonly gitBin?: string
   readonly clock?: () => string
   readonly gitTimeoutMs?: number
-}
-
-function normalizeExistingOrResolved(targetPath: string): string {
-  const trimmed = targetPath.trim()
-  if (!trimmed) throw new Error('工作目录不能为空')
-  return resolveCanonicalPath(trimmed, process.cwd(), { throwNonEnoent: true })
-}
-
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex')
-}
-
-function sanitizeSegment(raw: string, field: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..') || trimmed === '.') {
-    throw new Error(`${field} 包含非法路径字符: ${raw}`)
-  }
-  if (!/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
-    throw new Error(`${field} 格式无效: ${raw}`)
-  }
-  return trimmed
-}
-
-function sanitizeBranchSlug(raw: string): string {
-  const slug = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .replace(/-{2,}/g, '-')
-  if (!slug) throw new Error(`分支标识无效: ${raw}`)
-  return slug
-}
-
-function validateBranchName(branchName: string): string {
-  const trimmed = branchName.trim()
-  if (
-    !SEMANTIC_BRANCH_PREFIX_RE.test(trimmed)
-    || trimmed.includes('..')
-    || trimmed.endsWith('/')
-    || trimmed.endsWith('.lock')
-    || trimmed.includes('//')
-  ) {
-    throw new Error(`语义分支名无效（须符合 feat|fix|docs|refactor|chore|test/<slug>）: ${branchName}`)
-  }
-  return trimmed
-}
-
-function atomicWriteJson(targetPath: string, payload: unknown): void {
-  const parentDir = dirname(targetPath)
-  mkdirSync(parentDir, { recursive: true })
-  const tempPath = join(parentDir, `.sa-tmp-${process.pid}-${randomUUID()}.json`)
-  try {
-    writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
-    renameSync(tempPath, targetPath)
-  } catch (error) {
-    rmSync(tempPath, { force: true })
-    throw error
-  }
-}
-
-function extractStderrText(stderr: Buffer | string | undefined): string {
-  if (typeof stderr === 'string') return stderr.trim()
-  if (Buffer.isBuffer(stderr)) return stderr.toString('utf8').trim()
-  return ''
-}
-
-function parsePorcelainStatus(stdout: string): { readonly dirty: boolean; readonly files: readonly string[]; readonly conflicts: readonly string[] } {
-  const lines = stdout.split('\n').map(line => line.replace(/\r$/, '')).filter(line => line.length > 0)
-  const conflicts = lines.filter(line => CONFLICT_PORCELAIN_CODES.has(line.slice(0, 2)))
-  return { dirty: lines.length > 0, files: lines, conflicts }
-}
-
-function parsePorcelainPath(line: string): { readonly code: string; readonly path: string } {
-  const code = line.slice(0, 2)
-  let path = line.slice(3).trim()
-  if (path.length >= 2 && path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1)
-  return { code, path: path.replace(/\/+$/, '') }
-}
-
-function isManagedWorktreeNodeModulesSymlink(workspaceDir: string, mainTopLevelDir?: string): boolean {
-  const nmPath = join(workspaceDir, 'node_modules')
-  try {
-    if (!lstatSync(nmPath).isSymbolicLink()) return false
-    let mainDir = mainTopLevelDir
-    if (!mainDir) {
-      const lines = execFileSync('git', ['-C', workspaceDir, 'rev-parse', '--git-common-dir', '--git-dir'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2_000 }).split('\n').map(l => l.trim()).filter(Boolean)
-      if (lines.length < 2) return false
-      const commonDir = normalizeExistingOrResolved(resolve(workspaceDir, lines[0]!))
-      const gitDir = normalizeExistingOrResolved(resolve(workspaceDir, lines[1]!))
-      if (gitDir === commonDir || basename(commonDir) !== '.git') return false
-      mainDir = dirname(commonDir)
-    }
-    return realpathSync(nmPath) === realpathSync(join(mainDir, 'node_modules'))
-  } catch {
-    return false
-  }
-}
-
-function filterManagedPorcelainFiles(workspaceDir: string, files: readonly string[], mainTopLevelDir?: string): string[] {
-  const withoutDsStore = files.filter(line => {
-    const parsed = parsePorcelainPath(line)
-    return !((parsed.code === '??' || parsed.code === '!!') && basename(parsed.path) === '.DS_Store')
-  })
-  if (!withoutDsStore.some(f => parsePorcelainPath(f).path === 'node_modules')) return withoutDsStore
-  if (!isManagedWorktreeNodeModulesSymlink(workspaceDir, mainTopLevelDir)) return withoutDsStore
-  return withoutDsStore.filter(line => {
-    const parsed = parsePorcelainPath(line)
-    return !((parsed.code === '??' || parsed.code === '!!') && parsed.path === 'node_modules')
-  })
-}
-
-export function countUserDirtyWorktreeFiles(workspaceDir: string): number {
-  if (!workspaceDir || isNoWorkspace(workspaceDir) || !existsSync(workspaceDir)) return 0
-  try {
-    const out = execFileSync('git', ['-C', workspaceDir, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2_000 })
-    return filterManagedPorcelainFiles(workspaceDir, parsePorcelainStatus(out).files).length
-  } catch {
-    return 0
-  }
 }
 
 export class WorkspaceManager {
