@@ -61,7 +61,7 @@ const VERIFICATION_ANY_ALLOWLIST = new Map([
 ])
 
 const SRC_FILE_LINE_ALLOWLIST = new Map([
-  ['src/adapters/agy-cli.ts', 1415],
+  ['src/adapters/agy-cli.ts', 937],
   ['src/adapters/codex-app-server.ts', 2001],
   ['src/assignment-supervisor.ts', 777],
   ['src/cli.ts', 312],
