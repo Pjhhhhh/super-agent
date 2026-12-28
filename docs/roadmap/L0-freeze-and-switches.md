@@ -14,7 +14,7 @@ Status: done
 
 ## T0.2 测绘巨型文件与模块接线
 
-Status: todo
+Status: doing
 
 **只读任务，不改代码。** 产出 `docs/roadmap/module-map.md`（新建）。内容如下：
 
