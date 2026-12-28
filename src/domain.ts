@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
-import { buildLocalDeliveryRecord, deriveCompletedDeliveryStage, extractForgeResultFromEvidence, extractWorkspaceInspectionFromEvidence, type ForgeResultSnapshot, type LocalDeliveryRecord } from './delivery-truth.ts'
+import { buildLocalDeliveryRecord, deriveCompletedDeliveryStage, describeIncompleteDeliveryReason, extractForgeResultFromEvidence, extractWorkspaceInspectionFromEvidence, type ForgeResultSnapshot, type LocalDeliveryRecord } from './delivery-truth.ts'
 import { type AllocatedWorktree, type WorktreeCleanupResult, type WorkspaceManager } from './workspace-manager.ts'
 import { resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -881,12 +881,18 @@ export class Domain {
     }
   }
 
+  private isUpstreamDependencyDelivered(upstream: TicketIndexRow): boolean {
+    return upstream.status === 'completed' && Boolean(upstream.latestReportId) && this.computeDeliveryStage(upstream) === 'delivered'
+  }
+
   private blockedReason(row: TicketIndexRow): string | null {
     if (this.isMigrationFrozen(row.id)) return '正在执行体系迁移中，冻结期间禁止派发'
     for (const depId of row.dependencies) {
       const upstream = this.requireTicket(depId)
-      if (upstream.status !== 'completed' || !upstream.latestReportId) {
-        return `等待 ${depId} 的验收产物（${upstream.status}）`
+      if (!this.isUpstreamDependencyDelivered(upstream)) {
+        return upstream.status === 'completed' && upstream.latestReportId
+          ? `等待 ${depId} 完成有效交付（${this.computeDeliveryStage(upstream)}）`
+          : `等待 ${depId} 的验收产物（${upstream.status}）`
       }
     }
     return null
@@ -950,31 +956,16 @@ export class Domain {
       if (child.status === 'completed') {
         const report = child.latestReportId ? this.getReport(child.latestReportId) : undefined
         if (!child.latestReportId || !report?.accepted) {
-          const entry: ChildBlockerView = {
-            id: child.id,
-            title: child.title,
-            status: child.status,
-            reason: '缺少有效验收报告（Thread 关闭不能替代成功报告）',
-          }
-          blockers.push(entry)
-          terminalBlockers.push(entry)
-          continue
+          const entry: ChildBlockerView = { id: child.id, title: child.title, status: child.status, reason: '缺少有效验收报告（Thread 关闭不能替代成功报告）' }
+          blockers.push(entry); terminalBlockers.push(entry); continue
         }
-        if (child.gitDeliveryMode !== 'local_only') {
-          const delivered = child.activeAssignmentId
-            ? this.store.getDoc('forge_result', `${child.activeAssignmentId}:${child.activeGeneration}`)
-            : undefined
-          if (!delivered) {
-            const entry: ChildBlockerView = {
-              id: child.id,
-              title: child.title,
-              status: child.status,
-              reason: '尚未完成远端交付确认',
-            }
-            blockers.push(entry)
-            terminalBlockers.push(entry)
-            continue
-          }
+        const stage = this.computeDeliveryStage(child)
+        if (stage !== 'delivered') {
+          const reason = child.gitDeliveryMode !== 'local_only' && stage === 'delivery_unconfirmed'
+            ? '尚未完成远端交付确认'
+            : describeIncompleteDeliveryReason(stage)
+          const entry: ChildBlockerView = { id: child.id, title: child.title, status: child.status, reason }
+          blockers.push(entry); terminalBlockers.push(entry); continue
         }
         continue
       }
@@ -1373,8 +1364,10 @@ export class Domain {
         lookup.set(depId, upstream)
       }
       if (!upstream) throw new Error(`找不到工单 ${depId}`)
-      if (upstream.status !== 'completed' || !upstream.latestReportId) {
-        return `等待 ${depId} 的验收产物（${upstream.status}）`
+      if (!this.isUpstreamDependencyDelivered(upstream)) {
+        return upstream.status === 'completed' && upstream.latestReportId
+          ? `等待 ${depId} 完成有效交付（${this.computeDeliveryStage(upstream)}）`
+          : `等待 ${depId} 的验收产物（${upstream.status}）`
       }
     }
     return null
@@ -3810,10 +3803,12 @@ export class Domain {
         && (core.undelivered.includes(input.id) || input.at > report.at))
       if (pendingWork || !this.engine.report(core.id, report).ended) return
     }
-    const activeChildren = listActiveChildren(this.store, row.id)
-    if (activeChildren.length > 0) {
-      const ids = activeChildren.map(c => `${c.id}(${c.status})`).join('、')
-      throw new Error(`存在未结束的子工单，阻止父工单完成: ${ids}`)
+    const childCheck = this.evaluateChildBlockers(row.id)
+    if (childCheck.activeBlockers.length > 0) {
+      throw new Error(`存在未结束的子工单，阻止父工单完成: ${childCheck.activeBlockers.map(c => `${c.id}(${c.status})`).join('、')}`)
+    }
+    if (childCheck.terminalBlockers.length > 0) {
+      throw new Error(`存在未完成有效交付的子工单，阻止父工单完成: ${childCheck.terminalBlockers.map(c => `${c.id}(${c.reason})`).join('、')}`)
     }
     this.store.updateTicketIndex({ ...row, status: 'completed', waitReason: null, updatedAt: this.now() })
   }
@@ -5752,8 +5747,8 @@ export class Domain {
     const handle = this.store.getWorkerHandle(row.activeAssignmentId)
     return row.dependencies.every(dep => {
       const upstream = this.requireTicket(dep)
-      return upstream.status === 'completed' && !!upstream.latestReportId &&
-        handle?.dependencyReports[dep] === reportRef(upstream.latestReportId)
+      return this.isUpstreamDependencyDelivered(upstream) &&
+        handle?.dependencyReports[dep] === reportRef(upstream.latestReportId!)
     })
   }
 

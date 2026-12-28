@@ -292,7 +292,7 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
     }
   }
 
-  const rollbackIfPossible = async (reason: string): Promise<DeployReleaseResult> => {
+  const rollbackIfPossible = async (reason: string, canaryResult: boolean | null = null): Promise<DeployReleaseResult> => {
     if (!previousReleaseDir || !existsSync(previousReleaseDir)) {
       return {
         ok: false,
@@ -305,7 +305,7 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
         rolledBack: false,
         backupCreated,
         healthOk: false,
-        canaryOk: null,
+        canaryOk: canaryResult,
         hooksSynced,
         error: reason,
       }
@@ -336,7 +336,7 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
       rolledBack: rollbackOk,
       backupCreated,
       healthOk: false,
-      canaryOk: null,
+      canaryOk: canaryResult,
       hooksSynced,
       error: `${reason}${rollbackErr}`,
     }
@@ -360,10 +360,15 @@ export async function deployRelease(options: DeployReleaseOptions): Promise<Depl
 
   let canaryOk: boolean | null = null
   if (options.canaryFn) {
-    const canary = await options.canaryFn({ releaseDir: targetReleaseDir, currentLink, gitSha: shortSha })
+    let canary: { readonly ok: boolean; readonly error?: string }
+    try {
+      canary = await options.canaryFn({ releaseDir: targetReleaseDir, currentLink, gitSha: shortSha })
+    } catch (err) {
+      return rollbackIfPossible(`金丝雀验收异常: ${err instanceof Error ? err.message : String(err)}`, false)
+    }
     canaryOk = canary.ok
     if (!canary.ok) {
-      return rollbackIfPossible(`金丝雀验收失败: ${canary.error ?? '未通过'}`)
+      return rollbackIfPossible(`金丝雀验收失败: ${canary.error ?? '未通过'}`, false)
     }
   }
 

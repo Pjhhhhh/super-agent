@@ -192,3 +192,38 @@ export function isSystemPauseReason(waitReason: string): boolean {
     || waitReason.includes('Watchdog')
     || waitReason.includes('budget_exceeded')
 }
+
+export interface ReadinessCheckItem {
+  readonly id: string
+  readonly label: string
+  readonly passed: boolean
+  readonly actual: string
+  readonly threshold: string
+}
+
+export function buildReadinessChecks(input: {
+  readonly totalTerminal: number
+  readonly totalCompleted: number
+  readonly totalVerifiedDeliveries: number
+  readonly totalUnconfirmedDeliveries: number
+  readonly mainDirWrites: number
+  readonly avgApprovalsPerTicket: number
+  readonly lostResults: number
+  readonly minSamples: number
+  readonly minCompletionRate: number
+  readonly minVerifiedDeliveryRate: number
+  readonly maxMainDirWrites: number
+  readonly maxAvgApprovalsPerTicket: number
+}): readonly ReadinessCheckItem[] {
+  const completionRate = input.totalTerminal > 0 ? input.totalCompleted / input.totalTerminal : null
+  const verifiedRate = input.totalTerminal > 0 ? input.totalVerifiedDeliveries / input.totalTerminal : null
+  return [
+    { id: 'samples', label: '最小样本量', passed: input.totalTerminal >= input.minSamples, actual: String(input.totalTerminal), threshold: `>= ${input.minSamples}` },
+    { id: 'completion_rate', label: '完成率', passed: completionRate !== null && completionRate >= input.minCompletionRate, actual: completionRate === null ? 'n/a' : `${(completionRate * 100).toFixed(1)}%`, threshold: `>= ${(input.minCompletionRate * 100).toFixed(0)}%` },
+    { id: 'verified_delivery_rate', label: '已证实交付率', passed: verifiedRate !== null && verifiedRate >= input.minVerifiedDeliveryRate, actual: verifiedRate === null ? 'n/a' : `${(verifiedRate * 100).toFixed(1)}%`, threshold: `>= ${(input.minVerifiedDeliveryRate * 100).toFixed(0)}%` },
+    { id: 'unconfirmed_deliveries', label: '交付未证实', passed: input.totalUnconfirmedDeliveries === 0, actual: String(input.totalUnconfirmedDeliveries), threshold: '== 0' },
+    { id: 'main_dir_writes', label: '主目录写入', passed: input.mainDirWrites <= input.maxMainDirWrites, actual: String(input.mainDirWrites), threshold: `<= ${input.maxMainDirWrites}` },
+    { id: 'avg_approvals', label: '平均每单审批', passed: input.avgApprovalsPerTicket <= input.maxAvgApprovalsPerTicket, actual: String(input.avgApprovalsPerTicket), threshold: `<= ${input.maxAvgApprovalsPerTicket}` },
+    { id: 'lost_results', label: '只读结果丢失', passed: input.lostResults === 0, actual: String(input.lostResults), threshold: '== 0' },
+  ]
+}
