@@ -25,7 +25,7 @@ import {
   poolSupportsNoWorkspace,
   resolveDefaultExecutionPool,
   resolveSurfaceAutoRoute,
-  type AutoRouteDecisionMode,
+  type AutoRouteDecisionMode, type DeliveryStage,
   type AutoRouteMode,
   type AutoRoutePolicy,
   type PoolKey,
@@ -2365,7 +2365,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
     type WaitTicket = {
       id?: string
       status?: string
-      deliveryStage?: string
+      deliveryStage?: DeliveryStage
       workspace?: string
       surface?: string
       clientSessionId?: string

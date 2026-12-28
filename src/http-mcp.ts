@@ -762,7 +762,7 @@ function compactTicketForRouter(ticket: TicketSummaryView) {
     ...(ticket.priority !== undefined ? { priority: ticket.priority } : {}),
     ...(ticket.parentTicketId !== undefined ? { parentTicketId: ticket.parentTicketId } : {}),
     ...(ticket.childTicketIds !== undefined ? { childTicketIds: ticket.childTicketIds } : {}),
-    ...(ticket.deliveryStage !== undefined ? { deliveryStage: ticket.deliveryStage } : {}),
+    deliveryStage: ticket.deliveryStage,
     ...(ticket.childBlockers?.length ? { childBlockers: ticket.childBlockers } : {}),
     ...(ticket.verification ? { verification: ticket.verification } : {}),
     ...(ticket.stopState && ticket.stopState !== 'none' ? { stopState: ticket.stopState } : {}),

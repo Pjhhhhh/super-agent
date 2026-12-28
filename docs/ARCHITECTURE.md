@@ -148,6 +148,41 @@ Worker 提交 ready Report（隔离写单经 prepareIsolatedWriteReport 核验�
 
 - **停止与核销**：`pause` 与 `cancel` 先登记意图再独立向原执行端请求停止。仍可能写入时保留租约，`needs_reconcile` 须经管理员显式核销（见[用户操作手册](USER-GUIDE.md#人工核销-needs_reconcile)）。
 
+### 5.1 统一工单状态模型（三维度独立投影）
+
+工单的对外视图（`TicketSummaryView` / `TicketView`）继承必填类型约束 `TicketStateProjection`（定义于 [contracts.ts](../src/contracts.ts)），将**执行状态**、**验收结论**与**交付状态**拆分为三个独立维度，避免仅凭 `completed` 混淆“Worker 干完”与“成果已交付”：
+
+```mermaid
+flowchart LR
+  subgraph Execution["执行状态 (TicketStatus)"]
+    Q["queued / launching / running / waiting / verifying"]
+    T["completed / failed / cancelled / paused / needs_reconcile"]
+    Q --> T
+  end
+  subgraph Verify["验收结论 (VerificationFinding)"]
+    V["saveVerificationFinding -> verification_result"]
+  end
+  subgraph Delivery["交付状态 (DeliveryStage)"]
+    D1["computeDeliveryStage (在线投影)"]
+    D2["deriveCompletedDeliveryStage (completed 真值)"]
+    D1 --> D2
+  end
+  P["TicketStateProjection (必填 deliveryStage)"]
+  C["消费端 (panel / cli / http-mcp / outbox-relay / receipt-format)"]
+  T --> P
+  V --> P
+  D2 --> P
+  P --> C
+```
+
+| 维度 | 类型与取值 | 唯一计算 / 写入函数 | 落盘位置 |
+|---|---|---|---|
+| **执行状态** | `TicketStatus`：`queued`、`launching`、`running`、`waiting`、`verifying`、`pause_requested`、`paused`、`cancel_requested`、`cancelled`、`completed`、`failed`、`needs_reconcile` | `Domain` 状态机迁移（`dispatch` / `prepareVerification` / `finishVerification` / `commitResult` / `control` / `needsReconcile`） | `sa_ticket_index.status` |
+| **验收结论** | `VerificationFinding`：`passed`、`source`、`satisfied`、`missing`、`at` | `Domain.finishVerification` 调用 `Domain.saveVerificationFinding` 写入，经 `Domain.buildTicketSummaryView` 投影 | `verification_result` 文档 |
+| **交付状态** | `DeliveryStage`：`working`、`verified`、`pending_delivery`、`committed_unmerged`、`delivery_unconfirmed`、`delivered`、`needs_reconcile`、`aborted` | 在线由 `Domain.computeDeliveryStage` 唯一计算；`completed` 态交付真值唯一委托 [delivery-truth.ts](../src/delivery-truth.ts) 的 `deriveCompletedDeliveryStage`（辅以 `isCompletedDeliverySatisfied` 判定），离线只读报表复用同一函数 | 实时投影至 `TicketStateProjection.deliveryStage` |
+
+- **消费原则**：所有消费端（`panel.ts`、`cli.ts`、`http-mcp.ts`、`outbox-relay.ts`、`receipt-format.ts` 等）只读取服务端投影 `TicketStateProjection`，禁止仅凭 `status === 'completed'` 自行推导交付状态。离线只读报表归属见 §7“已关闭功能”表。
+
 ---
 
 ## 6. 架构溯源与上游致谢
