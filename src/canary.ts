@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { resolveAgyBrainDirCandidates, resolveAgyTranscriptPath } from './adapters/agy-result.ts'
 import { resolveCodexRolloutPath } from './adapters/codex-transcript.ts'
+import type { DoctorHooksInfo, DoctorSettingsHealth } from './cli-contracts.ts'
 import type { PoolKey } from './contracts.ts'
 import { listenInbox } from './inbox.ts'
 import { resolvePaths } from './paths.ts'
@@ -271,7 +272,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const approvalOk = !strictReal || approvalCount === 0
       const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation, strictReal, isRealAdapter || handle.adapter === null)
       const modelProofOk = !strictReal || (handleExists && (!isRealAdapter || proof.ok))
-      const stageOk = !strictReal || snap.deliveryStage === null || snap.deliveryStage === 'delivered'
+      const stageOk = !strictReal || snap.deliveryStage === 'delivered'
       const ok = status === 'completed' && stageOk && mainClean && health.ptyErrorCount === 0 && shellOk && approvalOk && modelProofOk
       checks.push({
         id: 'readonly',
@@ -284,7 +285,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         transcriptPath,
         approvalCount,
         durationMs: Date.now() - readStart,
-        ...(!ok ? { error: `只读金丝雀未达标: status=${status}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, shellExecuted=${health.shellExecuted}, approvals=${approvalCount}, modelProof=${proof.status ?? 'null'}` } : {}),
+        ...(!ok ? { error: `只读金丝雀未达标: status=${status}, stage=${snap.deliveryStage ?? 'null'}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, shellExecuted=${health.shellExecuted}, approvals=${approvalCount}, modelProof=${proof.status ?? 'null'}` } : {}),
       })
     } catch (err) {
       checks.push({
@@ -328,7 +329,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
       const approvalOk = !strictReal || approvalCount === 0
       const proof = readAssignmentModelProofOk(paths.dbPath, handle.assignmentId, handle.generation, strictReal, isRealAdapter || handle.adapter === null)
       const modelProofOk = !strictReal || (handleExists && (!isRealAdapter || proof.ok))
-      const stageOk = !strictReal || snap.deliveryStage === null || snap.deliveryStage === 'delivered'
+      const stageOk = !strictReal || snap.deliveryStage === 'delivered'
       const ok = status === 'completed' && stageOk && isolated && (!strictReal || mainClean) && health.ptyErrorCount === 0 && artifactOk && shellOk && worktreeReclaimed && approvalOk && modelProofOk
       checks.push({
         id: 'isolated_write',
@@ -343,7 +344,7 @@ export async function runCanarySuite(options: RunCanarySuiteOptions): Promise<Ca
         transcriptPath,
         approvalCount,
         durationMs: Date.now() - writeStart,
-        ...(!ok ? { error: `写金丝雀未达标: status=${status}, workerWs=${workerWs ?? 'null'}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, artifact=${writeArtifactVerified}, shellExecuted=${health.shellExecuted}, reclaimed=${worktreeReclaimed}, approvals=${approvalCount}, modelProof=${proof.status ?? 'null'}` } : {}),
+        ...(!ok ? { error: `写金丝雀未达标: status=${status}, stage=${snap.deliveryStage ?? 'null'}, workerWs=${workerWs ?? 'null'}, mainClean=${mainClean}, ptyErrors=${health.ptyErrorCount}, artifact=${writeArtifactVerified}, shellExecuted=${health.shellExecuted}, reclaimed=${worktreeReclaimed}, approvals=${approvalCount}, modelProof=${proof.status ?? 'null'}` } : {}),
       })
     } catch (err) {
       checks.push({
@@ -502,10 +503,7 @@ export function inspectDoctorDiagnostics(options: {
   readonly settingsFile: string
   readonly launchdPointsToRelease: boolean
   readonly agyAppConfigPath?: string
-}): {
-  readonly hooks: Record<string, unknown>
-  readonly settingsHealth: Record<string, unknown>
-} {
+}): { readonly hooks: DoctorHooksInfo; readonly settingsHealth: DoctorSettingsHealth } {
   const agyCommand = readHookCommandFromFile(options.agyHooksPath, 'agy')
   const codexCommand = readHookCommandFromFile(options.codexHooksPath, 'codex')
   const agyPointsToRelease = Boolean(agyCommand && (agyCommand.includes('/releases/') || agyCommand.includes('/current/bin/auto-route-hook.mjs')))

@@ -1237,3 +1237,57 @@ test('15. 页签栏隐藏垂直滚动条且 Outbox 拓扑节点仅对 pending �
     }
   })
 })
+
+test('16. 面板总览按 deliveryStage 区分已证实完成与待合入/核实并在 Worker 页签显示告警点', async () => {
+  await withTempDir(async dir => {
+    const { coordinator } = await startCoordinator(dir)
+    try {
+      const client = await openMcpClient(coordinator)
+      const panel = await mountPanel(coordinator, client)
+      const base = {
+        pools: [],
+        attentions: [],
+        outbox: [],
+        routerSessions: [],
+        workspaces: [],
+      }
+      panel.deliver({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            ...base,
+            tickets: [
+              { id: 'T-901', title: '已合入', mode: 'write', role: 'worker', status: 'completed', deliveryStage: 'delivered', holdsSlot: false, surface: 'agy-cli', poolKey: 'agy-cli', workspace: NO_WORKSPACE, updatedAt: new Date().toISOString() },
+              { id: 'T-902', title: '待合入', mode: 'write', role: 'worker', status: 'completed', deliveryStage: 'committed_unmerged', holdsSlot: false, surface: 'agy-cli', poolKey: 'agy-cli', workspace: NO_WORKSPACE, updatedAt: new Date().toISOString() },
+            ],
+          },
+        },
+      })
+      const checkEl = panel.root.find(n => n.className.includes('kpi-check'))[0]!
+      const toggleText = panel.root.byAttr('data-action', 'toggle-kpi')[0]!.textContent
+      const workerTab = panel.root.byAttr('data-tab', 'tickets')[0]!
+      assert.notEqual(checkEl.attrs['data-state'], 'ok', '存在未合入工单时总览不得显示全完成 ok 勾标')
+      assert.ok(toggleText.includes('1 / 2') && toggleText.includes('待合入/核实 1'), `实际 KPI 文案: ${toggleText}`)
+      assert.ok(workerTab.find(n => n.className.includes('tab-alert-dot')).length === 1, 'Worker 页签应显示告警点')
+
+      panel.deliver({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: {
+          structuredContent: {
+            ...base,
+            tickets: [
+              { id: 'T-901', title: '已合入1', mode: 'write', role: 'worker', status: 'completed', deliveryStage: 'delivered', holdsSlot: false, surface: 'agy-cli', poolKey: 'agy-cli', workspace: NO_WORKSPACE, updatedAt: new Date().toISOString() },
+              { id: 'T-902', title: '已合入2', mode: 'write', role: 'worker', status: 'completed', deliveryStage: 'delivered', holdsSlot: false, surface: 'agy-cli', poolKey: 'agy-cli', workspace: NO_WORKSPACE, updatedAt: new Date().toISOString() },
+            ],
+          },
+        },
+      })
+      const checkOk = panel.root.find(n => n.className.includes('kpi-check'))[0]!
+      assert.equal(checkOk.attrs['data-state'], 'ok', '全部 delivered 时总览应显示 ok 勾标')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})

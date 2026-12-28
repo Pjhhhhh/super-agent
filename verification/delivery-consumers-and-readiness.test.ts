@@ -8,8 +8,10 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { runCanarySuite } from '../src/canary.ts'
+import { evaluateDoctorTechnicalHealth, parseCanarySuiteOutput, parseDeployOutput, parseDoctorOutput, parseLedgerReportOutput, parsePolicyStatusOutput } from '../src/cli-contracts.ts'
 import {
   DEFAULT_HOST_ROUTING_SETTINGS,
+  LOCAL_SOURCE_KINDS,
   type DeliveryAck,
   type ExecutorCapabilities,
   type HostWorkerAdapter,
@@ -23,8 +25,10 @@ import { deriveCompletedDeliveryStage } from '../src/delivery-truth.ts'
 import { deployRelease } from '../src/deploy.ts'
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
+import { ingestLocalSource } from '../src/local-source.ts'
 import { resolvePaths } from '../src/paths.ts'
 import { generateLedgerReport } from '../src/report.ts'
+import { loadHostRoutingSettings } from '../src/settings.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 
 async function withTempRoot(run: (root: string) => Promise<void>): Promise<void> {
@@ -554,4 +558,146 @@ test('delivery-consumers 5: 金丝雀缺库 outbox_drain 必败与 deployRelease
       await new Promise<void>(r => srv.close(() => r()))
     }
   })
+})
+
+test('delivery-consumers 6: local-source draftFor 拒绝 deliveryStage 非 delivered 的只读完成单', async () => {
+  await withTempRoot(async root => {
+    const repo = initGitRepo(join(root, 'repo'))
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    mkdirSync(paths.homeDir, { recursive: true })
+    const local = LOCAL_SOURCE_KINDS.map(kind => ({
+      kind,
+      instance: 'inst.invalid',
+      account: 'team',
+      workspace: repo,
+      allowedAuthors: ['user'],
+      precheck: false,
+    }))
+    const settingsPath = join(root, 'settings.json')
+    writeFileSync(settingsPath, JSON.stringify({ sources: { enabled: true, local } }), 'utf8')
+    const settings = loadHostRoutingSettings(settingsPath)
+    const domain = new Domain({ dbPath: paths.dbPath, settings })
+    const adapter = makeFakeAdapter('agy-cli')
+    try {
+      const mail = { source: 'email', actorId: 'user', instance: 'inst.invalid', account: 'team', workspace: repo, eventId: 'e1', thread: 't1', text: 'check' }
+      const receipt = ingestLocalSource(domain, mail)!
+      const [ticket] = domain.submit({
+        opId: 'ls-draft-1',
+        workspace: repo,
+        channel: { surface: 'agy-cli', clientSessionId: 'ls-s' },
+        eventRef: receipt.eventRef,
+        message: 'check',
+        tasks: [{ title: '核实邮件', instructions: '核实', role: 'reviewer', mode: 'live_read' }],
+      })
+      await domain.dispatchLaunches({ 'agy-cli': adapter })
+      const cur = domain.get(ticket!.id)!
+      const h = domain.store.getWorkerHandle(cur.assignmentId!)!
+      await domain.complete(ticket!.id, {
+        assignmentId: h.assignmentId,
+        generation: h.generation,
+        requirementsVersion: 1,
+        accepted: true,
+        summary: '已核实内容一致',
+      }, adapter)
+      const okDraft = ingestLocalSource(domain, { ...mail, draftFor: ticket!.id })!
+      assert.equal(okDraft.draft?.delivery, 'local_only')
+      const reportId = domain.get(ticket!.id)!.refs.report!.slice('report:'.length)
+      const db = new DatabaseSync(paths.dbPath)
+      try {
+        db.prepare("DELETE FROM sa_aggregate WHERE kind = 'report' AND id = ?").run(reportId)
+      } finally {
+        db.close()
+      }
+      assert.equal(domain.get(ticket!.id)?.status, 'completed')
+      assert.equal(domain.get(ticket!.id)?.deliveryStage, 'delivery_unconfirmed')
+      assert.throws(
+        () => ingestLocalSource(domain, { ...mail, draftFor: ticket!.id }),
+        /草稿需要与事件关联的已完成只读报告/,
+      )
+    } finally {
+      domain.close()
+    }
+  })
+})
+
+test('delivery-consumers 7: canary 真机严格模式拒绝缺失/null deliveryStage', async () => {
+  await withTempRoot(async root => {
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    mkdirSync(paths.homeDir, { recursive: true })
+    const wm = new WorkspaceManager({ paths })
+    const domain = new Domain({ dbPath: paths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS, workspaces: wm })
+    const adapter = makeFakeAdapter('agy-cli')
+    try {
+      const res = await runCanarySuite({
+        homeDir: paths.homeDir,
+        surface: 'agy-cli',
+        sandboxRoot: root,
+        timeoutMs: 10_000,
+        pollIntervalMs: 25,
+        verifyRealExecution: true,
+        caller: {
+          async callTool(name, args, surface, sessionId, ws) {
+            if (name === 'sa_submit') {
+              const tasks = args.tasks as Array<{ title: string; instructions: string; mode: 'live_read' | 'write'; role: 'worker' }>
+              const submitted = domain.submit({ opId: `c7-${Date.now()}-${Math.random()}`, workspace: ws, message: String(args.message ?? ''), channel: { surface, clientSessionId: sessionId }, tasks })
+              const tid = submitted[0]!.id
+              await domain.dispatchLaunches({ 'agy-cli': adapter })
+              const cur = domain.get(tid)!
+              const h = domain.store.getWorkerHandle(cur.assignmentId!)!
+              if (tasks[0]!.mode === 'write') {
+                commitFile(h.workspaceDir, 'CANARY_WRITE.txt', 'canary-write-ok\n', 'chore: canary write')
+              }
+              const trDir = join(paths.homeDir, 'agy-gemini-workers', `${h.assignmentId}-g${h.generation}`, 'antigravity-cli', 'brain', h.hostSessionId, '.system_generated', 'logs')
+              mkdirSync(trDir, { recursive: true })
+              writeFileSync(join(trDir, 'transcript.jsonl'), `${JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'cat CANARY.txt' } }] })}\n`, 'utf8')
+              if (!tasks[0]!.title.includes('control')) {
+                await domain.complete(tid, { assignmentId: h.assignmentId, generation: h.generation, requirementsVersion: 1, summary: 'ok', accepted: true }, adapter)
+              }
+              return { tickets: submitted.map(t => ({ id: t.id })) }
+            }
+            if (name === 'sa_status') {
+              const list = domain.list({ workspace: ws, surface, includeArchived: true })
+              return { tickets: list.map(t => ({ id: t.id, status: t.title.includes('control') ? (t.status === 'pause_requested' ? 'paused' : t.status === 'cancel_requested' ? 'cancelled' : t.status) : t.status })) }
+            }
+            if (name === 'sa_control') {
+              return domain.control({ opId: `ctrl7-${Date.now()}-${Math.random()}`, id: String(args.id), action: String(args.action) as 'pause' | 'cancel' | 'resume' }) as unknown as Record<string, unknown>
+            }
+            return {}
+          },
+        },
+      })
+      assert.equal(res.checks.find(c => c.id === 'readonly')?.ok, false, '真机模式省略 deliveryStage 时 readonly 必须失败')
+      assert.equal(res.checks.find(c => c.id === 'isolated_write')?.ok, false, '真机模式省略 deliveryStage 时 isolated_write 必须失败')
+      assert.match(res.checks.find(c => c.id === 'readonly')?.error ?? '', /stage=null/)
+    } finally {
+      domain.close()
+    }
+  })
+})
+
+test('delivery-consumers 8: cli-contracts 正向白名单解析与单点故障翻转敏感度', () => {
+  const validDoc = {
+    checkedAt: '2026-12-28T00:00:00.000Z',
+    homeDir: '/tmp/h',
+    daemon: { online: true, pid: 1, port: 43124, buildInfo: null, localGitSha: 'abc', versionSkew: false },
+    release: { releasesRoot: '/tmp/r', localReleaseMeta: null, launchdPlistPath: '/tmp/p', launchdWorkingDir: null, launchdPointsToRelease: true },
+    hooks: { agyHooksPath: '/tmp/a', codexHooksPath: '/tmp/c', agyPointsToRelease: true, codexPointsToRelease: true, hookTargetSkew: false },
+    settingsHealth: { settingsPath: '/tmp/s', agyCliWorkerRole: null, agyAppWorkerRole: null, hasTaskModels: false, agyAppModelUnspecified: false, issues: [] },
+    hostCompatibility: { agyVersion: '1.6.4', supportedRange: '>=1.5.29 <1.7.0', supported: true, degradationMode: 'normal', reason: 'ok' },
+  }
+  assert.equal(evaluateDoctorTechnicalHealth(parseDoctorOutput(validDoc)).ok, true)
+  assert.throws(() => parseDoctorOutput({ ...validDoc, daemon: { online: true }, versionSkew: false }))
+  assert.equal(evaluateDoctorTechnicalHealth(parseDoctorOutput({ ...validDoc, daemon: { ...validDoc.daemon, online: false } })).ok, false)
+  assert.equal(evaluateDoctorTechnicalHealth(parseDoctorOutput({ ...validDoc, daemon: { ...validDoc.daemon, versionSkew: true } })).ok, false)
+  assert.equal(evaluateDoctorTechnicalHealth(parseDoctorOutput({ ...validDoc, hooks: { ...validDoc.hooks, hookTargetSkew: true } })).ok, false)
+  assert.equal(evaluateDoctorTechnicalHealth(parseDoctorOutput({ ...validDoc, hostCompatibility: { ...validDoc.hostCompatibility, supported: false } })).ok, false)
+  assert.equal(evaluateDoctorTechnicalHealth(parseDoctorOutput({ ...validDoc, settingsHealth: { ...validDoc.settingsHealth, issues: ['bad'] } })).ok, false)
+
+  assert.equal(parsePolicyStatusOutput({
+    policy: { version: 1, defaultMode: 'passthrough', surfaces: { 'agy-app': 'inherit', 'agy-cli': 'inherit', 'codex-cli': 'inherit' }, updatedAt: '2026-12-28T00:00:00.000Z' },
+    effective: { 'agy-app': {}, 'agy-cli': {}, 'codex-cli': {} },
+  }).policy.defaultMode, 'passthrough')
+  assert.equal(parseLedgerReportOutput({ window: { totalTickets: 0 }, readinessGate: { status: 'insufficient_data', checks: [] }, verifiedDeliveries: 0, unconfirmedDeliveries: 0 }).readinessGate.status, 'insufficient_data')
+  assert.equal(parseDeployOutput({ ok: true, rolledBack: false, gitSha: 'abc', canaryOk: true }).gitSha, 'abc')
+  assert.equal(parseCanarySuiteOutput({ ok: true, surface: 'agy-cli', checks: [{ id: 'readonly', ok: true }] }).ok, true)
 })
