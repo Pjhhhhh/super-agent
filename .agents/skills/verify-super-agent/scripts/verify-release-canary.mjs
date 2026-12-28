@@ -1,7 +1,14 @@
 #!/usr/bin/env node
+// @ts-check
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import {
+  evaluateDoctorTechnicalHealth,
+  parseCanarySuiteOutput,
+  parseDoctorOutput,
+  parseLedgerReportOutput,
+} from '../../../../src/cli-contracts.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..')
 const CONTROL = resolve(import.meta.dirname, 'control-super-agent.mjs')
@@ -22,9 +29,13 @@ const evidenceDir = evidenceIdx >= 0 && args[evidenceIdx + 1]
 const requireReadiness = args.includes('--require-readiness')
 const isolated = explicitHome === null && !args.includes('--production')
 
+/**
+ * @param {string[]} cliArgs
+ * @param {string | null} homeDir
+ */
 function runCli(cliArgs, homeDir) {
   const fullArgs = homeDir ? [...cliArgs, '--home', homeDir] : cliArgs
-  const env = isolated
+  const env = isolated && homeDir
     ? {
         ...process.env,
         SUPER_AGENT_HOME: homeDir,
@@ -40,24 +51,35 @@ function runCli(cliArgs, homeDir) {
     env,
   })
   const raw = (res.stdout ?? '').trim()
+  /** @type {Record<string, unknown> | null} */
   let parsed = null
   try { parsed = JSON.parse(raw) } catch {}
   return { status: res.status, stdout: raw, stderr: (res.stderr ?? '').trim(), json: parsed }
 }
 
+/**
+ * @param {string[]} controlArgs
+ * @param {number} [timeoutMs]
+ */
 function runControl(controlArgs, timeoutMs = 45_000) {
   const res = spawnSync(process.execPath, [CONTROL, ...controlArgs], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
     timeout: timeoutMs,
   })
+  /** @type {Record<string, unknown> | null} */
   let parsed = null
   try { parsed = JSON.parse((res.stdout ?? '').trim()) } catch {}
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '', json: parsed }
 }
 
+/**
+ * @param {string} surface
+ */
 async function runOneSurface(surface) {
+  /** @type {string | null} */
   let stateFile = null
+  /** @type {string | null} */
   let activeHome = explicitHome
   try {
     if (isolated) {
@@ -70,38 +92,56 @@ async function runOneSurface(surface) {
         '--policy', 'auto-route',
         '--settings-mode', 'single-model',
       ])
-      if (launched.status !== 0 || !launched.json?.homeDir) {
+      const launchedHome = launched.json?.homeDir
+      if (launched.status !== 0 || typeof launchedHome !== 'string') {
         throw new Error(`隔离 Daemon 启动失败 (${surface}): ${launched.stderr || launched.stdout}`)
       }
-      activeHome = launched.json.homeDir
+      activeHome = launchedHome
     }
 
     const doctorRes = runCli(['doctor'], activeHome)
     const canaryRes = runCli(['canary', '--surface', surface], activeHome)
     const reportRes = runCli(['report', '--since', since], activeHome)
 
-    const doctorOk = doctorRes.status === 0
-      && doctorRes.json !== null
-      && doctorRes.json.daemon?.online === true
-      && doctorRes.json.daemon?.versionSkew === false
-      && doctorRes.json.hooks?.hookTargetSkew === false
-      && doctorRes.json.hostCompatibility?.supported === true
-      && Array.isArray(doctorRes.json.settingsHealth?.issues)
-      && doctorRes.json.settingsHealth.issues.length === 0
-    const technicalOk = canaryRes.status === 0
-      && Boolean(canaryRes.json?.ok)
-      && doctorOk
-      && reportRes.status === 0
-    const readinessGateStatus = reportRes.json?.readinessGate?.status ?? 'unknown'
+    let doctorOk = false
+    let parsedDoctor = null
+    if (doctorRes.status === 0 && doctorRes.json !== null) {
+      try {
+        parsedDoctor = parseDoctorOutput(doctorRes.json)
+        doctorOk = evaluateDoctorTechnicalHealth(parsedDoctor).ok
+      } catch {}
+    }
+
+    let canaryOk = false
+    let parsedCanary = null
+    if (canaryRes.status === 0 && canaryRes.json !== null) {
+      try {
+        parsedCanary = parseCanarySuiteOutput(canaryRes.json)
+        canaryOk = parsedCanary.ok === true
+      } catch {}
+    }
+
+    let reportOk = false
+    let parsedReport = null
+    if (reportRes.status === 0 && reportRes.json !== null) {
+      try {
+        parsedReport = parseLedgerReportOutput(reportRes.json)
+        reportOk = true
+      } catch {}
+    }
+
+    const technicalOk = canaryOk && doctorOk && reportOk
+    const readinessGateStatus = parsedReport?.readinessGate.status ?? 'unknown'
+    /** @type {Record<string, unknown>} */
     const output = {
       checkedAt: new Date().toISOString(),
       mode: isolated ? 'isolated' : (explicitHome ? 'explicit-home' : 'production'),
       homeDir: activeHome,
       surface,
       since,
-      doctor: doctorRes.json,
-      canary: canaryRes.json,
-      report: reportRes.json,
+      doctor: parsedDoctor ?? doctorRes.json,
+      canary: parsedCanary ?? canaryRes.json,
+      report: parsedReport ?? reportRes.json,
       doctorOk,
       technicalOk,
       readinessGateStatus,
@@ -111,8 +151,9 @@ async function runOneSurface(surface) {
     if (stateFile) {
       const teardown = runControl(['teardown', '--state-file', stateFile], 20_000)
       if (existsSync(stateFile)) rmSync(stateFile, { force: true })
-      output.officialDbUntouched = teardown.json?.officialDbUntouched ?? null
-      if (!teardown.json?.officialDbUntouched?.ok) output.ok = false
+      const untouched = /** @type {{ ok?: boolean } | null | undefined} */ (teardown.json?.officialDbUntouched)
+      output.officialDbUntouched = untouched ?? null
+      if (!untouched?.ok) output.ok = false
       stateFile = null
     }
     return output
@@ -124,24 +165,18 @@ async function runOneSurface(surface) {
   }
 }
 
-try {
-  const results = []
-  for (const s of surfaces) {
-    results.push(await runOneSurface(s))
-  }
-  const output = surfaceArg === 'all'
-    ? {
-        checkedAt: new Date().toISOString(),
-        mode: isolated ? 'isolated' : (explicitHome ? 'explicit-home' : 'production'),
-        surface: 'all',
-        since,
-        ok: results.every(r => r.ok),
-        results,
-      }
-    : results[0]
-  process.stdout.write(`${JSON.stringify(output, null, 2)}\n`)
-  if (!output.ok) process.exitCode = 1
-} catch (err) {
-  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
-  process.exitCode = 1
+const results = []
+for (const s of surfaces) {
+  results.push(await runOneSurface(s))
 }
+const finalOutput = surfaces.length === 1
+  ? results[0]
+  : {
+      checkedAt: new Date().toISOString(),
+      mode: isolated ? 'isolated' : (explicitHome ? 'explicit-home' : 'production'),
+      since,
+      ok: results.every(r => Boolean(r?.ok)),
+      results,
+    }
+process.stdout.write(`${JSON.stringify(finalOutput, null, 2)}\n`)
+if (!finalOutput?.ok) process.exitCode = 1

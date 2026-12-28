@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+// @ts-check
 import { spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
+import { evaluateDoctorTechnicalHealth, parseDoctorOutput } from '../../../../src/cli-contracts.ts'
 
 const CONTROL = resolve(import.meta.dirname, 'control-super-agent.mjs')
 const args = process.argv.slice(2)
@@ -13,22 +15,13 @@ if (res.status !== 0) {
   process.exit(res.status ?? 1)
 }
 const data = JSON.parse(res.stdout)
-const warnings = []
-if (data.doctor?.daemon?.versionSkew) {
-  warnings.push(`Daemon 版本漂移: running=${data.doctor.daemon.buildInfo?.gitSha} vs local=${data.doctor.daemon.localGitSha}`)
-}
-if (!data.doctor?.release?.launchdPointsToRelease) {
+const doc = parseDoctorOutput(data.doctor)
+const health = evaluateDoctorTechnicalHealth(doc)
+/** @type {string[]} */
+const warnings = [...health.reasons]
+if (!doc.release.launchdPointsToRelease) {
   warnings.push('launchd 未指向独立 releases/<sha> 目录')
-}
-if (data.doctor?.hooks?.hookTargetSkew) {
-  warnings.push('宿主机 Hooks 仍指向开发仓库，与正式 release 不一致')
-}
-for (const issue of data.doctor?.settingsHealth?.issues ?? []) {
-  warnings.push(`配置隐患: ${issue}`)
-}
-if (data.doctor?.hostCompatibility?.supported === false) {
-  warnings.push(data.doctor.hostCompatibility.reason ?? 'AGY 宿主版本不兼容')
 }
 const out = { ...data, warnings }
 process.stdout.write(`${JSON.stringify(out, null, 2)}\n`)
-if (!data.doctor?.daemon?.online) process.exitCode = 1
+if (!doc.daemon.online) process.exitCode = 1
