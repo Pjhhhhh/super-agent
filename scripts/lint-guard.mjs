@@ -73,7 +73,7 @@ const SRC_FILE_LINE_ALLOWLIST = new Map([
   ['src/model-proof.ts', 805],
   ['src/outbox-relay.ts', 866],
   ['src/panel.ts', 2333],
-  ['src/resident-router.ts', 1866],
+  ['src/resident-router.ts', 1641],
   ['src/store.ts', 966],
   ['src/watchdog-semantic.ts', 790],
   ['src/watchdog.ts', 1026],
