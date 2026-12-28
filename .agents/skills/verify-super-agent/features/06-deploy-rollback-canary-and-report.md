@@ -2,7 +2,7 @@
 
 ## Sub-features
 - Atomic release deploy (`deployRelease` with `syncHooks: true`) updating `<releasesRoot>/current` and syncing both AGY and Codex `hooks.json` files to `<releasesRoot>/current/bin/auto-route-hook.mjs`.
-- Automatic rollback on canary failure (`canaryFn` returning `{ ok: false }`) returning `rolledBack: true`.
+- Automatic rollback on canary failure (`canaryFn` returning `{ ok: false }`) and canary crash (`canaryFn` throwing) with temporary local `/healthz` old-SHA health verification, returning `rolledBack: true` and `canaryOk: false`.
 - Explicit rollback (`rollbackRelease` with `syncHooks: true`) keeping host hooks aligned with the restored release.
 - Report hygiene: `generateLedgerReport` excludes `canary-*` tickets (and `/sa-canary-` workspaces) by default, exposing `hygiene.excludedCanaryTickets`, while `--include-canary` restores the full count.
 - Strict canary suite (`super-agent canary` + `scripts/verify-release-canary.mjs`) requiring shell/PTY health, zero PTY errors in transcripts, isolated write artifact verification, zero approvals, and Outbox draining.

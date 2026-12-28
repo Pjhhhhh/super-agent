@@ -186,3 +186,38 @@ test('repo-invariants: verification/e2e.ts 必须覆盖全部 verification/*.tes
   const missing = testFiles.filter(name => !e2eText.includes(`./${name}`))
   assert.deepEqual(missing, [], `以下测试文件未在 verification/e2e.ts 中注册，会被全量回归漏跑: ${missing.join(', ')}`)
 })
+
+test('repo-invariants: 禁止脚本扁平读取 doctor JSON 嵌套字段', () => {
+  const scriptFiles = [
+    ...walkFiles('.agents/skills/verify-super-agent/scripts', ['.mjs']),
+    ...walkFiles('scripts', ['.mjs']),
+  ]
+  const hits: string[] = []
+  for (const rel of scriptFiles) {
+    const text = readFileSync(join(REPO_ROOT, rel), 'utf8')
+    if (/(?<!\.daemon\??)\.versionSkew\b/.test(text)) hits.push(`${rel}: 扁平访问 .versionSkew（必须经 .daemon.versionSkew）`)
+    if (/(?<!\.hooks\??)\.hookTargetSkew\b/.test(text)) hits.push(`${rel}: 扁平访问 .hookTargetSkew（必须经 .hooks.hookTargetSkew）`)
+  }
+  assert.deepEqual(hits, [], `发现 doctor JSON 契约层级错位: ${hits.join('; ')}`)
+})
+
+test('repo-invariants: 禁止 delivery-truth 与 canary 回退 Fail-Open 写法', () => {
+  const dt = readFileSync(join(REPO_ROOT, 'src/delivery-truth.ts'), 'utf8')
+  const cn = readFileSync(join(REPO_ROOT, 'src/canary.ts'), 'utf8')
+  assert.ok(!/reportAccepted\s*===\s*false/.test(dt), 'delivery-truth.ts 禁止回退黑名单 reportAccepted === false')
+  assert.ok(!/localDelivery\.merged\s*===\s*false\s*\?\s*'committed_unmerged'\s*:\s*'delivered'/.test(dt), 'delivery-truth.ts 禁止缺失 merged 默认判 delivered')
+  assert.ok(!/pendingRemaining\s*>\s*0/.test(cn), 'canary.ts 禁止回退 pendingRemaining > 0 漏判 -1 查询失败')
+})
+
+test('repo-invariants: 形式化不变量条数与 SKILL.md 及 IMPLEMENTATION-STATUS.md 一致', () => {
+  const invSrc = readFileSync(join(REPO_ROOT, '.agents/skills/verify-formal-super-agent/scripts/check-invariants.ts'), 'utf8')
+  const emitMatch = /invariants:\s*\{([^}]+)\}/.exec(invSrc)
+  assert.ok(emitMatch, 'check-invariants.ts 缺少 invariants 输出对象')
+  const count = emitMatch[1]!.split(',').map(s => s.trim()).filter(Boolean).length
+  const skillText = readFileSync(join(REPO_ROOT, '.agents/skills/verify-formal-super-agent/SKILL.md'), 'utf8')
+  const statusText = readFileSync(join(REPO_ROOT, 'docs/IMPLEMENTATION-STATUS.md'), 'utf8')
+  const skillMatch = /验证\s+(\d+)\s+条高危不变量/.exec(skillText)
+  const statusMatch = /覆盖\s+(\d+)\s+项核心不变量/.exec(statusText)
+  assert.equal(Number(skillMatch?.[1]), count, `SKILL.md 声明不变量条数 (${skillMatch?.[1]}) 与实际 (${count}) 不一致`)
+  assert.equal(Number(statusMatch?.[1]), count, `IMPLEMENTATION-STATUS.md 声明不变量条数 (${statusMatch?.[1]}) 与实际 (${count}) 不一致`)
+})

@@ -82,9 +82,12 @@ async function runOneSurface(surface) {
 
     const doctorOk = doctorRes.status === 0
       && doctorRes.json !== null
+      && doctorRes.json.daemon?.online === true
+      && doctorRes.json.daemon?.versionSkew === false
+      && doctorRes.json.hooks?.hookTargetSkew === false
       && doctorRes.json.hostCompatibility?.supported === true
-      && doctorRes.json.versionSkew !== true
-      && doctorRes.json.hookTargetSkew !== true
+      && Array.isArray(doctorRes.json.settingsHealth?.issues)
+      && doctorRes.json.settingsHealth.issues.length === 0
     const technicalOk = canaryRes.status === 0
       && Boolean(canaryRes.json?.ok)
       && doctorOk

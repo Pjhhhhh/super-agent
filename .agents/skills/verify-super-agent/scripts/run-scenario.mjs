@@ -652,6 +652,7 @@ async function scenario06(evidenceDir) {
     const script = `
       import assert from 'node:assert/strict';
       import { execFileSync } from 'node:child_process';
+      import { createServer } from 'node:http';
       import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
       import { join } from 'node:path';
       import { deployRelease, rollbackRelease } from './src/deploy.ts';
@@ -678,26 +679,56 @@ async function scenario06(evidenceDir) {
       const paths = resolvePaths({ homeDir: join(dir, 'home') });
       const expectedHook = join(releasesRoot, 'current', 'bin', 'auto-route-hook.mjs');
 
-      const r1 = await deployRelease({
-        sourceRepoDir: repoDir, ref: 'HEAD~1', releasesRoot, paths, plistDir,
-        loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath, skipChecks: true, skipInstall: true,
+      let servedSha = '';
+      const healthSrv = createServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, buildInfo: { gitSha: servedSha } }));
       });
-      assert.equal(r1.ok, true);
-      assert.ok(readFileSync(agyHooksPath, 'utf8').includes(expectedHook));
-      assert.ok(readFileSync(codexHooksPath, 'utf8').includes(expectedHook));
+      await new Promise(r => healthSrv.listen(0, '127.0.0.1', r));
+      const healthPort = healthSrv.address().port;
+      const restartFn = async ({ gitSha }) => { if (gitSha) servedSha = gitSha; };
+      let r1, r2, r3, rb;
+      try {
+        r1 = await deployRelease({
+          sourceRepoDir: repoDir, ref: 'HEAD~1', releasesRoot, paths, plistDir,
+          loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath, skipChecks: true, skipInstall: true,
+          healthPort, healthTimeoutMs: 1000, restartFn,
+        });
+        assert.equal(r1.ok, true);
+        assert.equal(servedSha, r1.gitSha);
+        assert.ok(readFileSync(agyHooksPath, 'utf8').includes(expectedHook));
+        assert.ok(readFileSync(codexHooksPath, 'utf8').includes(expectedHook));
 
-      const r2 = await deployRelease({
-        sourceRepoDir: repoDir, ref: 'HEAD', releasesRoot, paths, plistDir,
-        loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath, skipChecks: true, skipInstall: true,
-        canaryFn: async () => ({ ok: false, error: 'simulated pty failure' }),
-      });
-      assert.equal(r2.ok, false);
-      assert.equal(r2.rolledBack, true);
+        r2 = await deployRelease({
+          sourceRepoDir: repoDir, ref: 'HEAD', releasesRoot, paths, plistDir,
+          loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath, skipChecks: true, skipInstall: true,
+          healthPort, healthTimeoutMs: 1000, restartFn,
+          canaryFn: async () => ({ ok: false, error: 'simulated pty failure' }),
+        });
+        assert.equal(r2.ok, false);
+        assert.equal(r2.rolledBack, true);
+        assert.equal(r2.canaryOk, false);
+        assert.equal(servedSha, r1.gitSha);
 
-      const rb = await rollbackRelease({
-        releasesRoot, paths, plistDir, loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath,
-      });
-      assert.equal(rb.ok, true);
+        r3 = await deployRelease({
+          sourceRepoDir: repoDir, ref: 'HEAD', releasesRoot, paths, plistDir,
+          loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath, skipChecks: true, skipInstall: true,
+          healthPort, healthTimeoutMs: 1000, restartFn,
+          canaryFn: async () => { throw new Error('simulated canary crash'); },
+        });
+        assert.equal(r3.ok, false);
+        assert.equal(r3.rolledBack, true);
+        assert.equal(r3.canaryOk, false);
+        assert.equal(servedSha, r1.gitSha);
+
+        rb = await rollbackRelease({
+          releasesRoot, paths, plistDir, loadLaunchd: false, syncHooks: true, agyHooksPath, codexHooksPath,
+          healthPort, healthTimeoutMs: 1000, restartFn,
+        });
+        assert.equal(rb.ok, true);
+      } finally {
+        await new Promise(r => healthSrv.close(r));
+      }
 
       const domain = new Domain({ dbPath: paths.dbPath });
       domain.submit({ opId: 'real-1', workspace: repoDir, message: 'real', channel: { surface: 'agy-cli', clientSessionId: 'u-1' }, tasks: [{ title: 'R', instructions: 'r', mode: 'live_read', role: 'worker' }] });
@@ -710,7 +741,7 @@ async function scenario06(evidenceDir) {
       assert.equal(realOnly.hygiene.excludedCanaryTickets, 1);
       assert.equal(withCanary.window.totalTickets, 2);
 
-      console.log(JSON.stringify({ ok: true, r1Ok: r1.ok, r2RolledBack: r2.rolledBack, rbOk: rb.ok, realTickets: realOnly.window.totalTickets, excludedCanary: realOnly.hygiene.excludedCanaryTickets, allTickets: withCanary.window.totalTickets }));
+      console.log(JSON.stringify({ ok: true, r1Ok: r1.ok, r2RolledBack: r2.rolledBack, r2CanaryOk: r2.canaryOk, r3RolledBack: r3.rolledBack, r3CanaryOk: r3.canaryOk, healthRollbackSha: servedSha, rbOk: rb.ok, realTickets: realOnly.window.totalTickets, excludedCanary: realOnly.hygiene.excludedCanaryTickets, allTickets: withCanary.window.totalTickets }));
     `
     const res = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
       cwd: REPO_ROOT,
@@ -783,18 +814,41 @@ async function scenario07(evidenceDir, liveHosts, settingsFile) {
       ], { timeoutMs: 35_000 })
       const dbPath = join(state.homeDir, 'state.sqlite')
       const distinctWorktrees = new Set(queryDbJson(dbPath, "SELECT DISTINCT workspace_dir FROM sa_worker_handle WHERE workspace_dir LIKE '%/worktrees/%'").map(r => r.workspace_dir))
+      const handleWindows = queryDbJson(dbPath, 'SELECT ticket_id, started_at, ended_at FROM sa_worker_handle ORDER BY started_at ASC')
+      const localDeliveries = queryDbJson(dbPath, "SELECT id, value FROM sa_aggregate WHERE kind='local_delivery'").map(r => ({ id: r.id, ...(() => { try { return JSON.parse(r.value) } catch { return {} } })() }))
+      const deliveriesOk = localDeliveries.length >= 2 && localDeliveries.every(d => d.merged === true && d.noNewCommit === false && typeof d.baseCommit === 'string' && d.baseCommit.length > 0)
+      const sharedBaseCommit = deliveriesOk && new Set(localDeliveries.map(d => d.baseCommit)).size === 1
+      let timeOverlapped = false
+      for (let i = 0; i < handleWindows.length; i++) {
+        const sA = Date.parse(String(handleWindows[i].started_at ?? ''))
+        const eA = Date.parse(String(handleWindows[i].ended_at ?? ''))
+        if (!Number.isFinite(sA) || !Number.isFinite(eA)) continue
+        for (let j = i + 1; j < handleWindows.length; j++) {
+          if (handleWindows[i].ticket_id === handleWindows[j].ticket_id) continue
+          const sB = Date.parse(String(handleWindows[j].started_at ?? ''))
+          const eB = Date.parse(String(handleWindows[j].ended_at ?? ''))
+          if (Number.isFinite(sB) && Number.isFinite(eB) && Math.max(sA, sB) < Math.min(eA, eB)) {
+            timeOverlapped = true
+          }
+        }
+      }
       const afterFollowCount = queryDbJson(dbPath, 'SELECT COUNT(*) AS cnt FROM sa_ticket_index')[0]?.cnt ?? 0
       const pendingOutbox = queryDbJson(dbPath, `SELECT id, kind, ticket_id, substr(text, 1, 80) AS preview FROM sa_outbox WHERE status='pending' AND channel_thread='${session}'`)
       const outboxDrainedOk = pendingOutbox.length === 0
-      concurrentLandedOk = tickets.length === 2 && Number(afterFollowCount) === 2 && distinctWorktrees.size >= 2 && tickets.every(t => t.status === 'completed') && bothFilesExist && finalCommitCount >= initialCommitCount + 2 && mainClean && outboxDrainedOk
+      concurrentLandedOk = tickets.length === 2 && Number(afterFollowCount) === 2 && distinctWorktrees.size >= 2 && tickets.every(t => t.status === 'completed' && t.deliveryStage === 'delivered') && deliveriesOk && sharedBaseCommit && timeOverlapped && bothFilesExist && finalCommitCount >= initialCommitCount + 2 && mainClean && outboxDrainedOk
       detail = {
         mode: 'live-hosts',
         ticketCount: tickets.length,
         afterFollowCount: Number(afterFollowCount),
         distinctWorktreeCount: distinctWorktrees.size,
+        deliveriesOk,
+        sharedBaseCommit,
+        timeOverlapped,
+        handleWindows,
+        localDeliveries: localDeliveries.map(d => ({ id: d.id, merged: d.merged, noNewCommit: d.noNewCommit, baseCommit: d.baseCommit, commit: d.commit })),
         fileAContent,
         fileBContent,
-        statuses: tickets.map(t => ({ id: t.id, status: t.status })),
+        statuses: tickets.map(t => ({ id: t.id, status: t.status, deliveryStage: t.deliveryStage })),
         hookExitCode: hookRes.json?.exitCode ?? null,
         followHookExitCode: followHookRes.json?.exitCode ?? null,
         followHookStdout: followHookRes.json?.stdout ?? null,
@@ -1762,17 +1816,19 @@ for (const k of keys) {
   if (!r.status) r.status = r.skipped ? 'SKIP' : (r.ok ? 'PASS' : 'FAIL')
   results.push(r)
 }
+const meta = getRepoBuildMeta()
 const hasSkipped = results.some(r => r.status === 'SKIP' || r.skipped === true)
 const allPassed = results.every(r => r.ok && r.status !== 'FAIL' && r.status !== 'BLOCKED')
+const singleRunSkipped = scenario !== 'all' && hasSkipped
 const summary = {
   ranAt: new Date().toISOString(),
-  ...getRepoBuildMeta(),
+  ...meta,
   scenario,
   liveHosts,
   evidenceDir,
   hasSkipped,
-  releaseReady: scenario === 'all' && liveHosts && !hasSkipped && allPassed,
-  ok: allPassed,
+  releaseReady: scenario === 'all' && liveHosts && !hasSkipped && allPassed && meta.repoDirty === false,
+  ok: allPassed && !singleRunSkipped,
   results,
 }
 const summaryFileName = scenario === 'all' ? 'summary.json' : `summary-${scenario}.json`
