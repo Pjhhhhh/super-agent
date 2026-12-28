@@ -18,11 +18,11 @@ description: "Exhaustive property-based invariant checks for Super Agent's highe
 9. **回报准入预检、引用完整性与核销取消重放幂等不变量**：`Domain.prepareVerification(..., { preflightIsolatedWrite: true })` 在旧代次、旧版本、`stopTarget` 或迁移冻结矩阵下绝不触发隔离写工作树 `git commit`，合法零提交在进入 `verifying` 前抛错拦截；`ReferenceReader` 经 `Domain.canReadReference` 放行的引用（含 `router-turn:`、`outbox:pending`、`outbox:<id>`）必可经 `Domain.read` 解析；`isAttentionDeferredForChannel` 与 `isPollutedInternalRouterSessionRow`（对照真实 `buildResidentRouterPrompt`）无语义漂移；`CoordinatorControlPlane.controlOrReconcile` 在 `unknown`/`active` 下 `:cancel-intent` 同 `opId` 重放幂等且保锁，跨动作复用 `opId` 必拒。
 10. **事件退回闭环、Codex 0.180.0 转录健康与 Watchdog 模型证明不变量**：`Domain.handbackTrigger` 拒绝错代次与重复退回，`queuedForEval: true` 时清除 `event_handled` 且支持经 `Domain.submit({ eventRef })` 重新认领；真实脱敏 `verification/fixtures/codex-0.180.0-rollout.jsonl` 下 `inspectTranscriptExecutionHealth` 仅将实际执行记为 `shellExecuted: true`（`additional_tools`-only 为 `false`），`inspectTranscriptForAnomalies` 对 `exit_code: 0` 数组输出零误报且计入 `tools.apply_patch`；`createWatchdogSemanticDiagnoseHook` 在 `modelMismatch: true` 时阻断通知与 `autoStopRecommended`，`reconcileRouterTurnModelStatus` 对缺运行时记录回合强制置 `modelUnconfirmed: true`。
 11. **交付四态、成果草稿保留、Watchdog 死锁防护、回执代码块保真、SQLite 真契约与测试覆盖不变量**：`finishVerification` 在模型证明拒收时对 `agy-cli` 与 `codex-app-server` 均将 `report.summary` 落盘 `report_draft`；`DeliveryStage` 如实区分 `waiting`（无 `parent_join` 为 `working`）、未合入主工作区提交（`committed_unmerged`）、零提交/缺证据（`delivery_unconfirmed`）与终态中止（`aborted`）；`buildLocalDeliveryRecord` 禁止零提交反算 `merged: true`；`Store.updateTicketIndex` 完整写回 `pool_key`/`repo_common_dir`/`isolate_worktree`，`Store.upsertRouterSession` 冲突更新必重置 `archived_at=NULL`；`generateLedgerReport` 真库读取 `response_json`（仅 `kind='approval' && status='resolved'` 计拒绝）且不豁免主目录直写；`runCanarySuite({ verifyRealExecution: true })` 缺库必 Fail-Closed；连续 5 次相同进度在 `hasDiagnoseHook: true` 下强制 `autoStop: true`，`needs_reconcile` 存活句柄命中 L2 `autoStopRecommended` 时 `tripAnomalyPause` 生效并入队告警；`formatReceiptBody` 对 fenced code block 字节级无损；`report-metrics.ts` 正确归因中文模型不一致与 `nonCachedTokens`；`verification/e2e.ts` 100% 覆盖全部 `verification/*.test.ts`。
-12. **跨模块交付闭环、就绪门禁与异常回滚闭合不变量**：`deriveCompletedDeliveryStage` 严格正向白名单（`reportAccepted !== true`、缺失布尔 `merged`、纯文本伪造合入一律 `delivery_unconfirmed`）；隔离写子单 `committed_unmerged` 阻断父单自动完成与外部 Thread 关闭/退订；上游 `committed_unmerged` 阻断下游派发并立即以 `wokenBy: 'blocked'` 唤醒 `sa_wait`；10 单零提交/未合入/缺报告在 `generateLedgerReport` 下必判定 `readinessGate.status === 'fail'`（10 单真实交付必为 `'pass'`）；金丝雀缺库时 `outbox_drain` 必阻断 `-1` 查询失败哨兵，`deployRelease` 在 `canaryFn` 抛异常时必自动回滚、保留 `canaryOk: false` 并通过 `/healthz` 旧版验活。
+12. **跨模块交付闭环、就绪门禁与异常回滚闭合不变量**：`deriveCompletedDeliveryStage` 严格正向白名单（`reportAccepted !== true`、缺失布尔 `merged`、纯文本伪造合入一律 `delivery_unconfirmed`）；隔离写子单 `committed_unmerged` 阻断父单自动完成与外部 Thread 关闭/退订；上游 `committed_unmerged` 阻断下游派发并立即以 `wokenBy: 'blocked'` 唤醒 `sa_wait`；10 单零提交/未合入/缺报告在 `generateLedgerReport` 下必判定 `readinessGate.status === 'fail'`（10 单真实交付必为 `'pass'`）；金丝雀缺库时 `outbox_drain` 必阻断 `-1` 查询失败哨兵，`deployRelease` 在 `canaryFn` 抛异常时必自动回滚、保留 `canaryOk: false` 并通过 `/healthz` 旧版验活；`ingestLocalSource` `draftFor` 拒绝非 `delivered` 只读单，`runCanarySuite` 真机模式拒绝 `deliveryStage: null`，`evaluateDoctorTechnicalHealth`（5 项）与 `buildReadinessChecks`（7 项）全部单点故障翻转敏感。
 
 ## Coverage & Sync Record
 
-- `sync_commit`: `09f741b`
+- `sync_commit`: `db6faad`
 - 覆盖文件与被验证符号（在 `scripts/check-invariants.ts` 中直接导入，或经真实公开方法与源码常量断言）：
   - `src/model-proof.ts`：`evaluateAgyRuntimeEvidence`、`evaluateCompletionModelProof`、`reconcileRouterTurnModelStatus`
   - `src/model-router.ts`：`resolvePoolRoleModel`
@@ -51,6 +51,9 @@ description: "Exhaustive property-based invariant checks for Super Agent's highe
   - `src/report-metrics.ts`：`classifyFailureReason`、`computeNonCachedTokens`、`isLostReadOnlyResult`、`buildReadinessChecks`
   - `src/deploy.ts`：`deployRelease`
   - `src/http-mcp.ts`：`CoordinatorServer`（`sa_wait` 依赖阻塞唤醒）
+  - `src/local-source.ts`：`ingestLocalSource`（`draftFor` 交付真值门禁）
+  - `src/panel.ts`：`renderPanelHtml`（总览 `doneCount`/`pendingDeliveryCount` 交付真值对齐）
+  - `src/cli-contracts.ts`：`parseDoctorOutput`、`evaluateDoctorTechnicalHealth`、`parsePolicyStatusOutput`、`parseLedgerReportOutput`、`parseDeployOutput`、`parseCanarySuiteOutput`
   - `src/watchdog-semantic.ts`：`createWatchdogSemanticDiagnoseHook`
   - `src/outbox-relay.ts`：`OutboxRelay.consumeForHeartbeat`
   - `src/workspace-manager.ts`：`WorkspaceManager.tryFastForwardLocalOnly`

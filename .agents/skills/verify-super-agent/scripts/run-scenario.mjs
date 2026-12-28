@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createServer } from 'node:http'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { parseDoctorOutput, parseLedgerReportOutput, parsePolicyStatusOutput } from '../../../../src/cli-contracts.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../..')
 const CONTROL = resolve(import.meta.dirname, 'control-super-agent.mjs')
@@ -85,15 +86,16 @@ async function scenario01(evidenceDir) {
     const extractPolicyMode = res => {
       try {
         const inner = typeof res.json?.stdout === 'string' ? JSON.parse(res.json.stdout) : (res.json?.json ?? res.json)
-        return inner?.policy?.defaultMode ?? inner?.defaultMode ?? null
+        return parsePolicyStatusOutput(inner).policy.defaultMode
       } catch {
         return null
       }
     }
     const modeAfterOn = extractPolicyMode(policyOn)
     const modeAfterOff = extractPolicyMode(policyOff)
-    const hookSkew = doctor.json?.doctor?.hooks?.hookTargetSkew === true
-    const settingsIssues = doctor.json?.doctor?.settingsHealth?.issues ?? []
+    const parsedDoc = (() => { try { return parseDoctorOutput(doctor.json?.doctor) } catch { return null } })()
+    const hookSkew = parsedDoc ? parsedDoc.hooks.hookTargetSkew : true
+    const settingsIssues = parsedDoc ? parsedDoc.settingsHealth.issues : ['invalid doctor payload']
 
     const guardDir = mkdtempSync(join(tmpdir(), 'sa-port-guard-'))
     let forbiddenBlocked = false
@@ -600,7 +602,10 @@ async function scenario05(evidenceDir) {
       const panelHasTicket = panelTickets.some(t => t.id === tid && t.title === '预算护栏样本')
       const watchdog = runControl(['cli', '--state-file', stateFile, '--', 'watchdog', '--once'], { timeoutMs: 20_000 })
       const reportBeforeCancel = runControl(['cli', '--state-file', stateFile, '--', 'report', '--since', '24h'], { timeoutMs: 15_000 })
-      const parseReport = res => res.json?.window ? res.json : (res.json?.json?.window ? res.json.json : (() => { try { return JSON.parse(res.json?.stdout ?? res.stdout) } catch { return null } })())
+      const parseReport = res => {
+        const candidate = res.json?.window ? res.json : (res.json?.json?.window ? res.json.json : (() => { try { return JSON.parse(res.json?.stdout ?? res.stdout) } catch { return null } })())
+        return candidate ? parseLedgerReportOutput(candidate) : null
+      }
       const repBefore = parseReport(reportBeforeCancel)
       const hasTicketInReport = Number(repBefore?.window?.totalTickets ?? 0) >= 1
       const nonCached = Number(repBefore?.usage?.nonCachedTokens ?? 0)

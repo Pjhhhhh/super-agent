@@ -10,7 +10,8 @@ import { inspectTranscriptExecutionHealth } from '../../../../src/adapters/codex
 import { scanAssignmentProcessTreeAsync } from '../../../../src/adapters/process-group.ts'
 import { buildSeatbeltProfile } from '../../../../src/adapters/seatbelt.ts'
 import { runCanarySuite } from '../../../../src/canary.ts'
-import { DEFAULT_HOST_ROUTING_SETTINGS, type HostWorkerAdapter } from '../../../../src/contracts.ts'
+import { evaluateDoctorTechnicalHealth, parseDoctorOutput } from '../../../../src/cli-contracts.ts'
+import { DEFAULT_HOST_ROUTING_SETTINGS, LOCAL_SOURCE_KINDS, type HostWorkerAdapter } from '../../../../src/contracts.ts'
 import { CoordinatorControlPlane } from '../../../../src/control-plane-ops.ts'
 import { buildLocalDeliveryRecord, deriveCompletedDeliveryStage } from '../../../../src/delivery-truth.ts'
 import { deployRelease } from '../../../../src/deploy.ts'
@@ -40,7 +41,9 @@ import {
 import { getTicketMeta } from '../../../../src/subtasks.ts'
 import { formatReceiptBody } from '../../../../src/receipt-format.ts'
 import { generateLedgerReport } from '../../../../src/report.ts'
-import { classifyFailureReason, computeNonCachedTokens, isLostReadOnlyResult } from '../../../../src/report-metrics.ts'
+import { ingestLocalSource } from '../../../../src/local-source.ts'
+import { buildReadinessChecks, classifyFailureReason, computeNonCachedTokens, isLostReadOnlyResult } from '../../../../src/report-metrics.ts'
+import { loadHostRoutingSettings } from '../../../../src/settings.ts'
 import { detectWatchdogAnomaly, inspectTranscriptForAnomalies } from '../../../../src/watchdog-anomaly.ts'
 import { createWatchdogSemanticDiagnoseHook } from '../../../../src/watchdog-semantic.ts'
 import { Watchdog } from '../../../../src/watchdog.ts'
@@ -709,7 +712,7 @@ async function checkReceiptHygieneAndMigrationExemptionInvariant(): Promise<numb
   for (const text of samples) {
     cases += 1
     const renderedHook = formatOutboxReceipts([{ title: '任务标题', text }], '', true)
-    const renderedInbox = String(formatInboxReceiptLines([{ title: '任务标题', text }]))
+    const renderedInbox = String(formatInboxReceiptLines([{ id: 'ob-1', kind: 'reply', title: '任务标题', text }]))
     for (const output of [renderedHook, renderedInbox]) {
       if (leakedTicketRe.test(output) || leakedWorktreeRe.test(output) || /sa_read outbox:/i.test(output)) {
         throw new Error(`Invariant 7 violated: receipt leaked internal marker: ${output}`)
@@ -1074,7 +1077,11 @@ async function checkReportAdmissionReferenceAndReconcileIdempotencyInvariant(): 
       domain.confirmLaunch({ ticketId: wt2!.id, assignmentId: p2.ctx.assignmentId, generation: 1, launchAttemptId: p2.ctx.launchAttemptId, handle: h2 })
       domain.needsReconcile(wt2!.id, 'probe', p2.ctx.assignmentId, 1)
       const probeAdapter: HostWorkerAdapter = {
-        ...adapter,
+        adapter: adapter.adapter,
+        capabilities: adapter.capabilities,
+        startAssignment: (ctx, roleModel) => adapter.startAssignment(ctx, roleModel),
+        deliverInput: (handle, batch) => adapter.deliverInput(handle, batch),
+        requestStop: (handle, level) => adapter.requestStop(handle, level),
         async confirmQuiescence() {
           return probeState === 'unknown' ? { quiescent: false, unknown: true, reason: 'unk' } : { quiescent: false, unknown: false, reason: 'act' }
         },
@@ -1630,6 +1637,104 @@ async function checkCrossModuleDeliveryReadinessAndDeployClosureInvariant(): Pro
       cases += 1
     } finally {
       await new Promise<void>(r => srv.close(() => r()))
+    }
+
+    const lsRepo = join(dir, 'ls-r12f')
+    mkdirSync(lsRepo, { recursive: true })
+    execFileSync('git', ['-C', lsRepo, 'init', '-b', 'main'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', lsRepo, 'config', 'user.email', 'inv@example.invalid'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', lsRepo, 'config', 'user.name', 'Inv'], { stdio: 'pipe' })
+    writeFileSync(join(lsRepo, 'README.md'), 'init\n', 'utf8')
+    execFileSync('git', ['-C', lsRepo, 'add', 'README.md'], { stdio: 'pipe' })
+    execFileSync('git', ['-C', lsRepo, 'commit', '-m', 'init'], { stdio: 'pipe' })
+    const lsSettingsPath = join(dir, 'ls-settings.json')
+    writeFileSync(lsSettingsPath, JSON.stringify({ sources: { enabled: true, local: LOCAL_SOURCE_KINDS.map(kind => ({ kind, instance: 'i.invalid', account: 'team', workspace: lsRepo, allowedAuthors: ['user'], precheck: false })) } }), 'utf8')
+    const lsDb = join(dir, 'ls12f.sqlite')
+    const lsDomain = new Domain({ dbPath: lsDb, settings: loadHostRoutingSettings(lsSettingsPath) })
+    try {
+      const mail = { source: 'email', actorId: 'user', instance: 'i.invalid', account: 'team', workspace: lsRepo, eventId: 'e12', thread: 't12', text: 'check' }
+      const rc = ingestLocalSource(lsDomain, mail)!
+      const [lt] = lsDomain.submit({ opId: 'i12f-ls', workspace: lsRepo, channel: { surface: 'agy-cli', clientSessionId: 'i12f-s' }, eventRef: rc.eventRef, message: 'check', tasks: [{ title: '核实', instructions: '核实', role: 'reviewer', mode: 'live_read' }] })
+      await lsDomain.dispatchLaunches({ 'agy-cli': fakeAdapter })
+      const lc = lsDomain.get(lt!.id)!; const lh = lsDomain.store.getWorkerHandle(lc.assignmentId!)!
+      await lsDomain.complete(lt!.id, { assignmentId: lh.assignmentId, generation: lh.generation, requirementsVersion: 1, accepted: true, summary: '已核实' }, fakeAdapter)
+      if (!ingestLocalSource(lsDomain, { ...mail, draftFor: lt!.id })?.draft) throw new Error('Invariant 12f violated: delivered draft blocked')
+      const repId = lsDomain.get(lt!.id)!.refs.report!.slice('report:'.length)
+      const rawDb = new DatabaseSync(lsDb)
+      try { rawDb.prepare("DELETE FROM sa_aggregate WHERE kind='report' AND id=?").run(repId) } finally { rawDb.close() }
+      let draftBlocked = false
+      try { ingestLocalSource(lsDomain, { ...mail, draftFor: lt!.id }) } catch { draftBlocked = true }
+      if (!draftBlocked) throw new Error('Invariant 12f violated: unconfirmed draft allowed')
+      cases += 1
+    } finally { lsDomain.close() }
+
+    const cNullHome = join(dir, 'cn12f')
+    const cNullPaths = resolvePaths({ homeDir: cNullHome })
+    ensurePaths(cNullPaths)
+    const cNullDomain = new Domain({ dbPath: cNullPaths.dbPath, settings: DEFAULT_HOST_ROUTING_SETTINGS, workspaces: new WorkspaceManager({ paths: cNullPaths }) })
+    try {
+      const cNull = await runCanarySuite({
+        homeDir: cNullHome, surface: 'agy-cli', sandboxRoot: dir, timeoutMs: 3000, pollIntervalMs: 20, verifyRealExecution: true,
+        caller: {
+          async callTool(n, a, sv, sid, ws) {
+            if (n === 'sa_submit') {
+              const tasks = a.tasks as Array<{ title: string; instructions: string; mode: 'live_read' | 'write'; role: 'worker' }>
+              const sub = cNullDomain.submit({ opId: `cn-${Date.now()}-${Math.random()}`, workspace: ws, message: 'm', channel: { surface: sv, clientSessionId: sid }, tasks })
+              await cNullDomain.dispatchLaunches({ 'agy-cli': fakeAdapter })
+              const tid = sub[0]!.id; const cur = cNullDomain.get(tid)!; const h = cNullDomain.store.getWorkerHandle(cur.assignmentId!)!
+              if (tasks[0]!.mode === 'write') commitIn(h.workspaceDir, 'CANARY_WRITE.txt')
+              const trDir = join(cNullHome, 'agy-gemini-workers', `${h.assignmentId}-g${h.generation}`, 'antigravity-cli', 'brain', h.hostSessionId, '.system_generated', 'logs')
+              mkdirSync(trDir, { recursive: true })
+              writeFileSync(join(trDir, 'transcript.jsonl'), `${JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'cat CANARY.txt' } }] })}\n`, 'utf8')
+              if (!tasks[0]!.title.includes('control')) await cNullDomain.complete(tid, { assignmentId: h.assignmentId, generation: h.generation, requirementsVersion: 1, summary: 'ok', accepted: true }, fakeAdapter)
+              return { tickets: sub.map(t => ({ id: t.id })) }
+            }
+            if (n === 'sa_status') return { tickets: cNullDomain.list({ workspace: ws, surface: sv, includeArchived: true }).map(t => ({ id: t.id, status: t.title.includes('control') ? (t.status === 'pause_requested' ? 'paused' : t.status === 'cancel_requested' ? 'cancelled' : t.status) : t.status })) }
+            if (n === 'sa_control') return cNullDomain.control({ opId: `cnc-${Date.now()}-${Math.random()}`, id: String(a.id), action: String(a.action) as 'pause' | 'cancel' | 'resume' }) as unknown as Record<string, unknown>
+            return {}
+          },
+        },
+      })
+      if (cNull.checks.find(x => x.id === 'readonly')?.ok !== false || cNull.checks.find(x => x.id === 'isolated_write')?.ok !== false) {
+        throw new Error('Invariant 12f violated: canary strict mode accepted null deliveryStage')
+      }
+      cases += 1
+    } finally { cNullDomain.close() }
+
+    const baseDoc = parseDoctorOutput({
+      checkedAt: '2026-12-28T00:00:00.000Z', homeDir: '/tmp/h',
+      daemon: { online: true, pid: 1, port: 43124, buildInfo: null, localGitSha: 'a', versionSkew: false },
+      release: { releasesRoot: '/tmp/r', localReleaseMeta: null, launchdPlistPath: '/tmp/p', launchdWorkingDir: null, launchdPointsToRelease: true },
+      hooks: { agyHooksPath: '/tmp/a', codexHooksPath: '/tmp/c', agyPointsToRelease: true, codexPointsToRelease: true, hookTargetSkew: false },
+      settingsHealth: { settingsPath: '/tmp/s', agyCliWorkerRole: null, agyAppWorkerRole: null, hasTaskModels: false, agyAppModelUnspecified: false, issues: [] },
+      hostCompatibility: { agyVersion: '1.6.4', supportedRange: '>=1.5.29 <1.7.0', supported: true, degradationMode: 'normal', reason: 'ok' },
+    })
+    if (!evaluateDoctorTechnicalHealth(baseDoc).ok) throw new Error('Invariant 12f violated: valid doctor rejected')
+    const docFlips = [
+      { ...baseDoc, daemon: { ...baseDoc.daemon, online: false } },
+      { ...baseDoc, daemon: { ...baseDoc.daemon, versionSkew: true } },
+      { ...baseDoc, hooks: { ...baseDoc.hooks, hookTargetSkew: true } },
+      { ...baseDoc, hostCompatibility: { ...baseDoc.hostCompatibility, supported: false } },
+      { ...baseDoc, settingsHealth: { ...baseDoc.settingsHealth, issues: ['err'] } },
+    ]
+    for (const flipped of docFlips) {
+      if (evaluateDoctorTechnicalHealth(flipped).ok) throw new Error('Invariant 12f violated: flipped doctor health still ok')
+      cases += 1
+    }
+    const baseGate = { totalTerminal: 10, totalCompleted: 10, totalVerifiedDeliveries: 10, totalUnconfirmedDeliveries: 0, mainDirWrites: 0, avgApprovalsPerTicket: 0, lostResults: 0, minSamples: 10, minCompletionRate: 0.8, minVerifiedDeliveryRate: 0.8, maxMainDirWrites: 0, maxAvgApprovalsPerTicket: 1 }
+    if (!buildReadinessChecks(baseGate).every(c => c.passed)) throw new Error('Invariant 12f violated: valid readiness rejected')
+    const gateFlips = [
+      { ...baseGate, totalTerminal: 9 },
+      { ...baseGate, totalCompleted: 7 },
+      { ...baseGate, totalVerifiedDeliveries: 7 },
+      { ...baseGate, totalUnconfirmedDeliveries: 1 },
+      { ...baseGate, mainDirWrites: 1 },
+      { ...baseGate, avgApprovalsPerTicket: 1.1 },
+      { ...baseGate, lostResults: 1 },
+    ]
+    for (const flipped of gateFlips) {
+      if (buildReadinessChecks(flipped).every(c => c.passed)) throw new Error('Invariant 12f violated: flipped readiness still passed')
+      cases += 1
     }
   } finally {
     await server.stop()

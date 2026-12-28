@@ -6,6 +6,7 @@
     "strict": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
+    "allowJs": true,
     "types": [
       "node"
     ],
@@ -16,6 +17,9 @@
   "include": [
     "src/**/*.ts",
     "vendor/deepseek/core/**/*.ts",
-    "verification/**/*.ts"
+    "verification/**/*.ts",
+    ".agents/skills/**/*.ts",
+    ".agents/skills/verify-super-agent/scripts/doctor.mjs",
+    ".agents/skills/verify-super-agent/scripts/verify-release-canary.mjs"
   ]
 }
