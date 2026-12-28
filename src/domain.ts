@@ -121,9 +121,6 @@ import {
   hasPendingExternalInputs as hasPendingExternalInputsStore,
   hasUnapprovedExternalInputs as hasUnapprovedExternalInputsStore,
   invalidateAmbiguousEvent as invalidateAmbiguousEventGate,
-  notifyAmbiguousRouteFailure,
-  resolveAmbiguousEventAttention,
-  resolveExternalApprovalAttention,
   savePendingExternalInputs as savePendingExternalInputsStore,
   type AmbiguousEventDoc,
   type EventGateContext,
@@ -136,7 +133,6 @@ import {
   type ReferenceReaderContext,
   type ReferenceReadOptions,
 } from './reference-reader.ts'
-import { classifyApprovalOptionIntent } from './workspace-guard.ts'
 export type { AmbiguousEventDoc }
 import { normalizeWorkTitle, scanAndRedactSecrets } from './privacy-guard.ts'
 import {
@@ -201,6 +197,17 @@ import {
   verifyMissedResult as verifyMissedResultFlow,
   type RecoveryFailContext,
 } from './domain/recovery-fail.ts'
+import {
+  expireAttention as expireAttentionFlow,
+  parkForActiveChildren as parkForActiveChildrenFlow,
+  raiseAttention as raiseAttentionFlow,
+  resolveAttention as resolveAttentionFlow,
+  withdrawAllAttentions as withdrawAllAttentionsFlow,
+  withdrawAttention as withdrawAttentionFlow,
+  type AttentionContext,
+  type RaiseAttentionInput,
+  type ResolveAttentionInput,
+} from './domain/attention.ts'
 
 interface AssessmentRef {
   readonly evalId: string
@@ -4536,6 +4543,21 @@ export class Domain {
     }
   }
 
+  private attentionCtx(): AttentionContext {
+    return {
+      store: this.store, engine: this.engine,
+      now: () => this.now(), clockMs: () => this.clockMs(),
+      requireTicket: id => this.requireTicket(id), coreTicket: row => this.coreTicket(row),
+      activeHandle: row => this.activeHandle(row), view: row => this.view(row),
+      isMigrationFrozen: id => this.isMigrationFrozen(id),
+      eventGateCtx: () => this.eventGateCtx(),
+      operation: (opId, scope, apply, intent) => this.operation(opId, scope, apply, intent),
+      saveVerificationFinding: (id, f) => this.saveVerificationFinding(id, f),
+      saveEventRecord: (event, threads) => this.saveEventRecord(event, threads),
+      needsReconcile: (id, reason, a, g, opts) => this.needsReconcile(id, reason, a, g, opts),
+    }
+  }
+
   private getPendingExternalInputs(ticketId: string): PendingExternalInputDoc[] {
     return getPendingExternalInputsStore(this.store, ticketId)
   }
@@ -4604,282 +4626,27 @@ export class Domain {
     reportSource: VerificationFinding['source'],
     activeBlockers: readonly ChildBlockerView[],
   ): void {
-    const ids = activeBlockers.map(c => `${c.id}(${c.reason})`).join('、')
-    this.store.saveDoc('parent_join', fresh.id, {
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-      childIds: listChildTicketIds(this.store, fresh.id),
-      workspaceDir: handle.workspaceDir,
-      workspaceProtected: fresh.accessMode !== 'live_read',
-      at: this.now(),
-    })
-    this.store.releaseLease(fresh.id, handle.assignmentId)
-    this.saveVerificationFinding(fresh.id, {
-      passed: false,
-      source: reportSource,
-      satisfied: [],
-      missing: activeBlockers.map(b => `${b.id}: ${b.reason}`),
-      at: this.now(),
-    })
-    this.store.updateTicketIndex({
-      ...fresh,
-      waitReason: `等待子工单全部结束: ${ids}`,
-      updatedAt: this.now(),
-    })
+    parkForActiveChildrenFlow(this.attentionCtx(), fresh, handle, reportSource, activeBlockers)
   }
 
   private withdrawAttention(row: TicketIndexRow, status: 'withdrawn' | 'expired' = 'withdrawn'): void {
-    const pending = this.store.listAttentions(row.id)
-      .filter(a => a.status === 'pending' && !a.assignmentId.startsWith('event-approval:') && !a.assignmentId.startsWith('ambiguous-event:'))
-      .at(-1)
-    if (!pending) return
-    this.store.saveAttention({ ...pending, status, resolvedAt: this.now() })
-    if (pending.coreAttentionId) this.store.outbox.withdraw(key('attention-reply', pending.coreAttentionId))
-    const core = this.coreTicket(row)
-    if (!core.ended && runningAssignment(core)) {
-      this.engine.report(core.id, {state:'progress', summary:'原问题已失效', question:null})
-    }
+    withdrawAttentionFlow(this.attentionCtx(), row, status)
   }
 
   private withdrawAllAttentions(row: TicketIndexRow, status: 'withdrawn' | 'expired' = 'withdrawn', includeAmbiguous = true): void {
-    const at = this.now()
-    for (const pending of this.store.listAttentions(row.id).filter(a => a.status === 'pending')) {
-      if (!includeAmbiguous && pending.assignmentId.startsWith('ambiguous-event:')) continue
-      this.store.saveAttention({ ...pending, status, resolvedAt: at })
-      if (pending.coreAttentionId) this.store.outbox.withdraw(key('attention-reply', pending.coreAttentionId))
-    }
-    const core = this.coreTicket(row)
-    if (!core.ended && runningAssignment(core)) {
-      this.engine.report(core.id, {state:'progress', summary:'原问题已失效', question:null})
-    }
+    withdrawAllAttentionsFlow(this.attentionCtx(), row, status, includeAmbiguous)
   }
 
   expireAttention(id: string): void {
-    this.store.atomic(() => {
-      const item = this.store.getAttention(id)
-      if (!item || item.status !== 'pending') return
-      const row = this.requireTicket(item.ticketId)
-      if (row.activeAssignmentId !== item.assignmentId || row.activeGeneration !== item.generation) return
-      this.withdrawAttention(row, 'expired')
-      this.needsReconcile(row.id, '原请求已过期，需核对宿主执行', item.assignmentId, item.generation)
-    })
+    expireAttentionFlow(this.attentionCtx(), id)
   }
 
-  raiseAttention(input: {
-    id: string
-    assignmentId: string
-    generation: number
-    kind: AttentionKind
-    prompt: string
-    options?: readonly string[]
-    dirtyWorktree?: boolean
-    expiresAt?: string
-  }): AttentionRecord {
-    requiredText(input.prompt, '提问或审批内容')
-    return this.store.atomic(() => {
-      const row = this.requireTicket(input.id)
-      const handle = this.activeHandle(row)
-      if (
-        !handle
-        || handle.assignmentId !== input.assignmentId
-        || handle.generation !== input.generation
-        || (row.status !== 'running' && row.status !== 'waiting')
-        || row.stopTarget !== null
-        || this.isMigrationFrozen(row.id)
-      ) {
-        throw new Error(`工单 ${row.id} 当前执行代次已变更，拒绝创建 Attention`)
-      }
-      const previous = this.store.getPendingAttentionForTicket(row.id)
-      const at = this.now()
-      if (previous && !previous.assignmentId.startsWith('event-approval:') && !previous.assignmentId.startsWith('ambiguous-event:')) {
-        this.store.saveAttention({ ...previous, status: 'withdrawn', resolvedAt: at })
-      }
-      const core = this.coreTicket(row)
-      const locatedPrompt = input.prompt.startsWith(`[${row.id}`)
-        ? input.prompt
-        : `[${row.id} | kind=${input.kind} | gen=${handle.generation} | ws=${row.workspaceDir}] ${input.prompt}`
-      this.engine.report(core.id, { state: 'waiting', summary: locatedPrompt, question: locatedPrompt })
-      const reply = this.engine.reply({
-        purpose: 'attention',
-        ticketId: core.id,
-        question: locatedPrompt,
-        text: locatedPrompt,
-      })
-      this.store.markOutboxImmediate(reply.id)
-      const coreAfter = this.coreTicket(row)
-      const coreAttentionId = coreAfter.attention?.id ?? null
-      this.engine.turnEnded(core.id, handle.assignmentId)
-
-      const record: AttentionRecord = {
-        id: randomUUID(),
-        coreAttentionId,
-        ticketId: row.id,
-        assignmentId: handle.assignmentId,
-        generation: handle.generation,
-        kind: input.kind,
-        prompt: input.prompt,
-        options: input.options ? [...input.options] : null,
-        status: 'pending',
-        response: null,
-        createdAt: at,
-        resolvedAt: null,
-        expiresAt: input.expiresAt ?? null,
-      }
-      this.store.saveAttention(record)
-
-      const keepDirtyWriteLease = row.accessMode === 'write' && input.dirtyWorktree !== false
-      if (keepDirtyWriteLease) this.store.markLeaseDirty(row.id, handle.assignmentId, handle.generation, true)
-      this.store.saveWorkerHandle({ ...handle, status: 'waiting' })
-      this.store.updateTicketIndex({
-        ...row,
-        status: 'waiting',
-        waitReason: keepDirtyWriteLease ? `等待人类处理 Attention (${reply.id})；脏工作树写锁保留` : `等待人类处理 Attention (${reply.id})`,
-        summary: bounded(input.prompt),
-        updatedAt: at,
-      })
-      return record
-    })
+  raiseAttention(input: RaiseAttentionInput): AttentionRecord {
+    return raiseAttentionFlow(this.attentionCtx(), input)
   }
 
-  resolveAttention(input: {
-    opId: string
-    attentionId: string
-    native?: boolean
-    reply?: string
-    allow?: boolean
-    defer?: boolean
-    scope?: 'once'
-    targetTicketId?: string
-    callerChannel?: ChannelContext
-    callerWorkspace?: string
-    expectedRevision?: number
-  }): TicketView {
-    const attention = this.store.getAttention(input.attentionId)
-    if (!attention) throw new Error(`找不到 Attention ${input.attentionId}`)
-    let resultTicketId = attention.ticketId
-    if (attention.status === 'pending' && attention.expiresAt &&
-        !(Date.parse(attention.expiresAt) > this.clockMs())) this.expireAttention(attention.id)
-
-    try {
-    resultTicketId = this.operation(input.opId, `attention-resolve:${attention.id}`, () => {
-      const current = this.store.getAttention(input.attentionId)
-      if (!current) throw new Error(`找不到 Attention ${input.attentionId}`)
-      if (current.status !== 'pending') {
-        throw new Error(`Attention ${current.id} 状态为 ${current.status}，无法重复处理`)
-      }
-      if (current.kind === 'approval' && !current.assignmentId.startsWith('ambiguous-event:')) {
-        const replyText = typeof input.reply === 'string' ? input.reply.trim() : ''
-        if (input.allow === true && replyText && classifyApprovalOptionIntent(replyText) === 'deny') {
-          throw new Error('审批参数冲突：否定选项不能与 allow=true 同时提交')
-        }
-        if (input.allow === undefined && replyText && classifyApprovalOptionIntent(replyText) === 'unknown') {
-          throw new Error('审批选项含义未明确，请明确选择允许或拒绝')
-        }
-      }
-      const at = this.now()
-      const gateCtx = this.eventGateCtx()
-      if (current.assignmentId.startsWith('ambiguous-event:')) {
-        return resolveAmbiguousEventAttention(gateCtx, current, input, at)
-      }
-      if (input.defer === true) {
-        throw new Error('仅多义事件澄清支持 defer=true 暂缓操作')
-      }
-      if (input.targetTicketId?.trim()) {
-        throw new Error('仅多义事件澄清支持 targetTicketId 参数')
-      }
-      const row = this.requireTicket(current.ticketId)
-      if (this.isMigrationFrozen(row.id)) {
-        throw new Error(`工单 ${row.id} 正在执行体系迁移，冻结期间禁止处理 Attention`)
-      }
-      if (current.assignmentId.startsWith('event-approval:')) {
-        return resolveExternalApprovalAttention(gateCtx, current, row, input, at)
-      }
-      const handle = this.activeHandle(row)
-      if (!handle || handle.status !== 'waiting' || row.status !== 'waiting' || row.stopTarget
-          || handle.assignmentId !== current.assignmentId || handle.generation !== current.generation
-          || row.activeGeneration !== current.generation || this.coreTicket(row).attention?.id !== current.coreAttentionId) {
-        throw new Error('原执行或请求已失效')
-      }
-      if (current.kind === 'approval' && typeof input.allow !== 'boolean') throw new Error('审批需要明确批准或拒绝')
-      let answerText = input.reply?.trim() ?? ''
-      if (!answerText && current.kind === 'approval') {
-        answerText = input.allow
-          ? (input.scope === 'once' ? '已单次批准继续执行' : '已批准继续执行')
-          : '已拒绝该敏感操作'
-      }
-      if (current.kind === 'question' && !answerText) throw new Error('提问类 Attention 需要提供回复正文')
-
-      if (this.store.getDoc('approval_once', current.id)) {
-        throw new Error(`Attention ${current.id} 的单次审批已消费，禁止重复使用`)
-      }
-      const scopeBinding = input.scope === 'once'
-        ? {
-            scope: 'once',
-            ticketId: row.id,
-            assignmentId: handle.assignmentId,
-            generation: handle.generation,
-            requirementsVersion: row.requirementsVersion,
-            attentionId: current.id,
-          }
-        : undefined
-      if (scopeBinding) {
-        this.store.saveDoc('approval_once', current.id, { ...scopeBinding, consumedAt: at })
-      }
-      this.store.saveAttention({
-        ...current,
-        status: 'resolved',
-        response: {
-          ...(input.allow !== undefined ? { allow: input.allow } : {}),
-          ...(scopeBinding ? { scope: 'once' } : {}),
-          reply: answerText,
-        },
-        resolvedAt: at,
-      })
-
-      const core = this.coreTicket(row)
-      this.engine.report(core.id, { state:'progress', summary:'人类已响应', question:null })
-      saveTicketMeta(this.store, row.id, { humanPriority: 1 })
-      this.store.saveWorkerHandle({ ...handle, status:'running' })
-      this.store.updateTicketIndex({ ...row, status:'running', waitReason:null, updatedAt:at })
-      if (input.native) return row.id
-
-      const eventId = key('attention-reply-event', input.opId)
-      const originTrigger = this.store.triggers.get(core.origin.triggerId)
-      const thread = localThread(row.id)
-      const trigger: Trigger = {
-        id: key('trigger', eventId),
-        source: originTrigger?.source ?? `local:${row.surface}`,
-        threads: [thread],
-        text: '',
-        human: true,
-        at,
-        actor: { source: originTrigger?.source ?? `local:${row.surface}`, id: 'owner' },
-        addressed: 'direct',
-        ...(originTrigger?.channel ? { channel: originTrigger.channel } : {}),
-        meta: { eventId, attentionId: current.id, attentionReply: true },
-      }
-      this.saveEventRecord({
-        id: eventId,
-        workspace: row.workspaceDir,
-        source: 'user',
-        summary: bounded(answerText),
-        text: answerText,
-        at,
-      }, [thread])
-      this.engine.receive(trigger)
-      return row.id
-    }, {
-      allow: input.allow,
-      defer: input.defer,
-      reply: input.reply?.trim(),
-      targetTicketId: input.targetTicketId,
-    })
-    } catch (error) {
-      notifyAmbiguousRouteFailure(this.eventGateCtx(), input, error)
-      throw error
-    }
-
-    return this.view(this.requireTicket(resultTicketId))
+  resolveAttention(input: ResolveAttentionInput): TicketView {
+    return resolveAttentionFlow(this.attentionCtx(), input)
   }
 
   prepareVerification(
