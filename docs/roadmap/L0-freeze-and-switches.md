@@ -19,11 +19,11 @@ Status: todo
 **只读任务，不改代码。** 产出 `docs/roadmap/module-map.md`（新建）。内容如下：
 
 1. **巨型文件职责簇表**：`src/domain.ts`、`src/http-mcp.ts`、`src/cli.ts` 各一张表。
-   - 列：职责簇名称（使用 [GLOSSARY.md](../../GLOSSARY.md) 中的术语）｜行号范围｜约行数｜主要方法｜分类（A/D/F/B/C，定义见[开发路线 §4](../ROADMAP.md#4-模块分类)）｜建议拆出的目标文件｜耦合风险（共享哪些私有状态、被哪些簇调用）。
+   - 列：职责簇名称（使用 [GLOSSARY.md](../../GLOSSARY.md) 中的术语）｜行号范围｜约行数｜主要方法｜分类（A/D/F/B/C，定义见[开发路线 §4](../ROADMAP.md#4-模块分类)）｜来源（上游原型 `vendor/deepseek/core` 或上游仓库对应文件／原稿章节／本项目新增，对照[开发路线 §8](../ROADMAP.md#8-与原设计稿对照)）｜建议拆出的目标文件｜耦合风险（共享哪些私有状态、被哪些簇调用）。
    - 每张表之后写：按分类汇总的行数；建议的拆分顺序（先拆耦合低、行数多的簇），每步预计移动多少行；疑似重复逻辑或死代码（带行号）。
 2. **AGY App 主线调用链**：从 AGY App 输入一句话开始，经 Hook（`src/hooks/`、`hooks-config.ts`）→ `/router/turn` → `ResidentRouter` → `sa_submit` → `AssignmentSupervisor` → `AgyCliAdapter` → `/mcp/worker` 回报 → 完工门禁 → `Outbox` → `/router/push-claim` 或下次发话补收。逐跳写出“文件:函数:行号”。暂停、恢复、追问、`Attention` 答复和重启对账也各写一条链。链路上调用到的 C 类和 B 类模块单独标出，并注明“硬依赖”或“可旁路”。
 3. **模块接线清单**：`src/` 下每个模块一行。
-   - 列：文件｜行数｜功能｜在哪里启动（daemon 启动、定时器、CLI 子命令、MCP 工具、HTTP 路由、Hook）｜是否已有开关（字段名和默认值）｜分类。
+   - 列：文件｜行数｜功能｜在哪里启动（daemon 启动、定时器、CLI 子命令、MCP 工具、HTTP 路由、Hook）｜是否已有开关（字段名和默认值）｜来源（同上）｜分类。
 4. **关闭方案**：关闭 B 类和 C 类时，最少需要在哪些接线点加判断（文件:行号）；关闭后哪些现有测试会受影响（`verification/` 下的文件名）。
 5. **定稿分类**：根据测绘结果修正[开发路线 §4](../ROADMAP.md#4-模块分类)的分类表。改动处在 PR 描述中逐条列出，**交用户确认后**再进入 T0.3。
 
