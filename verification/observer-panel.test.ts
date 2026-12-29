@@ -194,9 +194,11 @@ test('1. events.sock：0o600 短路径、连接即 snapshot、单调 seq 增量�
         'pools',
         'routerSelfTokenUsage',
         'routerSessions',
+        'routerTokenUsageByWorkspace',
         'tickets',
         'totalTokenUsage',
         'workerPoolTokenUsage',
+        'workspaceRouterTokenUsage',
         'workspaces',
       ])
 

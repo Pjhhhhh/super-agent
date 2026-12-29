@@ -13,6 +13,7 @@ import {
 import { projectAttentionForView } from '../control-plane-ops.ts'
 import type { Domain } from '../domain.ts'
 import { ticketMatchesWorkspaceScope } from '../nested-workspace.ts'
+import { listRouterWorkspaceTokenUsages, readRouterWorkspaceTokenUsage } from '../token-usage-accounting.ts'
 import { listRecentWatchdogDiagnoses } from '../watchdog-semantic.ts'
 import type { WindowSessionLedger } from '../window-session-ledger.ts'
 import { RECENT_OUTBOX_LIMIT } from './protocol.ts'
@@ -86,6 +87,10 @@ export function buildPanelStructuredContent(
     pools,
     routerSessions: routerData.filteredRouterSessions,
     routerSelfTokenUsage: routerData.routerSelfTokenUsage,
+    workspaceRouterTokenUsage: normalizedWorkspace !== undefined && !all
+      ? readRouterWorkspaceTokenUsage(ctx.domain.store, normalizedWorkspace)
+      : null,
+    routerTokenUsageByWorkspace: listRouterWorkspaceTokenUsages(ctx.domain.store, !all ? normalizedWorkspace : undefined),
     workerPoolTokenUsage: routerData.workerPoolTokenUsage,
     totalTokenUsage: routerData.totalTokenUsage,
     tickets: tickets.map(ticket => ({ ...ticket, foregroundRevision: revisions.get(ticket.id) ?? 0 })),

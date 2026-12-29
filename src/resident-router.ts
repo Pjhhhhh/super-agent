@@ -37,6 +37,7 @@ import {
 } from './contracts.ts'
 import { recordRouterTurnDigest } from './router-context-cache.ts'
 import { createDisabledRouterHostDriver, isFeatureEnabled } from './features.ts'
+import { recordRouterScopedTokenUsage } from './token-usage-accounting.ts'
 import { tryRouterFastPath } from './router/fast-path.ts'
 import {
   applyTurnEnvelopeToToolArgs,
@@ -781,18 +782,12 @@ export class ResidentRouter {
       recordTokenUsage: usage => this.recordTokenUsage(usage),
     }
 
+    const usageBefore = this.getTokenUsage()
     try {
-      const raw = this.options.handler
-        ? await this.options.handler(handlerInput)
-        : await this.executeWithHostSession(handlerInput, targetSlot)
+      const raw = this.options.handler ? await this.options.handler(handlerInput) : await this.executeWithHostSession(handlerInput, targetSlot)
       const normalized = typeof raw === 'string'
         ? { reply: raw }
-        : {
-            reply: raw.reply,
-            ...(raw.tokenUsage ? { tokenUsage: raw.tokenUsage } : {}),
-            ...(raw.ticketId ? { ticketId: raw.ticketId } : {}),
-            ...(raw.attentionId ? { attentionId: raw.attentionId } : {}),
-          }
+        : { reply: raw.reply, ...(raw.tokenUsage ? { tokenUsage: raw.tokenUsage } : {}), ...(raw.ticketId ? { ticketId: raw.ticketId } : {}), ...(raw.attentionId ? { attentionId: raw.attentionId } : {}) }
       if (normalized.tokenUsage) this.recordTokenUsage(normalized.tokenUsage)
       else this.persistState()
       recordRouterTurnDigest({ store: this.options.domain.store, envelope, items: batch.map(i => ({ triggerId: i.triggerId, text: i.text })), reply: normalized.reply, appliedOps: this.activeBatchAppliedOps, at: new Date().toISOString() })
@@ -869,6 +864,7 @@ export class ResidentRouter {
         }
       }
     } finally {
+      recordRouterScopedTokenUsage(this.options.domain.store, ws => this.options.domain.normalizeWorkspaceScope(ws), envelope, usageBefore, this.getTokenUsage())
       this.activeTurnHost = null
       this.activeTurnExecutionId = null
       this.activeBatchItems = []

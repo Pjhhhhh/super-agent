@@ -1,10 +1,10 @@
 /** @author Pjh */
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { basename, dirname, join, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { deriveCompletedDeliveryStage, describeIncompleteDeliveryReason, extractForgeResultFromEvidence, extractWorkspaceInspectionFromEvidence, type ForgeResultSnapshot, type LocalDeliveryRecord } from './delivery-truth.ts'
 import { type AllocatedWorktree, type WorkspaceManager } from './workspace-manager.ts'
-import { resolve } from 'node:path'
+import { mergeMonotonicTokenUsage } from './token-usage-accounting.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   Engine, key, latestAssignment, runningAssignment, threadKey,type ChannelRef, type EngineOptions, type Policy, type ThreadRef, type Ticket, type Trigger,
@@ -1857,8 +1857,8 @@ export class Domain {
       const handle = this.store.getWorkerHandle(assignmentId)
       if (!handle || handle.generation !== generation) return null
       if (handle.tokenUsage && usage.totalTokens < handle.tokenUsage.totalTokens) return null
-      if (isSameTokenUsage(handle.tokenUsage, usage)) return null
-      if (!this.store.updateWorkerUsage(assignmentId, generation, usage)) return null
+      const merged = mergeMonotonicTokenUsage(handle.tokenUsage, usage)
+      if (isSameTokenUsage(handle.tokenUsage, merged) || !this.store.updateWorkerUsage(assignmentId, generation, merged)) return null
       const stepKey = `${assignmentId}:${generation}`
       const prevSteps = this.store.getDoc<{ count: number }>('assignment_steps', stepKey)?.count ?? 0
       this.store.saveDoc('assignment_steps', stepKey, { count: prevSteps + 1 })

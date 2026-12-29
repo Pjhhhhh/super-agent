@@ -74,14 +74,16 @@ Status: todo
 - **实测依据**：T3.1 中 `p4-followup` 到达时 `T-02` 正在执行，系统发起中断并待静默后按新要求续跑；`T-02` 缓存命中率 `64.46%`（原生 `86.04%`），单任务耗时 `106.2s`（原生 `p2 + p4` 合计 `113.0s`，并行优势主要来自 `T-01`）。
 - **待评估方向**：评估同轮安全边界热追加（不打断正在进行的文件写入与测试验证）是否可行且不破坏 `requirements_version` 验收不变量。
 
-### T3.3.4 观测缺口：`status` 缺确认模型名且转录漏计 `thinking_tokens`
+### T3.3.4 观测缺口：保留 `thinking_tokens` 并补齐按工作区切片的 Router Token
 
-Status: todo
+Status: done
 
-- **实测依据**：
-  1. `agy -p --output-format json` 返回 `thinking_tokens: 4154`，但 `readAgyTranscriptUsage`（[agy-transcript.ts](../../src/adapters/agy-transcript.ts)）报告 `reasoningOutputTokens: 0`；
-  2. `super-agent status` 的 `tickets[]` 未直接透出 `assignment_model.confirmedModel`，且 `routerSelfTokenUsage` 仅提供历史累计值、无法按窗口或时间范围切片统计。
-- **待评估方向**：核实 AGY CLI 转录字段并补齐 `thinking_tokens` 采集，在 `status` 返回中附带确认模型名以便日常成本观察。
+- **根因核实**：
+  1. `sa_status tickets[]` 实际已透出 `confirmedModel` / `requestedModel` / `selectedModel` / `resolvedModelId` / `modelConfirmed`（T3.1 临时脚本此前误读 `t.model`）；
+  2. 真实缺陷一：[agy-cli-protocol.ts](../../src/adapters/agy-cli-protocol.ts) 未提取 `session/prompt` 返回体顶层 `_meta.antigravity.turnUsage`，且 [domain.ts](../../src/domain.ts) `recordTokenUsage` 直接以无 `thinking_tokens` 字段的转录轮询快照（`reasoningOutputTokens: 0`）覆写清零协议上报值；
+  3. 真实缺陷二：`sa_status` 的 `routerSelfTokenUsage` 仅给历史全局累计值，缺少按工作区隔离切片。
+- **修复**：新增 [token-usage-accounting.ts](../../src/token-usage-accounting.ts) 提供 `mergeMonotonicTokenUsage`、`extractAgyProtocolUsageCandidate` 及按工作区持久化的 `recordRouterScopedTokenUsage` / `readRouterWorkspaceTokenUsage` / `listRouterWorkspaceTokenUsages`；接线 [domain.ts](../../src/domain.ts)（维持 `2959` 行）、[agy-cli-protocol.ts](../../src/adapters/agy-cli-protocol.ts)（降至 `591` 行）、[resident-router.ts](../../src/resident-router.ts)（降至 `928` 行）与 [panel-data.ts](../../src/http/panel-data.ts)（返回 `workspaceRouterTokenUsage` 与严格按目录隔离的 `routerTokenUsageByWorkspace`）。
+- **验证**：新增 [token-observability.test.ts](../../verification/token-observability.test.ts)（脱敏真实 AGY CLI 1.6.4 转录夹具 `agy-1.6.4-no-thinking-tokens.jsonl`），先红后绿覆盖顶层 `thinking_tokens` 保活、单调防回退、`confirmedModel` 回归及跨工作区隔离/重启持久化；同时完成全量 `npm run verify:isolated` 与 `--scenario 03` / `--scenario 04 --live-hosts` 真实宿主门禁。
 
 ## T3.4 L3 退出确认
 

@@ -28,6 +28,7 @@ import {
 } from './agy-cli-helpers.ts'
 import { applyAgySessionModel } from './agy-model-session.ts'
 import { parseRetryAfterFromText } from './agy-report-draft.ts'
+import { extractAgyProtocolUsageCandidate } from '../token-usage-accounting.ts'
 
 export interface AgyRuntimeModelCheck {
   readonly ok: boolean
@@ -179,11 +180,7 @@ export function attachAgyProtocolReader(ctx: AgyCliProtocolContext, session: Man
 }
 
 function reportAgyUsagePayload(ctx: AgyCliProtocolContext, session: ManagedAgyCliSession, payload: unknown): void {
-  const obj = asRecord(payload)
-  const meta = asRecord(obj._meta)
-  const update = asRecord(obj.update)
-  const agyTurnUsage = asRecord(asRecord(update._meta).antigravity).turnUsage
-  const candidate = obj.tokenUsage ?? obj.usage ?? meta.usage ?? agyTurnUsage ?? update.usage ?? obj
+  const candidate = extractAgyProtocolUsageCandidate(payload)
   const parsed = parseTokenUsage(candidate, 'agy-cli')
   if (!parsed || parsed.totalTokens <= 0) return
   session.protocolUsageReported = true
