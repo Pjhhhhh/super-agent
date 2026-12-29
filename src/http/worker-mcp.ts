@@ -162,7 +162,16 @@ export async function handleWorkerEndpoint(
         return
       }
       const compactView = compactTicketForRouter(view)
-      sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(compactView) }], structuredContent: compactView }))
+      const hasUndelivered = ctx.domain.pendingInputs(tokenRecord.ticketId).length > 0
+      const isStaleReport = view.status === 'running' && (reportInput.requirementsVersion < view.requirementsVersion || hasUndelivered)
+      const textPayload = isStaleReport
+        ? {
+            ...compactView,
+            staleReport: true,
+            nextAction: `已收到更新的要求版本（v${view.requirementsVersion}）待投递，当前回报已忽略；请立即结束当前轮输出且不要重试调用 sa_worker_report，系统将在本轮空闲后立即投递新要求。`,
+          }
+        : compactView
+      sendJson(res, 200, rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(textPayload) }], structuredContent: compactView }))
       return
     }
 

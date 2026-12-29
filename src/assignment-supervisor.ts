@@ -233,7 +233,7 @@ export class AssignmentSupervisor {
     const allowWaiting = event.kind !== 'idle'
     if (this.stopped || !this.matchesAsyncIdentity(adapter, event, { allowWaiting })) return
     if (event.kind === 'idle') {
-      const dispatch = await this.domain.dispatchDeliveries(this.adapters)
+      const dispatch = await this.domain.dispatchDeliveries(this.adapters, { clearDeferKey: `${event.assignmentId}:${event.generation}` })
       if (!this.stopped) {
         this.onDrainOutbox()
         if (dispatch.delivered.length || dispatch.stopped.length || dispatch.errors.length) {
