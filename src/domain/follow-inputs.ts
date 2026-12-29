@@ -276,6 +276,33 @@ export function markInputsDelivered(
   })
 }
 
+export function resetRequeuedInputDeliveries(
+  store: Store,
+  ticketId: string,
+  replacedAssignmentId: string,
+  beforeUndelivered: ReadonlySet<string>,
+  afterUndelivered: readonly string[],
+  now: string,
+): void {
+  const requeuedIds = new Set(afterUndelivered.filter(id => !beforeUndelivered.has(id)))
+  if (requeuedIds.size === 0) return
+  const deliveries = store.getDoc<StoredInputDeliveryRecord[]>('input_delivery', ticketId) ?? []
+  let changed = false
+  const next = deliveries.map(d => {
+    if (
+      !requeuedIds.has(d.inputId)
+      || d.assignmentId !== replacedAssignmentId
+      || Boolean(d.inFlightAttemptId)
+      || (d.state !== 'host_accepted' && d.state !== 'in_history')
+    ) {
+      return d
+    }
+    changed = true
+    return { ...d, state: 'queued' as const, updatedAt: now }
+  })
+  if (changed) store.saveDoc('input_delivery', ticketId, next)
+}
+
 export function ensurePendingAssignmentForResume(
   ctx: FollowInputsContext,
   core: Ticket,
@@ -286,12 +313,15 @@ export function ensurePendingAssignmentForResume(
   if (core.ended) return
   const running = runningAssignment(core)
   if (!running) return
+  const beforeUndelivered = new Set(core.undelivered)
   if (running.report?.state === 'ready') {
     ctx.tickets.restart(core, running, reason, '请在原授权范围内处理新增输入。')
-    return
+  } else {
+    ctx.engine.report(core.id, { state: 'failed', summary: reason })
+    ctx.engine.retryTicket(core.id)
   }
-  ctx.engine.report(core.id, { state: 'failed', summary: reason })
-  ctx.engine.retryTicket(core.id)
+  const afterUndelivered = ctx.store.tickets.get(core.id)?.undelivered ?? []
+  resetRequeuedInputDeliveries(ctx.store, ctx.requireTicket(core.id).id, running.id, beforeUndelivered, afterUndelivered, ctx.now())
 }
 
 export function follow(
