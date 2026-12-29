@@ -20,7 +20,7 @@ import {
   rpcOk,
   sendJson,
 } from './protocol.ts'
-import { ROUTER_TOOLS } from './tool-schemas.ts'
+import { ROUTER_TOOLS, buildResidentRouterTools } from './tool-schemas.ts'
 
 export interface RouterMcpTransportContext {
   readonly domain: Domain
@@ -224,7 +224,10 @@ export async function handleRouterEndpoint(
     return
   }
   if (method === 'tools/list') {
-    sendJson(res, 200, rpcOk(rpcReq.id, { tools: filterEnabledRouterTools(ROUTER_TOOLS, ctx.features) }))
+    const tools = isResidentTokenValid || session.residentRouter
+      ? buildResidentRouterTools(ctx.features)
+      : filterEnabledRouterTools(ROUTER_TOOLS, ctx.features)
+    sendJson(res, 200, rpcOk(rpcReq.id, { tools }))
     return
   }
   if (method === 'resources/list') {

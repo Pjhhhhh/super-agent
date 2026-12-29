@@ -258,6 +258,39 @@ export function compactTicketForRouter(ticket: TicketSummaryView) {
   }
 }
 
+export function slimTicketForResidentRouter(t: ReturnType<typeof compactTicketForRouter>) {
+  return {
+    id: t.id,
+    title: t.title,
+    status: t.status,
+    mode: t.mode,
+    poolKey: t.poolKey,
+    generation: t.generation,
+    workspace: t.workspace,
+    holdsSlot: t.holdsSlot,
+    waitReason: t.waitReason ?? null,
+    deliveryStage: t.deliveryStage,
+    requestedModel: t.requestedModel ?? null,
+    confirmedModel: t.confirmedModel ?? null,
+    updatedAt: t.updatedAt,
+    ...(typeof t.summary === 'string' && t.summary ? { summary: truncateText(t.summary, 180) } : {}),
+  }
+}
+
+export function slimDispatchForResidentRouter(dispatch: unknown) {
+  const rec = asObj(dispatch)
+  const launched = Array.isArray(rec.launched) ? rec.launched.length : 0
+  const queued = Array.isArray(rec.queued) ? rec.queued.length : 0
+  const stopped = Array.isArray(rec.stopped) ? rec.stopped.length : 0
+  const errors = Array.isArray(rec.errors) ? rec.errors.length : 0
+  return {
+    startedCount: typeof rec.startedCount === 'number' ? rec.startedCount : launched,
+    queuedCount: typeof rec.queuedCount === 'number' ? rec.queuedCount : queued,
+    ...(stopped > 0 ? { stoppedCount: stopped } : {}),
+    ...(errors > 0 ? { errorCount: errors } : {}),
+  }
+}
+
 export function compactOutboxForRouter(items: readonly OutboxRecord[], limit = 6) {
   return items.slice(-limit).map(item => ({
     id: item.id,

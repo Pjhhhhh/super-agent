@@ -27,6 +27,7 @@ import {
   compactTicketForRouter,
   DEFAULT_WAIT_TIMEOUT_MS,
   RECENT_OUTBOX_LIMIT,
+  slimTicketForResidentRouter,
   truncateText,
   type RouterSession,
   type WaitRegistration,
@@ -258,21 +259,6 @@ export async function tryExecuteRouterQueryTool(
           })()
         : undefined
       if (session.residentRouter) {
-        const slimTicket = (t: ReturnType<typeof compactTicketForRouter>) => ({
-          id: t.id,
-          title: t.title,
-          status: t.status,
-          mode: t.mode,
-          poolKey: t.poolKey,
-          generation: t.generation,
-          workspace: t.workspace,
-          holdsSlot: t.holdsSlot,
-          waitReason: t.waitReason ?? null,
-          requestedModel: t.requestedModel ?? null,
-          confirmedModel: t.confirmedModel ?? null,
-          updatedAt: t.updatedAt,
-          ...(typeof t.summary === 'string' && t.summary ? { summary: truncateText(t.summary, 200) } : {}),
-        })
         const activeTickets = structured.tickets
           .filter(t => !['completed', 'failed', 'cancelled'].includes(t.status))
           .map(compactTicketForRouter)
@@ -291,7 +277,7 @@ export async function tryExecuteRouterQueryTool(
           })),
           activeCount: activeTickets.length,
           terminalShown: recentTerminal.length,
-          tickets: [...activeTickets.map(slimTicket), ...recentTerminal.map(slimTicket)],
+          tickets: [...activeTickets.map(slimTicketForResidentRouter), ...recentTerminal.map(slimTicketForResidentRouter)],
           attentions: structured.attentions,
           outbox: compactOutboxForRouter(structured.outbox, 5),
           ...(subtaskTree ? { subtaskTree } : {}),
