@@ -41,6 +41,14 @@ Status: done
 - **修复**：在 [follow-inputs.ts](../../src/domain/follow-inputs.ts) 新增 `resetRequeuedInputDeliveries`，在 `ensurePendingAssignmentForResume` 与 [control.ts](../../src/domain/control.ts) `endCoreAssignmentAndRetry` 中将本次跨代重入队且归属被替换执行记录的 `host_accepted` / `in_history` 账本项重置为 `queued`（保留 `inFlightAttemptId`、`unknown` 与更高代次保护）。
 - **验证**：新增 [resume-delivery.test.ts](../../verification/resume-delivery.test.ts)（含 `attention_reply`、 `follow` 跨代重入队主用例与新未投递 `follow` 对抗反例），修复前 2 项主用例稳定红灯，修复后全绿。
 
+### T2.2.2 步骤 10：报告草稿误抓提示词拒因与回执脱敏损坏
+
+Status: done
+
+- **根因**：1）[agy-report-draft.ts](../../src/adapters/agy-report-draft.ts) 扫描含 `sa_worker_report` 与 `禁止` 的转录行时未排除 `USER_INPUT` / `role === 'user'` / `<USER_REQUEST>` / `[Super Agent Worker Assignment]` 行，将 Worker 初始提示词误抓为 `deniedReason`；2）[receipt-format.ts](../../src/receipt-format.ts) 对 `可通过 sa_read report-draft:T-xx 分页查看全文` 直接挖空 `T-xx`，在面向用户的回执中留下损坏引用 `sa_read report-draft:`。
+- **修复**：`extractLatestReportDraftFromTranscript` 跳过用户提示词行再提取 `lastDenied`；`formatReceiptBody` 在散文脱敏前先将 `可通过 sa_read report-draft:T-xx 分页查看全文` 替换为用户可读引导（`可在侧栏面板查看或回复「查看报告草稿」`），代码块保持字节级保真。
+- **验证**：新增 [report-draft-receipt.test.ts](../../verification/report-draft-receipt.test.ts)（先红后绿，含真实提示词反例、真实拒绝正例对照及代码块保真测试）。
+
 ## T2.3 用户亲手验收
 
 Status: todo（依赖 T2.2）
