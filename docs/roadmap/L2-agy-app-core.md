@@ -33,6 +33,14 @@ Status: todo（依赖 T2.1）
 - 每张子卡：先从真实入口写出失败用例（回归测试必须走外部入口，不能手工 `store.saveDoc`），再修复，一张卡一个 PR。
 - 修复只改 A 类和 D 类模块。如果需要动 F/B/C 类模块，停下来问用户。
 
+### T2.2.1 步骤 10：暂停恢复后跨代重入队输入阻断新一代完工验收
+
+Status: done
+
+- **根因**：`gen=1` 收到 `attention_reply` 或 `follow` 后 `input_delivery` 记为 `host_accepted`（`assignmentId=A1`），但未结单时核心输入 `readAt` 仍为 `null`；暂停/重启触发 `requeueUntaken` 将其重新放回 `core.undelivered` 后，`confirmLaunch` 见旧代状态为 `host_accepted` 便跳过 `markInputsDelivered`，导致 `core.undelivered` 永不清空、`gen=2` 完工报告被 `beginVerification` 静默拒收为 `stale` 并由 Watchdog 判为 `needs_reconcile`。
+- **修复**：在 [follow-inputs.ts](../../src/domain/follow-inputs.ts) 新增 `resetRequeuedInputDeliveries`，在 `ensurePendingAssignmentForResume` 与 [control.ts](../../src/domain/control.ts) `endCoreAssignmentAndRetry` 中将本次跨代重入队且归属被替换执行记录的 `host_accepted` / `in_history` 账本项重置为 `queued`（保留 `inFlightAttemptId`、`unknown` 与更高代次保护）。
+- **验证**：新增 [resume-delivery.test.ts](../../verification/resume-delivery.test.ts)（含 `attention_reply`、 `follow` 跨代重入队主用例与新未投递 `follow` 对抗反例），修复前 2 项主用例稳定红灯，修复后全绿。
+
 ## T2.3 用户亲手验收
 
 Status: todo（依赖 T2.2）

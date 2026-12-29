@@ -6,6 +6,7 @@ import type { ControlExpectedState, ProgressInput, ReportRecord } from '../domai
 import type { PendingExternalInputDoc } from '../event-attention-gate.ts'
 import type { Store, TicketIndexRow, WorkerHandleRow } from '../store.ts'
 import { listActiveChildren } from '../subtasks.ts'
+import { resetRequeuedInputDeliveries } from './follow-inputs.ts'
 import { ReconcileError } from './reconcile.ts'
 
 const TERMINAL_STATUSES = new Set<TicketStatus>(['cancelled', 'completed', 'failed'])
@@ -203,11 +204,17 @@ export function control(ctx: ControlContext, { opId, id, action, expectedState }
 }
 
 export function endCoreAssignmentAndRetry(ctx: ControlContext, coreId: string, handle: WorkerHandleRow, status: AssignmentStatus, reason: string, retry = true): void {
-  ctx.store.saveWorkerHandle({ ...handle, status, endedAt: ctx.now() })
+  const now = ctx.now()
+  ctx.store.saveWorkerHandle({ ...handle, status, endedAt: now })
   const core = ctx.store.tickets.get(coreId)
   if (core && !core.ended && runningAssignment(core)?.id === handle.assignmentId) {
+    const beforeUndelivered = new Set(core.undelivered)
     ctx.engine.report(coreId, { state: 'failed', summary: reason })
-    if (retry) ctx.engine.retryTicket(coreId)
+    if (retry) {
+      ctx.engine.retryTicket(coreId)
+      const afterUndelivered = ctx.store.tickets.get(coreId)?.undelivered ?? []
+      resetRequeuedInputDeliveries(ctx.store, handle.ticketId, handle.assignmentId, beforeUndelivered, afterUndelivered, now)
+    }
   }
 }
 
