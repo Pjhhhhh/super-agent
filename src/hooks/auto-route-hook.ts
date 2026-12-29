@@ -10,8 +10,9 @@ import {
   computeStableTriggerId,
   deleteAgyAgentMessage,
   inspectTranscriptUserTail,
+  inspectUndeliveredAgyMessages,
+  isAgyNonUserReactiveWakeup,
   maybeSyncAgyAppEndpoint,
-  peekEarliestUndeliveredUserMessage,
   readHookInjectedState,
   resolveAgyAppLsEndpoint,
   writeHookInjectedState,
@@ -127,22 +128,23 @@ async function runHook(): Promise<Record<string, unknown>> {
   let agyTailInfo: TranscriptTailInfo | null = null
   let agyInjectedState: HookInjectedState | null = null
 
+  const policy = loadPolicy(homeDir)
+  const effectiveMode = resolveEffectiveMode(policy, surface)
   if (host === 'agy' && event === 'PreInvocation' && isPromptTurn && sessionId) {
     agyTailInfo = inspectTranscriptUserTail(transcriptPath)
+    const undelivered = inspectUndeliveredAgyMessages(input, sessionId)
+    if (isAgyNonUserReactiveWakeup(agyTailInfo, promptText, undelivered)) return formatHostOutput(host, event, {})
     agyBaseTriggerId = computeStableTriggerId(surface, sessionId, input, promptText, transcriptPath, agyTailInfo)
     agyInjectedState = readHookInjectedState(homeDir, sessionId)
-    const isAlreadyInjected = agyInjectedState.handledTriggerIds.includes(agyBaseTriggerId)
-      || Boolean(
-        agyInjectedState.lastInjectedQueued
-        && agyTailInfo.hasStepAfterLastUser
+    const isPushClaim = /^\[后台回执\]\s+(?:[a-f0-9-]{8,64}|同步结果)$/i.test(promptText)
+    const isAlreadyInjected = (effectiveMode === 'auto-route' || isPushClaim) && (
+      agyInjectedState.handledTriggerIds.includes(agyBaseTriggerId)
+      || Boolean(agyInjectedState.lastInjectedQueued && agyTailInfo.hasStepAfterLastUser
         && agyTailInfo.userCount === agyInjectedState.lastInjectedQueued.expectedUserCount
-        && promptText === agyInjectedState.lastInjectedQueued.text,
-      )
+        && promptText === agyInjectedState.lastInjectedQueued.text))
     if (isAlreadyInjected) {
-      const queued = peekEarliestUndeliveredUserMessage(input, sessionId)
-      const deleted = queued && lsEndpoint
-        ? await deleteAgyAgentMessage(lsEndpoint, sessionId, queued.messageId)
-        : false
+      const queued = undelivered.earliestUser
+      const deleted = queued && lsEndpoint ? await deleteAgyAgentMessage(lsEndpoint, sessionId, queued.messageId) : false
       if (!deleted || !queued) {
         const nextRepeatCount = agyInjectedState.repeatCount + 1
         writeHookInjectedState(homeDir, sessionId, {
@@ -212,8 +214,6 @@ async function runHook(): Promise<Record<string, unknown>> {
     revokeDirectTurn(homeDir, sessionId)
   }
 
-  const policy = loadPolicy(homeDir)
-  const effectiveMode = resolveEffectiveMode(policy, surface)
   const pushClaimMatch = host === 'agy' && event === 'PreInvocation' && isPromptTurn
     ? (/^\[后台回执\]\s+([a-f0-9-]{8,64})$/i.exec(effectivePromptText)
       || /^\[后台回执\]\s+同步结果$/.exec(effectivePromptText))

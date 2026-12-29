@@ -27,7 +27,7 @@ Status: done
 
 ## T2.2 逐项修复
 
-Status: done（依赖 T2.1）
+Status: doing（依赖 T2.1；T2.3 真机验收新增 2 项缺陷回修）
 
 - 每个失败步骤开一张子卡，追加在本节下方，标题写成“T2.2.n 步骤 X：现象”。
 - 每张子卡：先从真实入口写出失败用例（回归测试必须走外部入口，不能手工 `store.saveDoc`），再修复，一张卡一个 PR。
@@ -63,6 +63,18 @@ Status: done
   8. 重启（旧 PID `98971` 退出，同端口重启为 PID `2216`，`T-01` 仍 `completed`/`gen=1`，`T-02` 仍 `paused`/`gen=1`，`handles` `2 -> 2`，`outbox` `2 -> 2` 无重发）；
   9. 恢复（6565ms，`T-02` `paused -> running`，`gen=2` 复用同一 worktree `.../worktrees/eceb5668/T-02-g1`，`sameWorktree: true`）；
   10. 收结果（原窗回执达“基础可用”，`pendingOutboxAfterCount: 0`；`T-01` 与 `T-02` 均为 `completed`；`local_delivery` 已快进合入主仓 `f5f6a83c3694`，`gitStatus` 干净；主仓实跑 `summarize.mjs` 带参/无参均输出 `{"total":105,"red":50,"blue":50,"green":5}`，`node --test summarize.test.mjs` **4/4 PASS**）。
+
+### T2.2.4 真机验收：AGY App 非用户后台唤醒误拦截导致反复取消提示与卡顿
+
+Status: done
+
+- **根因**：1）[auto-route-hook.ts](../../src/hooks/auto-route-hook.ts) 在 `PreInvocation` 重入检查时未区分新用户输入与非用户后台唤醒（background task / subagent / timer 写入 `.system_generated/messages/undelivered/` 的系统消息），误把旧用户消息再次路由并 `terminate` 或触发 `CancelCascadeInvocation`，使非用户消息滞留 `undelivered/` 并在每轮返回后反复重入闪现「用户已取消智能体工作」与卡顿；2）`isAlreadyInjected` 熔断位于 `effectiveMode` 判断之前，切回 `passthrough` 后仍可能误拦截重入。
+- **修复**：在 [agy-runtime.ts](../../src/hooks/agy-runtime.ts) 提取 `extractPlainUserRequestText`、`inspectUndeliveredAgyMessages` 与 `isAgyNonUserReactiveWakeup`（校验 `hasStepAfterLastUser`、无 `sender === 'user'` 排队消息、存在归属当前 `sessionId` 的非用户消息且未出现新用户文本），在 [types.ts](../../src/hooks/types.ts) 补齐类型；[auto-route-hook.ts](../../src/hooks/auto-route-hook.ts) 命中非用户后台唤醒时直接放行宿主消费通知，并将 `isAlreadyInjected` 收敛至 `auto-route` 或 `[后台回执]` 凭证认领路径（同时保留 `sender === 'user'` 排队出队优先与跨会话 `recipient` 隔离）。
+- **验证**：新增 [agy-hook-wakeup.test.ts](../../verification/agy-hook-wakeup.test.ts)（含后台唤醒、终结后滞留重入、`passthrough` 误拦截 3 项先红后绿用例，及新用户输入、跨会话 `recipient`、`user` 排队优先 3 项对抗反例），全链路走真实 `bin/auto-route-hook.mjs`、`CoordinatorServer` 与 mock AGY LS HTTP 服务。
+
+### T2.2.5 真机验收：支持当前工作区内嵌套独立 Git 仓库派单与隔离交付
+
+Status: todo
 
 ## T2.3 用户亲手验收
 

@@ -12,6 +12,7 @@ import {
   type QueuedUserMessage,
   type SurfaceName,
   type TranscriptTailInfo,
+  type UndeliveredAgyMessages,
 } from './types.ts'
 
 interface ProtoVarint {
@@ -287,26 +288,38 @@ function resolveBrainSessionDir(input: HookInput, sessionId: string): string | n
   return match[1]
 }
 
-export function peekEarliestUndeliveredUserMessage(input: HookInput, sessionId: string): QueuedUserMessage | null {
+export function extractPlainUserRequestText(contentRaw: string): string {
+  const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(contentRaw)
+  return m ? m[1].trim() : contentRaw.trim()
+}
+
+export function inspectUndeliveredAgyMessages(input: HookInput, sessionId: string): UndeliveredAgyMessages {
+  const empty: UndeliveredAgyMessages = { earliestUser: null, hasNonUser: false }
   const brainDir = resolveBrainSessionDir(input, sessionId)
-  if (!brainDir) return null
+  if (!brainDir) return empty
   const messagesDir = join(brainDir, '.system_generated', 'messages')
   const undeliveredDir = join(messagesDir, 'undelivered')
-  if (!existsSync(undeliveredDir)) return null
+  if (!existsSync(undeliveredDir)) return empty
   let names: string[] = []
   try {
     names = readdirSync(undeliveredDir).filter(name => name && !name.startsWith('.') && !name.includes('/') && !name.includes('..'))
   } catch {
-    return null
+    return empty
   }
   const candidates: Array<{ messageId: string; text: string; ts: number }> = []
+  let hasNonUser = false
   for (const messageId of names) {
     const file = join(messagesDir, `${messageId}.json`)
     if (!existsSync(file)) continue
     try {
       const obj: unknown = JSON.parse(readFileSync(file, 'utf8'))
-      if (!isRecord(obj) || obj.sender !== 'user') continue
+      if (!isRecord(obj)) continue
       if (sessionId && typeof obj.recipient === 'string' && obj.recipient && obj.recipient !== sessionId) continue
+      const sender = typeof obj.sender === 'string' ? obj.sender.trim() : ''
+      if (sender !== 'user') {
+        if (sender) hasNonUser = true
+        continue
+      }
       const text = extractUserTextFromStepPayload(obj.stepPayload)
         || (typeof obj.text === 'string' ? obj.text.trim() : '')
       if (!text) continue
@@ -314,9 +327,24 @@ export function peekEarliestUndeliveredUserMessage(input: HookInput, sessionId: 
       candidates.push({ messageId, text, ts })
     } catch {}
   }
-  if (candidates.length === 0) return null
+  if (candidates.length === 0) return { earliestUser: null, hasNonUser }
   candidates.sort((a, b) => (a.ts - b.ts) || a.messageId.localeCompare(b.messageId))
-  return { messageId: candidates[0].messageId, text: candidates[0].text }
+  return { earliestUser: { messageId: candidates[0].messageId, text: candidates[0].text }, hasNonUser }
+}
+
+export function peekEarliestUndeliveredUserMessage(input: HookInput, sessionId: string): QueuedUserMessage | null {
+  return inspectUndeliveredAgyMessages(input, sessionId).earliestUser
+}
+
+export function isAgyNonUserReactiveWakeup(
+  tail: TranscriptTailInfo,
+  promptText: string,
+  undelivered: UndeliveredAgyMessages,
+): boolean {
+  return tail.hasStepAfterLastUser
+    && !undelivered.earliestUser
+    && undelivered.hasNonUser
+    && (!promptText || !tail.lastUserText || promptText === tail.lastUserText)
 }
 
 export async function deleteAgyAgentMessage(
@@ -378,6 +406,7 @@ export function inspectTranscriptUserTail(transcriptPath: string | undefined): T
     let lastUserMarker = ''
     let hasStepAfterLastUser = false
     let lastUserMediaPaths: string[] = []
+    let lastUserText = ''
     const collectMediaPaths = (row: Record<string, unknown>, contentRaw: string): string[] => {
       const found: string[] = []
       const pushCandidate = (raw: unknown): void => {
@@ -421,6 +450,7 @@ export function inspectTranscriptUserTail(transcriptPath: string | undefined): T
           const contentDigest = createHash('sha256').update(contentRaw).digest('hex').slice(0, 16)
           lastUserMarker = `${String(row.step_index ?? userCount)}:${userCount}:${contentDigest}`
           lastUserMediaPaths = collectMediaPaths(row, contentRaw)
+          lastUserText = extractPlainUserRequestText(contentRaw)
         } else if (userCount > 0) {
           hasStepAfterLastUser = true
         }
@@ -461,7 +491,7 @@ export function inspectTranscriptUserTail(transcriptPath: string | undefined): T
     } finally {
       closeSync(fd)
     }
-    return { userCount, lastUserMarker, hasStepAfterLastUser, lastUserMediaPaths }
+    return { userCount, lastUserMarker, hasStepAfterLastUser, lastUserMediaPaths, lastUserText }
   } catch {
     return empty
   }
