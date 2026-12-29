@@ -2,7 +2,7 @@
 
 本文件是唯一开发计划。任何 Agent（Gemini、Codex、Claude）动手前必须先读本文件和“当前层”任务卡，只做当前层任务卡里列出的事。
 
-**当前层：L1 定框架与拆分**（任务卡：[L1](roadmap/L1-framework-and-split.md)）
+**当前层：L2 AGY App 核心闭环**（任务卡：[L2](roadmap/L2-agy-app-core.md)）
 
 ## 1. 目标
 
