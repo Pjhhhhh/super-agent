@@ -82,11 +82,15 @@ Status: done
 
 ## T2.3 用户亲手验收
 
-Status: todo（依赖 T2.2）
+Status: done
 
-- Agent 准备好隔离实例和操作说明，由用户在 AGY App 按 10 步亲自操作。
-- 用户全部确认通过后，把[开发路线](../ROADMAP.md)顶部的“当前层”改为 L3，并在[实现与验收状态](../IMPLEMENTATION-STATUS.md)中记录本次验收的版本号和日期。
+- **验收版本与日期**：`63a4a7f`（`2026-12-29`），生产守护进程 `agy-app` 开启 `auto-route`，其余 15 个 B/C 类 `features.*` 保持 `false`。
+- **实测过程与外部判据**（`14:29:10`–`14:31:52`，演示仓 `/Users/pjh/code/super-agent/.gemini/tmp/l2-t2-3-acceptance-repo`）：
+  - 步骤 1–7 / 9：只读统计（`T-74`，`gemini-helium-high`，`26.9k` Token）与隔离写任务（`T-75`，`gemini-4-neon-high`，`214.8k` Token）并发受理；普通聊天（`CSV 是什么缩写`）直接答复不建单；等待确认态下暂存“加上 `total` 字段”并在答复 `输出 JSON` 后一并同步；暂停与恢复均正常走通。
+  - 步骤 8 重启：守护进程真实重启（PID `65574 -> 76161`，`startedAt: 2026-12-29T06:30:31.418Z`，`gitSha: 63a4a7f`，`versionSkew: false`），暂停态未丢失、已完成任务 A 未重做。
+  - 步骤 10 产物与原窗收件：演示仓 `main` 快进合入 `dd121be` 且工作区干净；实跑 `node summarize.mjs` 输出 `{"byColor":{"red":50,"blue":50,"green":5},"count":6,"total":105}`，`node --test summarize.test.mjs` **6/6 通过**；父仓 `super-agent` 保持 `main`（`63a4a7f`）完全干净；原窗在空闲态主动推送 `[后台回执]`（任务 A 完工、任务 B 提问、任务 B 完工），评定为 **完整可用**。
+- **用户确认**：无卡顿、无「用户已取消智能体工作」误弹，确认 T2.3 全部通过。
 
 ## 遗留
 
-- （T2.1 预跑发现）隔离环境未挂载宿主 `Antigravity.app` 语言服务器，空闲原窗主动推送（“完整可用”）留待 T2.3 真机验收确认。
+- 无（T2.1 预跑遗留的空闲原窗主动推送已在 T2.3 真机验收中确认达“完整可用”）。
