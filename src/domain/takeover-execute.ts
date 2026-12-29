@@ -15,6 +15,7 @@ import {
   type WorkerHandle,
 } from '../contracts.ts'
 import type { TicketIndexRow } from '../store.ts'
+import { ticketMatchesWorkspaceScope } from '../nested-workspace.ts'
 import { getParentTicketId, getTicketMeta, listChildTicketIds } from '../subtasks.ts'
 import { enforceMigrationStopBarrier, finalizeStoppedMigration } from './takeover-barrier.ts'
 import type { TakeoverContext, TakeoverMigrationDoc, TakeoverOpDoc } from './takeover-entry.ts'
@@ -53,12 +54,12 @@ export async function executeTakeover(
     const sourcePool = parseExecutionPoolKey(params.sourcePool, 'sourcePool')
     for (const row of ctx.store.listTicketIndices()) {
       if (resolveEffectiveExecutionPool(row.poolKey) !== sourcePool) continue
-      if (params.normalizedWorkspace && row.workspaceDir !== params.normalizedWorkspace) continue
+      if (params.normalizedWorkspace && !ticketMatchesWorkspaceScope(ctx.store, row, params.normalizedWorkspace)) continue
       roots.push(row)
     }
   } else {
     for (const row of ctx.store.listTicketIndices()) {
-      if (row.workspaceDir !== params.normalizedWorkspace) continue
+      if (!ticketMatchesWorkspaceScope(ctx.store, row, params.normalizedWorkspace!)) continue
       roots.push(row)
     }
   }
@@ -156,7 +157,7 @@ export async function executeTakeover(
       let blockReason: string | null = null
       if (existingMig && existingMig.opId !== params.opId) {
         blockReason = `工单 ${row.id} 正在执行其他迁移操作 (${existingMig.opId})，请稍后重试`
-      } else if (params.normalizedWorkspace && row.workspaceDir !== params.normalizedWorkspace) {
+      } else if (params.normalizedWorkspace && !ticketMatchesWorkspaceScope(ctx.store, row, params.normalizedWorkspace)) {
         blockReason = '工单工作区与接管目录不匹配'
       } else if (isNoWorkspace(row.workspaceDir) && !executionPoolSupportsNoWorkspace(params.targetPool)) {
         blockReason = `目标执行池 ${params.targetPool} 不支持无目录工单`

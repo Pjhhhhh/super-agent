@@ -27,7 +27,7 @@ Status: done
 
 ## T2.2 逐项修复
 
-Status: doing（依赖 T2.1；T2.3 真机验收新增 2 项缺陷回修）
+Status: done（依赖 T2.1；T2.3 真机验收新增 2 项缺陷已全部修复）
 
 - 每个失败步骤开一张子卡，追加在本节下方，标题写成“T2.2.n 步骤 X：现象”。
 - 每张子卡：先从真实入口写出失败用例（回归测试必须走外部入口，不能手工 `store.saveDoc`），再修复，一张卡一个 PR。
@@ -74,7 +74,11 @@ Status: done
 
 ### T2.2.5 真机验收：支持当前工作区内嵌套独立 Git 仓库派单与隔离交付
 
-Status: todo
+Status: done
+
+- **根因**：1）[helpers.ts](../../src/router/helpers.ts) `applyTurnEnvelopeToToolArgs` 无条件将 `sa_submit.workspace` 覆盖为窗口绑定目录，[router-tools-control.ts](../../src/http/router-tools-control.ts) 亦硬拒任何不等于 `session.defaultWorkspace` 的目标目录，导致父仓窗口向内部独立嵌套 Git 仓派写单时只能在父仓建 worktree，Worker 在嵌套仓提交后触发父仓零提交门禁失败；2）若直接将 `channelRef.address.workspace` 写为子仓路径，父窗口的 `sa_status` / `sa_read` / `sa_wait` / 心跳回执与主动推送会因目录精确相等校验而失联。
+- **修复**：新增 [nested-workspace.ts](../../src/nested-workspace.ts) 提供单真源判定 `inspectNestedIndependentGitRepo`（`realpath` 规范化、严格位于绑定目录内、`topLevelDir` 与 `repoCommonDir` 均位于绑定目录内且与父仓 `repoCommonDir` 不同）与 `originWorkspace` 匹配辅助函数；在 [subtasks.ts](../../src/subtasks.ts) 持久化 `ticket_meta.originWorkspace`；在 [submit.ts](../../src/domain/submit.ts)、[router-tools-control.ts](../../src/http/router-tools-control.ts)、[helpers.ts](../../src/router/helpers.ts)、[tool-schemas.ts](../../src/http/tool-schemas.ts)、[fast-path.ts](../../src/router/fast-path.ts)、[reference-reader.ts](../../src/reference-reader.ts)、[window-session-ledger.ts](../../src/window-session-ledger.ts)、[panel-data.ts](../../src/http/panel-data.ts)、[wait-queue.ts](../../src/http/wait-queue.ts)、[reconcile.ts](../../src/domain/reconcile.ts)、[handback-autorecover.ts](../../src/domain/handback-autorecover.ts)、[follow-inputs.ts](../../src/domain/follow-inputs.ts)、[domain/subtasks.ts](../../src/domain/subtasks.ts) 与 [takeover-execute.ts](../../src/domain/takeover-execute.ts) 接入 `originWorkspace` 锚定（回执投递与权限可见性锚定原发起窗口，`ticket.workspaceDir` / `worktree` / `local_delivery` 严格落于嵌套子仓；兄弟仓、父目录、非 Git 子目录、同仓子目录、符号链接逃逸、伪造 `.git` 指针及反向越权全部拒绝）。
+- **验证**：新增 [nested-repo-workspace.test.ts](../../verification/nested-repo-workspace.test.ts)（含全链路子仓 worktree 自动合入与父窗回执、追加/Fast Path 答复/暂停恢复复用 worktree、以及 8 类对抗隔离反例），先红后绿 3/3 通过；全量 `npm run verify:isolated` 490/490 通过（0 失败）。
 
 ## T2.3 用户亲手验收
 

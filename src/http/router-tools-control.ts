@@ -1,6 +1,7 @@
 /** @author Pjh */
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
+import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
   isNoWorkspace,
   parseAccessMode,
@@ -11,6 +12,7 @@ import {
 } from '../contracts.ts'
 import { parseTakeoverScope, parseTakeoverTicketIds } from '../control-plane-ops.ts'
 import { featureDisabledMessage, getRouterToolFeature } from '../features.ts'
+import { inspectNestedIndependentGitRepo } from '../nested-workspace.ts'
 import {
   asObj,
   assertNoRemovedReviewModeFields,
@@ -92,10 +94,19 @@ export async function executeRouterTool(
           resolvedWorkspace = session.defaultWorkspace
         }
       }
+      let originWorkspace: string | undefined
       if (session.workspaceBound && session.defaultWorkspace) {
+        if (resolvedWorkspace && !isNoWorkspace(session.defaultWorkspace) && !isNoWorkspace(resolvedWorkspace) && !isAbsolute(resolvedWorkspace)) {
+          resolvedWorkspace = resolvePath(session.defaultWorkspace, resolvedWorkspace)
+        }
         const normalizedTarget = ctx.domain.normalizeWorkspaceScope(resolvedWorkspace ?? 'sa:no-workspace')
         if (normalizedTarget !== session.defaultWorkspace) {
-          throw new Error('目标工作区与当前会话绑定目录不一致')
+          const nested = inspectNestedIndependentGitRepo(session.defaultWorkspace, normalizedTarget)
+          if (!nested.allowed) {
+            throw new Error('目标工作区与当前会话绑定目录不一致')
+          }
+          resolvedWorkspace = nested.canonicalTarget
+          originWorkspace = session.defaultWorkspace
         }
       }
       const tasks = parseTaskInputs(args.tasks)
@@ -106,6 +117,7 @@ export async function executeRouterTool(
       const submitted = ctx.domain.submit({
         opId: typeof args.opId === 'string' && args.opId ? args.opId : randomUUID(),
         workspace: resolvedWorkspace,
+        ...(originWorkspace ? { originWorkspace } : {}),
         ...(args.repoCommonDir !== undefined && args.repoCommonDir !== null
           ? { repoCommonDir: args.repoCommonDir as string }
           : {}),

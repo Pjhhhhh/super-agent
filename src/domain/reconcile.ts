@@ -3,6 +3,7 @@ import { key, type Engine, type Ticket } from '../../vendor/deepseek/core/index.
 import type { AssignmentStatus, ChannelContext, ControlAction, HostWorkerAdapter, LeaseRecord, PoolKey, QuiescenceState, ReconcileAuditMode, ReconcileAuditRecord, ReconcileProbeState, TicketView, WorkerHandle } from '../contracts.ts'
 import type { ControlExpectedState } from '../domain.ts'
 import type { PendingExternalInputDoc } from '../event-attention-gate.ts'
+import { ticketMatchesWorkspaceScope } from '../nested-workspace.ts'
 import type { Store, TicketIndexRow, WorkerHandleRow } from '../store.ts'
 import { listActiveChildren } from '../subtasks.ts'
 
@@ -183,7 +184,7 @@ export async function reconcile(ctx: ReconcileContext, {
   if (expectedChannel && (expectedChannel.surface !== initial.surface || expectedChannel.clientSessionId !== initial.clientSessionId)) {
     throw new ReconcileError('precondition_failed', null, '当前前台不持有该工单，持有者不匹配')
   }
-  if (normalizedExpectedWs !== null && normalizedExpectedWs !== initial.workspaceDir) {
+  if (normalizedExpectedWs !== null && !ticketMatchesWorkspaceScope(ctx.store, initial, normalizedExpectedWs)) {
     throw new ReconcileError('precondition_failed', null, '目标工单工作区与指定目录不匹配')
   }
   if (expectedRevision !== undefined && expectedRevision !== initialRevision) {
