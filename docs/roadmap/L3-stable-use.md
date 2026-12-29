@@ -55,10 +55,22 @@ Status: todo
 
 ### T3.3.1 短小只读任务独立冷启动导致有效 Token 偏高
 
-Status: todo
+Status: done
 
-- **实测依据**：T3.1 中 `T-01`（6 行 `orders.csv` 只读统计，耗时 `14.2s`）独立冷启动非缓存输入 `29,454`（缓存命中率仅 `28.47%`），高于原生单会话第 1 轮（`25,066`），叠加上层 Router 调度产生净负收益；且整体有效非缓存 Token 高出原生 **+74.97%**。
-- **待评估方向**：对比“轻量只读查询复用暖会话 / Router 极简上下文直读”与“严格双层隔离”的成本与并发权衡，必要时在 `T3.2` 多任务日常数据补充后拍板。
+- **实测依据与根因（经真实 `agy acp 1.6.5` + `gemini-helium-high` 探针确认）**：`AgyCliAdapter` 启动 `live_read` Worker 时均使用默认 `agy acp` 参数（未传 `--include-default-customizations=false` 与 `--agent`），冷启动即载入完整内置提示词与 25+ 内置工具声明（含已被 `workspace-guard.ts` 硬拒的 `write_file`、`edit_file`、`invoke_subagent`、`swarm`、`run_workflow` 等），导致裸冷启动 Step 1 非缓存输入高达 `12,987` tokens（T3.1 `T-01` 总 `42,416` / 非缓存输入 `29,454` / 有效 `30,692`），叠加冗长通用写单提示词。
+- **三方向实测对比**：
+  1. **选定 — 专用只读瘦身 Agent + 精简 `live_read` 提示词**（零架构变更，保持严格双层与单工单隔离）：Step 1 输入 `12,987 → 5,557`（**-57.2%**），总 Token `43,218 → 19,332`（**-55.3%**），有效 Token `19,987 → 12,240`（**-38.8%**）；保留 `search_web` 仅增 Step 1 `+76` tokens。
+  2. **放弃 — 复用暖只读 Worker 会话池**：同瘦身会话第 2 轮非缓存输入仅多省 `~3.7k`（`10,692 → 7,022`），但总 Token 反增（`18,380 → 21,708`）、耗时反增（`7.7s → 11.2s`），且破坏单工单隔离、per-ticket Bearer Token 绑定与只读并发。
+  3. **放弃 — Router 直读工作区文件**：违反原设计稿 §2.1 / §7.1 与路线 §8（`ResidentRouter` 禁止持有文件/执行工具，避免阻塞前台）。
+- **修复**：
+  1. [agy-cli-helpers.ts](../../src/adapters/agy-cli-helpers.ts)（`336` 行）：新增 `AGY_READONLY_WORKER_AGENT_NAME`、`SLIM_WORKER_AGENT_UNSUPPORTED_PATTERN`、`ensureIsolatedAgyReadOnlyWorkerAgent`（幂等落盘 `0o600` `agent.md`，`tools: [read_file, run_command, search_web]`、`mainAgent: true`）与 `resolveAgyWorkerSpawnArgs`（仅对 `live_read` 且 `allowSubagents !== true` 追加 `--include-default-customizations=false --agent super-agent-readonly-worker`）；精简 `buildAgyCliWorkerPrompt` 的 `live_read` 分支并完整保留安全护栏与 `无需先读 schema` / `已按用户要求显式授权子代理` 锚点。`WORKER_TOOLS` 保持 4 工具契约不变。
+  2. [agy-cli.ts](../../src/adapters/agy-cli.ts)（`918` 行，低于 `937` 上限）：`spawnManagedChild` 统一走 `resolveAgyWorkerSpawnArgs`，`resumeSession` 透传 `allowSubagents`，遇旧版 `unknown flag` / `unknown agent` 自动降级并记住降级状态。
+- **验证与实测改善（同组 4 条提示词，隔离目录与端口，`officialDbUntouched: true`，`testExitCode: 0`）**：
+  - `T-01`（`gemini-helium-high`）总 Token：`42,416` → `28,588` → **`13,234`**（较 T3.1 **-68.80%**，较 T3.3.2 **-53.71%**）；
+  - `T-01` 非缓存输入：`29,454` → `16,139` → **`8,238`**（较 T3.1 **-72.03%**，已远低于原生单会话第 1 轮 `25,066`）；
+  - `T-01` 有效非缓存 Token：`30,692` → `17,502` → **`9,418`**（较 T3.1 **-69.31%**，缓存 `31.66%`）；
+  - Arm B 总计：总 Token `297,037` → `178,516` → **`161,723`**（较 T3.1 **-45.55%**、较 Arm A `412,303` **-60.78%**），有效 Token `114,084` → `87,418` → **`85,361`**（较 T3.1 **-25.18%**），端到端耗时 `126.0s` → `84.2s` → **`80.1s`**（较 Arm A `157.9s` **-49.28%**），前台等待 **`21.2s`**（较 Arm A **-86.57%**）；
+  - 新增 [readonly-worker-coldstart.test.ts](../../verification/readonly-worker-coldstart.test.ts)（注册于 [e2e.ts](../../verification/e2e.ts)，先红 1/4 后绿 4/4），定向回归 18/18、`npm run check` 与棘轮校验全过，全量 `npm run verify:isolated` **500/500 PASS**，`--scenario 03` 与 `--scenario 04 --live-hosts` 均 PASS（`ptyErrors: 0`）。
 
 ### T3.3.2 Router 自身开销占 Arm B 总 Token 42.75%
 
@@ -86,7 +98,7 @@ Status: done
 
 Status: todo
 
-- **实测依据**：T3.1 中 `p4-followup` 到达时 `T-02` 正在执行，系统发起中断并待静默后按新要求续跑；`T-02` 缓存命中率 `64.46%`（原生 `86.04%`），单任务耗时 `106.2s`（原生 `p2 + p4` 合计 `113.0s`，并行优势主要来自 `T-01`）。
+- **实测依据**：T3.1 中 `p4-followup` 到达时 `T-02` 正在执行，系统发起中断并待静默后按新要求续跑；`T-02` 缓存命中率 `64.46%`（原生 `86.04%`），单任务耗时 `106.2s`（原生 `p2 + p4` 合计 `113.0s`，并行优势主要来自 `T-01`）。T3.3.1 隔离重测进一步捕获到 `T-02`（`gemini-4-neon-high`）在中断续跑后 `Step 11` 缓存归零（`cached: 0`，单步非缓存输入 `18,888`，整单缓存命中率 `57.51%`）。
 - **待评估方向**：评估同轮安全边界热追加（不打断正在进行的文件写入与测试验证）是否可行且不破坏 `requirements_version` 验收不变量。
 
 ### T3.3.4 观测缺口：保留 `thinking_tokens` 并补齐按工作区切片的 Router Token

@@ -1,8 +1,10 @@
 /** @author Pjh */
 import type { ChildProcess } from 'node:child_process'
-import { isAbsolute } from 'node:path'
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import {
   isNoWorkspace,
+  type AccessMode,
   type AttentionKind,
   type LaunchContext,
   type ModelEvidenceSource,
@@ -198,6 +200,59 @@ export function buildAgyCliResumeCommand(hostSessionId: string): string {
   return `agy --conversation ${hostSessionId}`
 }
 
+export const AGY_READONLY_WORKER_AGENT_NAME = 'super-agent-readonly-worker'
+export const SLIM_WORKER_AGENT_UNSUPPORTED_PATTERN = /(?:unknown flag|flag provided but not defined|unknown agent|failed to resolve agent)/i
+
+const AGY_READONLY_WORKER_AGENT_CONTENT = `---
+name: ${AGY_READONLY_WORKER_AGENT_NAME}
+description: Super Agent lightweight read-only Worker
+tools:
+  - read_file
+  - run_command
+  - search_web
+mainAgent: true
+---
+
+你是 Super Agent 后台只读 Worker。仅执行只读检查并通过已挂载的 super-agent-worker MCP 工具（sa_worker_report / sa_worker_attention / sa_worker_progress，无需先读 schema）提交结果，严禁修改任何文件。
+`
+
+export function ensureIsolatedAgyReadOnlyWorkerAgent(isolatedGeminiDir: string): string {
+  const agentDir = join(isolatedGeminiDir, 'config', 'agents', AGY_READONLY_WORKER_AGENT_NAME)
+  const agentFile = join(agentDir, 'agent.md')
+  mkdirSync(agentDir, { recursive: true, mode: 0o700 })
+  chmodSync(agentDir, 0o700)
+  let needsWrite = true
+  try {
+    needsWrite = readFileSync(agentFile, 'utf8') !== AGY_READONLY_WORKER_AGENT_CONTENT
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (needsWrite) {
+    writeFileSync(agentFile, AGY_READONLY_WORKER_AGENT_CONTENT, { mode: 0o600 })
+    chmodSync(agentFile, 0o600)
+  }
+  return AGY_READONLY_WORKER_AGENT_NAME
+}
+
+export function resolveAgyWorkerSpawnArgs(params: {
+  readonly usesDefaultBaseArgs: boolean
+  readonly baseArgs: readonly string[]
+  readonly isolatedGeminiDir: string
+  readonly accessMode: AccessMode
+  readonly allowSubagents?: boolean
+  readonly disableSlimReadOnlyAgentFlags?: boolean
+}): { readonly args: string[]; readonly usedSlimReadOnlyAgent: boolean } {
+  if (!params.usesDefaultBaseArgs) {
+    return { args: [...params.baseArgs], usedSlimReadOnlyAgent: false }
+  }
+  const args = ['acp', '--stdio', '--dangerously-skip-permissions', '--gemini-dir', params.isolatedGeminiDir, '--app-data-dir', 'antigravity-cli']
+  if (params.accessMode === 'live_read' && params.allowSubagents !== true && params.disableSlimReadOnlyAgentFlags !== true) {
+    args.push('--include-default-customizations=false', '--agent', ensureIsolatedAgyReadOnlyWorkerAgent(params.isolatedGeminiDir))
+    return { args, usedSlimReadOnlyAgent: true }
+  }
+  return { args, usedSlimReadOnlyAgent: false }
+}
+
 export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly useSeatbelt?: boolean }): string {
   const noWs = isNoWorkspace(ctx.workspaceDir)
   const seatbeltActive = options?.useSeatbelt === true
@@ -209,19 +264,41 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly
         `accessMode: ${ctx.accessMode}`,
       ].join('\n')
 
-  const modeRules = ctx.accessMode === 'live_read'
-    ? [
-        noWs
-          ? '- 当前为无目录只读模式（sa:no-workspace，accessMode=live_read），禁止修改任何本地文件，完成后调用 sa_worker_report 提交结果。'
-          : seatbeltActive
-            ? '- 当前为只读模式（accessMode=live_read），工作区写入与凭据访问已由 OS 内核沙箱强制隔离；当前在授权范围内以 Turbo 全自动权限自由运行只读检查命令，仅在需求歧义或需人工决策时调用 sa_worker_attention，完成后调用 sa_worker_report 提交完整结果。'
-            : '- 当前为只读模式（accessMode=live_read），受工作区隔离与凭据护栏约束；当前在授权范围内以 Turbo 全自动权限自由运行只读检查命令，仅在需求歧义或需人工决策时调用 sa_worker_attention，完成后调用 sa_worker_report 提交完整结果。',
-      ]
-    : [
-        seatbeltActive
-          ? '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。'
-          : '- 当前为写模式（accessMode=write），受独立 worktree 工作区隔离与凭据护栏约束；当前在授权目录内以 Turbo 全自动权限执行（优先使用内置读写/搜索工具与 && 串联的简单命令；若触发权限询问，含管道/重定向/子命令替换的命令会被兜底策略拒绝）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。',
-      ]
+  if (ctx.accessMode === 'live_read') {
+    const readRule = noWs
+      ? '- 无目录只读（sa:no-workspace，live_read）：禁止修改任何本地文件。'
+      : seatbeltActive
+        ? '- 只读模式（live_read，OS 内核沙箱隔离）：Turbo 全自动权限自由运行只读检查命令。'
+        : '- 只读模式（live_read）：Turbo 全自动权限自由运行只读检查命令，严禁修改任何文件。'
+    const subagentRule = ctx.allowSubagents === true
+      ? '- 本工单已按用户要求显式授权子代理（allowSubagents=true）：可按需调 invoke_subagent / define_subagent / manage_subagents，须待其结束清理后再回报。'
+      : '- 禁止调用 invoke_subagent / define_subagent / run_workflow / swarm，须在当前会话直接完成。'
+    return [
+      '[Super Agent Worker Assignment]',
+      `ticketId: ${ctx.ticketId}`,
+      `assignmentId: ${ctx.assignmentId}`,
+      `generation: ${ctx.generation}`,
+      `requirementsVersion: ${ctx.requirementsVersion ?? 1}`,
+      `role: ${ctx.role}`,
+      '',
+      '[执行纪律]',
+      readRule,
+      subagentRule,
+      `- 完成后直接调 ${ctx.workerMcpUrl} 的 MCP 工具（无需先读 schema）：sa_worker_report({ summary, accepted, requirementsVersion, evidence? })（summary 面向用户，勿含 T-xx/assignmentId/物理路径）；长任务调 sa_worker_progress，需决策调 sa_worker_attention；禁调 Router 控制工具。`,
+      '',
+      '[工作区边界]',
+      workspaceSection,
+      '',
+      '[工单指令]',
+      ctx.instructions,
+    ].join('\n')
+  }
+
+  const modeRules = [
+    seatbeltActive
+      ? '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。'
+      : '- 当前为写模式（accessMode=write），受独立 worktree 工作区隔离与凭据护栏约束；当前在授权目录内以 Turbo 全自动权限执行（优先使用内置读写/搜索工具与 && 串联的简单命令；若触发权限询问，含管道/重定向/子命令替换的命令会被兜底策略拒绝）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。',
+  ]
 
   return [
     '[Super Agent Worker Assignment]',

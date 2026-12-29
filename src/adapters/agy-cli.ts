@@ -75,7 +75,9 @@ import {
   firstNonEmptyString,
   isColdBootModelCatalogError,
   isRateLimitSignal,
+  resolveAgyWorkerSpawnArgs,
   sleep,
+  SLIM_WORKER_AGENT_UNSUPPORTED_PATTERN,
   stripInheritedHostEnv,
   validateRelativeDirFlags,
   withStatus429,
@@ -129,6 +131,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private onAsyncError?: (info: AgyCliAsyncError) => void
   private onAsyncEvent?: (event: WorkerAsyncEvent) => void
   private readonly promptTimeoutMs: number
+  private disableSlimReadOnlyAgentFlags = false
   private closed = false
 
   constructor(private readonly options: AgyCliAdapterOptions) {
@@ -262,12 +265,6 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     params: Record<string, unknown>,
   ): Promise<void> {
     return handleAgyPermissionRequest(this.protocolCtx(), session, rpcId, params)
-  }
-
-  private resolveSpawnArgs(overrideGeminiDir?: string | null): string[] {
-    if (!this.usesDefaultBaseArgs) return [...this.baseArgs]
-    const isolatedGeminiDir = overrideGeminiDir || ensureIsolatedAgyGeminiDir(this.options.paths.homeDir)
-    return ['acp', '--stdio', '--dangerously-skip-permissions', '--gemini-dir', isolatedGeminiDir, '--app-data-dir', 'antigravity-cli']
   }
 
   private resolveBrainDirCandidates(assignmentId?: string | null, generation?: number | null): string[] {
@@ -431,17 +428,12 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.closed) throw new Error('AgyCliAdapter 已关闭')
-      const { child, workerGeminiDir, seatbeltProfile } = this.spawnManagedChild({
-        assignmentId: ctx.assignmentId,
-        generation: ctx.generation,
-        accessMode: ctx.accessMode,
-        workspaceDir: effectiveCwd,
-        repoCommonDir: noWorkspace ? undefined : ctx.repoCommonDir,
-        workerTokenPath: ctx.workerTokenPath,
-        model: roleModel.model,
+      const { child, workerGeminiDir, seatbeltProfile, usedSlimReadOnlyAgent } = this.spawnManagedChild({
+        assignmentId: ctx.assignmentId, generation: ctx.generation, accessMode: ctx.accessMode,
+        workspaceDir: effectiveCwd, repoCommonDir: noWorkspace ? undefined : ctx.repoCommonDir,
+        workerTokenPath: ctx.workerTokenPath, model: roleModel.model,
         resolvedOrchestrator: roleModel.resolvedOrchestrator ?? null,
-        env,
-        noWorkspace,
+        allowSubagents: ctx.allowSubagents === true, env, noWorkspace,
       })
 
       let resolveExit!: () => void
@@ -628,8 +620,11 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       } catch (error) {
         this.sessions.delete(ctx.assignmentId)
         try { child.stdin?.end() } catch {}
-        if (session.pgid && session.pgid > 0) {
-          try { process.kill(-session.pgid, 'SIGKILL') } catch {}
+        if (session.pgid && session.pgid > 0) try { process.kill(-session.pgid, 'SIGKILL') } catch {}
+        const combinedErr = `${error instanceof Error ? error.message : String(error)} ${session.stderrTail}`
+        if (usedSlimReadOnlyAgent && !this.disableSlimReadOnlyAgentFlags && attempt < maxAttempts && !this.closed && SLIM_WORKER_AGENT_UNSUPPORTED_PATTERN.test(combinedErr)) {
+          this.disableSlimReadOnlyAgentFlags = true
+          continue
         }
         throw error
       }
@@ -810,53 +805,45 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   }
 
   private spawnManagedChild(p: {
-    readonly assignmentId: string
-    readonly generation: number
-    readonly accessMode: AccessMode
-    readonly workspaceDir: string
-    readonly repoCommonDir?: string
-    readonly workerTokenPath: string
-    readonly model?: string | null
-    readonly resolvedOrchestrator: ResolvedOrchestratorSnapshot | null
-    readonly env: NodeJS.ProcessEnv
-    readonly noWorkspace: boolean
-  }): { child: ChildProcess; workerGeminiDir: string | null; seatbeltProfile: SeatbeltProfile | null } {
+    readonly assignmentId: string; readonly generation: number; readonly accessMode: AccessMode
+    readonly workspaceDir: string; readonly repoCommonDir?: string; readonly workerTokenPath: string
+    readonly model?: string | null; readonly resolvedOrchestrator: ResolvedOrchestratorSnapshot | null
+    readonly allowSubagents?: boolean; readonly env: NodeJS.ProcessEnv; readonly noWorkspace: boolean
+  }): { child: ChildProcess; workerGeminiDir: string | null; seatbeltProfile: SeatbeltProfile | null; usedSlimReadOnlyAgent: boolean } {
     const safeId = p.assignmentId.replace(/[^A-Za-z0-9._-]/g, '_')
     const assignmentTmpDir = join(this.options.paths.homeDir, 'tmp', `${safeId}-g${p.generation}`)
     mkdirSync(assignmentTmpDir, { recursive: true, mode: 0o700 })
-    p.env.TMPDIR = assignmentTmpDir
-    p.env.TMP = assignmentTmpDir
-    p.env.TEMP = assignmentTmpDir
+    p.env.TMPDIR = assignmentTmpDir; p.env.TMP = assignmentTmpDir; p.env.TEMP = assignmentTmpDir
     const workerGeminiDir = this.usesDefaultBaseArgs && isAgyOrchestratorModel(p.model)
       ? ensureIsolatedAgyWorkerGeminiDir(this.options.paths.homeDir, p.assignmentId, p.generation, p.resolvedOrchestrator)
       : null
-    const spawnArgs = this.resolveSpawnArgs(workerGeminiDir)
     const effectiveGeminiDir = workerGeminiDir || (this.usesDefaultBaseArgs ? ensureIsolatedAgyGeminiDir(this.options.paths.homeDir) : null)
+    const { args: spawnArgs, usedSlimReadOnlyAgent } = resolveAgyWorkerSpawnArgs({
+      usesDefaultBaseArgs: this.usesDefaultBaseArgs, baseArgs: this.baseArgs,
+      isolatedGeminiDir: effectiveGeminiDir ?? '', accessMode: p.accessMode,
+      allowSubagents: p.allowSubagents, disableSlimReadOnlyAgentFlags: this.disableSlimReadOnlyAgentFlags,
+    })
     if (this.usesDefaultBaseArgs && this.useSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
       p.env.ARCHIFY_CHROME_NO_SANDBOX = '1'
       const extraWritableDirs = effectiveGeminiDir
         ? [effectiveGeminiDir, resolveWorkerBrainTarget(effectiveGeminiDir, this.options.paths.homeDir), assignmentTmpDir]
         : [assignmentTmpDir]
       const seatbeltProfile = buildSeatbeltProfile({
-        accessMode: p.accessMode,
-        workspaceDir: p.workspaceDir,
+        accessMode: p.accessMode, workspaceDir: p.workspaceDir,
         repoCommonDir: p.noWorkspace ? undefined : p.repoCommonDir,
-        superAgentHome: this.options.paths.homeDir,
-        workerTokenPath: p.workerTokenPath,
-        extraWritableDirs,
+        superAgentHome: this.options.paths.homeDir, workerTokenPath: p.workerTokenPath, extraWritableDirs,
       })
       return {
         child: spawnWithSeatbelt({ profile: seatbeltProfile, command: this.agyBin, args: spawnArgs, cwd: p.workspaceDir, env: p.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true }),
-        workerGeminiDir,
-        seatbeltProfile,
+        workerGeminiDir, seatbeltProfile, usedSlimReadOnlyAgent,
       }
     }
-    return { child: spawn(this.agyBin, spawnArgs, { cwd: p.workspaceDir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: p.env }), workerGeminiDir, seatbeltProfile: null }
+    return { child: spawn(this.agyBin, spawnArgs, { cwd: p.workspaceDir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: p.env }), workerGeminiDir, seatbeltProfile: null, usedSlimReadOnlyAgent }
   }
 
   async resumeSession(
     handle: WorkerHandle,
-    context?: Partial<Pick<LaunchContext, 'ticketId' | 'workspaceDir' | 'repoCommonDir' | 'accessMode' | 'workerMcpUrl' | 'workerTokenPath' | 'role' | 'launchAttemptId'>>,
+    context?: Partial<Pick<LaunchContext, 'ticketId' | 'workspaceDir' | 'repoCommonDir' | 'accessMode' | 'workerMcpUrl' | 'workerTokenPath' | 'role' | 'launchAttemptId' | 'allowSubagents'>>,
     roleModel?: RoleModel,
   ): Promise<{ readonly resumed: boolean; readonly reason?: string }> {
     const existing = this.sessions.get(handle.assignmentId)
@@ -877,16 +864,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     env.SA_GENERATION = String(handle.generation)
     env.SA_WORKER_HOST = '1'
     const { child, workerGeminiDir, seatbeltProfile } = this.spawnManagedChild({
-      assignmentId: handle.assignmentId,
-      generation: handle.generation,
-      accessMode,
-      workspaceDir: effCwd,
-      repoCommonDir: noWs ? undefined : repoCommonDir,
-      workerTokenPath: context?.workerTokenPath ?? '',
-      model: roleModel?.model ?? handle.requestedModel ?? null,
-      resolvedOrchestrator: effOrch,
-      env,
-      noWorkspace: noWs,
+      assignmentId: handle.assignmentId, generation: handle.generation, accessMode,
+      workspaceDir: effCwd, repoCommonDir: noWs ? undefined : repoCommonDir,
+      workerTokenPath: context?.workerTokenPath ?? '', model: roleModel?.model ?? handle.requestedModel ?? null,
+      resolvedOrchestrator: effOrch, allowSubagents: context?.allowSubagents === true, env, noWorkspace: noWs,
     })
     let resolveExit!: () => void
     const exitPromise = new Promise<void>(resolve => { resolveExit = resolve })
