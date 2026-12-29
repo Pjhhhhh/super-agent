@@ -146,10 +146,16 @@ export function extractLatestReportDraftFromTranscript(
             ...(reqVer !== undefined ? { requirementsVersion: reqVer } : {}),
           }
         }
+        const rowType = typeof row.type === 'string' ? row.type.trim().toUpperCase() : ''
+        const rowRole = typeof row.role === 'string' ? row.role.trim().toLowerCase() : ''
         const content = typeof row.content === 'string' ? row.content : ''
+        const isUserPromptRow = rowType === 'USER_INPUT'
+          || rowRole === 'user'
+          || content.trimStart().startsWith('<USER_REQUEST>')
+          || content.includes('[Super Agent Worker Assignment]')
         const statusUpper = typeof row.status === 'string' ? row.status.toUpperCase() : ''
         const hasErrorFlag = statusUpper === 'ERROR' || statusUpper === 'FAILED' || Boolean(row.error)
-        if (content && content.includes('sa_worker_report') && (hasErrorFlag || /denied|rejected|禁止/i.test(content))) {
+        if (!isUserPromptRow && content && content.includes('sa_worker_report') && (hasErrorFlag || /denied|rejected|禁止/i.test(content))) {
           lastDenied = content.slice(0, 400)
         }
       }
