@@ -6,22 +6,22 @@
 
 ## T2.1 Agent 预跑 10 步
 
-Status: todo
+Status: done
 
-在隔离实例中（方法见[本机可靠性验收指南](../LOCAL-ACCEPTANCE.md)和 `.agents/skills/verify-super-agent/SKILL.md`），用真实 AGY App 逐步执行 10 步。每一步在下表中记录：
+在隔离实例中（方法见[本机可靠性验收指南](../LOCAL-ACCEPTANCE.md)和 `.agents/skills/verify-super-agent/SKILL.md`），用真实 AGY App 入口（`bin/auto-route-hook.mjs --host agy --event PreInvocation`，`appDataDir=antigravity`）、真实 `ResidentRouter`（`agy acp`）与真实 `agy-cli` Worker（默认 15 个 B/C 类 `features.*` 全为 `false`，隔离端口 `54791`，生产 `state.sqlite` 核验未变动：`mtimeMs=1798493307491.894`, `size=1515520`）逐步执行 10 步（基线提交 `6fe4c4d`，测试仓初始提交 `85a4dae`）。每一步记录如下：
 
 | 步骤 | 结果（通过 / 失败 / 受限） | 证据（工单状态、窗口截图或回执原文、提交号） | 失败现象 |
 |---|---|---|---|
-| 1 交办 A | | | |
-| 2 交办 B | | | |
-| 3 照常聊天 | | | |
-| 4 定向追加 | | | |
-| 5 查进度 | | | |
-| 6 回答提问 | | | |
-| 7 暂停 | | | |
-| 8 重启 | | | |
-| 9 恢复 | | | |
-| 10 收结果 | | | |
+| 1 交办 A | 通过 | 耗时 6552ms，`terminationBehavior=terminate`；回执：「已在后台安排任务：「统计 orders.csv 各颜色数量」（只读，启动中）。完成后会汇总结果。」；创建 `T-01`（`live_read`, `status=running`, `gen=1`） | — |
+| 2 交办 B | 通过 | 耗时 4942ms，`terminationBehavior=terminate`；回执：「已在后台安排任务：「编写 orders.csv 颜色统计脚本 summarize.mjs 及测试」（独立 worktree，启动中）。已注明动笔写代码前会先向你确认输出格式（JSON 还是纯文本），收到确认后再继续编写。」；创建 `T-02`（`write`, `isolate_worktree=1`, `T-02-g1`）；与 `T-01` 真实并发重叠 `434ms` | — |
+| 3 照常聊天 | 通过 | 耗时 2353ms，工单数 `2 -> 2`（未新建）；回执先自动补收 `T-01` 完工结果（`red: 3` / `blue: 2` / `green: 1`），再直接回答「CSV 是 Comma-Separated Values（逗号分隔值）的缩写…」 | — |
+| 4 定向追加 | 失败 | 耗时 13611ms，工单数 `2 -> 2`，`T-01` 未受影响（仍 `completed`, `reqVer=1`）；同步 Hook 返回待决提问卡片 + 「已受理并交由 Router 后台处理」；Router 异步回执 `router-async:trg-40bf236d4de69e0378a79c8f` 说明「服务端要求先答复该待决确认，才能继续追加要求；请回复你的选择，我会一并把“汇总结果里加上 `total` 字段”转达给该任务。」 | 发话时 `T-02` 已在步骤 3 期间进入 `waiting`（`00:44:31.306Z`），追加未直接落入 `T-02`（`requirements_version` 仍 `1 -> 1`，未在 `sa_engine_effect` 生成 `worker_input`）；且同步回执仍称「已受理」未提示被待决确认阻塞。后续步骤 6 中 Router 将追加要求拼接进 `response_json.reply` 转达给 `T-02` |
+| 5 查进度 | 通过 | 耗时 5402ms，工单数 `2 -> 2`；回执准确列出两项状态：「1. 「统计 orders.csv 各颜色数量」：已完成（共 6 条记录：`red: 3`、`blue: 2`、`green: 1`）。2. 「编写 orders.csv 颜色统计脚本 summarize.mjs 及测试」：等待中（挂起等待你确认输出格式：JSON 还是 纯文本；确认后我会一并把“加上 `total` 字段”转达给它）。」 | — |
+| 6 回答提问 | 通过 | 真实 Worker B 经 `sa_worker_attention` 发起 `question`（`6342cc91-875c-4aeb-a54a-df2552f09869`，选项 `["JSON","纯文本"]`）；发话「输出 JSON」耗时 10286ms，待决事项 `pending -> resolved`（`response_json={"reply":"输出 JSON；同时请在汇总结果里加上 total 字段"}`），`T-02` `waiting -> running`，`T-01` 未受影响 | — |
+| 7 暂停 | 通过 | 发话「暂停汇总脚本那个任务」耗时 4293ms；回执：「已对任务「编写 orders.csv 颜色统计脚本 summarize.mjs 及测试」发起暂停请求，正在等待当前执行轮中断并安全停机。」；`T-02` `running -> paused`，句柄 `f2408a0c914f0ec6853b64847f771c60` 变为 `stopped`（`pgid=23578`, `pgidAlive=false`），`T-01` 未受影响 | — |
+| 8 重启 | 通过 | `SIGTERM` 停止隔离 daemon PID `22059`（已确认退出），同端口 `54791` 重启为 PID `25571` 并静置 4s；工单数仍为 2，`T-01` 仍 `completed`（句柄/代次仍 1），`T-02` 仍 `paused`（句柄/代次仍 1），`sa_outbox` 既有 3 条 `sent` 记录无新增无重发 | — |
+| 9 恢复 | 通过 | 发话「恢复汇总脚本那个任务」耗时 6980ms；回执：「已恢复任务「编写 orders.csv 颜色统计脚本 summarize.mjs 及测试」，当前状态为启动中（`launching`），已重新调度后台执行。」；`T-02` `paused -> running`，`gen=2` 新句柄 `6f9881882232d322b5f0025c37977ac1` 的 `workspace_dir` 与暂停前完全一致（`.../home/worktrees/bc1ba282/T-02-g1`） | — |
+| 10 收结果 | 失败 | 原窗收件链路达“基础可用”（发话后 `**[后台回执]**` 自动补收、`sa_outbox` `pending` `1 -> 0`，并如实标注 `T-02` 尚未合并交付；隔离环境无 GUI 语言服务器，空闲主动推送待 T2.3 实测）。隔离 worktree 中存在提交 `7e2e1d2 feat: add orders.csv color summarize script and tests`（含 `summarize.mjs` 与 `summarize.test.mjs`） | 1）`T-02` gen=2 结束为 `needs_reconcile`（Watchdog 判定 Worker 静默退出但未汇报结果，虽已留存未验收报告草稿），代码未合入主仓库（主仓仍停在 `85a4dae`），无法完成最终脚本与测试实测；2）`src/adapters/agy-report-draft.ts` 误把 Worker 初始 `<USER_REQUEST>` 提示词（含 `sa_worker_report` 与 `禁止`）抓取为 `deniedReason` 写入 `wait_reason`；3）用户回执脱敏逻辑把 `T-02` 挖空成损坏文本 `ticketId: ` 与 `sa_read report-draft:` |
 
 不得使用替身或手工改数据库来代替真实入口；额度不足或宿主不支持时记为“受限”，不推断为通过。
 
@@ -42,4 +42,4 @@ Status: todo（依赖 T2.2）
 
 ## 遗留
 
-（发现但不属于本层的问题记在这里，一行一条。）
+- （T2.1 预跑发现）隔离环境未挂载宿主 `Antigravity.app` 语言服务器，空闲原窗主动推送（“完整可用”）留待 T2.3 真机验收确认。
