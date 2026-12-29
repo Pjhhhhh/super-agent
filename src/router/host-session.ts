@@ -178,11 +178,11 @@ export async function executeWithRouterHostSession(
     ctx.persistState()
   }
   const previousClientSessionId = slot.lastClientSessionId
-  const includeTurnDigest = !slot.driver.isLive() || slot.sessionTurnCount === 0
+  const isFirstSessionTurn = !slot.driver.isLive() || slot.sessionTurnCount === 0
   const continuityLines = buildRouterContinuityLines({
     domain: ctx.domain,
     envelope: input.envelope,
-    includeTurnDigest,
+    includeTurnDigest: isFirstSessionTurn,
   })
   const prompt = buildResidentRouterPrompt({
     envelope: input.envelope,
@@ -191,6 +191,8 @@ export async function executeWithRouterHostSession(
     routerHost: slot.host,
     previousClientSessionId,
     continuityLines,
+    includeStaticInstructions: isFirstSessionTurn,
+    features: ctx.domain.getSettings().features,
   })
   if (input.envelope.kind === 'window') {
     slot.lastClientSessionId = input.envelope.clientSessionId

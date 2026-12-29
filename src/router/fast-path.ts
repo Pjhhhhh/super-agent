@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type { ChannelContext, ControlAction } from '../contracts.ts'
 import { isFeatureEnabled } from '../features.ts'
 import { IndependentWatchdog } from '../independent-watchdog.ts'
-import { resolveFastControlTarget } from '../receipt-format.ts'
+import { resolveFastControlTarget, stripMachineAttentionPrefix } from '../receipt-format.ts'
 import {
   hasQuestionOrQuoteFraming,
   isQuestionLikeOrAmbiguousForAttention,
@@ -37,6 +37,68 @@ export function checkHolderAndRevision(
   if ((revision > 0 || expectedRevision !== undefined) && expectedRevision !== revision) {
     throw new Error('前台版本已变化，请核对当前持有者')
   }
+}
+
+const STATUS_QUERY_NEGATIVE_RE = /(?:[,，;；、\n]|["'“”‘’「」『』《》`]|\/|\\|\.[a-z0-9]{1,6}\b|T-\d+|ATT-|顺便|同时|并且|然后|如果|要是|另外|还有|加上|修改|删除|暂停|恢复|取消|停止|重试|提交|写|改|日志|报错|原因|为什么|卡住|详情|报告|状态机|转换|解释|说明|怎么实现)/i
+const STATUS_QUERY_POSITIVE_RE = /^(?:(?:当前|现在|目前|帮我|请问|看下|看看|查一下|查看|查询)?(?:这?(?:[一二两三四五六七八九十\d]+|[几])?(?:个|项|条)?(?:后台)?(?:任务|工单)?)?(?:进度怎么样|进展怎么样|进度如何|进展如何|进度|进展|状态怎么样|状态如何|任务状态|工单状态|后台任务|有哪些(?:后台)?任务|有什么(?:后台)?任务|在跑什么|在执行什么|都在做什么)(?:了|吗|呢|呀|吧)?)$/
+
+const STATUS_LABEL_ZH: Readonly<Record<string, string>> = {
+  queued: '排队中',
+  launching: '正在启动',
+  running: '执行中',
+  waiting: '等待确认',
+  pause_requested: '暂停中',
+  paused: '已暂停',
+  needs_reconcile: '待人工核对',
+  completed: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+}
+
+function sanitizeNoTicketId(raw: string): string {
+  return raw.replace(/\bT-\d+\b/gi, '').replace(/\s+/g, ' ').trim()
+}
+
+export function isPureStatusQuery(trimmed: string): boolean {
+  if (!trimmed || trimmed.length > 30) return false
+  if (STATUS_QUERY_NEGATIVE_RE.test(trimmed)) return false
+  const cleaned = trimmed.replace(/[？?。!！\s]+$/g, '').trim()
+  if (!cleaned) return false
+  return STATUS_QUERY_POSITIVE_RE.test(cleaned)
+}
+
+export function formatFastStatusReply(snapshot: ResidentRouterContextSnapshot): string {
+  const lines: string[] = []
+  if (snapshot.activeTickets.length > 0) {
+    lines.push(`当前活跃任务（${snapshot.activeTickets.length} 项）：`)
+    for (const ticket of snapshot.activeTickets) {
+      const label = STATUS_LABEL_ZH[ticket.status] ?? ticket.status
+      const title = sanitizeNoTicketId(ticket.title) || '未命名任务'
+      const reason = ticket.waitReason ? `（${sanitizeNoTicketId(ticket.waitReason).slice(0, 60)}）` : ''
+      lines.push(`- ${title}：${label}${reason}`)
+    }
+  }
+  const blocking = snapshot.pendingAttentions.filter(a => a.deferred !== true)
+  if (blocking.length > 0) {
+    lines.push(`待你答复或审批（${blocking.length} 项）：`)
+    for (const att of blocking) {
+      const title = sanitizeNoTicketId(att.title) || '未命名任务'
+      const prompt = sanitizeNoTicketId(stripMachineAttentionPrefix(att.prompt)).slice(0, 80)
+      lines.push(`- ${title}：${prompt || '等待确认'}`)
+    }
+  }
+  if (snapshot.recentTerminalTickets.length > 0) {
+    lines.push(`近期已结束（${snapshot.recentTerminalTickets.length} 项）：`)
+    for (const ticket of snapshot.recentTerminalTickets) {
+      const label = STATUS_LABEL_ZH[ticket.status] ?? ticket.status
+      const title = sanitizeNoTicketId(ticket.title) || '未命名任务'
+      lines.push(`- ${title}：${label}`)
+    }
+  }
+  if (lines.length === 0) {
+    return '当前窗口没有进行中、待决或近期已结束的后台任务。'
+  }
+  return lines.join('\n')
 }
 
 export async function tryRouterFastPath(
@@ -320,6 +382,13 @@ export async function tryRouterFastPath(
           reply: `答复待决事项失败：${error instanceof Error ? error.message : String(error)}`,
         }
       }
+    }
+  }
+
+  if (isPureStatusQuery(trimmed)) {
+    return {
+      kind: 'status',
+      reply: formatFastStatusReply(snapshot),
     }
   }
 

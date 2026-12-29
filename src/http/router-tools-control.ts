@@ -21,6 +21,8 @@ import {
   parseOptionalModel,
   parseOptionalNonNegativeInt,
   parseTaskInputs,
+  slimDispatchForResidentRouter,
+  slimTicketForResidentRouter,
   type RouterSession,
 } from './protocol.ts'
 import { tryExecuteRouterQueryTool, type RouterToolsContext } from './router-tools-query.ts'
@@ -141,8 +143,11 @@ export async function executeRouterTool(
       const notice = compactTickets.length > 1
         ? `已在后台安排 ${compactTickets.length} 项工作：${goalSummary}，你可以继续交流。`
         : `已在后台安排工作：${goalSummary}，你可以继续交流。`
+      const textPayload = session.residentRouter
+        ? { workspace: effectiveWorkspace, notice, tickets: compactTickets.map(slimTicketForResidentRouter), dispatch: slimDispatchForResidentRouter(dispatch) }
+        : { workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch }
       return {
-        content: [{ type: 'text', text: JSON.stringify({ workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch }) }],
+        content: [{ type: 'text', text: JSON.stringify(textPayload) }],
         structuredContent: { workspace: effectiveWorkspace, notice, tickets: compactTickets, dispatch },
       }
     }
@@ -161,8 +166,11 @@ export async function executeRouterTool(
         const ticket = ctx.domain.get(escalated.ticket.id) ?? escalated.ticket
         ctx.notifyChange('ticket.submitted', { tickets: [ticket], escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch })
         const compactTicket = compactTicketForRouter(ticket)
+        const textPayload = session.residentRouter
+          ? { ticket: slimTicketForResidentRouter(compactTicket), escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch: slimDispatchForResidentRouter(dispatch) }
+          : { ticket: compactTicket, escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch }
         return {
-          content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch }) }],
+          content: [{ type: 'text', text: JSON.stringify(textPayload) }],
           structuredContent: { ticket: compactTicket, escalatedFromTicketId: escalated.escalatedFromTicketId, dispatch },
         }
       }
@@ -177,8 +185,11 @@ export async function executeRouterTool(
       const ticket = ctx.domain.get(followed.id) ?? followed
       ctx.notifyChange('ticket.followed', { ticket, dispatch })
       const compactTicket = compactTicketForRouter(ticket)
+      const textPayload = session.residentRouter
+        ? { ticket: slimTicketForResidentRouter(compactTicket), dispatch: slimDispatchForResidentRouter(dispatch) }
+        : { ticket: compactTicket, dispatch }
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
+        content: [{ type: 'text', text: JSON.stringify(textPayload) }],
         structuredContent: { ticket: compactTicket, dispatch },
       }
     }
@@ -372,8 +383,11 @@ export async function executeRouterTool(
         ...(actorChannel ? { actor: actorChannel } : {}),
       })
       const compactTicket = compactTicketForRouter(ticket)
+      const textPayload = session.residentRouter
+        ? { ticket: slimTicketForResidentRouter(compactTicket), dispatch: slimDispatchForResidentRouter(dispatch) }
+        : { ticket: compactTicket, dispatch }
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
+        content: [{ type: 'text', text: JSON.stringify(textPayload) }],
         structuredContent: { ticket: compactTicket, dispatch },
       }
     }
@@ -408,8 +422,11 @@ export async function executeRouterTool(
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       })
       const compactTicket = compactTicketForRouter(ticket)
+      const textPayload = session.residentRouter
+        ? { ticket: slimTicketForResidentRouter(compactTicket), dispatch: slimDispatchForResidentRouter(dispatch) }
+        : { ticket: compactTicket, dispatch }
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ticket: compactTicket, dispatch }) }],
+        content: [{ type: 'text', text: JSON.stringify(textPayload) }],
         structuredContent: { ticket: compactTicket, dispatch },
       }
     }

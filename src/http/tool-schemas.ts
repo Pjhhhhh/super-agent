@@ -1,5 +1,6 @@
 /** @author Pjh */
 import { decisionMemoryTool } from '../decision-memory.ts'
+import { type FeatureFlags, filterEnabledRouterTools } from '../features.ts'
 
 export const MAX_WAIT_TIMEOUT_MS = 120_000
 
@@ -318,6 +319,112 @@ export const ROUTER_TOOLS = [
     },
   },
 ] as const
+
+const RESIDENT_EXCLUDED_TOOLS = new Set(['sa_policy', 'sa_open_panel'])
+const RESIDENT_STRIPPED_TOP_PROPS = new Set(['surface', 'clientSessionId', 'opId', 'repoCommonDir'])
+const RESIDENT_COMPACT_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  workspace: '默认沿用当前目录；仅嵌套独立 Git 子仓时传',
+  interrupt: 'false 排队等轮末；默认 true 中断',
+  reauthorize: '超原授权时重建新工单',
+  allowSubagents: '仅用户明确要求子代理时传 true',
+  isolateWorktree: 'Git 写单默认隔离；false 仅限非 Git',
+}
+const RESIDENT_DROP_DESCRIPTIONS = new Set([
+  'tasks',
+  'key',
+  'title',
+  'instructions',
+  'mode',
+  'role',
+  'complexity',
+  'dependencies',
+  'model',
+  'provider',
+  'modelLocked',
+  'account',
+  'gitDeliveryMode',
+  'defer',
+  'targetTicketId',
+])
+const RESIDENT_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  sa_status: '查询当前工作区工单与并发池状态',
+}
+
+function slimSchemaProps(
+  rawProps: Record<string, unknown>,
+  excludedKeys: ReadonlySet<string>,
+  features: FeatureFlags,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(rawProps)) {
+    if (excludedKeys.has(key)) continue
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      out[key] = value
+      continue
+    }
+    const prop = { ...(value as Record<string, unknown>) }
+    if (key in RESIDENT_COMPACT_DESCRIPTIONS) {
+      prop.description = RESIDENT_COMPACT_DESCRIPTIONS[key]
+    } else if (RESIDENT_DROP_DESCRIPTIONS.has(key) || (typeof prop.description === 'string' && prop.description.length > 36)) {
+      delete prop.description
+    }
+    if (key === 'tasks' && typeof prop.items === 'object' && prop.items !== null && !Array.isArray(prop.items)) {
+      const items = { ...(prop.items as Record<string, unknown>) }
+      if (typeof items.properties === 'object' && items.properties !== null && !Array.isArray(items.properties)) {
+        const taskExcluded = new Set<string>()
+        if (!features.sourcePolling) taskExcluded.add('threads')
+        if (!features.codexSurface) taskExcluded.add('targetPool')
+        items.properties = slimSchemaProps(items.properties as Record<string, unknown>, taskExcluded, features)
+      }
+      prop.items = items
+    }
+    out[key] = prop
+  }
+  return out
+}
+
+export function buildResidentRouterTools(features: FeatureFlags): Array<{
+  readonly name: string
+  readonly description: string
+  readonly inputSchema: Record<string, unknown>
+}> {
+  const excludedTop = new Set(RESIDENT_STRIPPED_TOP_PROPS)
+  if (!features.sourcePolling) {
+    excludedTop.add('eventRef')
+    excludedTop.add('threads')
+  }
+  if (!features.codexSurface) excludedTop.add('targetPool')
+  if (!features.crossSurfaceTakeover) excludedTop.add('foregroundRevision')
+
+  return filterEnabledRouterTools(ROUTER_TOOLS, features)
+    .filter(tool => !RESIDENT_EXCLUDED_TOOLS.has(tool.name))
+    .map(tool => {
+      const perToolExcluded = tool.name === 'sa_status'
+        ? new Set([...excludedTop, 'all', 'workspace'])
+        : excludedTop
+      const rawSchema = tool.inputSchema as {
+        readonly type?: unknown
+        readonly required?: readonly string[]
+        readonly properties?: Record<string, unknown>
+      }
+      const nextProps = rawSchema.properties
+        ? slimSchemaProps(rawSchema.properties, perToolExcluded, features)
+        : undefined
+      const nextRequired = Array.isArray(rawSchema.required)
+        ? rawSchema.required.filter(k => !perToolExcluded.has(k))
+        : undefined
+      const inputSchema: Record<string, unknown> = {
+        type: rawSchema.type ?? 'object',
+        ...(nextRequired && nextRequired.length > 0 ? { required: nextRequired } : {}),
+        ...(nextProps ? { properties: nextProps } : {}),
+      }
+      return {
+        name: tool.name,
+        description: RESIDENT_TOOL_DESCRIPTIONS[tool.name] ?? tool.description,
+        inputSchema,
+      }
+    })
+}
 
 export const WORKER_TOOLS = [
   {

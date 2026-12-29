@@ -1,5 +1,6 @@
 /** @author Pjh */
 import { spawn, type ChildProcess } from 'node:child_process'
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ExecutionPoolKey, ModelEvidenceSource, RoleModel } from '../contracts.ts'
 import {
@@ -15,7 +16,37 @@ import { readAgyTranscriptModelEvidence, snapshotAgyTranscriptBoundary } from '.
 import { terminateProcessGroup } from './process-group.ts'
 
 export const RESIDENT_ROUTER_TOKEN_HEADER = 'x-super-agent-resident-router-token'
+export const AGY_ROUTER_AGENT_NAME = 'super-agent-router'
 const COLD_BOOT_MODEL_CATALOG_PATTERN = /(?:Unknown model ID|plan model not specified|model catalog unavailable|loadCodeAssist|failed to get model config)/i
+const SLIM_AGENT_UNSUPPORTED_PATTERN = /(?:unknown flag|flag provided but not defined|unknown agent|failed to resolve agent)/i
+
+const AGY_ROUTER_AGENT_CONTENT = `---
+name: ${AGY_ROUTER_AGENT_NAME}
+description: Super Agent lightweight read-only Router
+tools: []
+mainAgent: true
+---
+
+你是 Super Agent 守护进程内的轻量只读协调 Router，仅通过 MCP 协调工具响应用户请求。
+`
+
+export function ensureIsolatedAgyRouterAgent(isolatedGeminiDir: string): string {
+  const agentDir = join(isolatedGeminiDir, 'config', 'agents', AGY_ROUTER_AGENT_NAME)
+  const agentFile = join(agentDir, 'agent.md')
+  mkdirSync(agentDir, { recursive: true, mode: 0o700 })
+  chmodSync(agentDir, 0o700)
+  let needsWrite = true
+  try {
+    needsWrite = readFileSync(agentFile, 'utf8') !== AGY_ROUTER_AGENT_CONTENT
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (needsWrite) {
+    writeFileSync(agentFile, AGY_ROUTER_AGENT_CONTENT, { mode: 0o600 })
+    chmodSync(agentFile, 0o600)
+  }
+  return AGY_ROUTER_AGENT_NAME
+}
 
 export interface RouterHostModelStatus {
   readonly requestedModel: string | null
@@ -169,6 +200,7 @@ export class AgyRouterHostDriver implements RouterHostDriver {
   private observedModelConfig: AgyObservedModelConfig | null = null
   private configEvidenceSource: ModelEvidenceSource | null = null
   private activeCtx: RouterHostTurnContext | null = null
+  private disableSlimAgentFlags = false
 
   constructor(options: AgyRouterHostDriverOptions) {
     this.paths = options.paths
@@ -394,7 +426,11 @@ export class AgyRouterHostDriver implements RouterHostDriver {
       if (this.child) await this.terminate('respawn')
       if (this.isClosed()) throw new Error('ResidentRouter 已关闭')
       const isolatedGeminiDir = ensureIsolatedAgyGeminiDir(this.paths.homeDir)
-      const child = spawn(this.agyBin, ['acp', '--stdio', '--gemini-dir', isolatedGeminiDir, '--app-data-dir', 'antigravity-cli'], {
+      const spawnArgs = ['acp', '--stdio', '--gemini-dir', isolatedGeminiDir, '--app-data-dir', 'antigravity-cli']
+      if (!this.disableSlimAgentFlags) {
+        spawnArgs.push('--include-default-customizations=false', '--agent', ensureIsolatedAgyRouterAgent(isolatedGeminiDir))
+      }
+      const child = spawn(this.agyBin, spawnArgs, {
         cwd: ctx.emptyCwd,
         detached: true,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -430,6 +466,12 @@ export class AgyRouterHostDriver implements RouterHostDriver {
         if (Boolean(ctx.model.model?.trim()) && !status.modelConfirmed) throw new Error(status.warning || `model_unconfirmed: 无法证明实际模型（请求 ${status.requestedModel}）`)
         return sessionId
       } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error)
+        if (!this.disableSlimAgentFlags && attempt < maxAttempts && !this.isClosed() && SLIM_AGENT_UNSUPPORTED_PATTERN.test(errMsg)) {
+          this.disableSlimAgentFlags = true
+          await this.terminate('slim_agent_fallback')
+          continue
+        }
         await this.terminate('session_init_error')
         throw error
       }

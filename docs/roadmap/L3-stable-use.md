@@ -62,10 +62,25 @@ Status: todo
 
 ### T3.3.2 Router 自身开销占 Arm B 总 Token 42.75%
 
-Status: todo
+Status: done
 
 - **实测依据**：T3.1 中 `gemini-helium-low` Router 4 轮累计消耗总 Token `126,980`（平均 `31,745`/轮）、有效 Token `33,161`（平均 `8,290`/轮），占 Arm B 总 Token `42.75%` / 有效 Token `29.07%`。
-- **待评估方向**：审查每轮注入 Router 的系统提示词、工具 Schema 与工作集摘要长度，压缩冗余上下文并扩大确定性零模型 Fast Path 覆盖面。
+- **根因定位（经真实 `agy acp 1.6.5` 探针确认）**：
+  1. 启动 `agy acp` 未指定零内置工具自定义 Agent，裸会话首轮输入高达 `11,678` tokens；
+  2. 常驻会话第 2..35 轮每次重复注入全部 `3,103` 字符静态规则与未启用功能碎片；
+  3. Resident Router `tools/list` 仍暴露已禁调 `sa_policy` / 无 GUI `sa_open_panel`（含 UI `_meta`）与服务端信封覆盖字段（`8,249` 字符），且控制工具 `content[0].text` 返回全量 50 字段工单 JSON；
+  4. 纯进度/状态查询未走零模型 Fast Path。
+- **修复**：
+  1. [agy-router-driver.ts](../../src/adapters/agy-router-driver.ts)（`565` 行）：幂等落盘 `<isolatedGeminiDir>/config/agents/super-agent-router/agent.md`（`tools: []`、`mainAgent: true`）并传 `--include-default-customizations=false --agent super-agent-router`；遇旧版 `unknown flag` / `unknown agent` 自动降级无瘦身参数重试。
+  2. [helpers.ts](../../src/router/helpers.ts)（`377` 行）& [host-session.ts](../../src/router/host-session.ts)（`252` 行）：首轮及轮转/崩溃恢复首轮下发完整静态规则并按关闭开关裁剪 `sa_memory` / `sa_takeover` / `codex-cli` 碎片；同活会话续轮保留防污染前缀与动态信封/紧凑快照，不再重复全量规则。
+  3. [tool-schemas.ts](../../src/http/tool-schemas.ts)（`488` 行）、[router-mcp-transport.ts](../../src/http/router-mcp-transport.ts)（`370` 行）、[protocol.ts](../../src/http/protocol.ts)（`368` 行）、[router-tools-query.ts](../../src/http/router-tools-query.ts)（`372` 行）、[router-tools-control.ts](../../src/http/router-tools-control.ts)（`436` 行）：新增 `buildResidentRouterTools` 仅对常驻 Router 剔除 `sa_policy` / `sa_open_panel`、`_meta`、`annotations` 与冗余字段（外部 MCP 契约不变）；Resident `tools/call` `content[0].text` 统一走 `slimTicketForResidentRouter` + `slimDispatchForResidentRouter`（`structuredContent` 保持完整）。
+  4. [types.ts](../../src/router/types.ts)（`276` 行）& [fast-path.ts](../../src/router/fast-path.ts)（`396` 行）：抽取 `FastPathKind` 并新增 `isPureStatusQuery` / `formatFastStatusReply`（严格多意图/排障反例黑名单，回复零 `T-` 编号）。
+- **验证与实测改善（同组 4 条提示词，隔离目录与端口，`officialDbUntouched: true`）**：
+  - Router 总 Token：`126,980` → **`43,253`**（**-65.94%**），占 Arm B 总量从 `42.75%` 降至 **`24.23%`**；
+  - Router 有效非缓存 Token：`33,161` → **`24,429`**（**-26.33%**），非缓存输入 `31,831` → **`23,192`**（**-27.14%**），占 Arm B 有效总量从 `29.07%` 降至 **`27.95%`**；
+  - 第 5 轮追加纯进度查询「两项任务进度怎么样」：**`77ms`** 零模型 Fast Path 直返且不含 `T-` 编号；
+  - 新增 [router-token-efficiency.test.ts](../../verification/router-token-efficiency.test.ts)（先红 0/4 后绿 4/4），`npm run check`、棘轮与 `repo-invariants` 10/10 全过，全量 `npm run verify:isolated` **496/496 PASS**，`--scenario 03` 与 `--scenario 04 --live-hosts` 均 PASS（`ptyErrors: 0`）。
+  - 备注：Router 单步前缀缩短后缓存命中率由 `74.67%` 变为 `44.80%`（小前缀可能低于隐式缓存最小阈值），后续评估 `T3.3.1` 时一并权衡。
 
 ### T3.3.3 运行中追加触发硬中断导致写单重算与缓存下降
 

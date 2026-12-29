@@ -47,13 +47,15 @@ export interface RouterTurnBinding {
   readonly text: string
 }
 
+export type FastPathKind = 'command' | 'control' | 'explain' | 'thread_direct' | 'attention_reply' | 'status'
+
 export interface PersistedRouterTriggerDoc {
   readonly triggerId: string
   readonly envelopeKey: string
   readonly envelope: TurnEnvelope
   readonly text: string
   readonly status: string
-  readonly fastPathKind?: 'command' | 'control' | 'explain' | 'thread_direct' | 'attention_reply'
+  readonly fastPathKind?: FastPathKind
   readonly reply?: string
   readonly ticketId?: string
   readonly attentionId?: string
@@ -116,7 +118,7 @@ export interface ResidentRouterTurnRequest {
 export interface ResidentRouterTurnResponse {
   readonly status: 'completed' | 'accepted_async'
   readonly route: 'fast_path' | 'resident_router'
-  readonly fastPathKind?: 'command' | 'control' | 'explain' | 'thread_direct' | 'attention_reply'
+  readonly fastPathKind?: FastPathKind
   readonly reply: string
   readonly deliveredOutbox: readonly HeartbeatOutboxItem[]
   readonly ackIds: readonly string[]
@@ -176,7 +178,7 @@ export interface ResidentRouterOptions {
     readonly isWorker: boolean
   }
   readonly onAfterFastPath?: (info: {
-    readonly kind: 'command' | 'control' | 'explain' | 'thread_direct' | 'attention_reply'
+    readonly kind: FastPathKind
     readonly ticketId?: string
   }) => Promise<void> | void
   readonly onTakeover?: (req: {
@@ -267,7 +269,7 @@ export interface LiveRouterHostSlot {
 }
 
 export interface FastPathMatch {
-  readonly kind: 'command' | 'control' | 'explain' | 'thread_direct' | 'attention_reply'
+  readonly kind: FastPathKind
   readonly reply: string
   readonly ticketId?: string
   readonly attentionId?: string
