@@ -2920,10 +2920,8 @@ export class Domain {
     return reconcileUncertainInputsFlow(this.dispatchCtx(), ticketId, adapters)
   }
 
-  dispatchDeliveries(
-    adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
-  ): Promise<DispatchSummary> {
-    return dispatchDeliveriesFlow(this.dispatchCtx(), adapters)
+  dispatchDeliveries(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>, options?: { readonly clearDeferKey?: string }): Promise<DispatchSummary> {
+    return dispatchDeliveriesFlow(this.dispatchCtx(), adapters, options)
   }
 
   dispatchTick(adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>): Promise<DispatchSummary> {

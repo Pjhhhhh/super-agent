@@ -114,20 +114,39 @@ export async function reconcileUncertainInputs(
 export async function dispatchDeliveries(
   ctx: DispatchContext,
   adapters: Partial<Record<WorkerHandle['adapter'], HostWorkerAdapter>>,
+  options?: { readonly clearDeferKey?: string },
 ): Promise<DispatchSummary> {
+  if (options?.clearDeferKey) ctx.deferredInputUntilMs.delete(options.clearDeferKey)
   const delivered: string[] = []
   const stopped: string[] = []
   const errors: { ticketId: string; message: string }[] = []
 
   const effects = ctx.store.listEffects('delivery')
   await Promise.all(effects.map(async effect => {
-    const row = ctx.store.getTicketIndex(effect.ticketId)
-    if (!row || row.status !== 'running' || row.activeAssignmentId !== effect.id || ctx.rateLimit(row) || ctx.isMigrationFrozen(row.id)) return
-    const handle = ctx.store.getWorkerHandle(effect.id)
-    const adapter = handle ? adapters[handle.adapter] : undefined
-    if (!handle || !adapter) return
-    const previous = ctx.delivering.get(handle.assignmentId)
-    if (previous) return previous
+    let curRow = ctx.store.getTicketIndex(effect.ticketId)
+    if (!curRow || curRow.status !== 'running' || curRow.activeAssignmentId !== effect.id || ctx.rateLimit(curRow) || ctx.isMigrationFrozen(curRow.id)) return
+    let curHandle = ctx.store.getWorkerHandle(effect.id)
+    let curAdapter = curHandle ? adapters[curHandle.adapter] : undefined
+    if (!curHandle || !curAdapter) return
+    let curDeferKey = `${curHandle.assignmentId}:${curHandle.generation}`
+    const previous = ctx.delivering.get(curHandle.assignmentId)
+    if (previous) {
+      if (options?.clearDeferKey !== curDeferKey) return previous
+      await previous.catch(() => {})
+      ctx.deferredInputUntilMs.delete(curDeferKey)
+      curRow = ctx.store.getTicketIndex(effect.ticketId)
+      if (!curRow || curRow.status !== 'running' || curRow.activeAssignmentId !== effect.id || ctx.rateLimit(curRow) || ctx.isMigrationFrozen(curRow.id)) return
+      curHandle = ctx.store.getWorkerHandle(effect.id)
+      curAdapter = curHandle ? adapters[curHandle.adapter] : undefined
+      if (!curHandle || !curAdapter) return
+      curDeferKey = `${curHandle.assignmentId}:${curHandle.generation}`
+      const concurrent = ctx.delivering.get(curHandle.assignmentId)
+      if (concurrent) return concurrent
+    }
+    const row = curRow
+    const handle = curHandle
+    const adapter = curAdapter
+    const deferKey = curDeferKey
 
     const run = (async () => {
       if (ctx.getStoredInputDeliveries(row.id).some(d => Boolean(d.inFlightAttemptId))) {
@@ -141,7 +160,6 @@ export async function dispatchDeliveries(
         ctx.store.atomic(() => ctx.store.delivered(handle.assignmentId))
         return
       }
-      const deferKey = `${handle.assignmentId}:${handle.generation}`
       const hasInterrupt = batch.some(item => item.kind === 'follow' && item.interrupt !== false)
       const deferUntil = ctx.deferredInputUntilMs.get(deferKey) ?? 0
       if (!hasInterrupt && deferUntil > Date.now()) return

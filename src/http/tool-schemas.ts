@@ -96,7 +96,7 @@ export const ROUTER_TOOLS = [
         id: { type: 'string' },
         text: { type: 'string' },
         mode: { type: 'string', enum: ['live_read', 'exclusive_exec', 'write', 'read'] },
-        interrupt: { type: 'boolean', description: '为 false 时排队待当前执行轮结束后无损续跑，不发送 session/cancel 中断在途执行；默认 true' },
+        interrupt: { type: 'boolean', description: '后续附加检查或不打断当前轮时传 false（等轮末无损续跑保缓存）；立即纠偏/改方向或早期调整同一产物要求传 true 或省略（默认 true 中断）' },
         reauthorize: { type: 'boolean', description: '超出原 Mandate 授权时为 true，保留原工单并重新 Eval 新建工单' },
         surface: { type: 'string', enum: ['agy-app', 'agy-cli', 'codex-cli'] },
         clientSessionId: { type: 'string' },
@@ -324,7 +324,7 @@ const RESIDENT_EXCLUDED_TOOLS = new Set(['sa_policy', 'sa_open_panel'])
 const RESIDENT_STRIPPED_TOP_PROPS = new Set(['surface', 'clientSessionId', 'opId', 'repoCommonDir'])
 const RESIDENT_COMPACT_DESCRIPTIONS: Readonly<Record<string, string>> = {
   workspace: '默认沿用当前目录；仅嵌套独立 Git 子仓时传',
-  interrupt: 'false 排队等轮末；默认 true 中断',
+  interrupt: '附加检查或不打断传 false 等轮末保缓存；纠偏/早期改需求传 true 中断',
   reauthorize: '超原授权时重建新工单',
   allowSubagents: '仅用户明确要求子代理时传 true',
   isolateWorktree: 'Git 写单默认隔离；false 仅限非 Git',

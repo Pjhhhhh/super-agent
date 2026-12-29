@@ -343,7 +343,7 @@ export function buildResidentRouterPrompt(input: {
         ...(isCodexTarget
           ? [`Codex 直达工具约定：可直接调用 mcp__super_agent_router__sa_submit、mcp__super_agent_router__sa_status、mcp__super_agent_router__sa_read、${includeMemory ? 'mcp__super_agent_router__sa_memory、' : ''}mcp__super_agent_router__sa_follow、mcp__super_agent_router__sa_control、mcp__super_agent_router__sa_resolve_attention，无需先执行 ALL_TOOLS.filter 搜索工具。`]
           : [`核心工具参数速查（可直接调用无需先读 schema）：sa_submit({message, workspace?, tasks:[{title, instructions, mode:"live_read"|"write", complexity?:"simple"|"standard"|"complex", gitDeliveryMode?:"local_only", isolateWorktree?:boolean}]})；sa_follow({id, text, mode?, interrupt?:boolean})；sa_status({id?})；sa_read({ref, offset?, limit?})；${includeMemory ? 'sa_memory({action:"recall"|"record"|"correct", scope?:"project"|"session", topic?, text?, expectedRevision?})；' : ''}sa_control({id, action:"pause"|"resume"|"cancel"})；sa_resolve_attention({attentionId, allow?:boolean, reply?})。`]),
-        '查询工单进度、耗时、状态或结果详情一律调 sa_status 或 sa_read（严禁在用户仅询问进度/状态时误调 sa_follow，否则会升版中断在途执行）；仅当用户明确修改或追加任务要求时调 sa_follow（若仅补充后续附加检查且无需打断当前执行轮传 interrupt: false，需立即纠偏改方向省略 interrupt 或传 interrupt: true）。答复挂起 Attention 调 sa_resolve_attention；暂停/恢复/取消调 sa_control；除非用户明确要求同步等待，否则绝不调 sa_wait。',
+        '查询工单进度、耗时、状态或结果详情一律调 sa_status 或 sa_read（严禁在用户仅询问进度/状态时误调 sa_follow，否则会升版中断在途执行）；仅当用户明确修改或追加任务要求时调 sa_follow（若仅补充后续附加检查、或用户明确要求不打断当前工作待完成后再续跑，传 interrupt: false 以保活前缀缓存；若需立即纠偏改方向或在早期调整同一产物要求以省去重复写测提交，传 interrupt: true 或省略）。答复挂起 Attention 调 sa_resolve_attention；暂停/恢复/取消调 sa_control；除非用户明确要求同步等待，否则绝不调 sa_wait。',
       ]
     : [`${INTERNAL_ROUTER_PROMPT_PREFIX}（续轮，沿用首轮规则与工具约定）。`]
   if (input.envelope.kind === 'window') {

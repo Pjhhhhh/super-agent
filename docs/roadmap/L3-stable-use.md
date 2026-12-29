@@ -96,10 +96,19 @@ Status: done
 
 ### T3.3.3 运行中追加触发硬中断导致写单重算与缓存下降
 
-Status: todo
+Status: done
 
-- **实测依据**：T3.1 中 `p4-followup` 到达时 `T-02` 正在执行，系统发起中断并待静默后按新要求续跑；`T-02` 缓存命中率 `64.46%`（原生 `86.04%`），单任务耗时 `106.2s`（原生 `p2 + p4` 合计 `113.0s`，并行优势主要来自 `T-01`）。T3.3.1 隔离重测进一步捕获到 `T-02`（`gemini-4-neon-high`）在中断续跑后 `Step 11` 缓存归零（`cached: 0`，单步非缓存输入 `18,888`，整单缓存命中率 `57.51%`）。
-- **待评估方向**：评估同轮安全边界热追加（不打断正在进行的文件写入与测试验证）是否可行且不破坏 `requirements_version` 验收不变量。
+- **上游协议约束与受控探针实测（真实 `agy acp 1.6.5` + `gemini-4-neon-high`）**：
+  - AGY ACP 1.6.5 不提供类似 Codex `turn/steer` 的同轮热注入 RPC，仅支持 `session/cancel`（`interrupt: true`）与轮末无损队列（`interrupt: false`）。
+  - 同题受控探针：`mid-stream` `session/cancel` 导致下轮首步缓存归零（`15,437` 非缓存 / `cached: 0`，总 `145,374` / 有效 `51,527` / 缓存 `67.62%` / `69.2s`）；`clean end_turn` 保留前缀缓存（`3,700` 非缓存 / `cached: 15,981`，总 `130,532` / 有效 `37,854` / 缓存 `75.14%` / `71.3s`）。
+- **排查并修复的两处阻断 `interrupt: false` 落地的真实缺陷**：
+  1. [dispatch-tick.ts](../../src/domain/dispatch-tick.ts)（`410` 行）、[domain.ts](../../src/domain.ts)（`2957` 行，低于 `2959` 上限）& [assignment-supervisor.ts](../../src/assignment-supervisor.ts)（`777` 行）：`deferredInputUntilMs` 15 秒退避在 `idle` 事件到来时未清除，且若 `idle` 到达时前一次 `probeQuiescenceOnce` 仍在 `delivering` 中会漏投。新增 `clearDeferKey` 在 `idle` 时清退避并在 `delivering` 结束后立即重读重投。
+  2. [worker-mcp.ts](../../src/http/worker-mcp.ts)（`209` 行）：Turn 1 结束调用 `sa_worker_report(v1)` 被 `requirementsVersion` 门禁记为 `stale` 后缺少让轮指引。仅在 `content[0].text` 补充 `staleReport: true` 与 `nextAction` 指示 Worker 立即结束当前轮且不重试，保持 `structuredContent` 与 `requirementsVersion` 验收不变量不变。
+  3. [helpers.ts](../../src/router/helpers.ts)（`377` 行）& [tool-schemas.ts](../../src/http/tool-schemas.ts)（`488` 行）：基于全链路对照实测收敛路由指引（仅对后续附加检查或明确不打断的追加传 `interrupt: false` 保活缓存；纠偏改方向与早期同产物需求调整保持默认 `interrupt: true`）。
+- **全链路隔离 Arm B 实测对比（`.gemini/tmp/l3-t3-3-3-ab/arm-b-after-t333.json` vs `T3.3.1` `interrupt: true` 基线，`officialDbUntouched: true`、`testExitCode: 0`）**：
+  - 机制与边界缓存全部达标：Turn 1 收到 `staleReport` 后 1 步让轮（`step=21 tools=[]`，零重试），`v2` 在 `idle` 零延迟投递（`step=22`），Turn 2 首步命中 **`91.08%` 缓存**（`21,176` cached / `2,073` non-cached vs T3.3.1 `0` / `18,888`，单步省 `16,815` 非缓存输入）；`T-02` 整单缓存命中率 **`57.51% → 82.96%`**（`+25.45 pct`），Arm B 整体缓存命中率 **`49.63% → 77.03%`**（`+27.40 pct`），工作树两笔原子提交无损合入 `main`。
+  - 权衡结论：对于在任务启动早期（`p2` 后约 10s）就调整同一产物结构的追加，强制 `interrupt: false` 会让 Turn 1 跑完首轮写/测/提交后再在 Turn 2 重复改/测/提交（13 步 vs 6 步），导致 `T-02` 总量（`105,988 → 277,935`）、有效 Token（`48,240 → 55,998`）与端到端耗时（`80.1s → 125.0s`）反增（但仍低于原生 `Arm A` 总 `412,303` / `157.9s`）。故最终策略定稿为**保留无损轮末投递与 `staleReport` 让轮修复，按场景区分 `interrupt: false` 与默认 `interrupt: true`**。
+  - 验证：新增 [non-interrupt-follow-delivery.test.ts](../../verification/non-interrupt-follow-delivery.test.ts)（注册于 [e2e.ts](../../verification/e2e.ts)，先红 0/4 后绿 4/4），`npm run check`、棘轮校验、`repo-invariants` 10/10 全过。
 
 ### T3.3.4 观测缺口：保留 `thinking_tokens` 并补齐按工作区切片的 Router Token
 
