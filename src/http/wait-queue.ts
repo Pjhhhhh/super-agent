@@ -8,6 +8,7 @@ import type {
 import { projectAttentionForView } from '../control-plane-ops.ts'
 import type { Domain } from '../domain.ts'
 import { isAttentionDeferredForChannel } from '../event-attention-gate.ts'
+import { ticketMatchesWorkspaceScope } from '../nested-workspace.ts'
 import { recentOutbox } from './panel-data.ts'
 import {
   compactOutboxForRouter,
@@ -42,7 +43,7 @@ export function evaluateWaitTargets(
   const targets = allTickets.filter(t => {
     if (reg.surface && t.surface !== reg.surface) return false
     if (reg.clientSessionId && t.clientSessionId !== reg.clientSessionId) return false
-    if (reg.workspace && t.workspace !== reg.workspace) return false
+    if (reg.workspace && !ticketMatchesWorkspaceScope(ctx.domain.store, { id: t.id, workspaceDir: t.workspace }, reg.workspace)) return false
     return idSet ? idSet.has(t.id) : (!terminalOrPaused.has(t.status) || Boolean(reg.trackedTicketIds?.has(t.id)))
   })
 

@@ -178,7 +178,7 @@ export async function tryRouterFastPath(
         opId: randomUUID(),
         source: 'local',
         thread: `local:${id}`,
-        workspace: envelope.workspace,
+        workspace: domain.store.getTicketIndex(id)?.workspaceDir ?? envelope.workspace,
         text: followText,
         human: true,
       })

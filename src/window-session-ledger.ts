@@ -18,6 +18,7 @@ import {
 } from './contracts.ts'
 import { parseDeliveryProof, type DeliveryProof } from './delivery-ledger.ts'
 import type { Domain } from './domain.ts'
+import { getTicketChannelWorkspace } from './nested-workspace.ts'
 import type { HeartbeatOutboxItem, OutboxRelay } from './outbox-relay.ts'
 import type { SuperAgentPaths } from './paths.ts'
 import { sanitizeCompactSummary } from './privacy-guard.ts'
@@ -127,15 +128,14 @@ export class WindowSessionLedger {
       || this.residentRouter.isActiveResidentSession(clientSessionId)
   }
 
+  private ticketScope(id: string, workspaceDir: string): string { return getTicketChannelWorkspace(this.domain.store, { id, workspaceDir }) }
   private buildHeldIdsByWorkspace(surface: PoolKey, clientSessionId: string, candidateSet: ReadonlySet<string>): Map<string, Set<string>> {
     const heldIdsByWorkspace = new Map<string, Set<string>>()
     for (const row of this.domain.store.listTicketIndices({ surface })) {
-      if (row.clientSessionId !== clientSessionId || !candidateSet.has(row.workspaceDir)) continue
-      let bucket = heldIdsByWorkspace.get(row.workspaceDir)
-      if (!bucket) {
-        bucket = new Set<string>()
-        heldIdsByWorkspace.set(row.workspaceDir, bucket)
-      }
+      const scopeWs = getTicketChannelWorkspace(this.domain.store, row)
+      if (row.clientSessionId !== clientSessionId || !candidateSet.has(scopeWs)) continue
+      let bucket = heldIdsByWorkspace.get(scopeWs)
+      if (!bucket) { bucket = new Set<string>(); heldIdsByWorkspace.set(scopeWs, bucket) }
       bucket.add(row.id)
       bucket.add(row.coreId)
     }
@@ -196,7 +196,7 @@ export class WindowSessionLedger {
     })
     const allSurfaceTickets = this.domain.listSummaries({ surface })
     const heldIdsByWorkspace = this.buildHeldIdsByWorkspace(surface, clientSessionId, candidateSet)
-    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId && candidateSet.has(t.workspace))
+    const sessionTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId && candidateSet.has(this.ticketScope(t.id, t.workspace)))
     const activeTickets = sessionTickets
       .filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
       .slice(-6)
@@ -217,7 +217,7 @@ export class WindowSessionLedger {
     const seenAttIds = new Set<string>()
     const pendingAttentions: HeartbeatAttentionView[] = []
     for (const ws of authorizedWorkspaces) {
-      const wsTickets = sessionTickets.filter(t => t.workspace === ws)
+      const wsTickets = sessionTickets.filter(t => this.ticketScope(t.id, t.workspace) === ws)
       for (const att of collectHeartbeatAttentions(this.domain, wsTickets, ws, { surface, clientSessionId })) {
         if (seenAttIds.has(att.id)) continue
         seenAttIds.add(att.id)
@@ -335,7 +335,7 @@ export class WindowSessionLedger {
     const allSurfaceTickets = this.domain.listSummaries({ surface })
     const heldIdsByWorkspace = this.buildHeldIdsByWorkspace(surface, clientSessionId, candidateSet)
     const allSessionSurfaceTickets = allSurfaceTickets.filter(t => t.clientSessionId === clientSessionId)
-    const sessionTickets = allSessionSurfaceTickets.filter(t => candidateSet.has(t.workspace))
+    const sessionTickets = allSessionSurfaceTickets.filter(t => candidateSet.has(this.ticketScope(t.id, t.workspace)))
     const allActiveSessionTickets = sessionTickets.filter(t => !['completed', 'cancelled', 'failed'].includes(t.status))
     const inFlightCount = sessionTickets.filter(t => !['completed', 'failed', 'cancelled', 'needs_reconcile', 'paused'].includes(t.status)).length
     const activeTickets = allActiveSessionTickets.slice(-6).map(t => ({
@@ -350,7 +350,7 @@ export class WindowSessionLedger {
     const seenSessionAttIds = new Set<string>()
     const pendingAttentions: HeartbeatAttentionView[] = []
     for (const ws of authorizedSessionWorkspaces) {
-      for (const att of collectHeartbeatAttentions(this.domain, sessionTickets.filter(t => t.workspace === ws), ws, { surface, clientSessionId })) {
+      for (const att of collectHeartbeatAttentions(this.domain, sessionTickets.filter(t => this.ticketScope(t.id, t.workspace) === ws), ws, { surface, clientSessionId })) {
         if (seenSessionAttIds.has(att.id)) continue
         seenSessionAttIds.add(att.id)
         pendingAttentions.push(att)
@@ -360,18 +360,18 @@ export class WindowSessionLedger {
     if (!hasBlockingAttention) {
       const extraSessionWorkspaces = [...new Set(
         allSessionSurfaceTickets
-          .filter(t => isNoWorkspace(t.workspace) === primaryIsNoWorkspace && !authorizedSessionWorkspaces.includes(t.workspace))
-          .map(t => t.workspace),
+          .filter(t => isNoWorkspace(t.workspace) === primaryIsNoWorkspace && !authorizedSessionWorkspaces.includes(this.ticketScope(t.id, t.workspace)))
+          .map(t => this.ticketScope(t.id, t.workspace)),
       )]
       for (const ws of extraSessionWorkspaces) {
-        if (collectHeartbeatAttentions(this.domain, allSessionSurfaceTickets.filter(t => t.workspace === ws), ws, { surface, clientSessionId }).some(att => att.deferred !== true)) {
+        if (collectHeartbeatAttentions(this.domain, allSessionSurfaceTickets.filter(t => this.ticketScope(t.id, t.workspace) === ws), ws, { surface, clientSessionId }).some(att => att.deferred !== true)) {
           hasBlockingAttention = true
           break
         }
       }
     }
     const rolloverTickets = !isNoWorkspace(workspace)
-      ? allSurfaceTickets.filter(t => t.workspace === workspace && t.clientSessionId !== clientSessionId && !['completed', 'cancelled', 'failed'].includes(t.status))
+      ? allSurfaceTickets.filter(t => this.ticketScope(t.id, t.workspace) === workspace && t.clientSessionId !== clientSessionId && !['completed', 'cancelled', 'failed'].includes(t.status))
       : []
     const workspaceActiveTickets = rolloverTickets.slice(-6).map(t => ({
       id: t.id, status: t.status, title: t.title, mode: t.mode, workspace: t.workspace,
@@ -405,7 +405,7 @@ export class WindowSessionLedger {
         })()
       : []
 
-    const related = new Map(allSurfaceTickets.filter(t => t.workspace === workspace && t.clientSessionId !== clientSessionId).map(t => [t.coreId, t]))
+    const related = new Map(allSurfaceTickets.filter(t => this.ticketScope(t.id, t.workspace) === workspace && t.clientSessionId !== clientSessionId).map(t => [t.coreId, t]))
     const unread = new Map<string, string>()
     if (!isNoWorkspace(workspace)) {
       for (const item of this.domain.store.listOutbox('pending')) {

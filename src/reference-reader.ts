@@ -11,6 +11,7 @@ import {
   type TicketView,
 } from './contracts.ts'
 import { getDeliveryAudit } from './delivery-audit.ts'
+import { ticketMatchesWorkspaceScope } from './nested-workspace.ts'
 import type { Store, TicketIndexRow, WorkerHandleRow } from './store.ts'
 import type { AllocatedWorktree } from './workspace-manager.ts'
 
@@ -126,13 +127,14 @@ export function canReadReference(
   const scope = ctx.normalizeWorkspaceScope(workspace)
   const owns = (row?: TicketIndexRow) => Boolean(
     row
-    && row.workspaceDir === scope
+    && ticketMatchesWorkspaceScope(ctx.store, row, scope)
     && (!channel || (row.surface === channel.surface && (!isNoWorkspace(scope) || row.clientSessionId === channel.clientSessionId))),
   )
   const ticket = (id?: string) => Boolean(id && owns(ctx.store.getTicketIndex(id)))
   const event = (id: string) => {
-    if (ctx.getEventRecord(id)?.workspace !== scope) return false
-    if (!isNoWorkspace(scope)) return true
+    const rec = ctx.getEventRecord(id)
+    if (!rec) return false
+    if (rec.workspace === scope && !isNoWorkspace(scope)) return true
     return ctx.store.listTicketIndices().some(row => owns(row) && row.eventId === id)
   }
   const trigger = (id: string) => {
@@ -484,7 +486,7 @@ function readOutboxReference(
         if (!row) return false
         return row.surface === scope.channel!.surface
           && row.clientSessionId === scope.channel!.clientSessionId
-          && row.workspaceDir === wsScope
+          && ticketMatchesWorkspaceScope(ctx.store, row, wsScope)
       })
     } else if (scope?.pendingClientSessionId || (scope?.workspaceBound && scope.workspace && isNoWorkspace(scope.workspace))) {
       pending = []

@@ -29,6 +29,7 @@ import {
 } from '../contracts.ts'
 import type { AssessmentRef, EventRecord, RequirementRecord } from '../domain.ts'
 import { assertModelAndEffortConsistent, resolveModelAndEffort } from '../model-evidence.ts'
+import { inspectNestedIndependentGitRepo } from '../nested-workspace.ts'
 import { normalizeWorkTitle } from '../privacy-guard.ts'
 import type { Store, TicketIndexRow } from '../store.ts'
 import { assertNoDependencyCycle, saveTicketMeta } from '../subtasks.ts'
@@ -58,6 +59,7 @@ function buildChannelRef(channel: ChannelContext, workspaceDir: string): Channel
 export interface SubmitInput {
   opId: string
   workspace?: string | null
+  originWorkspace?: string | null
   repoCommonDir?: string | null
   message: string
   tasks: readonly TaskInput[]
@@ -68,6 +70,7 @@ export interface SubmitInput {
 
 export interface CreateTicketsInput {
   workspaceDir: string
+  originWorkspace?: string | null
   repoCommonDir: string
   eventId: string
   tasks: readonly TaskInput[]
@@ -111,6 +114,21 @@ export interface SubmitContext {
 export function submit(ctx: SubmitContext, input: SubmitInput): TicketView[] {
   const surface = input.channel ? parsePoolKey(input.channel.surface, 'surface') : ctx.settings.defaultSurface
   const workspaceDir = ctx.resolveSubmitWorkspace(input.workspace)
+  let originWorkspace: string | null = null
+  if (input.originWorkspace?.trim()) {
+    const normalizedOrigin = ctx.normalizeWorkspace(input.originWorkspace)
+    if (normalizedOrigin !== workspaceDir) {
+      const nested = inspectNestedIndependentGitRepo(
+        normalizedOrigin,
+        workspaceDir,
+        ctx.workspaces ? dir => ctx.workspaces!.inspectWorkspace(dir) : undefined,
+      )
+      if (!nested.allowed) {
+        throw new Error('目标工作区与当前会话绑定目录不一致')
+      }
+      originWorkspace = normalizedOrigin
+    }
+  }
   let repoCommonDir: string
   if (isNoWorkspace(workspaceDir)) {
     const defaultExecPool = resolveDefaultExecutionPool(surface)
@@ -140,7 +158,7 @@ export function submit(ctx: SubmitContext, input: SubmitInput): TicketView[] {
     repoCommonDir = ctx.workspaces ? ctx.workspaces.inspectWorkspace(workspaceDir).repoCommonDir : workspaceDir
   }
   const clientSessionId = input.channel?.clientSessionId?.trim() || 'default'
-  const channelRef = buildChannelRef({ surface, clientSessionId }, workspaceDir)
+  const channelRef = buildChannelRef({ surface, clientSessionId }, originWorkspace ?? workspaceDir)
 
   const ids = ctx.operation(input.opId, `submit:${workspaceDir}:${surface}:${clientSessionId}`, () => {
     const eventId = input.eventRef ? input.eventRef.replace(/^event:/, '') : key('message', input.opId)
@@ -194,6 +212,7 @@ export function submit(ctx: SubmitContext, input: SubmitInput): TicketView[] {
     const submitThreads = (input.threads ?? []).map(parseThreadRef)
     return createTickets(ctx, {
       workspaceDir,
+      ...(originWorkspace ? { originWorkspace } : {}),
       repoCommonDir,
       eventId,
       tasks: input.tasks,
@@ -227,6 +246,7 @@ export function createTickets(
   ctx: SubmitContext,
   {
     workspaceDir,
+    originWorkspace,
     repoCommonDir,
     eventId,
     tasks,
@@ -431,6 +451,7 @@ export function createTickets(
     assertNoDependencyCycle(ctx.store, id, dependencies[index]!)
     saveTicketMeta(ctx.store, id, {
       originSurface: surface,
+      ...(originWorkspace ? { originWorkspace } : {}),
       ...(entry.task.priority !== undefined ? { priority: entry.task.priority } : {}),
       ...(entry.task.budgetTokens !== undefined ? { budgetTokens: entry.task.budgetTokens } : {}),
       ...(entry.task.maxDurationMs !== undefined ? { maxDurationMs: entry.task.maxDurationMs } : {}),

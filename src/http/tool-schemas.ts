@@ -16,7 +16,7 @@ export const ROUTER_TOOLS = [
         opId: { type: 'string' },
         workspace: {
           type: 'string',
-          description: '目标工作目录路径；涉及改文件时必须传目标物理目录路径，无目录会话 "sa:no-workspace" 仅限 mode="live_read"',
+          description: '目标工作目录路径；默认沿用当前绑定窗口目录，仅当目标为当前工作区内嵌套独立 Git 仓库时显式传入该子仓路径，无目录会话 "sa:no-workspace" 仅限 mode="live_read"',
         },
         repoCommonDir: { type: 'string' },
         message: { type: 'string' },

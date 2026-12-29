@@ -27,6 +27,7 @@ export interface TicketSchedulingMeta {
   readonly humanPriority?: number
   readonly lastStopReason?: string | null
   readonly originSurface?: SurfaceKey | null
+  readonly originWorkspace?: string | null
   readonly allowSubagents?: boolean
   readonly isolateWorktreeMode?: 'auto' | 'always' | 'never' | null
   readonly explicitPool?: ExecutionPoolKey | null
@@ -161,6 +162,7 @@ export function getTicketMeta(store: Store, ticketId: string): TicketSchedulingM
     humanPriority: typeof raw?.humanPriority === 'number' && Number.isFinite(raw.humanPriority) ? Math.max(0, Math.trunc(raw.humanPriority)) : 0,
     lastStopReason: parseOptionalText(raw?.lastStopReason),
     originSurface: isSurfaceKey(raw?.originSurface) ? raw.originSurface : null,
+    originWorkspace: parseOptionalText(raw?.originWorkspace),
     isolateWorktreeMode,
     explicitPool: raw?.explicitPool === 'agy-cli' || raw?.explicitPool === 'codex-cli' ? raw.explicitPool : null,
     explicitOldPoolReauthorizedAt: parseOptionalText(raw?.explicitOldPoolReauthorizedAt),
@@ -193,6 +195,7 @@ export function saveTicketMeta(store: Store, ticketId: string, meta: Partial<Tic
     humanPriority: meta.humanPriority !== undefined ? meta.humanPriority : current.humanPriority,
     lastStopReason: meta.lastStopReason !== undefined ? meta.lastStopReason : current.lastStopReason,
     originSurface: meta.originSurface !== undefined ? meta.originSurface : current.originSurface,
+    originWorkspace: meta.originWorkspace !== undefined ? meta.originWorkspace : current.originWorkspace,
     isolateWorktreeMode: meta.isolateWorktreeMode !== undefined ? meta.isolateWorktreeMode : current.isolateWorktreeMode,
     explicitPool: meta.explicitPool !== undefined ? meta.explicitPool : current.explicitPool,
     explicitOldPoolReauthorizedAt: meta.explicitOldPoolReauthorizedAt !== undefined

@@ -12,6 +12,7 @@ import {
 } from '../contracts.ts'
 import { projectAttentionForView } from '../control-plane-ops.ts'
 import type { Domain } from '../domain.ts'
+import { ticketMatchesWorkspaceScope } from '../nested-workspace.ts'
 import { listRecentWatchdogDiagnoses } from '../watchdog-semantic.ts'
 import type { WindowSessionLedger } from '../window-session-ledger.ts'
 import { RECENT_OUTBOX_LIMIT } from './protocol.ts'
@@ -41,7 +42,7 @@ export function buildPanelStructuredContent(
   const tickets = all
     ? allTickets
     : allTickets.filter(ticket => {
-        if (normalizedWorkspace !== undefined && ticket.workspace !== normalizedWorkspace) return false
+        if (normalizedWorkspace !== undefined && !ticketMatchesWorkspaceScope(ctx.domain.store, { id: ticket.id, workspaceDir: ticket.workspace }, normalizedWorkspace)) return false
         if (surface !== undefined && ticket.surface !== surface) return false
         return true
       })

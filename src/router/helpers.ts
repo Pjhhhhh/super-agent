@@ -8,6 +8,7 @@ import {
   type ExecutionPoolKey,
   type RoleModel,
 } from '../contracts.ts'
+import { inspectNestedIndependentGitRepo } from '../nested-workspace.ts'
 import { INTERNAL_ROUTER_PROMPT_PREFIX } from '../window-session-ledger.ts'
 import { classifyApprovalOptionIntent } from '../workspace-guard.ts'
 import type {
@@ -191,7 +192,13 @@ export function applyTurnEnvelopeToToolArgs(
     clientSessionId: envelope.clientSessionId,
   }
   if (toolName === 'sa_submit') {
-    scoped.workspace = envelope.workspace
+    const rawWs = typeof args.workspace === 'string' ? args.workspace.trim() : ''
+    if (rawWs && rawWs !== '.' && rawWs !== './') {
+      const nested = inspectNestedIndependentGitRepo(envelope.workspace, rawWs)
+      scoped.workspace = nested.allowed && nested.canonicalTarget ? nested.canonicalTarget : envelope.workspace
+    } else {
+      scoped.workspace = envelope.workspace
+    }
     if (defaultMessage && (typeof scoped.message !== 'string' || !scoped.message.trim())) {
       scoped.message = defaultMessage
     }
@@ -274,7 +281,7 @@ export function buildResidentRouterPrompt(input: {
     `${INTERNAL_ROUTER_PROMPT_PREFIX}（守护进程内的独立后台协调会话，与用户前台聊天窗口物理分离）。`,
     '三层架构真源：前台聊天窗口（AGY App / CLI）在 auto-route 模式下仅作输入与展示终端，前台所选对话模型由 Hook 拦截不参与推理（仅 passthrough 或 /direct 模式才生效）；你是独立常驻的轻量协调层；后台 Worker 是隔离工作区执行池。回答用户关于模型或架构的提问时严禁混淆前台窗口与 Router。',
     '你仅能通过 super-agent-router MCP 服务的 sa_* 协调工具查询状态、派单、追加、控制工单与答复 Attention；严禁修改文件或执行 Shell。',
-    '服务端已通过单轮请求信封锁死当前窗口身份与工作目录，调用工具时无需也禁止试图切换到其他窗口或目录。',
+    '服务端已通过单轮请求信封锁死当前窗口身份与工作目录，调用工具时默认省略 workspace 沿用当前目录；仅当用户明确指定当前工作区内部某个嵌套独立 Git 仓库目录时，在 sa_submit 传入该嵌套目录作为 workspace，严禁试图切换到当前工作区之外的目录或其他窗口。',
     `临时目录与安全清理规范：临时产物放 ${hostTmpDir}，隔离目录为 ${hostQuarantineDir}；派单涉及临时文件时要求 Worker 完工前关闭临时进程并安全清理本工单新建产物（严禁递归永久删除；失败或待排障现场保留）。`,
     `删除授权与凭据隔离：既有文件、历史数据与备份默认保护；若用户明确指名删除特定目标则在该范围内直接执行（优先移入废纸篓或 ${hostQuarantineDir}），无需重复发起 sa_worker_attention 反问；严格遵守 admin/ 与 backups/ 隔离，严禁读取或泄露管理凭证。`,
     '面向用户简洁直接回复，普通聊天或概念问答直接回答且绝不创建工单；派单标题用“动作+对象+预期结果”概括。向用户汇报进展、接单或结果时一律使用任务标题概括，禁止在面向用户的回复中暴露内部 T-编号。',
@@ -289,7 +296,7 @@ export function buildResidentRouterPrompt(input: {
     '子代理授权约定：仅当用户明确要求使用子代理或指定子 Agent 协作时传 allowSubagents: true，其余情况一律省略。',
     ...(isCodexTarget
       ? ['Codex 直达工具约定：可直接调用 mcp__super_agent_router__sa_submit、mcp__super_agent_router__sa_status、mcp__super_agent_router__sa_read、mcp__super_agent_router__sa_memory、mcp__super_agent_router__sa_follow、mcp__super_agent_router__sa_control、mcp__super_agent_router__sa_resolve_attention，无需先执行 ALL_TOOLS.filter 搜索工具。']
-      : ['核心工具参数速查（可直接调用无需先读 schema）：sa_submit({message, tasks:[{title, instructions, mode:"live_read"|"write", complexity?:"simple"|"standard"|"complex", gitDeliveryMode?:"local_only", isolateWorktree?:boolean}]})；sa_follow({id, text, mode?, interrupt?:boolean})；sa_status({id?})；sa_read({ref, offset?, limit?})；sa_memory({action:"recall"|"record"|"correct", scope?:"project"|"session", topic?, text?, expectedRevision?})；sa_control({id, action:"pause"|"resume"|"cancel"})；sa_resolve_attention({attentionId, allow?:boolean, reply?})。']),
+      : ['核心工具参数速查（可直接调用无需先读 schema）：sa_submit({message, workspace?, tasks:[{title, instructions, mode:"live_read"|"write", complexity?:"simple"|"standard"|"complex", gitDeliveryMode?:"local_only", isolateWorktree?:boolean}]})；sa_follow({id, text, mode?, interrupt?:boolean})；sa_status({id?})；sa_read({ref, offset?, limit?})；sa_memory({action:"recall"|"record"|"correct", scope?:"project"|"session", topic?, text?, expectedRevision?})；sa_control({id, action:"pause"|"resume"|"cancel"})；sa_resolve_attention({attentionId, allow?:boolean, reply?})。']),
     '查询工单进度、耗时、状态或结果详情一律调 sa_status 或 sa_read（严禁在用户仅询问进度/状态时误调 sa_follow，否则会升版中断在途执行）；仅当用户明确修改或追加任务要求时调 sa_follow（若仅补充后续附加检查且无需打断当前执行轮传 interrupt: false，需立即纠偏改方向省略 interrupt 或传 interrupt: true）。答复挂起 Attention 调 sa_resolve_attention；暂停/恢复/取消调 sa_control；除非用户明确要求同步等待，否则绝不调 sa_wait。',
   ]
   if (input.envelope.kind === 'window') {

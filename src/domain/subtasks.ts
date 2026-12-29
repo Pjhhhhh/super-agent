@@ -149,8 +149,9 @@ export function spawnChildTicket(ctx: SubtasksContext, input: SpawnChildTicketIn
       surface: freshParent.surface,
       clientSessionId: freshParent.clientSessionId,
       workspaceDir: workspace,
+      ...(parentMeta.originWorkspace ? { originWorkspace: parentMeta.originWorkspace } : {}),
       repoCommonDir: freshParent.repoCommonDir,
-      channelRef: buildChannelRef({ surface: freshParent.surface, clientSessionId: freshParent.clientSessionId }, workspace),
+      channelRef: buildChannelRef({ surface: freshParent.surface, clientSessionId: freshParent.clientSessionId }, parentMeta.originWorkspace ?? workspace),
       eventId,
       origin: { kind: 'user' },
       tasks: [{

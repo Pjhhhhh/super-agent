@@ -1,0 +1,526 @@
+/** @author Pjh */
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import test from 'node:test'
+import {
+  DEFAULT_HOST_ROUTING_SETTINGS,
+  type AdapterKind,
+  type DeliveryAck,
+  type ExecutorCapabilities,
+  type HostWorkerAdapter,
+  type LaunchContext,
+  type PoolKey,
+  type QuiescenceState,
+  type RoleModel,
+  type WorkerHandle,
+  type WorkerInput,
+} from '../src/contracts.ts'
+import { CoordinatorServer } from '../src/http-mcp.ts'
+import { resolvePaths } from '../src/paths.ts'
+import { applyTurnEnvelopeToToolArgs, type ResidentRouterHandlerInput } from '../src/resident-router.ts'
+
+function withTempRoot<T>(run: (root: string) => Promise<T>): Promise<T> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sa-nested-repo-')))
+  return run(root).finally(() => rmSync(root, { recursive: true, force: true }))
+}
+
+function runGit(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+    },
+  }).trim()
+}
+
+function initGitRepo(dir: string, files: Readonly<Record<string, string>>, message: string): void {
+  mkdirSync(dir, { recursive: true })
+  runGit(dir, 'init', '-b', 'main')
+  runGit(dir, 'config', 'user.name', 'Test User')
+  runGit(dir, 'config', 'user.email', 'test@example.invalid')
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(dir, rel)
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, content, 'utf8')
+  }
+  runGit(dir, 'add', ...Object.keys(files))
+  runGit(dir, 'commit', '-m', message)
+}
+
+class RealEntryTestAdapter implements HostWorkerAdapter {
+  readonly adapter: AdapterKind = 'agy-cli'
+  readonly capabilities: ExecutorCapabilities = {
+    canSteerInFlight: false,
+    canDeliverWhenIdle: true,
+    canStopHard: true,
+    canResume: false,
+    canCollectMissedResult: false,
+    supportsAttentionBridge: false,
+    isolation: 'process_group',
+  }
+  readonly launched: Array<{ ctx: LaunchContext; handle: WorkerHandle }> = []
+  readonly delivered: Array<{ handle: WorkerHandle; batch: readonly WorkerInput[] }> = []
+  readonly stopped: Array<{ handle: WorkerHandle; reason: string }> = []
+  private readonly states = new Map<string, { quiescent: boolean }>()
+  private onStart?: (ctx: LaunchContext, handle: WorkerHandle) => void
+  private seq = 0
+
+  setOnStart(fn: (ctx: LaunchContext, handle: WorkerHandle) => void): void {
+    this.onStart = fn
+  }
+
+  async startAssignment(ctx: LaunchContext, _roleModel: RoleModel): Promise<WorkerHandle> {
+    const seq = ++this.seq
+    const handle: WorkerHandle = {
+      adapter: this.adapter,
+      assignmentId: ctx.assignmentId,
+      generation: ctx.generation,
+      hostSessionId: `nested-worker-${ctx.ticketId}-g${ctx.generation}-${seq}`,
+      hostTurnId: `turn-${seq}`,
+      pgid: 41000 + seq,
+    }
+    this.launched.push({ ctx, handle })
+    this.states.set(ctx.assignmentId, { quiescent: false })
+    this.onStart?.(ctx, handle)
+    return handle
+  }
+
+  async deliverInput(handle: WorkerHandle, batch: readonly WorkerInput[]): Promise<DeliveryAck> {
+    this.delivered.push({ handle, batch })
+    return { attemptId: batch[0]?.attemptId ?? 'noop', accepted: true, hostTurnId: `turn-${++this.seq}` }
+  }
+
+  async requestStop(handle: WorkerHandle, reason: string): Promise<void> {
+    this.stopped.push({ handle, reason })
+    const st = this.states.get(handle.assignmentId)
+    if (st) st.quiescent = true
+  }
+
+  async probeQuiescenceOnce(handle: WorkerHandle): Promise<QuiescenceState> {
+    return this.confirmQuiescence(handle)
+  }
+
+  async confirmQuiescence(handle: WorkerHandle): Promise<QuiescenceState> {
+    const st = this.states.get(handle.assignmentId)
+    return !st || st.quiescent
+      ? { quiescent: true }
+      : { quiescent: false, reason: 'worker still running', remainingPids: [handle.pgid ?? 41001] }
+  }
+
+  markExited(assignmentId: string): void {
+    const st = this.states.get(assignmentId)
+    if (st) st.quiescent = true
+  }
+}
+
+async function mcpInit(port: number, token: string, surface: PoolKey, clientSessionId: string, workspace: string): Promise<string> {
+  const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      'x-super-agent-surface': surface,
+      'x-super-agent-client-session': clientSessionId,
+      'x-super-agent-workspace': workspace,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+  })
+  assert.equal(res.status, 200)
+  const sid = res.headers.get('mcp-session-id')
+  assert.ok(sid)
+  return sid
+}
+
+async function mcpCall(
+  port: number,
+  token: string,
+  sessionId: string,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ ok: boolean; error?: string; structuredContent?: Record<string, unknown>; raw: Record<string, unknown> }> {
+  const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      'Mcp-Session-Id': sessionId,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: Math.floor(Math.random() * 1e6),
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+  })
+  const json = await res.json() as {
+    error?: { message?: string }
+    result?: { isError?: boolean; structuredContent?: Record<string, unknown> }
+  }
+  if (json.error || json.result?.isError === true) {
+    return { ok: false, error: json.error?.message ?? JSON.stringify(json.result), raw: json as Record<string, unknown> }
+  }
+  return { ok: true, structuredContent: json.result?.structuredContent, raw: json as Record<string, unknown> }
+}
+
+async function workerCall(
+  ctx: LaunchContext,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  assert.ok(ctx.workerMcpUrl && ctx.workerTokenPath, 'Worker 启动上下文必须提供 MCP 地址与凭证路径')
+  const token = readFileSync(ctx.workerTokenPath, 'utf8').trim()
+  const res = await fetch(ctx.workerMcpUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: Math.floor(Math.random() * 1e6),
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+  })
+  return await res.json() as Record<string, unknown>
+}
+
+async function postRouter(
+  port: number,
+  token: string,
+  path: '/router/turn' | '/router/heartbeat',
+  body: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify(body),
+  })
+  assert.equal(res.status, 200, `${path} returned ${res.status}`)
+  return await res.json() as Record<string, unknown>
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 6000, label = '等待超时'): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (check()) return
+    await new Promise(r => setTimeout(r, 25))
+  }
+  throw new Error(label)
+}
+
+test('嵌套独立 Git 仓库派单在子仓 worktree 执行并自动合入，回执投递回父窗口', async () => {
+  await withTempRoot(async root => {
+    const parentRepo = join(root, 'parent-repo')
+    initGitRepo(parentRepo, {
+      '.gitignore': '.gemini/tmp/\n',
+      'README.md': 'parent\n',
+    }, 'init parent')
+    const nestedRepo = join(parentRepo, '.gemini', 'tmp', 'demo-repo')
+    initGitRepo(nestedRepo, {
+      'orders.csv': 'color,qty\nred,2\nblue,1\n',
+    }, 'init nested')
+    const nestedGitCommon = realpathSync(join(nestedRepo, '.git'))
+
+    const adapter = new RealEntryTestAdapter()
+    const coordinator = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(root, 'sa-home') }),
+      port: 0,
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      adapters: { 'agy-cli': adapter },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      residentRouterHandler: async (input: ResidentRouterHandlerInput) => {
+        const text = input.items.map(i => i.text).join('\n')
+        const targetWs = text.includes('relative-read') ? '.gemini/tmp/demo-repo' : nestedRepo
+        const isWrite = text.includes('summarize.mjs')
+        const res = await input.callTool('sa_submit', {
+          message: text,
+          workspace: targetWs,
+          tasks: [{
+            title: isWrite ? '编写 summarize.mjs' : '统计 orders.csv',
+            instructions: text,
+            mode: isWrite ? 'write' : 'live_read',
+            ...(isWrite ? { gitDeliveryMode: 'local_only' } : {}),
+          }],
+        }) as { structuredContent: { tickets: Array<{ id: string }> } }
+        return { reply: 'ok', ticketId: res.structuredContent.tickets[0]!.id }
+      },
+    })
+    await coordinator.start()
+    try {
+      const writeTurn = await postRouter(coordinator.port, coordinator.authToken, '/router/turn', {
+        surface: 'agy-app',
+        clientSessionId: 'win-parent',
+        workspace: parentRepo,
+        text: '编写 summarize.mjs',
+      })
+      const writeId = String(writeTurn.ticketId ?? '')
+      assert.match(writeId, /^T-\d+$/)
+
+      const readTurn = await postRouter(coordinator.port, coordinator.authToken, '/router/turn', {
+        surface: 'agy-app',
+        clientSessionId: 'win-parent',
+        workspace: parentRepo,
+        text: 'relative-read orders.csv',
+      })
+      const readId = String(readTurn.ticketId ?? '')
+      assert.match(readId, /^T-\d+$/)
+
+      await waitFor(
+        () => adapter.launched.some(x => x.ctx.ticketId === writeId) && adapter.launched.some(x => x.ctx.ticketId === readId),
+        6000,
+        '两个嵌套仓工单均应启动',
+      )
+
+      const writeLaunch = adapter.launched.find(x => x.ctx.ticketId === writeId)!
+      const readLaunch = adapter.launched.find(x => x.ctx.ticketId === readId)!
+      const writeTicket = coordinator.domain.get(writeId)!
+      assert.equal(writeTicket.workspace, nestedRepo)
+      assert.equal(writeTicket.repoCommonDir, nestedGitCommon)
+      assert.equal(readLaunch.ctx.workspaceDir, nestedRepo)
+
+      const launchedGitCommon = realpathSync(resolve(writeLaunch.ctx.workspaceDir, runGit(writeLaunch.ctx.workspaceDir, 'rev-parse', '--git-common-dir')))
+      assert.equal(launchedGitCommon, nestedGitCommon, '写单 worktree 必须隶属嵌套子仓而非父仓')
+      assert.notEqual(realpathSync(writeLaunch.ctx.workspaceDir), nestedRepo, '写单应在独立 worktree 目录执行')
+
+      adapter.markExited(readLaunch.handle.assignmentId)
+      const readReport = await workerCall(readLaunch.ctx, 'sa_worker_report', {
+        accepted: true,
+        requirementsVersion: 1,
+        summary: 'red: 2, blue: 1',
+      })
+      assert.equal(readReport.error, undefined)
+      await waitFor(() => coordinator.domain.get(readId)?.status === 'completed', 6000, '只读工单应先完成并释放目录租约')
+
+      writeFileSync(join(writeLaunch.ctx.workspaceDir, 'summarize.mjs'), 'export const total = 3\n', 'utf8')
+      runGit(writeLaunch.ctx.workspaceDir, 'add', 'summarize.mjs')
+      runGit(writeLaunch.ctx.workspaceDir, 'commit', '-m', 'feat: add summarize')
+      adapter.markExited(writeLaunch.handle.assignmentId)
+      const writeReport = await workerCall(writeLaunch.ctx, 'sa_worker_report', {
+        accepted: true,
+        requirementsVersion: 1,
+        summary: '已完成 summarize.mjs',
+      })
+      assert.equal(writeReport.error, undefined)
+
+      await waitFor(
+        () => coordinator.domain.get(writeId)?.status === 'completed',
+        8000,
+        '嵌套仓写工单应完成验收并合入',
+      )
+
+      assert.equal(runGit(parentRepo, 'status', '--porcelain'), '', '父仓工作区应保持干净')
+      assert.equal(runGit(parentRepo, 'branch', '--format=%(refname:short)'), 'main', '父仓不得出现多余分支')
+      assert.equal(existsSync(join(nestedRepo, 'summarize.mjs')), true, 'local_delivery 应快进合入嵌套子仓 main')
+      assert.equal(runGit(nestedRepo, 'status', '--porcelain'), '', '嵌套子仓工作区应保持干净')
+
+      const hb = await postRouter(coordinator.port, coordinator.authToken, '/router/heartbeat', {
+        surface: 'agy-app',
+        clientSessionId: 'win-parent',
+        workspace: parentRepo,
+        status: 'active',
+        requireOutboxAck: true,
+      })
+      const delivered = Array.isArray(hb.deliveredOutbox) ? hb.deliveredOutbox as Array<{ ticketId?: string; text?: string }> : []
+      assert.ok(delivered.some(item => item.ticketId === writeId), '父窗口应收到嵌套仓写单回执')
+      assert.ok(delivered.some(item => item.ticketId === readId), '父窗口应收到嵌套仓只读回执')
+
+      const parentSid = await mcpInit(coordinator.port, coordinator.authToken, 'agy-app', 'win-parent', parentRepo)
+      const statusRes = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_status', { id: writeId })
+      assert.equal(statusRes.ok, true, statusRes.error ?? '')
+      const statusTickets = (statusRes.structuredContent?.tickets ?? []) as Array<{ id: string }>
+      assert.ok(statusTickets.some(t => t.id === writeId))
+
+      const doneView = coordinator.domain.get(writeId)!
+      for (const ref of [writeId, doneView.refs.event, doneView.refs.report, doneView.refs.assignment, 'outbox:pending']) {
+        const readRes = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_read', { ref })
+        assert.equal(readRes.ok, true, `父窗口应可读引用 ${String(ref)}: ${readRes.error ?? ''}`)
+      }
+      const waitRes = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_wait', { ticketIds: [writeId], timeoutMs: 200 })
+      assert.equal(waitRes.ok, true, waitRes.error ?? '')
+      assert.equal(waitRes.structuredContent?.settled, true)
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('父窗口可对嵌套仓工单执行追加、Fast Path 答复及暂停恢复并复用原 worktree', async () => {
+  await withTempRoot(async root => {
+    const parentRepo = join(root, 'parent-repo')
+    initGitRepo(parentRepo, { '.gitignore': '.gemini/tmp/\n', 'README.md': 'parent\n' }, 'init parent')
+    const nestedRepo = join(parentRepo, '.gemini', 'tmp', 'demo-repo')
+    initGitRepo(nestedRepo, { 'orders.csv': 'color,qty\nred,2\n' }, 'init nested')
+
+    const adapter = new RealEntryTestAdapter()
+    const coordinator = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(root, 'sa-home') }),
+      port: 0,
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      adapters: { 'agy-cli': adapter },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+    })
+    await coordinator.start()
+    try {
+      const parentSid = await mcpInit(coordinator.port, coordinator.authToken, 'agy-app', 'win-ctrl', parentRepo)
+      const submitted = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_submit', {
+        opId: 'nested-ctrl-sub',
+        workspace: nestedRepo,
+        message: '写汇总脚本',
+        tasks: [{ title: '编写汇总脚本', instructions: '编写脚本', mode: 'write', gitDeliveryMode: 'local_only' }],
+      })
+      assert.equal(submitted.ok, true, submitted.error ?? '')
+      const ticketId = ((submitted.structuredContent?.tickets ?? []) as Array<{ id: string }>)[0]!.id
+      await waitFor(() => adapter.launched.some(x => x.ctx.ticketId === ticketId), 6000, '工单应启动')
+      const gen1Launch = adapter.launched.find(x => x.ctx.ticketId === ticketId)!
+
+      const followed = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_follow', {
+        opId: 'nested-ctrl-follow',
+        id: ticketId,
+        text: '加上 total 字段',
+      })
+      assert.equal(followed.ok, true, followed.error ?? '')
+      assert.equal(coordinator.domain.get(ticketId)?.requirementsVersion, 2)
+
+      const attRes = await workerCall(gen1Launch.ctx, 'sa_worker_attention', {
+        kind: 'question',
+        prompt: '请选择输出格式',
+        options: ['JSON', '纯文本'],
+      })
+      assert.equal(attRes.error, undefined)
+      await waitFor(() => coordinator.domain.get(ticketId)?.status === 'waiting', 4000, '工单应进入 waiting')
+
+      const fastReply = await postRouter(coordinator.port, coordinator.authToken, '/router/turn', {
+        surface: 'agy-app',
+        clientSessionId: 'win-ctrl',
+        workspace: parentRepo,
+        text: 'JSON',
+      })
+      assert.equal(fastReply.route, 'fast_path')
+      assert.equal(fastReply.fastPathKind, 'attention_reply')
+      assert.equal(coordinator.domain.get(ticketId)?.status, 'running')
+
+      const paused = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_control', {
+        opId: 'nested-ctrl-pause',
+        id: ticketId,
+        action: 'pause',
+      })
+      assert.equal(paused.ok, true, paused.error ?? '')
+      await waitFor(() => coordinator.domain.get(ticketId)?.status === 'paused', 5000, '工单应暂停')
+
+      const resumed = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_control', {
+        opId: 'nested-ctrl-resume',
+        id: ticketId,
+        action: 'resume',
+      })
+      assert.equal(resumed.ok, true, resumed.error ?? '')
+      await waitFor(() => adapter.launched.filter(x => x.ctx.ticketId === ticketId).length === 2, 6000, '工单应启动 gen=2')
+      const gen2Launch = adapter.launched.filter(x => x.ctx.ticketId === ticketId)[1]!
+      assert.equal(gen2Launch.ctx.workspaceDir, gen1Launch.ctx.workspaceDir, '恢复执行应复用原嵌套仓 worktree')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('嵌套仓库白名单对抗隔离：拒绝非 Git 子目录、同仓子目录、兄弟仓、父目录、符号链接逃逸、伪造 .git 指针及反向越权', async () => {
+  await withTempRoot(async root => {
+    const parentRepo = join(root, 'parent-repo')
+    initGitRepo(parentRepo, {
+      '.gitignore': '.gemini/tmp/\nescape-link\nrogue-sub/\n',
+      'README.md': 'parent\n',
+      'src-sub/a.ts': 'export const a = 1\n',
+    }, 'init parent')
+    const plainSub = join(parentRepo, 'plain-sub')
+    mkdirSync(plainSub, { recursive: true })
+    const sameRepoSub = join(parentRepo, 'src-sub')
+    const nestedRepo = join(parentRepo, '.gemini', 'tmp', 'demo-repo')
+    initGitRepo(nestedRepo, { 'orders.csv': 'color\nred\n' }, 'init nested')
+    const siblingRepo = join(root, 'sibling-repo')
+    initGitRepo(siblingRepo, { 's.txt': 'sibling\n' }, 'init sibling')
+    const escapeLink = join(parentRepo, 'escape-link')
+    symlinkSync(siblingRepo, escapeLink)
+    const rogueSub = join(parentRepo, 'rogue-sub')
+    mkdirSync(rogueSub, { recursive: true })
+    writeFileSync(join(rogueSub, '.git'), `gitdir: ${join(siblingRepo, '.git')}\n`, 'utf8')
+
+    const adapter = new RealEntryTestAdapter()
+    const coordinator = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(root, 'sa-home') }),
+      port: 0,
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      adapters: { 'agy-cli': adapter },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+    })
+    await coordinator.start()
+    try {
+      const parentSid = await mcpInit(coordinator.port, coordinator.authToken, 'agy-app', 'same-win', parentRepo)
+      const rejectedTargets = [plainSub, sameRepoSub, siblingRepo, dirname(parentRepo), escapeLink, rogueSub]
+      for (const target of rejectedTargets) {
+        const res = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_submit', {
+          opId: `reject-${Math.random()}`,
+          workspace: target,
+          message: 'forbidden',
+          tasks: [{ title: '越界任务', instructions: 'forbidden', mode: 'live_read' }],
+        })
+        assert.equal(res.ok, false, `应拒绝越界或非独立仓库目标: ${target}`)
+        assert.match(res.error ?? '', /绑定目录/, `错误消息应含绑定目录: ${target}`)
+
+        const clamped = applyTurnEnvelopeToToolArgs(
+          { kind: 'window', surface: 'agy-app', clientSessionId: 'same-win', workspace: parentRepo, workspaces: [parentRepo] },
+          'sa_submit',
+          { workspace: target, tasks: [{ title: 't', instructions: 'i' }] },
+          'forbidden',
+        )
+        assert.equal(clamped.workspace, parentRepo, `Router 信封应收敛非法目标至父目录: ${target}`)
+      }
+
+      const [parentTicket] = coordinator.domain.submit({
+        opId: 'parent-owned',
+        workspace: parentRepo,
+        channel: { surface: 'agy-app', clientSessionId: 'same-win' },
+        message: 'parent task',
+        tasks: [{ title: '父仓任务', instructions: 'parent only', mode: 'live_read', role: 'worker' }],
+      })
+      const [directNestedTicket] = coordinator.domain.submit({
+        opId: 'direct-nested-owned',
+        workspace: nestedRepo,
+        channel: { surface: 'agy-app', clientSessionId: 'same-win' },
+        message: 'direct nested task',
+        tasks: [{ title: '子仓直建任务', instructions: 'nested only', mode: 'live_read', role: 'worker' }],
+      })
+
+      const nestedSid = await mcpInit(coordinator.port, coordinator.authToken, 'agy-app', 'same-win', nestedRepo)
+      const reverseSubmit = await mcpCall(coordinator.port, coordinator.authToken, nestedSid, 'sa_submit', {
+        opId: 'reverse-submit',
+        workspace: parentRepo,
+        message: 'reverse',
+        tasks: [{ title: '反向越界', instructions: 'reverse', mode: 'live_read' }],
+      })
+      assert.equal(reverseSubmit.ok, false)
+      assert.match(reverseSubmit.error ?? '', /绑定目录/)
+
+      const nestedReadParent = await mcpCall(coordinator.port, coordinator.authToken, nestedSid, 'sa_read', { ref: parentTicket!.id })
+      assert.equal(nestedReadParent.ok, false, '子仓绑定窗口不得读取父仓工单')
+      const nestedStatus = await mcpCall(coordinator.port, coordinator.authToken, nestedSid, 'sa_status', { all: true })
+      assert.equal(nestedStatus.ok, true)
+      const nestedIds = ((nestedStatus.structuredContent?.tickets ?? []) as Array<{ id: string }>).map(t => t.id)
+      assert.equal(nestedIds.includes(parentTicket!.id), false, '子仓 sa_status 不得暴露父仓工单')
+
+      const parentReadDirectNested = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_read', { ref: directNestedTicket!.id })
+      assert.equal(parentReadDirectNested.ok, false, '父仓窗口不得读取子仓窗口直建且无 originWorkspace 的工单')
+      const parentStatus = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_status', { all: true })
+      assert.equal(parentStatus.ok, true)
+      const parentIds = ((parentStatus.structuredContent?.tickets ?? []) as Array<{ id: string }>).map(t => t.id)
+      assert.equal(parentIds.includes(directNestedTicket!.id), false, '父仓 sa_status 不得暴露子仓直建工单')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})

@@ -3,6 +3,7 @@ import { key, threadKey, type ChannelRef, type Engine, type Policy, type Ticket 
 import type { ExtractedReportDraft } from '../adapters/agy-cli.ts'
 import { isNoWorkspace, type AssignmentStatus, type ChannelContext, type HostWorkerAdapter, type TicketStatus, type TicketView, type WorkerHandle } from '../contracts.ts'
 import type { EventRecord } from '../domain.ts'
+import { getTicketChannelWorkspace } from '../nested-workspace.ts'
 import type { Store, TicketIndexRow, WorkerHandleRow } from '../store.ts'
 import { reclaimCancelledTicketWorktree } from '../worktree-lifecycle.ts'
 import type { AllocatedWorktree, WorkspaceManager } from '../workspace-manager.ts'
@@ -84,7 +85,7 @@ export function needsReconcile(
     const reconcileLabel = row.title ? `「${row.title}」` : `工单 ${row.id}`
     ctx.store.enqueueOutbox({
       id: key('reconcile-alert', row.id, assignmentId, String(generation)),
-      channel: buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, row.workspaceDir),
+      channel: buildChannelRef({ surface: row.surface, clientSessionId: row.clientSessionId }, getTicketChannelWorkspace(ctx.store, row)),
       kind: 'notice',
       ticketId: row.id,
       text: `${reconcileLabel} 需人工核对 (${finalReason})`,

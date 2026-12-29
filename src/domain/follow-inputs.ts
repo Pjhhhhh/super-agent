@@ -473,12 +473,13 @@ export function escalateFollow(
     }, [])
     const [createdId] = ctx.createTickets({
       workspaceDir: row.workspaceDir,
+      ...(originMeta.originWorkspace ? { originWorkspace: originMeta.originWorkspace } : {}),
       repoCommonDir: row.repoCommonDir,
       eventId,
       origin: { kind: 'user' },
       surface: resolvedChannel.surface,
       clientSessionId: resolvedChannel.clientSessionId,
-      channelRef: buildChannelRef(resolvedChannel, row.workspaceDir),
+      channelRef: buildChannelRef(resolvedChannel, originMeta.originWorkspace ?? row.workspaceDir),
       tasks: [{
         title: `${row.title} (扩权重授权)`,
         instructions: `${text}\n\n[原工单上下文]\n${refs}`,
