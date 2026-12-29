@@ -121,6 +121,21 @@ Status: done
 - **修复**：新增 [token-usage-accounting.ts](../../src/token-usage-accounting.ts) 提供 `mergeMonotonicTokenUsage`、`extractAgyProtocolUsageCandidate` 及按工作区持久化的 `recordRouterScopedTokenUsage` / `readRouterWorkspaceTokenUsage` / `listRouterWorkspaceTokenUsages`；接线 [domain.ts](../../src/domain.ts)（维持 `2959` 行）、[agy-cli-protocol.ts](../../src/adapters/agy-cli-protocol.ts)（降至 `591` 行）、[resident-router.ts](../../src/resident-router.ts)（降至 `928` 行）与 [panel-data.ts](../../src/http/panel-data.ts)（返回 `workspaceRouterTokenUsage` 与严格按目录隔离的 `routerTokenUsageByWorkspace`）。
 - **验证**：新增 [token-observability.test.ts](../../verification/token-observability.test.ts)（脱敏真实 AGY CLI 1.6.4 转录夹具 `agy-1.6.4-no-thinking-tokens.jsonl`），先红后绿覆盖顶层 `thinking_tokens` 保活、单调防回退、`confirmedModel` 回归及跨工作区隔离/重启持久化；同时完成全量 `npm run verify:isolated` 与 `--scenario 03` / `--scenario 04 --live-hosts` 真实宿主门禁。
 
+### T3.3.5 `write` / `exclusive_exec` Worker 冷启动瘦身与写单提示词精简
+
+Status: done
+
+- **实测依据与根因（真实 `agy acp 1.6.5` + `gemini-4-neon-high` 探针）**：`T3.3.1` 仅瘦身 `live_read` Worker，写单/独占执行 Worker 仍载入完整 15 个内置工具（含禁用的 `swarm`、`run_workflow`、`invoke_subagent`、`define_subagent`、`manage_subagents`、`send_message`、`ask_question`、`schedule`、`update_steps`）与默认内置 customizations，探针 Step 1 非缓存输入达 `12,283` tokens（`T3.3.1` Arm B `T-02` 实际 `13,404`）。实测传入 `--include-default-customizations=false --agent super-agent-write-worker`（精确 6 工具）后，Step 1 非缓存输入降至 `6,286`（**-48.8%**），且完整保留工作区 `AGENTS.md` 与 `.agents/skills/` 自动发现。
+- **修复**：
+  1. [agy-cli-helpers.ts](../../src/adapters/agy-cli-helpers.ts)（`361` 行，低于 `600` 上限）：新增 `AGY_WRITE_WORKER_AGENT_NAME`、`AGY_WRITE_WORKER_AGENT_CONTENT`（精确 6 工具：`read_file`、`write_file`、`edit_file`、`run_command`、`manage_task`、`search_web`，`mainAgent: true`）与幂等落盘助手 `ensureIsolatedAgyWorkerAgentFile` / `ensureIsolatedAgyWriteWorkerAgent`（目录 `0o700`、文件 `0o600`）；`resolveAgyWorkerSpawnArgs` 对 `write` / `exclusive_exec` 启用写单瘦身 Agent，`live_read` 保持只读瘦身 Agent，并对 `allowSubagents === true` 与 Orchestrator 模型（保护 `exit_plan_mode` 协议）豁免瘦身；精简 `buildAgyCliWorkerPrompt` 的 `write` 分支并保留全部护栏锚点与 `roPrompt.length < writePrompt.length`。
+  2. [agy-cli.ts](../../src/adapters/agy-cli.ts)（`920` 行，低于 `937` 上限）：将降级标志统一为 `disableSlimWorkerAgentFlags`，`spawnManagedChild` 透传 `isOrchestratorModel` 并在遇旧版 `unknown flag` / `unknown agent` 时自动降级并记忆到后续 `write` 与 `live_read`。
+- **全链路隔离 Arm B 实测对比（`.gemini/tmp/l3-t3-3-5-ab/arm-b-after-t335.json`，`officialDbUntouched: true`、`allSettled: true`、`testExitCode: 0`、`writeAgentFileExists: true`）**：
+  - **有效非缓存 Token 首次低于原生单会话**：Arm B 总有效 **`62,141`** vs Arm A 原生 `65,203`（**-4.70%**，较 `T3.3.1` `85,361` **-27.20%**、较 `T3.1` `114,084` **-45.53%**）；非缓存输入 **`53,794`** vs Arm A `56,308`（**-4.46%**）；总 Token **`155,715`**（较 Arm A `412,303` **-62.23%**、较 `T3.1` `297,037` **-47.58%**）；整体缓存命中率 **`63.50%`**。
+  - **写单 `T-02`（`gemini-4-neon-high`）**：Step 1 冷启动非缓存输入 **`13,404 → 7,114`**（**-46.93%**，纯结构性收益）；整单总 Token **`104,006`**（较 Arm A **-74.77%**）、有效 Token **`32,789`**（较 Arm A **-49.71%**、较 `T3.3.1` `48,240` **-32.03%**）、缓存命中率 **`72.83%`**（vs `T3.3.1` `57.51%`）。
+  - **延迟与分项**：前台等待 **`20.9s`**（较 Arm A `157.9s` **-86.75%**），端到端 **`91.9s`**（较 Arm A **-41.81%**），第 5 轮纯进度查询 **`81ms`** 零模型 Fast Path 直返；`Router` `38,618 / 20,065`（缓存 `49.51%`），`T-01` `13,091 / 9,287`（缓存 `31.41%`）。
+  - **口径说明**：本次 `T-02` 执行 9 步（`T3.3.1` 为 6 步），且 `session/cancel` 发生时机更早（`step 3` 读完文件后、`write_file` 前，续轮命中 `5,652` 缓存；而 `T3.3.1` 在 `4,210`-token `write_file` 后被中断并触发缓存归零 `18,888 / 0`），因此整单 `-32.03%` 有效 Token 降幅同时包含 **Step 1 瘦身与小前缀（纯结构性省 `~6.3k`/首步）** 与中断时机差异；若排除中断重置缓存，瘦身本身仍稳定压低冷启动与每步基础前缀开销。
+- **验证与门禁**：新增 [write-worker-coldstart.test.ts](../../verification/write-worker-coldstart.test.ts)（注册于 [e2e.ts](../../verification/e2e.ts)，先红 0/4 后绿 4/4）并同步更新 [readonly-worker-coldstart.test.ts](../../verification/readonly-worker-coldstart.test.ts)；定向回归 `56/56 PASS`，`npm run check`、`repo-invariants` `10/10 PASS`；全量 `npm run verify:isolated` **`508/508 PASS`**（`fail: 0`、`cancelled: 0`、`skipped: 0`、`376.7s`）；`--scenario 03` 与 `--scenario 04 --live-hosts` 均 **PASS**（AGY/Codex 4 会话 `ptyErrors: 0`，AGY 写单 `40.4k` 总 / `17.4k` 有效 / 缓存 `59%`）。
+
 ## T3.4 L3 退出确认
 
 Status: todo

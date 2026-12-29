@@ -201,6 +201,7 @@ export function buildAgyCliResumeCommand(hostSessionId: string): string {
 }
 
 export const AGY_READONLY_WORKER_AGENT_NAME = 'super-agent-readonly-worker'
+export const AGY_WRITE_WORKER_AGENT_NAME = 'super-agent-write-worker'
 export const SLIM_WORKER_AGENT_UNSUPPORTED_PATTERN = /(?:unknown flag|flag provided but not defined|unknown agent|failed to resolve agent)/i
 
 const AGY_READONLY_WORKER_AGENT_CONTENT = `---
@@ -216,22 +217,46 @@ mainAgent: true
 你是 Super Agent 后台只读 Worker。仅执行只读检查并通过已挂载的 super-agent-worker MCP 工具（sa_worker_report / sa_worker_attention / sa_worker_progress，无需先读 schema）提交结果，严禁修改任何文件。
 `
 
-export function ensureIsolatedAgyReadOnlyWorkerAgent(isolatedGeminiDir: string): string {
-  const agentDir = join(isolatedGeminiDir, 'config', 'agents', AGY_READONLY_WORKER_AGENT_NAME)
+const AGY_WRITE_WORKER_AGENT_CONTENT = `---
+name: ${AGY_WRITE_WORKER_AGENT_NAME}
+description: Super Agent lightweight coding Worker
+tools:
+  - read_file
+  - write_file
+  - edit_file
+  - run_command
+  - manage_task
+  - search_web
+mainAgent: true
+---
+
+你是 Super Agent 后台执行 Worker。仅在授权工作区内完成编码、测试与本地提交，并通过已挂载的 super-agent-worker MCP 工具（sa_worker_report / sa_worker_attention / sa_worker_progress，无需先读 schema）回报结果；严禁越权或调用子代理。
+`
+
+function ensureIsolatedAgyWorkerAgentFile(isolatedGeminiDir: string, name: string, content: string): string {
+  const agentDir = join(isolatedGeminiDir, 'config', 'agents', name)
   const agentFile = join(agentDir, 'agent.md')
   mkdirSync(agentDir, { recursive: true, mode: 0o700 })
   chmodSync(agentDir, 0o700)
   let needsWrite = true
   try {
-    needsWrite = readFileSync(agentFile, 'utf8') !== AGY_READONLY_WORKER_AGENT_CONTENT
+    needsWrite = readFileSync(agentFile, 'utf8') !== content
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
   if (needsWrite) {
-    writeFileSync(agentFile, AGY_READONLY_WORKER_AGENT_CONTENT, { mode: 0o600 })
+    writeFileSync(agentFile, content, { mode: 0o600 })
     chmodSync(agentFile, 0o600)
   }
-  return AGY_READONLY_WORKER_AGENT_NAME
+  return name
+}
+
+export function ensureIsolatedAgyReadOnlyWorkerAgent(isolatedGeminiDir: string): string {
+  return ensureIsolatedAgyWorkerAgentFile(isolatedGeminiDir, AGY_READONLY_WORKER_AGENT_NAME, AGY_READONLY_WORKER_AGENT_CONTENT)
+}
+
+export function ensureIsolatedAgyWriteWorkerAgent(isolatedGeminiDir: string): string {
+  return ensureIsolatedAgyWorkerAgentFile(isolatedGeminiDir, AGY_WRITE_WORKER_AGENT_NAME, AGY_WRITE_WORKER_AGENT_CONTENT)
 }
 
 export function resolveAgyWorkerSpawnArgs(params: {
@@ -240,17 +265,21 @@ export function resolveAgyWorkerSpawnArgs(params: {
   readonly isolatedGeminiDir: string
   readonly accessMode: AccessMode
   readonly allowSubagents?: boolean
-  readonly disableSlimReadOnlyAgentFlags?: boolean
-}): { readonly args: string[]; readonly usedSlimReadOnlyAgent: boolean } {
+  readonly isOrchestratorModel?: boolean
+  readonly disableSlimWorkerAgentFlags?: boolean
+}): { readonly args: string[]; readonly usedSlimWorkerAgent: boolean; readonly slimAgentName: string | null } {
   if (!params.usesDefaultBaseArgs) {
-    return { args: [...params.baseArgs], usedSlimReadOnlyAgent: false }
+    return { args: [...params.baseArgs], usedSlimWorkerAgent: false, slimAgentName: null }
   }
   const args = ['acp', '--stdio', '--dangerously-skip-permissions', '--gemini-dir', params.isolatedGeminiDir, '--app-data-dir', 'antigravity-cli']
-  if (params.accessMode === 'live_read' && params.allowSubagents !== true && params.disableSlimReadOnlyAgentFlags !== true) {
-    args.push('--include-default-customizations=false', '--agent', ensureIsolatedAgyReadOnlyWorkerAgent(params.isolatedGeminiDir))
-    return { args, usedSlimReadOnlyAgent: true }
+  if (params.allowSubagents === true || params.isOrchestratorModel === true || params.disableSlimWorkerAgentFlags === true) {
+    return { args, usedSlimWorkerAgent: false, slimAgentName: null }
   }
-  return { args, usedSlimReadOnlyAgent: false }
+  const slimAgentName = params.accessMode === 'live_read'
+    ? ensureIsolatedAgyReadOnlyWorkerAgent(params.isolatedGeminiDir)
+    : ensureIsolatedAgyWriteWorkerAgent(params.isolatedGeminiDir)
+  args.push('--include-default-customizations=false', '--agent', slimAgentName)
+  return { args, usedSlimWorkerAgent: true, slimAgentName }
 }
 
 export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly useSeatbelt?: boolean }): string {
@@ -294,11 +323,12 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly
     ].join('\n')
   }
 
-  const modeRules = [
-    seatbeltActive
-      ? '- 当前为写模式（accessMode=write），工作区写入（含 .git/hooks 保护）与凭据隔离已由 OS 内核沙箱强制执行；当前在授权目录与私有 TMPDIR 内以 Turbo 全自动权限执行（无需规避管道、重定向或常用开发命令）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。'
-      : '- 当前为写模式（accessMode=write），受独立 worktree 工作区隔离与凭据护栏约束；当前在授权目录内以 Turbo 全自动权限执行（优先使用内置读写/搜索工具与 && 串联的简单命令；若触发权限询问，含管道/重定向/子命令替换的命令会被兜底策略拒绝）。若处于 Git 工作树，调用 sa_worker_report 前必须精确 git add 修改文件并完成本地 git commit（严禁 git add -A 与 git push；合入主分支或创建 PR 由 Coordinator 负责），summary 建议采用「1 句结论 + - 要点列表」。',
-  ]
+  const modeRule = seatbeltActive
+    ? '- 写模式（write，OS 内核沙箱隔离）：Turbo 全自动权限执行；Git 工作树结束前精确 git add 并完成本地 git commit（严禁 git add -A 与 git push，合入或 PR 由 Coordinator 负责）。'
+    : '- 写模式（write，独立 worktree 隔离）：Turbo 全自动权限执行，优先内置读写与 && 命令（兜底询问会拒管道/重定向）；Git 工作树结束前精确 git add 并完成本地 git commit（严禁 git add -A 与 git push，合入或 PR 由 Coordinator 负责）。'
+  const subagentRule = ctx.allowSubagents === true
+    ? '- 已按用户要求显式授权子代理（allowSubagents=true）：可按需调 invoke_subagent / define_subagent / manage_subagents，须待其结束清理后再回报。'
+    : '- 禁止调用 invoke_subagent / define_subagent / run_workflow / swarm，须在当前会话直接完成。'
 
   return [
     '[Super Agent Worker Assignment]',
@@ -309,14 +339,9 @@ export function buildAgyCliWorkerPrompt(ctx: LaunchContext, options?: { readonly
     `role: ${ctx.role}`,
     '',
     '[执行纪律]',
-    '- 结束前调用 sa_worker_report，提供 summary、accepted 布尔值、evidence 与实际已处理的 requirementsVersion（summary 直接面向用户展示，严禁写入内部 ticketId 如 T-xx、assignmentId 或 worktree 物理路径）。追加输入只在处理完毕后上报对应版本。交付由 Coordinator 负责。',
-    '- 长任务或多文件审计在阶段完成或每 2–3 分钟调用 sa_worker_progress 上报检查点。',
-    ctx.allowSubagents === true
-      ? '- 本工单已按用户要求显式授权子代理（allowSubagents=true）：可按需调用 invoke_subagent / define_subagent / manage_subagents 协作，但必须等待所有子代理结束并清理后再调用 sa_worker_report；严禁越权触碰敏感路径。'
-      : '- 禁止调用 invoke_subagent、define_subagent、run_workflow 或 swarm 委派子代理（会导致当前执行轮在子代理返回前提前结束）；所有目录检查、文件读写、测试与 sa_worker_report 必须在当前会话内直接完成。',
-    ...modeRules,
-    '- 你是受 Coordinator 调度的后台 Worker，严禁调用 /mcp 的 Router 控制工具（如 sa_submit、sa_follow、sa_control）以防递归拆单。',
-    `- 请通过已挂载的 super-agent-worker MCP 工具向 ${ctx.workerMcpUrl} 上报（无需先读 schema）：sa_worker_progress({ checkpoint, evidence? })、sa_worker_attention({ kind: "question"|"approval", prompt, options? })、sa_worker_report({ summary, accepted: boolean, requirementsVersion, evidence? })。`,
+    modeRule,
+    subagentRule,
+    `- 结束前调 ${ctx.workerMcpUrl} 的 MCP 工具（无需先读 schema）：sa_worker_report({ summary, accepted, requirementsVersion, evidence? })（summary 面向用户，勿含 T-xx/assignmentId/物理路径，建议「1句结论 + - 要点」）；阶段进展调 sa_worker_progress，需决策调 sa_worker_attention；禁调 Router 控制工具。`,
     '',
     '[工作区边界]',
     workspaceSection,

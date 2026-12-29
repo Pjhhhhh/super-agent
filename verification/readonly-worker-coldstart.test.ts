@@ -156,7 +156,7 @@ test('readonly-worker-coldstart: live_read 默认落盘只读瘦身 agent.md 并
   }
 })
 
-test('readonly-worker-coldstart: write / exclusive_exec / live_read+allowSubagents 严禁启用瘦身 agent', async () => {
+test('readonly-worker-coldstart: write / exclusive_exec 不误用只读 agent 且 live_read+allowSubagents 豁免瘦身', async () => {
   const fx = makeFixture('sa-ro-slim-neg-')
   const fakeAgy = createFakeAgyBinary(fx.root, fx.argvLogPath)
   const adapter = new AgyCliAdapter({
@@ -180,10 +180,16 @@ test('readonly-worker-coldstart: write / exclusive_exec / live_read+allowSubagen
     }
     const invocations = readArgvLog(fx.argvLogPath)
     assert.equal(invocations.length, 3)
-    for (const [idx, args] of invocations.entries()) {
-      assert.ok(!args.includes('--include-default-customizations=false'), `用例 ${idx} 不得包含 --include-default-customizations=false: ${args.join(' ')}`)
-      assert.ok(!args.includes('--agent'), `用例 ${idx} 不得包含 --agent: ${args.join(' ')}`)
+    for (const idx of [0, 1] as const) {
+      const args = invocations[idx]!
+      assert.ok(args.includes('--include-default-customizations=false'), `用例 ${idx} 应启用写单瘦身: ${args.join(' ')}`)
+      const agentIdx = args.indexOf('--agent')
+      assert.ok(agentIdx >= 0 && args[agentIdx + 1] === 'super-agent-write-worker', `用例 ${idx} 应使用 super-agent-write-worker: ${args.join(' ')}`)
+      assert.ok(!args.includes(EXPECTED_AGENT_NAME), `用例 ${idx} 严禁误用只读 agent: ${args.join(' ')}`)
     }
+    const subArgs = invocations[2]!
+    assert.ok(!subArgs.includes('--include-default-customizations=false'), `live_read+allowSubagents 不得包含 --include-default-customizations=false: ${subArgs.join(' ')}`)
+    assert.ok(!subArgs.includes('--agent'), `live_read+allowSubagents 不得包含 --agent: ${subArgs.join(' ')}`)
   } finally {
     adapter.close()
     fx.cleanup()
