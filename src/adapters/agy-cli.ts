@@ -131,7 +131,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
   private onAsyncError?: (info: AgyCliAsyncError) => void
   private onAsyncEvent?: (event: WorkerAsyncEvent) => void
   private readonly promptTimeoutMs: number
-  private disableSlimReadOnlyAgentFlags = false
+  private disableSlimWorkerAgentFlags = false
   private closed = false
 
   constructor(private readonly options: AgyCliAdapterOptions) {
@@ -428,7 +428,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     const maxAttempts = 3
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (this.closed) throw new Error('AgyCliAdapter 已关闭')
-      const { child, workerGeminiDir, seatbeltProfile, usedSlimReadOnlyAgent } = this.spawnManagedChild({
+      const { child, workerGeminiDir, seatbeltProfile, usedSlimWorkerAgent } = this.spawnManagedChild({
         assignmentId: ctx.assignmentId, generation: ctx.generation, accessMode: ctx.accessMode,
         workspaceDir: effectiveCwd, repoCommonDir: noWorkspace ? undefined : ctx.repoCommonDir,
         workerTokenPath: ctx.workerTokenPath, model: roleModel.model,
@@ -622,8 +622,8 @@ export class AgyCliAdapter implements HostWorkerAdapter {
         try { child.stdin?.end() } catch {}
         if (session.pgid && session.pgid > 0) try { process.kill(-session.pgid, 'SIGKILL') } catch {}
         const combinedErr = `${error instanceof Error ? error.message : String(error)} ${session.stderrTail}`
-        if (usedSlimReadOnlyAgent && !this.disableSlimReadOnlyAgentFlags && attempt < maxAttempts && !this.closed && SLIM_WORKER_AGENT_UNSUPPORTED_PATTERN.test(combinedErr)) {
-          this.disableSlimReadOnlyAgentFlags = true
+        if (usedSlimWorkerAgent && !this.disableSlimWorkerAgentFlags && attempt < maxAttempts && !this.closed && SLIM_WORKER_AGENT_UNSUPPORTED_PATTERN.test(combinedErr)) {
+          this.disableSlimWorkerAgentFlags = true
           continue
         }
         throw error
@@ -809,19 +809,21 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     readonly workspaceDir: string; readonly repoCommonDir?: string; readonly workerTokenPath: string
     readonly model?: string | null; readonly resolvedOrchestrator: ResolvedOrchestratorSnapshot | null
     readonly allowSubagents?: boolean; readonly env: NodeJS.ProcessEnv; readonly noWorkspace: boolean
-  }): { child: ChildProcess; workerGeminiDir: string | null; seatbeltProfile: SeatbeltProfile | null; usedSlimReadOnlyAgent: boolean } {
+  }): { child: ChildProcess; workerGeminiDir: string | null; seatbeltProfile: SeatbeltProfile | null; usedSlimWorkerAgent: boolean } {
     const safeId = p.assignmentId.replace(/[^A-Za-z0-9._-]/g, '_')
     const assignmentTmpDir = join(this.options.paths.homeDir, 'tmp', `${safeId}-g${p.generation}`)
     mkdirSync(assignmentTmpDir, { recursive: true, mode: 0o700 })
     p.env.TMPDIR = assignmentTmpDir; p.env.TMP = assignmentTmpDir; p.env.TEMP = assignmentTmpDir
-    const workerGeminiDir = this.usesDefaultBaseArgs && isAgyOrchestratorModel(p.model)
+    const isOrchestrator = isAgyOrchestratorModel(p.model)
+    const workerGeminiDir = this.usesDefaultBaseArgs && isOrchestrator
       ? ensureIsolatedAgyWorkerGeminiDir(this.options.paths.homeDir, p.assignmentId, p.generation, p.resolvedOrchestrator)
       : null
     const effectiveGeminiDir = workerGeminiDir || (this.usesDefaultBaseArgs ? ensureIsolatedAgyGeminiDir(this.options.paths.homeDir) : null)
-    const { args: spawnArgs, usedSlimReadOnlyAgent } = resolveAgyWorkerSpawnArgs({
+    const { args: spawnArgs, usedSlimWorkerAgent } = resolveAgyWorkerSpawnArgs({
       usesDefaultBaseArgs: this.usesDefaultBaseArgs, baseArgs: this.baseArgs,
       isolatedGeminiDir: effectiveGeminiDir ?? '', accessMode: p.accessMode,
-      allowSubagents: p.allowSubagents, disableSlimReadOnlyAgentFlags: this.disableSlimReadOnlyAgentFlags,
+      allowSubagents: p.allowSubagents, isOrchestratorModel: isOrchestrator,
+      disableSlimWorkerAgentFlags: this.disableSlimWorkerAgentFlags,
     })
     if (this.usesDefaultBaseArgs && this.useSeatbelt && process.platform === 'darwin' && existsSync(SANDBOX_EXEC_PATH)) {
       p.env.ARCHIFY_CHROME_NO_SANDBOX = '1'
@@ -835,10 +837,10 @@ export class AgyCliAdapter implements HostWorkerAdapter {
       })
       return {
         child: spawnWithSeatbelt({ profile: seatbeltProfile, command: this.agyBin, args: spawnArgs, cwd: p.workspaceDir, env: p.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true }),
-        workerGeminiDir, seatbeltProfile, usedSlimReadOnlyAgent,
+        workerGeminiDir, seatbeltProfile, usedSlimWorkerAgent,
       }
     }
-    return { child: spawn(this.agyBin, spawnArgs, { cwd: p.workspaceDir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: p.env }), workerGeminiDir, seatbeltProfile: null, usedSlimReadOnlyAgent }
+    return { child: spawn(this.agyBin, spawnArgs, { cwd: p.workspaceDir, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: p.env }), workerGeminiDir, seatbeltProfile: null, usedSlimWorkerAgent }
   }
 
   async resumeSession(
