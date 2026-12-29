@@ -53,6 +53,11 @@ export interface QueuedUserMessage {
   readonly text: string
 }
 
+export interface UndeliveredAgyMessages {
+  readonly earliestUser: QueuedUserMessage | null
+  readonly hasNonUser: boolean
+}
+
 export interface LastInjectedQueued {
   readonly expectedUserCount: number
   readonly text: string
@@ -70,6 +75,7 @@ export interface TranscriptTailInfo {
   readonly lastUserMarker: string
   readonly hasStepAfterLastUser: boolean
   readonly lastUserMediaPaths: string[]
+  readonly lastUserText?: string
 }
 
 export interface DeliveredOutboxItem {
