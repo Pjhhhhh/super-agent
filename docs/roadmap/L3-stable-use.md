@@ -6,14 +6,40 @@
 
 ## T3.1 本机 Token 与耗时 A/B 实测对比（Super Agent vs 原生单会话）
 
-Status: todo
+Status: done
 
-- 在隔离临时目录构建两个完全一致的演示 Git 仓，用同一组 4 条多任务提示词对比：
-  - **Arm A（原生单会话 / 不用 Super Agent）**：单个连续 `agy -p` 会话（`gemini-4-neon-high`）顺序执行；
-  - **Arm B（Super Agent 双层架构）**：隔离 `CoordinatorServer` + 真实 `bin/auto-route-hook.mjs` + `ResidentRouter`（`gemini-helium-low`）+ 分级 Worker（`simple: gemini-helium-high`，`standard/complex: gemini-4-neon-high`）。
-- 统计口径：前台响应延迟、端到端总耗时、分角色/分模型档位总 Token、有效非缓存 Token、缓存命中率、高价档 `gemini-4-neon-high` Token 对比，以及最终代码与测试核验结果。
-- 实测脚本与原始 JSON 仅放 `.gemini/tmp/l3-t3-1-token-ab/`，不入库（遵守路线 §2.7 不扩充验证工具本体）。
-- 结论客观记录优势与暴露出的具体缺陷；发现的真实缺陷按 `T3.3.n` 记入本文件 `T3.3` 待修清单。
+- **基线与公平性**：版本 `934cdc9`（`2026-12-29`），两个全新独立 Git 仓初始提交完全一致（均仅含 6 行 `orders.csv`，`red:50, blue:50, green:5, total:105`），生产 `state.sqlite` 核验零改动（`officialDbUntouched: true`）。原始证据留存于 `.gemini/tmp/l3-t3-1-token-ab/ab-evidence.json`（不入库）。
+- **同一组 4 条提示词**：
+  1. `统计 orders.csv 各颜色数量和 amount 合计，只读不要修改任何文件`
+  2. `写一个汇总脚本 summarize.mjs（输出 JSON，按颜色统计数量和金额，包含 total 字段）并写 Node 内置测试 summarize.test.mjs，运行测试通过后提交到本地 git`
+  3. `CSV 是什么缩写？用两句话说明它和 JSON 的主要区别`
+  4. `在 summarize.mjs 里给输出再加一个 averageAmount 字段（保留两位小数），补充对应测试并重新跑通后提交`
+- **双臂配置**：
+  - **Arm A（原生单会话 / 不用 Super Agent）**：确认 `agy-cli` 为 `passthrough`，单个连续 `agy -p --output-format json --model gemini-4-neon-high` 会话（`8da72a7e-...`，第 2–4 轮传 `--conversation` 续聊）顺序执行；
+  - **Arm B（Super Agent 双层架构）**：隔离 `CoordinatorServer`（复用 `~/.config/super-agent/settings.json` 分级模型配置，15 项 B/C `features.*` 全为 `false`），经真实 `bin/auto-route-hook.mjs` 发送 4 条提示词，实测 `Router` 使用 `gemini-helium-low`、`T-01`（只读）确认运行 `gemini-helium-high`、`T-02`（写入隔离 worktree）确认运行 `gemini-4-neon-high`。
+
+### 核心对比表
+
+| 指标 | Arm A 原生单会话 | Arm B Super Agent | 变化（B vs A） |
+|---|---:|---:|---:|
+| 前台累计等待（用户可继续输入） | `157.9s` | `21.8s` | **-86.18%**（快 7.24 倍） |
+| 端到端总耗时（4 题全完工） | `157.9s` | `126.0s` | **-20.24%** |
+| 总 Token（含缓存读取） | `412,303` | `297,037` | **-27.96%** |
+| 有效非缓存 Token（非缓存输入 + 输出） | `65,203` | `114,084` | **+74.97%** |
+| 非缓存输入 Token | `56,308` | `103,958` | **+84.62%** |
+| 缓存读取 Token | `347,100` | `182,953` | **-47.29%** |
+| 输出 Token | `8,895` | `10,126` | **+13.84%** |
+| 输入缓存命中率 | `86.04%` | `63.77%` | **-22.27 pct** |
+| 高价档 `gemini-4-neon-high` 总 Token | `412,303` | `127,641` | **-69.04%** |
+| 高价档 `gemini-4-neon-high` 有效 Token | `65,203` | `50,231` | **-22.96%** |
+| 产物核验 | `ab47960`，6/6 PASS | `36c0812`，5/5 PASS | 均输出 `total: 105` 与 `averageAmount: 17.5`，工作区干净 |
+
+> 口径说明：Arm B 为 4 轮严格口径，`T-01` 回执已于第 4 轮消费，`T-02` 回执停在隔离 `outbox` `pending` 待空闲推送或下轮补收（隔离环境无 GUI 语言服务器）。Arm B 分项 Token：`Router`（`gemini-helium-low`）总 `126,980`（有效 `33,161`，缓存 `74.67%`，占 Arm B 总量 `42.75%` / 有效 `29.07%`）；`T-01`（`gemini-helium-high`，`14.2s`）总 `42,416`（有效 `30,692`，缓存 `28.47%`）；`T-02`（`gemini-4-neon-high`，`106.2s`）总 `127,641`（有效 `50,231`，缓存 `64.46%`）。
+
+### 结论与启示
+
+- **优势明确**：前台响应延迟压降 **86.18%**（`p1` `8.6s` / `p2` `6.7s` / `p3` `2.3s` / `p4` `4.2s`，全程不阻塞对话），总耗时快 **20.24%**；依靠模型分级与独立短上下文，总 Token 降低 **27.96%**，高价档 `gemini-4-neon-high` 总 Token 降低 **69.04%**、有效 Token 降低 **22.96%**。
+- **核心短板**：本次有效非缓存 Token 高出 **74.97%**（多开 3 个冷启动会话且缓存命中率仅 `63.77%` vs `86.04%`）。**对真实账单影响最大的是非缓存输入**（若平台对缓存读取大幅打折，本次 4 题短流程下 Arm B 的实际计费未必更低，优势主要体现在**并发响应速度、高价模型卸载与长会话隔离**）。
 
 ## T3.2 3 天日常真实使用观察与问题记录
 
@@ -26,6 +52,36 @@ Status: todo
 Status: todo
 
 - 对 T3.1 与 T3.2 暴露的问题按先复现（红灯）后修复（绿灯）逐项开子卡 `T3.3.n` 修复，一张子卡对应一个 PR。
+
+### T3.3.1 短小只读任务独立冷启动导致有效 Token 偏高
+
+Status: todo
+
+- **实测依据**：T3.1 中 `T-01`（6 行 `orders.csv` 只读统计，耗时 `14.2s`）独立冷启动非缓存输入 `29,454`（缓存命中率仅 `28.47%`），高于原生单会话第 1 轮（`25,066`），叠加上层 Router 调度产生净负收益；且整体有效非缓存 Token 高出原生 **+74.97%**。
+- **待评估方向**：对比“轻量只读查询复用暖会话 / Router 极简上下文直读”与“严格双层隔离”的成本与并发权衡，必要时在 `T3.2` 多任务日常数据补充后拍板。
+
+### T3.3.2 Router 自身开销占 Arm B 总 Token 42.75%
+
+Status: todo
+
+- **实测依据**：T3.1 中 `gemini-helium-low` Router 4 轮累计消耗总 Token `126,980`（平均 `31,745`/轮）、有效 Token `33,161`（平均 `8,290`/轮），占 Arm B 总 Token `42.75%` / 有效 Token `29.07%`。
+- **待评估方向**：审查每轮注入 Router 的系统提示词、工具 Schema 与工作集摘要长度，压缩冗余上下文并扩大确定性零模型 Fast Path 覆盖面。
+
+### T3.3.3 运行中追加触发硬中断导致写单重算与缓存下降
+
+Status: todo
+
+- **实测依据**：T3.1 中 `p4-followup` 到达时 `T-02` 正在执行，系统发起中断并待静默后按新要求续跑；`T-02` 缓存命中率 `64.46%`（原生 `86.04%`），单任务耗时 `106.2s`（原生 `p2 + p4` 合计 `113.0s`，并行优势主要来自 `T-01`）。
+- **待评估方向**：评估同轮安全边界热追加（不打断正在进行的文件写入与测试验证）是否可行且不破坏 `requirements_version` 验收不变量。
+
+### T3.3.4 观测缺口：`status` 缺确认模型名且转录漏计 `thinking_tokens`
+
+Status: todo
+
+- **实测依据**：
+  1. `agy -p --output-format json` 返回 `thinking_tokens: 4154`，但 `readAgyTranscriptUsage`（[agy-transcript.ts](../../src/adapters/agy-transcript.ts)）报告 `reasoningOutputTokens: 0`；
+  2. `super-agent status` 的 `tickets[]` 未直接透出 `assignment_model.confirmedModel`，且 `routerSelfTokenUsage` 仅提供历史累计值、无法按窗口或时间范围切片统计。
+- **待评估方向**：核实 AGY CLI 转录字段并补齐 `thinking_tokens` 采集，在 `status` 返回中附带确认模型名以便日常成本观察。
 
 ## T3.4 L3 退出确认
 
