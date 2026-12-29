@@ -6,6 +6,7 @@
 
 - **当前主入口**：仅开放 **AGY App**（`agy-app` 前台入口，后台 `Worker` 走 `agy-cli` 执行池 `AgyCliAdapter`）。默认策略 `DEFAULT_AUTO_ROUTE_POLICY.defaultMode === 'passthrough'`。
 - **开关状态**：全部 15 个 B/C 类 `features` 键默认为 `false`（代码保留不删除），可在 `~/.config/super-agent/settings.json` 按需开启。
+- **L2 核心闭环验收**：已于 `2026-12-29` 在版本 `63a4a7f` 完成 AGY App 10 步用户亲手验收（原窗收件达“完整可用”），当前进入 **L3 稳定使用**阶段。
 - **状态枚举**：`核心（当前层）` | `已关闭（features.xxx）` | `未实现`。其中 F 类冻结模块保持开启但不改不扩。
 
 ## 2. 17 项非云端目标追踪矩阵
