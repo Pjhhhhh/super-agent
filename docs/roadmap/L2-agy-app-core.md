@@ -27,7 +27,7 @@ Status: done
 
 ## T2.2 逐项修复
 
-Status: todo（依赖 T2.1）
+Status: done（依赖 T2.1）
 
 - 每个失败步骤开一张子卡，追加在本节下方，标题写成“T2.2.n 步骤 X：现象”。
 - 每张子卡：先从真实入口写出失败用例（回归测试必须走外部入口，不能手工 `store.saveDoc`），再修复，一张卡一个 PR。
@@ -48,6 +48,21 @@ Status: done
 - **根因**：1）[agy-report-draft.ts](../../src/adapters/agy-report-draft.ts) 扫描含 `sa_worker_report` 与 `禁止` 的转录行时未排除 `USER_INPUT` / `role === 'user'` / `<USER_REQUEST>` / `[Super Agent Worker Assignment]` 行，将 Worker 初始提示词误抓为 `deniedReason`；2）[receipt-format.ts](../../src/receipt-format.ts) 对 `可通过 sa_read report-draft:T-xx 分页查看全文` 直接挖空 `T-xx`，在面向用户的回执中留下损坏引用 `sa_read report-draft:`。
 - **修复**：`extractLatestReportDraftFromTranscript` 跳过用户提示词行再提取 `lastDenied`；`formatReceiptBody` 在散文脱敏前先将 `可通过 sa_read report-draft:T-xx 分页查看全文` 替换为用户可读引导（`可在侧栏面板查看或回复「查看报告草稿」`），代码块保持字节级保真。
 - **验证**：新增 [report-draft-receipt.test.ts](../../verification/report-draft-receipt.test.ts)（先红后绿，含真实提示词反例、真实拒绝正例对照及代码块保真测试）。
+
+### T2.2.3 10 步全链路隔离复验
+
+Status: done
+
+- **基线**：`main` `39f90ae`（含 T2.2.1 与 T2.2.2 修复）；隔离端口 `61157`，默认 15 个 B/C 类 `features.*` 全为 `false`，生产 `state.sqlite` 前后基线一致（`officialDbUntouched: true`）；完整证据见本地 `.gemini/tmp/l2-t2-2/10-step-evidence.json`。
+- **结果**：**10/10 全部通过**（全程真实 `bin/auto-route-hook.mjs`、`ResidentRouter` 与 `agy-cli` Worker，零替身）：
+  1. 交办 A（6397ms，`T-01` `live_read`）；2. 交办 B（7006ms，`T-02` `write`，独立 worktree `T-02-g1`，与 A 并发重叠 `129ms`）；3. 照常聊天（2004ms，自动补收 A 结果并直接答 CSV 缩写，工单数 `2 -> 2`）；
+  4. 定向追加（4836ms，`T-02` 运行态实测 `reqVer: 1 -> 2`，`T-01` 未受影响仍为 `completed` / `reqVer: 1`，工单数 `2 -> 2`）；
+  5. 查进度（11968ms，准确列出 `T-01` 已完成与 `T-02` 等待确认输出格式及 `total` 字段）；
+  6. 回答提问（真实 `sa_worker_attention` `4dd17fb6-c55c-4b7e-93d4-a44ed3a9a28b`，答复「输出 JSON」后 `pending -> resolved`，`T-02` 恢复运行）；
+  7. 暂停（4485ms，`T-02` `running -> paused`，`pgid=279` `status=stopped` / `pgidAlive=false`）；
+  8. 重启（旧 PID `98971` 退出，同端口重启为 PID `2216`，`T-01` 仍 `completed`/`gen=1`，`T-02` 仍 `paused`/`gen=1`，`handles` `2 -> 2`，`outbox` `2 -> 2` 无重发）；
+  9. 恢复（6565ms，`T-02` `paused -> running`，`gen=2` 复用同一 worktree `.../worktrees/eceb5668/T-02-g1`，`sameWorktree: true`）；
+  10. 收结果（原窗回执达“基础可用”，`pendingOutboxAfterCount: 0`；`T-01` 与 `T-02` 均为 `completed`；`local_delivery` 已快进合入主仓 `f5f6a83c3694`，`gitStatus` 干净；主仓实跑 `summarize.mjs` 带参/无参均输出 `{"total":105,"red":50,"blue":50,"green":5}`，`node --test summarize.test.mjs` **4/4 PASS**）。
 
 ## T2.3 用户亲手验收
 
