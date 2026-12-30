@@ -61,19 +61,19 @@ const VERIFICATION_ANY_ALLOWLIST = new Map([
 ])
 
 const SRC_FILE_LINE_ALLOWLIST = new Map([
-  ['src/adapters/agy-cli.ts', 937],
+  ['src/adapters/agy-cli.ts', 920],
   ['src/adapters/codex-app-server.ts', 2001],
   ['src/assignment-supervisor.ts', 777],
   ['src/cli.ts', 312],
   ['src/contracts.ts', 1388],
-  ['src/domain.ts', 2959],
+  ['src/domain.ts', 2957],
   ['src/forge-channel.ts', 994],
   ['src/http-mcp.ts', 939],
   ['src/input-evidence.ts', 729],
   ['src/model-proof.ts', 805],
   ['src/outbox-relay.ts', 866],
   ['src/panel.ts', 2333],
-  ['src/resident-router.ts', 932],
+  ['src/resident-router.ts', 928],
   ['src/store.ts', 966],
   ['src/watchdog-semantic.ts', 790],
   ['src/watchdog.ts', 1026],
