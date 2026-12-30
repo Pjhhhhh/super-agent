@@ -143,7 +143,8 @@ export function readHookStdin(): Promise<string> {
 export function resolveHomeDir(override: string): string {
   const officialHome = resolve(join(homedir(), '.local', 'state', 'super-agent'))
   const target = resolve(override || process.env.SUPER_AGENT_HOME?.trim() || officialHome)
-  if (process.env.SA_ISOLATED_TEST === '1' && target === officialHome) {
+  const realOfficialHome = process.env.SA_REAL_OFFICIAL_HOME?.trim()
+  if (process.env.SA_ISOLATED_TEST === '1' && (target === officialHome || (realOfficialHome && target === resolve(realOfficialHome)))) {
     throw new Error('隔离测试禁止访问正式 SUPER_AGENT_HOME')
   }
   return target

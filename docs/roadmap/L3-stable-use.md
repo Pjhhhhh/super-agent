@@ -35,11 +35,12 @@ Status: done
 
 ## T3.4 修复全量回归的正式库误报
 
-Status: todo
+Status: done
 
 - 现象：`npm run verify:isolated` 508/508 全部通过，仍以退出码 1 结束，报错“检测到正式 state.sqlite 在隔离测试期间被修改”。
 - 根因：`verification/isolated.mjs` 只比较正式库的 mtime；常驻守护进程即使在 `passthrough` 下也会写库，所以检查分不出“测试污染”和“守护进程正常写入”。
-- 验收：守护进程常驻时，全量回归连续两次退出码为 0；人为让测试写一次正式库，检查仍然报错（必败反例）。
+- 修复：守护进程在运行时不再比较 mtime，改由 `SA_REAL_OFFICIAL_HOME` 在测试进程内拦截对真实正式目录的访问；守护进程没在运行时，照旧比较 mtime。
+- 验收：`verification/isolation-guard.test.ts` 经真实入口 `isolated.mjs` 覆盖 3 种情况，其中 2 种是必败反例；守护进程常驻时全量回归 511/511，退出码 0。
 
 ## T3.5 补做复核，并对成本优化做整改复验收
 
