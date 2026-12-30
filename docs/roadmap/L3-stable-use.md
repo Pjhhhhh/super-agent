@@ -78,7 +78,7 @@ Status: doing
 Status: done（待 T3.5 复验收）
 
 - 现象：交付结论先写成一句话放进回执，判定函数再用 3 条正则从文字里读回来（#109、#112、#114、#117 反复修）。快进失败的工单即使用户后来手动合入，也永远显示“待合入”。
-- 改动：`deriveCompletedDeliveryStage` 只认交付记录、工作区检查和 Git 祖先关系，删掉散文输入和 3 条正则；提交已在主分支即判已交付。回执合入说明和通知标题统一由 `delivery-truth.ts` 生成。`src` 净减 7 行。
+- 改动：`deriveCompletedDeliveryStage` 只认交付记录、工作区检查和 Git 祖先关系，删掉散文输入和 3 条正则；提交已在主分支即判已交付。回执合入说明和通知标题统一由 `delivery-truth.ts` 生成。`src` 净减 5 行。
 - 验收：`verification/delivery-truth.test.ts` 先红后绿，共 3 个用例，含伪造“已合入”和“尚未合入”两个必败反例；相关回归 19/19，形式化不变量通过。
 
 ## T3.9 结构说明与架构图
