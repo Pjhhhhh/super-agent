@@ -52,13 +52,15 @@ export function isPathInsideOrSame(childDir: string, parentDir: string): boolean
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
+export function assertIsolatedTestHomeAllowed(target: string): void {
+  const forbidden = [join(homedir(), '.local', 'state', 'super-agent'), process.env.SA_REAL_OFFICIAL_HOME?.trim() || '']
+  if (process.env.SA_ISOLATED_TEST === '1' && forbidden.some(home => home && resolve(home) === target)) throw new Error('隔离测试禁止访问正式 SUPER_AGENT_HOME')
+}
+
 export function resolveSuperAgentHome(override?: string): string {
-  const officialHome = resolve(join(homedir(), '.local', 'state', 'super-agent'))
   const raw = override?.trim() || process.env.SUPER_AGENT_HOME?.trim()
-  const resolved = raw ? resolve(raw) : officialHome
-  if (process.env.SA_ISOLATED_TEST === '1' && resolved === officialHome) {
-    throw new Error('隔离测试禁止访问正式 SUPER_AGENT_HOME')
-  }
+  const resolved = raw ? resolve(raw) : resolve(join(homedir(), '.local', 'state', 'super-agent'))
+  assertIsolatedTestHomeAllowed(resolved)
   return resolved
 }
 
