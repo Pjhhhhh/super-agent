@@ -1367,10 +1367,10 @@ async function checkDeliveryStageDraftWatchdogAndReceiptIntegrityInvariant(): Pr
     if (deriveCompletedDeliveryStage({ accessMode: 'write', gitDeliveryMode: 'local_only', isolateWorktree: true, latestReportId: 'r1', reportAccepted: true, hasWorktree: true, worktreeBaseCommit: 'aaa', localDelivery: zeroLocal }) !== 'delivery_unconfirmed') {
       throw new Error('Invariant 11f violated: zero-commit local_delivery reported delivered')
     }
-    if (deriveCompletedDeliveryStage({ accessMode: 'write', gitDeliveryMode: 'local_only', isolateWorktree: true, latestReportId: 'r1', reportAccepted: true, reportSummary: '独立工作树未产生新提交', hasWorktree: false }) !== 'delivery_unconfirmed') {
+    if (deriveCompletedDeliveryStage({ accessMode: 'write', gitDeliveryMode: 'local_only', isolateWorktree: true, latestReportId: 'r1', reportAccepted: true, hasWorktree: false }) !== 'delivery_unconfirmed') {
       throw new Error('Invariant 11f violated: historical zero-commit reported delivered')
     }
-    if (deriveCompletedDeliveryStage({ accessMode: 'write', gitDeliveryMode: 'local_only', isolateWorktree: true, latestReportId: 'r1', reportAccepted: true, reportSummary: '已完成\n\n> 已快进合入主工作区分支 main (9aaa36f)', hasWorktree: false, workspaceInspection: { commit: '9aaa36f9e1e257687ce0698188c3f986619e6f0e', baseCommit: '20a705d138e00952d5bf400cd07306aa0ec6a0ef' } }) !== 'delivered') {
+    if (deriveCompletedDeliveryStage({ accessMode: 'write', gitDeliveryMode: 'local_only', isolateWorktree: true, latestReportId: 'r1', reportAccepted: true, hasWorktree: false, workspaceInspection: { commit: '9aaa36f9e1e257687ce0698188c3f986619e6f0e', baseCommit: '20a705d138e00952d5bf400cd07306aa0ec6a0ef' }, isAncestorInMain: () => true }) !== 'delivered') {
       throw new Error('Invariant 11f violated: historical merged commit misclassified')
     }
     cases += 4
@@ -1485,7 +1485,6 @@ async function checkCrossModuleDeliveryReadinessAndDeployClosureInvariant(): Pro
     isolateWorktree: true,
     latestReportId: 'r-s',
     reportAccepted: true,
-    reportSummary: '已快进合入主工作区分支 main (9aaa36f9e1e2)',
     hasWorktree: false,
   })
   if (spoof !== 'delivery_unconfirmed') throw new Error(`Invariant 12a violated: spoofed text got=${spoof}`)

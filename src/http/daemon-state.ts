@@ -19,6 +19,7 @@ import {
   type WorkerHandle,
 } from '../contracts.ts'
 import type { Domain } from '../domain.ts'
+import { describeCompletedDeliveryHeadline } from '../delivery-truth.ts'
 import { featureDisabledMessage, type FeatureFlags } from '../features.ts'
 import type { DeliverResult, ForgeChannel } from '../forge-channel.ts'
 import { clearMissingWorktreeDocs, runForgeDeliveryWithReconcile } from '../forge-delivery-runner.ts'
@@ -163,11 +164,7 @@ export function notifyTerminalDesktop(ctx: DaemonStateContext, view: TicketView)
   const headline = isAutoPaused
     ? 'Super Agent 工作已自动暂停'
     : view.status === 'completed'
-      ? (view.deliveryStage === 'committed_unmerged'
-        ? 'Super Agent 工作已提交待合入'
-        : view.deliveryStage === 'delivery_unconfirmed'
-          ? 'Super Agent 工作交付待核实'
-          : 'Super Agent 工作已完成')
+      ? describeCompletedDeliveryHeadline(view.deliveryStage)
       : view.status === 'failed'
         ? 'Super Agent 工作失败需关注'
         : 'Super Agent 工作需人工核对'

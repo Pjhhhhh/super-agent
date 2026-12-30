@@ -462,7 +462,6 @@ test('delivery-consumers 4: deriveCompletedDeliveryStage 正向白名单防伪�
       isolateWorktree: true,
       latestReportId: 'r1',
       reportAccepted: true,
-      reportSummary: '已快进合入主工作区分支 main (9aaa36f9e1e2)',
       hasWorktree: false,
     }),
     'delivery_unconfirmed',
@@ -474,14 +473,13 @@ test('delivery-consumers 4: deriveCompletedDeliveryStage 正向白名单防伪�
       isolateWorktree: true,
       latestReportId: 'r1',
       reportAccepted: true,
-      reportSummary: '已完成\n\n> 已快进合入主工作区分支 main (9aaa36f9e1e2)',
       hasWorktree: false,
       workspaceInspection: {
         commit: '9aaa36f9e1e257687ce0698188c3f986619e6f0e',
         baseCommit: '20a705d138e00952d5bf400cd07306aa0ec6a0ef',
       },
     }),
-    'delivered',
+    'delivery_unconfirmed',
   )
 })
 
