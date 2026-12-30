@@ -2,7 +2,7 @@
 import { key, type Engine, type Ticket } from '../../vendor/deepseek/core/index.ts'
 import type { ExtractedReportDraft } from '../adapters/agy-cli.ts'
 import { aggregateTokenUsage, isNoWorkspace, type AssignmentStatus, type ChildBlockerView, type HostRoutingSettings, type HostWorkerAdapter, type LandingGateCheck, type LandingGateContext, type LandingGateResult, type ModelProofStatus, type QuiescenceState, type ReasoningEffort, type TicketView, type VerificationFinding, type WorkerHandle } from '../contracts.ts'
-import { buildLocalDeliveryRecord, type LocalDeliveryRecord } from '../delivery-truth.ts'
+import { buildLocalDeliveryRecord, formatLocalDeliveryNote, type LocalDeliveryRecord } from '../delivery-truth.ts'
 import type { PreparedVerification, ReportInput, ReportRecord } from '../domain.ts'
 import { isFeatureEnabled } from '../features.ts'
 import { formatCompactReceiptFooter } from '../model-evidence.ts'
@@ -414,11 +414,11 @@ export async function finishVerification(
       ctx.store.saveDoc('local_delivery', fresh.id, buildLocalDeliveryRecord({ fastForwardedLocal, branchName: tree.branchName, baseCommit: tree.baseCommit, wtCommit, landedRebasedCommit, at }))
     }
     const gateLine = gate.passed && gate.summary === '工作区一致性与验收检查通过' ? '' : (gate.summary ?? '')
-    const localDoc = tree && !fastForwardedLocal ? ctx.store.getDoc<LocalDeliveryRecord>('local_delivery', fresh.id) : undefined
-    const hasUnmergedLocalNote = Boolean(localDoc && localDoc.merged === false && !localDoc.noNewCommit)
-    const deliveryNote = localDeliveryLine
-      ? `> ${hasUnmergedLocalNote ? `⚠️ 已提交到隔离分支 \`${tree?.branchName ?? ''}\`，尚未合入主工作区：` : ''}${localDeliveryLine}`
-      : ''
+    const deliveryNote = formatLocalDeliveryNote(
+      localDeliveryLine,
+      tree && !fastForwardedLocal ? ctx.store.getDoc<LocalDeliveryRecord>('local_delivery', fresh.id) : null,
+      tree?.branchName ?? '',
+    )
     const finalSummary = [report.summary, gateLine, deliveryNote].filter(Boolean).join('\n\n')
     const reportId = key('report', currentHandle.assignmentId, String(currentHandle.generation), report.threadId ?? currentHandle.hostSessionId, report.turnId ?? currentHandle.hostTurnId ?? '', String(report.requirementsVersion), finalSummary, String(gate.passed))
 

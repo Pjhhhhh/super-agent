@@ -337,8 +337,6 @@ export function generateLedgerReport(options: GenerateLedgerReportOptions): Ledg
           isolateWorktree: t.isolate_worktree === 1 || t.isolate_worktree === true,
           latestReportId: repId,
           reportAccepted: repDoc?.accepted,
-          reportSummary: repDoc?.summary,
-          ticketSummary: summary,
           hasWorktree: worktreeBaseByTicket.has(tid),
           worktreeBaseCommit: worktreeBaseByTicket.get(tid) ?? null,
           localDelivery: localDeliveryByTicket.get(tid) ?? null,

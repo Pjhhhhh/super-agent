@@ -27,8 +27,6 @@ export interface CompletedDeliveryStageInput {
   readonly isolateWorktree: boolean
   readonly latestReportId: string | null | undefined
   readonly reportAccepted?: boolean
-  readonly reportSummary?: string | null
-  readonly ticketSummary?: string | null
   readonly hasWorktree: boolean
   readonly worktreeBaseCommit?: string | null
   readonly localDelivery?: {
@@ -41,10 +39,6 @@ export interface CompletedDeliveryStageInput {
   readonly workspaceInspection?: WorkspaceInspectionSnapshot | null
   readonly isAncestorInMain?: (commit: string) => boolean
 }
-
-const ZERO_COMMIT_RE = /独立工作树未产生新提交|独立工作树缺少有效提交/
-const UNMERGED_NOTE_RE = /未自动合入|尚未合入主工作区|已保留分支|已保留独立分支|无法自动快进合入|快进合入[^\n]*失败/
-const SYSTEM_MERGED_NOTE_RE = /(?:^|\n)>\s*已(自动变基并)?快进合入主工作区分支\s+\S+\s+\(([0-9a-f]{7,40})\)/
 
 export function buildLocalDeliveryRecord(input: {
   readonly fastForwardedLocal: boolean
@@ -109,6 +103,20 @@ export function describeIncompleteDeliveryReason(stage: DeliveryStage): string {
   return '缺少有效的交付证据确认'
 }
 
+/** 已完成工单的通知标题：只由交付阶段决定。 */
+export function describeCompletedDeliveryHeadline(stage: DeliveryStage): string {
+  if (stage === 'committed_unmerged') return 'Super Agent 工作已提交待合入'
+  if (stage === 'delivery_unconfirmed') return 'Super Agent 工作交付待核实'
+  return 'Super Agent 工作已完成'
+}
+
+/** 写入完工回执的本地交付说明：是否标注“尚未合入”只看交付记录，不看文字。 */
+export function formatLocalDeliveryNote(line: string, record: LocalDeliveryRecord | null | undefined, branchName: string): string {
+  if (!line) return ''
+  const unmerged = Boolean(record && record.merged === false && !record.noNewCommit)
+  return `> ${unmerged ? `⚠️ 已提交到隔离分支 \`${branchName}\`，尚未合入主工作区：` : ''}${line}`
+}
+
 export function deriveCompletedDeliveryStage(input: CompletedDeliveryStageInput): DeliveryStage {
   const hasReportId = typeof input.latestReportId === 'string' && input.latestReportId.trim().length > 0
   if (!hasReportId || input.reportAccepted !== true) return 'delivery_unconfirmed'
@@ -138,21 +146,13 @@ export function deriveCompletedDeliveryStage(input: CompletedDeliveryStageInput)
     if (input.localDelivery.noNewCommit === true || !commit || (base && commit === base)) {
       return 'delivery_unconfirmed'
     }
-    if (input.localDelivery.merged === true) return 'delivered'
-    if (input.localDelivery.merged === false) return 'committed_unmerged'
-    return input.isAncestorInMain?.(commit) ? 'delivered' : 'delivery_unconfirmed'
+    if (input.localDelivery.merged === true || input.isAncestorInMain?.(commit)) return 'delivered'
+    return input.localDelivery.merged === false ? 'committed_unmerged' : 'delivery_unconfirmed'
   }
 
-  const combinedText = `${input.reportSummary ?? ''}\n${input.ticketSummary ?? ''}`
-  if (ZERO_COMMIT_RE.test(combinedText)) return 'delivery_unconfirmed'
+  // 缺少交付记录（早于 local_delivery 的旧工单）：只认工作区检查与 Git 祖先关系，不读回执文字。
   const insp = input.workspaceInspection
   const inspBase = insp?.baseCommit ?? input.worktreeBaseCommit ?? null
   if (!insp?.commit || (inspBase && insp.commit === inspBase)) return 'delivery_unconfirmed'
-  if (UNMERGED_NOTE_RE.test(combinedText)) return 'committed_unmerged'
-  if (input.isAncestorInMain?.(insp.commit)) return 'delivered'
-  const mergedMatch = SYSTEM_MERGED_NOTE_RE.exec(input.reportSummary ?? '')
-  if (mergedMatch && (mergedMatch[1] ? mergedMatch[2]!.length >= 7 : insp.commit.startsWith(mergedMatch[2]!))) {
-    return 'delivered'
-  }
-  return 'delivery_unconfirmed'
+  return input.isAncestorInMain?.(insp.commit) ? 'delivered' : 'delivery_unconfirmed'
 }

@@ -975,7 +975,7 @@ export class Domain {
       const ev = row.latestReportId ? this.store.getDoc<unknown>('evidence', row.latestReportId) : undefined
       return deriveCompletedDeliveryStage({
         accessMode: row.accessMode, gitDeliveryMode: row.gitDeliveryMode, isolateWorktree: row.isolateWorktree,
-        latestReportId: row.latestReportId, reportAccepted: report?.accepted, reportSummary: report?.summary, ticketSummary: row.summary,
+        latestReportId: row.latestReportId, reportAccepted: report?.accepted,
         hasWorktree: Boolean(wt), worktreeBaseCommit: wt?.baseCommit,
         localDelivery: this.store.getDoc<LocalDeliveryRecord>('local_delivery', row.id),
         forgeResult: (forgeKey ? this.store.getDoc<ForgeResultSnapshot>('forge_result', forgeKey) : null) ?? extractForgeResultFromEvidence(ev),
