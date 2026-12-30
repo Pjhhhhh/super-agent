@@ -103,3 +103,4 @@ Status: todo
 ## 遗留
 
 - `src/report.ts`（C 类，统计报表）计算交付阶段时没有传 `isAncestorInMain`，结果可能比实时状态保守；等报表功能接回时再处理。
+- `src/report.ts:285`（C 类，统计报表）用 `!handleWs.includes('/worktrees/')` 判断主目录直写，当仓库自身位于含 `/worktrees/` 的路径下跑测试时会漏计；等报表功能接回时改为对比 `repoCommonDir`/`worktreesRoot`。
