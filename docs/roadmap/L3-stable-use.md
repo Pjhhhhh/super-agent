@@ -77,6 +77,15 @@ Status: done（待 T3.5 复验收）
 - 改动：`nested-workspace.ts` 新增 Fail-Closed 的 `resolveExplicitNestedGitRepoFromTexts`（越界、父仓普通路径、双仓歧义均拒切换）；接入 `router/helpers.ts` 与 `http/router-tools-control.ts`。
 - 验收：`verification/nested-repo-workspace.test.ts` 先红后绿（覆盖省略/回填父仓正例及 4 类对抗反例），全量门禁与 `npm run verify` 通过。
 
+### T3.6.2 原窗口失败回执附带实际报错正文
+
+Status: done（待 T3.5 复验收）
+
+- 现象：2026-12-31 `T-77` 失败时，原窗口回执仅显示 `【验收未通过】执行方自行报告结果待回修`，漏掉 Worker 上报的真实报错原因。
+- 根因：`completion-gate.ts` 写入 `gate-failed-alert` Outbox 时只拼接了 `missing`，未附带 `report.summary`。
+- 改动：`receipt-format.ts` 新增 `formatGateFailureAlertText`（去重、规范换行并截断至 360 字），`completion-gate.ts` 改为调用该函数。
+- 验收：`verification/failed-receipt-detail.test.ts` 先红后绿（3/3，含去重与超长截断反例），全量门禁与 `npm run verify` 通过。
+
 ## T3.7 宿主内部依赖清单
 
 Status: todo

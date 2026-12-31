@@ -90,6 +90,22 @@ function normalizeReceiptMarkdown(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n')
 }
 
+export function formatGateFailureAlertText(input: {
+  readonly title?: string | null
+  readonly ticketId: string
+  readonly missing: readonly string[]
+  readonly reportSummary?: string | null
+}): string {
+  const missingText = input.missing.map(s => s.trim()).filter(Boolean).join('；') || '验收门禁未通过'
+  const header = `[验收未通过] ${input.title ? `「${input.title}」` : input.ticketId}: ${missingText}`
+  const cleaned = normalizeReceiptMarkdown(String(input.reportSummary ?? '')).trim()
+  if (!cleaned || cleaned === missingText || missingText.includes(cleaned) || cleaned === '执行方自行报告结果待回修') {
+    return header
+  }
+  const detail = cleaned.length > 360 ? `${cleaned.slice(0, 360).trimEnd()}…` : cleaned
+  return `${header}\n${detail}`
+}
+
 export interface FastControlCandidate {
   readonly id: string
   readonly title?: string | null

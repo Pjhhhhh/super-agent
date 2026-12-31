@@ -6,6 +6,7 @@ import { buildLocalDeliveryRecord, formatLocalDeliveryNote, type LocalDeliveryRe
 import type { PreparedVerification, ReportInput, ReportRecord } from '../domain.ts'
 import { isFeatureEnabled } from '../features.ts'
 import { formatCompactReceiptFooter } from '../model-evidence.ts'
+import { formatGateFailureAlertText } from '../receipt-format.ts'
 import { evaluateCompletionModelProof, type AssignmentModelRecord } from '../model-proof.ts'
 import type { Store, TicketIndexRow, WorkerHandleRow } from '../store.ts'
 import { getTicketMeta } from '../subtasks.ts'
@@ -445,7 +446,7 @@ export async function finishVerification(
       }
       const core = ctx.coreTicket(fresh)
       if (!canAutoRetry && core.channels[0]) {
-        ctx.store.enqueueOutbox({ id: key('gate-failed-alert', fresh.id, currentHandle.assignmentId, String(currentHandle.generation)), channel: core.channels[0], kind: 'notice', ticketId: fresh.id, text: `[验收未通过] ${fresh.title ? `「${fresh.title}」` : fresh.id}: ${missing.join('；')}` }, true)
+        ctx.store.enqueueOutbox({ id: key('gate-failed-alert', fresh.id, currentHandle.assignmentId, String(currentHandle.generation)), channel: core.channels[0], kind: 'notice', ticketId: fresh.id, text: formatGateFailureAlertText({ title: fresh.title, ticketId: fresh.id, missing, reportSummary: report.summary }) }, true)
       }
       ctx.store.updateTicketIndex({
         ...fresh,
