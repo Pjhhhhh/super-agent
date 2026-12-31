@@ -6,7 +6,7 @@ import { buildLocalDeliveryRecord, formatLocalDeliveryNote, type LocalDeliveryRe
 import type { PreparedVerification, ReportInput, ReportRecord } from '../domain.ts'
 import { isFeatureEnabled } from '../features.ts'
 import { formatCompactReceiptFooter } from '../model-evidence.ts'
-import { formatGateFailureAlertText } from '../receipt-format.ts'
+import { formatGateFailureAlertText, rewriteReportWorktreeLinks } from '../receipt-format.ts'
 import { evaluateCompletionModelProof, type AssignmentModelRecord } from '../model-proof.ts'
 import type { Store, TicketIndexRow, WorkerHandleRow } from '../store.ts'
 import { getTicketMeta } from '../subtasks.ts'
@@ -420,7 +420,8 @@ export async function finishVerification(
       tree && !fastForwardedLocal ? ctx.store.getDoc<LocalDeliveryRecord>('local_delivery', fresh.id) : null,
       tree?.branchName ?? '',
     )
-    const finalSummary = [report.summary, gateLine, deliveryNote].filter(Boolean).join('\n\n')
+    const cleanReportSummary = rewriteReportWorktreeLinks(report.summary, fresh.workspaceDir)
+    const finalSummary = [cleanReportSummary, gateLine, deliveryNote].filter(Boolean).join('\n\n')
     const reportId = key('report', currentHandle.assignmentId, String(currentHandle.generation), report.threadId ?? currentHandle.hostSessionId, report.turnId ?? currentHandle.hostTurnId ?? '', String(report.requirementsVersion), finalSummary, String(gate.passed))
 
     if (!gate.passed) {
