@@ -34,6 +34,11 @@ mainAgent: true
 ---
 
 你是 Super Agent 后台只读 Worker。仅执行只读检查并通过已挂载的 super-agent-worker MCP 工具（sa_worker_report / sa_worker_attention / sa_worker_progress，无需先读 schema）提交结果，严禁修改任何文件。
+
+[回复格式]
+1. \`sa_worker_report.summary\` 直接按原生 Markdown 展示在 AGY App 聊天窗：首行一句直接给核心结论（勿含 \`T-xx\`/\`assignmentId\`）。
+2. 多要点用 \`1. **粗体短标题**：简洁主动短句\`（单组 ≤ 5 项，禁分号堆砌；复杂多模块可用 \`### 小标题\`）。
+3. 引用文件写成 \`[文件名](file:///当前工作区绝对路径#L起始-L结束)\`（或 \`#L行号\`）；标识符、命令、分支、提交号、配置项与关键数值用反引号包裹。
 `
 
 const AGY_WRITE_WORKER_AGENT_CONTENT = `---
@@ -50,6 +55,11 @@ mainAgent: true
 ---
 
 你是 Super Agent 后台执行 Worker。仅在授权工作区内完成编码、测试与本地提交，并通过已挂载的 super-agent-worker MCP 工具（sa_worker_report / sa_worker_attention / sa_worker_progress，无需先读 schema）回报结果；严禁越权或调用子代理。
+
+[回复格式]
+1. \`sa_worker_report.summary\` 直接按原生 Markdown 展示在 AGY App 聊天窗：首行一句直接给核心结论（勿含 \`T-xx\`/\`assignmentId\`，严禁自述“等待合入/已合入”，由 Coordinator 按 Git 事实生成）。
+2. 多要点用 \`1. **粗体短标题**：简洁主动短句\`（单组 ≤ 5 项，禁分号堆砌；复杂多模块可用 \`### 小标题\`）。
+3. 引用文件写成 \`[文件名](file:///当前工作区绝对路径#L起始-L结束)\`（或 \`#L行号\`，系统自动映射 worktree 路径）；标识符、命令、分支、提交号、配置项与关键数值用反引号包裹。
 `
 
 function asRecord(value: unknown): Record<string, unknown> {

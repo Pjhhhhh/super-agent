@@ -81,7 +81,7 @@ export function landLocalOnlyWorktree(input: {
       branchName: tree.branchName,
       commit,
       mainBranch,
-      reason: `主工作区分支 ${mainBranch} 缺少有效提交`,
+      reason: `主工作区分支 \`${mainBranch}\` 缺少有效提交`,
       hintCommand: `git merge ${tree.branchName}`,
     }
   }
@@ -93,7 +93,7 @@ export function landLocalOnlyWorktree(input: {
         branchName: tree.branchName,
         commit,
         mainBranch,
-        reason: `快进合入 ${mainBranch} 失败: ${mergeRes.message}`,
+        reason: `快进合入 \`${mainBranch}\` 失败: ${mergeRes.message}`,
         hintCommand: `git merge ${tree.branchName}`,
       }
     }
@@ -103,7 +103,7 @@ export function landLocalOnlyWorktree(input: {
       branchName: tree.branchName,
       commit,
       mainBranch,
-      reason: `已快进合入主工作区分支 ${mainBranch} (${commit.slice(0, 12)})`,
+      reason: `已快进合入主工作区分支 \`${mainBranch}\` (\`${commit.slice(0, 12)}\`)`,
     }
   }
   if (tree.baseCommit && manager.isAncestorCommit(mainWorkspaceDir, tree.baseCommit, mainHead)) {
@@ -125,7 +125,7 @@ export function landLocalOnlyWorktree(input: {
         branchName: tree.branchName,
         commit,
         mainBranch,
-        reason: `主工作区分支 ${mainBranch} 已推进且自动变基存在冲突，已保留分支等待手动合入`,
+        reason: `主工作区分支 \`${mainBranch}\` 已推进且自动变基存在冲突，已保留分支等待手动合入`,
         hintCommand: `git merge ${tree.branchName}`,
       }
     }
@@ -136,7 +136,7 @@ export function landLocalOnlyWorktree(input: {
         branchName: tree.branchName,
         commit,
         mainBranch,
-        reason: `自动变基后未能读取有效提交，已保留分支 ${tree.branchName}`,
+        reason: `自动变基后未能读取有效提交，已保留分支 \`${tree.branchName}\``,
         hintCommand: `git merge ${tree.branchName}`,
       }
     }
@@ -147,7 +147,7 @@ export function landLocalOnlyWorktree(input: {
         branchName: tree.branchName,
         commit: rebasedCommit,
         mainBranch,
-        reason: `变基后快进合入 ${mainBranch} 失败: ${mergeRes.message}`,
+        reason: `变基后快进合入 \`${mainBranch}\` 失败: ${mergeRes.message}`,
         hintCommand: `git merge ${tree.branchName}`,
       }
     }
@@ -157,7 +157,7 @@ export function landLocalOnlyWorktree(input: {
       branchName: tree.branchName,
       commit: rebasedCommit,
       mainBranch,
-      reason: `已自动变基并快进合入主工作区分支 ${mainBranch} (${rebasedCommit.slice(0, 12)})`,
+      reason: `已自动变基并快进合入主工作区分支 \`${mainBranch}\` (\`${rebasedCommit.slice(0, 12)}\`)`,
     }
   }
   return {
@@ -165,7 +165,7 @@ export function landLocalOnlyWorktree(input: {
     branchName: tree.branchName,
     commit,
     mainBranch,
-    reason: `主工作区分支 ${mainBranch} 基线已分叉，无法自动快进合入`,
+    reason: `主工作区分支 \`${mainBranch}\` 基线已分叉，无法自动快进合入`,
     hintCommand: `git merge ${tree.branchName}`,
   }
 }

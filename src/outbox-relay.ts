@@ -18,7 +18,7 @@ export {
   type AgyAppPushEndpoint,
   type AgyAppPushTransport,
 }
-import { formatReceiptBody } from './receipt-format.ts'
+import { formatOutboxReceiptMarkdown } from './receipt-format.ts'
 import { outboxWorkspace, type OutboxScope, type Store } from './store.ts'
 import { recordDeliveryAttempt, recordDeliveryAttemptFailure } from './delivery-audit.ts'
 import {
@@ -71,6 +71,7 @@ export interface HeartbeatOutboxItem {
   readonly ticketIds?: readonly string[]
   readonly title?: string | null
   readonly workspace?: string
+  readonly ticketWorkspace?: string
   readonly itemRefs?: readonly { readonly id: string; readonly ticketId: string | null; readonly kind: OutboxRecord['kind'] }[]
   readonly text: string
 }
@@ -489,7 +490,8 @@ export class OutboxRelay {
     if (items.length <= MAX_INLINE_HEARTBEAT_ITEMS) {
       return items.map(item => {
         const ticketId = item.ticketId ? (idByCoreId.get(item.ticketId) ?? item.ticketId) : null
-        const title = ticketId ? (options?.titleByTicketId?.get(ticketId) ?? this.options.store.getTicketIndex(ticketId)?.title ?? null) : null
+        const ticketRow = ticketId ? this.options.store.getTicketIndex(ticketId) : undefined
+        const title = ticketId ? (options?.titleByTicketId?.get(ticketId) ?? ticketRow?.title ?? null) : null
         return {
           id: item.id,
           ackId,
@@ -497,6 +499,7 @@ export class OutboxRelay {
           ticketId,
           ...(title ? { title } : {}),
           workspace: normalizedWorkspace,
+          ...(ticketRow?.workspaceDir ? { ticketWorkspace: ticketRow.workspaceDir } : {}),
           text: options?.untruncated ? item.text : truncateText(item.text, 260),
         }
       })
@@ -701,22 +704,7 @@ export class OutboxRelay {
       if (!items.length) return
       reservedAckIds = [...new Set(items.map(item => item.ackId))]
       const acks = reservedAckIds.map(ackId => ({ workspace: normalizedWs, ackId }))
-      const blocks = items.map(item => {
-        const ids = Array.isArray(item.ticketIds) && item.ticketIds.length > 0
-          ? item.ticketIds
-          : (item.ticketId ? [item.ticketId] : [])
-        const rawTitle = item.title?.trim() ?? ''
-        const leadHeading = rawTitle
-          ? `**${rawTitle}**`
-          : (ids.length > 0 ? `**[${ids.join(', ')}]**` : '')
-        const formatted = formatReceiptBody(item.text, rawTitle)
-        if (!leadHeading) return `${formatted.text}${formatted.hint}`
-        if (formatted.text.includes('\n')) return `${leadHeading}\n\n${formatted.text}${formatted.hint}`
-        return `${leadHeading}：${formatted.text}${formatted.hint}`
-      })
-      const markdown = blocks.length === 1
-        ? `**[后台回执]**\n\n${blocks[0]}`
-        : `**[后台回执]**\n\n${blocks.join('\n\n---\n\n')}`
+      const markdown = formatOutboxReceiptMarkdown(items)
       const nonce = randomBytes(6).toString('hex')
       createdNonce = nonce
       this.pendingPushClaims.set(nonce, {

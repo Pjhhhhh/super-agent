@@ -116,6 +116,13 @@ Status: done
 - 验收：`verification/panel-mainline.test.ts` 与 `observer-panel.test.ts` 通过，`npm run check`、体积棘轮与主工作区 `npm run verify` 全量汇总全绿。
 - 用户确认：2026-12-31「这个superagent的插件页面也要一并修复优化，这里没做」（`T3.10` 试用触发，本地提交 `4c254a0` 规范化补卡合入）
 
+### T3.6.5 后台回执对齐 AGY App 原生回复排版与文件链接
+
+Status: doing
+
+- 现象与根因：2026-12-31 `T3.10` 工单 `T-83` 原窗回执全篇同字号、缺 `###` 层级、`file://` 文件徽标与代码胶囊且合入结论沉底打架；轻量 Worker 缺 AGY 原生排版指引，双出口模板分裂，`receipt-format.ts` 直接删 worktree 路径未映射。
+- 改动与验收：补回轻量 AGY 原生回复规范，胶囊化交付注记与尾注，新增 `formatOutboxReceiptMarkdown` 统一双出口、映射安全 `file://` 徽标并下调 `outbox-relay` 棘轮；`receipt-native-style` 先红后绿、全量回归与 `--scenario 03/04` 通过。
+
 ## T3.7 宿主内部依赖清单
 
 Status: done

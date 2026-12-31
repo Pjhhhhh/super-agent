@@ -331,7 +331,7 @@ test('agy-app-approval: AGY App 审批回投附带应用内快捷指引且不调
       })
       assert.equal(claimRes.status, 'ok')
       if (claimRes.status === 'ok') {
-        assert.match(claimRes.claim.markdown, /快捷操作：直接回复「批准。」或「拒绝。」，或在侧栏 Super Agent 面板一键审批。/)
+        assert.match(claimRes.claim.markdown, /\*\*快捷操作\*\*：直接回复 `批准。` 或 `拒绝。`，或在侧栏 Super Agent 面板一键审批。/)
         assert.equal(/display\s+dialog/i.test(claimRes.claim.markdown), false)
       }
     } finally {

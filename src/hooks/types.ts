@@ -99,6 +99,7 @@ export interface TranscriptTailInfo {
 export interface DeliveredOutboxItem {
   readonly ackId?: unknown
   readonly workspace?: unknown
+  readonly ticketWorkspace?: unknown
   readonly ticketIds?: unknown
   readonly ticketId?: unknown
   readonly title?: unknown

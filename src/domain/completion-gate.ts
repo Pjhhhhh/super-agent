@@ -406,10 +406,10 @@ export async function finishVerification(
         const ff = ctx.workspaces.tryFastForwardLocalOnly(fresh.workspaceDir, tree)
         fastForwardedLocal = ff.merged
         if (ff.merged && ff.rebased && ff.commit) landedRebasedCommit = ff.commit
-        localDeliveryLine = ff.merged ? ff.reason : `${ff.reason}${ff.hintCommand ? `（可手动执行: ${ff.hintCommand}）` : ''}`
+        localDeliveryLine = ff.merged ? ff.reason : `${ff.reason}${ff.hintCommand ? `（可手动执行：\`${ff.hintCommand}\`）` : ''}`
       } else {
         const wtCommit = ctx.workspaces.currentCommit(tree.worktreePath)
-        localDeliveryLine = `主工作区当前被其他工单占用，已保留分支 ${tree.branchName}${wtCommit ? ` (${wtCommit.slice(0, 12)})` : ''}（可手动执行: git merge ${tree.branchName}）`
+        localDeliveryLine = `主工作区当前被其他工单占用，已保留分支 \`${tree.branchName}\`${wtCommit ? ` (\`${wtCommit.slice(0, 12)}\`)` : ''}（可手动执行：\`git merge ${tree.branchName}\`）`
       }
       const wtCommit = ctx.workspaces.currentCommit(tree.worktreePath)
       ctx.store.saveDoc('local_delivery', fresh.id, buildLocalDeliveryRecord({ fastForwardedLocal, branchName: tree.branchName, baseCommit: tree.baseCommit, wtCommit, landedRebasedCommit, at }))
