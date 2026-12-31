@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "面向 Antigravity 与 Codex 的 macOS 本地 Super-agent，支持连续对话与多任务并行推进",
+  "description": "面向 Antigravity（AGY App）的 macOS 本地 Super-agent，支持前台连续对话、后台并行推进与工作区隔离交付",
   "author": "Pjh",
   "license": "MIT",
   "bin": {
