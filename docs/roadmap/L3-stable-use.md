@@ -63,7 +63,7 @@ Status: done
 
 ## T3.6 已知问题逐项修复
 
-Status: done
+Status: doing
 
 - 2026-12-31 `T-76`/`T-77`：父仓窗口指定嵌套独立仓路径，派单却绑定父仓致 `T-77` 拒写失败；`T-77` 原窗口失败回执仅显示“执行方自行报告结果待回修”，隐藏实际报错正文。
 - 备注：步骤 4 追加仍触发 `interrupt: true`（PR #177 实测基准：早期同产物追加若强制不中断会多耗 ~170k Token），按既有收敛策略不回退。
@@ -87,6 +87,13 @@ Status: done
 - 改动：`receipt-format.ts` 新增 `formatGateFailureAlertText`（去重、规范换行并截断至 360 字），`completion-gate.ts` 改为调用该函数。
 - 验收：`verification/failed-receipt-detail.test.ts` 先红后绿（3/3，含去重与超长截断反例），全量门禁与 `npm run verify` 通过。
 
+### T3.6.3 既有原生会话自动免拦截与单窗口常驻直通开关
+
+Status: doing
+
+- 现象与根因：`2026-12-31` 真机会话 `797da809`（944 步原生长对话）在全局 `agy-app` 自动路由开启期间发话被零上下文 `ResidentRouter` 截胡；`resolveEffectiveMode` 仅按接入端全局生效，无既有原生会话豁免与单会话开关。
+- 改动与验收：Hook 层对未进过 Super Agent 且转录已有原生模型回复的老会话默认固定 `passthrough`，并支持 `/sa session off|on|inherit|status` 单会话常驻开关；先红后绿测试、全量回归与 `--scenario 03/04` 通过。
+
 ## T3.7 宿主内部依赖清单
 
 Status: done
@@ -96,13 +103,14 @@ Status: done
 
 ## T3.8 架构深化评审与实施（improve-codebase-architecture）
 
-Status: doing
+Status: done
 
 1. 评审：按 `improve-codebase-architecture` 技能产出深化候选报告（报告不入库）。
 2. 用户选定候选后逐个追问取舍，再拆成子卡 `T3.8.n`。每张子卡都要写明删掉或合并哪些模块、哪些测试保留，以及行数变化目标。
 3. 每个候选完成后，按 §7 第 3 点复核，并按 §5 复验收。
 
 候选顺序（用户 2026-12-30 确认“按推荐的来做”）：先做候选 2（交付真相），再做候选 3（把 AGY 宿主知识收进一个 adapter，与 T3.7 合并做）。候选 1、4、5、6 等前两项复验收通过后再拆卡。
+- 用户确认：2026-12-31「确认通过，上面两个也要做」（候选 2、3 真机复验收通过后收口 T3.8，候选 1/4/5/6 不在 L3 展开）
 
 ### T3.8.1 交付真相：一处记录事实、一处判定、一处措辞
 
@@ -114,7 +122,7 @@ Status: done
 
 ### T3.8.2 收拢 AGY 宿主知识至单一 adapter 边界
 
-Status: doing（待用户真机复验 10 步）
+Status: done
 
 - 改动与验收：收拢 AGY 宿主知识至 agy-host.ts/agy-ls-client.ts/agy-model-session.ts 并下调棘轮；check、519/519 与 --scenario 03/04 通过（#192/#193）。
 - 1 交办 A｜R1通过 / R2通过｜#193
@@ -128,7 +136,7 @@ Status: doing（待用户真机复验 10 步）
 - 9 恢复｜R1通过 / R2通过｜#193
 - 10 收结果｜R1通过 / R2通过｜#193
 - 复核：2026-12-31 规划会话独立模型 通过（#192～#193 行为不变、棘轮与清单完整）；2026-12-31 规划会话独立模型 §7.2 通过（#194 双轮同构预跑）
-- 用户确认：2026-12-31「确认 T3.8.2 推荐收拢粒度、model-evidence 拆分及拆为 2 个连续 PR」
+- 用户确认：2026-12-31「确认 T3.8.2 推荐收拢粒度、model-evidence 拆分及拆为 2 个连续 PR」；2026-12-31「确认通过，上面两个也要做」（正式账本 T-80 / T-81 completed/delivered，原窗主动回执完整可用）
 
 ## T3.9 结构说明与架构图
 
