@@ -121,7 +121,17 @@ Status: done
 Status: doing
 
 - 现象与根因：2026-12-31 `T3.10` 工单 `T-83` 原窗回执全篇同字号、缺 `###` 层级、`file://` 文件徽标与代码胶囊且合入结论沉底打架；轻量 Worker 缺 AGY 原生排版指引，双出口模板分裂，`receipt-format.ts` 直接删 worktree 路径未映射。
-- 改动与验收：补回轻量 AGY 原生回复规范，胶囊化交付注记与尾注，新增 `formatOutboxReceiptMarkdown` 统一双出口、映射安全 `file://` 徽标并下调 `outbox-relay` 棘轮；`receipt-native-style` 先红后绿、全量回归与 `--scenario 03/04` 通过。
+- 改动与验收：补回轻量 AGY 原生回复规范，胶囊化交付注记与尾注，新增 `formatOutboxReceiptMarkdown` 统一双出口、映射安全 `file://` 徽标并下调 `outbox-relay` 棘轮，`completion-gate` 入账前与 `replyText` 兜底消除 `/worktrees/` 泄露；`receipt-native-style` `5/5`、全量 `532/532` 与 `--scenario 03/04` 通过。
+- 1 交办 A｜R1通过 / R2通过｜#206, #207
+- 2 交办 B｜R1通过 / R2通过｜#206, #207
+- 3 照常聊天｜R1通过 / R2通过｜#206, #207
+- 4 定向追加｜R1通过 / R2通过｜#206, #207
+- 5 查进度｜R1通过 / R2通过｜#206, #207
+- 6 回答提问｜R1通过 / R2通过｜#206, #207
+- 7 暂停｜R1通过 / R2通过｜#206, #207
+- 8 重启｜R1通过 / R2通过｜#206, #207
+- 9 恢复｜R1通过 / R2通过｜#206, #207
+- 10 收结果｜R1通过 / R2通过｜#206, #207
 
 ## T3.7 宿主内部依赖清单
 
