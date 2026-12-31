@@ -114,7 +114,9 @@ export function describeCompletedDeliveryHeadline(stage: DeliveryStage): string 
 export function formatLocalDeliveryNote(line: string, record: LocalDeliveryRecord | null | undefined, branchName: string): string {
   if (!line) return ''
   const unmerged = Boolean(record && record.merged === false && !record.noNewCommit)
-  return `> ${unmerged ? `⚠️ 已提交到隔离分支 \`${branchName}\`，尚未合入主工作区：` : ''}${line}`
+  return unmerged
+    ? `> ⚠️ **待手动合入**：已提交到隔离分支 \`${branchName}\`，尚未合入主工作区：${line}`
+    : `> **交付状态**：${line}`
 }
 
 export function deriveCompletedDeliveryStage(input: CompletedDeliveryStageInput): DeliveryStage {

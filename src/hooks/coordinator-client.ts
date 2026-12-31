@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { formatReceiptBody } from '../receipt-format.ts'
+import { formatOutboxReceiptMarkdown, formatReceiptBody } from '../receipt-format.ts'
 import { TRUSTED_CLI_SCRIPT, TRUSTED_NODE_BIN } from './shell-parser.ts'
 import {
   formatSessionRouteLabel,
@@ -211,21 +211,21 @@ export function formatOutboxReceipts(deliveredOutbox: unknown, replyText: unknow
     : []
   const body = String(replyText ?? '').trim()
   if (items.length === 0) return body
-  const header = markdown ? '**[后台回执]**' : '[后台回执]'
+  if (markdown) {
+    const receiptBlock = formatOutboxReceiptMarkdown(items)
+    return body ? `${receiptBlock}\n\n---\n\n${body}` : receiptBlock
+  }
   const lines = items.map(item => {
     const ids = Array.isArray(item.ticketIds) && item.ticketIds.length > 0
       ? item.ticketIds.map(id => String(id))
       : (item.ticketId ? [String(item.ticketId)] : [])
     const fullTitle = item.title ? String(item.title).trim() : ''
     const rawTitle = fullTitle.slice(0, 48)
-    const formatted = formatReceiptBody(item.text, fullTitle)
-    if (markdown && rawTitle && formatted.text.includes('\n')) {
-      return `**${rawTitle}**\n\n${formatted.text}${formatted.hint}`
-    }
+    const formatted = formatReceiptBody(item.text, fullTitle, { ticketWorkspace: item.ticketWorkspace })
     const prefix = rawTitle ? `${rawTitle}: ` : (ids.length > 0 ? `[${ids.join(', ')}] ` : '')
     return `- ${prefix}${formatted.text}${formatted.hint}`
   })
-  const receiptBlock = markdown ? [header, ...lines].join('\n\n') : [header, ...lines].join('\n')
+  const receiptBlock = ['[后台回执]', ...lines].join('\n')
   return body ? `${receiptBlock}\n\n${body}` : receiptBlock
 }
 

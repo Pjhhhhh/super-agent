@@ -463,7 +463,10 @@ export const WORKER_TOOLS = [
       type: 'object',
       required: ['summary', 'accepted'],
       properties: {
-        summary: { type: 'string' },
+        summary: {
+          type: 'string',
+          description: '面向 AGY App 原生 Markdown 渲染的总结：首句直接给核心结论（勿含 T-xx/assignmentId，严禁自述“等待合入/已合入”），多要点用 `1. **粗体短标题**：短句`，引用文件用 `[文件名](file:///当前工作区绝对路径#L行号)`，代码/命令/分支/数值用反引号包裹。',
+        },
         accepted: { type: 'boolean' },
         requirementsVersion: { type: 'integer' },
         turnId: { type: 'string' },
