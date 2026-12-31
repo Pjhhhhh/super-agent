@@ -7,8 +7,6 @@
   <img alt="Super Agent 连续多任务工作架构" src="docs/assets/architecture.svg">
 </picture>
 
-本图含已关闭功能，以开发路线为准。
-
 > 网页版架构图：[docs/assets/architecture.html](docs/assets/architecture.html)
 
 ## 核心特性
