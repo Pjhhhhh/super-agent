@@ -89,10 +89,10 @@ Status: done
 
 ## T3.7 宿主内部依赖清单
 
-Status: todo
+Status: done
 
-- 新建宿主内部依赖清单 `docs/HOST-DEPENDENCIES.md`，每处依赖一行：依赖点、所在文件、对应 AGY 版本、失效时的表现、对应的验证（测试或场景）。
-- 验收：`git grep` 找到的 `.system_generated`、`--include-default-customizations`、自定义 Agent 文件和转录解析位置都已登记。
+- 已新建 [HOST-DEPENDENCIES.md](../HOST-DEPENDENCIES.md)，按 5 大类 18 行登记 AGY `1.6.5`（支持范围 `>=1.5.29 <1.7.0`）未公开内部依赖：依赖点、所在文件、对应 AGY 版本、失效时的表现与验证。
+- 验收：`git grep` 命中的 `.system_generated`、`--include-default-customizations`、自定义 Agent 文件、转录解析、ACP 启动参数、LS RPC 与 Hook 契约已全量登记。
 
 ## T3.8 架构深化评审与实施（improve-codebase-architecture）
 
@@ -111,6 +111,16 @@ Status: done
 - 现象：交付结论先写成一句话放进回执，判定函数再用 3 条正则从文字里读回来（#109、#112、#114、#117 反复修）。快进失败的工单即使用户后来手动合入，也永远显示“待合入”。
 - 改动：`deriveCompletedDeliveryStage` 只认交付记录、工作区检查和 Git 祖先关系，删掉散文输入和 3 条正则；提交已在主分支即判已交付。回执合入说明和通知标题统一由 `delivery-truth.ts` 生成。`src` 净减 5 行。
 - 验收：`verification/delivery-truth.test.ts` 先红后绿，共 3 个用例，含伪造“已合入”和“尚未合入”两个必败反例；相关回归 19/19，形式化不变量通过。
+
+### T3.8.2 收拢 AGY 宿主知识至单一 adapter 边界
+
+Status: todo
+
+- 现象：AGY 隔离目录、LS 端点与 4 个 Connect-RPC、ACP 模型/日志解析、Hook 判定与路径拼接散落在 `paths.ts`、`outbox-relay.ts`、`hooks/agy-runtime.ts`、`model-evidence.ts` 等多处，存在 7 处重复。
+- 改动范围：新建 `src/adapters/agy-host.ts` 与 `src/adapters/agy-ls-client.ts`，迁出 `paths.ts`、`outbox-relay.ts`、`hooks/agy-runtime.ts` 的 AGY 逻辑；将 `model-evidence.ts` 内 AGY 专属解析并入 `agy-model-session.ts`；消除 7 处跨文件重复，保留既有 `agy-*.ts` 文件名。
+- 保留测试：全部现有 AGY/Hook/模型证明/Outbox 回归测试保留（仅更新已迁出符号导入），并跑 `--scenario 03` 与 `--scenario 04 --live-hosts`。
+- 行数目标：`paths.ts` 600→≤290，`outbox-relay.ts` 866→≤820（下调棘轮），`hooks/agy-runtime.ts` 532→≤380，`model-evidence.ts` 414→≤190，新增/非白名单文件均 ≤600，`src/` 净减行。
+- 用户确认：2026-12-31「确认 T3.8.2 推荐收拢粒度、model-evidence 拆分及拆为 2 个连续 PR」
 
 ## T3.9 结构说明与架构图
 
