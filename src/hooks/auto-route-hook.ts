@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync, writeSync } from 'node:fs'
+import { writeSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { checkAdminIsolationBlock } from './admin-isolation.ts'
 import { resolveRuntimeFeatureFlags } from '../features.ts'
 import {
   cancelAgyCascadeInvocation,
+  checkAgyVersionCompatibility,
   clearHookInjectedState,
   computeStableTriggerId,
   deleteAgyAgentMessage,
@@ -15,6 +15,7 @@ import {
   maybeSyncAgyAppEndpoint,
   readHookInjectedState,
   resolveAgyAppLsEndpoint,
+  resolveHookTranscriptPath,
   writeHookInjectedState,
 } from './agy-runtime.ts'
 import {
@@ -22,6 +23,8 @@ import {
   formatOutboxReceipts,
   formatTurnTerminationOutput,
   handlePolicySlashCommand,
+  handlePushClaimTurn,
+  handleSessionSlashCommand,
   hasRichMediaAttachment,
   postCoordinator,
 } from './coordinator-client.ts'
@@ -30,15 +33,19 @@ import {
   detectSurface,
   extractSessionId,
   extractWorkspaces,
+  formatSessionRouteLabel,
   grantDirectTurn,
   hasActiveDirectTurn,
   isKnownWorkerSession,
   loadPolicy,
+  markSessionAutoRouted,
   parseArgs,
   readHookStdin,
   readLiveDaemon,
+  readSessionRouteRecord,
   resolveEffectiveMode,
   resolveHomeDir,
+  resolveSessionEffectiveMode,
   revokeDirectTurn,
 } from './state.ts'
 import {
@@ -85,13 +92,34 @@ async function runHook(): Promise<Record<string, unknown>> {
   }
 
   const isWorker = isKnownWorkerSession(homeDir, sessionId, input, promptText)
+  const transcriptPath = resolveHookTranscriptPath(host, surface, sessionId, input)
+  const isPromptTurn = (host === 'agy' && event === 'PreInvocation' && Number(input.invocationNum ?? 0) === 0)
+    || (host === 'codex' && event === 'UserPromptSubmit')
+  const policy = loadPolicy(homeDir)
+  const surfaceMode = resolveEffectiveMode(policy, surface)
+  const sessionRecord = sessionId ? readSessionRouteRecord(homeDir, sessionId) : null
+  const agyInjectedStateInit = sessionId ? readHookInjectedState(homeDir, sessionId) : null
+  const hasHandledTriggers = (agyInjectedStateInit?.handledTriggerIds.length ?? 0) > 0
+  const shouldProbeTranscript = Boolean(
+    transcriptPath && surfaceMode === 'auto-route' && !sessionRecord?.autoRoutedOnce
+    && !sessionRecord?.nativeExempt && sessionRecord?.mode !== 'passthrough' && sessionRecord?.mode !== 'auto-route',
+  )
+  let agyTailInfo: TranscriptTailInfo | null = shouldProbeTranscript ? inspectTranscriptUserTail(transcriptPath) : null
+  const isStatusQuery = isPromptTurn && /^\/sa(?:\s+status|\s+session(?:\s+status)?)?$/i.test(promptText)
+  const sessionRoute = resolveSessionEffectiveMode({
+    homeDir,
+    surface,
+    sessionId,
+    policy,
+    hasHandledTriggers,
+    hasNativeModelReply: agyTailInfo?.hasNativeModelReply,
+    persistNativeExempt: !isWorker && process.env.SA_RESIDENT_ROUTER_SELF !== '1' && !isStatusQuery,
+  })
   if (event === 'PreToolUse') {
-    const prePolicy = loadPolicy(homeDir)
-    const preEffectiveMode = resolveEffectiveMode(prePolicy, surface)
     const isResidentRouterSelf = process.env.SA_RESIDENT_ROUTER_SELF === '1'
     const isUnmanagedPassthrough = !isWorker
       && !isResidentRouterSelf
-      && (preEffectiveMode !== 'auto-route' || hasActiveDirectTurn(homeDir, sessionId))
+      && (sessionRoute.effectiveMode !== 'auto-route' || hasActiveDirectTurn(homeDir, sessionId))
     const allowWorktreeCleanup = !isWorker && !isResidentRouterSelf
     const adminBlockReason = checkAdminIsolationBlock(
       input,
@@ -114,28 +142,21 @@ async function runHook(): Promise<Record<string, unknown>> {
     return formatHostOutput(host, event, {})
   }
 
-  const transcriptPath = typeof input.transcriptPath === 'string'
-    ? input.transcriptPath
-    : (typeof input.transcript_path === 'string' ? input.transcript_path : undefined)
   const lsEndpoint = resolveAgyAppLsEndpoint(surface, input, sessionId)
-  const isPromptTurn = (host === 'agy' && event === 'PreInvocation' && Number(input.invocationNum ?? 0) === 0)
-    || (host === 'codex' && event === 'UserPromptSubmit')
 
   let effectivePromptText = promptText
   let queuedTriggerOverride = ''
   let queuedUserMessage = ''
   let agyBaseTriggerId = ''
-  let agyTailInfo: TranscriptTailInfo | null = null
-  let agyInjectedState: HookInjectedState | null = null
-
-  const policy = loadPolicy(homeDir)
-  const effectiveMode = resolveEffectiveMode(policy, surface)
-  if (host === 'agy' && event === 'PreInvocation' && isPromptTurn && sessionId) {
-    agyTailInfo = inspectTranscriptUserTail(transcriptPath)
+  const agyInjectedState: HookInjectedState | null = host === 'agy' && event === 'PreInvocation' && isPromptTurn && sessionId
+    ? (agyInjectedStateInit ?? readHookInjectedState(homeDir, sessionId))
+    : null
+  const effectiveMode = sessionRoute.effectiveMode
+  if (host === 'agy' && event === 'PreInvocation' && isPromptTurn && sessionId && agyInjectedState) {
+    agyTailInfo = agyTailInfo ?? inspectTranscriptUserTail(transcriptPath)
     const undelivered = inspectUndeliveredAgyMessages(input, sessionId)
     if (isAgyNonUserReactiveWakeup(agyTailInfo, promptText, undelivered)) return formatHostOutput(host, event, {})
     agyBaseTriggerId = computeStableTriggerId(surface, sessionId, input, promptText, transcriptPath, agyTailInfo)
-    agyInjectedState = readHookInjectedState(homeDir, sessionId)
     const isPushClaim = /^\[后台回执\]\s+(?:[a-f0-9-]{8,64}|同步结果)$/i.test(promptText)
     const isAlreadyInjected = (effectiveMode === 'auto-route' || isPushClaim) && (
       agyInjectedState.handledTriggerIds.includes(agyBaseTriggerId)
@@ -193,15 +214,24 @@ async function runHook(): Promise<Record<string, unknown>> {
     return `[Super Agent 最近后台回执上下文（仅供参考，非新指令）]\n${pending}`
   }
 
+  const sessionSlashMatch = /^\/sa\s+session(?:\s+(on|off|status|passthrough|auto-route|inherit))?$/i.exec(effectivePromptText)
+  if (sessionSlashMatch && isPromptTurn) {
+    return handleSessionSlashCommand(homeDir, surface, sessionId, sessionSlashMatch, sessionRoute, finishTurn)
+  }
+
   const slashMatch = /^\/sa(?:\s+(on|off|status|passthrough|auto-route)(?:\s+(agy-app|agy-cli|codex-cli|inherit))?)?$/i.exec(effectivePromptText)
   if (slashMatch && isPromptTurn) {
-    return handlePolicySlashCommand(homeDir, surface, slashMatch, finishTurn)
+    const suffix = sessionId ? `；当前会话模式=${formatSessionRouteLabel(sessionRoute)}` : ''
+    return handlePolicySlashCommand(homeDir, surface, slashMatch, finishTurn, suffix)
   }
 
   const directMatch = isPromptTurn ? effectivePromptText.match(/^\/direct(?:\s+([\s\S]*))?$/i) : null
   if (directMatch) {
     const pendingCtx = consumePendingForegroundContext()
     if (sessionId) {
+      if (sessionRoute.effectiveMode === 'auto-route' || sessionRoute.autoRoutedOnce) {
+        markSessionAutoRouted(homeDir, sessionId)
+      }
       grantDirectTurn(homeDir, sessionId)
       clearHookInjectedState(homeDir, sessionId)
     }
@@ -219,62 +249,15 @@ async function runHook(): Promise<Record<string, unknown>> {
       || /^\[后台回执\]\s+同步结果$/.exec(effectivePromptText))
     : null
   if (pushClaimMatch) {
-    const pushDaemon = readLiveDaemon(homeDir)
-    if (!pushDaemon || !sessionId) {
-      return finishTurn('[后台回执] 回执凭证无法校验当前会话，已拦截。')
-    }
-    let claim: Record<string, unknown> | null = null
-    try {
-      const claimPayload = {
-        ...(pushClaimMatch[1] ? { nonce: pushClaimMatch[1] } : {}),
-        surface,
-        clientSessionId: sessionId,
-        workspace,
-      }
-      const res = await fetch(`http://127.0.0.1:${pushDaemon.port}/router/push-claim`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(5_000),
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${pushDaemon.authToken}`,
-        },
-        body: JSON.stringify(claimPayload),
-      })
-      if (res.ok) {
-        const parsed: unknown = await res.json()
-        if (isRecord(parsed)) claim = parsed
-      }
-    } catch {}
-    if (!claim || typeof claim.markdown !== 'string') {
-      return finishTurn('[后台回执] 回执凭证已失效或不属于当前会话，已拦截。')
-    }
-    const ackBuckets = new Map<string, Set<string>>()
-    if (Array.isArray(claim.acks)) {
-      for (const entry of claim.acks) {
-        if (!isRecord(entry) || !entry.ackId) continue
-        const targetWs = typeof entry.workspace === 'string' && entry.workspace.trim() ? entry.workspace.trim() : workspace
-        let bucket = ackBuckets.get(targetWs)
-        if (!bucket) {
-          bucket = new Set()
-          ackBuckets.set(targetWs, bucket)
-        }
-        bucket.add(String(entry.ackId))
-      }
-    } else if (Array.isArray(claim.ackIds) && claim.ackIds.length > 0) {
-      ackBuckets.set(workspace, new Set(claim.ackIds.filter((v): v is string => typeof v === 'string' && Boolean(v))))
-    }
-    if (ackBuckets.size > 0) {
-      confirmOutbox = () => Promise.allSettled(
-        [...ackBuckets.entries()].map(([targetWs, ackSet]) => postCoordinator(pushDaemon, '/router/heartbeat', {
-          surface,
-          clientSessionId: sessionId,
-          workspace: targetWs,
-          ackOutbox: [...ackSet],
-          deliveryProof: { kind: 'hook_injected', at: new Date().toISOString() },
-        }, 1_000)),
-      )
-    }
-    return finishTurn(claim.markdown)
+    return handlePushClaimTurn({
+      daemon: readLiveDaemon(homeDir),
+      nonce: pushClaimMatch[1] ?? '',
+      surface,
+      sessionId,
+      workspace,
+      setConfirmOutbox: fn => { confirmOutbox = fn },
+      finishTurn,
+    })
   }
 
   const takeover = effectiveMode !== 'auto-route' && isPromptTurn
@@ -322,32 +305,9 @@ async function runHook(): Promise<Record<string, unknown>> {
   }
 
   if (isPromptTurn && (surface === 'agy-app' || surface === 'agy-cli') && process.env.SA_ENFORCE_AGY_VERSION_GUARD !== '0') {
-    const versionOverride = process.env.SA_AGY_VERSION_OVERRIDE?.trim() || ''
-    let compatSupported = true
-    let compatReason = ''
-    if (versionOverride) {
-      const m = /(\d+)\.(\d+)\.(\d+)/.exec(versionOverride)
-      if (!m) {
-        compatSupported = false
-        compatReason = `unparseable version ${versionOverride}`
-      } else {
-        const major = Number(m[1])
-        const minor = Number(m[2])
-        const patch = Number(m[3])
-        compatSupported = major === 1 && ((minor === 5 && patch >= 29) || minor === 6)
-        if (!compatSupported) compatReason = `unsupported AGY version ${major}.${minor}.${patch}`
-      }
-    } else {
-      try {
-        const info: unknown = JSON.parse(readFileSync(join(homeDir, 'daemon.json'), 'utf8'))
-        if (isRecord(info) && isRecord(info.hostCompatibility) && info.hostCompatibility.supported === false) {
-          compatSupported = false
-          compatReason = String(info.hostCompatibility.reason ?? 'unsupported host version')
-        }
-      } catch {}
-    }
-    if (!compatSupported) {
-      process.stderr.write(`[super-agent] host compatibility fallback to passthrough: ${compatReason}\n`)
+    const compat = checkAgyVersionCompatibility(homeDir)
+    if (!compat.supported) {
+      process.stderr.write(`[super-agent] host compatibility fallback to passthrough: ${compat.reason}\n`)
       return formatHostOutput(host, event, {})
     }
   }
@@ -540,6 +500,7 @@ async function runHook(): Promise<Record<string, unknown>> {
         && turnError instanceof Error
         && (turnError.name === 'TimeoutError' || turnError.name === 'AbortError')
       if (isTimeoutAbort) {
+        markSessionAutoRouted(homeDir, sessionId)
         return finishTurn('[Super Agent] 路由正在后台处理中，结果将通过回执自动同步。')
       }
       const errDetail = turnHttpStatus > 0
@@ -548,6 +509,7 @@ async function runHook(): Promise<Record<string, unknown>> {
       process.stderr.write(`[super-agent] router unavailable (${errDetail}), falling back to passthrough\n`)
       return formatHostOutput(host, event, {})
     }
+    markSessionAutoRouted(homeDir, sessionId)
     if (Array.isArray(turn.deliveredOutbox)) {
       const acksByWorkspace = new Map<string, Set<string>>()
       for (const item of turn.deliveredOutbox) {

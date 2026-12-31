@@ -29,6 +29,9 @@ import {
   MAX_UNIX_SOCKET_BYTES,
   MAX_VALID_PID,
   NO_WORKSPACE,
+  type SessionEffectiveModeResult,
+  type SessionModeOverride,
+  type SessionRouteRecord,
   type SurfaceName,
   toOverrideMode,
   VALID_SURFACES,
@@ -288,6 +291,100 @@ export function loadPolicy(homeDir: string): AutoRoutePolicy {
 export function resolveEffectiveMode(policy: AutoRoutePolicy, surface: SurfaceName): EffectiveMode {
   const override = policy.surfaces[surface] ?? 'inherit'
   return override === 'inherit' ? policy.defaultMode : override
+}
+
+function sessionModePath(homeDir: string, sessionId: string): string | null {
+  if (!sessionId) return null
+  return join(homeDir, 'session-modes', `${sha256Hex(sessionId)}.json`)
+}
+
+export function readSessionRouteRecord(homeDir: string, sessionId: string): SessionRouteRecord | null {
+  const file = sessionModePath(homeDir, sessionId)
+  if (!file || !existsSync(file)) return null
+  try {
+    const raw: unknown = JSON.parse(readFileSync(file, 'utf8'))
+    if (!isRecord(raw)) return null
+    return {
+      sessionId: typeof raw.sessionId === 'string' && raw.sessionId ? raw.sessionId : sessionId,
+      mode: toOverrideMode(raw.mode),
+      autoRoutedOnce: raw.autoRoutedOnce === true,
+      nativeExempt: raw.nativeExempt === true,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '1970-01-01T00:00:00.000Z',
+    }
+  } catch {
+    return null
+  }
+}
+
+export function writeSessionRouteRecord(
+  homeDir: string,
+  sessionId: string,
+  patch: {
+    readonly mode?: SessionModeOverride
+    readonly autoRoutedOnce?: boolean
+    readonly nativeExempt?: boolean
+  },
+): SessionRouteRecord | null {
+  const file = sessionModePath(homeDir, sessionId)
+  if (!file) return null
+  const prev = readSessionRouteRecord(homeDir, sessionId)
+  const next: SessionRouteRecord = {
+    sessionId,
+    mode: patch.mode ?? prev?.mode ?? 'inherit',
+    autoRoutedOnce: patch.autoRoutedOnce ?? prev?.autoRoutedOnce ?? false,
+    nativeExempt: patch.nativeExempt ?? prev?.nativeExempt ?? false,
+    updatedAt: new Date().toISOString(),
+  }
+  try {
+    safeWriteAtomic(file, next)
+  } catch {}
+  return next
+}
+
+export function markSessionAutoRouted(homeDir: string, sessionId: string): void {
+  if (!sessionId) return
+  const prev = readSessionRouteRecord(homeDir, sessionId)
+  if (prev?.autoRoutedOnce && !prev.nativeExempt) return
+  writeSessionRouteRecord(homeDir, sessionId, { autoRoutedOnce: true, nativeExempt: false })
+}
+
+export function resolveSessionEffectiveMode(params: {
+  readonly homeDir: string
+  readonly surface: SurfaceName
+  readonly sessionId: string
+  readonly policy: AutoRoutePolicy
+  readonly hasHandledTriggers?: boolean
+  readonly hasNativeModelReply?: boolean
+  readonly persistNativeExempt?: boolean
+}): SessionEffectiveModeResult {
+  const surfaceMode = resolveEffectiveMode(params.policy, params.surface)
+  if (!params.sessionId) {
+    return { surfaceMode, sessionMode: 'inherit', effectiveMode: surfaceMode, nativeExempt: false, autoRoutedOnce: false }
+  }
+  const record = readSessionRouteRecord(params.homeDir, params.sessionId)
+  const sessionMode: SessionModeOverride = record?.mode ?? 'inherit'
+  const autoRoutedOnce = Boolean(record?.autoRoutedOnce) || Boolean(params.hasHandledTriggers)
+  if (sessionMode === 'passthrough' || sessionMode === 'auto-route') {
+    return { surfaceMode, sessionMode, effectiveMode: sessionMode, nativeExempt: false, autoRoutedOnce }
+  }
+  if (surfaceMode === 'auto-route' && !autoRoutedOnce && (record?.nativeExempt || params.hasNativeModelReply)) {
+    if (!record?.nativeExempt && params.persistNativeExempt !== false) {
+      writeSessionRouteRecord(params.homeDir, params.sessionId, {
+        mode: 'inherit',
+        autoRoutedOnce: false,
+        nativeExempt: true,
+      })
+    }
+    return { surfaceMode, sessionMode, effectiveMode: 'passthrough', nativeExempt: true, autoRoutedOnce: false }
+  }
+  const nativeExempt = Boolean(surfaceMode === 'passthrough' && !autoRoutedOnce && record?.nativeExempt)
+  return { surfaceMode, sessionMode, effectiveMode: surfaceMode, nativeExempt, autoRoutedOnce }
+}
+
+export function formatSessionRouteLabel(route: SessionEffectiveModeResult): string {
+  if (route.nativeExempt) return 'passthrough（native-exempt，既有原生会话免拦截）'
+  if (route.sessionMode !== 'inherit') return `${route.effectiveMode}（override=${route.sessionMode}）`
+  return `${route.effectiveMode}（inherit）`
 }
 
 function parseStrictIntHook(value: unknown): number {

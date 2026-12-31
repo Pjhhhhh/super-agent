@@ -3,7 +3,15 @@ import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { formatReceiptBody } from '../receipt-format.ts'
 import { TRUSTED_CLI_SCRIPT, TRUSTED_NODE_BIN } from './shell-parser.ts'
-import { inspectDaemonState, loadPolicy, resolveEffectiveMode, safeWriteAtomic } from './state.ts'
+import {
+  formatSessionRouteLabel,
+  inspectDaemonState,
+  loadPolicy,
+  resolveEffectiveMode,
+  resolveSessionEffectiveMode,
+  safeWriteAtomic,
+  writeSessionRouteRecord,
+} from './state.ts'
 import {
   type AutoRoutePolicy,
   type CoordinatorPolicyResult,
@@ -15,6 +23,7 @@ import {
   isRecord,
   isSurfaceName,
   type PolicyPatch,
+  type SessionEffectiveModeResult,
   type SurfaceName,
   toOverrideMode,
 } from './types.ts'
@@ -220,11 +229,131 @@ export function formatOutboxReceipts(deliveredOutbox: unknown, replyText: unknow
   return body ? `${receiptBlock}\n\n${body}` : receiptBlock
 }
 
+export async function handlePushClaimTurn(params: {
+  readonly daemon: DaemonInfo | null
+  readonly nonce: string
+  readonly surface: SurfaceName
+  readonly sessionId: string
+  readonly workspace: string
+  readonly setConfirmOutbox: (fn: () => Promise<unknown>) => void
+  readonly finishTurn: (text: string) => Record<string, unknown>
+}): Promise<Record<string, unknown>> {
+  const { daemon: pushDaemon, nonce, surface, sessionId, workspace, setConfirmOutbox, finishTurn } = params
+  if (!pushDaemon || !sessionId) {
+    return finishTurn('[后台回执] 回执凭证无法校验当前会话，已拦截。')
+  }
+  let claim: Record<string, unknown> | null = null
+  try {
+    const res = await fetch(`http://127.0.0.1:${pushDaemon.port}/router/push-claim`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(5_000),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pushDaemon.authToken}` },
+      body: JSON.stringify({ ...(nonce ? { nonce } : {}), surface, clientSessionId: sessionId, workspace }),
+    })
+    if (res.ok) {
+      const parsed: unknown = await res.json()
+      if (isRecord(parsed)) claim = parsed
+    }
+  } catch {}
+  if (!claim || typeof claim.markdown !== 'string') {
+    return finishTurn('[后台回执] 回执凭证已失效或不属于当前会话，已拦截。')
+  }
+  const ackBuckets = new Map<string, Set<string>>()
+  if (Array.isArray(claim.acks)) {
+    for (const entry of claim.acks) {
+      if (!isRecord(entry) || !entry.ackId) continue
+      const targetWs = typeof entry.workspace === 'string' && entry.workspace.trim() ? entry.workspace.trim() : workspace
+      let bucket = ackBuckets.get(targetWs)
+      if (!bucket) { bucket = new Set(); ackBuckets.set(targetWs, bucket) }
+      bucket.add(String(entry.ackId))
+    }
+  } else if (Array.isArray(claim.ackIds) && claim.ackIds.length > 0) {
+    ackBuckets.set(workspace, new Set(claim.ackIds.filter((v): v is string => typeof v === 'string' && Boolean(v))))
+  }
+  if (ackBuckets.size > 0) {
+    setConfirmOutbox(() => Promise.allSettled(
+      [...ackBuckets.entries()].map(([targetWs, ackSet]) => postCoordinator(pushDaemon, '/router/heartbeat', {
+        surface,
+        clientSessionId: sessionId,
+        workspace: targetWs,
+        ackOutbox: [...ackSet],
+        deliveryProof: { kind: 'hook_injected', at: new Date().toISOString() },
+      }, 1_000)),
+    ))
+  }
+  return finishTurn(claim.markdown)
+}
+
+export async function handleSessionSlashCommand(
+  homeDir: string,
+  surface: SurfaceName,
+  sessionId: string,
+  sessionMatch: RegExpExecArray,
+  sessionRoute: SessionEffectiveModeResult,
+  finishTurn: (text: string, finishOpts?: { persistInjected?: boolean }) => Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const cmd = (sessionMatch[1] || 'status').toLowerCase()
+  if (!sessionId) {
+    return finishTurn(
+      '[Super Agent Session Mode] 当前 Hook 事件缺少会话 ID，无法读写单会话路由模式。',
+      { persistInjected: false },
+    )
+  }
+  const policy = loadPolicy(homeDir)
+  let activePolicy: AutoRoutePolicy = policy
+  const daemonState = inspectDaemonState(homeDir)
+  if (daemonState.state === 'online') {
+    const livePolicy = await getCoordinatorPolicy(daemonState, 1200)
+    if (livePolicy) activePolicy = livePolicy
+  }
+  const surfaceMode = resolveEffectiveMode(activePolicy, surface)
+  if (cmd === 'status') {
+    const label = formatSessionRouteLabel(sessionRoute)
+    return finishTurn(
+      `[Super Agent Session Mode] 接入端 ${surface} 生效模式=${surfaceMode}；当前会话模式=${label}（sessionId=${sessionId}）。`,
+      { persistInjected: false },
+    )
+  }
+  if (cmd === 'off' || cmd === 'passthrough') {
+    writeSessionRouteRecord(homeDir, sessionId, { mode: 'passthrough', nativeExempt: false })
+    return finishTurn(
+      `[Super Agent Session Mode] 已将当前会话固定为 passthrough（原生直通，后台回执仍正常投递；接入端 ${surface}=${surfaceMode} 不受影响）。`,
+      { persistInjected: false },
+    )
+  }
+  if (cmd === 'on' || cmd === 'auto-route') {
+    writeSessionRouteRecord(homeDir, sessionId, { mode: 'auto-route', autoRoutedOnce: true, nativeExempt: false })
+    return finishTurn(
+      `[Super Agent Session Mode] 已将当前会话固定为 auto-route（自动路由；接入端 ${surface}=${surfaceMode} 不受影响）。`,
+      { persistInjected: false },
+    )
+  }
+  const keepAutoRouted = surfaceMode === 'auto-route' || sessionRoute.autoRoutedOnce
+  writeSessionRouteRecord(homeDir, sessionId, {
+    mode: 'inherit',
+    ...(keepAutoRouted ? { autoRoutedOnce: true } : {}),
+    nativeExempt: false,
+  })
+  const nextRoute = resolveSessionEffectiveMode({
+    homeDir,
+    surface,
+    sessionId,
+    policy: activePolicy,
+    hasHandledTriggers: keepAutoRouted,
+    persistNativeExempt: false,
+  })
+  return finishTurn(
+    `[Super Agent Session Mode] 已恢复为 inherit（跟随接入端 ${surface}=${surfaceMode}），当前会话模式=${formatSessionRouteLabel(nextRoute)}。`,
+    { persistInjected: false },
+  )
+}
+
 export async function handlePolicySlashCommand(
   homeDir: string,
   surface: SurfaceName,
   slashMatch: RegExpExecArray,
   finishTurn: (text: string, finishOpts?: { persistInjected?: boolean }) => Record<string, unknown>,
+  sessionStatusSuffix = '',
 ): Promise<Record<string, unknown>> {
   const cmd = (slashMatch[1] || 'status').toLowerCase()
   const targetSurface = slashMatch[2]?.toLowerCase() ?? ''
@@ -243,7 +372,7 @@ export async function handlePolicySlashCommand(
         ? 'offline'
         : `unknown（${daemonState.reason}）`
     return finishTurn(
-      `[Super Agent Auto-Route Policy] 当前接入端 ${surface} 生效模式=${cur}（default=${activePolicy.defaultMode}, override=${activePolicy.surfaces[surface]}, daemon=${daemonLabel}）。`,
+      `[Super Agent Auto-Route Policy] 当前接入端 ${surface} 生效模式=${cur}（default=${activePolicy.defaultMode}, override=${activePolicy.surfaces[surface]}, daemon=${daemonLabel}）${sessionStatusSuffix}。`,
       { persistInjected: false },
     )
   }
