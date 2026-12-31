@@ -22,7 +22,7 @@ import { checkAdminIsolationBlock } from '../../../../src/hooks/admin-isolation.
 import { formatOutboxReceipts } from '../../../../src/hooks/coordinator-client.ts'
 import { CoordinatorServer } from '../../../../src/http-mcp.ts'
 import { formatInboxReceiptLines } from '../../../../src/inbox.ts'
-import { agyModelsMatch } from '../../../../src/model-evidence.ts'
+import { agyModelsMatch } from '../../../../src/adapters/agy-model-session.ts'
 import { evaluateAgyRuntimeEvidence, evaluateCompletionModelProof, reconcileRouterTurnModelStatus } from '../../../../src/model-proof.ts'
 import { resolvePoolRoleModel } from '../../../../src/model-router.ts'
 import { OutboxRelay } from '../../../../src/outbox-relay.ts'

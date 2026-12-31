@@ -1,7 +1,6 @@
 /** @author Pjh */
 import type { ChildProcess } from 'node:child_process'
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import {
   isNoWorkspace,
   type AccessMode,
@@ -12,9 +11,28 @@ import {
   type TokenUsageSummary,
   type WorkerAsyncEvent,
 } from '../contracts.ts'
-import type { AgyObservedModelConfig } from '../model-evidence.ts'
 import type { SuperAgentPaths } from '../paths.ts'
+import {
+  AGY_READONLY_WORKER_AGENT_NAME,
+  AGY_SLIM_AGENT_UNSUPPORTED_PATTERN,
+  AGY_WRITE_WORKER_AGENT_NAME,
+  ensureIsolatedAgyReadOnlyWorkerAgent,
+  ensureIsolatedAgyWriteWorkerAgent,
+  isColdBootModelCatalogError,
+  stripInheritedHostEnv,
+} from './agy-host.ts'
+import type { AgyObservedModelConfig } from './agy-model-session.ts'
 import type { SeatbeltProfile } from './seatbelt.ts'
+
+export {
+  AGY_READONLY_WORKER_AGENT_NAME,
+  AGY_SLIM_AGENT_UNSUPPORTED_PATTERN as SLIM_WORKER_AGENT_UNSUPPORTED_PATTERN,
+  AGY_WRITE_WORKER_AGENT_NAME,
+  ensureIsolatedAgyReadOnlyWorkerAgent,
+  ensureIsolatedAgyWriteWorkerAgent,
+  isColdBootModelCatalogError,
+  stripInheritedHostEnv,
+}
 
 export const DEFAULT_AGY_CLI_ARGS = [
   'acp',
@@ -142,22 +160,6 @@ export function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-export function isColdBootModelCatalogError(msg: string): boolean {
-  return /(?:Unknown model ID|plan model not specified|model catalog unavailable|loadCodeAssist|failed to get model config)/i.test(msg)
-}
-
-export function stripInheritedHostEnv(env: NodeJS.ProcessEnv): void {
-  for (const key of Object.keys(env)) {
-    if (key.startsWith('ANTIGRAVITY_')) {
-      delete env[key]
-    } else if (key.startsWith('CODEX_') && key !== 'CODEX_HOME' && key !== 'CODEX_API_KEY') {
-      delete env[key]
-    }
-  }
-  delete env.SA_WRAPPER_CLIENT_SESSION_ID
-  delete env.SA_SURFACE
-}
-
 export function isRateLimitSignal(code: unknown, message: string): boolean {
   if (code === 429) return true
   const upper = message.toUpperCase()
@@ -198,65 +200,6 @@ export function buildAgyCliResumeCommand(hostSessionId: string): string {
     throw new Error('无效的 hostSessionId：必须非空且不得包含空白、控制字符或 Shell 元字符')
   }
   return `agy --conversation ${hostSessionId}`
-}
-
-export const AGY_READONLY_WORKER_AGENT_NAME = 'super-agent-readonly-worker'
-export const AGY_WRITE_WORKER_AGENT_NAME = 'super-agent-write-worker'
-export const SLIM_WORKER_AGENT_UNSUPPORTED_PATTERN = /(?:unknown flag|flag provided but not defined|unknown agent|failed to resolve agent)/i
-
-const AGY_READONLY_WORKER_AGENT_CONTENT = `---
-name: ${AGY_READONLY_WORKER_AGENT_NAME}
-description: Super Agent lightweight read-only Worker
-tools:
-  - read_file
-  - run_command
-  - search_web
-mainAgent: true
----
-
-你是 Super Agent 后台只读 Worker。仅执行只读检查并通过已挂载的 super-agent-worker MCP 工具（sa_worker_report / sa_worker_attention / sa_worker_progress，无需先读 schema）提交结果，严禁修改任何文件。
-`
-
-const AGY_WRITE_WORKER_AGENT_CONTENT = `---
-name: ${AGY_WRITE_WORKER_AGENT_NAME}
-description: Super Agent lightweight coding Worker
-tools:
-  - read_file
-  - write_file
-  - edit_file
-  - run_command
-  - manage_task
-  - search_web
-mainAgent: true
----
-
-你是 Super Agent 后台执行 Worker。仅在授权工作区内完成编码、测试与本地提交，并通过已挂载的 super-agent-worker MCP 工具（sa_worker_report / sa_worker_attention / sa_worker_progress，无需先读 schema）回报结果；严禁越权或调用子代理。
-`
-
-function ensureIsolatedAgyWorkerAgentFile(isolatedGeminiDir: string, name: string, content: string): string {
-  const agentDir = join(isolatedGeminiDir, 'config', 'agents', name)
-  const agentFile = join(agentDir, 'agent.md')
-  mkdirSync(agentDir, { recursive: true, mode: 0o700 })
-  chmodSync(agentDir, 0o700)
-  let needsWrite = true
-  try {
-    needsWrite = readFileSync(agentFile, 'utf8') !== content
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-  if (needsWrite) {
-    writeFileSync(agentFile, content, { mode: 0o600 })
-    chmodSync(agentFile, 0o600)
-  }
-  return name
-}
-
-export function ensureIsolatedAgyReadOnlyWorkerAgent(isolatedGeminiDir: string): string {
-  return ensureIsolatedAgyWorkerAgentFile(isolatedGeminiDir, AGY_READONLY_WORKER_AGENT_NAME, AGY_READONLY_WORKER_AGENT_CONTENT)
-}
-
-export function ensureIsolatedAgyWriteWorkerAgent(isolatedGeminiDir: string): string {
-  return ensureIsolatedAgyWorkerAgentFile(isolatedGeminiDir, AGY_WRITE_WORKER_AGENT_NAME, AGY_WRITE_WORKER_AGENT_CONTENT)
 }
 
 export function resolveAgyWorkerSpawnArgs(params: {

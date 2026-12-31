@@ -27,13 +27,11 @@ import {
   type WorkerHandle,
   type WorkerInput,
 } from '../contracts.ts'
-import { assertModelAndEffortConsistent, isAgyOrchestratorModel, } from '../model-evidence.ts'
+import { assertModelAndEffortConsistent } from '../model-evidence.ts'
 import { evaluateAgyRuntimeEvidence } from '../model-proof.ts'
 import { resolveRuntimeFeatureFlags } from '../features.ts'
-import {
-  ensureIsolatedAgyGeminiDir,
-  ensureIsolatedAgyWorkerGeminiDir, resolveWorkerBrainTarget,
-} from '../paths.ts'
+import { ensureIsolatedAgyGeminiDir, ensureIsolatedAgyWorkerGeminiDir, resolveDefaultAgyBrainDir, resolveIsolatedAgyLogDir, resolveWorkerBrainTarget } from './agy-host.ts'
+import { isAgyOrchestratorModel } from './agy-model-session.ts'
 import {
   isReadOnlyPermissionAllowed,
   isScopedLocalWorktreeCommandAllowed,
@@ -148,7 +146,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
     this.idleKeepAliveMs = options.idleKeepAliveMs ?? 90_000
     this.effectiveHome = options.homeEnvDir ?? (process.env.HOME?.trim() || homedir())
     this.explicitTranscriptBrainDir = Boolean(options.transcriptBrainDir?.trim())
-    this.transcriptBrainDir = options.transcriptBrainDir?.trim() || join(this.effectiveHome, '.gemini', 'antigravity-cli', 'brain')
+    this.transcriptBrainDir = options.transcriptBrainDir?.trim() || resolveDefaultAgyBrainDir('agy-cli', this.effectiveHome)
     this.attentionBridge = options.attentionBridge
     this.onTokenUsage = options.onTokenUsage
     this.onAsyncError = options.onAsyncError
@@ -351,7 +349,7 @@ export class AgyCliAdapter implements HostWorkerAdapter {
 
   private resolveAgyLogDirCandidates(isolatedGeminiDir?: string | null): string[] {
     const workerLog = isolatedGeminiDir ? join(isolatedGeminiDir, 'antigravity-cli', 'log') : null
-    const isolatedLog = join(this.options.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'log')
+    const isolatedLog = resolveIsolatedAgyLogDir(this.options.paths.homeDir)
     const defaultLog = join(this.effectiveHome, '.gemini', 'antigravity-cli', 'log')
     const list = [workerLog, isolatedLog, defaultLog].filter((v): v is string => Boolean(v))
     return [...new Set(list)]

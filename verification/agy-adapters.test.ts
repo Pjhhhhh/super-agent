@@ -40,12 +40,8 @@ import {
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
-import {
-  ensurePaths,
-  loadAgyAppEndpointInfo,
-  resolvePaths,
-  saveAgyAppEndpointInfo,
-} from '../src/paths.ts'
+import { loadAgyAppEndpointInfo, saveAgyAppEndpointInfo } from '../src/adapters/agy-ls-client.ts'
+import { ensurePaths, resolvePaths } from '../src/paths.ts'
 import { Store } from '../src/store.ts'
 
 const execFile = promisify(execFileCb)

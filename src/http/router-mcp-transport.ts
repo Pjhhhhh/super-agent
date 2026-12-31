@@ -5,11 +5,8 @@ import { type ChannelContext, type PoolKey, parsePoolKey } from '../contracts.ts
 import type { Domain } from '../domain.ts'
 import { type FeatureFlags, filterEnabledRouterTools } from '../features.ts'
 import type { OutboxRelay } from '../outbox-relay.ts'
-import {
-  isLoopbackLsAddress,
-  type SuperAgentPaths,
-  saveAgyAppEndpointInfo,
-} from '../paths.ts'
+import { isLoopbackLsAddress, saveAgyAppEndpointInfo } from '../adapters/agy-ls-client.ts'
+import type { SuperAgentPaths } from '../paths.ts'
 import { RESIDENT_ROUTER_TOKEN_HEADER, type ResidentRouter } from '../resident-router.ts'
 import {
   type JsonRpcRequest,

@@ -1,19 +1,30 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { collectAncestorPids, isPidAlive, safeWriteAtomic, sha256Hex } from './state.ts'
+import {
+  cancelAgyCascadeInvocation,
+  deleteAgyAgentMessage,
+  maybeSyncAgyAppEndpoint,
+  resolveAgyAppLsEndpoint,
+} from '../adapters/agy-ls-client.ts'
+import { safeWriteAtomic, sha256Hex } from './state.ts'
 import {
   type HookInjectedState,
   type HookInput,
   isRecord,
   type LastInjectedQueued,
-  type LsEndpoint,
-  NO_WORKSPACE,
   type QueuedUserMessage,
   type SurfaceName,
   type TranscriptTailInfo,
   type UndeliveredAgyMessages,
 } from './types.ts'
+
+export {
+  cancelAgyCascadeInvocation,
+  deleteAgyAgentMessage,
+  maybeSyncAgyAppEndpoint,
+  resolveAgyAppLsEndpoint,
+}
 
 interface ProtoVarint {
   readonly value: number
@@ -23,122 +34,6 @@ interface ProtoVarint {
 type ProtoField =
   | { readonly fieldNo: number; readonly wire: 0; readonly value: number }
   | { readonly fieldNo: number; readonly wire: 2; readonly value: Buffer }
-
-export function resolveAgyAppLsEndpoint(
-  surface: SurfaceName,
-  input: HookInput = {},
-  sessionId = '',
-): LsEndpoint | null {
-  if (surface !== 'agy-app') return null
-  const address = process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
-  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim()
-  if (address && csrfToken) {
-    try {
-      const u = new URL(/^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(address) ? address : `http://${address}`)
-      const h = u.hostname.toLowerCase()
-      if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(h)) return null
-      return {
-        address: `${u.origin}${u.pathname.replace(/\/+$/, '')}`,
-        csrfToken,
-      }
-    } catch {
-      return null
-    }
-  }
-  let daemonDir = ''
-  const overrideDir = process.env.SA_AGY_DAEMON_DIR?.trim()
-  if (overrideDir) {
-    daemonDir = overrideDir
-  } else {
-    const rawTp = String(input.transcriptPath ?? input.transcript_path ?? input.artifactDirectoryPath ?? '').replaceAll(
-      '\\',
-      '/',
-    )
-    const match = /^(.*)\/brain\/([^/]+)(?:\/|$)/.exec(rawTp)
-    if (match) {
-      const appDataRoot = match[1]
-      const brainSessionId = match[2]
-      const candidate = join(appDataRoot, 'daemon')
-      if ((!sessionId || brainSessionId === sessionId) && existsSync(candidate)) {
-        daemonDir = candidate
-      }
-    }
-  }
-  if (!daemonDir || !existsSync(daemonDir)) return null
-  let files: string[] = []
-  try {
-    files = readdirSync(daemonDir).filter(name => /^hub_\d+\.json$/i.test(name))
-  } catch {
-    return null
-  }
-  const active: Array<{ pid: number; httpPort: number; csrfToken: string }> = []
-  for (const name of files) {
-    try {
-      const obj: unknown = JSON.parse(readFileSync(join(daemonDir, name), 'utf8'))
-      if (!isRecord(obj)) continue
-      const pid = obj.pid
-      const httpPort = obj.httpPort
-      const tok = typeof obj.csrfToken === 'string' ? obj.csrfToken.trim() : ''
-      if (
-        typeof pid === 'number'
-        && Number.isSafeInteger(pid)
-        && pid > 1
-        && isPidAlive(pid)
-        && typeof httpPort === 'number'
-        && Number.isSafeInteger(httpPort)
-        && httpPort > 0
-        && httpPort <= 65535
-        && tok.length > 0
-      ) {
-        active.push({ pid, httpPort, csrfToken: tok })
-      }
-    } catch {}
-  }
-  if (active.length === 0) return null
-  const ancestors = collectAncestorPids(6)
-  const chosen = active.find(entry => ancestors.has(entry.pid)) ?? (active.length === 1 ? active[0] : null)
-  if (!chosen) return null
-  return {
-    address: `http://127.0.0.1:${chosen.httpPort}`,
-    csrfToken: chosen.csrfToken,
-  }
-}
-
-export function maybeSyncAgyAppEndpoint(
-  homeDir: string,
-  surface: SurfaceName,
-  workspace: string,
-  input: HookInput = {},
-  sessionId = '',
-): void {
-  if (surface !== 'agy-app') return
-  const ep = resolveAgyAppLsEndpoint(surface, input, sessionId)
-  if (!ep) return
-  try {
-    const endpointPath = join(homeDir, 'agy-app-endpoint.json')
-    let projects: Record<string, string> = {}
-    if (existsSync(endpointPath)) {
-      try {
-        const old: unknown = JSON.parse(readFileSync(endpointPath, 'utf8'))
-        if (isRecord(old) && isRecord(old.projects)) {
-          projects = Object.fromEntries(
-            Object.entries(old.projects).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-          )
-        }
-      } catch {}
-    }
-    const projectId = process.env.ANTIGRAVITY_PROJECT_ID?.trim()
-    if (projectId && workspace && workspace !== NO_WORKSPACE) {
-      projects[workspace] = projectId
-    }
-    safeWriteAtomic(endpointPath, {
-      address: ep.address,
-      csrfToken: ep.csrfToken,
-      ...(Object.keys(projects).length ? { projects } : {}),
-      updatedAt: new Date().toISOString(),
-    })
-  } catch {}
-}
 
 function hookInjectedPath(homeDir: string, sessionId: string): string | null {
   if (!sessionId) return null
@@ -345,51 +240,6 @@ export function isAgyNonUserReactiveWakeup(
     && !undelivered.earliestUser
     && undelivered.hasNonUser
     && (!promptText || !tail.lastUserText || promptText === tail.lastUserText)
-}
-
-export async function deleteAgyAgentMessage(
-  lsEndpoint: LsEndpoint | null,
-  sessionId: string,
-  messageId: string,
-): Promise<boolean> {
-  if (!lsEndpoint || !sessionId || !messageId) return false
-  try {
-    const res = await fetch(`${lsEndpoint.address}/exa.language_server_pb.LanguageServerService/DeleteAgentMessage`, {
-      method: 'POST',
-      signal: AbortSignal.timeout(2_500),
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': lsEndpoint.csrfToken,
-      },
-      body: JSON.stringify({ recipient: sessionId, messageId }),
-    })
-    return res.ok
-  } catch {
-    return false
-  }
-}
-
-export async function cancelAgyCascadeInvocation(
-  lsEndpoint: LsEndpoint | null,
-  sessionId: string,
-): Promise<boolean> {
-  if (!lsEndpoint || !sessionId) return false
-  try {
-    const res = await fetch(`${lsEndpoint.address}/exa.language_server_pb.LanguageServerService/CancelCascadeInvocation`, {
-      method: 'POST',
-      signal: AbortSignal.timeout(800),
-      headers: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': lsEndpoint.csrfToken,
-      },
-      body: JSON.stringify({ cascadeId: sessionId }),
-    })
-    return res.ok
-  } catch {
-    return false
-  }
 }
 
 export function inspectTranscriptUserTail(transcriptPath: string | undefined): TranscriptTailInfo {

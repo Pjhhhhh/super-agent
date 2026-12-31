@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isSafeAgyArtifactPath } from '../adapters/agy-host.ts'
 import {
   expandHomeVars,
   extractAllToolTargetPaths,
@@ -66,13 +67,7 @@ export function extractAllPathArgs(toolName: string, args: Record<string, unknow
 }
 
 export function isSafeArtifact(canonicalTarget: string, sessionId: string): boolean {
-  if (!sessionId || sessionId.includes('..') || sessionId.includes('/')) return false
-  const home = homedir()
-  const prefixes = [
-    canonicalizePath(join(home, '.gemini', 'antigravity', 'brain', sessionId), home),
-    canonicalizePath(join(home, '.gemini', 'antigravity-cli', 'brain', sessionId), home),
-  ]
-  return prefixes.some(p => canonicalTarget === p || canonicalTarget.startsWith(`${p}/`))
+  return isSafeAgyArtifactPath(canonicalTarget, sessionId, canonicalizePath)
 }
 
 export function parseShellSegments(commandLine: string): string[][] | null {

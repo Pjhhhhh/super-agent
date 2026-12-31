@@ -3,7 +3,7 @@ import { unlinkSync, } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join, } from 'node:path'
-import { AgyCliAdapter } from './adapters/agy-cli.ts'
+import { AgyCliAdapter } from './adapters/agy-cli.ts'; import { resolveDefaultAgyBrainDir, resolveIsolatedAgyBrainDir } from './adapters/agy-host.ts'
 import { CodexAppServerAdapter, type CodexApprovalBridgeRequest } from './adapters/codex-app-server.ts'
 import { featureDisabledMessage, filterEnabledRouterTools, resolveFeatureFlags, type FeatureFlags } from './features.ts'
 import { AssignmentSupervisor } from './assignment-supervisor.ts'
@@ -271,9 +271,9 @@ export class CoordinatorServer {
       settings,
       workspaces,
       agyBrainDirs: [
-        join(this.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain'),
-        join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
-        join(homedir(), '.gemini', 'antigravity', 'brain'),
+        resolveIsolatedAgyBrainDir(this.paths.homeDir),
+        resolveDefaultAgyBrainDir('agy-cli'),
+        resolveDefaultAgyBrainDir('agy-app'),
       ],
       rateLimitEvidence: options.rateLimitEvidence,
       landingGate: createCoordinatorLandingGate({

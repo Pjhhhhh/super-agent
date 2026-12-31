@@ -1,7 +1,8 @@
 /** @author Pjh */
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import type { TokenUsageSource, TokenUsageSummary } from '../contracts.ts'
+import { resolveAgyTranscriptLogPath } from './agy-host.ts'
 
 const USAGE_KEYS = [
   'input_tokens',
@@ -98,8 +99,9 @@ export function readAgyTranscriptUsage(options: {
   if (!transcriptPath) {
     const conversationId = options.conversationId?.trim() || ''
     const brainDir = options.brainDir?.trim() || ''
-    if (!brainDir || !isSafeConversationId(conversationId)) return null
-    transcriptPath = join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')
+    const resolvedPath = resolveAgyTranscriptLogPath(brainDir, conversationId)
+    if (!resolvedPath) return null
+    transcriptPath = resolvedPath
   }
   const cacheKey = `${options.source}:${resolve(transcriptPath)}`
   if (!existsSync(transcriptPath)) return null
@@ -228,8 +230,7 @@ function resolveAgyEvidenceTranscriptPath(options: {
   if (explicit) return explicit
   const conversationId = options.conversationId?.trim() || ''
   const brainDir = options.brainDir?.trim() || ''
-  if (!brainDir || !isSafeConversationId(conversationId)) return null
-  return join(brainDir, conversationId, '.system_generated', 'logs', 'transcript.jsonl')
+  return resolveAgyTranscriptLogPath(brainDir, conversationId)
 }
 
 export function snapshotAgyTranscriptBoundary(options: {
@@ -384,10 +385,7 @@ const SUBAGENT_CREATED_RE = /Created the following subagent:\s*\{[\s\S]*?"conver
 const SENDER_TAG_RE = /\bsender=([^\s>]+)/
 
 function resolveAgyTranscriptPath(brainDir: string, conversationId: string): string | null {
-  const dir = brainDir.trim()
-  const sid = conversationId.trim()
-  if (!dir || !isSafeConversationId(sid)) return null
-  return join(dir, sid, '.system_generated', 'logs', 'transcript.jsonl')
+  return resolveAgyTranscriptLogPath(brainDir, conversationId)
 }
 
 function childTranscriptMatchesParent(childPath: string, parentId: string): boolean {

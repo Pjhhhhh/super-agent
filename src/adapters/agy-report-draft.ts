@@ -1,6 +1,6 @@
 /** @author Pjh */
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { resolveAgyTranscriptLogPath } from './agy-host.ts'
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
@@ -100,10 +100,9 @@ export function extractLatestReportDraftFromTranscript(
     return null
   }
   for (const brainDir of brainDirs) {
-    const logsDir = join(brainDir, sid, '.system_generated', 'logs')
-    for (const fileName of ['transcript_full.jsonl', 'transcript.jsonl']) {
-      const transcriptPath = join(logsDir, fileName)
-      if (!existsSync(transcriptPath)) continue
+    for (const fileName of ['transcript_full.jsonl', 'transcript.jsonl'] as const) {
+      const transcriptPath = resolveAgyTranscriptLogPath(brainDir, sid, fileName)
+      if (!transcriptPath || !existsSync(transcriptPath)) continue
       let raw: string
       try {
         raw = readFileSync(transcriptPath, 'utf8')

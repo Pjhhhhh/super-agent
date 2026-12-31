@@ -71,7 +71,7 @@ import {
   listChildTicketIds,
   saveTicketMeta,
 } from './subtasks.ts'
-import { assertModelAndEffortConsistent, isAgyOrchestratorModel, resolveModelAndEffort } from './model-evidence.ts'
+import { isAgyOrchestratorModel } from './adapters/agy-model-session.ts'; import { assertModelAndEffortConsistent, resolveModelAndEffort } from './model-evidence.ts'
 import type { ModelProofStatus } from './contracts.ts'
 import { resolvePoolRoleModel, selectRoleModel } from './model-router.ts'
 import { resolveOrchestratorSnapshot } from './settings.ts'

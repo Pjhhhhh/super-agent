@@ -15,6 +15,7 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { detectAgyHookSurface, extractAgyHookWorkspaces } from '../adapters/agy-host.ts'
 import {
   type AutoRoutePolicy,
   DIRECT_TURN_TTL_MS,
@@ -164,16 +165,7 @@ export function resolveSocketDir(homeDir: string): string {
 
 export function detectSurface(host: HookHost, input: HookInput): SurfaceName {
   if (host === 'codex') return 'codex-cli'
-  const tp = typeof input.transcriptPath === 'string' ? input.transcriptPath.replaceAll('\\', '/') : ''
-  const ad = typeof input.artifactDirectoryPath === 'string' ? input.artifactDirectoryPath.replaceAll('\\', '/') : ''
-  const combined = `${tp}\0${ad}`
-  if (combined.includes('/antigravity-cli/') || combined.includes('/antigravity-cli')) return 'agy-cli'
-  if (combined.includes('/antigravity/') || combined.includes('/antigravity')) return 'agy-app'
-  const appDataDir = typeof input.appDataDir === 'string' ? input.appDataDir.trim() : ''
-  if (appDataDir === 'antigravity-cli') return 'agy-cli'
-  if (appDataDir === 'antigravity') return 'agy-app'
-  if (process.env.ANTIGRAVITY_LS_ADDRESS?.trim() && !process.env.TERM_PROGRAM?.trim()) return 'agy-app'
-  return 'agy-cli'
+  return detectAgyHookSurface(input)
 }
 
 export function extractSessionId(host: HookHost, input: HookInput): string {
@@ -190,22 +182,8 @@ export function extractWorkspaces(host: HookHost, input: HookInput): string[] {
     try { return realpathSync(abs) } catch { return abs }
   }
   if (host === 'agy') {
-    if (Array.isArray(input.workspacePaths)) {
-      const seen = new Set<string>()
-      const physical: string[] = []
-      for (const item of input.workspacePaths) {
-        if (typeof item !== 'string' || !item.trim()) continue
-        const trimmed = item.trim()
-        if (trimmed === NO_WORKSPACE) continue
-        const normalized = norm(trimmed)
-        if (!seen.has(normalized)) {
-          seen.add(normalized)
-          physical.push(normalized)
-        }
-      }
-      return physical.length === 0 ? [NO_WORKSPACE] : physical
-    }
-    return [NO_WORKSPACE]
+    const physical = extractAgyHookWorkspaces(input, norm)
+    return physical.length === 0 ? [NO_WORKSPACE] : physical
   }
   const c = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : process.cwd()
   return [norm(c)]

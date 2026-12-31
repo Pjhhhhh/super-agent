@@ -9,10 +9,10 @@ import type { AgyTranscriptModelEvidence } from './adapters/agy-transcript.ts'
 import type { CodexRolloutModelEvidence } from './adapters/codex-transcript.ts'
 import {
   agyModelsMatch,
-  extractEffortFromModelName,
   isAgyOrchestratorExecutionModel,
   isAgyOrchestratorModel,
-} from './model-evidence.ts'
+} from './adapters/agy-model-session.ts'
+import { extractEffortFromModelName } from './model-evidence.ts'
 
 export {
   applyAgySessionModel,

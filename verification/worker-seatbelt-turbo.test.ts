@@ -12,7 +12,8 @@ import {
   buildSeatbeltProfile,
   execWithSeatbelt,
 } from '../src/adapters/seatbelt.ts'
-import { ensureIsolatedAgyWorkerGeminiDir, ensurePaths, resolvePaths, resolveShortSocketDir } from '../src/paths.ts'
+import { ensureIsolatedAgyWorkerGeminiDir } from '../src/adapters/agy-host.ts'
+import { ensurePaths, resolvePaths, resolveShortSocketDir } from '../src/paths.ts'
 import { evaluateAgyWorkerPermission } from '../src/workspace-guard.ts'
 
 function withTempFixture<T>(run: (fx: {

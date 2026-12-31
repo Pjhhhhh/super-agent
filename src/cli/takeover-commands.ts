@@ -11,11 +11,8 @@ import {
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Domain } from '../domain.ts'
-import {
-  isLoopbackLsAddress,
-  resolvePaths,
-  saveAgyAppEndpointInfo,
-} from '../paths.ts'
+import { isLoopbackLsAddress, saveAgyAppEndpointInfo } from '../adapters/agy-ls-client.ts'
+import { resolvePaths } from '../paths.ts'
 import type { ParsedCliArgs } from './client.ts'
 
 export async function runDirectTakeoverIfRequested(

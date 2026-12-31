@@ -19,9 +19,9 @@ import {
   type SurfacePoolConfig,
   type TaskModelPolicy,
 } from './contracts.ts'
+import { isAgyOrchestratorModel } from './adapters/agy-model-session.ts'
 import {
   assertModelAndEffortConsistent,
-  isAgyOrchestratorModel,
   normalizeModelToken,
 } from './model-evidence.ts'
 import { parseFeatureFlags } from './features.ts'

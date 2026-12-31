@@ -1,5 +1,6 @@
 /** @author Pjh */
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { extractAgyTurnUsage } from '../adapters/agy-host.ts'
 import { asRecord, firstNonEmptyString } from '../adapters/agy-router-driver.ts'
 import {
   DEFAULT_AGY_ROUTER_MODEL,
@@ -130,7 +131,7 @@ export function extractUsageCandidate(payload: unknown): unknown {
   if (update.tokenUsage) return update.tokenUsage
   if (update.token_usage) return update.token_usage
   if (update.usage) return update.usage
-  const agyTurnUsage = asRecord(asRecord(update._meta).antigravity).turnUsage
+  const agyTurnUsage = extractAgyTurnUsage(payload)
   if (agyTurnUsage) return agyTurnUsage
   if (update.sessionUpdate === 'usage_update' || update.sessionUpdate === 'token_usage') {
     return update
