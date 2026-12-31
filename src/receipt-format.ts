@@ -423,6 +423,22 @@ function formatSingleOutboxItem(item: OutboxReceiptInputItem): string {
   return sections.join('\n\n')
 }
 
+export function rewriteReportWorktreeLinks(rawText: string, ticketWorkspace?: unknown): string {
+  if (!rawText || (!rawText.includes('/worktrees/') && !rawText.includes('file://'))) {
+    return rawText
+  }
+  const ws = resolveCanonicalWorkspace(ticketWorkspace)
+  return transformOutsideCodeFences(rawText.replace(/\r\n/g, '\n'), prose => {
+    const protectedTokens: string[] = []
+    return prose.split('\n').map(line => {
+      if (TABLE_ROW_RE.test(line)) return line
+      const rewritten = rewriteFileLinksInLine(line, ws, protectedTokens)
+      const cleaned = rewritten.replace(WORKTREE_ABS_PATH_RE, '')
+      return cleaned.replace(/\u0000L(\d+)\u0000/g, (_m, idx: string) => protectedTokens[Number(idx)] ?? '')
+    }).join('\n')
+  })
+}
+
 export function formatOutboxReceiptMarkdown(items: readonly OutboxReceiptInputItem[]): string {
   if (!items.length) return ''
   return items.map(formatSingleOutboxItem).join('\n\n---\n\n')

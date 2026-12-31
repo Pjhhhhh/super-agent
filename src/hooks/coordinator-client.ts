@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { formatOutboxReceiptMarkdown, formatReceiptBody } from '../receipt-format.ts'
+import { formatOutboxReceiptMarkdown, formatReceiptBody, rewriteReportWorktreeLinks } from '../receipt-format.ts'
 import { TRUSTED_CLI_SCRIPT, TRUSTED_NODE_BIN } from './shell-parser.ts'
 import {
   formatSessionRouteLabel,
@@ -209,7 +209,10 @@ export function formatOutboxReceipts(deliveredOutbox: unknown, replyText: unknow
   const items: DeliveredOutboxItem[] = Array.isArray(deliveredOutbox)
     ? deliveredOutbox.filter((item): item is DeliveredOutboxItem => isRecord(item))
     : []
-  const body = String(replyText ?? '').trim()
+  const rawBody = String(replyText ?? '').trim()
+  const fallbackWs = items.find(i => typeof i.ticketWorkspace === 'string' && i.ticketWorkspace)?.ticketWorkspace
+    ?? items.find(i => typeof i.workspace === 'string' && i.workspace)?.workspace
+  const body = markdown && rawBody ? rewriteReportWorktreeLinks(rawBody, fallbackWs) : rawBody
   if (items.length === 0) return body
   if (markdown) {
     const receiptBlock = formatOutboxReceiptMarkdown(items)

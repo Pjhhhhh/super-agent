@@ -623,3 +623,125 @@ test('receipt-native-style 4: 对抗反例 A/B — 禁死链、禁越界、禁�
     }
   })
 })
+
+test('receipt-native-style 5: 完工入账的 ticket.summary 与 Router replyText 均零 /worktrees/ 泄露', async () => {
+  await withTempRoot(async root => {
+    const repo = initGitRepo(join(root, 'repo'))
+    const paths = resolvePaths({ homeDir: join(root, 'home') })
+    mkdirSync(paths.homeDir, { recursive: true })
+    writeFileSync(join(paths.homeDir, 'auto-route-policy.json'), JSON.stringify({
+      version: 1,
+      defaultMode: 'passthrough',
+      surfaces: { 'agy-app': 'auto-route', 'agy-cli': 'inherit', 'codex-cli': 'inherit' },
+      updatedAt: new Date().toISOString(),
+    }))
+    const adapter = new InMemoryExecutorAdapter()
+    let leakedSummarySeenByRouter = ''
+    const coord = new CoordinatorServer({
+      paths,
+      settings: { ...DEFAULT_HOST_ROUTING_SETTINGS, diagnoseStalls: false },
+      adapters: { memory: adapter },
+      watchdogIntervalMs: null,
+      coalesceMs: 10,
+      notificationsEnabled: false,
+      residentRouterHandler: async () => ({
+        reply: `状态复述：${leakedSummarySeenByRouter}`,
+        mode: 'reply',
+      }),
+    })
+    await coord.start()
+    try {
+      // 正向：已快进合入时，ticket.summary（sa_status 视图）与 replyText 均映射至主工作区且零 /worktrees/
+      const sidOk = 'win-summary-ok'
+      const [tOk] = coord.domain.submit({
+        opId: 'sum-ok',
+        workspace: repo,
+        channel: { surface: 'agy-app', clientSessionId: sidOk },
+        message: '更新 foo.ts',
+        tasks: [{ title: '更新 foo.ts', instructions: 'edit src/foo.ts', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+      })
+      await coord.domain.dispatchTick({ memory: adapter })
+      const rowOk = coord.domain.store.getTicketIndex(tOk!.id)!
+      const hOk = coord.domain.store.getWorkerHandle(rowOk.activeAssignmentId!)!
+      const wtOk = coord.domain.store.getDoc<{ worktreePath: string }>('worktree', tOk!.id)!
+      writeFileSync(join(wtOk.worktreePath, 'src', 'foo.ts'), 'export const foo = 3\n'.repeat(15), 'utf8')
+      execFileSync('git', ['-C', wtOk.worktreePath, 'add', 'src/foo.ts'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', wtOk.worktreePath, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'update foo'], { stdio: 'pipe' })
+      adapter.markExited(hOk.assignmentId)
+      const doneOk = await coord.domain.verifyAndComplete(tOk!.id, {
+        assignmentId: hOk.assignmentId,
+        generation: hOk.generation,
+        requirementsVersion: 1,
+        threadId: hOk.hostSessionId,
+        summary: `已完成 [foo.ts](file://${wtOk.worktreePath}/src/foo.ts#L5-L12)。`,
+        accepted: true,
+        evidence: [],
+      }, { memory: adapter })
+      assert.equal(doneOk.status, 'completed')
+      assert.ok(doneOk.summary?.includes(`[foo.ts](file://${join(repo, 'src/foo.ts')}#L5-L12)`), `ticket.summary 未映射至主工作区: ${doneOk.summary}`)
+      assert.doesNotMatch(doneOk.summary ?? '', /\/worktrees\//)
+
+      // 模拟 Router 即使在 replyText 里吐出原始 worktree 链接，Hook 兜底仍能重写至主工作区
+      leakedSummarySeenByRouter = `已完成 [foo.ts](file://${wtOk.worktreePath}/src/foo.ts#L5-L12)。`
+      const tpOk = join(root, 'brain', sidOk, '.system_generated', 'logs', 'transcript.jsonl')
+      writeTranscript(tpOk, ['查看状态'])
+      const hookOk = await runHook(paths.homeDir, {
+        conversationId: sidOk,
+        workspacePaths: [repo],
+        lastUserInput: '查看状态',
+        transcriptPath: tpOk,
+      })
+      const mdOk = extractUserMarkdown(hookOk)
+      assert.ok(mdOk.includes(`[foo.ts](file://${join(repo, 'src/foo.ts')}#L5-L12)`), mdOk)
+      assert.doesNotMatch(mdOk, /\/worktrees\//)
+
+      // 反例：未合入分支的新建文件，ticket.summary 与 replyText 均安全降级为代码胶囊且零 /worktrees/
+      const sidUn = 'win-summary-unmerged'
+      const [tUn] = coord.domain.submit({
+        opId: 'sum-un',
+        workspace: repo,
+        channel: { surface: 'agy-app', clientSessionId: sidUn },
+        message: '新增 unmerged.ts',
+        tasks: [{ title: '新增 unmerged.ts', instructions: 'add src/unmerged.ts', mode: 'write', role: 'worker', gitDeliveryMode: 'local_only' }],
+      })
+      await coord.domain.dispatchTick({ memory: adapter })
+      const rowUn = coord.domain.store.getTicketIndex(tUn!.id)!
+      const hUn = coord.domain.store.getWorkerHandle(rowUn.activeAssignmentId!)!
+      const wtUn = coord.domain.store.getDoc<{ worktreePath: string }>('worktree', tUn!.id)!
+      writeFileSync(join(wtUn.worktreePath, 'src', 'unmerged.ts'), 'export const u = 1\n', 'utf8')
+      execFileSync('git', ['-C', wtUn.worktreePath, 'add', 'src/unmerged.ts'], { stdio: 'pipe' })
+      execFileSync('git', ['-C', wtUn.worktreePath, '-c', 'user.email=t@example.invalid', '-c', 'user.name=T', 'commit', '-m', 'add unmerged'], { stdio: 'pipe' })
+      writeFileSync(join(repo, 'dirty-hold.txt'), 'dirty\n', 'utf8')
+      adapter.markExited(hUn.assignmentId)
+      const doneUn = await coord.domain.verifyAndComplete(tUn!.id, {
+        assignmentId: hUn.assignmentId,
+        generation: hUn.generation,
+        requirementsVersion: 1,
+        threadId: hUn.hostSessionId,
+        summary: `已新增 [unmerged.ts](file://${wtUn.worktreePath}/src/unmerged.ts#L1)。`,
+        accepted: true,
+        evidence: [],
+      }, { memory: adapter })
+      assert.equal(doneUn.status, 'completed')
+      assert.ok(doneUn.summary?.includes('`src/unmerged.ts#L1`'), `未合入文件应降级为代码胶囊: ${doneUn.summary}`)
+      assert.doesNotMatch(doneUn.summary ?? '', /file:\/\/[^\s)]*unmerged\.ts/)
+      assert.doesNotMatch(doneUn.summary ?? '', /\/worktrees\//)
+
+      leakedSummarySeenByRouter = `已新增 [unmerged.ts](file://${wtUn.worktreePath}/src/unmerged.ts#L1)。`
+      const tpUn = join(root, 'brain', sidUn, '.system_generated', 'logs', 'transcript.jsonl')
+      writeTranscript(tpUn, ['查看未合入状态'])
+      const hookUn = await runHook(paths.homeDir, {
+        conversationId: sidUn,
+        workspacePaths: [repo],
+        lastUserInput: '查看未合入状态',
+        transcriptPath: tpUn,
+      })
+      const mdUn = extractUserMarkdown(hookUn)
+      assert.ok(mdUn.includes('`src/unmerged.ts#L1`'), mdUn)
+      assert.doesNotMatch(mdUn, /file:\/\/[^\s)]*unmerged\.ts/)
+      assert.doesNotMatch(mdUn, /\/worktrees\//)
+    } finally {
+      await coord.stop()
+    }
+  })
+})
