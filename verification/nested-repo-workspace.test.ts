@@ -524,3 +524,168 @@ test('嵌套仓库白名单对抗隔离：拒绝非 Git 子目录、同仓子目
     }
   })
 })
+
+test('省略或回填父仓 workspace 时从消息自动识别唯一嵌套独立 Git 仓库并拒绝歧义与越界', async () => {
+  await withTempRoot(async root => {
+    const parentRepo = join(root, 'parent-repo')
+    initGitRepo(parentRepo, {
+      '.gitignore': '.gemini/tmp/\n',
+      'README.md': 'parent\n',
+      'src-sub/a.ts': 'export const a = 1\n',
+    }, 'init parent')
+    const nestedRepo = join(parentRepo, '.gemini', 'tmp', 'demo-repo')
+    initGitRepo(nestedRepo, {
+      'orders.csv': 'color,qty\nred,2\nblue,1\n',
+    }, 'init nested')
+    const nestedRepo2 = join(parentRepo, '.gemini', 'tmp', 'demo-repo-2')
+    initGitRepo(nestedRepo2, {
+      'other.csv': 'k,v\na,1\n',
+    }, 'init nested 2')
+    const siblingRepo = join(root, 'sibling-repo')
+    initGitRepo(siblingRepo, { 's.txt': 'sibling\n' }, 'init sibling')
+    const sameRepoSub = join(parentRepo, 'src-sub')
+    const nestedGitCommon = realpathSync(join(nestedRepo, '.git'))
+
+    const adapter = new RealEntryTestAdapter()
+    const coordinator = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(root, 'sa-home') }),
+      port: 0,
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      adapters: { 'agy-cli': adapter },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      residentRouterHandler: async (input: ResidentRouterHandlerInput) => {
+        const text = input.items.map(i => i.text).join('\n')
+        const isWrite = text.includes('summarize.mjs')
+        const res = await input.callTool('sa_submit', {
+          message: text,
+          tasks: [{
+            title: isWrite ? '编写 summarize.mjs' : '自动识别测试任务',
+            instructions: text,
+            mode: isWrite ? 'write' : 'live_read',
+            ...(isWrite ? { gitDeliveryMode: 'local_only' } : {}),
+          }],
+        }) as { structuredContent: { tickets: Array<{ id: string }> } }
+        return { reply: 'ok', ticketId: res.structuredContent.tickets[0]!.id }
+      },
+    })
+    await coordinator.start()
+    try {
+      // 正例 1：复现 T-77 — Router 省略 workspace，但消息明确指定唯一嵌套独立 Git 仓（写单 + 只读单）
+      const writeTurn = await postRouter(coordinator.port, coordinator.authToken, '/router/turn', {
+        surface: 'agy-app',
+        clientSessionId: 'win-auto',
+        workspace: parentRepo,
+        text: `在目录 ${nestedRepo} 写一个汇总脚本 summarize.mjs 并加测试`,
+      })
+      const writeId = String(writeTurn.ticketId ?? '')
+      const readTurn = await postRouter(coordinator.port, coordinator.authToken, '/router/turn', {
+        surface: 'agy-app',
+        clientSessionId: 'win-auto',
+        workspace: parentRepo,
+        text: `在目录 ${nestedRepo} 统计 orders.csv 各颜色数量`,
+      })
+      const readId = String(readTurn.ticketId ?? '')
+
+      // 反例 1~4：越界兄弟仓、父仓普通子目录、双嵌套仓歧义、同时引用父仓真实文件
+      const counterCases: Array<{ label: string; text: string }> = [
+        { label: '越界兄弟仓', text: `在目录 ${siblingRepo} 修改 s.txt` },
+        { label: '父仓普通子目录', text: `在目录 ${sameRepoSub} 修改 a.ts` },
+        { label: '双嵌套仓歧义', text: `对比 ${nestedRepo} 和 ${nestedRepo2} 的内容` },
+        { label: '父仓任务引用嵌套仓样例', text: '参考 .gemini/tmp/demo-repo/orders.csv 修改 src-sub/a.ts' },
+      ]
+      const counterIds: Array<{ label: string; id: string }> = []
+      for (const item of counterCases) {
+        const turn = await postRouter(coordinator.port, coordinator.authToken, '/router/turn', {
+          surface: 'agy-app',
+          clientSessionId: 'win-auto',
+          workspace: parentRepo,
+          text: item.text,
+        })
+        counterIds.push({ label: item.label, id: String(turn.ticketId ?? '') })
+      }
+
+      // 正例 2：HTTP MCP 显式传父仓 workspace，消息用相对路径指定唯一嵌套仓
+      const parentSid = await mcpInit(coordinator.port, coordinator.authToken, 'agy-app', 'win-auto', parentRepo)
+      const relSubmit = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_submit', {
+        opId: 'nested-rel-explicit-parent',
+        workspace: parentRepo,
+        message: '在目录 .gemini/tmp/demo-repo 统计 orders.csv',
+        tasks: [{ title: '相对路径嵌套只读统计', instructions: '统计 orders.csv', mode: 'live_read' }],
+      })
+      assert.equal(relSubmit.ok, true, relSubmit.error ?? '')
+      const relId = ((relSubmit.structuredContent?.tickets ?? []) as Array<{ id: string }>)[0]!.id
+
+      const allIds = [writeId, readId, relId, ...counterIds.map(c => c.id)]
+      await waitFor(
+        () => allIds.every(id => adapter.launched.some(x => x.ctx.ticketId === id)),
+        8000,
+        '全部工单应完成启动',
+      )
+
+      // 断言正例 1 与正例 2 绑定到嵌套子仓且隶属嵌套 git common dir
+      const writeTicket = coordinator.domain.get(writeId)!
+      assert.equal(writeTicket.workspace, nestedRepo)
+      assert.equal(writeTicket.repoCommonDir, nestedGitCommon)
+      const readTicket = coordinator.domain.get(readId)!
+      assert.equal(readTicket.workspace, nestedRepo)
+      assert.equal(readTicket.repoCommonDir, nestedGitCommon)
+      const relTicket = coordinator.domain.get(relId)!
+      assert.equal(relTicket.workspace, nestedRepo)
+      assert.equal(relTicket.repoCommonDir, nestedGitCommon)
+
+      const writeLaunch = adapter.launched.find(x => x.ctx.ticketId === writeId)!
+      const launchedGitCommon = realpathSync(resolve(writeLaunch.ctx.workspaceDir, runGit(writeLaunch.ctx.workspaceDir, 'rev-parse', '--git-common-dir')))
+      assert.equal(launchedGitCommon, nestedGitCommon, '写单 worktree 必须隶属嵌套子仓而非父仓')
+
+      // 断言父仓窗口对嵌套仓工单可见
+      const statusRes = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_status', {})
+      assert.equal(statusRes.ok, true, statusRes.error ?? '')
+      const visibleIds = ((statusRes.structuredContent?.tickets ?? []) as Array<{ id: string }>).map(t => t.id)
+      for (const expectedVisible of [writeId, readId, relId]) {
+        assert.ok(visibleIds.includes(expectedVisible), `父仓窗口应可见嵌套仓工单 ${expectedVisible}`)
+        const rd = await mcpCall(coordinator.port, coordinator.authToken, parentSid, 'sa_read', { ref: expectedVisible })
+        assert.equal(rd.ok, true, `父仓窗口应可读嵌套仓工单 ${expectedVisible}`)
+      }
+
+      // 断言 4 个反例全部保持在父仓，不越界不歧义误绑
+      for (const c of counterIds) {
+        const ticket = coordinator.domain.get(c.id)!
+        assert.equal(ticket.workspace, parentRepo, `${c.label} 不应误绑至嵌套仓`)
+      }
+
+      // 断言写单完结合入嵌套子仓 main 且父仓干净
+      for (const id of [readId, relId]) {
+        const l = adapter.launched.find(x => x.ctx.ticketId === id)!
+        adapter.markExited(l.handle.assignmentId)
+        const rep = await workerCall(l.ctx, 'sa_worker_report', {
+          accepted: true,
+          requirementsVersion: 1,
+          summary: 'ok',
+        })
+        assert.equal(rep.error, undefined)
+      }
+      await waitFor(
+        () => coordinator.domain.get(readId)?.status === 'completed' && coordinator.domain.get(relId)?.status === 'completed',
+        6000,
+        '只读工单应先完成释放嵌套仓租约',
+      )
+
+      writeFileSync(join(writeLaunch.ctx.workspaceDir, 'summarize.mjs'), 'export const total = 3\n', 'utf8')
+      runGit(writeLaunch.ctx.workspaceDir, 'add', 'summarize.mjs')
+      runGit(writeLaunch.ctx.workspaceDir, 'commit', '-m', 'feat: add summarize in nested repo')
+      adapter.markExited(writeLaunch.handle.assignmentId)
+      const writeReport = await workerCall(writeLaunch.ctx, 'sa_worker_report', {
+        accepted: true,
+        requirementsVersion: 1,
+        summary: '已完成 summarize.mjs',
+      })
+      assert.equal(writeReport.error, undefined)
+      await waitFor(() => coordinator.domain.get(writeId)?.status === 'completed', 8000, '嵌套仓写单应完成并合入')
+      assert.equal(existsSync(join(nestedRepo, 'summarize.mjs')), true, 'local_delivery 应快进合入嵌套子仓 main')
+      assert.equal(runGit(parentRepo, 'status', '--porcelain'), '', '父仓工作区应保持干净')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})

@@ -1,7 +1,7 @@
 /** @author Pjh */
 import { execFileSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
-import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { dirname, isAbsolute, resolve as resolvePath } from 'node:path'
 import { isNoWorkspace } from './contracts.ts'
 import { canonicalizePath, isPathStrictlyInsideDir } from './path-isolation.ts'
 import type { Store, TicketIndexRow } from './store.ts'
@@ -98,6 +98,100 @@ export function inspectNestedIndependentGitRepo(
     topLevelDir: targetTop,
     repoCommonDir: targetCommon,
   }
+}
+
+const PATH_STOP_CHARS = `\\s"'\\\`()（）,，;；:：。、\\u4e00-\\u9fff`
+const RELATIVE_SLASH_PATH_RE = new RegExp(`(?<![\\w./-])(\\.{0,2}(?:\\/[^${PATH_STOP_CHARS}]+)+)`, 'g')
+const DIRECTIVE_PATH_RE = new RegExp(
+  `(?:在目录|目标目录(?:为|是)?|目录|仓库|工作区|workspace|workdir)\\s*[:：=]?\\s*[\`"'「]?([^${PATH_STOP_CHARS}「」]+)`,
+  'gi',
+)
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function trimTrailingSlashes(value: string): string {
+  return value.replace(/\/+$/g, '')
+}
+
+function extractPathCandidates(text: string, prefixes: readonly string[]): string[] {
+  const candidates: string[] = []
+  for (const prefix of prefixes) {
+    const cleanPrefix = trimTrailingSlashes(prefix)
+    if (!cleanPrefix) continue
+    const absRe = new RegExp(`(${escapeRegExp(cleanPrefix)}\\/[^${PATH_STOP_CHARS}]*)`, 'g')
+    for (const match of text.matchAll(absRe)) {
+      const hit = trimTrailingSlashes(match[1] ?? '')
+      if (hit) candidates.push(hit)
+    }
+  }
+  for (const match of text.matchAll(RELATIVE_SLASH_PATH_RE)) {
+    const raw = trimTrailingSlashes(match[1] ?? '')
+    if (!raw || raw.startsWith('/')) continue
+    candidates.push(raw)
+  }
+  for (const match of text.matchAll(DIRECTIVE_PATH_RE)) {
+    const raw = trimTrailingSlashes(match[1] ?? '')
+    if (raw) candidates.push(raw)
+  }
+  return [...new Set(candidates)]
+}
+
+/**
+ * 从用户消息与指令文本中 Fail-Closed 地提取唯一被明确指定的嵌套独立 Git 仓库。
+ * 若出现任意父仓内部路径（非独立嵌套仓）或命中多个不同嵌套仓库，则拒绝自动切换。
+ */
+export function resolveExplicitNestedGitRepoFromTexts(
+  boundWorkspace: string,
+  texts: readonly (string | null | undefined)[],
+  inspectWorkspace: WorkspaceProbe = inspectGitWorkspaceSync,
+): NestedGitRepoInspection {
+  const rawBound = boundWorkspace.trim()
+  if (!rawBound || isNoWorkspace(rawBound)) return { allowed: false }
+  let canonicalBound: string
+  try {
+    canonicalBound = canonicalizePath(rawBound, 'boundWorkspace')
+  } catch {
+    return { allowed: false }
+  }
+  const combined = texts.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).join('\n')
+  if (!combined) return { allowed: false }
+  const prefixes = [...new Set([canonicalBound, rawBound])]
+  const candidates = extractPathCandidates(combined, prefixes)
+  if (candidates.length === 0) return { allowed: false }
+
+  const matchedRepos = new Map<string, NestedGitRepoInspection>()
+  let hasParentRepoPath = false
+  for (const candidate of candidates) {
+    const abs = isAbsolute(candidate) ? resolvePath(candidate) : resolvePath(canonicalBound, candidate)
+    let canonicalAbs: string
+    try {
+      if (!existsSync(abs)) continue
+      canonicalAbs = canonicalizePath(abs, 'candidatePath')
+    } catch {
+      continue
+    }
+    let dirCand: string
+    try {
+      const stat = statSync(canonicalAbs)
+      if (stat.isFile()) dirCand = dirname(canonicalAbs)
+      else if (stat.isDirectory()) dirCand = canonicalAbs
+      else continue
+    } catch {
+      continue
+    }
+    const inspected = inspectNestedIndependentGitRepo(canonicalBound, dirCand, inspectWorkspace)
+    if (inspected.allowed && inspected.repoCommonDir && inspected.topLevelDir) {
+      matchedRepos.set(inspected.repoCommonDir, { ...inspected, canonicalTarget: inspected.topLevelDir })
+      continue
+    }
+    if (isPathStrictlyInsideDir(canonicalAbs, canonicalBound)) {
+      hasParentRepoPath = true
+    }
+  }
+  if (hasParentRepoPath || matchedRepos.size !== 1) return { allowed: false }
+  return [...matchedRepos.values()][0]!
 }
 
 export function getTicketOriginWorkspace(store: Store, ticketId: string): string | null {
