@@ -15,14 +15,13 @@ Super Agent 是面向 macOS 的异步多代理协调器，当前主入口为 **A
 
 > 网页版架构图：[docs/assets/architecture.html](assets/architecture.html)
 
-一条消息从 AGY App 原窗口发出，到结果回到原窗口，按顺序经过 6 步：
+一条消息从 AGY App 原窗口发出，到结果回到原窗口，按图上标注依次经过 5 步：
 
-1. **AGY App 发话与 Hook 分流**：Hook 监听每次发话。默认策略为 `passthrough`（直通原生模型）；开启 `auto-route` 后，从未进过 Super Agent 且已有原生模型回复的老会话自动免拦截直通，`/direct` 临时直通单轮，`/sa session off|on|inherit|status` 可固定单个窗口模式。需要协同的新发话被转发给本机常驻服务。
-2. **Fast Path 直达与轻量 `Router` 研判**：已明确归属某个 `Ticket` 的追问、答复、暂停与恢复走零模型 Fast Path 直接处理；其余消息交给轻量常驻 `Router`（`agy-cli` 槽位）判断是直接回答普通问题、查询进度，还是创建或拆解 `Ticket`。若消息耗时超过软超时，先返回“已受理”避免卡住前台窗口。
-3. **`Coordinator` 落账、租约与后台派单**：`Coordinator`（由 `launchd` 常驻保活）在单一 SQLite 库（WAL + `SAVEPOINT`）里原子记账，维护每份目录的权威 `Access Mode` 租约（`sa_lease`），并在事务外拉起隔离 `Worker`。服务重启时，确定性 `Watchdog` 自动对账：已完成的不重做、暂停的保持暂停、已退出且未完成的只读任务自动重排。
-4. **隔离 `Worker` 执行与提问**：每个 `Worker` 在独立 `agy-cli` 会话里运行。只读检查直接读目标目录；写操作自动检查显式指定的嵌套独立 Git 仓库，并在同仓并发时分配独立 `git worktree` 互不覆盖。遇到需要人拍板的取舍或权限审批时，`Worker` 创建 `Attention` 暂停等待原窗口答复。
-5. **`Quiescence` 静默确认与真实交付验收**：`Worker` 上报 `ready` 后，系统先核对代次与未决 `Attention`，再确认进程组已完全退出（`Quiescence`），最后按真实 Git 提交、工作区干净度与主分支祖先关系判定交付状态（`delivery-truth` 只认客观事实，不从回执文字猜“已合入”），必要时自动本地快进合入。
-6. **`Outbox` 回投原窗口**：结果与提问统一写入 `Outbox` 并按原窗口通道去重合并发送。原窗口空闲时主动推送；繁忙时在下次发话自动补收。失败告警附带真实报错正文（去重并截断至 360 字）；超长合并消息可通过 `sa_read` 分页展开全文。
+1. **① 发话与分流**：Hook 监听 AGY App 原窗口的每次发话。默认直通原生模型；开启自动路由后，此前已有原生回复且未进过 Super Agent 的老会话自动免拦截，`/direct` 可单轮临时直通，`/sa session off|on|inherit|status` 可固定单个窗口模式。普通问题直接回答，归属明确的追问、答复、暂停与恢复走免模型 Fast Path 直接生效，其余交由轻量常驻 `Router` 研判是否建单拆解；若研判耗时偏长，先回“已受理”避免卡住原窗口。
+2. **② 建单落账**：需要后台推进的事项交给由 `launchd` 常驻保活的 `Coordinator`，在单一本机 SQLite 账本中原子记录工单状态与目录读写占用。服务重启时，确定性 `Watchdog` 自动对账：已完成的不再重做、已暂停的保持暂停、异常中断且未完成的只读工单自动重排。
+3. **③ 后台隔离执行**：`Coordinator` 为每个工单拉起独立的 `agy-cli` 隔离 `Worker`。只读检查直接读取目标目录；写操作自动识别消息中显式指定的嵌套独立 Git 仓库，并在同仓并发写入时分配独立 `git worktree` 互不覆盖。遇到需要人拍板的取舍或权限审批时，`Worker` 创建 `Attention` 暂停并等待原窗口答复。
+4. **④ 汇报与真实产物验收**：`Worker` 上报完工后，系统先核对代次、确认待答复的 `Attention` 已清零且后台进程组已完全退出并释放写入占用，再按仓库真实提交、工作区干净度与主分支合入关系判定交付结果——只认客观产物，不凭回执文字猜“已合入”，满足条件时自动完成本地快进合入。
+5. **⑤ 结果与提问回原窗**：结论、提问与告警统一写入 `Outbox`，按原窗口通道去重合并送回。原窗口空闲时主动推送，繁忙时在下次发话自动补收；失败告警附带真实报错正文（去重并截断至 360 字），过长合并消息支持按需分页展开全文。
 
 ---
 
@@ -33,7 +32,7 @@ Super Agent 是面向 macOS 的异步多代理协调器，当前主入口为 **A
 | 层级 | 负责什么 | 主要文件 |
 | --- | --- | --- |
 | **领域纯内核** | `Trigger`/`Thread`/`Eval`/`Mandate`/`Ticket`/`Assignment`/`Report` 状态与端口契约（零外部依赖，禁止改动） | `vendor/deepseek/core/` |
-| **协调与交付真相** | 事务账本、两阶段防裂脑派单、完工门禁、交付真相判定、`Outbox` 合并投递与确定性 `Watchdog` | `src/domain.ts`、`src/assignment-supervisor.ts`、`src/delivery-truth.ts`、`src/outbox-relay.ts`、`src/receipt-format.ts`、`src/watchdog.ts` |
+| **协调与交付真相** | SQLite（WAL + `SAVEPOINT`）事务账本、`sa_lease` 目录 `Access Mode` 租约、两阶段防裂脑派单、`Quiescence` 静默确认与完工门禁、`delivery-truth` 交付真相判定、`Outbox` 合并投递（超长回执经 `sa_read` 分页召回）与确定性 `Watchdog` | `src/domain.ts`、`src/assignment-supervisor.ts`、`src/delivery-truth.ts`、`src/outbox-relay.ts`、`src/receipt-format.ts`、`src/watchdog.ts` |
 | **前台分流与轻量路由** | Hook 分流、单会话常驻开关、`/direct` 直通租约、管理员隔离、Fast Path 与常驻 `Router` 会话管理 | `src/hooks/`、`src/resident-router.ts`、`src/router/`、`src/router-context-cache.ts` |
 | **AGY 宿主适配边界** | 收拢所有 AGY 未公开细节：隔离目录与自定义 Agent、Language Server Connect-RPC、ACP 模型握手与日志解析、`agy-cli` 执行池 | `src/adapters/agy-host.ts`、`src/adapters/agy-ls-client.ts`、`src/adapters/agy-model-session.ts`、`src/adapters/agy-cli.ts`、`src/adapters/agy-transcript.ts` |
 | **工作区与安全隔离** | 独立 `git worktree` 生命周期、嵌套独立仓自动识别、ACP 权限兜底与路径/凭据隔离 | `src/workspace-manager.ts`、`src/nested-workspace.ts`、`src/workspace-guard.ts`、`src/path-isolation.ts` |
