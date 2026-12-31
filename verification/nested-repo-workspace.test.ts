@@ -611,7 +611,7 @@ test('省略或回填父仓 workspace 时从消息自动识别唯一嵌套独立
         opId: 'nested-rel-explicit-parent',
         workspace: parentRepo,
         message: '在目录 .gemini/tmp/demo-repo 统计 orders.csv',
-        tasks: [{ title: '相对路径嵌套只读统计', instructions: '统计 orders.csv', mode: 'live_read' }],
+        tasks: [{ title: '相对路径嵌套只读统计', instructions: '在目录 .gemini/tmp/demo-repo 统计 orders.csv', mode: 'live_read' }],
       })
       assert.equal(relSubmit.ok, true, relSubmit.error ?? '')
       const relId = ((relSubmit.structuredContent?.tickets ?? []) as Array<{ id: string }>)[0]!.id
@@ -684,6 +684,120 @@ test('省略或回填父仓 workspace 时从消息自动识别唯一嵌套独立
       await waitFor(() => coordinator.domain.get(writeId)?.status === 'completed', 8000, '嵌套仓写单应完成并合入')
       assert.equal(existsSync(join(nestedRepo, 'summarize.mjs')), true, 'local_delivery 应快进合入嵌套子仓 main')
       assert.equal(runGit(parentRepo, 'status', '--porcelain'), '', '父仓工作区应保持干净')
+    } finally {
+      await coordinator.stop()
+    }
+  })
+})
+
+test('多任务混派或回合原文含嵌套仓路径但 instructions 未指定时必须留在父仓', async () => {
+  await withTempRoot(async root => {
+    const parentRepo = join(root, 'parent-repo')
+    initGitRepo(parentRepo, {
+      '.gitignore': '.gemini/tmp/\n',
+      'README.md': 'parent\n',
+    }, 'init parent')
+    const nestedRepo = join(parentRepo, '.gemini', 'tmp', 'demo-repo')
+    initGitRepo(nestedRepo, {
+      'orders.csv': 'color,qty\nred,2\nblue,1\n',
+    }, 'init nested')
+    const parentGitCommon = realpathSync(join(parentRepo, '.git'))
+    const nestedGitCommon = realpathSync(join(nestedRepo, '.git'))
+
+    const adapter = new RealEntryTestAdapter()
+    const coordinator = new CoordinatorServer({
+      paths: resolvePaths({ homeDir: join(root, 'sa-home') }),
+      port: 0,
+      settings: DEFAULT_HOST_ROUTING_SETTINGS,
+      adapters: { 'agy-cli': adapter },
+      watchdogIntervalMs: null,
+      notificationsEnabled: false,
+      residentRouterHandler: async (input: ResidentRouterHandlerInput) => {
+        const text = input.items.map(i => i.text).join('\n')
+        if (text.startsWith('MIXED:')) {
+          const res = await input.callTool('sa_submit', {
+            message: '混合任务',
+            tasks: [
+              { title: '统计 orders.csv', instructions: `在目录 ${nestedRepo} 统计 orders.csv`, mode: 'live_read' },
+              { title: '修正 README 错别字', instructions: '修正 README 错别字', mode: 'write', gitDeliveryMode: 'local_only' },
+            ],
+          }) as { structuredContent: { tickets: Array<{ id: string }> } }
+          return { reply: 'ok', ticketId: res.structuredContent.tickets[0]!.id }
+        }
+        if (text.startsWith('RAW_MENTION:')) {
+          const res = await input.callTool('sa_submit', {
+            tasks: [
+              { title: '修正 README 错别字', instructions: '修正 README 错别字', mode: 'live_read' },
+            ],
+          }) as { structuredContent: { tickets: Array<{ id: string }> } }
+          return { reply: 'ok', ticketId: res.structuredContent.tickets[0]!.id }
+        }
+        const res = await input.callTool('sa_submit', {
+          message: '双任务同嵌套仓',
+          tasks: [
+            { title: '统计 orders.csv', instructions: `在目录 ${nestedRepo} 统计 orders.csv`, mode: 'live_read' },
+            { title: '补充脚本注释', instructions: `在目录 ${nestedRepo} 补充 orders.csv 说明`, mode: 'live_read' },
+          ],
+        }) as { structuredContent: { tickets: Array<{ id: string }> } }
+        return { reply: 'ok', ticketId: res.structuredContent.tickets[0]!.id }
+      },
+    })
+    await coordinator.start()
+    try {
+      // (a) 同一次 sa_submit 混派嵌套仓任务与父仓任务（省略 workspace）→ 必须留在父仓
+      await postRouter(coordinator.port, coordinator.authToken, '/router/turn', {
+        surface: 'agy-app',
+        clientSessionId: 'win-scope-guard',
+        workspace: parentRepo,
+        text: `MIXED: 在目录 ${nestedRepo} 统计 orders.csv 并修正 README 错别字`,
+      })
+      // (b) 回合原文含嵌套仓路径，但 Router 提交的 instructions 仅写「修正 README 错别字」→ 必须留在父仓
+      await postRouter(coordinator.port, coordinator.authToken, '/router/turn', {
+        surface: 'agy-app',
+        clientSessionId: 'win-scope-guard',
+        workspace: parentRepo,
+        text: `RAW_MENTION: 参考 ${nestedRepo} 后修正 README 错别字`,
+      })
+      // (c) 正向守卫：双任务 instructions 均明确指向同一个嵌套仓 → 切换至嵌套仓
+      await postRouter(coordinator.port, coordinator.authToken, '/router/turn', {
+        surface: 'agy-app',
+        clientSessionId: 'win-scope-guard',
+        workspace: parentRepo,
+        text: `BOTH_NESTED: ${nestedRepo}`,
+      })
+
+      await waitFor(
+        () => coordinator.domain.list().length === 5,
+        6000,
+        '应创建全部 5 条工单',
+      )
+      const tickets = coordinator.domain.list()
+      const mixedTickets = tickets.filter(t => t.id === 'T-01' || t.id === 'T-02')
+      assert.equal(mixedTickets.length, 2)
+      for (const t of mixedTickets) {
+        assert.equal(t.workspace, parentRepo, `(a) 混派工单 ${t.id} 必须留在父仓`)
+        assert.equal(t.repoCommonDir, parentGitCommon, `(a) 混派工单 ${t.id} repoCommonDir 必须为父仓`)
+      }
+
+      const rawMentionTicket = tickets.find(t => t.id === 'T-03')!
+      assert.equal(rawMentionTicket.workspace, parentRepo, '(b) 回合原文含嵌套仓但 instructions 未指定时必须留在父仓')
+      assert.equal(rawMentionTicket.repoCommonDir, parentGitCommon, '(b) repoCommonDir 必须为父仓')
+
+      const bothNestedTickets = tickets.filter(t => t.id === 'T-04' || t.id === 'T-05')
+      assert.equal(bothNestedTickets.length, 2)
+      for (const t of bothNestedTickets) {
+        assert.equal(t.workspace, nestedRepo, `(c) 双任务均指嵌套仓时工单 ${t.id} 应切换至嵌套仓`)
+        assert.equal(t.repoCommonDir, nestedGitCommon, `(c) 工单 ${t.id} repoCommonDir 应为嵌套仓`)
+      }
+
+      // (c) 无 tasks 时回退解析 args.message
+      const fallbackArgs = applyTurnEnvelopeToToolArgs(
+        { kind: 'window', surface: 'agy-app', clientSessionId: 'win-scope-guard', workspace: parentRepo, workspaces: [parentRepo] },
+        'sa_submit',
+        { message: '在目录 .gemini/tmp/demo-repo 统计 orders.csv', tasks: [] },
+        '忽略的默认原文',
+      )
+      assert.equal(fallbackArgs.workspace, nestedRepo, '无 tasks 时应回退解析 args.message')
     } finally {
       await coordinator.stop()
     }
