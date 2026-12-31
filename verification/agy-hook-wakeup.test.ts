@@ -288,7 +288,7 @@ test('agy-hook-wakeup: 对抗反例 4a — 存在非用户消息但来了全新�
     try {
       const rows: Record<string, unknown>[] = [
         { step_index: 1, type: 'USER_INPUT', status: 'DONE', content: formatAgyUserRequest('旧请求') },
-        { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: '处理中' },
+        { step_index: 2, type: 'SYSTEM_MESSAGE', status: 'DONE', content: '处理中' },
       ]
       h.writeTranscriptRows(rows)
       h.writeUndeliveredMessage('non-user-pending', {

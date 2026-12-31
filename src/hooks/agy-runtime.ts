@@ -2,6 +2,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  isSafeAgySessionId,
+  resolveAgyTranscriptLogPath,
+  resolveDefaultAgyBrainDir,
+} from '../adapters/agy-host.ts'
+import {
   cancelAgyCascadeInvocation,
   deleteAgyAgentMessage,
   maybeSyncAgyAppEndpoint,
@@ -9,6 +14,7 @@ import {
 } from '../adapters/agy-ls-client.ts'
 import { safeWriteAtomic, sha256Hex } from './state.ts'
 import {
+  type HookHost,
   type HookInjectedState,
   type HookInput,
   isRecord,
@@ -242,8 +248,61 @@ export function isAgyNonUserReactiveWakeup(
     && (!promptText || !tail.lastUserText || promptText === tail.lastUserText)
 }
 
+export function resolveHookTranscriptPath(
+  host: HookHost,
+  surface: SurfaceName,
+  sessionId: string,
+  input: HookInput,
+): string | undefined {
+  const explicit = typeof input.transcriptPath === 'string'
+    ? input.transcriptPath.trim()
+    : (typeof input.transcript_path === 'string' ? input.transcript_path.trim() : '')
+  if (explicit) return explicit
+  if (host !== 'agy' || !sessionId || !isSafeAgySessionId(sessionId)) return undefined
+  const brainDir = resolveBrainSessionDir(input, sessionId)
+  const candidates: string[] = []
+  if (brainDir) {
+    candidates.push(
+      join(brainDir, '.system_generated', 'logs', 'transcript.jsonl'),
+      join(brainDir, '.system_generated', 'logs', 'transcript_full.jsonl'),
+    )
+  }
+  const defaultBrain = resolveDefaultAgyBrainDir(surface === 'agy-cli' ? 'agy-cli' : 'agy-app')
+  const defaultFull = resolveAgyTranscriptLogPath(defaultBrain, sessionId, 'transcript_full.jsonl')
+  const defaultCompact = resolveAgyTranscriptLogPath(defaultBrain, sessionId, 'transcript.jsonl')
+  if (defaultCompact) candidates.push(defaultCompact)
+  if (defaultFull) candidates.push(defaultFull)
+  return candidates.find(p => existsSync(p))
+}
+
+export function checkAgyVersionCompatibility(homeDir: string): { supported: boolean; reason: string } {
+  const versionOverride = process.env.SA_AGY_VERSION_OVERRIDE?.trim() || ''
+  if (versionOverride) {
+    const m = /(\d+)\.(\d+)\.(\d+)/.exec(versionOverride)
+    if (!m) return { supported: false, reason: `unparseable version ${versionOverride}` }
+    const major = Number(m[1])
+    const minor = Number(m[2])
+    const patch = Number(m[3])
+    const supported = major === 1 && ((minor === 5 && patch >= 29) || minor === 6)
+    return supported ? { supported: true, reason: '' } : { supported: false, reason: `unsupported AGY version ${major}.${minor}.${patch}` }
+  }
+  try {
+    const info: unknown = JSON.parse(readFileSync(join(homeDir, 'daemon.json'), 'utf8'))
+    if (isRecord(info) && isRecord(info.hostCompatibility) && info.hostCompatibility.supported === false) {
+      return { supported: false, reason: String(info.hostCompatibility.reason ?? 'unsupported host version') }
+    }
+  } catch {}
+  return { supported: true, reason: '' }
+}
+
 export function inspectTranscriptUserTail(transcriptPath: string | undefined): TranscriptTailInfo {
-  const empty: TranscriptTailInfo = { userCount: 0, lastUserMarker: '', hasStepAfterLastUser: false, lastUserMediaPaths: [] }
+  const empty: TranscriptTailInfo = {
+    userCount: 0,
+    lastUserMarker: '',
+    hasStepAfterLastUser: false,
+    lastUserMediaPaths: [],
+    hasNativeModelReply: false,
+  }
   if (!transcriptPath || !existsSync(transcriptPath)) return empty
   try {
     const stat = statSync(transcriptPath)
@@ -257,6 +316,7 @@ export function inspectTranscriptUserTail(transcriptPath: string | undefined): T
     let hasStepAfterLastUser = false
     let lastUserMediaPaths: string[] = []
     let lastUserText = ''
+    let hasNativeModelReply = false
     const collectMediaPaths = (row: Record<string, unknown>, contentRaw: string): string[] => {
       const found: string[] = []
       const pushCandidate = (raw: unknown): void => {
@@ -289,6 +349,13 @@ export function inspectTranscriptUserTail(transcriptPath: string | undefined): T
         const row: unknown = JSON.parse(line)
         if (!isRecord(row)) return
         const t = String(row.type ?? '').toUpperCase()
+        if (
+          t === 'PLANNER_RESPONSE'
+          || String(row.source ?? '').toUpperCase() === 'MODEL'
+          || String(row.role ?? '').toLowerCase() === 'assistant'
+        ) {
+          hasNativeModelReply = true
+        }
         if (t === 'USER_INPUT' || row.role === 'user') {
           userCount += 1
           hasStepAfterLastUser = false
@@ -341,7 +408,7 @@ export function inspectTranscriptUserTail(transcriptPath: string | undefined): T
     } finally {
       closeSync(fd)
     }
-    return { userCount, lastUserMarker, hasStepAfterLastUser, lastUserMediaPaths, lastUserText }
+    return { userCount, lastUserMarker, hasStepAfterLastUser, lastUserMediaPaths, lastUserText, hasNativeModelReply }
   } catch {
     return empty
   }

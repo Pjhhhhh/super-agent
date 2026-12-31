@@ -819,7 +819,7 @@ test('P1-5: auto-route-hook 分块扫描 >100KB transcript 不截断早期 USER_
     const hookBin = resolve(process.cwd(), 'bin/auto-route-hook.mjs')
     const trA = join(dir, 'tr-a.jsonl')
     const trB = join(dir, 'tr-b.jsonl')
-    const pad = `${JSON.stringify({ type: 'PLANNER_RESPONSE', text: 'x'.repeat(20_000) })}\n`
+    const pad = `${JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'x'.repeat(20_000) })}\n`
     const userRow = `${JSON.stringify({ type: 'USER_INPUT', content: 'same-msg' })}\n`
     writeFileSync(trA, `${userRow}${pad.repeat(5)}${userRow}`)
     writeFileSync(trB, `${userRow}${userRow}${pad.repeat(5)}${userRow}`)

@@ -2,6 +2,23 @@ export type HookHost = 'agy' | 'codex'
 export type SurfaceName = 'agy-app' | 'agy-cli' | 'codex-cli'
 export type EffectiveMode = 'auto-route' | 'passthrough'
 export type SurfaceOverrideMode = 'inherit' | EffectiveMode
+export type SessionModeOverride = 'inherit' | EffectiveMode
+
+export interface SessionRouteRecord {
+  readonly sessionId: string
+  readonly mode: SessionModeOverride
+  readonly autoRoutedOnce: boolean
+  readonly nativeExempt: boolean
+  readonly updatedAt: string
+}
+
+export interface SessionEffectiveModeResult {
+  readonly surfaceMode: EffectiveMode
+  readonly sessionMode: SessionModeOverride
+  readonly effectiveMode: EffectiveMode
+  readonly nativeExempt: boolean
+  readonly autoRoutedOnce: boolean
+}
 
 export interface AutoRoutePolicy {
   readonly version: number
@@ -76,6 +93,7 @@ export interface TranscriptTailInfo {
   readonly hasStepAfterLastUser: boolean
   readonly lastUserMediaPaths: string[]
   readonly lastUserText?: string
+  readonly hasNativeModelReply?: boolean
 }
 
 export interface DeliveredOutboxItem {
