@@ -1,4 +1,5 @@
 /** @author Pjh */
+import { extractAgyTurnUsage } from './adapters/agy-host.ts'
 import {
   aggregateTokenUsage,
   isNoWorkspace,
@@ -43,9 +44,8 @@ export function extractAgyProtocolUsageCandidate(payload: unknown): unknown {
   const obj = asRecord(payload)
   const meta = asRecord(obj._meta)
   const update = asRecord(obj.update)
-  const topAgyTurnUsage = asRecord(meta.antigravity).turnUsage
-  const updateAgyTurnUsage = asRecord(asRecord(update._meta).antigravity).turnUsage
-  return obj.tokenUsage ?? obj.usage ?? meta.usage ?? topAgyTurnUsage ?? updateAgyTurnUsage ?? update.usage ?? obj
+  const agyTurnUsage = extractAgyTurnUsage(payload)
+  return obj.tokenUsage ?? obj.usage ?? meta.usage ?? agyTurnUsage ?? update.usage ?? obj
 }
 
 /**

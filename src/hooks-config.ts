@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { detectAgyHookSurface, extractAgyHookWorkspaces, isSafeAgyArtifactPath } from './adapters/agy-host.ts'
 import { createConsistencyBackup, inspectExistingSqliteStartupSha, type BackupConfigFileInput, type BackupMetadata } from './backup.ts'
 import { NO_WORKSPACE_SCOPE, type PoolKey } from './contracts.ts'
 import { resolvePaths, resolveRepoGitSha } from './paths.ts'
@@ -265,27 +266,7 @@ export function detectHookSurface(options: {
   readonly env?: NodeJS.ProcessEnv
 }): PoolKey {
   if (options.host === 'codex') return 'codex-cli'
-  const env = options.env ?? process.env
-  const transcriptPath = typeof options.input.transcriptPath === 'string'
-    ? options.input.transcriptPath.replaceAll('\\', '/')
-    : ''
-  const artifactDir = typeof options.input.artifactDirectoryPath === 'string'
-    ? options.input.artifactDirectoryPath.replaceAll('\\', '/')
-    : ''
-  const combinedPath = `${transcriptPath}\0${artifactDir}`
-  if (combinedPath.includes('/antigravity-cli/') || combinedPath.includes('/antigravity-cli')) {
-    return 'agy-cli'
-  }
-  if (combinedPath.includes('/antigravity/') || combinedPath.includes('/antigravity')) {
-    return 'agy-app'
-  }
-  const appDataDir = typeof options.input.appDataDir === 'string' ? options.input.appDataDir.trim() : ''
-  if (appDataDir === 'antigravity-cli') return 'agy-cli'
-  if (appDataDir === 'antigravity') return 'agy-app'
-  if (env.ANTIGRAVITY_LS_ADDRESS?.trim() && !env.TERM_PROGRAM?.trim()) {
-    return 'agy-app'
-  }
-  return 'agy-cli'
+  return detectAgyHookSurface(options.input, options.env)
 }
 
 export function extractHookWorkspace(options: {
@@ -302,13 +283,8 @@ export function extractHookWorkspace(options: {
     }
   }
   if (options.host === 'agy') {
-    const rawPaths = options.input.workspacePaths
-    if (Array.isArray(rawPaths)) {
-      const valid = rawPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map(p => p.trim())
-      if (valid.length === 0) return NO_WORKSPACE_SCOPE
-      return normalizeDir(valid[0]!)
-    }
-    return NO_WORKSPACE_SCOPE
+    const valid = extractAgyHookWorkspaces(options.input, normalizeDir)
+    return valid.length === 0 ? NO_WORKSPACE_SCOPE : valid[0]!
   }
   const codexCwd = typeof options.input.cwd === 'string' && options.input.cwd.trim()
     ? options.input.cwd.trim()
@@ -406,14 +382,7 @@ function extractWriteTargets(toolName: string, args: Record<string, unknown>): s
 }
 
 function isSafeArtifactPath(canonicalTarget: string, sessionId: string, homeDir: string): boolean {
-  if (!sessionId || sessionId.includes('..') || sessionId.includes('/')) return false
-  const allowedPrefixes = [
-    canonicalizeForGuard(join(homeDir, '.gemini', 'antigravity', 'brain', sessionId), homeDir),
-    canonicalizeForGuard(join(homeDir, '.gemini', 'antigravity-cli', 'brain', sessionId), homeDir),
-  ]
-  return allowedPrefixes.some(prefix => (
-    canonicalTarget === prefix || canonicalTarget.startsWith(`${prefix}/`)
-  ))
+  return isSafeAgyArtifactPath(canonicalTarget, sessionId, canonicalizeForGuard, homeDir)
 }
 
 function isReadOnlyShellSegment(segment: string): boolean {

@@ -3,7 +3,21 @@ import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import { isNoWorkspace, type ChannelContext, type OutboxRecord, type PoolKey } from './contracts.ts'
-import { isLoopbackLsAddress, loadAgyAppEndpointInfo, normalizeLoopbackLsBaseUrl } from './paths.ts'
+import {
+  createAgyAppConnectRpcTransport,
+  isLoopbackLsAddress,
+  loadAgyAppEndpointInfo,
+  normalizeLoopbackLsBaseUrl,
+  type AgyAppIdleState,
+  type AgyAppPushEndpoint,
+  type AgyAppPushTransport,
+} from './adapters/agy-ls-client.ts'
+export {
+  createAgyAppConnectRpcTransport,
+  type AgyAppIdleState,
+  type AgyAppPushEndpoint,
+  type AgyAppPushTransport,
+}
 import { formatReceiptBody } from './receipt-format.ts'
 import { outboxWorkspace, type OutboxScope, type Store } from './store.ts'
 import { recordDeliveryAttempt, recordDeliveryAttemptFailure } from './delivery-audit.ts'
@@ -27,21 +41,6 @@ export interface DesktopNotificationEvent {
   readonly message: string
 }
 
-export interface AgyAppPushEndpoint {
-  readonly address: string
-  readonly csrfToken: string
-}
-
-export interface AgyAppIdleState {
-  readonly ok: boolean
-  readonly idle: boolean
-}
-
-export interface AgyAppPushTransport {
-  probeConversationIdle(endpoint: AgyAppPushEndpoint, conversationId: string): Promise<AgyAppIdleState>
-  sendSyncTrigger(endpoint: AgyAppPushEndpoint, conversationId: string, text: string): Promise<boolean>
-}
-
 export interface PushClaimPayload {
   readonly markdown: string
   readonly ackIds: readonly string[]
@@ -57,55 +56,6 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
-}
-
-export function createAgyAppConnectRpcTransport(): AgyAppPushTransport {
-  return {
-    async probeConversationIdle(endpoint, conversationId) {
-      const baseUrl = normalizeLoopbackLsBaseUrl(endpoint.address)
-      const stateRes = await fetch(`${baseUrl}/product.v1.ConversationService/GetConversation`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(4_000),
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-antigravity-csrf-token': endpoint.csrfToken,
-        },
-        body: JSON.stringify({ conversationId }),
-      })
-      if (!stateRes.ok) return { ok: false, idle: false }
-      const stateBody = asRecord(await stateRes.json().catch(() => ({})))
-      const directState = asRecord(stateBody.state)
-      const nestedConv = asRecord(stateBody.conversation)
-      const nestedState = asRecord(nestedConv.state)
-      const runState = typeof directState.runState === 'string' && directState.runState.trim()
-        ? directState.runState.trim()
-        : (typeof nestedState.runState === 'string' ? nestedState.runState.trim() : '')
-      const hasQueuedSteps = (Array.isArray(directState.queuedSteps) && directState.queuedSteps.length > 0)
-        || (Array.isArray(nestedState.queuedSteps) && nestedState.queuedSteps.length > 0)
-      return {
-        ok: true,
-        idle: runState === 'RUN_STATE_IDLE' && !hasQueuedSteps,
-      }
-    },
-    async sendSyncTrigger(endpoint, conversationId, text) {
-      const baseUrl = normalizeLoopbackLsBaseUrl(endpoint.address)
-      const pushRes = await fetch(`${baseUrl}/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(5_000),
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-antigravity-csrf-token': endpoint.csrfToken,
-        },
-        body: JSON.stringify({
-          cascadeId: conversationId,
-          items: [{ text }],
-        }),
-      })
-      return pushRes.ok
-    },
-  }
 }
 
 export const DEFAULT_PUSH_CLAIM_TTL_MS = 25_000

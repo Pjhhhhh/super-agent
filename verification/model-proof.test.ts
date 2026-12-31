@@ -6,7 +6,12 @@ import test from 'node:test'
 import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings, type RoleModel } from '../src/contracts.ts'
 import { Domain } from '../src/domain.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
-import type { AgyObservedModelConfig } from '../src/model-evidence.ts'
+import {
+  ensureIsolatedAgyGeminiDir,
+  ensureIsolatedAgyWorkerGeminiDir,
+  syncIsolatedAgyOrchestratorSettings,
+} from '../src/adapters/agy-host.ts'
+import type { AgyObservedModelConfig } from '../src/adapters/agy-model-session.ts'
 import {
   applyAgySessionModel,
   evaluateAgyRuntimeEvidence,
@@ -14,12 +19,7 @@ import {
   evaluateCompletionModelProof,
   type AgyModelRpcPort,
 } from '../src/model-proof.ts'
-import {
-  ensureIsolatedAgyGeminiDir,
-  ensureIsolatedAgyWorkerGeminiDir,
-  resolvePaths,
-  syncIsolatedAgyOrchestratorSettings,
-} from '../src/paths.ts'
+import { resolvePaths } from '../src/paths.ts'
 import {
   loadHostRoutingSettings,
   readAgyAppOrchestratorSettings,

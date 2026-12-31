@@ -114,12 +114,11 @@ Status: done
 
 ### T3.8.2 收拢 AGY 宿主知识至单一 adapter 边界
 
-Status: todo
+Status: doing（待 §7 复核与 §5 复验收）
 
-- 现象：AGY 隔离目录、LS 端点与 4 个 Connect-RPC、ACP 模型/日志解析、Hook 判定与路径拼接散落在 `paths.ts`、`outbox-relay.ts`、`hooks/agy-runtime.ts`、`model-evidence.ts` 等多处，存在 7 处重复。
-- 改动范围：新建 `src/adapters/agy-host.ts` 与 `src/adapters/agy-ls-client.ts`，迁出 `paths.ts`、`outbox-relay.ts`、`hooks/agy-runtime.ts` 的 AGY 逻辑；将 `model-evidence.ts` 内 AGY 专属解析并入 `agy-model-session.ts`；消除 7 处跨文件重复，保留既有 `agy-*.ts` 文件名。
-- 保留测试：全部现有 AGY/Hook/模型证明/Outbox 回归测试保留（仅更新已迁出符号导入），并跑 `--scenario 03` 与 `--scenario 04 --live-hosts`。
-- 行数目标：`paths.ts` 600→≤290，`outbox-relay.ts` 866→≤820（下调棘轮），`hooks/agy-runtime.ts` 532→≤380，`model-evidence.ts` 414→≤190，新增/非白名单文件均 ≤600，`src/` 净减行。
+- 改动：新建 `src/adapters/agy-host.ts`（404 行）与 `src/adapters/agy-ls-client.ts`（395 行）；AGY 专属模型/日志解析并入 `agy-model-session.ts`（538 行）；迁出并消除 7 处跨文件重复及散落 brain/transcript/RPC 拼接，保留既有 `agy-*.ts` 文件名。
+- 瘦身与棘轮：`paths.ts` 600→280，`model-evidence.ts` 414→153，`hooks/agy-runtime.ts` 532→382，`outbox-relay.ts` 866→816（棘轮下调），`agy-cli.ts` 920→918（棘轮下调）；全部新增/非白名单文件 ≤600；`src/` `+1196/-1090`（净 +106 行，含新叶子模块导出与无反向依赖封装）。
+- 验收：`npm run check`、`--check-allowlist-ratchet`、`lint-guard`/`repo-invariants` 16/16、`check-invariants.ts` `ok: true`、全量 `npm run verify` 519/519、`--scenario 03` 与 `--scenario 04 --live-hosts` 全部通过。
 - 用户确认：2026-12-31「确认 T3.8.2 推荐收拢粒度、model-evidence 拆分及拆为 2 个连续 PR」
 
 ## T3.9 结构说明与架构图

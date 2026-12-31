@@ -8,7 +8,8 @@ import { DEFAULT_HOST_ROUTING_SETTINGS, type HostRoutingSettings } from '../src/
 import { Domain } from '../src/domain.ts'
 import { CoordinatorServer } from '../src/http-mcp.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
-import { ensureIsolatedAgyWatchdogHome, resolvePaths } from '../src/paths.ts'
+import { ensureIsolatedAgyWatchdogHome } from '../src/adapters/agy-host.ts'
+import { resolvePaths } from '../src/paths.ts'
 import { Watchdog } from '../src/watchdog.ts'
 import {
   aggregateWatchdogTokenUsage,

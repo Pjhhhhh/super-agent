@@ -4,6 +4,14 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { MissedResultCandidate, WorkerHandle, WorkerInput } from '../contracts.ts'
 import { evaluateHostInputHistory } from '../input-evidence.ts'
+import {
+  isSafeAgySessionId,
+  resolveAgyTranscriptLogPath,
+  resolveDefaultAgyBrainDir,
+  resolveIsolatedAgyBrainDir,
+} from './agy-host.ts'
+
+export { isSafeAgySessionId }
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
@@ -21,13 +29,6 @@ function firstNonEmptyString(...candidates: readonly unknown[]): string {
 
 function safeSegment(raw: string): string {
   return raw.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'worker'
-}
-
-export function isSafeAgySessionId(raw: unknown): raw is string {
-  if (typeof raw !== 'string') return false
-  const sid = raw.trim()
-  if (!sid) return false
-  return !sid.includes('/') && !sid.includes('\\') && !sid.includes('..') && !/[\s\0-\u001f\u007f]/.test(sid)
 }
 
 export function resolveAgyBrainDirCandidates(options: {
@@ -53,12 +54,12 @@ export function resolveAgyBrainDirCandidates(options: {
       }
       push(join(homeDir, 'agy-gemini-workers', safeId, 'antigravity-cli', 'brain'))
     }
-    push(join(homeDir, 'agy-gemini', 'antigravity-cli', 'brain'))
+    push(resolveIsolatedAgyBrainDir(homeDir))
   }
   if (options.includeUserDefaults) {
     const userHome = homedir()
-    push(join(userHome, '.gemini', 'antigravity-cli', 'brain'))
-    push(join(userHome, '.gemini', 'antigravity', 'brain'))
+    push(resolveDefaultAgyBrainDir('agy-cli', userHome))
+    push(resolveDefaultAgyBrainDir('agy-app', userHome))
   }
   return [...new Set(dirs)]
 }
@@ -69,15 +70,15 @@ export function resolveAgyTranscriptPath(options: {
   readonly preferFull?: boolean
   readonly allowSingleDirFallback?: boolean
 }): string | null {
-  const fileNames = options.preferFull
+  const fileNames: readonly ('transcript.jsonl' | 'transcript_full.jsonl')[] = options.preferFull
     ? ['transcript_full.jsonl', 'transcript.jsonl']
     : ['transcript.jsonl', 'transcript_full.jsonl']
   const sid = typeof options.hostSessionId === 'string' ? options.hostSessionId.trim() : ''
   if (isSafeAgySessionId(sid)) {
     for (const brainDir of options.brainDirs) {
       for (const fileName of fileNames) {
-        const candidate = join(brainDir, sid, '.system_generated', 'logs', fileName)
-        if (existsSync(candidate)) return candidate
+        const candidate = resolveAgyTranscriptLogPath(brainDir, sid, fileName)
+        if (candidate && existsSync(candidate)) return candidate
       }
     }
   }
@@ -88,8 +89,8 @@ export function resolveAgyTranscriptPath(options: {
         for (const entry of readdirSync(brainDir, { withFileTypes: true })) {
           if (!entry.isDirectory()) continue
           for (const fileName of fileNames) {
-            const nested = join(brainDir, entry.name, '.system_generated', 'logs', fileName)
-            if (existsSync(nested)) return nested
+            const nested = resolveAgyTranscriptLogPath(brainDir, entry.name, fileName)
+            if (nested && existsSync(nested)) return nested
           }
         }
       } catch {}

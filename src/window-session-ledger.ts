@@ -1,6 +1,6 @@
 /** @author Pjh */
-import { homedir } from 'node:os'
-import { join, resolve as resolvePath } from 'node:path'
+import { resolve as resolvePath } from 'node:path'
+import { resolveDefaultAgyBrainDir, resolveIsolatedAgyBrainDir } from './adapters/agy-host.ts'
 import { readAgySessionTreeUsage, readAgyTranscriptUsage } from './adapters/agy-transcript.ts'
 import { readCodexRolloutUsage } from './adapters/codex-transcript.ts'
 import { collectHeartbeatAttentions, type HeartbeatAttentionView } from './control-plane-ops.ts'
@@ -444,7 +444,7 @@ export class WindowSessionLedger {
     if (options.surface === 'codex-cli') {
       return readCodexRolloutUsage({ ...(options.transcriptPath ? { transcriptPath: options.transcriptPath } : {}), threadId: options.clientSessionId })
     }
-    const brainDir = options.surface === 'agy-cli' ? join(homedir(), '.gemini', 'antigravity-cli', 'brain') : join(homedir(), '.gemini', 'antigravity', 'brain')
+    const brainDir = resolveDefaultAgyBrainDir(options.surface === 'agy-cli' ? 'agy-cli' : 'agy-app')
     return readAgyTranscriptUsage({ ...(options.transcriptPath ? { transcriptPath: options.transcriptPath } : {}), brainDir, conversationId: options.clientSessionId, source: options.surface })
   }
 
@@ -502,8 +502,8 @@ export class WindowSessionLedger {
       const key = `worker:${handle.assignmentId}:${handle.generation}`
       if (nowMs - (this.transcriptPollAt.get(key) ?? 0) < (isActive ? 2000 : 30_000)) continue
       this.transcriptPollAt.set(key, nowMs)
-      const usage = readAgySessionTreeUsage({ brainDir: join(this.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain'), conversationId: handle.hostSessionId, source: 'agy-cli' })
-        ?? readAgySessionTreeUsage({ brainDir: join(homedir(), '.gemini', 'antigravity-cli', 'brain'), conversationId: handle.hostSessionId, source: 'agy-cli' })
+      const usage = readAgySessionTreeUsage({ brainDir: resolveIsolatedAgyBrainDir(this.paths.homeDir), conversationId: handle.hostSessionId, source: 'agy-cli' })
+        ?? readAgySessionTreeUsage({ brainDir: resolveDefaultAgyBrainDir('agy-cli'), conversationId: handle.hostSessionId, source: 'agy-cli' })
       if (usage && !isSameTokenUsage(handle.tokenUsage, usage)) {
         const updated = this.domain.recordTokenUsage(handle.assignmentId, handle.generation, usage)
         if (updated) {

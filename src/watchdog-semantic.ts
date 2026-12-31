@@ -19,7 +19,7 @@ import {
 import type { Domain } from './domain.ts'
 import { extractEffortFromModelName } from './model-evidence.ts'
 import { evaluateAgyRuntimeEvidence, evaluateCodexRuntimeEvidence } from './model-proof.ts'
-import { ensureIsolatedAgyWatchdogHome, type SuperAgentPaths } from './paths.ts'
+import { ensureIsolatedAgyWatchdogHome } from './adapters/agy-host.ts'; import type { SuperAgentPaths } from './paths.ts'
 import type { TicketIndexRow, WorkerHandleRow } from './store.ts'
 import {
   detectWatchdogAnomaly,

@@ -1,52 +1,31 @@
 /** @author Pjh */
 import { spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import type { ExecutionPoolKey, ModelEvidenceSource, RoleModel } from '../contracts.ts'
-import {
-  extractModelConfigFromUpdate,
-  parseEffortValue,
-  type AgyObservedModelConfig,
-} from '../model-evidence.ts'
+import { parseEffortValue } from '../model-evidence.ts'
 import { evaluateAgyRuntimeEvidence, reconcileRouterTurnModelStatus } from '../model-proof.ts'
-import { applyAgySessionModel } from './agy-model-session.ts'
-import { ensureIsolatedAgyGeminiDir, type SuperAgentPaths } from '../paths.ts'
+import type { SuperAgentPaths } from '../paths.ts'
 import { isRouterPermissionAllowed, RESIDENT_ROUTER_MCP_NAME } from '../workspace-guard.ts'
+import {
+  AGY_ROUTER_AGENT_NAME,
+  AGY_SLIM_AGENT_UNSUPPORTED_PATTERN,
+  ensureIsolatedAgyGeminiDir,
+  ensureIsolatedAgyRouterAgent,
+  isColdBootModelCatalogError,
+  resolveIsolatedAgyBrainDir,
+  resolveIsolatedAgyLogDir,
+  stripInheritedHostEnv,
+} from './agy-host.ts'
+import {
+  applyAgySessionModel,
+  extractModelConfigFromUpdate,
+  type AgyObservedModelConfig,
+} from './agy-model-session.ts'
 import { readAgyTranscriptModelEvidence, snapshotAgyTranscriptBoundary } from './agy-transcript.ts'
 import { terminateProcessGroup } from './process-group.ts'
 
+export { AGY_ROUTER_AGENT_NAME, ensureIsolatedAgyRouterAgent, isColdBootModelCatalogError }
+
 export const RESIDENT_ROUTER_TOKEN_HEADER = 'x-super-agent-resident-router-token'
-export const AGY_ROUTER_AGENT_NAME = 'super-agent-router'
-const COLD_BOOT_MODEL_CATALOG_PATTERN = /(?:Unknown model ID|plan model not specified|model catalog unavailable|loadCodeAssist|failed to get model config)/i
-const SLIM_AGENT_UNSUPPORTED_PATTERN = /(?:unknown flag|flag provided but not defined|unknown agent|failed to resolve agent)/i
-
-const AGY_ROUTER_AGENT_CONTENT = `---
-name: ${AGY_ROUTER_AGENT_NAME}
-description: Super Agent lightweight read-only Router
-tools: []
-mainAgent: true
----
-
-你是 Super Agent 守护进程内的轻量只读协调 Router，仅通过 MCP 协调工具响应用户请求。
-`
-
-export function ensureIsolatedAgyRouterAgent(isolatedGeminiDir: string): string {
-  const agentDir = join(isolatedGeminiDir, 'config', 'agents', AGY_ROUTER_AGENT_NAME)
-  const agentFile = join(agentDir, 'agent.md')
-  mkdirSync(agentDir, { recursive: true, mode: 0o700 })
-  chmodSync(agentDir, 0o700)
-  let needsWrite = true
-  try {
-    needsWrite = readFileSync(agentFile, 'utf8') !== AGY_ROUTER_AGENT_CONTENT
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-  if (needsWrite) {
-    writeFileSync(agentFile, AGY_ROUTER_AGENT_CONTENT, { mode: 0o600 })
-    chmodSync(agentFile, 0o600)
-  }
-  return AGY_ROUTER_AGENT_NAME
-}
 
 export interface RouterHostModelStatus {
   readonly requestedModel: string | null
@@ -122,21 +101,9 @@ export function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-export function isColdBootModelCatalogError(msg: string): boolean {
-  return COLD_BOOT_MODEL_CATALOG_PATTERN.test(msg)
-}
-
 export function buildSanitizedRouterEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of Object.keys(env)) {
-    if (key.startsWith('ANTIGRAVITY_')) {
-      delete env[key]
-    } else if (key.startsWith('CODEX_') && key !== 'CODEX_HOME' && key !== 'CODEX_API_KEY') {
-      delete env[key]
-    }
-  }
-  delete env.SA_WRAPPER_CLIENT_SESSION_ID
-  delete env.SA_SURFACE
+  stripInheritedHostEnv(env)
   env.SA_RESIDENT_ROUTER_SELF = '1'
   return env
 }
@@ -342,7 +309,7 @@ export class AgyRouterHostDriver implements RouterHostDriver {
       roleModel,
       currentModelId,
       modelsObj,
-      logDirCandidates: [join(this.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'log')],
+      logDirCandidates: [resolveIsolatedAgyLogDir(this.paths.homeDir)],
       pid: this.child?.pid ?? null,
       rethrow429: false,
       port: {
@@ -467,7 +434,7 @@ export class AgyRouterHostDriver implements RouterHostDriver {
         return sessionId
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error)
-        if (!this.disableSlimAgentFlags && attempt < maxAttempts && !this.isClosed() && SLIM_AGENT_UNSUPPORTED_PATTERN.test(errMsg)) {
+        if (!this.disableSlimAgentFlags && attempt < maxAttempts && !this.isClosed() && AGY_SLIM_AGENT_UNSUPPORTED_PATTERN.test(errMsg)) {
           this.disableSlimAgentFlags = true
           await this.terminate('slim_agent_fallback')
           continue
@@ -490,7 +457,7 @@ export class AgyRouterHostDriver implements RouterHostDriver {
         this.turnInFlight = true
         try {
           const turnStartedAt = new Date().toISOString()
-          const brainDir = join(this.paths.homeDir, 'agy-gemini', 'antigravity-cli', 'brain')
+          const brainDir = resolveIsolatedAgyBrainDir(this.paths.homeDir)
           const agyBoundary = snapshotAgyTranscriptBoundary({ brainDir, conversationId: sessionId })
           const promptResult = await this.sendRpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: ctx.prompt }] }, ctx.hardTimeoutMs)
           ctx.onUsagePayload?.(promptResult, 'agy-cli', this.turnInFlight)

@@ -31,7 +31,7 @@ import { classifyApprovalOptionIntent, evaluateAgyWorkerPermission } from '../sr
 import { resolveTranscriptPathForHandle } from '../src/watchdog-anomaly.ts'
 import { createDefaultSemanticModelInvoker } from '../src/watchdog-semantic.ts'
 import { Watchdog } from '../src/watchdog.ts'
-import { agyModelsMatch } from '../src/model-evidence.ts'
+import { agyModelsMatch } from '../src/adapters/agy-model-session.ts'
 import { WorkspaceManager } from '../src/workspace-manager.ts'
 import { InMemoryExecutorAdapter } from './in-memory-adapter.ts'
 import { withFeatures } from './test-features.ts'

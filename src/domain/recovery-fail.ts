@@ -1,7 +1,6 @@
 /** @author Pjh */
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { key } from '../../vendor/deepseek/core/index.ts'
+import { resolveDefaultAgyBrainDir } from '../adapters/agy-host.ts'
 import { extractLatestReportDraftFromTranscript, type ExtractedReportDraft } from '../adapters/agy-cli.ts'
 import type { HostWorkerAdapter, TicketStatus, TicketView, WorkerHandle } from '../contracts.ts'
 import type { ReportInput } from '../domain.ts'
@@ -191,8 +190,8 @@ export function captureReportDraftOnFailure(ctx: RecoveryFailContext, row: Ticke
   const brainDirs = ctx.agyBrainDirs && ctx.agyBrainDirs.length > 0
     ? ctx.agyBrainDirs
     : [
-        join(homedir(), '.gemini', 'antigravity-cli', 'brain'),
-        join(homedir(), '.gemini', 'antigravity', 'brain'),
+        resolveDefaultAgyBrainDir('agy-cli'),
+        resolveDefaultAgyBrainDir('agy-app'),
       ]
   const draft = extractLatestReportDraftFromTranscript(brainDirs, handle.hostSessionId)
   if (!draft) return null

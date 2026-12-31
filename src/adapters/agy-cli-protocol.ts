@@ -10,7 +10,7 @@ import {
   type WorkerAsyncEvent,
   type WorkerHandle,
 } from '../contracts.ts'
-import { extractModelConfigFromUpdate } from '../model-evidence.ts'
+import { applyAgySessionModel, extractModelConfigFromUpdate } from './agy-model-session.ts'
 import type { SuperAgentPaths } from '../paths.ts'
 import {
   evaluateAgyWorkerPermission,
@@ -26,7 +26,6 @@ import {
   type AgyCliAttentionBridge,
   type ManagedAgyCliSession,
 } from './agy-cli-helpers.ts'
-import { applyAgySessionModel } from './agy-model-session.ts'
 import { parseRetryAfterFromText } from './agy-report-draft.ts'
 import { extractAgyProtocolUsageCandidate } from '../token-usage-accounting.ts'
 
