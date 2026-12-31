@@ -107,6 +107,15 @@ Status: done
 - 复核：2026-12-31 规划会话独立模型 §7.2 通过（#196～#198 代码、门禁与双轮同构预跑）
 - 用户确认：2026-12-31「确认」（4 步真机复验通过：老会话 a4e040f2 native-exempt、新会话 263822eb 派单 T-82 completed/sent、/direct 回归与 /sa session off|on 一致）
 
+### T3.6.4 插件面板对齐 AGY App 单主线与巨型面板拆分
+
+Status: done
+
+- 现象：2026-12-31 `T3.10` 试用中用户指出插件页面未对齐 AGY App 主线，单端开启仍误显原生直通、已关闭的 `agy-cli`/`codex-cli` 占位并虚报 `0/20` 槽位、点击 `agy-cli` 池按 surface 错筛，且缺待合入直达与状态筛选。
+- 改动：`src/http/panel-data.ts` 暴露开关与池状态；将原 2333 行 `src/panel.ts` 拆分为 `src/panel/*` 7 个子模块并移出 `SRC_FILE_LINE_ALLOWLIST`；补齐单端启停、可用池槽位、Router/Watchdog 卡片、Worker 筛选/中文化与回执全量展开。
+- 验收：`verification/panel-mainline.test.ts` 与 `observer-panel.test.ts` 通过，`npm run check`、体积棘轮与主工作区 `npm run verify` 全量汇总全绿。
+- 用户确认：2026-12-31「这个superagent的插件页面也要一并修复优化，这里没做」（`T3.10` 试用触发，本地提交 `4c254a0` 规范化补卡合入）
+
 ## T3.7 宿主内部依赖清单
 
 Status: done
