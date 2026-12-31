@@ -12,6 +12,7 @@ import {
 } from '../contracts.ts'
 import { projectAttentionForView } from '../control-plane-ops.ts'
 import type { Domain } from '../domain.ts'
+import { isFeatureEnabled, resolveFeatureFlags } from '../features.ts'
 import { ticketMatchesWorkspaceScope } from '../nested-workspace.ts'
 import { listRouterWorkspaceTokenUsages, readRouterWorkspaceTokenUsage } from '../token-usage-accounting.ts'
 import { listRecentWatchdogDiagnoses } from '../watchdog-semantic.ts'
@@ -76,11 +77,19 @@ export function buildPanelStructuredContent(
     attentions.push(projected)
   }
   const pools = buildPools(ctx, allTickets)
+  const flags = resolveFeatureFlags(ctx.domain.getSettings())
   const routerData = ctx.windowLedger.buildRouterSessionsSnapshot(allTickets, { all, surface, workspace: normalizedWorkspace })
   const recentWatchdogDiagnoses = listRecentWatchdogDiagnoses(ctx.domain.store, 10)
     .filter(item => all || ticketById.has(item.ticketId))
   return {
     filter: all ? { all: true } : { surface: surface ?? null, workspace: workspace ?? null, ...(includeArchived ? { includeArchived: true } : {}) },
+    features: {
+      agyCliSurface: flags.agyCliSurface,
+      codexSurface: flags.codexSurface,
+      crossSurfaceTakeover: flags.crossSurfaceTakeover,
+      watchdogSemantic: flags.watchdogSemantic,
+      watchdogAutoStop: flags.watchdogAutoStop,
+    },
     archiveRetentionDays: ctx.domain.getArchiveRetentionDays(),
     archivedCount,
     policy: ctx.domain.getAutoRoutePolicy(),
@@ -119,6 +128,7 @@ export function buildPools(
     const poolTickets = allTickets.filter(t => resolveEffectiveExecutionPool(t.poolKey) === poolKey)
     return {
       poolKey,
+      enabled: poolKey === 'codex-cli' ? isFeatureEnabled(settings, 'codexSurface') : true,
       maxWorkers: settings.pools[poolKey].maxWorkers,
       activeSlots: poolTickets.filter(t => t.holdsSlot).length,
       queuedCount: poolTickets.filter(t => t.status === 'queued').length,
