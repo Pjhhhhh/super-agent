@@ -138,27 +138,14 @@ function extractPathCandidates(text: string, prefixes: readonly string[]): strin
   return [...new Set(candidates)]
 }
 
-/**
- * 从用户消息与指令文本中 Fail-Closed 地提取唯一被明确指定的嵌套独立 Git 仓库。
- * 若出现任意父仓内部路径（非独立嵌套仓）或命中多个不同嵌套仓库，则拒绝自动切换。
- */
-export function resolveExplicitNestedGitRepoFromTexts(
-  boundWorkspace: string,
-  texts: readonly (string | null | undefined)[],
-  inspectWorkspace: WorkspaceProbe = inspectGitWorkspaceSync,
+function resolveExplicitNestedGitRepoFromSingleText(
+  canonicalBound: string,
+  rawBound: string,
+  text: string,
+  inspectWorkspace: WorkspaceProbe,
 ): NestedGitRepoInspection {
-  const rawBound = boundWorkspace.trim()
-  if (!rawBound || isNoWorkspace(rawBound)) return { allowed: false }
-  let canonicalBound: string
-  try {
-    canonicalBound = canonicalizePath(rawBound, 'boundWorkspace')
-  } catch {
-    return { allowed: false }
-  }
-  const combined = texts.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).join('\n')
-  if (!combined) return { allowed: false }
   const prefixes = [...new Set([canonicalBound, rawBound])]
-  const candidates = extractPathCandidates(combined, prefixes)
+  const candidates = extractPathCandidates(text, prefixes)
   if (candidates.length === 0) return { allowed: false }
 
   const matchedRepos = new Map<string, NestedGitRepoInspection>()
@@ -192,6 +179,37 @@ export function resolveExplicitNestedGitRepoFromTexts(
   }
   if (hasParentRepoPath || matchedRepos.size !== 1) return { allowed: false }
   return [...matchedRepos.values()][0]!
+}
+
+/**
+ * 从指令文本数组中 Fail-Closed 地提取唯一被全部条目共同明确指定的嵌套独立 Git 仓库。
+ * 任一条目为空、未指向嵌套独立仓、包含父仓内部路径或与其他条目指向不同仓库时，均拒绝自动切换。
+ */
+export function resolveExplicitNestedGitRepoFromTexts(
+  boundWorkspace: string,
+  texts: readonly (string | null | undefined)[],
+  inspectWorkspace: WorkspaceProbe = inspectGitWorkspaceSync,
+): NestedGitRepoInspection {
+  const rawBound = boundWorkspace.trim()
+  if (!rawBound || isNoWorkspace(rawBound) || texts.length === 0) return { allowed: false }
+  let canonicalBound: string
+  try {
+    canonicalBound = canonicalizePath(rawBound, 'boundWorkspace')
+  } catch {
+    return { allowed: false }
+  }
+  let agreed: NestedGitRepoInspection | null = null
+  for (const item of texts) {
+    if (typeof item !== 'string' || !item.trim()) return { allowed: false }
+    const inspected = resolveExplicitNestedGitRepoFromSingleText(canonicalBound, rawBound, item, inspectWorkspace)
+    if (!inspected.allowed || !inspected.repoCommonDir) return { allowed: false }
+    if (!agreed) {
+      agreed = inspected
+    } else if (agreed.repoCommonDir !== inspected.repoCommonDir) {
+      return { allowed: false }
+    }
+  }
+  return agreed ?? { allowed: false }
 }
 
 export function getTicketOriginWorkspace(store: Store, ticketId: string): string | null {

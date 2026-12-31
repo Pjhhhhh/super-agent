@@ -111,10 +111,10 @@ export async function executeRouterTool(
           resolvedWorkspace = nested.canonicalTarget
           originWorkspace = session.defaultWorkspace
         } else {
-          const inferred = resolveExplicitNestedGitRepoFromTexts(session.defaultWorkspace, [
-            typeof args.message === 'string' ? args.message : '',
-            ...tasks.map(t => t.instructions),
-          ])
+          const submitTexts = tasks.length > 0
+            ? tasks.map(t => t.instructions)
+            : [typeof args.message === 'string' ? args.message : '']
+          const inferred = resolveExplicitNestedGitRepoFromTexts(session.defaultWorkspace, submitTexts)
           if (inferred.allowed && inferred.canonicalTarget) {
             resolvedWorkspace = inferred.canonicalTarget
             originWorkspace = session.defaultWorkspace

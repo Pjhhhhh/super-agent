@@ -195,11 +195,10 @@ export function applyTurnEnvelopeToToolArgs(
   }
   if (toolName === 'sa_submit') {
     const rawWs = typeof args.workspace === 'string' ? args.workspace.trim() : ''
-    const submitTexts = [
-      defaultMessage,
-      typeof args.message === 'string' ? args.message : '',
-      ...(Array.isArray(args.tasks) ? args.tasks.map(t => (typeof asRecord(t).instructions === 'string' ? String(asRecord(t).instructions) : '')) : []),
-    ]
+    const rawTasks = Array.isArray(args.tasks) ? args.tasks : []
+    const submitTexts: readonly (string | null | undefined)[] = rawTasks.length > 0
+      ? rawTasks.map(t => (typeof asRecord(t).instructions === 'string' ? String(asRecord(t).instructions) : ''))
+      : [typeof args.message === 'string' ? args.message : '']
     if (rawWs && rawWs !== '.' && rawWs !== './') {
       const nested = inspectNestedIndependentGitRepo(envelope.workspace, rawWs)
       if (nested.allowed && nested.canonicalTarget) {

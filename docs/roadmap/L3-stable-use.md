@@ -74,8 +74,8 @@ Status: done（待 T3.5 复验收）
 
 - 现象：2026-12-31 真机复验 `T-76`/`T-77`，父仓窗口消息明确指定嵌套验收仓路径，但 Router 省略 `workspace` 后落库仍绑定父仓。
 - 根因：`sa_submit` 与 `applyTurnEnvelopeToToolArgs` 仅在显式传入子仓 `workspace` 时校验嵌套独立仓库，省略或回填父仓时未从消息文本兜底识别。
-- 改动：`nested-workspace.ts` 新增 Fail-Closed 的 `resolveExplicitNestedGitRepoFromTexts`（越界、父仓普通路径、双仓歧义均拒切换）；接入 `router/helpers.ts` 与 `http/router-tools-control.ts`。
-- 验收：`verification/nested-repo-workspace.test.ts` 先红后绿（覆盖省略/回填父仓正例及 4 类对抗反例），全量门禁与 `npm run verify` 通过。
+- 改动：`nested-workspace.ts` 改为逐条校验 `resolveExplicitNestedGitRepoFromTexts`（全部 task 的 `instructions` 一致指向同一嵌套独立仓才切换；越界、父仓普通路径、混派或歧义均拒切换）；`router/helpers.ts` 移除 `defaultMessage`，与 `http/router-tools-control.ts` 同口径（仅无 `tasks` 时回退 `args.message`）。
+- 验收：`verification/nested-repo-workspace.test.ts` 先红后绿（5/5，覆盖混派与原文误导反例及原有 4 类反例），全量门禁与 `npm run verify` 通过。
 
 ### T3.6.2 原窗口失败回执附带实际报错正文
 
