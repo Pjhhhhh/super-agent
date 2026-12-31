@@ -114,11 +114,20 @@ Status: done
 
 ### T3.8.2 收拢 AGY 宿主知识至单一 adapter 边界
 
-Status: doing（待 §7 复核与 §5 复验收）
+Status: doing（待 §7.2 复核与 §5 真机复验收）
 
-- 改动：新建 `src/adapters/agy-host.ts`（404 行）与 `src/adapters/agy-ls-client.ts`（395 行）；AGY 专属模型/日志解析并入 `agy-model-session.ts`（538 行）；迁出并消除 7 处跨文件重复及散落 brain/transcript/RPC 拼接，保留既有 `agy-*.ts` 文件名。
-- 瘦身与棘轮：`paths.ts` 600→280，`model-evidence.ts` 414→153，`hooks/agy-runtime.ts` 532→382，`outbox-relay.ts` 866→816（棘轮下调），`agy-cli.ts` 920→918（棘轮下调）；全部新增/非白名单文件 ≤600；`src/` `+1196/-1090`（净 +106 行，含新叶子模块导出与无反向依赖封装）。
-- 验收：`npm run check`、`--check-allowlist-ratchet`、`lint-guard`/`repo-invariants` 16/16、`check-invariants.ts` `ok: true`、全量 `npm run verify` 519/519、`--scenario 03` 与 `--scenario 04 --live-hosts` 全部通过。
+- 改动与验收：收拢 AGY 宿主知识至 agy-host.ts/agy-ls-client.ts/agy-model-session.ts 并下调棘轮；check、519/519 与 --scenario 03/04 通过（#192/#193）。
+- 1 交办 A｜R1通过 / R2通过｜#193
+- 2 交办 B｜R1通过 / R2通过｜#193
+- 3 照常聊天｜R1通过 / R2通过｜#193
+- 4 定向追加｜R1通过 / R2通过｜#193
+- 5 查进度｜R1通过 / R2通过｜#193
+- 6 回答提问｜R1通过 / R2通过｜#193
+- 7 暂停｜R1通过 / R2通过｜#193
+- 8 重启｜R1通过 / R2通过｜#193
+- 9 恢复｜R1通过 / R2通过｜#193
+- 10 收结果｜R1通过 / R2通过｜#193
+- 复核：2026-12-31 规划会话独立模型 通过（#192～#193 行为不变、棘轮与清单完整）
 - 用户确认：2026-12-31「确认 T3.8.2 推荐收拢粒度、model-evidence 拆分及拆为 2 个连续 PR」
 
 ## T3.9 结构说明与架构图
