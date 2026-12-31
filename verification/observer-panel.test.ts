@@ -141,7 +141,7 @@ async function startCoordinator(dir: string, extra: { coalesceMs?: number } = {}
   const homeDir = join(dir, 'home')
   const paths = resolvePaths({ homeDir })
   const adapter = new InMemoryExecutorAdapter()
-  const coordinator = new CoordinatorServer({ paths, port: 0, settings: withFeatures(['crossSurfaceTakeover', 'rexObserver']), adapters: { memory: adapter }, coalesceMs: 60, ...extra })
+  const coordinator = new CoordinatorServer({ paths, port: 0, settings: withFeatures(['agyCliSurface', 'codexSurface', 'crossSurfaceTakeover', 'rexObserver']), adapters: { memory: adapter }, coalesceMs: 60, ...extra })
   await coordinator.start()
   return { coordinator, adapter, paths, homeDir }
 }
@@ -187,6 +187,7 @@ test('1. events.sock：0o600 短路径、连接即 snapshot、单调 seq 增量�
         'archiveRetentionDays',
         'archivedCount',
         'attentions',
+        'features',
         'filter',
         'leases',
         'outbox',
