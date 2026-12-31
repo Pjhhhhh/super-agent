@@ -12,7 +12,7 @@ import {
 } from '../contracts.ts'
 import { parseTakeoverScope, parseTakeoverTicketIds } from '../control-plane-ops.ts'
 import { featureDisabledMessage, getRouterToolFeature } from '../features.ts'
-import { inspectNestedIndependentGitRepo } from '../nested-workspace.ts'
+import { inspectNestedIndependentGitRepo, resolveExplicitNestedGitRepoFromTexts } from '../nested-workspace.ts'
 import {
   asObj,
   assertNoRemovedReviewModeFields,
@@ -96,6 +96,7 @@ export async function executeRouterTool(
           resolvedWorkspace = session.defaultWorkspace
         }
       }
+      const tasks = parseTaskInputs(args.tasks)
       let originWorkspace: string | undefined
       if (session.workspaceBound && session.defaultWorkspace) {
         if (resolvedWorkspace && !isNoWorkspace(session.defaultWorkspace) && !isNoWorkspace(resolvedWorkspace) && !isAbsolute(resolvedWorkspace)) {
@@ -109,9 +110,17 @@ export async function executeRouterTool(
           }
           resolvedWorkspace = nested.canonicalTarget
           originWorkspace = session.defaultWorkspace
+        } else {
+          const inferred = resolveExplicitNestedGitRepoFromTexts(session.defaultWorkspace, [
+            typeof args.message === 'string' ? args.message : '',
+            ...tasks.map(t => t.instructions),
+          ])
+          if (inferred.allowed && inferred.canonicalTarget) {
+            resolvedWorkspace = inferred.canonicalTarget
+            originWorkspace = session.defaultWorkspace
+          }
         }
       }
-      const tasks = parseTaskInputs(args.tasks)
       const threads = Array.isArray(args.threads)
         ? args.threads.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
         : undefined

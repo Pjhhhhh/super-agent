@@ -9,7 +9,8 @@ import {
   type RoleModel,
 } from '../contracts.ts'
 import type { FeatureFlags } from '../features.ts'
-import { inspectNestedIndependentGitRepo } from '../nested-workspace.ts'
+import { inspectNestedIndependentGitRepo, resolveExplicitNestedGitRepoFromTexts } from '../nested-workspace.ts'
+import { canonicalizePath } from '../path-isolation.ts'
 import { INTERNAL_ROUTER_PROMPT_PREFIX } from '../window-session-ledger.ts'
 import { classifyApprovalOptionIntent } from '../workspace-guard.ts'
 import type {
@@ -194,11 +195,28 @@ export function applyTurnEnvelopeToToolArgs(
   }
   if (toolName === 'sa_submit') {
     const rawWs = typeof args.workspace === 'string' ? args.workspace.trim() : ''
+    const submitTexts = [
+      defaultMessage,
+      typeof args.message === 'string' ? args.message : '',
+      ...(Array.isArray(args.tasks) ? args.tasks.map(t => (typeof asRecord(t).instructions === 'string' ? String(asRecord(t).instructions) : '')) : []),
+    ]
     if (rawWs && rawWs !== '.' && rawWs !== './') {
       const nested = inspectNestedIndependentGitRepo(envelope.workspace, rawWs)
-      scoped.workspace = nested.allowed && nested.canonicalTarget ? nested.canonicalTarget : envelope.workspace
+      if (nested.allowed && nested.canonicalTarget) {
+        scoped.workspace = nested.canonicalTarget
+      } else {
+        let matchesBound = false
+        try {
+          matchesBound = canonicalizePath(rawWs) === canonicalizePath(envelope.workspace)
+        } catch {
+          matchesBound = false
+        }
+        const inferred = matchesBound ? resolveExplicitNestedGitRepoFromTexts(envelope.workspace, submitTexts) : { allowed: false }
+        scoped.workspace = inferred.allowed && inferred.canonicalTarget ? inferred.canonicalTarget : envelope.workspace
+      }
     } else {
-      scoped.workspace = envelope.workspace
+      const inferred = resolveExplicitNestedGitRepoFromTexts(envelope.workspace, submitTexts)
+      scoped.workspace = inferred.allowed && inferred.canonicalTarget ? inferred.canonicalTarget : envelope.workspace
     }
     if (defaultMessage && (typeof scoped.message !== 'string' || !scoped.message.trim())) {
       scoped.message = defaultMessage

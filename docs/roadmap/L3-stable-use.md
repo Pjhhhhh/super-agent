@@ -63,10 +63,19 @@ Status: doing
 
 ## T3.6 已知问题逐项修复
 
-Status: todo（等用户提供问题清单）
+Status: doing
 
-- 用户列出目前在 AGY App 里看到的问题，每条写成“现象、出现时间、工单号（如有）”，一条一行记在本卡。
-- 每条开一张子卡 `T3.6.n`：先从真实入口复现，再修复。每修 3 张就按 §5 停下来交用户复验收。
+- 2026-12-31 `T-76`/`T-77`：父仓窗口指定嵌套独立仓路径，派单却绑定父仓致 `T-77` 拒写失败；`T-77` 原窗口失败回执仅显示“执行方自行报告结果待回修”，隐藏实际报错正文。
+- 备注：步骤 4 追加仍触发 `interrupt: true`（PR #177 实测基准：早期同产物追加若强制不中断会多耗 ~170k Token），按既有收敛策略不回退。
+
+### T3.6.1 嵌套独立 Git 仓库派单 workspace 自动识别与绑定
+
+Status: done（待 T3.5 复验收）
+
+- 现象：2026-12-31 真机复验 `T-76`/`T-77`，父仓窗口消息明确指定嵌套验收仓路径，但 Router 省略 `workspace` 后落库仍绑定父仓。
+- 根因：`sa_submit` 与 `applyTurnEnvelopeToToolArgs` 仅在显式传入子仓 `workspace` 时校验嵌套独立仓库，省略或回填父仓时未从消息文本兜底识别。
+- 改动：`nested-workspace.ts` 新增 Fail-Closed 的 `resolveExplicitNestedGitRepoFromTexts`（越界、父仓普通路径、双仓歧义均拒切换）；接入 `router/helpers.ts` 与 `http/router-tools-control.ts`。
+- 验收：`verification/nested-repo-workspace.test.ts` 先红后绿（覆盖省略/回填父仓正例及 4 类对抗反例），全量门禁与 `npm run verify` 通过。
 
 ## T3.7 宿主内部依赖清单
 
